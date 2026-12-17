@@ -8172,6 +8172,9 @@ mod packaged_upload_tests {
             (Some("unpack"), true, true),
             (Some("tar"), false, true),
             (Some("scp"), false, true),
+            (Some("unpack"), false, true),
+            // the source gets more text while it is sent
+            (Some("changed"), true, false),
             // what is checked between the placing and the trash
             (Some("there"), true, false),
             (Some("count"), true, false),
@@ -8181,6 +8184,7 @@ mod packaged_upload_tests {
             fs::write(&file, "x").unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
             let (flag, placed) = (Arc::clone(&cancel), AtomicBool::new(false));
+            let sent = file.clone();
             let f = FakeCmd::new(move |a| {
                 let c = remote_cmd(a).unwrap_or_default();
                 let step = match a[0].as_str() {
@@ -8196,6 +8200,9 @@ mod packaged_upload_tests {
                     if fails {
                         return fail(1, "broken\n");
                     }
+                }
+                if step == "scp" && bad == Some("changed") {
+                    fs::write(&sent, "x and more").unwrap();
                 }
                 if step == "place" {
                     placed.store(true, Ordering::SeqCst);
@@ -8245,8 +8252,9 @@ mod packaged_upload_tests {
             }
             assert_eq!(r.copied, 0, "{case}");
             assert!(trash.trashed.lock().unwrap().is_empty(), "{case}");
-            assert_eq!(fs::read(&file).unwrap(), b"x", "{case}");
-            if matches!(bad, Some("there" | "count")) {
+            assert!(fs::read(&file).unwrap().starts_with(b"x"), "{case}");
+            let arrived = matches!(bad, Some("there" | "count" | "changed"));
+            if arrived || (bad == Some("unpack") && !fails) {
                 let says = !r.warnings.is_empty() || matches!(r.outcome, OpOutcome::Failed(_));
                 assert!(says, "{case}");
                 continue; // in place: no stage is left

@@ -451,21 +451,52 @@ fn size_and_kind(path: &Path) -> (Option<u64>, bool) {
     }
 }
 
-/// The Shell never shows the extension of shortcuts (`.lnk`, `.url`), but
-/// items are restored and matched by name. The Recycle Bin keeps it in the
-/// name of the stored file, `…\$RXXXXXX.lnk`.
+/// The Shell hides some extensions (`.lnk` and `.url` always, others when
+/// Explorer is set so), but items are restored and matched by name. The real
+/// one is in the `$I…` file beside the stored `$R…`; without that, the
+/// extension `$R…` kept is added when it is missing.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn with_hidden_extension(name: &OsStr, id: &OsStr) -> OsString {
-    let (shown, id) = (name.to_string_lossy(), id.to_string_lossy());
-    let stored = id.rsplit('\\').next().unwrap_or_default();
-    let mut full = name.to_os_string();
-    if let Some((_, ext)) = stored.strip_prefix("$R").and_then(|s| s.rsplit_once('.')) {
-        let end = format!(".{ext}").to_lowercase();
-        if !shown.to_lowercase().ends_with(&end) {
-            full.push(format!(".{ext}"));
-        }
+fn full_name(shown: &OsStr, id: &OsStr) -> OsString {
+    let path = id.to_string_lossy();
+    let Some((dir, leaf)) = path.rsplit_once('\\') else {
+        return shown.to_os_string();
+    };
+    let Some(stored) = leaf.strip_prefix("$R") else {
+        return shown.to_os_string();
+    };
+    let info = std::fs::read(format!("{dir}\\$I{stored}"));
+    if let Some(name) = info.ok().as_deref().and_then(name_in_info) {
+        return name.into();
+    }
+    let mut full = shown.to_os_string();
+    if let Some((_, ext)) = stored.rsplit_once('.')
+        && !shown.to_string_lossy().ends_with(&format!(".{ext}"))
+    {
+        full.push(format!(".{ext}"));
     }
     full
+}
+
+/// The item's name from the content of its `$I…` file: a version, the size
+/// and the time (8 bytes each), then the original path in UTF-16 - of 260
+/// characters (version 1, before Windows 10) or after its length (2).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn name_in_info(info: &[u8]) -> Option<String> {
+    let path = match info.first()? {
+        1 => info.get(24..)?,
+        2 => info.get(28..)?,
+        _ => return None,
+    };
+    let units: Vec<u16> = path
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    let path = String::from_utf16(&units).ok()?;
+    let name = path.rsplit('\\').next()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The OS trash through the `trash` crate.
@@ -493,7 +524,7 @@ impl TrashBackend for SystemTrash {
     fn list_items(&self) -> Result<Vec<TrashItem>, String> {
         let mut items = trash::os_limited::list().map_err(|e| e.to_string())?;
         for i in &mut items {
-            i.name = with_hidden_extension(&i.name, &i.id);
+            i.name = full_name(&i.name, &i.id);
         }
         Ok(items)
     }
@@ -1586,14 +1617,40 @@ mod tests {
         for (name, stored, want) in [
             ("memo", "$RABC123.lnk", "memo.lnk"),
             ("한글 v1.2", "$RABC123.url", "한글 v1.2.url"),
-            ("a.TXT", "$RABC123.txt", "a.TXT"),
+            ("a.TXT", "$RABC123.TXT", "a.TXT"),
+            ("q.Σ", "$RABC123.Σ", "q.Σ"),
             (".gitignore", "$RABC123.gitignore", ".gitignore"),
             ("plain", "$RABC123", "plain"),
             ("odd", "other.lnk", "odd"),
         ] {
             let id = format!(r"C:\$Recycle.Bin\S-1-5.21\{stored}");
-            let got = with_hidden_extension(name.as_ref(), id.as_ref());
+            let got = full_name(name.as_ref(), id.as_ref());
             assert_eq!(got, want, "{stored}");
+        }
+    }
+
+    #[test]
+    fn the_name_comes_from_the_info_file() {
+        let info = |version: u8, path: &str| {
+            let mut v = vec![version];
+            v.resize(24, 0);
+            let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            if version == 2 {
+                v.extend((units.len() as u32).to_le_bytes());
+            }
+            v.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            if version == 1 {
+                v.resize(544, 0);
+            }
+            v
+        };
+        for version in [1, 2] {
+            let i = info(version, r"C:\한글 폴더\memo.lnk.lnk");
+            assert_eq!(name_in_info(&i).as_deref(), Some("memo.lnk.lnk"));
+            assert_eq!(name_in_info(&i[..20]), None, "cut short");
+        }
+        for bad in [vec![], info(3, r"C:\a"), info(2, ""), info(2, r"C:\")] {
+            assert_eq!(name_in_info(&bad), None, "{bad:?}");
         }
     }
 

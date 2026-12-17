@@ -10,8 +10,8 @@ use hdir::trash::{TrashEntry, system_store};
 #[ignore = "uses the real Recycle Bin"]
 fn delete_list_restore_and_purge_one_file() {
     let t = tempfile::tempdir().unwrap();
-    let name = format!("hdir-it-{}-한글 x.txt", std::process::id());
-    let file = t.path().join(&name);
+    let ours = Purge("one");
+    let file = t.path().join(ours.name("한글 x.txt"));
     std::fs::write(&file, "hello").unwrap();
     let store = system_store();
     assert!(store.supports_view());
@@ -105,7 +105,7 @@ fn a_shortcut_is_restored_with_its_extension() {
     let t = tempfile::tempdir().unwrap();
     let ours = Purge("link");
     let store = system_store();
-    for ext in ["lnk", "url"] {
+    for ext in ["lnk", "url", "lnk.lnk", "url.lnk", "txt", "Σ"] {
         let file = t.path().join(ours.name(&format!("바로 가기.{ext}")));
         std::fs::write(&file, "[InternetShortcut]\r\nURL=https://example.com\r\n").unwrap();
         let d = hdir::trash::delete_tracked(&*store, std::slice::from_ref(&file));
