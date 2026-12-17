@@ -258,7 +258,58 @@ pub enum RunMode {
     Foreground,
 }
 
-/// Argv for running an association. unix: `[shell, "-c", script, "hdir",
+/// A command to run. On Windows it may need a script file, which is written
+/// only by [`Plan::into_argv`]: that is IO, so not for the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    argv: Vec<OsString>,
+    /// Text of a `.ps1`, and where in `argv` its path goes.
+    script: Option<(usize, String)>,
+}
+
+impl From<Vec<OsString>> for Plan {
+    fn from(argv: Vec<OsString>) -> Self {
+        Self { argv, script: None }
+    }
+}
+
+impl Plan {
+    /// The argv, with its script (if any) written to a temporary file; the
+    /// script deletes itself when it runs.
+    pub fn into_argv(self) -> Result<Vec<OsString>, String> {
+        use std::io::Write;
+        let mut argv = self.argv;
+        let Some((at, text)) = self.script else {
+            return Ok(argv);
+        };
+        let mut f = tempfile::Builder::new()
+            .prefix("hdir-assoc-")
+            .suffix(".ps1")
+            .tempfile()
+            .map_err(|e| {
+                crate::tr!(
+                    "임시 스크립트를 만들 수 없음: {e}",
+                    "Could not create temporary script: {e}"
+                )
+            })?;
+        f.write_all(text.as_bytes()).map_err(|e| {
+            crate::tr!(
+                "임시 스크립트를 쓸 수 없음: {e}",
+                "Could not write temporary script: {e}"
+            )
+        })?;
+        let (_, path) = f.keep().map_err(|e| {
+            crate::tr!(
+                "임시 스크립트를 둘 수 없음: {e}",
+                "Could not keep temporary script: {e}"
+            )
+        })?;
+        argv.insert(at, path.into_os_string());
+        Ok(argv)
+    }
+}
+
+/// Command for running an association. unix: `[shell, "-c", script, "hdir",
 /// path, dir, name]` - the path reaches the script only as `$1`/`$2`/`$3`,
 /// never as script text. Windows: not supported yet.
 pub fn plan_run(
@@ -266,7 +317,7 @@ pub fn plan_run(
     path: &Path,
     cwd: &Path,
     shell: &str,
-) -> Result<(Vec<OsString>, RunMode), String> {
+) -> Result<(Plan, RunMode), String> {
     let mode = if rule.wait {
         RunMode::Wait
     } else if rule.background {
@@ -282,11 +333,12 @@ pub fn plan_run(
 /// parsed as code). A placeholder inside `"..."` becomes `$($args[n])`; a
 /// bare word holding one becomes a single double-quoted string (PowerShell
 /// would otherwise split `{dir}\{name}` into two arguments), with `` ` ``,
-/// `"` and `$` of the word escaped. Placeholders inside `'...'` or in a
+/// `"` and `$` of the word escaped. Operators and redirections outside quotes
+/// end a word. Placeholders inside `'...'` or in a
 /// word that also has quotes cannot be expressed and are refused. `{{`/`}}`
 /// are literal braces; without any placeholder ` "$($args[0])"` is appended.
 pub fn render_ps(template: &str) -> Result<String, String> {
-    const OPS: &[char] = &[';', '|', '&', '(', ')', ','];
+    const OPS: &[char] = &[';', '|', '&', '(', ')', ',', '>'];
     // a real placeholder, not one written with doubled braces
     fn has_placeholder(w: &str) -> bool {
         let mut r = w;
@@ -323,7 +375,14 @@ pub fn render_ps(template: &str) -> Result<String, String> {
             rest = &rest[c.len_utf8()..];
             continue;
         }
-        // one word: up to the next whitespace outside quotes
+        // one piece: up to the next whitespace or operator outside quotes.
+        // Operators stay bare: `{};` is the path, then a separator, and in
+        // `{}>{dir}\\o 2>{dir}\\e` only the paths are quoted
+        if OPS.contains(&c) {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
         let mut end = 0;
         let mut q: Option<char> = None;
         for (i, ch) in rest.char_indices() {
@@ -331,61 +390,38 @@ pub fn render_ps(template: &str) -> Result<String, String> {
                 Some(open) if ch == open => q = None,
                 Some(_) => {}
                 None if ch == '"' || ch == '\'' => q = Some(ch),
-                None if ch.is_whitespace() => break,
+                None if ch.is_whitespace() || OPS.contains(&ch) => break,
                 None => {}
             }
             end = i + ch.len_utf8();
         }
         let word = &rest[..end];
         rest = &rest[end..];
-        // operators around the word stay outside any quoting: `{};` is the
-        // path, then a statement separator
-        let core = word.trim_matches(|ch: char| OPS.contains(&ch));
-        let lead =
-            &word[..word.len() - word.trim_start_matches(|ch: char| OPS.contains(&ch)).len()];
-        let tail = &word[lead.len() + core.len()..];
-        out.push_str(lead);
-        let word = core;
-        let has_quotes = word.contains(['"', '\'']);
         if !has_placeholder(word) {
             out.push_str(&word.replace("{{", "{").replace("}}", "}"));
-            out.push_str(tail);
             continue;
         }
         used = true;
-        if !has_quotes {
-            // a bare word: each run between operators (`{}|more`) holding a
-            // placeholder becomes one "..." string; the operators stay bare
-            for piece in word.split_inclusive(|ch: char| OPS.contains(&ch)) {
-                let (text, op) = match piece.char_indices().last() {
-                    Some((i, ch)) if OPS.contains(&ch) => (&piece[..i], &piece[i..]),
-                    _ => (piece, ""),
-                };
-                if has_placeholder(text) {
-                    out.push('"');
-                    let mut w = text;
-                    while let Some(ch) = w.chars().next() {
-                        if let Some((left, n)) = placeholder(w) {
-                            out.push_str(&format!("$($args[{n}])"));
-                            w = &w[w.len() - left..];
-                        } else if w.starts_with("{{") || w.starts_with("}}") {
-                            out.push(ch);
-                            w = &w[2..];
-                        } else {
-                            if matches!(ch, '`' | '"' | '$') {
-                                out.push('`');
-                            }
-                            out.push(ch);
-                            w = &w[ch.len_utf8()..];
-                        }
-                    }
-                    out.push('"');
+        if !word.contains(['"', '\'']) {
+            // a bare word becomes one "..." string
+            out.push('"');
+            let mut w = word;
+            while let Some(ch) = w.chars().next() {
+                if let Some((left, n)) = placeholder(w) {
+                    out.push_str(&format!("$($args[{n}])"));
+                    w = &w[w.len() - left..];
+                } else if w.starts_with("{{") || w.starts_with("}}") {
+                    out.push(ch);
+                    w = &w[2..];
                 } else {
-                    out.push_str(&text.replace("{{", "{").replace("}}", "}"));
+                    if matches!(ch, '`' | '"' | '$') {
+                        out.push('`');
+                    }
+                    out.push(ch);
+                    w = &w[ch.len_utf8()..];
                 }
-                out.push_str(op);
             }
-            out.push_str(tail);
+            out.push('"');
             continue;
         }
         // quoted parts: only double quotes may hold a placeholder, and only
@@ -410,7 +446,6 @@ pub fn render_ps(template: &str) -> Result<String, String> {
             }
         }
         out.push('"');
-        out.push_str(tail);
     }
     if !used {
         out.push_str(" \"$($args[0])\"");
@@ -419,12 +454,7 @@ pub fn render_ps(template: &str) -> Result<String, String> {
 }
 
 #[cfg(unix)]
-fn shell_argv(
-    rule: &AssocRule,
-    path: &Path,
-    cwd: &Path,
-    shell: &str,
-) -> Result<Vec<OsString>, String> {
+fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => cwd,
@@ -437,7 +467,8 @@ fn shell_argv(
         path.as_os_str().to_os_string(),
         dir.as_os_str().to_os_string(),
         path.file_stem().unwrap_or_default().to_os_string(),
-    ])
+    ]
+    .into())
 }
 
 /// Windows: the rule becomes a temporary `.ps1` ([`render_ps`]) that
@@ -445,44 +476,16 @@ fn shell_argv(
 /// arrive as `$args[0..3]`. `shell` is used when it is a PowerShell, else
 /// `pwsh` (or Windows PowerShell).
 #[cfg(windows)]
-fn shell_argv(
-    rule: &AssocRule,
-    path: &Path,
-    cwd: &Path,
-    shell: &str,
-) -> Result<Vec<OsString>, String> {
-    use std::io::Write;
+fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
     let body = render_ps(&rule.cmd)?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => cwd,
     };
-    let mut f = tempfile::Builder::new()
-        .prefix("hdir-assoc-")
-        .suffix(".ps1")
-        .tempfile()
-        .map_err(|e| {
-            crate::tr!(
-                "임시 스크립트를 만들 수 없음: {e}",
-                "Could not create temporary script: {e}"
-            )
-        })?;
     // BOM: Windows PowerShell reads a BOM-less script as the ANSI code page
     let script = format!(
         "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{body}\r\n"
     );
-    f.write_all(script.as_bytes()).map_err(|e| {
-        crate::tr!(
-            "임시 스크립트를 쓸 수 없음: {e}",
-            "Could not write temporary script: {e}"
-        )
-    })?;
-    let (_, script_path) = f.keep().map_err(|e| {
-        crate::tr!(
-            "임시 스크립트를 둘 수 없음: {e}",
-            "Could not keep temporary script: {e}"
-        )
-    })?;
     let ps = if matches!(
         Path::new(shell)
             .file_stem()
@@ -497,11 +500,14 @@ fn shell_argv(
     };
     let mut v = vec![ps];
     v.extend(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"].map(OsString::from));
-    v.push(script_path.into_os_string());
+    let at = v.len();
     v.push(path.as_os_str().to_os_string());
     v.push(dir.as_os_str().to_os_string());
     v.push(path.file_stem().unwrap_or_default().to_os_string());
-    Ok(v)
+    Ok(Plan {
+        argv: v,
+        script: Some((at, script)),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,7 +801,8 @@ name = "build"
         let p = Path::new("/d/a b.sh");
         let cwd = Path::new("/d");
         let mut r = ext_rule(&["sh"], "bash {}");
-        let (argv, mode) = plan_run(&r, p, cwd, "/bin/zsh").unwrap();
+        let (plan, mode) = plan_run(&r, p, cwd, "/bin/zsh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(mode, RunMode::Foreground);
         assert_eq!(
             argv,
@@ -822,7 +829,8 @@ name = "build"
     #[test]
     fn plan_run_relative_path_dir_falls_back_to_cwd() {
         let r = ext_rule(&["txt"], "ls {dir}");
-        let (argv, _) = plan_run(&r, Path::new("file.txt"), Path::new("/cwd"), "sh").unwrap();
+        let (plan, _) = plan_run(&r, Path::new("file.txt"), Path::new("/cwd"), "sh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(argv[5], OsString::from("/cwd"));
         assert_eq!(argv[6], OsString::from("file"));
     }
@@ -833,7 +841,8 @@ name = "build"
         use std::os::unix::ffi::OsStrExt;
         let p = Path::new(OsStr::from_bytes(b"/d/\xff\xfe.txt"));
         let r = ext_rule(&["txt"], "vi {}");
-        let (argv, _) = plan_run(&r, p, Path::new("/cwd"), "sh").unwrap();
+        let (plan, _) = plan_run(&r, p, Path::new("/cwd"), "sh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(argv[4].as_bytes(), b"/d/\xff\xfe.txt");
     }
 
@@ -864,7 +873,8 @@ name = "build"
                 let f = d.path().join(name);
                 std::fs::write(&f, "x").unwrap();
                 let r = ext_rule(&[""], tpl);
-                let (argv, _) = plan_run(&r, &f, d.path(), "/bin/sh").unwrap();
+                let (plan, _) = plan_run(&r, &f, d.path(), "/bin/sh").unwrap();
+                let argv = plan.into_argv().unwrap();
                 let out = std::process::Command::new(&argv[0])
                     .args(&argv[1..])
                     .current_dir(d.path())
@@ -897,7 +907,8 @@ name = "build"
             &["txt"],
             r"Set-Content -LiteralPath {dir}\out.txt -Value {name}",
         );
-        let (argv, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(
             argv[1..5],
             ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"].map(OsString::from)
@@ -917,10 +928,39 @@ name = "build"
             "the name stayed text, never code"
         );
         assert!(!script.exists(), "the script deleted itself");
+        // a redirection without spaces, to a folder with odd characters
+        let r = ext_rule(&["txt"], r"Get-Content -LiteralPath {}>{dir}\copy.txt");
+        let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let argv = plan.into_argv().unwrap();
+        let run = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status();
+        assert!(run.unwrap().success());
+        let copy = std::fs::read_to_string(t.path().join("copy.txt")).unwrap();
+        assert_eq!(copy.trim_end(), "x");
         assert_eq!(
             system_opener_argv(&file).unwrap(),
             vec![OsString::from("explorer.exe"), file.into_os_string()]
         );
+    }
+
+    #[test]
+    fn a_script_is_written_only_when_the_argv_is_taken() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(Plan::from(v(&["a"])).into_argv().unwrap(), v(&["a"]));
+        let plan = Plan {
+            argv: v(&["ps", "-File", "x"]),
+            script: Some((2, "body".into())),
+        };
+        let argv = plan.into_argv().unwrap();
+        assert_eq!(
+            (&argv[..2], &argv[3..]),
+            (&v(&["ps", "-File"])[..], &v(&["x"])[..])
+        );
+        let script = Path::new(&argv[2]);
+        assert_eq!(script.extension(), Some(OsStr::new("ps1")));
+        assert_eq!(std::fs::read_to_string(script).unwrap(), "body");
+        std::fs::remove_file(script).unwrap();
     }
 
     #[test]
@@ -1002,6 +1042,36 @@ mod ps_tests {
             r#"echo {name} "$($args[0])""#
         );
         assert_eq!(render_ps("echo {{}}").unwrap(), r#"echo {} "$($args[0])""#);
+    }
+
+    #[test]
+    fn redirections_stay_outside_the_quotes() {
+        for (template, want) in [
+            (
+                r"Get-Content {}>{dir}\out.txt",
+                r#"Get-Content "$($args[0])">"$($args[1])\out.txt""#,
+            ),
+            (r"echo x >>{dir}\log", r#"echo x >>"$($args[1])\log""#),
+            (
+                r"tool {} 2>{dir}\err",
+                r#"tool "$($args[0])" 2>"$($args[1])\err""#,
+            ),
+            (
+                r"tool {} *>{name}.log",
+                r#"tool "$($args[0])" *>"$($args[2]).log""#,
+            ),
+            ("tool {} 2>&1", r#"tool "$($args[0])" 2>&1"#),
+            ("tool {}>out 2>&1", r#"tool "$($args[0])">out 2>&1"#),
+            (
+                r#"tool {}>"{dir}\a b.txt""#,
+                r#"tool "$($args[0])">"$($args[1])\a b.txt""#,
+            ),
+            // inside quotes it is text
+            (r#"echo "{} > x""#, r#"echo "$($args[0]) > x""#),
+            ("echo 'a>b' {}", r#"echo 'a>b' "$($args[0])""#),
+        ] {
+            assert_eq!(render_ps(template).unwrap(), want, "{template}");
+        }
     }
 
     #[test]
