@@ -239,7 +239,7 @@ pub fn probe_text(path: &Path) -> Result<bool, String> {
 
 /// An association run waiting for the main loop to suspend the TUI.
 struct RunJob {
-    argv: Vec<OsString>,
+    plan: assoc::Plan,
     cwd: PathBuf,
     mode: RunMode,
     panel: usize,
@@ -2892,7 +2892,7 @@ impl App {
     fn run_rule(&mut self, rule: &AssocRule, path: PathBuf) -> bool {
         let cwd = self.run_cwd(&path);
         match assoc::plan_run(rule, &path, &cwd, &self.shell) {
-            Ok((argv, mode)) => self.launch(argv, mode, rule.cmd.clone(), &path, cwd),
+            Ok((plan, mode)) => self.launch(plan, mode, rule.cmd.clone(), &path, cwd),
             Err(e) => {
                 self.status = Some(e);
                 false
@@ -2904,7 +2904,7 @@ impl App {
         let cwd = self.run_cwd(&path);
         match assoc::system_opener_argv(&path) {
             Ok(argv) => self.launch(
-                argv,
+                argv.into(),
                 RunMode::Background,
                 assoc::system_opener().into(),
                 &path,
@@ -2926,7 +2926,7 @@ impl App {
 
     fn launch(
         &mut self,
-        argv: Vec<OsString>,
+        plan: assoc::Plan,
         mode: RunMode,
         label: String,
         path: &Path,
@@ -2934,8 +2934,8 @@ impl App {
     ) -> bool {
         let name = path.file_name().map(OsString::from).unwrap_or_default();
         if mode == RunMode::Background {
-            // spawn() can be slow (PATH search, a hung mount): keep it off
-            // the UI thread and report through `tick`.
+            // spawn() and a script in a slow temp folder can take long (PATH
+            // search, a hung mount): keep them off the UI thread and report through `tick`.
             let launcher = Arc::clone(&self.launcher);
             let tx = self.spawn_tx.clone();
             let shown = name.to_string_lossy().into_owned();
@@ -2943,7 +2943,10 @@ impl App {
             let spawned = std::thread::Builder::new()
                 .name("hdir-spawn".into())
                 .spawn(move || {
-                    let msg = match launcher.spawn_detached(&argv, &cwd) {
+                    let started = plan
+                        .into_argv()
+                        .and_then(|argv| launcher.spawn_detached(&argv, &cwd));
+                    let msg = match started {
                         Ok(()) => crate::tr!("실행: {shown}", "Run: {shown}"),
                         Err(e) => crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}"),
                     };
@@ -2957,7 +2960,7 @@ impl App {
         }
         self.status = None;
         self.pending_run = Some(RunJob {
-            argv,
+            plan,
             cwd,
             mode,
             panel: self.active,
@@ -3043,7 +3046,15 @@ impl App {
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
         let outcome = suspend(&mut || {
-            let r = launcher.run(&job.argv, &job.cwd);
+            // nothing ran: no output to wait for
+            let argv = match job.plan.clone().into_argv() {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            let r = launcher.run(&argv, &job.cwd).map_err(|e| {
+                let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
+                guard.map_or(e, str::to_string)
+            });
             if wait {
                 launcher.wait_key();
             }

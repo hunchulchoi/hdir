@@ -18,7 +18,7 @@ fn exit_code_msg(code: i32) -> String {
     crate::tr!("종료 코드 {code}", "Exit code {code}")
 }
 
-fn exit_code_of(msg: &str) -> Option<i32> {
+pub fn exit_code_of(msg: &str) -> Option<i32> {
     ["종료 코드 ", "Exit code "]
         .iter()
         .find_map(|p| msg.strip_prefix(p))
