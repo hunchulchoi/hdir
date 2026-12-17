@@ -163,7 +163,8 @@ struct PlaceChoice {
     panel: usize,
     /// Connection generation.
     generation: u64,
-    from: PathBuf,
+    /// The folder it showed, and the one it was loading.
+    from: (PathBuf, Option<PathBuf>),
     dir: PathBuf,
 }
 
@@ -1145,7 +1146,10 @@ impl App {
         self.place_wanted = Some(PlaceChoice {
             panel: idx,
             generation: self.connect_gen,
-            from: self.panels[idx].cwd.clone(),
+            from: (
+                self.panels[idx].cwd.clone(),
+                self.panels[idx].loading.as_ref().map(|l| l.dir.clone()),
+            ),
             dir,
         });
         self.check_place();
@@ -1297,13 +1301,16 @@ impl App {
             // a reconnect, a switch or another folder meanwhile: drop it
             let void = |w: &PlaceChoice| {
                 let p = &self.panels[w.panel];
-                w.generation != self.connect_gen || !p.location.is_remote() || p.cwd != w.from
+                let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
+                w.generation != self.connect_gen || !p.location.is_remote() || moved
             };
             if self.place_wanted.as_ref().is_some_and(void) {
                 self.place_wanted = None;
             }
             let chosen = self.place_wanted.take_if(|w| w.dir == dir);
+            let before = self.status.clone();
             self.check_place();
+            changed |= self.status != before;
             if !self.place_waits() && self.status.as_deref() == Some(place_wait_msg()) {
                 self.status = None;
                 changed = true;
@@ -11276,6 +11283,28 @@ mod tests {
             tick_until(&mut app, |a| a.place_asked.is_empty());
             assert_eq!(app.panels[1].cwd, b);
             assert_eq!(asked.lock().unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_choice_made_during_a_load_outlives_it() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, _) = held_checks(&mut app);
+            let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+            let sub = app.panels[1].cwd.join("sub");
+            let load = app.panels[1].begin_reload(u64::MAX, None);
+            app.panels[1].loading = Some(LoadRequest {
+                dir: sub.clone(),
+                ..load
+            });
+            app.go_to_place(b.clone());
+            app.panels[1].loading = None;
+            app.panels[1].cwd = sub; // the load landed first
+            go("bdir");
+            tick_until(&mut app, |a| {
+                !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+            });
+            assert_eq!(app.panels[1].cwd, b);
         }
 
         #[test]
