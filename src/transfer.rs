@@ -1879,6 +1879,11 @@ fn after_rename(_t: &mut LocalDir, _to: &Path, _name: &OsString) -> Option<Strin
 /// keeps from others (no read for others) is made private in the stage: the
 /// paths [`private_paths_cmd`] lists get a DACL with only the current user.
 /// Fails closed: any doubt is an error and nothing is placed.
+///
+/// Known limit: the listing runs after the tar stream, so a file whose
+/// mode was made public in between is missing from it and ends with the
+/// destination folder's rules; an Esc during it is reported as a cancel
+/// (the caller discards the stage).
 #[cfg(windows)]
 fn privatize_received(
     s: &RemoteSession,
@@ -8213,15 +8218,24 @@ mod windows_download_acl_tests {
     /// folder `locked` (with `in.txt`); `private` is what it answers to the
     /// private-paths listing.
     fn host(private: &'static [u8], list_code: i32) -> Arc<FakeCmd> {
-        host_seen(private, list_code, Arc::default())
+        host_with(private, list_code, Arc::default(), None)
     }
 
-    /// [`host`]; while the stream unpacks it notes the stage's DACL and
-    /// whether the stage can be renamed away.
     fn host_seen(
         private: &'static [u8],
         list_code: i32,
         seen: Arc<std::sync::Mutex<(String, bool)>>,
+    ) -> Arc<FakeCmd> {
+        host_with(private, list_code, seen, None)
+    }
+
+    /// [`host`]; while the stream unpacks it notes the stage's DACL and
+    /// whether the stage can be renamed away.
+    fn host_with(
+        private: &'static [u8],
+        list_code: i32,
+        seen: Arc<std::sync::Mutex<(String, bool)>>,
+        esc_on_list: Option<Arc<AtomicBool>>,
     ) -> Arc<FakeCmd> {
         FakeCmd::new(move |a| {
             if a[0] == "pipe" {
@@ -8239,6 +8253,9 @@ mod windows_download_acl_tests {
             }
             let c = remote_cmd(a).unwrap_or_default();
             if c.contains(" && find ./") {
+                if let Some(esc) = &esc_on_list {
+                    esc.store(true, Ordering::SeqCst);
+                }
                 return if list_code == 0 {
                     CmdOutput {
                         code: Some(0),
@@ -8288,6 +8305,10 @@ mod windows_download_acl_tests {
     }
 
     fn download(f: &Arc<FakeCmd>, dest: &Path) -> OpReport {
+        download_with(f, dest, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn download_with(f: &Arc<FakeCmd>, dest: &Path, cancel: Arc<AtomicBool>) -> OpReport {
         let s = TransferSpec {
             kind: JobKind::Copy,
             src: Side::Remote(session(Arc::clone(f))),
@@ -8298,7 +8319,7 @@ mod windows_download_acl_tests {
             trash: Arc::new(FakeTrash::new()),
         };
         let mut c = Ctl {
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             policy: ConflictPolicy::default(),
         };
         run(&s, &mut c)
@@ -8379,6 +8400,62 @@ mod windows_download_acl_tests {
             let (_, _, inh) = acl(&dest.join("d").join(n));
             assert!(!bg(&inh), "{n}: {inh:?}");
         }
+    }
+
+    #[test]
+    fn a_listed_name_the_stage_does_not_have_as_is_an_error_and_touches_nothing() {
+        let (_t, dest) = shared();
+        let stage = LocalDir::create(&dest).unwrap();
+        let foo = stage.path().join("foo");
+        fs::write(&foo, "x").unwrap();
+        let before = test_dacl_sddl(&foo);
+        for listed in [&b"./foo.\0"[..], b"./foo \0", b"./CON\0"] {
+            let f = FakeCmd::new(move |_| CmdOutput {
+                code: Some(0),
+                stdout: listed.to_vec(),
+                stderr: vec![],
+            });
+            let s = session(f);
+            let no = AtomicBool::new(false);
+            let r = privatize_received(&s, Path::new("/srv"), &"foo".into(), &stage, &no);
+            assert!(r.is_err(), "{listed:?}");
+            assert_eq!(test_dacl_sddl(&foo), before, "{listed:?}");
+        }
+    }
+
+    #[test]
+    fn esc_during_the_private_listing_is_a_cancel_and_places_nothing() {
+        let (_t, dest) = shared();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let f = host_with(b"", 0, Arc::default(), Some(flag));
+        let r = download_with(&f, &dest, cancel);
+        assert_eq!(r.outcome, OpOutcome::Cancelled, "{:?}", r.warnings);
+        assert!(!dest.join("d").exists());
+        assert_eq!(stages_in(&dest), 0);
+    }
+
+    #[test]
+    fn private_children_of_a_private_top_folder_keep_their_own_rules() {
+        let (_t, dest) = shared();
+        let sid = current_user_sid().unwrap();
+        let f = host(
+            b"./d\0./d/locked\0./d/secret \xed\x95\x9c\xea\xb8\x80.txt\0",
+            0,
+        );
+        let r = download(&f, &dest);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        let d = dest.join("d");
+        for (n, flag) in [("", "OICI"), ("locked", "OICI"), ("secret 한글.txt", "")] {
+            let (flags, own, inh) = acl(&d.join(n));
+            assert!(flags.contains('P'), "{n}: {flags}");
+            assert_eq!(own, [format!("(A;{flag};FA;;;{sid})")], "{n}");
+            assert!(inh.is_empty(), "{n}: {inh:?}");
+        }
+        let (_, _, inh) = acl(&d.join("locked/in.txt"));
+        assert!(!bg(&inh), "{inh:?}");
+        let (_, _, inh) = acl(&d.join("open.txt"));
+        assert!(!bg(&inh), "{inh:?}");
     }
 
     #[test]

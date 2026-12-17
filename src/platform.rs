@@ -213,6 +213,45 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// `path` as an absolute `\\?\` path whatever its length: Win32 then takes
+/// every name as it is (no trimming of a trailing `.` or space, no device
+/// names like `CON`). `None` for a relative path or one with `.` / `..`.
+/// An already verbatim path is returned as it is.
+#[cfg(windows)]
+pub fn verbatim_form(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return None; // relative
+    };
+    // OsString all the way: a name that is not valid UTF-16 stays as it is
+    let mut out = std::ffi::OsString::new();
+    match prefix.kind() {
+        Prefix::Disk(d) => out.push(format!(r"\\?\{}:", d as char)),
+        Prefix::UNC(server, share) => {
+            out.push(r"\\?\UNC\");
+            out.push(server);
+            out.push(r"\");
+            out.push(share);
+        }
+        Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..) => {
+            return Some(path.to_path_buf());
+        }
+        Prefix::DeviceNS(_) => return None,
+    }
+    for c in comps {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                out.push(r"\");
+                out.push(n);
+            }
+            _ => return None,
+        }
+    }
+    Some(out.into())
+}
+
 /// `path` in `\\?\` form when it is absolute and too long for `MAX_PATH`
 /// (std does this for its own calls, raw Win32 calls must do it themselves).
 #[cfg(windows)]
@@ -1503,13 +1542,13 @@ pub fn private_sddl(sid: &str, dir: bool) -> String {
 /// Raw Win32 pieces of the stage ACLs below.
 #[cfg(windows)]
 mod winsec {
-    use super::{Path, io, long_path};
+    use super::{Path, fs, io, long_path, verbatim_form};
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
@@ -1657,26 +1696,51 @@ mod winsec {
         Ok(dacl)
     }
 
-    /// Replace the DACL of `path` (which also reaches what inherits from
-    /// it); `protected`: stop inheriting from its folder, else inherit.
-    pub fn set_dacl(path: &Path, dacl: *const ACL, protected: bool) -> io::Result<()> {
-        let w = wide(path);
+    /// Open `path` itself for changing its DACL, by the verbatim form of its
+    /// name (taken as it is) and without following a link. The handle is
+    /// what is acted on afterwards, so the name cannot be swapped for a link
+    /// in between. `true`: a folder. A link (reparse point) is an error.
+    pub fn open_for_dacl(path: &Path) -> io::Result<(fs::File, bool)> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            READ_CONTROL, WRITE_DAC,
+        };
+        let verbatim =
+            verbatim_form(path).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let f = fs::OpenOptions::new()
+            .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(verbatim)?;
+        let meta = f.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok((f, meta.is_dir()))
+    }
+
+    /// Replace the DACL of the open `handle` (which also reaches what
+    /// inherits from it); `protected`: stop inheriting from its folder,
+    /// else inherit.
+    pub fn set_dacl(handle: HANDLE, dacl: *const ACL, protected: bool) -> io::Result<()> {
         let info = DACL_SECURITY_INFORMATION
             | if protected {
                 PROTECTED_DACL_SECURITY_INFORMATION
             } else {
                 UNPROTECTED_DACL_SECURITY_INFORMATION
             };
-        // SAFETY: a NUL-terminated path and a valid, initialised ACL.
+        // SAFETY: a valid handle and a valid, initialised ACL.
         let r = unsafe {
-            SetNamedSecurityInfoW(
-                w.as_ptr(),
+            SetSecurityInfo(
+                handle,
                 SE_FILE_OBJECT,
                 info,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 dacl,
-                std::ptr::null_mut(),
+                std::ptr::null(),
             )
         };
         if r != ERROR_SUCCESS {
@@ -1762,12 +1826,10 @@ pub fn open_stage_guard(path: &Path) -> io::Result<DirGuard> {
 /// current user: full access, inherited by what a folder holds.
 #[cfg(windows)]
 pub fn make_private(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let sd = winsec::descriptor(&private_sddl(&winsec::user_sid_string()?, meta.is_dir()))?;
-    winsec::set_dacl(path, winsec::dacl_of(&sd)?, true)
+    use std::os::windows::io::AsRawHandle;
+    let (f, dir) = winsec::open_for_dacl(path)?;
+    let sd = winsec::descriptor(&private_sddl(&winsec::user_sid_string()?, dir))?;
+    winsec::set_dacl(f.as_raw_handle(), winsec::dacl_of(&sd)?, true)
 }
 
 /// Re-inherit the rules of `path`'s folder, down its tree (as if it had
@@ -1776,10 +1838,9 @@ pub fn make_private(path: &Path) -> io::Result<()> {
 /// into a folder keeps the old rules, as explicit and protected ones.)
 #[cfg(windows)]
 pub fn inherit_from_parent(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    winsec::with_empty_acl(|acl| winsec::set_dacl(path, acl, false))?
+    use std::os::windows::io::AsRawHandle;
+    let (f, _) = winsec::open_for_dacl(path)?;
+    winsec::with_empty_acl(|acl| winsec::set_dacl(f.as_raw_handle(), acl, false))?
 }
 
 /// `fs::canonicalize`, but on Windows without the `\\?\` prefix when the
@@ -2632,5 +2693,63 @@ mod windows_stage_acl_tests {
             assert!(make_private(&link).is_err());
             assert!(inherit_from_parent(&link).is_err());
         }
+    }
+
+    #[test]
+    fn names_are_taken_as_they_are_not_trimmed_or_read_as_devices() {
+        let (_t, d) = shared();
+        let foo = d.join("foo");
+        fs::write(&foo, "x").unwrap();
+        let before = test_dacl_sddl(&foo);
+        // a plain path would reach `foo` (or a device) for each of these
+        for odd in ["foo.", "foo ", "foo. .", "CON", "NUL"] {
+            assert!(make_private(&d.join(odd)).is_err(), "{odd:?}");
+            assert!(inherit_from_parent(&d.join(odd)).is_err(), "{odd:?}");
+        }
+        assert_eq!(test_dacl_sddl(&foo), before, "foo was left alone");
+        assert!(make_private(Path::new("foo")).is_err(), "relative");
+        assert!(make_private(&d.join("a").join("..").join("foo")).is_err());
+        make_private(&foo).unwrap();
+        assert_ne!(test_dacl_sddl(&foo), before);
+    }
+
+    fn junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn a_junction_inside_or_at_the_top_is_never_followed() {
+        let (_t, d) = shared();
+        let outside = d.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("f"), "x").unwrap();
+        let item = d.join("item");
+        fs::create_dir(&item).unwrap();
+        let link = item.join("link");
+        assert!(junction(&link, &outside), "mklink /J");
+        let before = (test_dacl_sddl(&outside), test_dacl_sddl(&outside.join("f")));
+        // make the outside folder differ from what `item` would hand out
+        make_private(&outside).unwrap();
+        let before = (before, test_dacl_sddl(&outside));
+        inherit_from_parent(&item).unwrap();
+        assert_eq!(
+            test_dacl_sddl(&outside),
+            before.1,
+            "the target of a link below is not touched"
+        );
+        // a link as the item itself
+        assert!(inherit_from_parent(&link).is_err());
+        assert!(make_private(&link).is_err());
+        assert_eq!(test_dacl_sddl(&outside), before.1);
+        drop(before);
+        fs::remove_dir(&link).unwrap(); // the junction only
+        assert!(outside.join("f").exists());
     }
 }
