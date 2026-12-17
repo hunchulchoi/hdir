@@ -1,16 +1,16 @@
 # hdir 핸드오프
 
-작성: 2026-12-18 · 기준 커밋: `main` 3cb8613 (PR #59 merge) + 이 문서가 든 PR
+작성: 2026-12-18 · 기준 커밋: `main` 00644ce (PR #60 merge) + 이 문서가 든 PR
 
 Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `docs/mvp계획.md`, 전체 설계 `docs/plan.md`, 개발 룰 `CLAUDE.md`.
 
 ## 1. 한눈에 보는 상태
 
-- Plane 이슈 135개 중 Done 126, 진행 1(HDIR-131), Backlog 8 (4절). 남은 것 중 High는 없다.
+- Plane 이슈 136개 중 Done 130, 진행 1(HDIR-131), Backlog 5 (4절). 남은 것 중 High는 없다.
 - M1~M9의 처음 계획한 기능은 끝났고, 이후 M10 Windows(PR #25~#28), M11 한국어·영어(PR #29), 클래식 화면(#31), 즐겨찾기·최근 경로(#33), 디렉터리 트리(#34), Markdown 뷰어(#35)가 더해졌다.
 - 원격 전송은 tar 스트림. ACL·확장 속성은 옮길 수 있으면 옮기고, 못 옮기면 복사는 경고·이동은 원본 유지(PR #30, #39~#43, #48, #51).
 - 열린 PR: #57 (HDIR-131, Windows 세션이 작업). 릴리스·태그·CI(GitHub Actions) 없음: 게이트는 손으로 돌린다.
-- 테스트 (PR #59 기준, lib): macOS 1228, Linux 1229, Windows 879 통과. Windows 서버는 코어가 1개라 확장자 연결 테스트까지 4~6분 걸린다. 실제 ssh 6(`#[ignore]`) 통과. 그 밖에 셸 통합, pwsh, i18n, README 예시, 휴지통 테스트가 `tests/`에 있다.
+- 테스트 (lib): macOS 1233, Linux 1234, Windows 886 통과. Windows 서버는 코어가 1개라 확장자 연결 테스트까지 4~6분 걸린다. 실제 ssh 6(`#[ignore]`) 통과. 그 밖에 셸 통합, pwsh, i18n, README 예시, 휴지통 테스트가 `tests/`에 있다.
 - 최소 Rust 1.88 (`rust-version`, 1.87은 의존성이 거부함을 Docker로 확인).
 
 ## 2. 새 서버 준비
@@ -59,9 +59,7 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 | 이슈 | 내용 | 상태 |
 |---|---|---|
 | HDIR-131 | Windows DACL 변경이 이름이 비슷한 항목에 닿지 않게 함 | PR #57 |
-| HDIR-100 | Windows 휴지통 조회: 폴더 자식 전체 열거 줄이기 | Windows 세션 담당 예정 |
-| HDIR-129 | Windows 다운로드 권한: 안내 문구·속도·테스트 | Windows 세션 담당 예정 |
-| HDIR-85, 121 | Windows 테스트 보강(패키지 업로드·취소, SSH 연결 fake, DACL 상속) | Windows 세션 담당 예정 |
+| HDIR-129 | Windows 다운로드 권한: 안내 문구·속도·테스트 | #57 머지 뒤 Windows 세션 담당 예정 |
 | HDIR-128 | Windows 업로드: 비공개 로컬 항목이 서버에서 기본 권한이 됨 | 정책 결정 필요 |
 | HDIR-132 | Windows: 자모가 분리된(NFD) 이름을 하나만 받으면 실패 | tar.exe를 Rust `tar` 크레이트로 바꿀지 결정 필요 |
 | HDIR-115 | user.* 스캔의 getfattr 경로 실제 테스트 | 서버에 `attr` 패키지 설치 필요 |
@@ -93,6 +91,7 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 - **Windows**: 휴지통·PowerShell 셸 통합·확장자 연결·드라이브·SSH 패널까지 구현됨(HDIR-66~72 완료). ssh 연결 유지가 없어 명령마다 로그인하고, 서버 간 직접 복사는 지원하지 않는다. 제한은 README 참고.
 - **Windows의 tar.exe**: 이름을 시스템 코드 페이지로 다룬다. 업로드할 이름에 그 코드 페이지에 없는 글자가 있으면 거부하고, 한국어 Windows에서는 CP949에 없는 글자가 든 이름을 풀지 못하거나 tar.exe가 죽는다(README에 안내).
 - **Windows 확장자 연결**: cmd.exe는 배치 파일의 인자를 다시 해석한다. `assoc::PS_GUARD`가 특수 문자가 든 이름에서 안전한 인자만 허용한다. 규칙 스크립트를 고치면 `names_that_would_not_stay_names_are_not_run` 테스트에 사례를 더할 것.
+- **Windows 실제 휴지통 테스트**는 `#[ignore]`라 게이트에서 빠진다. `trash.rs`를 바꾸면 Windows에서 `cargo test --test windows_trash -- --ignored`를 돌릴 것(자기가 만든 항목만 지움).
 - **scp (OpenSSH 9+ SFTP 모드)**: 원격 경로는 따옴표 없이 raw, 다운로드 원본의 `* ? [ ] \`는 backslash escape. legacy 모드(-O)는 stage 서버에서 실패 → 미검증. `remote::ScpMode`, `scp_mode_from_version`.
 - **TUI 복귀**: `Terminal::clear()`는 커서 위치를 질의해 느린 터미널에서 실패 → `term::reenter`가 Terminal을 새로 만듦. 다시 `clear()` 쓰지 말 것.
 - **ssh 소켓 경로 길이**: macOS 캐시 경로가 길면 `/tmp/hdir-<uid>/` 사용 (소유자·0700·symlink 아님 검증).
@@ -105,5 +104,5 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 
 ## 7. 링크
 
-- GitHub: https://github.com/hunchulchoi/hdir (PR #1~#59 merge, #57 제외)
+- GitHub: https://github.com/hunchulchoi/hdir (PR #1~#60 merge, #57 제외)
 - Plane: https://plane.devfor.link/zodiac/projects/2574e50f-48e1-473e-9f73-4823cd87aee0/ (모듈 M1~M11, 페이지 "hdir MVP 구현 계획")
