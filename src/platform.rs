@@ -221,8 +221,11 @@ pub fn long_path(path: &Path) -> std::path::PathBuf {
     if path.as_os_str().len() < SHORT {
         return path.to_path_buf();
     }
-    // relative, device paths, `.`/`..`: the original is kept
-    verbatim_form(path).unwrap_or_else(|| path.to_path_buf())
+    // relative, device paths, `..`: the original is kept. A `.` part is
+    // dropped first (lexically, as `components` does).
+    verbatim_form(path)
+        .or_else(|| verbatim_form(&path.components().collect::<std::path::PathBuf>()))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// `path` always in `\\?\` form, whatever its length, so that Win32 reads
@@ -1533,7 +1536,9 @@ pub fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
 pub use private_win::test_lets_everyone_in;
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
-pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
+pub use private_win::{
+    ItemId, PrivateDir, emptied_rules, inherit_from_folder, is_emptied_rules, make_private,
+};
 
 #[cfg(windows)]
 mod private_win {
@@ -1690,6 +1695,17 @@ mod private_win {
             from_cwd = std::env::current_dir()?.join(path);
             &from_cwd
         };
+        // `foo:stream` would open `foo` itself (or its stream)
+        let colon = |n: &std::ffi::OsStr| n.encode_wide().any(|c| c == u16::from(b':'));
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(n) if colon(n)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a name with : is not an item",
+            ));
+        }
         let path = verbatim_form(path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1884,6 +1900,28 @@ mod private_win {
         })
     }
 
+    /// What [`inherit_from_folder`] reports when the item's rules were
+    /// emptied but could not be made private after all: nobody can open it
+    /// now, which is not the same as rules that were merely not applied.
+    #[derive(Debug)]
+    struct EmptiedRules(io::Error);
+
+    impl std::fmt::Display for EmptiedRules {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "the rules were emptied and not set again: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for EmptiedRules {}
+
+    pub fn emptied_rules(e: io::Error) -> io::Error {
+        io::Error::other(EmptiedRules(e))
+    }
+
+    pub fn is_emptied_rules(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|x| x.is::<EmptiedRules>())
+    }
+
     /// Shut other users out of the file or folder at `path` ([`private_sd`])
     /// and what is in it. A link is refused.
     pub fn make_private(path: &Path) -> io::Result<()> {
@@ -1932,7 +1970,7 @@ mod private_win {
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && !lets_someone_in(&f, m.is_dir())?
         {
-            make_private_open(&f)?;
+            make_private_open(&f).map_err(emptied_rules)?;
         }
         Ok(())
     }
@@ -2073,60 +2111,64 @@ mod private_win {
 }
 
 #[cfg(all(test, windows))]
+/// The DACL of `p` in SDDL (SIDs, not names), read by the verbatim name.
+pub fn test_sddl(p: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let wide: Vec<u16> = long_path(p).as_os_str().encode_wide().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid wide string and out pointers; freed below.
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(r, 0, "GetNamedSecurityInfoW {r}");
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `sd` came from the call above; `text` is freed below.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut len,
+        )
+    };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    // SAFETY: `text` holds `len` UTF-16 units including the NUL.
+    let out = String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text, len.saturating_sub(1) as usize)
+    });
+    // SAFETY: both were allocated by the calls above.
+    unsafe {
+        LocalFree(text.cast());
+        LocalFree(sd);
+    }
+    out
+}
+
+#[cfg(all(test, windows))]
 mod dacl_name_tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    /// The DACL of `p` in SDDL (SIDs, not names), read by the verbatim name.
-    fn sddl(p: &Path) -> String {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-            SDDL_REVISION_1, SE_FILE_OBJECT,
-        };
-        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-        let wide: Vec<u16> = long_path(p).as_os_str().encode_wide().chain([0]).collect();
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: valid wide string and out pointers; freed below.
-        let r = unsafe {
-            GetNamedSecurityInfoW(
-                wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        assert_eq!(r, 0, "GetNamedSecurityInfoW {r}");
-        let mut text: *mut u16 = std::ptr::null_mut();
-        let mut len = 0u32;
-        // SAFETY: `sd` came from the call above; `text` is freed below.
-        let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                &mut len,
-            )
-        };
-        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
-        // SAFETY: `text` holds `len` UTF-16 units including the NUL.
-        let out = String::from_utf16_lossy(unsafe {
-            std::slice::from_raw_parts(text, len.saturating_sub(1) as usize)
-        });
-        // SAFETY: both were allocated by the calls above.
-        unsafe {
-            LocalFree(text.cast());
-            LocalFree(sd);
-        }
-        out
-    }
+    use super::test_sddl as sddl;
 
     /// Names that Win32 would read as another item (`foo.` as `foo`) or as a
     /// device must not reach the item `foo`: the open fails instead.
@@ -2148,6 +2190,54 @@ mod dacl_name_tests {
         assert_ne!(sddl(&foo), before);
     }
 
+    /// `foo:stream` would reach into `foo` itself.
+    #[test]
+    fn a_stream_name_never_acts_on_the_file_it_belongs_to() {
+        let t = tempfile::tempdir().unwrap();
+        let foo = t.path().join("foo");
+        fs::write(&foo, "x").unwrap();
+        let id = ItemId::of_path(&foo).unwrap();
+        let before = sddl(&foo);
+        for bad in ["foo:stream", "foo::$DATA", "foo:s:t"] {
+            let p = t.path().join(bad);
+            let e = make_private(&p).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(inherit_from_folder(&p, id).is_err(), "{bad:?}");
+            assert!(ItemId::of_path(&p).is_err(), "{bad:?}");
+            assert_eq!(sddl(&foo), before, "{bad:?} changed foo");
+        }
+    }
+
+    /// A path without a drive is the current folder's; `.`/`..` are refused.
+    #[test]
+    fn open_for_dacl_takes_relative_paths_from_the_current_folder() {
+        assert!(ItemId::of_path(Path::new("Cargo.toml")).is_ok());
+        for bad in [r".\Cargo.toml", r"..\Cargo.toml", "", r"C:\.", "C:/a/./b"] {
+            let e = ItemId::of_path(Path::new(bad)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    /// Over 240 characters a `.` part is dropped before the verbatim form; a
+    /// `..` keeps the path as it is.
+    #[test]
+    fn long_paths_lose_dot_parts_but_keep_dotdot_ones() {
+        let x = "x".repeat(250);
+        let got = long_path(Path::new(&format!(r"C:\{x}\.\f")));
+        assert_eq!(got, Path::new(&format!(r"\\?\C:\{x}\f")));
+        let got = long_path(Path::new(&format!(r"C:\{x}\.")));
+        assert_eq!(got, Path::new(&format!(r"\\?\C:\{x}")));
+        let dd = format!(r"C:\{x}\..\f");
+        assert_eq!(long_path(Path::new(&dd)), Path::new(&dd));
+    }
+
+    #[test]
+    fn a_failed_empty_rules_step_can_be_told_from_other_errors() {
+        let e = emptied_rules(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(is_emptied_rules(&e), "{e}");
+        assert!(!is_emptied_rules(&io::Error::from(io::ErrorKind::NotFound)));
+    }
+
     #[test]
     fn verbatim_form_is_absolute_and_never_rewrites() {
         let v = |s: &str| verbatim_form(Path::new(s));
@@ -2164,7 +2254,18 @@ mod dacl_name_tests {
             v(r"\\?\UNC\srv\share\x"),
             Some(PathBuf::from(r"\\?\UNC\srv\share\x"))
         );
+        // slashes are read as separators; a bare share has a root folder
+        assert_eq!(v("C:/a/foo."), Some(PathBuf::from(r"\\?\C:\a\foo.")));
+        assert_eq!(
+            v(r"\\srv\share"),
+            Some(PathBuf::from(r#"\\?\UNC\srv\share\"#))
+        );
+        assert_eq!(v(r"\\?\C:\a\..."), Some(PathBuf::from(r"\\?\C:\a\...")));
         for none in [
+            "C:/a/./b",
+            r"\x",
+            r"C:\.",
+            r"\\srv\share\.",
             "rel\\x",
             "foo",
             r"C:rel",

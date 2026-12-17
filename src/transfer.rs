@@ -1798,13 +1798,26 @@ fn rename_and_share(
         Ok(id) => inherit_from_folder(to, id),
         Err(e) => Err(e),
     };
-    let w = shared.err().map(|e| {
+    let w = shared.err().map(|e| share_warning(&e));
+    (Ok(()), w)
+}
+
+/// What to tell when the destination folder's rules could not be given to a
+/// placed item. If its rules were emptied and not set again, nobody can open
+/// it: that is not the same as one only this user may use.
+#[cfg(windows)]
+fn share_warning(e: &std::io::Error) -> String {
+    if crate::platform::is_emptied_rules(e) {
+        crate::tr!(
+            "권한이 비어 아무도 열 수 없음 - 속성에서 권한을 다시 지정하세요 ({e})",
+            "Nobody can open it: its permissions are empty. Set them again in Properties ({e})"
+        )
+    } else {
         crate::tr!(
             "대상 폴더의 권한을 적용하지 못해 현재 사용자만 쓸 수 있음 ({e})",
             "Only you can use it: the destination folder's permissions could not be applied ({e})"
         )
-    });
-    (Ok(()), w)
+    }
 }
 
 /// Put the staged item onto `dest_dir/name`; see [`place_cmd`] for what
@@ -2179,6 +2192,28 @@ fn private_entries(
     parse_private(&out.stdout, name)
 }
 
+/// Whether a folder above `rel` (relative to `root`) is a link or junction, or
+/// cannot be looked at: opening `root/rel` would then reach outside `root`
+/// (or something else than what the listing meant).
+#[cfg(windows)]
+fn behind_link(root: &Path, rel: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+    let mut cur = root.to_path_buf();
+    let mut parts = rel.components().peekable();
+    while let Some(c) = parts.next() {
+        if parts.peek().is_none() {
+            return false; // the entry itself: a link is refused on opening
+        }
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_attributes() & REPARSE_POINT == 0 => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Windows has no mode bits: give the received item the meaning of those it had
 /// on the server. `private`: what other users could not read there; it is
 /// made private here, with all that is in it. If that cannot be told (`None`)
@@ -2211,7 +2246,7 @@ fn keep_private(
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::i18n::t("취소됨", "Cancelled").to_string());
         }
-        all = all && make_private(&stage.path().join(p)).is_ok();
+        all = all && !behind_link(stage.path(), p) && make_private(&stage.path().join(p)).is_ok();
     }
     if all {
         return Ok(None);
@@ -8179,21 +8214,35 @@ mod windows_place_tests {
         assert!(!p.exists(), "removed on drop");
     }
 
+    /// A directory link at `link` to `target`: a symlink where the account
+    /// may make one, else a junction (which needs no right).
+    fn link_dir(target: &Path, link: &Path) {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => {}
+            // ERROR_PRIVILEGE_NOT_HELD: no symlink right on this account
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                let o = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{o:?}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
     #[test]
     fn placed_items_follow_their_folder_except_private_ones() {
         let t = tempfile::tempdir().unwrap();
         let d = shared(t.path());
-        let outside = t.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("mine"), "x").unwrap();
-        assert!(!everyone(&outside.join("mine")));
         let st = local_stage(&d).unwrap();
         let top = st.path().join("top");
         fs::create_dir_all(top.join("shut")).unwrap();
         for f in ["pub", "key", "shut\\in"] {
             fs::write(top.join(f), "x").unwrap();
         }
-        let linked = std::os::windows::fs::symlink_dir(&outside, top.join("ln")).is_ok();
         for p in ["key", "shut"] {
             crate::platform::make_private(&top.join(p)).unwrap();
         }
@@ -8210,22 +8259,59 @@ mod windows_place_tests {
         ] {
             assert_eq!(everyone(&d.join("top").join(p)), open, "{p:?}");
         }
-        // without the symlink right (Windows Home without developer mode)
-        // there is no link to test
-        if !linked {
-            eprintln!("skipped the link part: this account cannot make links");
-            return;
-        }
+    }
+
+    /// What a link in the received item points to is left alone, as is a link
+    /// that is the item itself.
+    #[test]
+    fn links_in_placed_items_leave_their_targets_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let d = shared(t.path());
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("mine"), "x").unwrap();
+        assert!(!everyone(&outside.join("mine")));
+        let st = local_stage(&d).unwrap();
+        let top = st.path().join("top");
+        fs::create_dir(&top).unwrap();
+        link_dir(&outside, &top.join("ln"));
+        assert!(matches!(
+            place(Stage::Local(st, d.clone()), &"top".into(), false, None),
+            Ok(Placed::Done(None))
+        ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
         // a link as the item itself: what it points to is left alone
         let st = local_stage(&d).unwrap();
-        std::os::windows::fs::symlink_dir(&outside, st.path().join("ln")).unwrap();
+        link_dir(&outside, &st.path().join("ln"));
         assert!(crate::platform::make_private(&st.path().join("ln")).is_err());
         assert!(matches!(
             place(Stage::Local(st, d.clone()), &"ln".into(), false, None),
             Ok(Placed::Done(None))
         ));
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
+    }
+
+    /// A listing that goes through a link in the received item (`item/ln/x`,
+    /// `ln` pointing out of the stage) must not change what is outside: the
+    /// entry cannot be applied, so the whole item is made private.
+    #[test]
+    fn a_listed_entry_behind_a_link_is_never_followed() {
+        let no = AtomicBool::new(false);
+        let t = tempfile::tempdir().unwrap();
+        let d = shared(t.path());
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("x"), "x").unwrap();
+        let before = crate::platform::test_sddl(&outside.join("x"));
+        let st = local_stage(&d).unwrap();
+        let item = st.path().join("item");
+        fs::create_dir(&item).unwrap();
+        link_dir(&outside, &item.join("ln"));
+        let listed = Some(vec![PathBuf::from("item").join("ln").join("x")]);
+        let w = keep_private(listed, &"item".into(), &st, &no).unwrap();
+        assert!(w.is_some(), "not applied, so said: {w:?}");
+        assert_eq!(crate::platform::test_sddl(&outside.join("x")), before);
+        assert!(!everyone(&item), "the whole item is private");
     }
 
     /// A folder with rules for itself only (or only for subfolders) hands
@@ -8325,6 +8411,21 @@ mod windows_place_tests {
         let w = keep_private(listed, &"item".into(), &st, &no).unwrap();
         assert!(w.is_some(), "the entry could not be applied: {w:?}");
         assert!(!everyone(&item), "the whole item is private");
+    }
+
+    #[test]
+    fn an_item_left_with_empty_rules_is_not_reported_as_only_yours() {
+        let plain = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let emptied = crate::platform::emptied_rules(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        let (a, b) = (share_warning(&plain), share_warning(&emptied));
+        assert_ne!(a, b);
+        assert!(
+            a.contains("current user") || a.contains("현재 사용자"),
+            "{a}"
+        );
+        assert!(b.contains("empty") || b.contains("비어"), "{b}");
     }
 
     #[test]
