@@ -667,13 +667,22 @@ fn copy_dir(
                 Some(d) => d.copy_xattrs_to(dest),
                 None => crate::platform::copy_xattrs_path(src, dest),
             };
-            // last, after the children: restrictive rules could block them
+            let mode = kept_permissions(meta, meta_copy.acl_lost);
+            let finish = || {
+                set_dir_modified(dest, meta.modified()?)?;
+                fs::set_permissions(dest, mode.clone())
+            };
+            let first = finish();
+            // Windows: after the children and the times, which restrictive
+            // rules could block; but always, as they may keep others out
             if let Err(e) = crate::platform::copy_dacl(src, dest) {
                 meta_copy.lost.push("DACL".into());
                 meta_copy.err.get_or_insert(e);
             }
-            set_dir_modified(dest, meta.modified()?)?;
-            fs::set_permissions(dest, kept_permissions(meta, meta_copy.acl_lost))?;
+            // or it was the new folder's rules that blocked the times
+            if first.is_err() {
+                finish()?;
+            }
         }
         Ok(Step::Done)
     };
@@ -1801,6 +1810,59 @@ mod tests {
             assert!(src.join("f").exists(), "source kept");
             assert_eq!(r.partial, usize::from(moving), "{r:?}");
         }
+    }
+
+    /// Windows: a folder whose rules do not let its owner change its times
+    /// still gets its own time and rules on the copy.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_refuses_attribute_changes_is_copied_whole() {
+        let t = tempdir().unwrap();
+        let (src, dst) = (t.path().join("d"), t.path().join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("f"), "x").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        crate::platform::set_dir_modified(&src, old).unwrap();
+        let icacls = |p: &Path, args: &[&str]| {
+            let o = std::process::Command::new("icacls")
+                .arg(p)
+                .args(args)
+                .output();
+            assert!(o.as_ref().unwrap().status.success(), "{o:?}");
+        };
+        let me = std::env::var("USERNAME").unwrap();
+        // read, delete and nothing else
+        let rule = format!("{me}:(OI)(CI)(RX,D,DC)");
+        icacls(&src, &["/inheritance:r", "/grant:r", &rule]);
+        let r = copy_items(std::slice::from_ref(&src), &dst, &mut ctl());
+        let copy = dst.join("d");
+        let time = fs::metadata(&copy).and_then(|m| m.modified());
+        for p in [&src, &copy] {
+            if p.exists() {
+                icacls(p, &["/reset"]);
+            }
+        }
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // An elevated process may change the times whatever the rules say:
+        // this fails without the fix only for an ordinary one.
+        assert_eq!(time.unwrap(), old);
+
+        // the other way round: the new parent's rules refuse it
+        let (open, strict) = (t.path().join("open"), t.path().join("strict"));
+        fs::create_dir(&open).unwrap();
+        fs::create_dir(&strict).unwrap();
+        crate::platform::set_dir_modified(&open, old).unwrap();
+        let full = format!("{me}:(OI)(CI)(F)");
+        icacls(&open, &["/inheritance:r", "/grant:r", &full]);
+        let rule = format!("{me}:(OI)(CI)(RX,WD,AD,D,DC)");
+        icacls(&strict, &["/inheritance:r", "/grant:r", &rule]);
+        let r = copy_items(&[open], &strict, &mut ctl());
+        let time = fs::metadata(strict.join("open")).and_then(|m| m.modified());
+        icacls(&strict, &["/reset"]);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        assert_eq!(time.unwrap(), old);
     }
 
     /// Windows: access rules that cannot follow keep a source moved across

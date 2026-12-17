@@ -121,6 +121,10 @@ search = "/"
 # {} = 파일 경로, {dir} = 폴더, {name} = 확장자를 뺀 이름.
 # 자리표시자를 하나도 안 쓰면 경로가 끝에 붙는다.
 # Windows에서는 PowerShell 스크립트로 실행된다(파일 이름은 코드로 해석되지 않음).
+# Windows에서 % {{ }}, & {{ }}, 함수 안에서는 자리표시자가 비어 있다. 밖에서 변수에 담아 쓴다:
+#   cmd = '$d = {dir}; Get-ChildItem -LiteralPath {dir} -Name | % {{ "$d\$_" }}'
+# 이름의 &, ^, %가 배치 파일(.cmd, .bat)이나 cmd에서 명령이 될 수 있거나, [ ]가 든 이름에 >로 쓰면 실행하지 않는다.
+# 단, 이름을 다른 해석기에 코드로 넘기는 규칙(iex, powershell -Command, forfiles, {name} | cmd 등)은 보호하지 못한다.
 [[assoc]]
 ext = ["md", "txt"]
 cmd = "less {}"

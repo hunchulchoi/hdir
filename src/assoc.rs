@@ -1,7 +1,7 @@
 //! Extension associations: rule matching and shell-safe command templates.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -258,15 +258,80 @@ pub enum RunMode {
     Foreground,
 }
 
-/// Argv for running an association. unix: `[shell, "-c", script, "hdir",
+/// A command to run. On Windows it may need a script file, which is written
+/// only by [`Plan::prepare`]: that is IO, so not for the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    argv: Vec<OsString>,
+    /// Text of a `.ps1`, and where in `argv` its path goes.
+    script: Option<(usize, String)>,
+}
+
+impl From<Vec<OsString>> for Plan {
+    fn from(argv: Vec<OsString>) -> Self {
+        Self { argv, script: None }
+    }
+}
+
+impl Plan {
+    #[cfg(test)]
+    fn into_argv(self) -> Result<Vec<OsString>, String> {
+        self.prepare().map(|(argv, _)| argv)
+    }
+
+    /// The argv, and the temporary script written for it, if any. The script
+    /// deletes itself when it runs; a program that did not start or a script
+    /// with a syntax error leaves it, so [`remove_script`] it at the end.
+    pub fn prepare(self) -> Result<(Vec<OsString>, Option<PathBuf>), String> {
+        use std::io::Write;
+        let mut argv = self.argv;
+        let Some((at, text)) = self.script else {
+            return Ok((argv, None));
+        };
+        let mut f = tempfile::Builder::new()
+            .prefix("hdir-assoc-")
+            .suffix(".ps1")
+            .tempfile()
+            .map_err(|e| {
+                crate::tr!(
+                    "임시 스크립트를 만들 수 없음: {e}",
+                    "Could not create temporary script: {e}"
+                )
+            })?;
+        f.write_all(text.as_bytes()).map_err(|e| {
+            crate::tr!(
+                "임시 스크립트를 쓸 수 없음: {e}",
+                "Could not write temporary script: {e}"
+            )
+        })?;
+        let (_, path) = f.keep().map_err(|e| {
+            crate::tr!(
+                "임시 스크립트를 둘 수 없음: {e}",
+                "Could not keep temporary script: {e}"
+            )
+        })?;
+        argv.insert(at, path.clone().into_os_string());
+        Ok((argv, Some(path)))
+    }
+}
+
+/// Remove what [`Plan::prepare`] wrote, if it is still there.
+pub fn remove_script(script: Option<PathBuf>) {
+    if let Some(p) = script {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Command for running an association. unix: `[shell, "-c", script, "hdir",
 /// path, dir, name]` - the path reaches the script only as `$1`/`$2`/`$3`,
-/// never as script text. Windows: not supported yet.
+/// never as script text. Windows: a PowerShell script that gets them as
+/// `$args[0..3]`.
 pub fn plan_run(
     rule: &AssocRule,
     path: &Path,
     cwd: &Path,
     shell: &str,
-) -> Result<(Vec<OsString>, RunMode), String> {
+) -> Result<(Plan, RunMode), String> {
     let mode = if rule.wait {
         RunMode::Wait
     } else if rule.background {
@@ -282,7 +347,8 @@ pub fn plan_run(
 /// parsed as code). A placeholder inside `"..."` becomes `$($args[n])`; a
 /// bare word holding one becomes a single double-quoted string (PowerShell
 /// would otherwise split `{dir}\{name}` into two arguments), with `` ` ``,
-/// `"` and `$` of the word escaped. Placeholders inside `'...'` or in a
+/// `"` and `$` of the word escaped. Operators and redirections outside quotes
+/// end a word. Placeholders inside `'...'` or in a
 /// word that also has quotes cannot be expressed and are refused. `{{`/`}}`
 /// are literal braces; without any placeholder ` "$($args[0])"` is appended.
 pub fn render_ps(template: &str) -> Result<String, String> {
@@ -314,6 +380,19 @@ pub fn render_ps(template: &str) -> Result<String, String> {
         PH.iter()
             .find_map(|(p, n)| s.strip_prefix(p).map(|r| (r.len(), *n)))
     };
+    // PowerShell takes `>` as a redirection at the start of a word (maybe after
+    // a stream number) and after a quoted string, which a placeholder
+    // becomes; in the middle of a bare word (`a->b`) it is text
+    let redirects_after = |piece: &str| {
+        let stream = matches!(piece, "" | "1" | "2" | "3" | "4" | "5" | "6" | "*");
+        let quoted = piece.len() > 1
+            && ['"', '\'']
+                .iter()
+                .any(|&q| piece.starts_with(q) && piece.ends_with(q));
+        // the end of a script block, a variable
+        let token = piece.ends_with("}}") || piece.starts_with('$');
+        stream || quoted || token || PH.iter().any(|(p, _)| piece.ends_with(p))
+    };
     let mut out = String::new();
     let mut used = false;
     let mut rest = template;
@@ -323,7 +402,14 @@ pub fn render_ps(template: &str) -> Result<String, String> {
             rest = &rest[c.len_utf8()..];
             continue;
         }
-        // one word: up to the next whitespace outside quotes
+        // one piece: up to the next whitespace or operator outside quotes.
+        // Operators stay bare: `{};` is the path, then a separator, and in
+        // `{}>{dir}\\o 2>{dir}\\e` only the paths are quoted
+        if OPS.contains(&c) || c == '>' {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
         let mut end = 0;
         let mut q: Option<char> = None;
         for (i, ch) in rest.char_indices() {
@@ -331,61 +417,39 @@ pub fn render_ps(template: &str) -> Result<String, String> {
                 Some(open) if ch == open => q = None,
                 Some(_) => {}
                 None if ch == '"' || ch == '\'' => q = Some(ch),
-                None if ch.is_whitespace() => break,
+                None if ch.is_whitespace() || OPS.contains(&ch) => break,
+                None if ch == '>' && redirects_after(&rest[..i]) => break,
                 None => {}
             }
             end = i + ch.len_utf8();
         }
         let word = &rest[..end];
         rest = &rest[end..];
-        // operators around the word stay outside any quoting: `{};` is the
-        // path, then a statement separator
-        let core = word.trim_matches(|ch: char| OPS.contains(&ch));
-        let lead =
-            &word[..word.len() - word.trim_start_matches(|ch: char| OPS.contains(&ch)).len()];
-        let tail = &word[lead.len() + core.len()..];
-        out.push_str(lead);
-        let word = core;
-        let has_quotes = word.contains(['"', '\'']);
         if !has_placeholder(word) {
             out.push_str(&word.replace("{{", "{").replace("}}", "}"));
-            out.push_str(tail);
             continue;
         }
         used = true;
-        if !has_quotes {
-            // a bare word: each run between operators (`{}|more`) holding a
-            // placeholder becomes one "..." string; the operators stay bare
-            for piece in word.split_inclusive(|ch: char| OPS.contains(&ch)) {
-                let (text, op) = match piece.char_indices().last() {
-                    Some((i, ch)) if OPS.contains(&ch) => (&piece[..i], &piece[i..]),
-                    _ => (piece, ""),
-                };
-                if has_placeholder(text) {
-                    out.push('"');
-                    let mut w = text;
-                    while let Some(ch) = w.chars().next() {
-                        if let Some((left, n)) = placeholder(w) {
-                            out.push_str(&format!("$($args[{n}])"));
-                            w = &w[w.len() - left..];
-                        } else if w.starts_with("{{") || w.starts_with("}}") {
-                            out.push(ch);
-                            w = &w[2..];
-                        } else {
-                            if matches!(ch, '`' | '"' | '$') {
-                                out.push('`');
-                            }
-                            out.push(ch);
-                            w = &w[ch.len_utf8()..];
-                        }
-                    }
-                    out.push('"');
+        if !word.contains(['"', '\'']) {
+            // a bare word becomes one "..." string
+            out.push('"');
+            let mut w = word;
+            while let Some(ch) = w.chars().next() {
+                if let Some((left, n)) = placeholder(w) {
+                    out.push_str(&format!("$($args[{n}])"));
+                    w = &w[w.len() - left..];
+                } else if w.starts_with("{{") || w.starts_with("}}") {
+                    out.push(ch);
+                    w = &w[2..];
                 } else {
-                    out.push_str(&text.replace("{{", "{").replace("}}", "}"));
+                    if matches!(ch, '`' | '"' | '$') {
+                        out.push('`');
+                    }
+                    out.push(ch);
+                    w = &w[ch.len_utf8()..];
                 }
-                out.push_str(op);
             }
-            out.push_str(tail);
+            out.push('"');
             continue;
         }
         // quoted parts: only double quotes may hold a placeholder, and only
@@ -410,7 +474,6 @@ pub fn render_ps(template: &str) -> Result<String, String> {
             }
         }
         out.push('"');
-        out.push_str(tail);
     }
     if !used {
         out.push_str(" \"$($args[0])\"");
@@ -418,13 +481,157 @@ pub fn render_ps(template: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Exit codes of [`PS_GUARD`].
+pub const GUARD_BATCH: i32 = 18501;
+pub const GUARD_REDIRECT: i32 = 18502;
+pub const GUARD_UNKNOWN: i32 = 18503;
+
+/// What a [`PS_GUARD`] exit code means, for the user.
+pub fn guard_msg(code: i32) -> Option<&'static str> {
+    match code {
+        GUARD_BATCH => Some(crate::i18n::t(
+            "실행하지 않음: 이름의 &, ^, %가 배치 파일(.cmd, .bat)이나 cmd에서 명령이 될 수 있음",
+            "Not run: the &, ^ or % in the name could become a command in a batch file (.cmd, .bat) or cmd",
+        )),
+        GUARD_REDIRECT => Some(crate::i18n::t(
+            "실행하지 않음: 이름에 [ ]가 있으면 >가 다른 파일에 쓸 수 있음. Set-Content -LiteralPath를 쓰세요",
+            "Not run: with [ ] in the name, > could write to another file. Use Set-Content -LiteralPath",
+        )),
+        GUARD_UNKNOWN => Some(crate::i18n::t(
+            "실행하지 않음: 이름에 &, ^, %가 있는데 규칙의 프로그램이 배치 파일인지 확인할 수 없음",
+            "Not run: the name has &, ^ or % and it is unclear whether the rule's program is a batch file",
+        )),
+        _ => None,
+    }
+}
+
+/// Start of the rule script for [`needs_guard`] names: stops where a file
+/// name would not stay a name.
+/// - cmd.exe parses what it and batch files are given again, so `a&md,x&.txt`
+///   would run `md x`. Only arguments with spaces are quoted, and only in a
+///   direct call (not by `Start-Process`, nor for `cmd /c`).
+/// - `>` takes its target as a wildcard: `r[1].log` would write `r1.log`.
+///
+/// Batch files and cmd get only what is known to be safe: constants and the
+/// strings [`render_ps`] makes, outside nested blocks (which have their own
+/// `$args`), judged by the text they become. Anything else is not run. Rules
+/// that hand a name to another interpreter as code (`iex`,
+/// `powershell -Command`) are theirs to get right.
+///
+/// It looks from `Statements[2]` on, its own last line; the rule follows. The
+/// script starts with the line that deletes it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PS_GUARD: &str = r#"
+$hdirStop = & {
+  param([string[]]$given, $ast)
+  $ErrorActionPreference = 'Stop'
+  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}$]+)\}'
+  # what an argument becomes; nothing if that is not known
+  function Text($e) {
+    if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {
+      if (-not $e.Argument) { return $e.Extent.Text }
+      if ($e.Argument -is [System.Management.Automation.Language.ConstantExpressionAst]) { return $e.ParameterName + $e.Argument.Value }
+      return
+    }
+    if ($e -is [System.Management.Automation.Language.ConstantExpressionAst]) { return [string]$e.Value }
+    if ($e -isnot [System.Management.Automation.Language.ExpandableStringExpressionAst] -or $changed) { return }
+    # an escaped `$env:X is only text
+    if ([regex]::Matches($e.Value, $var).Count -ne $e.NestedExpressions.Count) { return }
+    foreach ($x in $e.NestedExpressions) { if ($x.Extent.Text -notmatch "^($var)$") { return } }
+    for ($up = $e.Parent; $up; $up = $up.Parent) {
+      if ($up -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+        $up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return }
+    }
+    [regex]::Replace($e.Value, $var, [System.Text.RegularExpressions.MatchEvaluator]{
+      param($m)
+      if ($m.Groups[1].Success) { $given[[int]$m.Groups[1].Value] }
+      else { [Environment]::GetEnvironmentVariable($m.Groups[2].Value + $m.Groups[3].Value) }
+    })
+  }
+  function Kind($e) {
+    $name = Text $e
+    if (-not $name -or $renamed -or $e.Extent.Text -match '\$args') { return 'unknown' }
+    foreach ($f in $own) { if ($f.Name -eq $name -and $f.Extent.EndOffset -le $e.Extent.StartOffset) { return 'ok' } }
+    $c = Get-Command -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c.ResolvedCommand) { $c = $c.ResolvedCommand }
+    if (-not $c) { return 'unknown' }
+    if ($c.Name -eq 'Start-Process') { return 'start' }
+    if ($c.CommandType -ne 'Application') { return 'ok' }
+    if ($c.Source -match '\\cmd\.exe$') { return 'cmd' }
+    if ($c.Source -match '\.(cmd|bat)$') { return 'batch' }
+    'ok'
+  }
+  try {
+    $rule = $ast.EndBlock.Statements[2].Extent.StartOffset
+    $all = @($ast.FindAll({ $args[0].Extent.StartOffset -ge $rule }, $true))
+    $code = $ast.Extent.Text.Substring($rule - $ast.Extent.StartOffset)
+    $own = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] })
+    $set = @($all | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] } | ForEach-Object { $_.Left.Extent.Text })
+    $set += @($all | Where-Object { $_ -is [System.Management.Automation.Language.ForEachStatementAst] } | ForEach-Object { $_.Variable.Extent.Text })
+    $changed = ($set -match 'args|env:') -or $code -match '(?<![${])\benv:|Environment::|SetEnvironmentVariable'
+    $renamed = ($set -match 'env:path|alias:|function:') -or $code -match '(?<![${])\benv:|Environment::|alias:|function:|\b(Set-Alias|New-Alias|sal|nal|SetEnvironmentVariable)\b'
+    # a single % expands to nothing
+    $hot = $given -match '[&^]|%.*%' -or ("$given".Contains('%') -and $code.Contains('%'))
+    $wild = "$given$PWD" -match '[\[\]]'
+    foreach ($n in $all) {
+      if ($n -is [System.Management.Automation.Language.FileRedirectionAst]) {
+        if (-not $wild -or $n.Location.Extent.Text -eq '$null') { continue }
+        $to = Text $n.Location
+        if (-not $to) { return 18502 }
+        if (-not [IO.Path]::IsPathRooted($to)) { $to = "$PWD\$($given[1])\$to" }
+        if ($to -match '[\[\]]') { return 18502 }
+        continue
+      }
+      if (-not $hot) { continue }
+      if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+        if ("$($n.Member)" -match '^(Start|Run|Exec|ShellExecute)$') { return 18503 }
+        continue
+      }
+      if ($n -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+      $first = $n.CommandElements[0]
+      if ($first -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
+      $kind = Kind $first
+      if ($kind -eq 'start') {
+        $b = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($n, $true).BoundParameters
+        $f = $b['FilePath'].Value
+        if (-not $f) { return 18503 }
+        if ($f.Extent.Text -match '\$args' -and -not $b.ContainsKey('ArgumentList')) { continue }
+        $kind = Kind $f
+        if ($kind -eq 'batch' -or $kind -eq 'start') { $kind = 'cmd' }
+      }
+      if ($kind -eq 'ok') { continue }
+      # cmd, a batch file or unknown: constants are the rule's own
+      $texts = @(); $named = @()
+      foreach ($e in @($n.CommandElements | Select-Object -Skip 1)) {
+        $text = Text $e
+        if ($null -eq $text) { return 18503 }
+        $texts += $text
+        if ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $e.Extent.Text -match '\$args') { $named += $text }
+      }
+      if ($changed) { return 18503 }
+      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd|%=') { return 18501 }
+      $odd = @($named -match '[&^]')
+      if ($odd -and ($kind -ne 'batch' -or ($odd -notmatch '\s') -or "$texts".Contains('"'))) {
+        if ($kind -eq 'unknown') { return 18503 }
+        return 18501
+      }
+      if ("$named".Contains('%') -and ("$texts" -replace '[^%]').Length -gt 1) { return 18501 }
+    }
+    0
+  } catch { 18503 }
+} $args $MyInvocation.MyCommand.ScriptBlock.Ast
+if ($hdirStop) { exit $hdirStop }
+"#;
+
+/// Whether a path has characters [`PS_GUARD`] looks at. The guard takes a
+/// noticeable part of a second, so other names go without it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn needs_guard(path: &Path) -> bool {
+    path.to_string_lossy().contains(['&', '^', '%', '[', ']'])
+}
+
 #[cfg(unix)]
-fn shell_argv(
-    rule: &AssocRule,
-    path: &Path,
-    cwd: &Path,
-    shell: &str,
-) -> Result<Vec<OsString>, String> {
+fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => cwd,
@@ -437,7 +644,8 @@ fn shell_argv(
         path.as_os_str().to_os_string(),
         dir.as_os_str().to_os_string(),
         path.file_stem().unwrap_or_default().to_os_string(),
-    ])
+    ]
+    .into())
 }
 
 /// Windows: the rule becomes a temporary `.ps1` ([`render_ps`]) that
@@ -445,44 +653,21 @@ fn shell_argv(
 /// arrive as `$args[0..3]`. `shell` is used when it is a PowerShell, else
 /// `pwsh` (or Windows PowerShell).
 #[cfg(windows)]
-fn shell_argv(
-    rule: &AssocRule,
-    path: &Path,
-    cwd: &Path,
-    shell: &str,
-) -> Result<Vec<OsString>, String> {
-    use std::io::Write;
+fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
     let body = render_ps(&rule.cmd)?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => cwd,
     };
-    let mut f = tempfile::Builder::new()
-        .prefix("hdir-assoc-")
-        .suffix(".ps1")
-        .tempfile()
-        .map_err(|e| {
-            crate::tr!(
-                "임시 스크립트를 만들 수 없음: {e}",
-                "Could not create temporary script: {e}"
-            )
-        })?;
+    let guard = if needs_guard(path) || needs_guard(dir) {
+        PS_GUARD
+    } else {
+        ""
+    };
     // BOM: Windows PowerShell reads a BOM-less script as the ANSI code page
     let script = format!(
-        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{body}\r\n"
+        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{guard}\r\n{body}\r\n"
     );
-    f.write_all(script.as_bytes()).map_err(|e| {
-        crate::tr!(
-            "임시 스크립트를 쓸 수 없음: {e}",
-            "Could not write temporary script: {e}"
-        )
-    })?;
-    let (_, script_path) = f.keep().map_err(|e| {
-        crate::tr!(
-            "임시 스크립트를 둘 수 없음: {e}",
-            "Could not keep temporary script: {e}"
-        )
-    })?;
     let ps = if matches!(
         Path::new(shell)
             .file_stem()
@@ -497,11 +682,14 @@ fn shell_argv(
     };
     let mut v = vec![ps];
     v.extend(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"].map(OsString::from));
-    v.push(script_path.into_os_string());
+    let at = v.len();
     v.push(path.as_os_str().to_os_string());
     v.push(dir.as_os_str().to_os_string());
     v.push(path.file_stem().unwrap_or_default().to_os_string());
-    Ok(v)
+    Ok(Plan {
+        argv: v,
+        script: Some((at, script)),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,7 +983,8 @@ name = "build"
         let p = Path::new("/d/a b.sh");
         let cwd = Path::new("/d");
         let mut r = ext_rule(&["sh"], "bash {}");
-        let (argv, mode) = plan_run(&r, p, cwd, "/bin/zsh").unwrap();
+        let (plan, mode) = plan_run(&r, p, cwd, "/bin/zsh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(mode, RunMode::Foreground);
         assert_eq!(
             argv,
@@ -822,7 +1011,8 @@ name = "build"
     #[test]
     fn plan_run_relative_path_dir_falls_back_to_cwd() {
         let r = ext_rule(&["txt"], "ls {dir}");
-        let (argv, _) = plan_run(&r, Path::new("file.txt"), Path::new("/cwd"), "sh").unwrap();
+        let (plan, _) = plan_run(&r, Path::new("file.txt"), Path::new("/cwd"), "sh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(argv[5], OsString::from("/cwd"));
         assert_eq!(argv[6], OsString::from("file"));
     }
@@ -833,7 +1023,8 @@ name = "build"
         use std::os::unix::ffi::OsStrExt;
         let p = Path::new(OsStr::from_bytes(b"/d/\xff\xfe.txt"));
         let r = ext_rule(&["txt"], "vi {}");
-        let (argv, _) = plan_run(&r, p, Path::new("/cwd"), "sh").unwrap();
+        let (plan, _) = plan_run(&r, p, Path::new("/cwd"), "sh").unwrap();
+        let argv = plan.into_argv().unwrap();
         assert_eq!(argv[4].as_bytes(), b"/d/\xff\xfe.txt");
     }
 
@@ -864,7 +1055,8 @@ name = "build"
                 let f = d.path().join(name);
                 std::fs::write(&f, "x").unwrap();
                 let r = ext_rule(&[""], tpl);
-                let (argv, _) = plan_run(&r, &f, d.path(), "/bin/sh").unwrap();
+                let (plan, _) = plan_run(&r, &f, d.path(), "/bin/sh").unwrap();
+                let argv = plan.into_argv().unwrap();
                 let out = std::process::Command::new(&argv[0])
                     .args(&argv[1..])
                     .current_dir(d.path())
@@ -897,7 +1089,16 @@ name = "build"
             &["txt"],
             r"Set-Content -LiteralPath {dir}\out.txt -Value {name}",
         );
-        let (argv, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        // planning writes nothing
+        assert!(
+            plan.script.is_some()
+                && !plan
+                    .argv
+                    .iter()
+                    .any(|a| a.to_string_lossy().ends_with(".ps1"))
+        );
+        let argv = plan.into_argv().unwrap();
         assert_eq!(
             argv[1..5],
             ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"].map(OsString::from)
@@ -917,10 +1118,230 @@ name = "build"
             "the name stayed text, never code"
         );
         assert!(!script.exists(), "the script deleted itself");
+        // a redirection without spaces, to a folder from a file name with odd characters
+        let r = ext_rule(&["txt"], r"Get-Content -LiteralPath {}>{dir}\copy.txt");
+        let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        let argv = plan.into_argv().unwrap();
+        let run = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status();
+        assert!(run.unwrap().success());
+        let copy = std::fs::read_to_string(t.path().join("copy.txt")).unwrap();
+        assert_eq!(copy.trim_end(), "x");
         assert_eq!(
             system_opener_argv(&file).unwrap(),
             vec![OsString::from("explorer.exe"), file.into_os_string()]
         );
+    }
+
+    /// cmd.exe would run a part of the name; `>` would write elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn names_that_would_not_stay_names_are_not_run() {
+        check_names("pwsh");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_would_not_stay_names_are_not_run_by_windows_powershell() {
+        check_names("powershell");
+    }
+
+    #[cfg(windows)]
+    fn check_names(ps: &str) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        // a batch file, and the folder it is in with an odd name
+        std::fs::write(root.join("tool.cmd"), "@echo %* > \"%~dp0ran.txt\"\r\n").unwrap();
+        let tool = root.join("tool.cmd").display().to_string();
+        let odd = root.join("R&D");
+        std::fs::create_dir(&odd).unwrap();
+        let ran = root.join("ran.txt");
+        let run_in = |dir: &Path, ps: &str, name: &str, cmd: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, "x").unwrap();
+            let (plan, _) = plan_run(&ext_rule(&["txt"], cmd), &file, dir, ps).unwrap();
+            let argv = plan.into_argv().unwrap();
+            let o = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(dir)
+                .env("HDIR_T", root)
+                .output()
+                .unwrap();
+            assert!(!Path::new(&argv[5]).exists(), "the script is gone");
+            let made = std::fs::read_dir(dir).unwrap().flatten();
+            let made: Vec<_> = made
+                .filter(|e| e.file_name().to_string_lossy().starts_with("pwned"))
+                .collect();
+            assert!(made.is_empty(), "{ps} {name} {cmd}: {made:?}");
+            (o.status.code().unwrap(), format!("{o:?}"))
+        };
+        let (tight, spaced) = ("a&md,pwned&b.txt", "a &md pwned &b.txt");
+        {
+            let run = |name: &str, cmd: &str| run_in(root, ps, name, cmd);
+            let refused = |name: &str, cmd: &str, code: i32| {
+                let (got, o) = run(name, cmd);
+                assert_eq!(got, code, "{ps} {name} {cmd}: {o}");
+                assert!(!ran.exists(), "{ps} {name} {cmd}");
+            };
+            let fine = |name: &str, cmd: &str| {
+                let (got, o) = run(name, cmd);
+                assert_eq!(got, 0, "{ps} {name} {cmd}: {o}");
+            };
+            refused(tight, &format!("& '{tool}' {{}}"), GUARD_BATCH);
+            refused(tight, r#"& "$env:HDIR_T\tool.cmd" {}"#, GUARD_BATCH);
+            refused("%OS%.txt", &format!("& '{tool}' {{}}"), GUARD_BATCH);
+            // what is not known to be harmless
+            refused(tight, &format!("$t='{tool}'; & $t {{}}"), GUARD_UNKNOWN);
+            refused(tight, r"Set-Location {dir}; .\tool.cmd {}", GUARD_BATCH);
+            refused(
+                spaced,
+                "[Diagnostics.Process]::Start('cmd', \"/c {}\")",
+                GUARD_UNKNOWN,
+            );
+            // a name that takes a detour
+            for cmd in [
+                "$p = \"{}\"; T $p",
+                "\"{}\" | % {{ T $_ }}",
+                "function f($p) {{ T $p }}; f {}",
+                "function f {{ T $args[1] }}; f x {}",
+                "& {{ T $args[1] }} x {}",
+                "& {{ T {} }} {name}",
+                "$env:F = {}; T $env:F",
+                "$env:F = {}; T \"$env:F\"",
+                "Set-Item env:F {}; cmd /c 'echo %F%'",
+                "$env:F = {}; cmd /c 'echo %F%'",
+                "foreach ($env:F in {}) {{ cmd /c 'echo %F%' }}",
+                "Set-Item Environment::F {}; cmd /c 'echo %F%'",
+                "Set-Alias findstr TOOL; findstr {}",
+                "$q = 'a\"b'; T $q {}",
+                "T ('a\"b') {}",
+                "$a = @({}); T @a",
+            ] {
+                let cmd = cmd
+                    .replace("T ", &format!("& '{tool}' "))
+                    .replace("TOOL", &format!("'{tool}'"));
+                refused(spaced, &cmd, GUARD_UNKNOWN);
+            }
+            // a folder with a space does not protect a name taken out of it
+            let space = root.join("my dir");
+            std::fs::create_dir_all(&space).unwrap();
+            let code = |dir: &Path, name: &str, cmd: &str| run_in(dir, ps, name, cmd);
+            let (got, o) = code(&odd, "ok.txt", "cmd /c 'echo %CD%'; gi -LiteralPath {}");
+            assert_eq!(got, GUARD_BATCH, "{ps}: {o}");
+            let wild = root.join("w[1]");
+            std::fs::create_dir_all(&wild).unwrap();
+            let (got, o) = code(&wild, "ok.txt", "Get-Content -LiteralPath {}>o.tmp");
+            assert_eq!(got, GUARD_REDIRECT, "{ps}: {o}");
+            for leaf in [
+                // passed as it is, without the space in the folder's name
+                r"$env:ProgramFiles\{name}",
+                "(Split-Path -Leaf {})",
+                "(Get-Item -LiteralPath {}).Name",
+                "([IO.Path]::GetFileName(\"{}\"))",
+            ] {
+                let (got, o) = run_in(&space, ps, tight, &format!("& '{tool}' {leaf}"));
+                assert_eq!(got, GUARD_UNKNOWN, "{ps} {leaf}: {o}");
+                assert!(!ran.exists());
+            }
+            // only text around the name, whatever it looks like
+            refused(tight, &format!("& '{tool}' ${{env:{{name}}}}"), GUARD_BATCH);
+            for name in [tight, spaced] {
+                for cmd in [
+                    "cmd /c echo {}".to_string(),
+                    r#"cmd /c "echo {}""#.to_string(),
+                    format!("Start-Process -Wait '{tool}' {{}}"),
+                    format!("start -Wait '{tool}' {{}}"),
+                    format!("Start-Process -Wait -FilePath:'{tool}' -ArgumentList {{}}"),
+                    r#"Start-Process -Wait -FilePath "$env:HDIR_T\tool.cmd" {}"#.to_string(),
+                    format!(r#"& '{tool}' 'a"b' {{}}"#),
+                    format!(r#"& '{tool}' -o:'a"b' {{}}"#),
+                ] {
+                    refused(name, &cmd, GUARD_BATCH);
+                }
+            }
+            // a direct call quotes a name with spaces; ordinary names
+            for name in ["ok.txt", "R & D.txt", "100%.txt", spaced] {
+                fine(name, &format!("& '{tool}' {{}}"));
+                let got = std::fs::read_to_string(&ran).unwrap();
+                assert!(got.contains(name), "{ps} {name}: {got}");
+                std::fs::remove_file(&ran).unwrap();
+            }
+            // a single % is harmless
+            fine("100%.txt", &format!("& '{tool}' (Split-Path -Leaf {{}})"));
+            std::fs::remove_file(&ran).unwrap();
+            // only the argument used counts
+            let (got, o) = run_in(&odd, ps, "ok.txt", &format!("& '{tool}' {{name}}"));
+            assert_eq!(got, 0, "{ps}: {o}");
+            std::fs::remove_file(&ran).unwrap();
+            // no batch file: any name is fine
+            for cmd in [
+                "Get-Content -LiteralPath {} | Set-Content copy.tmp",
+                r#"& "$env:SystemRoot\System32\findstr.exe" x {}"#,
+                "& {{ Get-Date }}; Get-Item -LiteralPath {}",
+                "$x = 1; & \"$env:HDIR_T\\tool.cmd\" ok; gi -LiteralPath {}",
+                "function f($p) {{ Get-Item -LiteralPath $p }}; f {}",
+                "Start-Process -Wait -WindowStyle Hidden findstr.exe 'x nofile'; gi -LiteralPath {}",
+            ] {
+                fine(tight, cmd);
+            }
+            std::fs::remove_file(&ran).unwrap(); // by `tool.cmd ok`
+            std::fs::write(root.join("r1.log"), "keep").unwrap();
+            let cat = "Get-Content -LiteralPath {}";
+            refused("r[1].txt", &format!("{cat}>{{name}}.log"), GUARD_REDIRECT);
+            refused(
+                "r[1].txt",
+                &format!("$f = \"{{name}}.log\"; {cat} > $f"),
+                GUARD_REDIRECT,
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("r1.log")).unwrap(),
+                "keep"
+            );
+            refused(
+                "r[1].txt",
+                "$env:F = {name}; gc -LiteralPath {} > \"$env:F.log\"",
+                GUARD_REDIRECT,
+            );
+            for target in [
+                r">{dir}\o.tmp",
+                ">o.tmp",
+                " 2>$null",
+                r"|%{{ $_ }}>{dir}\o.tmp",
+            ] {
+                fine("r[1].txt", &format!("{cat}{target}"));
+            }
+        }
+        for c in [GUARD_BATCH, GUARD_REDIRECT, GUARD_UNKNOWN] {
+            assert!(PS_GUARD.contains(&format!("return {c}")) && guard_msg(c).is_some());
+        }
+    }
+
+    #[test]
+    fn only_names_with_special_characters_are_guarded() {
+        for c in ['&', '^', '%', '[', ']'] {
+            assert!(needs_guard(Path::new(&format!("d{c}r/a.txt"))), "{c}");
+        }
+        assert!(!needs_guard(Path::new("C:\\한글 폴더\\a (1),'b'.txt")));
+    }
+
+    #[test]
+    fn a_script_is_written_only_when_the_argv_is_taken() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(Plan::from(v(&["a"])).into_argv().unwrap(), v(&["a"]));
+        let plan = Plan {
+            argv: v(&["ps", "-File", "x"]),
+            script: Some((2, "body".into())),
+        };
+        let argv = plan.into_argv().unwrap();
+        assert_eq!(
+            (&argv[..2], &argv[3..]),
+            (&v(&["ps", "-File"])[..], &v(&["x"])[..])
+        );
+        let script = Path::new(&argv[2]);
+        assert_eq!(script.extension(), Some(OsStr::new("ps1")));
+        assert_eq!(std::fs::read_to_string(script).unwrap(), "body");
+        std::fs::remove_file(script).unwrap();
     }
 
     #[test]
@@ -1002,6 +1423,44 @@ mod ps_tests {
             r#"echo {name} "$($args[0])""#
         );
         assert_eq!(render_ps("echo {{}}").unwrap(), r#"echo {} "$($args[0])""#);
+    }
+
+    #[test]
+    fn redirections_stay_outside_the_quotes() {
+        for (template, want) in [
+            (
+                r"Get-Content {}>{dir}\out.txt",
+                r#"Get-Content "$($args[0])">"$($args[1])\out.txt""#,
+            ),
+            (r"echo x >>{dir}\log", r#"echo x >>"$($args[1])\log""#),
+            (
+                r"tool {} 2>{dir}\err",
+                r#"tool "$($args[0])" 2>"$($args[1])\err""#,
+            ),
+            (
+                r"tool {} *>{name}.log",
+                r#"tool "$($args[0])" *>"$($args[2]).log""#,
+            ),
+            ("tool {} 2>&1", r#"tool "$($args[0])" 2>&1"#),
+            ("tool {}>out 2>&1", r#"tool "$($args[0])">out 2>&1"#),
+            (
+                r#"tool {}>"{dir}\a b.txt""#,
+                r#"tool "$($args[0])">"$($args[1])\a b.txt""#,
+            ),
+            (
+                r"gc {}|%{{ $_ }}>{dir}\o",
+                r#"gc "$($args[0])"|%{ $_ }>"$($args[1])\o""#,
+            ),
+            (r"echo $x>{dir}\o", r#"echo $x>"$($args[1])\o""#),
+            // a bare word with `>` in it is text to PowerShell
+            ("tool {name}->b", r#"tool "$($args[2])->b""#),
+            ("tool a->b {}", r#"tool a->b "$($args[0])""#),
+            // inside quotes it is text
+            (r#"echo "{} > x""#, r#"echo "$($args[0]) > x""#),
+            ("echo 'a>b' {}", r#"echo 'a>b' "$($args[0])""#),
+        ] {
+            assert_eq!(render_ps(template).unwrap(), want, "{template}");
+        }
     }
 
     #[test]
