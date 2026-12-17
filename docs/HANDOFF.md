@@ -1,15 +1,16 @@
 # hdir 핸드오프
 
-작성: 2026-11-02 · 기준 커밋: `main` (PR #22 merge 직후)
+작성: 2026-12-17 · 기준 커밋: `main` 9bd9b4f (PR #51 merge 직후)
 
 Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `docs/mvp계획.md`, 전체 설계 `docs/plan.md`, 개발 룰 `CLAUDE.md`.
 
 ## 1. 한눈에 보는 상태
 
-- 끝난 모듈: M1 코어 TUI, M2 파일 작업 + 휴지통, M3 뷰어·미리보기·모드, M4 설정·테마·키, M5 확장자 연결, M6 셸 통합, M7 SSH 원격 패널, M8 원격 전송, M9 문서·릴리스.
-- 원격 전송은 tar 스트림(HDIR-81, PR #19). 낮은 우선순위였던 HDIR-56(터미널 실패 경로 테스트), 59(xattr 보존), 63(폴더 핸들 순회)도 완료(PR #20~#22).
-- 남은 일: Windows Backlog(HDIR-66~72, 요청 시에만).
-- 테스트 (PR #22 기준): macOS 1024, Linux 1024, Windows 723 통과. 셸 통합 6, 실제 ssh 4(`#[ignore]`, stage 서버와 `scripts/ssh-docker-test.sh`), README 예시 검사 1.
+- Plane 이슈 125개 중 **Done 108, Backlog 17**. Todo·In Progress 없음. 남은 것 중 High는 없고 Medium 9, Low 8 (4절).
+- M1~M9의 처음 계획한 기능은 끝났고, 이후 M10 Windows(PR #25~#28), M11 한국어·영어(PR #29), 클래식 화면(#31), 즐겨찾기·최근 경로(#33), 디렉터리 트리(#34), Markdown 뷰어(#35)가 더해졌다.
+- 원격 전송은 tar 스트림. ACL·확장 속성은 옮길 수 있으면 옮기고, 못 옮기면 복사는 경고·이동은 원본 유지(PR #30, #39~#43, #48, #51).
+- 열린 PR 없음. 릴리스·태그·CI(GitHub Actions) 없음: 게이트는 손으로 돌린다.
+- 테스트 (PR #51 기준, lib): macOS 1215, Linux 1215, Windows 857 통과. 실제 ssh 6(`#[ignore]`) 통과. 그 밖에 셸 통합, pwsh, i18n, README 예시, 휴지통 테스트가 `tests/`에 있다.
 - 최소 Rust 1.88 (`rust-version`, 1.87은 의존성이 거부함을 Docker로 확인).
 
 ## 2. 새 서버 준비
@@ -17,9 +18,9 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `
 | 항목 | 내용 |
 |---|---|
 | 리포 | `git@github.com:hunchulchoi/hdir.git` (공개). 이전 머신은 SSH 키 미등록이라 HTTPS + `gh auth setup-git` 사용 |
-| Rust | 1.97+ (stable). Linux 서버는 1.99 |
+| Rust | 1.88+ (stable). 2026-12-17 기준 Mac 1.100.1, Linux 서버 1.99, Windows 서버 1.96.1. 버전을 고정하지 않아 새 clippy 경고로 게이트가 깨질 수 있음 |
 | `.env` (리포 루트, git 무시) | `PLANE_PROJECT=2574e50f-48e1-473e-9f73-4823cd87aee0` — 새 서버에 직접 만들 것 |
-| Plane CLI | `plane` (`~/.local/bin/plane`), 설정 `~/.config/plane` 에 `PLANE_BASE_URL=https://plane.devfor.link`, `PLANE_WORKSPACE=zodiac`, API 키. 봇 계정(codex bot)으로 동작 |
+| Plane CLI | `plane` (`~/.local/bin/plane`), 설정 `~/.config/plane` 에 `PLANE_BASE_URL=https://plane.devfor.link`, `PLANE_WORKSPACE=zodiac`, API 키. 봇 계정(codex bot)으로 동작. Python 3을 쓰므로 `unknown url type: https`가 나오면 그 Python의 `ssl`(Homebrew `openssl@3`)을 확인 |
 | GitHub CLI | `gh auth login` (repo scope) |
 | SSH | `choi@stage.devfor.link` (Linux 테스트 + 원격 패널 실서버), `win11.dgst` (Windows 테스트, 기본 셸 PowerShell 7). 새 서버의 공개키를 두 서버에 등록해야 함 |
 | 선택 | `zsh`, `bash` (셸 통합 테스트), `fish` (미설치 시 건너뜀) |
@@ -44,17 +45,29 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
    새 이슈는 `plane issues create` + `plane modules add-issue` (모듈 ID는 `plane modules list -p $PLANE_PROJECT`).
 4. **에이전트**: 메인(Opus)은 분해·판단·통합, `hdir-impl`(Sonnet)은 이슈 단위 TDD 구현, `hdir-ops`(Haiku)는 Plane·게이트. 서브에이전트에게는 이슈 ID·완료 조건·관련 파일을 명시.
 5. **리뷰 (PR마다)**: 구현에 참여하지 않은 Claude 서브에이전트가 diff를 검토. Critical/High는 수정 후 재리뷰, Medium은 수정 또는 이슈 등록, 반박은 PR에 사유 기록.
-6. **3개 플랫폼 게이트 (PR 전 필수)**: CLAUDE.md 6절 명령 그대로. Windows는 "빌드·테스트 통과만, 기능은 지원 예정" (사용자 결정).
+6. **3개 플랫폼 게이트 (PR 전 필수)**: CLAUDE.md 6절 명령 그대로. 원격 코드를 바꿨으면 실제 ssh 테스트(6절)도 돌린다.
 7. **서버에서 정리할 때 `rm -rf <변수>` 금지**: 만든 파일만 지정해서 지우고 `rmdir`.
 
-## 4. 남은 작업 (우선순위 순)
+## 4. 전송 설계와 남은 작업
 
 ### M8 설계 요지
 `src/transfer.rs` 모듈 문서 참고. 로컬↔서버·서버↔서버는 tar 스트림(링크는 링크로, 각 서버 자기 ControlMaster), 같은 서버는 `cp -Rp`/rename. 대상 안 비공개 임시 폴더(`.hdir-xfer.*`)로 받고 no-replace 배치, 대상 폴더 안전 검사(`remote::safe_dirs_check` 공용), 자기 안으로 보내기는 dev:inode 체인으로 차단, BSD 원격은 sticky 대상 거부. 이동은 트리 지문이 같을 때만 원본 삭제(원격 원본은 `.hdir-del.*`로 격리 후 재확인). Codex 리뷰 이력은 PR #16, #18 본문.
 
+### Backlog (2026-12-17)
+최신 상태는 `scripts/plane.sh status`로 확인.
 
-### Windows (Backlog, 지원 예정)
-HDIR-66~72. 사용자 결정으로 보류. 착수하지 말 것 (요청이 오면 진행).
+| 이슈 | 우선순위 | 내용 |
+|---|---|---|
+| HDIR-110, 86 | medium | Windows 다운로드 임시 폴더가 대상 폴더의 DACL을 상속해, 0600 파일이 공유 폴더에서 노출될 수 있음 → 현재 사용자 전용 DACL로 |
+| HDIR-103 | medium | Windows 폴더 복사: DACL을 시간·속성 갱신 뒤에 적용 |
+| HDIR-120 | medium | 로컬 스캔(개수·지문·ACL·xattr)이 루프 안에서 Esc를 확인 |
+| HDIR-117 | medium | 원격 패널에서 즐겨찾기를 고를 때마다 스레드 생성 → 동시 수 제한·최신 병합 |
+| HDIR-99 | medium | Windows 확장자 연결: PowerShell 리다이렉션 토큰 처리 |
+| HDIR-100 | medium | Windows 휴지통 조회: 폴더 자식 전체 열거 줄이기 |
+| HDIR-85, 101 | medium | 테스트 보강: Windows(패키지 업로드·SSH·DACL), 영어 화면 스냅샷 |
+| HDIR-125, 126 | low | 확장 속성 빈틈: 로컬 Mac에서 보내는 링크 자체의 속성, FreeBSD 등 기타 서버 원본 |
+| HDIR-111, 114, 122 | low | Windows 임시 스크립트 쓰기를 워커로, Markdown 긴 코드 행 너비 계산, 디스크 전환 시 여유 공간 표시 |
+| HDIR-115, 118, 121 | low | 테스트 보강: getfattr 경로, Linux ACL 유실, 패널 순서·Windows SSH |
 
 ## 5. 구조 지도
 
@@ -66,21 +79,25 @@ HDIR-66~72. 사용자 결정으로 보류. 착수하지 말 것 (요청이 오�
 | `fs_ops.rs`, `platform.rs`, `job.rs`, `undo.rs` | 안전한 복사·이동(O_EXCL 임시, no-replace rename, 백업), 플랫폼 원시 함수, 워커, undo |
 | `trash.rs` | OS 휴지통만 사용 (Linux `trash::os_limited`, macOS Finder) |
 | `ui.rs`, `dialog.rs`, `menu.rs`, `screen.rs`, `viewer.rs` | 렌더링, dialog, F9 메뉴, F1 도움말 등 화면, F3 뷰어 |
+| `classic.rs`, `clock.rs` | 클래식 화면의 목록 열, 날짜·시각·크기 표기 |
+| `places.rs`, `tree.rs`, `markdown.rs` | 즐겨찾기(`favorites.toml`)·최근 경로, 디렉터리 트리, Markdown 렌더링 |
+| `i18n.rs` | 화면 문구 한국어·영어 (`tr!`). 새 문구는 두 언어를 함께 넣는다 |
 | `config.rs`, `theme.rs`, `keymap.rs` | config.toml(toml_edit 저장), 테마(기본 mdir), 키맵(mdir/vim 프리셋) |
 | `preview.rs`, `assoc.rs`, `launcher.rs`, `editor.rs`, `cmdline.rs` | 미리보기, 확장자 연결, 프로세스 실행, $EDITOR, `:` 명령줄 |
 | `servers.rs`, `session.rs`, `remote.rs`, `remote_ops.rs`, `transfer.rs` | ssh config·서버 목록, ControlMaster 세션(취소 가능한 실행), 원격 명령·scp argv·파서, 원격 파일 작업, 원격이 낀 F5/F6 |
-| `shell/hdir.{zsh,bash,fish}` | `h` 함수 (종료 시 cd) |
+| `shell/hdir.{zsh,bash,fish,ps1}` | `h` 함수 (종료 시 cd) |
 | `themes/*.toml` | 내장 테마 |
-| `tests/` | smoke, shell(셸 함수 E2E), linux_trash(XDG 격리 실제 휴지통), ssh_real(`HDIR_SSH_HOST`, 또는 `scripts/ssh-docker-test.sh`), readme(README 설정 예시가 경고 없이 읽히는지) |
+| `tests/` | smoke, shell·shell_pwsh(셸 함수 E2E), linux_trash(XDG 격리 실제 휴지통), windows_trash, i18n_global, ssh_real·ssh_real_nomaster(`HDIR_SSH_HOST`, 또는 `scripts/ssh-docker-test.sh`), readme(README 설정 예시가 경고 없이 읽히는지) |
 
 ## 6. 꼭 알아야 할 결정·함정
 
 - **휴지통은 OS 기능만 사용** (사용자 결정). 자체 인덱스·freedesktop 직접 구현 금지. trash crate `restore_all`은 디렉터리 symlink를 복원 못 함(IsADirectory, Linux 실측) → symlink 항목 복원 거부 가드.
-- **Windows는 지원 예정**: 빌드·테스트만 유지, 어려운 기능은 "Windows 지원 예정" 메시지.
+- **Windows**: 휴지통·PowerShell 셸 통합·확장자 연결·드라이브·SSH 패널까지 구현됨(HDIR-66~72 완료). ssh 연결 유지가 없어 명령마다 로그인하고, 서버 간 직접 복사는 지원하지 않는다. 제한은 README 참고.
 - **scp (OpenSSH 9+ SFTP 모드)**: 원격 경로는 따옴표 없이 raw, 다운로드 원본의 `* ? [ ] \`는 backslash escape. legacy 모드(-O)는 stage 서버에서 실패 → 미검증. `remote::ScpMode`, `scp_mode_from_version`.
 - **TUI 복귀**: `Terminal::clear()`는 커서 위치를 질의해 느린 터미널에서 실패 → `term::reenter`가 Terminal을 새로 만듦. 다시 `clear()` 쓰지 말 것.
 - **ssh 소켓 경로 길이**: macOS 캐시 경로가 길면 `/tmp/hdir-<uid>/` 사용 (소유자·0700·symlink 아님 검증).
-- **ssh_real 테스트**: `HDIR_SSH_HOST=choi@stage.devfor.link cargo test --test ssh_real -- --ignored --test-threads=1`. 서버의 `mktemp -d` 안에서만 작업하고 만든 것만 정리.
+- **ssh_real 테스트**: `HDIR_SSH_HOST=choi@stage.devfor.link cargo test --test ssh_real --test ssh_real_nomaster -- --ignored --test-threads=1`. 서버의 `mktemp -d` 안에서만 작업하고 만든 것만 정리.
+- **macOS 서버**: `tar`는 확장 속성을 `._이름`(AppleDouble)으로 싣는다. Mac이 아닌 쪽으로는 빼고 보내고, Mac끼리는 싣되 도착한 개수·크기를 확인한다(`transfer::XattrPlan`). 실제 macOS ssh 서버로는 검증하지 못함: 가짜 서버와 로컬 macOS tar로만 확인.
 - **Linux 휴지통 테스트**는 `XDG_DATA_HOME`을 임시 폴더로 바꿔 실제 사용자 휴지통을 건드리지 않음.
 - **Plane rate limit**: 429면 30초 대기 (`scripts/plane.sh`가 처리). 웹 모듈 화면이 비어 보이면 강력 새로고침.
 - **macOS 휴지통 테스트 잔여물**: 이전 머신 Finder 휴지통에 `hdir-trash-test-<pid>.txt` 1개가 남아 있을 수 있음 (권한 문제로 미삭제).
@@ -88,5 +105,5 @@ HDIR-66~72. 사용자 결정으로 보류. 착수하지 말 것 (요청이 오�
 
 ## 7. 링크
 
-- GitHub: https://github.com/hunchulchoi/hdir (PR #1~#12 merge)
-- Plane: https://plane.devfor.link/zodiac/projects/2574e50f-48e1-473e-9f73-4823cd87aee0/ (모듈 M1~M10, 페이지 "hdir MVP 구현 계획")
+- GitHub: https://github.com/hunchulchoi/hdir (PR #1~#51 merge)
+- Plane: https://plane.devfor.link/zodiac/projects/2574e50f-48e1-473e-9f73-4823cd87aee0/ (모듈 M1~M11, 페이지 "hdir MVP 구현 계획")
