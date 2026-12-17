@@ -8210,7 +8210,12 @@ mod windows_place_tests {
         ] {
             assert_eq!(everyone(&d.join("top").join(p)), open, "{p:?}");
         }
-        assert!(linked, "this account can make links");
+        // without the symlink right (Windows Home without developer mode)
+        // there is no link to test
+        if !linked {
+            eprintln!("skipped the link part: this account cannot make links");
+            return;
+        }
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
         // a link as the item itself: what it points to is left alone
         let st = local_stage(&d).unwrap();
@@ -8302,6 +8307,24 @@ mod windows_place_tests {
         let st = local_stage(t.path()).unwrap();
         let stop = AtomicBool::new(true);
         assert!(keep_private(l(&["a"]), &"a".into(), &st, &stop).is_err());
+    }
+
+    /// A listed `item/foo.` is not the received `item/foo` (Win32 would read
+    /// both as one): it cannot be applied, so the whole item is made private
+    /// and said so, and `foo` is not taken for what was listed.
+    #[test]
+    fn a_listed_name_win32_would_rewrite_makes_the_whole_item_private() {
+        let no = AtomicBool::new(false);
+        let t = tempfile::tempdir().unwrap();
+        let d = shared(t.path());
+        let st = local_stage(&d).unwrap();
+        let item = st.path().join("item");
+        fs::create_dir(&item).unwrap();
+        fs::write(item.join("foo"), "x").unwrap();
+        let listed = Some(vec![PathBuf::from("item").join("foo.")]);
+        let w = keep_private(listed, &"item".into(), &st, &no).unwrap();
+        assert!(w.is_some(), "the entry could not be applied: {w:?}");
+        assert!(!everyone(&item), "the whole item is private");
     }
 
     #[test]

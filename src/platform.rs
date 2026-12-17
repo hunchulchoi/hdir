@@ -217,36 +217,72 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// (std does this for its own calls, raw Win32 calls must do it themselves).
 #[cfg(windows)]
 pub fn long_path(path: &Path) -> std::path::PathBuf {
-    use std::path::{Component, Prefix};
     const SHORT: usize = 240; // below MAX_PATH (260) with room for a trailing name
     if path.as_os_str().len() < SHORT {
         return path.to_path_buf();
     }
+    // relative, device paths, `.`/`..`: the original is kept
+    verbatim_form(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// `path` always in `\\?\` form, whatever its length, so that Win32 reads
+/// the name as it is: no trailing `.` or space stripped, no `CON`/`NUL`
+/// device. Only an absolute path with no `.` or `..` part has one: `None`
+/// for a relative path, a device path (`\\.\`) and those with `.`/`..`.
+/// Built from `OsString` parts, so names that are not valid UTF-16 stay.
+#[cfg(windows)]
+pub fn verbatim_form(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
     let mut comps = path.components();
     let Some(Component::Prefix(prefix)) = comps.next() else {
-        return path.to_path_buf(); // relative: leave it alone
+        return None; // relative
     };
     let mut out = match prefix.kind() {
-        Prefix::Disk(d) => format!(r"\\?\{}:", d as char),
-        Prefix::UNC(server, share) => format!(
-            r"\\?\UNC\{}\{}",
-            server.to_string_lossy(),
-            share.to_string_lossy()
-        ),
-        _ => return path.to_path_buf(), // already verbatim or a device path
+        Prefix::Disk(d) => {
+            if path.components().nth(1) != Some(Component::RootDir) {
+                return None; // `C:rel` is relative to the drive's own folder
+            }
+            std::ffi::OsString::from(format!(r"\\?\{}:", d as char))
+        }
+        Prefix::UNC(server, share) => {
+            let mut s = std::ffi::OsString::from(r"\\?\UNC\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            s
+        }
+        Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_) => {
+            return Some(path.to_path_buf());
+        }
+        Prefix::DeviceNS(_) => return None,
     };
+    // `components` drops a `.` inside the path: look at the raw parts
+    let dot = path
+        .as_os_str()
+        .encode_wide()
+        .collect::<Vec<u16>>()
+        .split(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+        .any(|part| part == [u16::from(b'.')]);
+    if dot {
+        return None;
+    }
+    let mut named = false;
     for c in comps {
         match c {
             Component::RootDir => {}
             Component::Normal(n) => {
-                out.push('\\');
-                out.push_str(&n.to_string_lossy());
+                out.push(r"\");
+                out.push(n);
+                named = true;
             }
-            // `.`/`..` are not resolved in verbatim paths: keep the original.
-            _ => return path.to_path_buf(),
+            _ => return None, // `..` is not resolved in verbatim paths
         }
     }
-    out.into()
+    if !named {
+        out.push(r"\"); // `\\?\C:` alone is the volume, not its root folder
+    }
+    Some(out.into())
 }
 
 /// `MoveFileExW` with `flags`; without `MOVEFILE_REPLACE_EXISTING` it fails with
@@ -1501,7 +1537,7 @@ pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
 
 #[cfg(windows)]
 mod private_win {
-    use super::long_path;
+    use super::{long_path, verbatim_form};
     use std::ffi::OsString;
     use std::fs;
     use std::io;
@@ -1635,12 +1671,36 @@ mod private_win {
 
     /// `path` itself (a link is not followed), opened to read and change its
     /// access rules.
+    ///
+    /// Opened by its verbatim name only: Win32 would otherwise read `foo.`
+    /// and `foo ` as `foo`, and `CON` as a device, and act on another item.
+    /// A path with `.`/`..` is refused; one with no drive (`dir\x`) is taken
+    /// from the current folder first, as Win32 would.
     fn open_for_dacl(path: &Path) -> io::Result<fs::File> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let from_cwd;
+        let path = if matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            path
+        } else {
+            from_cwd = std::env::current_dir()?.join(path);
+            &from_cwd
+        };
+        let path = verbatim_form(path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an absolute path without . or .. is needed",
+            )
+        })?;
         fs::OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(long_path(path))
+            .open(path)
     }
 
     /// The item's access rules; the list points into the descriptor and may
@@ -1827,7 +1887,14 @@ mod private_win {
     /// Shut other users out of the file or folder at `path` ([`private_sd`])
     /// and what is in it. A link is refused.
     pub fn make_private(path: &Path) -> io::Result<()> {
-        let f = open_for_dacl(path)?;
+        make_private_open(&open_for_dacl(path)?)
+    }
+
+    /// [`make_private`] on an item already open for its rules. An item whose
+    /// rules were just emptied cannot be opened again (its owner keeps only
+    /// the right to read and change the rules), so this one acts on the
+    /// handle it has.
+    fn make_private_open(f: &fs::File) -> io::Result<()> {
         let m = f.metadata()?;
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -1841,7 +1908,7 @@ mod private_win {
         if ok == 0 || present == 0 || acl.is_null() {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
-        set_dacl(&f, PROTECTED_DACL_SECURITY_INFORMATION, acl)
+        set_dacl(f, PROTECTED_DACL_SECURITY_INFORMATION, acl)
     }
 
     /// Give the item at `path` the rules of the folder it is in now instead of
@@ -1865,7 +1932,7 @@ mod private_win {
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && !lets_someone_in(&f, m.is_dir())?
         {
-            make_private(path)?;
+            make_private_open(&f)?;
         }
         Ok(())
     }
@@ -2002,6 +2069,137 @@ mod private_win {
         fn drop(&mut self) {
             let _ = self.remove();
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dacl_name_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    /// The DACL of `p` in SDDL (SIDs, not names), read by the verbatim name.
+    fn sddl(p: &Path) -> String {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        let wide: Vec<u16> = long_path(p).as_os_str().encode_wide().chain([0]).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid wide string and out pointers; freed below.
+        let r = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(r, 0, "GetNamedSecurityInfoW {r}");
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: `sd` came from the call above; `text` is freed below.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        // SAFETY: `text` holds `len` UTF-16 units including the NUL.
+        let out = String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(text, len.saturating_sub(1) as usize)
+        });
+        // SAFETY: both were allocated by the calls above.
+        unsafe {
+            LocalFree(text.cast());
+            LocalFree(sd);
+        }
+        out
+    }
+
+    /// Names that Win32 would read as another item (`foo.` as `foo`) or as a
+    /// device must not reach the item `foo`: the open fails instead.
+    #[test]
+    fn names_win32_would_rewrite_never_act_on_another_item() {
+        let t = tempfile::tempdir().unwrap();
+        let foo = t.path().join("foo");
+        fs::write(&foo, "x").unwrap();
+        let id = ItemId::of_path(&foo).unwrap();
+        let before = sddl(&foo);
+        for bad in ["foo.", "foo ", "foo. .", "CON", "NUL"] {
+            let p = t.path().join(bad);
+            assert!(make_private(&p).is_err(), "make_private {bad:?}");
+            assert!(inherit_from_folder(&p, id).is_err(), "inherit {bad:?}");
+            assert!(ItemId::of_path(&p).is_err(), "of_path {bad:?}");
+            assert_eq!(sddl(&foo), before, "{bad:?} changed foo");
+        }
+        make_private(&foo).unwrap();
+        assert_ne!(sddl(&foo), before);
+    }
+
+    #[test]
+    fn verbatim_form_is_absolute_and_never_rewrites() {
+        let v = |s: &str| verbatim_form(Path::new(s));
+        assert_eq!(v(r"C:\a\b"), Some(PathBuf::from(r"\\?\C:\a\b")));
+        // `\\?\C:` alone would be the volume
+        assert_eq!(v(r"C:\"), Some(PathBuf::from(r"\\?\C:\")));
+        assert_eq!(
+            v(r"\\srv\share\a b\한글"),
+            Some(PathBuf::from(r"\\?\UNC\srv\share\a b\한글"))
+        );
+        assert_eq!(v(r"C:\a\foo."), Some(PathBuf::from(r"\\?\C:\a\foo.")));
+        assert_eq!(v(r"\\?\C:\a\foo "), Some(PathBuf::from(r"\\?\C:\a\foo ")));
+        assert_eq!(
+            v(r"\\?\UNC\srv\share\x"),
+            Some(PathBuf::from(r"\\?\UNC\srv\share\x"))
+        );
+        for none in [
+            "rel\\x",
+            "foo",
+            r"C:rel",
+            r"\\.\NUL",
+            r"\\.\C:\x",
+            r"C:\a\..\b",
+            r"C:\a\.\b",
+        ] {
+            assert_eq!(v(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_utf16_survives_unchanged() {
+        use std::os::windows::ffi::OsStringExt;
+        let mut w: Vec<u16> = "a".encode_utf16().collect();
+        w.push(0xD800);
+        w.extend("b".encode_utf16());
+        let name = OsString::from_wide(&w);
+        let wide = |p: &Path| p.as_os_str().encode_wide().collect::<Vec<u16>>();
+
+        let p = Path::new(r"C:\d").join(&name);
+        let got = verbatim_form(&p).unwrap();
+        let mut want: Vec<u16> = r"\\?\C:\d\".encode_utf16().collect();
+        want.extend(&w);
+        assert_eq!(wide(&got), want);
+
+        let mut long = PathBuf::from(format!(r"C:\{}", "x".repeat(250)));
+        long.push(&name);
+        let got = long_path(&long);
+        let mut want: Vec<u16> = format!(r"\\?\C:\{}\", "x".repeat(250))
+            .encode_utf16()
+            .collect();
+        want.extend(&w);
+        assert_eq!(wide(&got), want);
     }
 }
 
