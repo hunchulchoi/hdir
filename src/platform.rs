@@ -1499,6 +1499,67 @@ pub use private_win::test_lets_everyone_in;
 #[cfg(windows)]
 pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
 
+/// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
+/// the system's code page and takes them for text in that of the user's
+/// language; a character missing there becomes `?`, a wildcard to tar, or
+/// one that looks like it: both can name another file.
+#[cfg(windows)]
+pub fn tar_reads(arg: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{
+        CP_ACP, GetACP, GetLocaleInfoEx, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+    };
+    const LOCALE_IDEFAULTANSICODEPAGE: u32 = 0x1004;
+    const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+    const UTF8: u32 = 65001;
+    if arg.as_encoded_bytes().is_ascii() {
+        return true;
+    }
+    // SAFETY: no arguments.
+    let system = unsafe { GetACP() };
+    let mut user = 0u32;
+    // SAFETY: a null name is the user's locale; asked for a number, it writes
+    // the two UTF-16 units `user` has room for.
+    let got = unsafe {
+        GetLocaleInfoEx(
+            std::ptr::null(),
+            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            (&raw mut user).cast(),
+            2,
+        )
+    };
+    if got == 0 || system != user {
+        return false;
+    }
+    if system == UTF8 {
+        return arg.to_str().is_some();
+    }
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let Ok(len) = i32::try_from(wide.len()) else {
+        return false;
+    };
+    let mut lost = 0;
+    // SAFETY: `wide` has `len` units; only the length is asked for.
+    let n = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &mut lost,
+        )
+    };
+    n > 0 && lost == 0
+}
+
+#[cfg(not(windows))]
+pub fn tar_reads(_: &OsStr) -> bool {
+    true
+}
+
 #[cfg(windows)]
 mod private_win {
     use super::long_path;
