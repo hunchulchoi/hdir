@@ -8160,15 +8160,21 @@ mod packaged_upload_tests {
     #[test]
     fn a_move_up_keeps_the_source_unless_every_step_worked() {
         use crate::testutil::{code, fake_mktemp};
-        for (bad, esc) in [
-            (None, false),
-            (Some("tar"), false),
-            (Some("scp"), false),
-            (Some("unpack"), false),
-            (Some("place"), false),
-            (Some("tar"), true),
-            (Some("scp"), true),
-            (Some("unpack"), true),
+        // (step, whether it fails, whether Esc is pressed during it)
+        for (bad, fails, esc) in [
+            (None, false, false),
+            (Some("tar"), true, false),
+            (Some("scp"), true, false),
+            (Some("unpack"), true, false),
+            (Some("place"), true, false),
+            (Some("tar"), true, true),
+            (Some("scp"), true, true),
+            (Some("unpack"), true, true),
+            (Some("tar"), false, true),
+            (Some("scp"), false, true),
+            // what is checked between the placing and the trash
+            (Some("there"), true, false),
+            (Some("count"), true, false),
         ] {
             let t = tempfile::tempdir().unwrap();
             let file = t.path().join("a");
@@ -8187,32 +8193,49 @@ mod packaged_upload_tests {
                     if esc {
                         flag.store(true, Ordering::SeqCst);
                     }
-                    return fail(1, "broken\n");
+                    if fails {
+                        return fail(1, "broken\n");
+                    }
                 }
                 if step == "place" {
                     placed.store(true, Ordering::SeqCst);
                 }
                 if c.starts_with("if [ -L '") && step.is_empty() {
-                    let there = placed.load(Ordering::SeqCst);
+                    let there = placed.load(Ordering::SeqCst) && bad != Some("there");
                     return code(if there { IS_OTHER } else { NOT_THERE });
                 }
                 if c.contains("for f do printf .") {
-                    return ok("1\n"); // the entry count
+                    return ok(if bad == Some("count") { "2\n" } else { "1\n" });
                 }
                 fake_mktemp(c).unwrap_or_else(|| ok(""))
             });
             let trash = Arc::new(crate::trash::FakeTrash::new());
+            // Windows' ssh has no master, so no socket
+            let server = Arc::new(RemoteSession::new(
+                "prod".into(),
+                crate::remote::SshTarget {
+                    host: "prod-web".into(),
+                    port: None,
+                    control_path: PathBuf::new(),
+                },
+                RemoteOs::Linux,
+                crate::remote::ScpMode::Sftp,
+                Arc::clone(&f) as Arc<dyn crate::session::Cmd>,
+            ));
             let spec = TransferSpec {
                 kind: JobKind::Move,
                 src: Side::Local,
                 src_dir: t.path().to_path_buf(),
                 names: vec!["a".into()],
-                dst: Side::Remote(session(Arc::clone(&f))),
+                dst: Side::Remote(Arc::clone(&server)),
                 dest_dir: PathBuf::from("/dst"),
                 trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
             };
             let r = run(&spec, &mut Ctl(cancel));
-            let case = format!("{bad:?} esc={esc}: {r:?}\n{:?}", f.remote_cmds());
+            let case = format!(
+                "{bad:?} fails={fails} esc={esc}: {r:?}\n{:?}",
+                f.remote_cmds()
+            );
             let unstage = String::from_utf8(unstage_cmd(STAGE.as_bytes())).unwrap();
             let cleaned = f.remote_cmds().contains(&unstage);
             if bad.is_none() {
@@ -8220,10 +8243,15 @@ mod packaged_upload_tests {
                 assert_eq!(*trash.trashed.lock().unwrap(), vec![file], "{case}");
                 continue;
             }
-            assert_eq!(r.outcome == OpOutcome::Cancelled, esc, "{case}");
             assert_eq!(r.copied, 0, "{case}");
             assert!(trash.trashed.lock().unwrap().is_empty(), "{case}");
             assert_eq!(fs::read(&file).unwrap(), b"x", "{case}");
+            if matches!(bad, Some("there" | "count")) {
+                let says = !r.warnings.is_empty() || matches!(r.outcome, OpOutcome::Failed(_));
+                assert!(says, "{case}");
+                continue; // in place: no stage is left
+            }
+            assert_eq!(r.outcome == OpOutcome::Cancelled, esc, "{case}");
             assert!(cleaned, "{case}");
         }
     }

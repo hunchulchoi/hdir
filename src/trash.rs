@@ -442,6 +442,32 @@ pub fn now_secs() -> i64 {
 
 // ---- the real thing ----
 
+/// Size of a file, and whether it is a folder (a link to one is not).
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn size_and_kind(path: &Path) -> (Option<u64>, bool) {
+    match path.symlink_metadata() {
+        Ok(m) => (m.is_file().then_some(m.len()), m.is_dir()),
+        Err(_) => (None, false),
+    }
+}
+
+/// The Shell never shows the extension of shortcuts (`.lnk`, `.url`), but
+/// items are restored and matched by name. The Recycle Bin keeps it in the
+/// name of the stored file, `…\$RXXXXXX.lnk`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn with_hidden_extension(name: &OsStr, id: &OsStr) -> OsString {
+    let (shown, id) = (name.to_string_lossy(), id.to_string_lossy());
+    let stored = id.rsplit('\\').next().unwrap_or_default();
+    let mut full = name.to_os_string();
+    if let Some((_, ext)) = stored.strip_prefix("$R").and_then(|s| s.rsplit_once('.')) {
+        let end = format!(".{ext}").to_lowercase();
+        if !shown.to_lowercase().ends_with(&end) {
+            full.push(format!(".{ext}"));
+        }
+    }
+    full
+}
+
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
 
@@ -458,9 +484,18 @@ impl TrashBackend for SystemTrash {
         )
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
     fn list_items(&self) -> Result<Vec<TrashItem>, String> {
         trash::os_limited::list().map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    fn list_items(&self) -> Result<Vec<TrashItem>, String> {
+        let mut items = trash::os_limited::list().map_err(|e| e.to_string())?;
+        for i in &mut items {
+            i.name = with_hidden_extension(&i.name, &i.id);
+        }
+        Ok(items)
     }
 
     /// Size and kind come from the item itself (lstat), not from the crate:
@@ -477,9 +512,7 @@ impl TrashBackend for SystemTrash {
                 // the Recycle Bin's parsing name: `C:\$Recycle.Bin\S-1-…\$R…`
                 #[cfg(windows)]
                 let payload = Some(PathBuf::from(&item.id));
-                let meta = payload.and_then(|p| p.symlink_metadata().ok());
-                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                let size = meta.filter(|m| m.is_file()).map(|m| m.len());
+                let (size, is_dir) = payload.map_or((None, false), |p| size_and_kind(&p));
                 TrashEntry::new(item, size, is_dir)
             })
             .collect();
@@ -1526,6 +1559,42 @@ mod tests {
             assert_eq!(format_local(ts), want, "ts {ts}");
         }
         assert_eq!(format_local(i64::MIN), "-");
+    }
+
+    #[test]
+    fn size_and_kind_come_from_the_item_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        std::fs::create_dir(p("dir.zip")).unwrap();
+        std::fs::write(p("dir.zip").join("in"), "x").unwrap();
+        // a folder to the Windows Shell
+        let mut empty = b"PK\x05\x06".to_vec();
+        empty.resize(22, 0);
+        std::fs::write(p("a.zip"), empty).unwrap();
+        assert_eq!(size_and_kind(&p("dir.zip")), (None, true));
+        assert_eq!(size_and_kind(&p("a.zip")), (Some(22), false));
+        assert_eq!(size_and_kind(&p("none")), (None, false));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(p("dir.zip"), p("ln")).unwrap();
+            assert_eq!(size_and_kind(&p("ln")), (None, false));
+        }
+    }
+
+    #[test]
+    fn a_shortcut_keeps_its_extension() {
+        for (name, stored, want) in [
+            ("memo", "$RABC123.lnk", "memo.lnk"),
+            ("한글 v1.2", "$RABC123.url", "한글 v1.2.url"),
+            ("a.TXT", "$RABC123.txt", "a.TXT"),
+            (".gitignore", "$RABC123.gitignore", ".gitignore"),
+            ("plain", "$RABC123", "plain"),
+            ("odd", "other.lnk", "odd"),
+        ] {
+            let id = format!(r"C:\$Recycle.Bin\S-1-5.21\{stored}");
+            let got = with_hidden_extension(name.as_ref(), id.as_ref());
+            assert_eq!(got, want, "{stored}");
+        }
     }
 
     #[test]
