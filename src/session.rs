@@ -513,6 +513,8 @@ pub struct RemoteSession {
     /// Whether the server's tar carries `user.*` xattrs, once asked.
     tar_xattrs: std::sync::OnceLock<bool>,
     acl_tidy: std::sync::OnceLock<bool>,
+    /// Whether the server runs macOS, once asked.
+    mac: std::sync::OnceLock<bool>,
     /// This boot of the server ([`crate::transfer::HOST_ID_CMD`]), once asked.
     host_id: std::sync::OnceLock<Option<String>>,
 }
@@ -555,6 +557,7 @@ impl RemoteSession {
             tar_acls: std::sync::OnceLock::new(),
             tar_xattrs: std::sync::OnceLock::new(),
             acl_tidy: std::sync::OnceLock::new(),
+            mac: std::sync::OnceLock::new(),
             host_id: std::sync::OnceLock::new(),
         }
     }
@@ -574,6 +577,12 @@ impl RemoteSession {
     /// tidied here.
     pub fn acl_tidy(&self, ask: impl FnOnce() -> bool) -> bool {
         *self.acl_tidy.get_or_init(ask)
+    }
+
+    /// Like [`tar_acls`](Self::tar_acls), for whether this is a Mac
+    /// ([`RemoteOs::Bsd`] covers the other BSDs too).
+    pub fn mac(&self, ask: impl FnOnce() -> bool) -> bool {
+        *self.mac.get_or_init(ask)
     }
 
     /// Like [`tar_acls`](Self::tar_acls): asked once per connection.
