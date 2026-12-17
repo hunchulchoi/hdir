@@ -442,6 +442,63 @@ pub fn now_secs() -> i64 {
 
 // ---- the real thing ----
 
+/// Size of a file, and whether it is a folder (a link to one is not).
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn size_and_kind(path: &Path) -> (Option<u64>, bool) {
+    match path.symlink_metadata() {
+        Ok(m) => (m.is_file().then_some(m.len()), m.is_dir()),
+        Err(_) => (None, false),
+    }
+}
+
+/// The Shell hides some extensions (`.lnk` and `.url` always, others when
+/// Explorer is set so), but items are restored and matched by name. The real
+/// one is in the `$I…` file beside the stored `$R…`; without that, the
+/// extension `$R…` kept is added when it is missing.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn full_name(shown: &OsStr, id: &OsStr) -> OsString {
+    let path = id.to_string_lossy();
+    let Some((dir, leaf)) = path.rsplit_once('\\') else {
+        return shown.to_os_string();
+    };
+    let Some(stored) = leaf.strip_prefix("$R") else {
+        return shown.to_os_string();
+    };
+    let info = std::fs::read(format!("{dir}\\$I{stored}"));
+    if let Some(name) = info.ok().as_deref().and_then(name_in_info) {
+        return name.into();
+    }
+    let mut full = shown.to_os_string();
+    if let Some((_, ext)) = stored.rsplit_once('.')
+        && !shown.to_string_lossy().ends_with(&format!(".{ext}"))
+    {
+        full.push(format!(".{ext}"));
+    }
+    full
+}
+
+/// The item's name from the content of its `$I…` file: a version, the size
+/// and the time (8 bytes each), then the original path in UTF-16 - of 260
+/// characters (version 1, before Windows 10) or after its length (2).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn name_in_info(info: &[u8]) -> Option<String> {
+    let path = match info.first()? {
+        1 => info.get(24..)?,
+        2 => info.get(28..)?,
+        _ => return None,
+    };
+    let units: Vec<u16> = path
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    let path = String::from_utf16(&units).ok()?;
+    let name = path.rsplit('\\').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// The OS trash through the `trash` crate.
 pub struct SystemTrash;
 
@@ -458,40 +515,36 @@ impl TrashBackend for SystemTrash {
         )
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
     fn list_items(&self) -> Result<Vec<TrashItem>, String> {
         trash::os_limited::list().map_err(|e| e.to_string())
     }
 
-    #[cfg(target_os = "linux")]
-    fn list(&self) -> Result<Vec<TrashEntry>, String> {
-        let mut entries: Vec<TrashEntry> = self
-            .list_items()?
-            .into_iter()
-            .map(|item| {
-                // lstat of the payload: no directory child counting, and a
-                // symlink to a directory is not shown as a directory.
-                let meta = payload_path(&item.id).and_then(|p| p.symlink_metadata().ok());
-                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                let size = meta.filter(|m| m.is_file()).map(|m| m.len());
-                TrashEntry::new(item, size, is_dir)
-            })
-            .collect();
-        sort_newest_first(&mut entries);
-        Ok(entries)
+    #[cfg(windows)]
+    fn list_items(&self) -> Result<Vec<TrashItem>, String> {
+        let mut items = trash::os_limited::list().map_err(|e| e.to_string())?;
+        for i in &mut items {
+            i.name = full_name(&i.name, &i.id);
+        }
+        Ok(items)
     }
 
-    /// Recycle Bin: size and kind come from the crate (a folder reports
-    /// its entry count, not bytes).
-    #[cfg(windows)]
+    /// Size and kind come from the item itself (lstat), not from the crate:
+    /// that counts the entries of every folder, and takes a .zip for one on
+    /// Windows. A symlink to a directory is not shown as a directory.
+    #[cfg(any(target_os = "linux", windows))]
     fn list(&self) -> Result<Vec<TrashEntry>, String> {
         let mut entries: Vec<TrashEntry> = self
             .list_items()?
             .into_iter()
             .map(|item| {
-                let size = trash::os_limited::metadata(&item).ok().map(|m| m.size);
-                let is_dir = matches!(size, Some(trash::TrashItemSize::Entries(_)));
-                TrashEntry::new(item, size.and_then(|s| s.size()), is_dir)
+                #[cfg(target_os = "linux")]
+                let payload = payload_path(&item.id);
+                // the Recycle Bin's parsing name: `C:\$Recycle.Bin\S-1-…\$R…`
+                #[cfg(windows)]
+                let payload = Some(PathBuf::from(&item.id));
+                let (size, is_dir) = payload.map_or((None, false), |p| size_and_kind(&p));
+                TrashEntry::new(item, size, is_dir)
             })
             .collect();
         sort_newest_first(&mut entries);
@@ -1537,6 +1590,68 @@ mod tests {
             assert_eq!(format_local(ts), want, "ts {ts}");
         }
         assert_eq!(format_local(i64::MIN), "-");
+    }
+
+    #[test]
+    fn size_and_kind_come_from_the_item_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        std::fs::create_dir(p("dir.zip")).unwrap();
+        std::fs::write(p("dir.zip").join("in"), "x").unwrap();
+        // a folder to the Windows Shell
+        let mut empty = b"PK\x05\x06".to_vec();
+        empty.resize(22, 0);
+        std::fs::write(p("a.zip"), empty).unwrap();
+        assert_eq!(size_and_kind(&p("dir.zip")), (None, true));
+        assert_eq!(size_and_kind(&p("a.zip")), (Some(22), false));
+        assert_eq!(size_and_kind(&p("none")), (None, false));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(p("dir.zip"), p("ln")).unwrap();
+            assert_eq!(size_and_kind(&p("ln")), (None, false));
+        }
+    }
+
+    #[test]
+    fn a_shortcut_keeps_its_extension() {
+        for (name, stored, want) in [
+            ("memo", "$RABC123.lnk", "memo.lnk"),
+            ("한글 v1.2", "$RABC123.url", "한글 v1.2.url"),
+            ("a.TXT", "$RABC123.TXT", "a.TXT"),
+            ("q.Σ", "$RABC123.Σ", "q.Σ"),
+            (".gitignore", "$RABC123.gitignore", ".gitignore"),
+            ("plain", "$RABC123", "plain"),
+            ("odd", "other.lnk", "odd"),
+        ] {
+            let id = format!(r"C:\$Recycle.Bin\S-1-5.21\{stored}");
+            let got = full_name(name.as_ref(), id.as_ref());
+            assert_eq!(got, want, "{stored}");
+        }
+    }
+
+    #[test]
+    fn the_name_comes_from_the_info_file() {
+        let info = |version: u8, path: &str| {
+            let mut v = vec![version];
+            v.resize(24, 0);
+            let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            if version == 2 {
+                v.extend((units.len() as u32).to_le_bytes());
+            }
+            v.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            if version == 1 {
+                v.resize(544, 0);
+            }
+            v
+        };
+        for version in [1, 2] {
+            let i = info(version, r"C:\한글 폴더\memo.lnk.lnk");
+            assert_eq!(name_in_info(&i).as_deref(), Some("memo.lnk.lnk"));
+            assert_eq!(name_in_info(&i[..20]), None, "cut short");
+        }
+        for bad in [vec![], info(3, r"C:\a"), info(2, ""), info(2, r"C:\")] {
+            assert_eq!(name_in_info(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]

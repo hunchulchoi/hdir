@@ -4,14 +4,14 @@
 //! `cargo test --test windows_trash -- --ignored`.
 #![cfg(windows)]
 
-use hdir::trash::system_store;
+use hdir::trash::{TrashEntry, system_store};
 
 #[test]
 #[ignore = "uses the real Recycle Bin"]
 fn delete_list_restore_and_purge_one_file() {
     let t = tempfile::tempdir().unwrap();
-    let name = format!("hdir-it-{}-한글 x.txt", std::process::id());
-    let file = t.path().join(&name);
+    let ours = Purge("one");
+    let file = t.path().join(ours.name("한글 x.txt"));
     std::fs::write(&file, "hello").unwrap();
     let store = system_store();
     assert!(store.supports_view());
@@ -41,4 +41,85 @@ fn delete_list_restore_and_purge_one_file() {
     let entry = find().expect("listed again");
     store.purge(std::slice::from_ref(&entry)).unwrap();
     assert!(find().is_none() && !file.exists());
+}
+
+/// Purges what the test put in the Recycle Bin, also when it fails.
+struct Purge(&'static str);
+
+impl Purge {
+    fn name(&self, n: &str) -> String {
+        format!("hdir-it-{}-{}-{n}", std::process::id(), self.0)
+    }
+    fn items(&self) -> Vec<TrashEntry> {
+        let all = system_store().list().unwrap_or_default();
+        let ours = |e: &TrashEntry| e.name().starts_with(&self.name(""));
+        all.into_iter().filter(ours).collect()
+    }
+}
+
+impl Drop for Purge {
+    fn drop(&mut self) {
+        let left = self.items();
+        if !left.is_empty() {
+            let _ = system_store().purge(&left);
+        }
+    }
+}
+
+/// What the list says of an item comes from the item itself: no entries of a
+/// folder are counted, and a .zip (a folder to the Shell) is a file.
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn folders_and_archives_are_told_apart() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("kind");
+    let (dir, zip) = (
+        t.path().join(ours.name("폴더")),
+        t.path().join(ours.name("a.zip")),
+    );
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("in"), "x").unwrap();
+    // an empty archive
+    let mut empty = b"PK\x05\x06".to_vec();
+    empty.resize(22, 0);
+    std::fs::write(&zip, &empty).unwrap();
+    for r in system_store().delete(&[dir.clone(), zip.clone()]) {
+        assert!(r.1.is_ok(), "{r:?}");
+    }
+    let items = ours.items();
+    let of = |p: &std::path::Path| {
+        items
+            .iter()
+            .find(|e| e.original_path().as_deref() == Some(p))
+            .map(|e| (e.is_dir, e.size))
+    };
+    assert_eq!(of(&dir), Some((true, None)));
+    assert_eq!(of(&zip), Some((false, Some(22))));
+}
+
+/// The Shell hides the extension of shortcuts; they come back with it, and
+/// not over another of that name.
+#[test]
+#[ignore = "uses the real Recycle Bin"]
+fn a_shortcut_is_restored_with_its_extension() {
+    let t = tempfile::tempdir().unwrap();
+    let ours = Purge("link");
+    let store = system_store();
+    for ext in ["lnk", "url", "lnk.lnk", "url.lnk", "txt", "Σ"] {
+        let file = t.path().join(ours.name(&format!("바로 가기.{ext}")));
+        std::fs::write(&file, "[InternetShortcut]\r\nURL=https://example.com\r\n").unwrap();
+        let d = hdir::trash::delete_tracked(&*store, std::slice::from_ref(&file));
+        assert_eq!((d.undo.len(), d.lost), (1, 0), "undo finds it");
+        let entry = ours.items().remove(0);
+        assert_eq!(entry.original_path().as_deref(), Some(file.as_path()));
+        std::fs::write(&file, "another").unwrap();
+        let r = store.restore(std::slice::from_ref(&entry));
+        assert_eq!((r.restored.len(), r.collisions.len()), (0, 1), "{r:?}");
+        std::fs::remove_file(&file).unwrap();
+        let r = store.restore(std::slice::from_ref(&entry));
+        assert_eq!(r.restored.len(), 1, "{r:?}");
+        assert!(std::fs::read(&file).unwrap().starts_with(b"[Internet"));
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
+        std::fs::remove_file(&file).unwrap();
+    }
 }
