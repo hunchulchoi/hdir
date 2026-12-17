@@ -1500,38 +1500,25 @@ pub use private_win::test_lets_everyone_in;
 pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
 
 /// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
-/// the system's code page and takes them for text in that of the user's
-/// language; a character missing there becomes `?`, a wildcard to tar, or
-/// one that looks like it: both can name another file.
+/// the system's code page; a character missing there becomes `?`, a wildcard
+/// to tar, or one that looks like it: both can name another file.
 #[cfg(windows)]
 pub fn tar_reads(arg: &OsStr) -> bool {
+    // SAFETY: no arguments.
+    in_code_page(arg, unsafe { windows_sys::Win32::Globalization::GetACP() })
+}
+
+/// Whether the code page has every character of `arg`.
+#[cfg(windows)]
+fn in_code_page(arg: &OsStr, page: u32) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Globalization::{
-        CP_ACP, GetACP, GetLocaleInfoEx, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
-    };
-    const LOCALE_IDEFAULTANSICODEPAGE: u32 = 0x1004;
-    const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+    use windows_sys::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
     const UTF8: u32 = 65001;
     if arg.as_encoded_bytes().is_ascii() {
         return true;
     }
-    // SAFETY: no arguments.
-    let system = unsafe { GetACP() };
-    let mut user = 0u32;
-    // SAFETY: a null name is the user's locale; asked for a number, it writes
-    // the two UTF-16 units `user` has room for.
-    let got = unsafe {
-        GetLocaleInfoEx(
-            std::ptr::null(),
-            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
-            (&raw mut user).cast(),
-            2,
-        )
-    };
-    if got == 0 || system != user {
-        return false;
-    }
-    if system == UTF8 {
+    // it has every character, and takes none of the options below
+    if page == UTF8 {
         return arg.to_str().is_some();
     }
     let wide: Vec<u16> = arg.encode_wide().collect();
@@ -1542,7 +1529,7 @@ pub fn tar_reads(arg: &OsStr) -> bool {
     // SAFETY: `wide` has `len` units; only the length is asked for.
     let n = unsafe {
         WideCharToMultiByte(
-            CP_ACP,
+            page,
             WC_NO_BEST_FIT_CHARS,
             wide.as_ptr(),
             len,
@@ -1553,6 +1540,24 @@ pub fn tar_reads(arg: &OsStr) -> bool {
         )
     };
     n > 0 && lost == 0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_code_page_has_only_its_own_characters() {
+    for (page, name, has) in [
+        (1252, "a b.txt", true),
+        (1252, "é€.txt", true),
+        (1252, "ő", false), // looks like `o`
+        (1252, "한글", false),
+        (1252, "＂", false), // looks like `"`
+        (949, "한글 똠방.txt", true),
+        (949, "é", false),
+        (949, "ไทย", false),
+        (65001, "한글é", true),
+    ] {
+        assert_eq!(in_code_page(OsStr::new(name), page), has, "{page} {name}");
+    }
 }
 
 #[cfg(not(windows))]

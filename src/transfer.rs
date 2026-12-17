@@ -879,15 +879,11 @@ fn send_up_packaged(
     stage: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let misread = |what: &std::ffi::OsStr| {
-        crate::tr!(
-            "이 Windows의 코드 페이지로 나타낼 수 없는 글자가 있어 보내지 않음 (다른 파일이 갈 수 있음): {}",
-            "Not sent, another file could be taken for it: this Windows' code page lacks some of its characters: {}",
-            what.to_string_lossy()
-        )
-    };
     if !crate::platform::tar_reads(name) {
-        return Err(misread(name));
+        return Err(crate::tr!(
+            "이 Windows의 코드 페이지에 없는 글자가 이름에 있어 보내지 않음 (다른 파일이 갈 수 있음). 이 항목이 든 폴더를 올리세요",
+            "Not sent: this Windows' code page lacks some characters of the name, so another file could be picked. Upload the folder it is in instead"
+        ));
     }
     let pkg = tempfile::Builder::new()
         .prefix("hdir-pkg-")
@@ -900,7 +896,11 @@ fn send_up_packaged(
             )
         })?;
     if !crate::platform::tar_reads(pkg.path().as_os_str()) {
-        return Err(misread(pkg.path().as_os_str()));
+        return Err(crate::tr!(
+            "임시 폴더 경로에 이 Windows의 코드 페이지에 없는 글자가 있어 보낼 수 없음. TEMP를 영문 경로로 바꾸세요: {}",
+            "Cannot send: this Windows' code page lacks some characters of the temp folder's path. Set TEMP to a plain path: {}",
+            pkg.path().display()
+        ));
     }
     let mut item = OsString::from("./");
     item.push(name);
@@ -945,7 +945,8 @@ pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
     v.extend(["-xpof", "-"].map(OsString::from));
     if cfg!(windows) {
         // Linux' tar does not say its names are UTF-8, and tar.exe would
-        // read them in the code page of the user's language
+        // read them in the code page of the user's language. Names that are
+        // not UTF-8 fail, as they cannot be shown in a panel either.
         v.extend(["--options", "hdrcharset=UTF-8"].map(OsString::from));
     }
     v.push("-C".into());
