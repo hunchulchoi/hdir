@@ -492,40 +492,51 @@ pub fn guard_msg(code: i32) -> Option<&'static str> {
     }
 }
 
-/// Start of the rule script for [`needs_guard`] names: stops where a file name would not
-/// stay a name.
+/// Start of the rule script for [`needs_guard`] names: stops where a file
+/// name would not stay a name.
 /// - cmd.exe parses what it and batch files are given again, so `a&md,x&.txt`
 ///   would run `md x`. Only arguments with spaces are quoted, and only in a
 ///   direct call (not by `Start-Process`, nor for `cmd /c`).
 /// - `>` takes its target as a wildcard: `r[1].log` would write `r1.log`.
 ///
-/// It looks at the commands of the script itself (what follows the guard) and
-/// which of the arguments each uses: all, once the script has variables of
-/// its own. What it cannot tell is not run. Rules that hand a name to
-/// another interpreter as code (`iex`, `powershell -Command`) are theirs to
-/// get right.
+/// Batch files and cmd get only what is known to be safe: constants and the
+/// strings [`render_ps`] makes, outside nested blocks (which have their own
+/// `$args`), judged by the text they become. Anything else is not run. Rules
+/// that hand a name to another interpreter as code (`iex`,
+/// `powershell -Command`) are theirs to get right.
+///
+/// `Statements[2]` is the first one of the rule: after the line that deletes
+/// the script and the two of the guard.
 #[cfg_attr(not(windows), allow(dead_code))]
 const PS_GUARD: &str = r#"
 $hdirStop = & {
   param([string[]]$given, $ast)
-  if (-not ($given -match '[&^%\[\]]')) { return 0 }
   $ErrorActionPreference = 'Stop'
-  function Used([string]$text) {
-    if ($loose -or $text -match '[$@]args(?!\[\d\])') { return $given }
-    [regex]::Matches($text, '\$args\[(\d)\]') | ForEach-Object { $given[[int]$_.Groups[1].Value] }
-  }
-  function Hot($names) {
-    $names -match '[&^]'
-    if (("$names" -replace '[^%]').Length -gt 1) { '%' }
+  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}]+)\}'
+  # what an argument becomes; nothing if that is not known
+  function Text($e) {
+    if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {
+      if (-not $e.Argument) { return $e.Extent.Text }
+      if ($e.Argument -is [System.Management.Automation.Language.ConstantExpressionAst]) { return $e.ParameterName + $e.Argument.Value }
+      return
+    }
+    if ($e -is [System.Management.Automation.Language.ConstantExpressionAst]) { return [string]$e.Value }
+    if ($e -isnot [System.Management.Automation.Language.ExpandableStringExpressionAst] -or $changed) { return }
+    foreach ($x in $e.NestedExpressions) { if ($x.Extent.Text -notmatch "^($var)$") { return } }
+    for ($up = $e.Parent; $up; $up = $up.Parent) {
+      if ($up -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+        $up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return }
+    }
+    [regex]::Replace($e.Value, $var, [System.Text.RegularExpressions.MatchEvaluator]{
+      param($m)
+      if ($m.Groups[1].Success) { $given[[int]$m.Groups[1].Value] }
+      else { [Environment]::GetEnvironmentVariable($m.Groups[2].Value + $m.Groups[3].Value) }
+    })
   }
   function Kind($e) {
-    if ($e -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-      $name = $e.Value
-    } elseif ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and
-      -not ($e.NestedExpressions | Where-Object { $_.Extent.Text -notmatch '^\$\{?env:[\w()]+\}?$' })) {
-      $name = $ExecutionContext.InvokeCommand.ExpandString($e.Value)
-    } else { return 'unknown' }
-    if ($own -contains $name) { return 'ok' }
+    $name = Text $e
+    if (-not $name -or $renamed -or $e.Extent.Text -match '\$args') { return 'unknown' }
+    foreach ($f in $own) { if ($f.Name -eq $name -and $f.Extent.EndOffset -le $e.Extent.StartOffset) { return 'ok' } }
     $c = Get-Command -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($c.ResolvedCommand) { $c = $c.ResolvedCommand }
     if (-not $c) { return 'unknown' }
@@ -536,24 +547,30 @@ $hdirStop = & {
     'ok'
   }
   try {
-    $from = $ast.EndBlock.Statements[2].Extent.EndOffset
-    $all = @($ast.FindAll({ $args[0].Extent.StartOffset -ge $from }, $true))
-    $own = @($all | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Name })
-    $loose = [bool]($all | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and
-      $_.VariablePath.UserPath -notmatch '^(args|null|true|false|env:.*)$' })
+    $rule = $ast.EndBlock.Statements[2].Extent.StartOffset
+    $all = @($ast.FindAll({ $args[0].Extent.StartOffset -ge $rule }, $true))
+    $code = $ast.Extent.Text.Substring($rule - $ast.Extent.StartOffset)
+    $own = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] })
+    $set = @($all | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] } | ForEach-Object { $_.Left.Extent.Text })
+    $changed = ($set -match 'args|env:') -or $code -match '(?<![${])\benv:|SetEnvironmentVariable'
+    $renamed = ($set -match 'env:path|alias:|function:') -or $code -match '(?<![${])\benv:|alias:|function:|\b(Set-Alias|New-Alias|sal|nal|SetEnvironmentVariable)\b'
+    $hot = [bool]($given -match '[&^%]')
+    $wild = [bool]("$given$PWD" -match '[\[\]]')
     foreach ($n in $all) {
       if ($n -is [System.Management.Automation.Language.FileRedirectionAst]) {
-        $t = $n.Location.Extent.Text
-        if ($t -match '\$(?!null\b|env:)' -and (@(Used $t) -match '[\[\]]')) { return 18502 }
+        if (-not $wild -or $n.Location.Extent.Text -eq '$null') { continue }
+        $to = Text $n.Location
+        if (-not $to) { return 18502 }
+        if (-not [IO.Path]::IsPathRooted($to)) { $to = "$PWD\$to" }
+        if ($to -match '[\[\]]') { return 18502 }
         continue
       }
+      if (-not $hot) { continue }
       if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
-        if ("$($n.Member)" -match '^(Start|Run|Exec|ShellExecute|Create)$' -and (Hot @(Used $n.Extent.Text))) { return 18503 }
+        if ("$($n.Member)" -match '^(Start|Run|Exec|ShellExecute)$') { return 18503 }
         continue
       }
       if ($n -isnot [System.Management.Automation.Language.CommandAst]) { continue }
-      $used = @(Used $n.Extent.Text)
-      if (-not (Hot $used)) { continue }
       $first = $n.CommandElements[0]
       if ($first -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
       $kind = Kind $first
@@ -561,20 +578,26 @@ $hdirStop = & {
         $b = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($n, $true).BoundParameters
         $f = $b['FilePath'].Value
         if (-not $f) { return 18503 }
-        if ($f.Extent.Text -match '\$args') {
-          $kind = if ($b.ContainsKey('ArgumentList')) { 'unknown' } else { 'ok' }
-        } else {
-          $kind = Kind $f
-          if ($kind -eq 'batch') { $kind = 'cmd' }
-        }
+        if ($f.Extent.Text -match '\$args' -and -not $b.ContainsKey('ArgumentList')) { continue }
+        $kind = Kind $f
+        if ($kind -eq 'batch' -or $kind -eq 'start') { $kind = 'cmd' }
       }
-      if ($kind -eq 'unknown') { return 18503 }
-      if ($kind -eq 'cmd') { return 18501 }
-      if ($kind -eq 'batch') {
-        $bare = @($used -match '[&^]') -notmatch '\s'
-        $quote = $n.CommandElements | Where-Object { "$($_.Value)".Contains('"') -and $_.Extent.Text -notmatch '^"[^"`]*"$' }
-        if ($bare -or $quote -or (Hot $used) -contains '%') { return 18501 }
+      if ($kind -eq 'ok') { continue }
+      # cmd, a batch file or unknown: constants are the rule's own
+      $texts = @(); $named = @()
+      foreach ($e in @($n.CommandElements | Select-Object -Skip 1)) {
+        $text = Text $e
+        if ($null -eq $text) { return 18503 }
+        $texts += $text
+        if ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $e.Extent.Text -match '\$args') { $named += $text }
       }
+      if ($changed) { return 18503 }
+      $odd = @($named -match '[&^]')
+      if ($odd -and ($kind -ne 'batch' -or ($odd -notmatch '\s') -or "$texts".Contains('"'))) {
+        if ($kind -eq 'unknown') { return 18503 }
+        return 18501
+      }
+      if ("$named".Contains('%') -and ("$texts" -replace '[^%]').Length -gt 1) { return 18501 }
     }
     0
   } catch { 18503 }
@@ -1159,17 +1182,39 @@ name = "build"
                 GUARD_UNKNOWN,
             );
             // a name that takes a detour
-            refused(tight, &format!("$p = \"{{}}\"; & '{tool}' $p"), GUARD_BATCH);
-            refused(
-                tight,
-                &format!("\"{{}}\" | % {{{{ & '{tool}' $_ }}}}"),
-                GUARD_BATCH,
-            );
-            refused(
-                tight,
-                &format!("function f($p) {{{{ & '{tool}' $p }}}}; f {{}}"),
-                GUARD_BATCH,
-            );
+            for cmd in [
+                "$p = \"{}\"; T $p",
+                "\"{}\" | % {{ T $_ }}",
+                "function f($p) {{ T $p }}; f {}",
+                "function f {{ T $args[1] }}; f x {}",
+                "& {{ T $args[1] }} x {}",
+                "& {{ T {} }} {name}",
+                "$env:F = {}; T $env:F",
+                "$env:F = {}; T \"$env:F\"",
+                "Set-Item env:F {}; cmd /c 'echo %F%'",
+                "$env:F = {}; cmd /c 'echo %F%'",
+                "Set-Alias findstr TOOL; findstr {}",
+                "$q = 'a\"b'; T $q {}",
+                "T ('a\"b') {}",
+                "$a = @({}); T @a",
+            ] {
+                let cmd = cmd
+                    .replace("T ", &format!("& '{tool}' "))
+                    .replace("TOOL", &format!("'{tool}'"));
+                refused(spaced, &cmd, GUARD_UNKNOWN);
+            }
+            // a folder with a space does not protect a name taken out of it
+            let space = root.join("my dir");
+            std::fs::create_dir_all(&space).unwrap();
+            for leaf in [
+                "(Split-Path -Leaf {})",
+                "(Get-Item -LiteralPath {}).Name",
+                "([IO.Path]::GetFileName(\"{}\"))",
+            ] {
+                let (got, o) = run_in(&space, ps, tight, &format!("& '{tool}' {leaf}"));
+                assert_eq!(got, GUARD_UNKNOWN, "{ps} {leaf}: {o}");
+                assert!(!ran.exists());
+            }
             for name in [tight, spaced] {
                 for cmd in [
                     "cmd /c echo {}".to_string(),
@@ -1179,6 +1224,7 @@ name = "build"
                     format!("Start-Process -Wait -FilePath:'{tool}' -ArgumentList {{}}"),
                     r#"Start-Process -Wait -FilePath "$env:HDIR_T\tool.cmd" {}"#.to_string(),
                     format!(r#"& '{tool}' 'a"b' {{}}"#),
+                    format!(r#"& '{tool}' -o:'a"b' {{}}"#),
                 ] {
                     refused(name, &cmd, GUARD_BATCH);
                 }
@@ -1199,11 +1245,13 @@ name = "build"
                 "Get-Content -LiteralPath {} | Set-Content copy.tmp",
                 r#"& "$env:SystemRoot\System32\findstr.exe" x {}"#,
                 "& {{ Get-Date }}; Get-Item -LiteralPath {}",
+                "$x = 1; & \"$env:HDIR_T\\tool.cmd\" ok; gi -LiteralPath {}",
                 "function f($p) {{ Get-Item -LiteralPath $p }}; f {}",
                 "Start-Process -Wait -WindowStyle Hidden findstr.exe 'x nofile'; gi -LiteralPath {}",
             ] {
                 fine(tight, cmd);
             }
+            std::fs::remove_file(&ran).unwrap(); // by `tool.cmd ok`
             std::fs::write(root.join("r1.log"), "keep").unwrap();
             let cat = "Get-Content -LiteralPath {}";
             refused("r[1].txt", &format!("{cat}>{{name}}.log"), GUARD_REDIRECT);
@@ -1216,7 +1264,17 @@ name = "build"
                 std::fs::read_to_string(root.join("r1.log")).unwrap(),
                 "keep"
             );
-            for target in [r">{dir}\o.tmp", ">o.tmp", " 2>$null"] {
+            refused(
+                "r[1].txt",
+                "$env:F = {name}; gc -LiteralPath {} > \"$env:F.log\"",
+                GUARD_REDIRECT,
+            );
+            for target in [
+                r">{dir}\o.tmp",
+                ">o.tmp",
+                " 2>$null",
+                r"|%{{ $_ }}>{dir}\o.tmp",
+            ] {
                 fine("r[1].txt", &format!("{cat}{target}"));
             }
         }
