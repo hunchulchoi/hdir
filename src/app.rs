@@ -2943,9 +2943,20 @@ impl App {
             let spawned = std::thread::Builder::new()
                 .name("hdir-spawn".into())
                 .spawn(move || {
-                    let started = plan
-                        .into_argv()
-                        .and_then(|argv| launcher.spawn_detached(&argv, &cwd));
+                    let started = plan.prepare().and_then(|(argv, script)| {
+                        let (tx, label, left) = (tx.clone(), err_label.clone(), script.clone());
+                        let on_exit = move |code: Option<i32>| {
+                            assoc::remove_script(left);
+                            // a background program has no screen to say it on
+                            if let Some(e) = code.and_then(assoc::guard_msg) {
+                                let _ = tx
+                                    .send(crate::tr!("오류: {label}: {e}", "Error: {label}: {e}"));
+                            }
+                        };
+                        launcher
+                            .spawn_watched(&argv, &cwd, Box::new(on_exit))
+                            .inspect_err(|_| assoc::remove_script(script))
+                    });
                     let msg = match started {
                         Ok(()) => crate::tr!("실행: {shown}", "Run: {shown}"),
                         Err(e) => crate::tr!("오류: {err_label}: {e}", "Error: {err_label}: {e}"),
@@ -3047,7 +3058,7 @@ impl App {
         let wait = job.mode == RunMode::Wait;
         let outcome = suspend(&mut || {
             // nothing ran: no output to wait for
-            let argv = match job.plan.clone().into_argv() {
+            let (argv, script) = match job.plan.clone().prepare() {
                 Ok(a) => a,
                 Err(e) => return Err(e),
             };
@@ -3055,6 +3066,7 @@ impl App {
                 let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
                 guard.map_or(e, str::to_string)
             });
+            assoc::remove_script(script);
             if wait {
                 launcher.wait_key();
             }
@@ -8298,6 +8310,7 @@ mod tests {
             fail_run: Mutex<Option<String>>,
             fail_spawn: Mutex<Option<String>>,
             spawn_delay: Mutex<Option<Duration>>,
+            exit: Mutex<Option<i32>>,
         }
 
         fn line(kind: &str, argv: &[OsString], cwd: &Path) -> String {
@@ -8317,6 +8330,20 @@ mod tests {
                 }
                 self.log.lock().unwrap().push(line("spawn", argv, cwd));
                 self.fail_spawn.lock().unwrap().clone().map_or(Ok(()), Err)
+            }
+            fn spawn_watched(
+                &self,
+                argv: &[OsString],
+                cwd: &Path,
+                on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
+            ) -> Result<(), String> {
+                self.spawn_detached(argv, cwd)?;
+                let code = *self.exit.lock().unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    on_exit(code);
+                });
+                Ok(())
             }
             fn wait_key(&self) {
                 self.log.lock().unwrap().push("wait_key".into());
@@ -8577,6 +8604,48 @@ mod tests {
             fs::write(root.join(name), "y").unwrap();
             e.app.reload_panel(0, None);
             settle(&mut e.app);
+        }
+
+        const BG: &str = "[[assoc]]\next = [\"txt\"]\ncmd = \"cat {}\"\nbackground = true\n";
+
+        #[test]
+        fn a_refused_background_rule_says_why() {
+            let mut e = env(BG);
+            *e.fake.exit.lock().unwrap() = Some(assoc::GUARD_BATCH);
+            press(&mut e.app, KeyCode::Enter);
+            let why = assoc::guard_msg(assoc::GUARD_BATCH).unwrap();
+            tick_until(&mut e.app, "the reason", |a| {
+                a.status.as_deref().is_some_and(|s| s.contains(why))
+            });
+        }
+
+        /// The fake never runs the script, so nothing but the app removes it.
+        #[cfg(windows)]
+        #[test]
+        fn a_script_that_did_not_run_is_removed() {
+            let script = |e: &Env| {
+                let l = log(e).into_iter().find(|l| l.contains(".ps1")).unwrap();
+                let p = l.split('|').find(|p| p.ends_with(".ps1")).unwrap();
+                PathBuf::from(p)
+            };
+            let gone = |p: PathBuf| {
+                let end = Instant::now() + Duration::from_secs(5);
+                while p.exists() {
+                    assert!(Instant::now() < end, "{p:?} is left");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let mut e = env(CAT);
+            press(&mut e.app, KeyCode::Enter);
+            run_pending_logged(&mut e);
+            gone(script(&e));
+            for fail in [None, Some("no program".to_string())] {
+                let mut e = env(BG);
+                *e.fake.fail_spawn.lock().unwrap() = fail;
+                press(&mut e.app, KeyCode::Enter);
+                tick_until(&mut e.app, "spawn", |a| a.status.is_some());
+                gone(script(&e));
+            }
         }
 
         fn quiet_ticks(app: &mut App) {

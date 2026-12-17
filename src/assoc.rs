@@ -1,7 +1,7 @@
 //! Extension associations: rule matching and shell-safe command templates.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -259,7 +259,7 @@ pub enum RunMode {
 }
 
 /// A command to run. On Windows it may need a script file, which is written
-/// only by [`Plan::into_argv`]: that is IO, so not for the UI thread.
+/// only by [`Plan::prepare`]: that is IO, so not for the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     argv: Vec<OsString>,
@@ -274,13 +274,19 @@ impl From<Vec<OsString>> for Plan {
 }
 
 impl Plan {
-    /// The argv, with its script (if any) written to a temporary file; the
-    /// script deletes itself when it runs.
-    pub fn into_argv(self) -> Result<Vec<OsString>, String> {
+    #[cfg(test)]
+    fn into_argv(self) -> Result<Vec<OsString>, String> {
+        self.prepare().map(|(argv, _)| argv)
+    }
+
+    /// The argv, and the temporary script written for it, if any. The script
+    /// deletes itself when it runs; a program that did not start or a script
+    /// with a syntax error leaves it, so [`remove_script`] it at the end.
+    pub fn prepare(self) -> Result<(Vec<OsString>, Option<PathBuf>), String> {
         use std::io::Write;
         let mut argv = self.argv;
         let Some((at, text)) = self.script else {
-            return Ok(argv);
+            return Ok((argv, None));
         };
         let mut f = tempfile::Builder::new()
             .prefix("hdir-assoc-")
@@ -304,8 +310,15 @@ impl Plan {
                 "Could not keep temporary script: {e}"
             )
         })?;
-        argv.insert(at, path.into_os_string());
-        Ok(argv)
+        argv.insert(at, path.clone().into_os_string());
+        Ok((argv, Some(path)))
+    }
+}
+
+/// Remove what [`Plan::prepare`] wrote, if it is still there.
+pub fn remove_script(script: Option<PathBuf>) {
+    if let Some(p) = script {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -512,7 +525,7 @@ const PS_GUARD: &str = r#"
 $hdirStop = & {
   param([string[]]$given, $ast)
   $ErrorActionPreference = 'Stop'
-  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}]+)\}'
+  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}$]+)\}'
   # what an argument becomes; nothing if that is not known
   function Text($e) {
     if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {
@@ -596,7 +609,7 @@ $hdirStop = & {
         if ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $e.Extent.Text -match '\$args') { $named += $text }
       }
       if ($changed) { return 18503 }
-      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd') { return 18501 }
+      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd|%=') { return 18501 }
       $odd = @($named -match '[&^]')
       if ($odd -and ($kind -ne 'batch' -or ($odd -notmatch '\s') -or "$texts".Contains('"'))) {
         if ($kind -eq 'unknown') { return 18503 }
@@ -1231,6 +1244,8 @@ name = "build"
                 assert_eq!(got, GUARD_UNKNOWN, "{ps} {leaf}: {o}");
                 assert!(!ran.exists());
             }
+            // only text around the name, whatever it looks like
+            refused(tight, &format!("& '{tool}' ${{env:{{name}}}}"), GUARD_BATCH);
             for name in [tight, spaced] {
                 for cmd in [
                     "cmd /c echo {}".to_string(),

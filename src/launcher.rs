@@ -32,6 +32,17 @@ pub trait Launcher: Send + Sync {
     fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String>;
     /// Start `argv` in `cwd` with null stdio and do not wait for it.
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String>;
+    /// Like [`spawn_detached`](Self::spawn_detached); `on_exit` gets the exit
+    /// code once the program has ended, on another thread. (A launcher that
+    /// does not watch its programs never calls it.)
+    fn spawn_watched(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        _on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
+    ) -> Result<(), String> {
+        self.spawn_detached(argv, cwd)
+    }
     /// Print [`press_any_key`] and block until a key is pressed.
     fn wait_key(&self);
 
@@ -90,6 +101,15 @@ impl Launcher for SystemLauncher {
     }
 
     fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
+        self.spawn_watched(argv, cwd, Box::new(|_| ()))
+    }
+
+    fn spawn_watched(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        on_exit: Box<dyn FnOnce(Option<i32>) + Send>,
+    ) -> Result<(), String> {
         let mut child = command(argv, cwd)?
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -98,7 +118,7 @@ impl Launcher for SystemLauncher {
             .map_err(|e| e.to_string())?;
         // Reap it so a finished program does not linger as a zombie.
         std::thread::spawn(move || {
-            let _ = child.wait();
+            on_exit(child.wait().ok().and_then(|s| s.code()));
         });
         Ok(())
     }
@@ -228,5 +248,19 @@ mod tests {
             );
             assert_eq!(SystemLauncher.run_shell(&sh("exit 3"), t.path()), Ok(3));
         });
+    }
+
+    #[test]
+    fn a_watched_program_reports_its_exit_code() {
+        let t = tempfile::tempdir().unwrap();
+        let missing = vec![OsString::from("hdir-no-such-program")];
+        for (argv, want) in [(sh("exit 7"), Some(7)), (missing, None)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done = Box::new(move |c| tx.send(c).unwrap());
+            let r = SystemLauncher.spawn_watched(&argv, t.path(), done);
+            assert_eq!(r.is_ok(), want.is_some(), "{argv:?}: {r:?}");
+            let got = rx.recv_timeout(std::time::Duration::from_secs(20)).ok();
+            assert_eq!(got, want.map(Some), "{argv:?}");
+        }
     }
 }
