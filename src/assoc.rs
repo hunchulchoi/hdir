@@ -376,7 +376,9 @@ pub fn render_ps(template: &str) -> Result<String, String> {
             && ['"', '\'']
                 .iter()
                 .any(|&q| piece.starts_with(q) && piece.ends_with(q));
-        stream || quoted || PH.iter().any(|(p, _)| piece.ends_with(p))
+        // the end of a script block, a variable
+        let token = piece.ends_with("}}") || piece.starts_with('$');
+        stream || quoted || token || PH.iter().any(|(p, _)| piece.ends_with(p))
     };
     let mut out = String::new();
     let mut used = false;
@@ -469,55 +471,123 @@ pub fn render_ps(template: &str) -> Result<String, String> {
 /// Exit codes of [`PS_GUARD`].
 pub const GUARD_BATCH: i32 = 18501;
 pub const GUARD_REDIRECT: i32 = 18502;
+pub const GUARD_UNKNOWN: i32 = 18503;
 
 /// What a [`PS_GUARD`] exit code means, for the user.
 pub fn guard_msg(code: i32) -> Option<&'static str> {
     match code {
         GUARD_BATCH => Some(crate::i18n::t(
-            "실행하지 않음: 이름의 &, ^, %가 배치 파일(.cmd, .bat)에서 명령으로 실행될 수 있음",
-            "Not run: the &, ^ or % in the name could run as a command in a batch file (.cmd, .bat)",
+            "실행하지 않음: 이름의 &, ^, %가 배치 파일(.cmd, .bat)이나 cmd에서 명령이 될 수 있음",
+            "Not run: the &, ^ or % in the name could become a command in a batch file (.cmd, .bat) or cmd",
         )),
         GUARD_REDIRECT => Some(crate::i18n::t(
             "실행하지 않음: 이름에 [ ]가 있으면 >가 다른 파일에 쓸 수 있음. Set-Content -LiteralPath를 쓰세요",
             "Not run: with [ ] in the name, > could write to another file. Use Set-Content -LiteralPath",
         )),
+        GUARD_UNKNOWN => Some(crate::i18n::t(
+            "실행하지 않음: 이름에 &, ^, %가 있는데 규칙의 프로그램이 배치 파일인지 확인할 수 없음",
+            "Not run: the name has &, ^ or % and it is unclear whether the rule's program is a batch file",
+        )),
         _ => None,
     }
 }
 
-/// Start of every Windows rule script: stops where a file name would not
+/// Start of the rule script for [`needs_guard`] names: stops where a file name would not
 /// stay a name.
-/// - cmd.exe parses a batch file's arguments again, so `a&md,x&.txt` would
-///   run `md x`. PowerShell quotes only arguments with spaces. A command that
-///   cannot be resolved counts as a batch file.
+/// - cmd.exe parses what it and batch files are given again, so `a&md,x&.txt`
+///   would run `md x`. Only arguments with spaces are quoted, and only in a
+///   direct call (not by `Start-Process`, nor for `cmd /c`).
 /// - `>` takes its target as a wildcard: `r[1].log` would write `r1.log`.
+///
+/// It looks at the commands of the script itself (what follows the guard) and
+/// which of the arguments each uses: all, once the script has variables of
+/// its own. What it cannot tell is not run. Rules that hand a name to
+/// another interpreter as code (`iex`, `powershell -Command`) are theirs to
+/// get right.
 #[cfg_attr(not(windows), allow(dead_code))]
 const PS_GUARD: &str = r#"
-if ($args | Where-Object { ($_ -match '[&^]' -and $_ -notmatch '\s') -or $_ -match '%[^%]+%' }) {
-  $hdirBad = $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
-    $first = $_.CommandElements[0]
-    $name = $_.GetCommandName()
-    if (-not $name) { return $first -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] }
-    $found = Get-Command -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found.ResolvedCommand) { $found = $found.ResolvedCommand }
-    if (-not $found) { return $true }
-    if ($found.Name -eq 'Start-Process') {
-      foreach ($e in $_.CommandElements) {
-        if ($e -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-          $p = Get-Command -Name $e.Value -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ("$($p.Source) $($e.Value)" -match '\.(cmd|bat)\b|\bcmd(\.exe)?$') { return $true }
+$hdirStop = & {
+  param([string[]]$given, $ast)
+  if (-not ($given -match '[&^%\[\]]')) { return 0 }
+  $ErrorActionPreference = 'Stop'
+  function Used([string]$text) {
+    if ($loose -or $text -match '[$@]args(?!\[\d\])') { return $given }
+    [regex]::Matches($text, '\$args\[(\d)\]') | ForEach-Object { $given[[int]$_.Groups[1].Value] }
+  }
+  function Hot($names) {
+    $names -match '[&^]'
+    if (("$names" -replace '[^%]').Length -gt 1) { '%' }
+  }
+  function Kind($e) {
+    if ($e -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+      $name = $e.Value
+    } elseif ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and
+      -not ($e.NestedExpressions | Where-Object { $_.Extent.Text -notmatch '^\$\{?env:[\w()]+\}?$' })) {
+      $name = $ExecutionContext.InvokeCommand.ExpandString($e.Value)
+    } else { return 'unknown' }
+    if ($own -contains $name) { return 'ok' }
+    $c = Get-Command -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c.ResolvedCommand) { $c = $c.ResolvedCommand }
+    if (-not $c) { return 'unknown' }
+    if ($c.Name -eq 'Start-Process') { return 'start' }
+    if ($c.CommandType -ne 'Application') { return 'ok' }
+    if ($c.Source -match '\\cmd\.exe$') { return 'cmd' }
+    if ($c.Source -match '\.(cmd|bat)$') { return 'batch' }
+    'ok'
+  }
+  try {
+    $from = $ast.EndBlock.Statements[2].Extent.EndOffset
+    $all = @($ast.FindAll({ $args[0].Extent.StartOffset -ge $from }, $true))
+    $own = @($all | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Name })
+    $loose = [bool]($all | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and
+      $_.VariablePath.UserPath -notmatch '^(args|null|true|false|env:.*)$' })
+    foreach ($n in $all) {
+      if ($n -is [System.Management.Automation.Language.FileRedirectionAst]) {
+        $t = $n.Location.Extent.Text
+        if ($t -match '\$(?!null\b|env:)' -and (@(Used $t) -match '[\[\]]')) { return 18502 }
+        continue
+      }
+      if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+        if ("$($n.Member)" -match '^(Start|Run|Exec|ShellExecute|Create)$' -and (Hot @(Used $n.Extent.Text))) { return 18503 }
+        continue
+      }
+      if ($n -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+      $used = @(Used $n.Extent.Text)
+      if (-not (Hot $used)) { continue }
+      $first = $n.CommandElements[0]
+      if ($first -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { continue }
+      $kind = Kind $first
+      if ($kind -eq 'start') {
+        $b = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($n, $true).BoundParameters
+        $f = $b['FilePath'].Value
+        if (-not $f) { return 18503 }
+        if ($f.Extent.Text -match '\$args') {
+          $kind = if ($b.ContainsKey('ArgumentList')) { 'unknown' } else { 'ok' }
+        } else {
+          $kind = Kind $f
+          if ($kind -eq 'batch') { $kind = 'cmd' }
         }
       }
+      if ($kind -eq 'unknown') { return 18503 }
+      if ($kind -eq 'cmd') { return 18501 }
+      if ($kind -eq 'batch') {
+        $bare = @($used -match '[&^]') -notmatch '\s'
+        $quote = $n.CommandElements | Where-Object { "$($_.Value)".Contains('"') -and $_.Extent.Text -notmatch '^"[^"`]*"$' }
+        if ($bare -or $quote -or (Hot $used) -contains '%') { return 18501 }
+      }
     }
-    $found.CommandType -eq 'Application' -and $found.Source -match '(\.(cmd|bat)|\\cmd\.exe)$'
-  }
-  if ($hdirBad) { exit 18501 }
-}
-if ("$args" -match '[\[\]]') {
-  $hdirBad = $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FileRedirectionAst] }, $true) | Where-Object { $_.Location.Extent.Text -match '\$args' }
-  if ($hdirBad) { exit 18502 }
-}
+    0
+  } catch { 18503 }
+} $args $MyInvocation.MyCommand.ScriptBlock.Ast
+if ($hdirStop) { exit $hdirStop }
 "#;
+
+/// Whether a path has characters [`PS_GUARD`] looks at. The guard takes a
+/// noticeable part of a second, so other names go without it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn needs_guard(path: &Path) -> bool {
+    path.to_string_lossy().contains(['&', '^', '%', '[', ']'])
+}
 
 #[cfg(unix)]
 fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
@@ -548,9 +618,14 @@ fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => cwd,
     };
+    let guard = if needs_guard(path) || needs_guard(dir) {
+        PS_GUARD
+    } else {
+        ""
+    };
     // BOM: Windows PowerShell reads a BOM-less script as the ANSI code page
     let script = format!(
-        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{PS_GUARD}\r\n{body}\r\n"
+        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{guard}\r\n{body}\r\n"
     );
     let ps = if matches!(
         Path::new(shell)
@@ -1022,59 +1097,140 @@ name = "build"
     #[cfg(windows)]
     #[test]
     fn names_that_would_not_stay_names_are_not_run() {
+        check_names("pwsh");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_would_not_stay_names_are_not_run_by_windows_powershell() {
+        check_names("powershell");
+    }
+
+    #[cfg(windows)]
+    fn check_names(ps: &str) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
-        std::fs::write(root.join("tool.cmd"), "@echo %* > ran.txt\r\n").unwrap();
-        let tool = root.join("tool.cmd");
-        let tool = tool.display();
-        let run = |ps: &str, name: &str, cmd: &str| {
-            let file = root.join(name);
+        // a batch file, and the folder it is in with an odd name
+        std::fs::write(root.join("tool.cmd"), "@echo %* > \"%~dp0ran.txt\"\r\n").unwrap();
+        let tool = root.join("tool.cmd").display().to_string();
+        let odd = root.join("R&D");
+        std::fs::create_dir(&odd).unwrap();
+        let ran = root.join("ran.txt");
+        let run_in = |dir: &Path, ps: &str, name: &str, cmd: &str| {
+            let file = dir.join(name);
             std::fs::write(&file, "x").unwrap();
-            let (plan, _) = plan_run(&ext_rule(&["txt"], cmd), &file, root, ps).unwrap();
+            let (plan, _) = plan_run(&ext_rule(&["txt"], cmd), &file, dir, ps).unwrap();
             let argv = plan.into_argv().unwrap();
             let o = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
-                .current_dir(root)
+                .current_dir(dir)
+                .env("HDIR_T", root)
                 .output()
                 .unwrap();
             assert!(!Path::new(&argv[5]).exists(), "the script is gone");
-            o.status.code().unwrap()
+            let made = std::fs::read_dir(dir).unwrap().flatten();
+            let made: Vec<_> = made
+                .filter(|e| e.file_name().to_string_lossy().starts_with("pwned"))
+                .collect();
+            assert!(made.is_empty(), "{ps} {name} {cmd}: {made:?}");
+            (o.status.code().unwrap(), format!("{o:?}"))
         };
-        let evil = "a&md,pwned&b.txt";
-        for ps in ["pwsh", "powershell"] {
-            for cmd in [
-                format!("& '{tool}' {{}}"),
-                format!("Set-Location '{}'; .\\tool.cmd {{}}", root.display()),
-                format!("Start-Process -Wait '{tool}' {{}}"),
-                "cmd /c echo {}".to_string(),
-                "cmd /c echo %OS%{name}".to_string(),
-            ] {
-                assert_eq!(run(ps, evil, &cmd), GUARD_BATCH, "{ps} {cmd}");
-                assert!(!root.join("pwned").exists() && !root.join("ran.txt").exists());
+        let (tight, spaced) = ("a&md,pwned&b.txt", "a &md pwned &b.txt");
+        {
+            let run = |name: &str, cmd: &str| run_in(root, ps, name, cmd);
+            let refused = |name: &str, cmd: &str, code: i32| {
+                let (got, o) = run(name, cmd);
+                assert_eq!(got, code, "{ps} {name} {cmd}: {o}");
+                assert!(!ran.exists(), "{ps} {name} {cmd}");
+            };
+            let fine = |name: &str, cmd: &str| {
+                let (got, o) = run(name, cmd);
+                assert_eq!(got, 0, "{ps} {name} {cmd}: {o}");
+            };
+            refused(tight, &format!("& '{tool}' {{}}"), GUARD_BATCH);
+            refused(tight, r#"& "$env:HDIR_T\tool.cmd" {}"#, GUARD_BATCH);
+            refused("%OS%.txt", &format!("& '{tool}' {{}}"), GUARD_BATCH);
+            // what is not known to be harmless
+            refused(tight, &format!("$t='{tool}'; & $t {{}}"), GUARD_UNKNOWN);
+            refused(tight, r"Set-Location {dir}; .\tool.cmd {}", GUARD_BATCH);
+            refused(
+                spaced,
+                "[Diagnostics.Process]::Start('cmd', \"/c {}\")",
+                GUARD_UNKNOWN,
+            );
+            // a name that takes a detour
+            refused(tight, &format!("$p = \"{{}}\"; & '{tool}' $p"), GUARD_BATCH);
+            refused(
+                tight,
+                &format!("\"{{}}\" | % {{{{ & '{tool}' $_ }}}}"),
+                GUARD_BATCH,
+            );
+            refused(
+                tight,
+                &format!("function f($p) {{{{ & '{tool}' $p }}}}; f {{}}"),
+                GUARD_BATCH,
+            );
+            for name in [tight, spaced] {
+                for cmd in [
+                    "cmd /c echo {}".to_string(),
+                    r#"cmd /c "echo {}""#.to_string(),
+                    format!("Start-Process -Wait '{tool}' {{}}"),
+                    format!("start -Wait '{tool}' {{}}"),
+                    format!("Start-Process -Wait -FilePath:'{tool}' -ArgumentList {{}}"),
+                    r#"Start-Process -Wait -FilePath "$env:HDIR_T\tool.cmd" {}"#.to_string(),
+                    format!(r#"& '{tool}' 'a"b' {{}}"#),
+                ] {
+                    refused(name, &cmd, GUARD_BATCH);
+                }
             }
-            // an ordinary name, and a name with a space, which is quoted
-            for name in ["ok.txt", "R & D.txt", "100%.txt"] {
-                assert_eq!(run(ps, name, &format!("& '{tool}' {{}}")), 0, "{ps} {name}");
-                let ran = std::fs::read_to_string(root.join("ran.txt")).unwrap();
-                assert!(ran.contains(name), "{ps} {name}: {ran}");
-                std::fs::remove_file(root.join("ran.txt")).unwrap();
+            // a direct call quotes a name with spaces; ordinary names
+            for name in ["ok.txt", "R & D.txt", "100%.txt", spaced] {
+                fine(name, &format!("& '{tool}' {{}}"));
+                let got = std::fs::read_to_string(&ran).unwrap();
+                assert!(got.contains(name), "{ps} {name}: {got}");
+                std::fs::remove_file(&ran).unwrap();
             }
+            // only the argument used counts
+            let (got, o) = run_in(&odd, ps, "ok.txt", &format!("& '{tool}' {{name}}"));
+            assert_eq!(got, 0, "{ps}: {o}");
+            std::fs::remove_file(&ran).unwrap();
             // no batch file: any name is fine
-            let copy = "Get-Content -LiteralPath {} | Set-Content copy.txt";
-            assert_eq!(run(ps, evil, copy), 0, "{ps}");
-            std::fs::remove_file(root.join("copy.txt")).unwrap();
+            for cmd in [
+                "Get-Content -LiteralPath {} | Set-Content copy.tmp",
+                r#"& "$env:SystemRoot\System32\findstr.exe" x {}"#,
+                "& {{ Get-Date }}; Get-Item -LiteralPath {}",
+                "function f($p) {{ Get-Item -LiteralPath $p }}; f {}",
+                "Start-Process -Wait -WindowStyle Hidden findstr.exe 'x nofile'; gi -LiteralPath {}",
+            ] {
+                fine(tight, cmd);
+            }
             std::fs::write(root.join("r1.log"), "keep").unwrap();
-            let redirect = "Get-Content -LiteralPath {}>{name}.log";
-            assert_eq!(run(ps, "r[1].txt", redirect), GUARD_REDIRECT, "{ps}");
+            let cat = "Get-Content -LiteralPath {}";
+            refused("r[1].txt", &format!("{cat}>{{name}}.log"), GUARD_REDIRECT);
+            refused(
+                "r[1].txt",
+                &format!("$f = \"{{name}}.log\"; {cat} > $f"),
+                GUARD_REDIRECT,
+            );
             assert_eq!(
                 std::fs::read_to_string(root.join("r1.log")).unwrap(),
                 "keep"
             );
-            assert_eq!(run(ps, "r[1].txt", "Get-Item -LiteralPath {} 2>err"), 0);
+            for target in [r">{dir}\o.tmp", ">o.tmp", " 2>$null"] {
+                fine("r[1].txt", &format!("{cat}{target}"));
+            }
         }
-        for c in [GUARD_BATCH, GUARD_REDIRECT] {
-            assert!(PS_GUARD.contains(&format!("exit {c}")) && guard_msg(c).is_some());
+        for c in [GUARD_BATCH, GUARD_REDIRECT, GUARD_UNKNOWN] {
+            assert!(PS_GUARD.contains(&format!("return {c}")) && guard_msg(c).is_some());
         }
+    }
+
+    #[test]
+    fn only_names_with_special_characters_are_guarded() {
+        for c in ['&', '^', '%', '[', ']'] {
+            assert!(needs_guard(Path::new(&format!("d{c}r/a.txt"))), "{c}");
+        }
+        assert!(!needs_guard(Path::new("C:\\한글 폴더\\a (1),'b'.txt")));
     }
 
     #[test]
@@ -1199,6 +1355,11 @@ mod ps_tests {
                 r#"tool {}>"{dir}\a b.txt""#,
                 r#"tool "$($args[0])">"$($args[1])\a b.txt""#,
             ),
+            (
+                r"gc {}|%{{ $_ }}>{dir}\o",
+                r#"gc "$($args[0])"|%{ $_ }>"$($args[1])\o""#,
+            ),
+            (r"echo $x>{dir}\o", r#"echo $x>"$($args[1])\o""#),
             // a bare word with `>` in it is text to PowerShell
             ("tool {name}->b", r#"tool "$($args[2])->b""#),
             ("tool a->b {}", r#"tool a->b "$($args[0])""#),
