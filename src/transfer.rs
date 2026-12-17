@@ -485,13 +485,13 @@ pub fn restrict_cmd(stage: &[u8], name: &[u8]) -> Vec<u8> {
 
 /// Prints, NUL-terminated and relative to `dir`, what in `dir/name` other users
 /// may not read (folders: list and enter). What is in such a folder is not
-/// listed, nor are links. Fails when some folder cannot be looked into.
+/// listed, nor are links. Fails when some folder cannot be looked into, or
+/// `dir` is no longer the folder `id` names.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn private_scan_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
+pub fn private_scan_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8]) -> Vec<u8> {
     cat(&[
-        b"cd -- ",
-        &sh_quote(dir),
-        b" || exit 1; find ./",
+        &in_src_dir(os, dir, id),
+        b"find ./",
         &sh_quote(name),
         b" ! -type l \\( -type d ! -perm -005 -o ! -type d ! -perm -004 \\) \
           -exec sh -c 'for f do printf \"%s\\0\" \"$f\"; done' sh {} + -prune",
@@ -511,7 +511,13 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
             let mut path = PathBuf::new();
             for part in rec.strip_prefix(b"./")?.split(|&c| c == b'/') {
                 let part = crate::platform::os_from_bytes(part.to_vec());
-                if !crate::platform::usable_remote_name(&part) {
+                // tar.exe writes `a:b` as `a_b`; opening `a:b` would reach
+                // into another file, `a`
+                let renamed = cfg!(windows)
+                    && part
+                        .to_string_lossy()
+                        .contains([':', '*', '?', '"', '<', '>', '|']);
+                if renamed || !crate::platform::usable_remote_name(&part) {
                     return None;
                 }
                 path.push(part);
@@ -1780,16 +1786,16 @@ fn rename_and_share(
     to: &Path,
     rename: &dyn Fn() -> std::io::Result<()>,
 ) -> (std::io::Result<()>, Option<String>) {
-    use crate::platform::{inherit_dacl, is_dacl_protected, open_for_dacl};
-    let keep = open_for_dacl(src).and_then(|f| is_dacl_protected(&f));
+    use crate::platform::{ItemId, inherit_from_folder};
+    let was = ItemId::of_path(src);
     if let Err(e) = rename() {
         return (Err(e), None);
     }
     // Opened anew: on a network share a handle from before still goes by the
     // old place, and would inherit from the stage again.
-    let shared = match keep {
-        Ok(true) => Ok(()),
-        Ok(false) => open_for_dacl(to).and_then(|f| inherit_dacl(&f)),
+    let shared = match was {
+        Ok(id) if id.is_private() => Ok(()),
+        Ok(id) => inherit_from_folder(to, id),
         Err(e) => Err(e),
     };
     let w = shared.err().map(|e| {
@@ -2141,7 +2147,11 @@ fn restrict(stage: &Stage, name: &OsString) -> Result<(), String> {
         Stage::Local(t, _) => {
             let item = t.path().join(name);
             #[cfg(windows)]
-            let r = crate::platform::make_private(&item);
+            let r = if t.is_private() {
+                crate::platform::make_private(&item)
+            } else {
+                return Ok(()); // the warning says so
+            };
             #[cfg(not(windows))]
             let r = crate::platform::strip_group_other(&item);
             r.map_err(|e| e.to_string())
@@ -2153,33 +2163,57 @@ fn restrict(stage: &Stage, name: &OsString) -> Result<(), String> {
     }
 }
 
-/// Windows has no mode bits: give the received `stage/name` the meaning of
-/// those it had on the server `s`. What other users could not read there (a
-/// folder: list and enter) is made private here, with all that is in it. If
-/// that cannot be told for every entry, the whole item is, with a warning.
+/// What in `src_dir/name` other users of the server `s` cannot read
+/// ([`private_scan_cmd`]); `None` when that cannot be told.
+#[cfg(windows)]
+fn private_entries(
+    s: &RemoteSession,
+    src_dir: &Path,
+    src_id: &str,
+    name: &OsString,
+    cancel: &AtomicBool,
+) -> Option<Vec<PathBuf>> {
+    let cmd = private_scan_cmd(&s.os, &b(src_dir), &os_bytes(name), src_id.as_bytes());
+    let out = s.exec_cancellable(&cmd, cancel).ok()?;
+    (out.code == Some(0)).then_some(())?;
+    parse_private(&out.stdout, name)
+}
+
+/// Windows has no mode bits: give the received item the meaning of those it had
+/// on the server. `private`: what other users could not read there; it is
+/// made private here, with all that is in it. If that cannot be told (`None`)
+/// or done for every entry, the whole item is, with a warning. Only a warning
+/// where nothing can be private.
 #[cfg(windows)]
 fn keep_private(
-    s: &RemoteSession,
-    src_dir: &[u8],
+    private: Option<Vec<PathBuf>>,
     name: &OsString,
-    stage: &Path,
+    stage: &LocalStage,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, String> {
     use crate::platform::make_private;
-    let out = s.exec_cancellable(&private_scan_cmd(src_dir, &os_bytes(name)), cancel);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(crate::i18n::t("취소됨", "Cancelled").to_string());
-    }
-    let listed = out
-        .ok()
-        .filter(|o| o.code == Some(0))
-        .and_then(|o| parse_private(&o.stdout, name));
-    if listed.is_some_and(|l| l.iter().all(|p| make_private(&stage.join(p)).is_ok())) {
-        return Ok(None);
-    }
-    let item = stage.join(name);
+    let item = stage.path().join(name);
     // a link has no mode, and the one it points to is not ours to change
     if std::fs::symlink_metadata(&item).is_ok_and(|m| m.is_symlink()) {
+        return Ok(None);
+    }
+    if !stage.is_private() {
+        return Ok((!private.is_some_and(|l| l.is_empty())).then(|| {
+            crate::tr!(
+                "이 위치에는 권한을 지정할 수 없어, 서버에서 비공개인 항목도 대상 폴더의 권한을 따름: {}",
+                "Permissions cannot be set here: what was private on the server follows the destination folder too: {}",
+                lossy(name)
+            )
+        }));
+    }
+    let mut all = private.is_some();
+    for p in private.iter().flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::i18n::t("취소됨", "Cancelled").to_string());
+        }
+        all = all && make_private(&stage.path().join(p)).is_ok();
+    }
+    if all {
         return Ok(None);
     }
     make_private(&item).map_err(|e| {
@@ -2334,6 +2368,14 @@ fn send(
                     "ACLs could not travel and the received item could not be made private: {e}"
                 )
             })?;
+            #[cfg(windows)]
+            if matches!(stage, Stage::Local(t, _) if !t.is_private()) {
+                return Ok(Some(crate::tr!(
+                    "ACL을 옮길 수 없음, 받은 폴더의 Windows 권한을 따름: {}",
+                    "ACLs could not travel, the destination folder's Windows permissions apply: {}",
+                    lossy(name)
+                )));
+            }
             Ok(Some(if cfg!(windows) {
                 crate::tr!(
                     "ACL을 옮길 수 없어 현재 사용자만 쓸 수 있게 받음: {}",
@@ -2631,6 +2673,13 @@ fn item(
     } else {
         xattrs_for(route, &spec.src_dir, name, ctl.cancel_flag())
     };
+    // Asked before and after the transfer, as what is private may come, go
+    // or change its mode meanwhile.
+    #[cfg(windows)]
+    let private = match route {
+        Route::Down(s) => private_entries(s, &spec.src_dir, src_id, name, ctl.cancel_flag()),
+        _ => None,
+    };
     // On one server a move first renames the source into the stage (a copy
     // there when it crosses filesystems), then places it like any item, so
     // an existing target is never written over in place.
@@ -2676,7 +2725,21 @@ fn item(
     #[cfg(windows)]
     let sent = match (sent, route, &stage) {
         (Ok(None), Route::Down(s), Stage::Local(t, _)) => {
-            keep_private(s, &b(&spec.src_dir), name, t.path(), ctl.cancel_flag())
+            let after = private_entries(s, &spec.src_dir, src_id, name, ctl.cancel_flag());
+            if ctl.is_cancelled() {
+                Err(crate::i18n::t("취소됨", "Cancelled").to_string())
+            } else {
+                // both lists, or nothing to go by
+                let both = private.zip(after).map(|(mut a, b)| {
+                    a.extend(b);
+                    a.sort();
+                    a.dedup();
+                    a
+                });
+                // A move still deletes its source after a warning here: the
+                // data is safe, and Windows could not keep the modes anyway.
+                keep_private(both, name, t, ctl.cancel_flag())
+            }
         }
         (sent, ..) => sent,
     };
@@ -5782,8 +5845,15 @@ mod tests {
             mode(&top.join(f), m);
         }
         std::os::unix::fs::symlink("nowhere", top.join("ln")).unwrap();
+        let os = crate::testutil::local_os();
+        let id = src_dir_id(&Side::Local, t.path()).unwrap();
         let list = |name: &str| {
-            let out = sh(&private_scan_cmd(&b(t.path()), name.as_bytes()));
+            let out = sh(&private_scan_cmd(
+                &os,
+                &b(t.path()),
+                name.as_bytes(),
+                id.as_bytes(),
+            ));
             assert!(out.status.success(), "{out:?}");
             let mut v = parse_private(&out.stdout, &name.into()).unwrap();
             v.sort();
@@ -5800,8 +5870,10 @@ mod tests {
         fs::write(t.path().join("f"), "x").unwrap();
         mode(&t.path().join("f"), 0o644);
         assert!(list("f").is_empty());
-        let gone = sh(&private_scan_cmd(&b(t.path()), b"gone"));
+        let gone = sh(&private_scan_cmd(&os, &b(t.path()), b"gone", id.as_bytes()));
         assert!(!gone.status.success());
+        let moved = sh(&private_scan_cmd(&os, &b(t.path()), b"f", b"1:1"));
+        assert_eq!(moved.status.code(), Some(SRC_MOVED), "another folder");
     }
 
     #[test]
@@ -8162,6 +8234,39 @@ mod windows_place_tests {
         assert!(!everyone(&outside) && !everyone(&outside.join("mine")));
     }
 
+    /// A folder with rules for itself only (or only for subfolders) hands
+    /// nothing down: what is received there is still this user's to use.
+    #[test]
+    fn items_in_a_folder_that_hands_no_rules_down_stay_usable() {
+        for grant in ["F", "(CI)(F)"] {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("own");
+            fs::create_dir(&d).unwrap();
+            let user = format!("{}:{grant}", std::env::var("USERNAME").unwrap());
+            icacls(&[
+                d.as_os_str(),
+                "/inheritance:r".as_ref(),
+                "/grant:r".as_ref(),
+                user.as_ref(),
+            ]);
+            for name in ["file", "dir"] {
+                let st = local_stage(&d).unwrap();
+                if name == "dir" {
+                    fs::create_dir(st.path().join(name)).unwrap();
+                    fs::write(st.path().join("dir").join("in"), "x").unwrap();
+                } else {
+                    fs::write(st.path().join(name), "x").unwrap();
+                }
+                let r = place(Stage::Local(st, d.clone()), &name.into(), false, None);
+                assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
+            }
+            for f in ["file", "dir\\in"] {
+                let got = fs::read(d.join(f));
+                assert_eq!(got.ok().as_deref(), Some(&b"x"[..]), "{grant} {f}");
+            }
+        }
+    }
+
     /// A file server that refuses such rules: the item has those of its
     /// folder all along, and nothing is said.
     #[test]
@@ -8176,31 +8281,145 @@ mod windows_place_tests {
         assert!(everyone(&d.join("a")));
     }
 
-    /// The server's answer to the permission scan decides who may read.
+    /// What the server said decides who may read.
     #[test]
     fn an_unclear_permission_scan_keeps_the_whole_item_private() {
-        use crate::testutil::{FakeCmd, code, ok, session};
-        for (answer, private, warned) in [
-            (ok(""), false, false),
-            (ok("./a\0"), true, false),
-            (ok("./a/gone\0"), true, true),
-            (ok("junk"), true, true),
-            (code(1), true, true),
+        let no = AtomicBool::new(false);
+        let l = |v: &[&str]| Some(v.iter().map(PathBuf::from).collect::<Vec<_>>());
+        for (listed, private, warned) in [
+            (l(&[]), false, false),
+            (l(&["a"]), true, false),
+            (l(&["a/gone"]), true, true),
+            (None, true, true),
         ] {
             let t = tempfile::tempdir().unwrap();
             let d = shared(t.path());
             let st = local_stage(&d).unwrap();
+            assert!(st.is_private());
             fs::write(st.path().join("a"), "x").unwrap();
-            let f = FakeCmd::new({
-                let answer = answer.clone();
-                move |_| answer.clone()
-            });
-            let no = AtomicBool::new(false);
-            let w = keep_private(&session(f), b"/srv", &"a".into(), st.path(), &no).unwrap();
-            assert_eq!(w.is_some(), warned, "{answer:?} {w:?}");
+            let w = keep_private(listed.clone(), &"a".into(), &st, &no).unwrap();
+            assert_eq!(w.is_some(), warned, "{listed:?} {w:?}");
             let r = place(Stage::Local(st, d.clone()), &"a".into(), false, None);
             assert!(matches!(r, Ok(Placed::Done(None))), "{r:?}");
-            assert_eq!(!everyone(&d.join("a")), private, "{answer:?}");
+            assert_eq!(!everyone(&d.join("a")), private, "{listed:?}");
+            // where nothing can be private: received all the same, and said
+            let st = LocalStage::create(STAGE_PREFIX, &d, false).unwrap();
+            fs::write(st.path().join("a"), "x").unwrap();
+            let w = keep_private(listed.clone(), &"a".into(), &st, &no).unwrap();
+            assert_eq!(w.is_some(), listed != l(&[]), "{listed:?} {w:?}");
+            restrict(&Stage::Local(st, d.clone()), &"a".into()).unwrap();
+        }
+        let t = tempfile::tempdir().unwrap();
+        let st = local_stage(t.path()).unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(keep_private(l(&["a"]), &"a".into(), &st, &stop).is_err());
+    }
+
+    #[test]
+    fn names_tar_writes_differently_are_not_looked_up() {
+        for bad in ["a/key::$DATA", "a/b:c", "a/q?x"] {
+            let rec = format!("./{bad}\0");
+            assert_eq!(parse_private(rec.as_bytes(), &"a".into()), None, "{bad}");
+        }
+    }
+
+    /// Something else under the name after the rename keeps its own rules.
+    #[test]
+    fn an_item_swapped_in_after_the_rename_keeps_its_rules() {
+        let t = tempfile::tempdir().unwrap();
+        let d = shared(t.path());
+        for private in [true, false] {
+            let st = local_stage(&d).unwrap();
+            let src = st.path().join("a");
+            fs::write(&src, "new").unwrap();
+            let mine = st.path().join("mine");
+            fs::write(&mine, "secret").unwrap();
+            if private {
+                crate::platform::make_private(&mine).unwrap();
+            }
+            let to = d.join(format!("a{private}"));
+            let swap = || {
+                fs::rename(&src, d.join(format!("away{private}")))?;
+                fs::rename(&mine, &to)
+            };
+            let (r, w) = rename_and_share(&src, &to, &swap);
+            assert!(r.is_ok() && w.is_some(), "{r:?} {w:?}");
+            assert!(!everyone(&to));
+        }
+    }
+
+    /// A whole download through `run`: what was private before the transfer
+    /// but gone right after it is still not opened up.
+    #[test]
+    fn a_file_private_before_or_after_the_transfer_stays_private() {
+        use crate::testutil::{FakeCmd, ok, session};
+        use std::sync::atomic::AtomicUsize;
+        for (lists, private) in [
+            (["./a\0", ""], true),
+            (["", "./a\0"], true),
+            (["", ""], false),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let d = shared(t.path());
+            let asked = std::sync::Arc::new(AtomicUsize::new(0));
+            let n = std::sync::Arc::clone(&asked);
+            let f = FakeCmd::new(move |a| {
+                if a[0] == "pipe" {
+                    let stage = Path::new(a.last().unwrap());
+                    fs::write(stage.join("a"), "x").unwrap();
+                    return ok("");
+                }
+                let c = crate::testutil::remote_cmd(a).unwrap_or_default();
+                if c.contains("! -perm -005") {
+                    return ok(lists[n.fetch_add(1, Ordering::SeqCst)]);
+                }
+                if c.starts_with("if [ -L '") {
+                    return crate::testutil::code(IS_OTHER);
+                }
+                if c.contains("stat -c %d:%i -- .") {
+                    return ok("5:6\n");
+                }
+                if c.contains("du -sk") {
+                    return ok("0\x00");
+                }
+                if c.contains("ls -dn --") || c.contains("python3 -c '") {
+                    return ok("0\n");
+                }
+                ok("")
+            });
+            let spec = TransferSpec {
+                kind: JobKind::Copy,
+                src: Side::Remote(session(f)),
+                src_dir: "/srv".into(),
+                names: vec!["a".into()],
+                dst: Side::Local,
+                dest_dir: d.clone(),
+                trash: std::sync::Arc::new(crate::trash::FakeTrash::new()),
+            };
+            let r = run(&spec, &mut Quiet(AtomicBool::new(false)));
+            assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert_eq!(!everyone(&d.join("a")), private, "{lists:?}");
+        }
+    }
+
+    struct Quiet(AtomicBool);
+
+    impl crate::fs_ops::OpControl for Quiet {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Cancel
+        }
+    }
+
+    impl TransferCtl for Quiet {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.0
         }
     }
 

@@ -1495,7 +1495,7 @@ pub fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
-pub use private_win::{PrivateDir, inherit_dacl, is_dacl_protected, make_private, open_for_dacl};
+pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
 
 #[cfg(windows)]
 mod private_win {
@@ -1507,23 +1507,30 @@ mod private_win {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LocalFree,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
-        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
-        GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        ACE_HEADER, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+        GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl, NO_PROPAGATE_INHERIT_ACE,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle, GetVolumeInformationByHandleW,
         READ_CONTROL, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
@@ -1599,10 +1606,13 @@ mod private_win {
     /// that may be another account), SYSTEM and Administrators (who could take it
     /// anyway); nobody else, nothing inherited.
     fn private_sd(dir: bool) -> io::Result<Sd> {
+        static USER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
         let f = if dir { "OICI" } else { "" };
         let sddl = format!(
             "D:P(A;{f};FA;;;{})(A;{f};FA;;;OW)(A;{f};FA;;;SY)(A;{f};FA;;;BA)",
-            user_sid()?
+            USER.get_or_init(|| user_sid().map_err(|e| e.to_string()))
+                .as_deref()
+                .map_err(|e| io::Error::other(e.clone()))?
         );
         let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -1623,7 +1633,7 @@ mod private_win {
 
     /// `path` itself (a link is not followed), opened to read and change its
     /// access rules.
-    pub fn open_for_dacl(path: &Path) -> io::Result<fs::File> {
+    fn open_for_dacl(path: &Path) -> io::Result<fs::File> {
         fs::OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -1631,10 +1641,12 @@ mod private_win {
             .open(long_path(path))
     }
 
-    /// Whether the item has rules of its own only (nothing inherited).
-    pub fn is_dacl_protected(f: &fs::File) -> io::Result<bool> {
+    /// The item's access rules; the list points into the descriptor and may
+    /// be null (no rules at all: everyone may do everything).
+    fn dacl_of(f: &fs::File) -> io::Result<(Sd, *mut ACL)> {
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: a live handle and a valid out pointer.
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: a live handle and valid out pointers.
         win_err(unsafe {
             GetSecurityInfo(
                 f.as_raw_handle(),
@@ -1642,18 +1654,136 @@ mod private_win {
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut acl,
                 std::ptr::null_mut(),
                 &mut sd,
             )
         })?;
-        let sd = Sd(sd);
+        Ok((Sd(sd), acl))
+    }
+
+    /// Whether the item has rules of its own only (nothing inherited), as it is
+    /// stored: `GetSecurityInfo` guesses that from the folder the item is in,
+    /// so its answer changes with a rename.
+    fn is_protected(f: &fs::File) -> io::Result<bool> {
+        let mut len = 0u32;
+        let mut buf: Vec<u64> = Vec::new();
+        loop {
+            let size = (buf.len() * 8) as u32;
+            // SAFETY: a live handle; `buf` (aligned for a descriptor) is
+            // writable for `size` bytes.
+            let ok = unsafe {
+                GetKernelObjectSecurity(
+                    f.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut len,
+                )
+            };
+            if ok != 0 {
+                break;
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || len <= size {
+                return Err(e);
+            }
+            buf = vec![0; (len as usize).div_ceil(8)];
+        }
         let (mut control, mut rev) = (0u16, 0u32);
         // SAFETY: a descriptor from the call above.
-        if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut rev) } == 0 {
+        let ok = unsafe {
+            GetSecurityDescriptorControl(buf.as_mut_ptr().cast(), &mut control, &mut rev)
+        };
+        if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(control & SE_DACL_PROTECTED != 0)
+    }
+
+    /// Whether the rules let anyone in at all: into the item itself and, for a
+    /// folder, into the files and the folders made in it.
+    fn lets_someone_in(f: &fs::File, dir: bool) -> io::Result<bool> {
+        let (_sd, acl) = dacl_of(f)?;
+        if acl.is_null() {
+            return Ok(true);
+        }
+        let (mut own, mut files, mut dirs) = (false, false, false);
+        // SAFETY: `acl` is a valid list while `_sd` lives; GetAce checks the
+        // index and every entry starts with an ACE_HEADER.
+        unsafe {
+            for i in 0..u32::from((*acl).AceCount) {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                if GetAce(acl, i, &mut ace) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let h = &*ace.cast::<ACE_HEADER>();
+                if u32::from(h.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                let has = |flag: u32| u32::from(h.AceFlags) & flag != 0;
+                own |= !has(INHERIT_ONLY_ACE);
+                if !has(NO_PROPAGATE_INHERIT_ACE) {
+                    files |= has(OBJECT_INHERIT_ACE);
+                    dirs |= has(CONTAINER_INHERIT_ACE);
+                }
+            }
+        }
+        Ok(own && (!dir || (files && dirs)))
+    }
+
+    /// Which file or folder a path names, whatever it is called.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ItemId {
+        volume: u32,
+        index: u64,
+        protected: bool,
+    }
+
+    impl ItemId {
+        fn of(f: &fs::File) -> io::Result<Self> {
+            // SAFETY: plain data, filled in by the call; a live handle.
+            let info = unsafe {
+                let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                info
+            };
+            Ok(Self {
+                volume: info.dwVolumeSerialNumber,
+                index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+                protected: is_protected(f)?,
+            })
+        }
+
+        pub fn of_path(path: &Path) -> io::Result<Self> {
+            Self::of(&open_for_dacl(path)?)
+        }
+
+        /// Whether it was made private ([`make_private`]).
+        pub fn is_private(&self) -> bool {
+            self.protected
+        }
+    }
+
+    /// Whether the disk `f` is on keeps access rules (FAT and exFAT do not).
+    fn keeps_rules(f: &fs::File) -> bool {
+        let mut flags = 0u32;
+        // SAFETY: a live handle; the buffers not wanted are null.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                f.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        ok != 0 && flags & FILE_PERSISTENT_ACLS != 0
     }
 
     /// `acl` becomes the item's own rules; what inherits from it follows.
@@ -1692,16 +1822,30 @@ mod private_win {
         set_dacl(&f, PROTECTED_DACL_SECURITY_INFORMATION, acl)
     }
 
-    /// Drop the item's own rules: it takes those of the folder it is in now,
-    /// and what is in it follows, except for protected items.
-    pub fn inherit_dacl(f: &fs::File) -> io::Result<()> {
+    /// Give the item at `path` the rules of the folder it is in now instead of
+    /// its own; what is in it follows, except for private items. `was`: what
+    /// it must still be, so that nothing put in its place loses its rules. A
+    /// folder that hands down nothing to go by would leave an item nobody can
+    /// open: it is then this user's, as a new file there would be.
+    pub fn inherit_from_folder(path: &Path, was: ItemId) -> io::Result<()> {
+        let f = open_for_dacl(path)?;
+        if ItemId::of(&f)? != was {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
         let mut acl = ACL::default();
         // SAFETY: an empty ACL is just this header.
         if unsafe { InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, ACL_REVISION) } == 0
         {
             return Err(io::Error::last_os_error());
         }
-        set_dacl(f, UNPROTECTED_DACL_SECURITY_INFORMATION, &acl)
+        set_dacl(&f, UNPROTECTED_DACL_SECURITY_INFORMATION, &acl)?;
+        let m = f.metadata()?;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && !lets_someone_in(&f, m.is_dir())?
+        {
+            make_private(path)?;
+        }
+        Ok(())
     }
 
     /// Whether `path` is on another machine (a share or a mapped drive).
@@ -1732,17 +1876,34 @@ mod private_win {
     }
 
     impl PrivateDir {
-        /// A file server may know nothing of this machine's users and refuse
-        /// such rules: there, and only there, the folder is then made with
+        /// Some places cannot close a folder to others: disks without access
+        /// rules (FAT), and file servers that do not know this machine's users or
+        /// do not let them change rules. There, and only there, it is made with
         /// those of `parent` ([`is_private`](Self::is_private)).
         pub fn create_in(prefix: &str, parent: &Path) -> io::Result<Self> {
-            Self::create(prefix, parent, true).or_else(|e| {
-                if is_remote(parent) {
-                    Self::create(prefix, parent, false)
-                } else {
-                    Err(e)
-                }
-            })
+            let e = match Self::create(prefix, parent, true) {
+                Ok(d) if d.holds_rules() => return Ok(d),
+                Ok(_) => io::Error::from(io::ErrorKind::PermissionDenied),
+                Err(e) => e,
+            };
+            let no_rules = || {
+                fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(long_path(parent))
+                    .is_ok_and(|f| !keeps_rules(&f))
+            };
+            if is_remote(parent) || no_rules() {
+                Self::create(prefix, parent, false)
+            } else {
+                Err(e)
+            }
+        }
+
+        /// Whether the rules asked for are there and can be changed again.
+        fn holds_rules(&self) -> bool {
+            open_for_dacl(&self.path)
+                .is_ok_and(|f| keeps_rules(&f) && is_protected(&f).unwrap_or(false))
         }
 
         pub(crate) fn create(prefix: &str, parent: &Path, private: bool) -> io::Result<Self> {
