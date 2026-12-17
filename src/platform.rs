@@ -1491,6 +1491,337 @@ pub fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+// ------------------------------------------------- private items (Windows)
+
+/// Access rules that shut other users out of what a server kept private.
+#[cfg(windows)]
+pub use private_win::{PrivateDir, inherit_dacl, is_dacl_protected, make_private, open_for_dacl};
+
+#[cfg(windows)]
+mod private_win {
+    use super::long_path;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+        READ_CONTROL, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+
+    /// A security descriptor the system allocated.
+    struct Sd(PSECURITY_DESCRIPTOR);
+
+    impl Drop for Sd {
+        fn drop(&mut self) {
+            // SAFETY: allocated by the call that filled it in.
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+
+    fn wide(p: &Path) -> Vec<u16> {
+        long_path(p).as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn win_err(code: u32) -> io::Result<()> {
+        if code == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(code as i32))
+        }
+    }
+
+    /// The SID of the user this process runs as, as text.
+    fn user_sid() -> io::Result<String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: a valid out pointer; the token is closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // u64s: TOKEN_USER holds a pointer and must be aligned for one; a
+        // SID has at most 68 bytes
+        let mut buf = [0u64; 32];
+        let mut len = 0u32;
+        // SAFETY: `buf` is writable for the size given.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf) as u32,
+                &mut len,
+            )
+        };
+        let e = io::Error::last_os_error();
+        // SAFETY: opened above.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(e);
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: filled in as a TOKEN_USER, whose SID points into `buf`.
+        let ok = unsafe {
+            let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+            ConvertSidToStringSidW(user.User.Sid, &mut text)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a NUL-terminated string from the call above, freed here.
+        unsafe {
+            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            Ok(s)
+        }
+    }
+
+    /// Full access for this user, whoever owns the item (on a network share
+    /// that may be another account), SYSTEM and Administrators (who could take it
+    /// anyway); nobody else, nothing inherited.
+    fn private_sd(dir: bool) -> io::Result<Sd> {
+        let f = if dir { "OICI" } else { "" };
+        let sddl = format!(
+            "D:P(A;{f};FA;;;{})(A;{f};FA;;;OW)(A;{f};FA;;;SY)(A;{f};FA;;;BA)",
+            user_sid()?
+        );
+        let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string and a valid out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sd(sd))
+    }
+
+    /// `path` itself (a link is not followed), opened to read and change its
+    /// access rules.
+    pub fn open_for_dacl(path: &Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(long_path(path))
+    }
+
+    /// Whether the item has rules of its own only (nothing inherited).
+    pub fn is_dacl_protected(f: &fs::File) -> io::Result<bool> {
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a live handle and a valid out pointer.
+        win_err(unsafe {
+            GetSecurityInfo(
+                f.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        })?;
+        let sd = Sd(sd);
+        let (mut control, mut rev) = (0u16, 0u32);
+        // SAFETY: a descriptor from the call above.
+        if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut rev) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(control & SE_DACL_PROTECTED != 0)
+    }
+
+    /// `acl` becomes the item's own rules; what inherits from it follows.
+    fn set_dacl(f: &fs::File, info: u32, acl: *const ACL) -> io::Result<()> {
+        // SAFETY: a live handle; `acl` is valid for the call.
+        win_err(unsafe {
+            SetSecurityInfo(
+                f.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | info,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    /// Shut other users out of the file or folder at `path` ([`private_sd`])
+    /// and what is in it. A link is refused.
+    pub fn make_private(path: &Path) -> io::Result<()> {
+        let f = open_for_dacl(path)?;
+        let m = f.metadata()?;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let sd = private_sd(m.is_dir())?;
+        let (mut present, mut defaulted) = (0, 0);
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: a valid descriptor and out pointers; `acl` points into it.
+        let ok = unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut acl, &mut defaulted) };
+        // a null DACL would let everyone in
+        if ok == 0 || present == 0 || acl.is_null() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        set_dacl(&f, PROTECTED_DACL_SECURITY_INFORMATION, acl)
+    }
+
+    /// Drop the item's own rules: it takes those of the folder it is in now,
+    /// and what is in it follows, except for protected items.
+    pub fn inherit_dacl(f: &fs::File) -> io::Result<()> {
+        let mut acl = ACL::default();
+        // SAFETY: an empty ACL is just this header.
+        if unsafe { InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, ACL_REVISION) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        set_dacl(f, UNPROTECTED_DACL_SECURITY_INFORMATION, &acl)
+    }
+
+    /// Whether `path` is on another machine (a share or a mapped drive).
+    fn is_remote(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(p)) = path.components().next() else {
+            return false;
+        };
+        match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                let root = [u16::from(d), u16::from(b':'), u16::from(b'\\'), 0];
+                // SAFETY: a NUL-terminated string.
+                unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+            }
+            _ => false,
+        }
+    }
+
+    /// A temporary folder closed to other users from the moment it exists. It
+    /// cannot be renamed or replaced while this lives, nor the folders above.
+    /// Removed on drop.
+    #[derive(Debug)]
+    pub struct PrivateDir {
+        path: PathBuf,
+        private: bool,
+        hold: Option<fs::File>,
+    }
+
+    impl PrivateDir {
+        /// A file server may know nothing of this machine's users and refuse
+        /// such rules: there, and only there, the folder is then made with
+        /// those of `parent` ([`is_private`](Self::is_private)).
+        pub fn create_in(prefix: &str, parent: &Path) -> io::Result<Self> {
+            Self::create(prefix, parent, true).or_else(|e| {
+                if is_remote(parent) {
+                    Self::create(prefix, parent, false)
+                } else {
+                    Err(e)
+                }
+            })
+        }
+
+        pub(crate) fn create(prefix: &str, parent: &Path, private: bool) -> io::Result<Self> {
+            use std::hash::{BuildHasher, Hasher};
+            let sd = private_sd(true)?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0.cast(),
+                bInheritHandle: 0,
+            };
+            let sa: *const SECURITY_ATTRIBUTES = if private { &sa } else { std::ptr::null() };
+            let mut tries = 0;
+            let path = loop {
+                let n = std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish();
+                let path = parent.join(OsString::from(format!("{prefix}{n:016x}")));
+                // SAFETY: a NUL-terminated path; what `sa` points to is alive.
+                if unsafe { CreateDirectoryW(wide(&path).as_ptr(), sa) } != 0 {
+                    break path;
+                }
+                let e = io::Error::last_os_error();
+                tries += 1;
+                if e.kind() != io::ErrorKind::AlreadyExists || tries > 100 {
+                    return Err(e);
+                }
+            };
+            let mut dir = Self {
+                path,
+                private,
+                hold: None,
+            };
+            // No FILE_SHARE_DELETE: holds the folder in its place. Asking to
+            // add files shows that the rules let this user in.
+            let hold = fs::OpenOptions::new()
+                .access_mode(
+                    FILE_LIST_DIRECTORY
+                        | FILE_ADD_FILE
+                        | FILE_ADD_SUBDIRECTORY
+                        | FILE_READ_ATTRIBUTES,
+                )
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(long_path(&dir.path))?;
+            dir.hold = Some(hold);
+            Ok(dir)
+        }
+
+        /// Whether it really is closed to others; else it has the rules of
+        /// its parent.
+        pub fn is_private(&self) -> bool {
+            self.private
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn remove(&mut self) -> io::Result<()> {
+            self.hold = None;
+            let path = std::mem::take(&mut self.path);
+            if path.as_os_str().is_empty() {
+                return Ok(());
+            }
+            fs::remove_dir_all(long_path(&path))
+        }
+
+        pub fn close(mut self) -> io::Result<()> {
+            self.remove()
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = self.remove();
+        }
+    }
+}
+
 /// `fs::canonicalize`, but on Windows without the `\\?\` prefix when the
 /// plain path names the same thing ([`simplify_verbatim`]): that is what
 /// people type, see, and hand to a shell.
