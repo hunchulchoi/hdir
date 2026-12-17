@@ -881,8 +881,8 @@ fn send_up_packaged(
 ) -> Result<(), String> {
     if !crate::platform::tar_reads(name) {
         return Err(crate::tr!(
-            "이 Windows의 코드 페이지에 없는 글자가 이름에 있어 보내지 않음 (다른 파일이 갈 수 있음). 이 항목이 든 폴더를 올리세요",
-            "Not sent: this Windows' code page lacks some characters of the name, so another file could be picked. Upload the folder it is in instead"
+            "이 Windows의 코드 페이지에 없는 글자가 이름에 있어 보내지 않음 (다른 파일이 갈 수 있음). 이름을 바꿔서 올리세요",
+            "Not sent: this Windows' code page lacks some characters of the name, so another file could be picked. Rename it first"
         ));
     }
     let pkg = tempfile::Builder::new()
@@ -1637,8 +1637,9 @@ fn scan_local(p: &Path, stop: &AtomicBool) -> Option<u64> {
             continue;
         };
         if m.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&q) {
-                todo.extend(rd.flatten().map(|e| e.path()));
+            let stop = || stop.load(Ordering::Relaxed);
+            if let Ok(false) = crate::platform::push_children(&q, &mut todo, &stop) {
+                return None;
             }
         } else if m.is_file() {
             bytes += m.len();
@@ -2445,9 +2446,10 @@ fn local_count(path: &Path, cancel: &AtomicBool) -> Option<u64> {
         }
         n += 1;
         if std::fs::symlink_metadata(&q).ok()?.is_dir() {
-            for e in std::fs::read_dir(&q).ok()? {
-                todo.push(e.ok()?.path());
-            }
+            let stop = || cancel.load(Ordering::Relaxed);
+            crate::platform::push_children(&q, &mut todo, &stop)
+                .ok()?
+                .then_some(())?;
         }
     }
     Some(n)
@@ -2481,9 +2483,10 @@ fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
         }
         let m = std::fs::symlink_metadata(&q).ok()?;
         if m.is_dir() {
-            for e in std::fs::read_dir(&q).ok()? {
-                todo.push(e.ok()?.path());
-            }
+            let stop = || cancel.load(Ordering::Relaxed);
+            crate::platform::push_children(&q, &mut todo, &stop)
+                .ok()?
+                .then_some(())?;
         }
         // like the remote stamp, the top entry's ctime is kept apart
         let top = q == path;
@@ -2543,9 +2546,10 @@ fn local_stamp(path: &Path, cancel: &AtomicBool) -> Option<String> {
         }
         let m = std::fs::symlink_metadata(&q).ok()?;
         if m.is_dir() {
-            for e in std::fs::read_dir(&q).ok()? {
-                todo.push(e.ok()?.path());
-            }
+            let stop = || cancel.load(Ordering::Relaxed);
+            crate::platform::push_children(&q, &mut todo, &stop)
+                .ok()?
+                .then_some(())?;
         }
         let mtime = m
             .modified()
@@ -8169,7 +8173,7 @@ mod windows_tar_name_tests {
     }
 
     #[test]
-    fn any_name_is_unpacked_into_any_folder() {
+    fn names_are_read_as_utf8_into_any_folder() {
         let t = tempfile::tempdir().unwrap();
         for dir in ["plain", NAME] {
             let d = t.path().join(dir);
@@ -8180,7 +8184,9 @@ mod windows_tar_name_tests {
                 crate::platform::canonicalize(&d).unwrap(),
                 fs::canonicalize(&d).unwrap(),
             ] {
-                for name in ["a", NAME] {
+                // not NAME: some versions of tar.exe cannot unpack a name
+                // the user's code page lacks (HDIR-133)
+                for name in ["a", "한글"] {
                     let argv = local_tar_in(&d, TarMeta::NONE);
                     let f = archive(&format!("./{name}"));
                     let (o, _) =
