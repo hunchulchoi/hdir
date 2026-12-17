@@ -293,6 +293,18 @@ pub fn run_pipe_cancellable(
 // "pipe" becomes two runs through a temporary file. The code is portable
 // so it is tested everywhere.
 
+/// A `tar … -C dir …` as the same command without `-C`, to be started in
+/// `dir`: tar.exe reads its arguments in the system's code page, which may
+/// not have every character of `dir`.
+fn tar_started_in(argv: &[OsString]) -> Option<(Vec<OsString>, &OsString)> {
+    if argv.first()? != "tar" {
+        return None;
+    }
+    let i = argv.iter().position(|a| a == "-C")?;
+    let dir = argv.get(i + 1)?;
+    Some(([&argv[..i], &argv[i + 2..]].concat(), dir))
+}
+
 /// Run `argv` with `stdin` (empty when `None`), stdout and stderr captured
 /// in temporary files; stopped like [`run_cancellable`]. Returns the output
 /// (with `stdout` read back) and, when `keep_out`, the stdout file itself
@@ -305,6 +317,11 @@ pub fn run_through_files(
     keep_out: bool,
 ) -> (CmdOutput, Option<std::fs::File>) {
     use std::io::Seek;
+    let moved = tar_started_in(argv).filter(|_| cfg!(windows));
+    let (argv, dir) = match &moved {
+        Some((argv, dir)) => (&argv[..], Some(dir)),
+        None => (argv, None),
+    };
     let Some((prog, args)) = argv.split_first() else {
         return (spawn_failed("empty command"), None);
     };
@@ -329,6 +346,9 @@ pub fn run_through_files(
     };
     let mut command = Command::new(prog);
     command.args(args).stdout(o2).stderr(e2);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
     match stdin {
         Some(f) => command.stdin(Stdio::from(f)),
         None => command.stdin(Stdio::null()),
@@ -1154,6 +1174,25 @@ mod tests {
         );
         assert_eq!(o.code, None);
         assert_eq!(first_line(&o.stderr, ""), cancelled_msg());
+    }
+
+    #[test]
+    fn tar_is_started_in_its_folder() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let argv = v(&["tar", "-cf", "p", "-C", "/d", "./-C"]);
+        let (rest, dir) = tar_started_in(&argv).unwrap();
+        assert_eq!(
+            (rest, dir.to_str()),
+            (v(&["tar", "-cf", "p", "./-C"]), Some("/d"))
+        );
+        for other in [
+            &["ssh", "-C", "h", "true"][..],
+            &["tar", "-tf", "p"],
+            &["tar", "-C"],
+            &[],
+        ] {
+            assert!(tar_started_in(&v(other)).is_none(), "{other:?}");
+        }
     }
 
     #[cfg(windows)]

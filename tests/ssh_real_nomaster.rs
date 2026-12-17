@@ -386,13 +386,14 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
     let q = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
     let mk = format!(
         "cd -- {q} && umask 022 && mkdir -p hd-tree/hd-open hd-tree/hd-shut && \
-         for f in secret.txt down.txt hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in; do echo x > $f; done && \
+         for f in secret.txt down.txt '한글 받기.txt' hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in; do echo x > \"$f\" || exit 1; done && \
          chmod 600 secret.txt hd-tree/hd-open/hd-key && chmod 700 hd-tree/hd-shut"
     );
     assert_eq!(cmd.run(&exec_argv(&target, mk.as_bytes())).code, Some(0));
 
     let t = tempfile::tempdir().unwrap();
-    let shared = t.path().join("shared");
+    // tar.exe cannot be told this name on most systems
+    let shared = t.path().join("공유 ไทย");
     std::fs::create_dir(&shared).unwrap();
     let icacls = |args: &[&std::ffi::OsStr]| {
         let o = std::process::Command::new("icacls").args(args).output();
@@ -410,7 +411,7 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
             kind: JobKind::Copy,
             src: Side::Remote(Arc::clone(&s)),
             src_dir: dir.clone().into(),
-            names: ["secret.txt", "down.txt", "hd-tree"]
+            names: ["secret.txt", "down.txt", "한글 받기.txt", "hd-tree"]
                 .map(OsString::from)
                 .to_vec(),
             dst: Side::Local,
@@ -420,16 +421,17 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
         &mut Ctl(AtomicBool::new(false)),
     );
     let rm = format!(
-        "cd -- {q} && rm -f hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in && rmdir hd-tree/hd-open hd-tree/hd-shut hd-tree"
+        "cd -- {q} && rm -f '한글 받기.txt' hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in && rmdir hd-tree/hd-open hd-tree/hd-shut hd-tree"
     );
     assert_eq!(cmd.run(&exec_argv(&target, rm.as_bytes())).code, Some(0));
     assert_eq!(
         (r.outcome, r.copied),
-        (OpOutcome::Done, 3),
+        (OpOutcome::Done, 4),
         "{:?}",
         r.warnings
     );
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert!(shared.join("한글 받기.txt").exists());
     // /findsid lists the files a SID is named in
     for (p, everyone) in [
         ("down.txt", true),
