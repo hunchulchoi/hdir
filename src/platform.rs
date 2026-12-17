@@ -1710,7 +1710,7 @@ pub fn tree_has_posix_acl(path: &Path, cancel: &std::sync::atomic::AtomicBool) -
 /// Extended attributes macOS adds on its own (download origin, quarantine,
 /// sandbox access, last use): losing them in a move loses nothing the user
 /// made.
-const MAC_ROUTINE_XATTRS: [&str; 6] = [
+pub(crate) const MAC_ROUTINE_XATTRS: [&str; 6] = [
     "com.apple.provenance",
     "com.apple.quarantine",
     "com.apple.macl",
