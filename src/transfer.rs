@@ -276,8 +276,9 @@ pub fn tar_out_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8], meta: TarM
 }
 
 /// macOS `tar` without `._` files (AppleDouble) or extended attributes,
-/// which only another Mac understands.
-const MAC_PLAIN_TAR: &[u8] = b"COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs";
+/// which only another Mac understands. The system's own: a GNU tar earlier in
+/// the path would refuse these options.
+const MAC_PLAIN_TAR: &[u8] = b"COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs";
 
 /// What travels in a tar stream besides data and modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -360,17 +361,20 @@ if os.path.isdir(top) and not os.path.islink(top):
             look(os.path.join(d,x))
 print(n)";
 
-/// Prints how many extended attributes `dir/name` (links not followed) has
-/// on a Mac, leaving out the ones macOS adds on its own; `failed` when
-/// something could not be read. `ls -ld@` lists each as `<tab>name<tab>size`
-/// (there may be no python3 or getfattr). A file name with a newline can
-/// only add a false match, which errs on the safe side.
+/// Prints how many extended attributes `dir/name` has on a Mac (a link's own,
+/// not its target's) and their total size, leaving out the ones macOS adds on
+/// its own; `failed` when a folder could not be read. `ls -ld@` lists each as
+/// `<tab>name<tab>size` (there may be no python3 or getfattr), and nothing
+/// for an item whose attributes it may not read: tar cannot read a file
+/// without read permission either, and one with a deny rule has an ACL,
+/// which keeps a moved source. A file name with a newline can only add a
+/// false match, which errs on the safe side.
 pub fn mac_xattr_scan_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let awk = format!(
         "BEGIN {{ split(\"{}\", r, \" \"); for (i in r) skip[r[i]] = 1 }} \
          /^hdir-scan-failed$/ {{ bad = 1 }} \
-         /^\\t/ && !($2 in skip) {{ n++ }} \
-         END {{ if (bad) print \"failed\"; else print n + 0 }}",
+         /^\\t/ && !($2 in skip) {{ n++; size += $3 }} \
+         END {{ if (bad) print \"failed\"; else printf \"%.0f %.0f\\n\", n, size }}",
         crate::platform::MAC_ROUTINE_XATTRS.join(" ")
     );
     cat(&[
@@ -378,7 +382,7 @@ pub fn mac_xattr_scan_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
         &sh_quote(dir),
         b" || exit 1; { find ./",
         &sh_quote(name),
-        b" ! -type l -exec ls -ld@ -- {} + || echo hdir-scan-failed; } | LC_ALL=C awk -F '\\t' ",
+        b" -exec /bin/ls -ld@ -- {} + || echo hdir-scan-failed; } | LC_ALL=C awk -F '\\t' ",
         &sh_quote(awk.as_bytes()),
     ])
 }
@@ -393,11 +397,20 @@ pub enum XattrPlan {
     Keep,
     /// They cannot travel: a copy warns, a move keeps its source.
     Lost,
-    /// Mac to Mac: tar carries them as it is. This many were there
-    /// (`None`: unknown), and as many must arrive.
-    KeepMac(Option<u64>),
+    /// Mac to Mac: tar carries them as it is, and the same must arrive.
+    KeepMac(MacXattrs),
     /// [`Lost`](Self::Lost), for a Mac server's source.
     LostMac,
+    /// A Mac server's source that could not be looked through: treated like
+    /// [`LostMac`](Self::LostMac).
+    UnknownMac,
+}
+
+/// Number and total size of extended attributes ([`mac_xattr_scan_cmd`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacXattrs {
+    pub count: u64,
+    pub size: u64,
 }
 
 pub fn xattr_plan(has: bool, sender_ok: bool, receiver_ok: bool) -> XattrPlan {
@@ -1936,7 +1949,7 @@ fn mac_xattrs(
     dir: &Path,
     name: &OsString,
     cancel: &AtomicBool,
-) -> Option<u64> {
+) -> Option<MacXattrs> {
     let cmd = mac_xattr_scan_cmd(&b(dir), &os_bytes(name));
     let out = match side {
         Some(s) => s.exec_cancellable(&cmd, cancel).ok()?,
@@ -1950,7 +1963,12 @@ fn mac_xattrs(
         }
     };
     (out.code == Some(0)).then_some(())?;
-    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    let out = String::from_utf8(out.stdout).ok()?;
+    let (count, size) = out.trim().split_once(' ')?;
+    Some(MacXattrs {
+        count: count.parse().ok()?,
+        size: size.parse().ok()?,
+    })
 }
 
 /// [`XattrPlan`] for sending `src_dir/name` over `route` (tar routes only).
@@ -1972,9 +1990,10 @@ fn xattrs_for(route: &Route, src_dir: &Path, name: &OsString, cancel: &AtomicBoo
     };
     if let Some(s) = from.filter(|s| is_mac(Some(s))) {
         return match mac_xattrs(s, from, src_dir, name, cancel) {
-            Some(0) => XattrPlan::None,
-            n if is_mac(to) => XattrPlan::KeepMac(n),
-            _ => XattrPlan::LostMac,
+            None => XattrPlan::UnknownMac,
+            Some(x) if x.count == 0 => XattrPlan::None,
+            Some(x) if is_mac(to) => XattrPlan::KeepMac(x),
+            Some(_) => XattrPlan::LostMac,
         };
     }
     match has_user_xattrs(from, src_dir, name, cancel) {
@@ -2572,9 +2591,8 @@ fn item(
             lossy(name)
         ));
     }
-    let mac_lost = match (xattrs, route) {
-        (XattrPlan::LostMac, _) => true,
-        // a disk or an old tar may still have dropped them
+    let xattrs = match (xattrs, route) {
+        // a disk or another tar may still have dropped them
         (XattrPlan::KeepMac(sent), Route::Down(s) | Route::Between(s, _)) => {
             let to = spec.dst.session();
             let got = mac_xattrs(s, to, &spec.dest_dir, name, ctl.cancel_flag());
@@ -2589,24 +2607,33 @@ fn item(
                     Step::Done
                 };
             }
-            sent.is_none() || got != sent
+            match got {
+                Some(got) if got == sent => XattrPlan::None,
+                Some(_) => XattrPlan::LostMac,
+                None => XattrPlan::UnknownMac,
+            }
         }
-        _ => false,
+        (plan, _) => plan,
     };
-    if mac_lost || xattrs == XattrPlan::Lost {
-        let msg = if mac_lost {
-            crate::tr!(
-                "리소스 포크·확장 속성이 옮겨지지 않음: {}",
-                "Resource forks and extended attributes did not travel: {}",
-                lossy(name)
-            )
-        } else {
-            crate::tr!(
-                "확장 속성(user.*)은 옮겨지지 않음: {}",
-                "Extended attributes (user.*) did not travel: {}",
-                lossy(name)
-            )
-        };
+    let lost = match xattrs {
+        XattrPlan::None | XattrPlan::Keep | XattrPlan::KeepMac(_) => None,
+        XattrPlan::Lost => Some(crate::tr!(
+            "확장 속성(user.*)은 옮겨지지 않음: {}",
+            "Extended attributes (user.*) did not travel: {}",
+            lossy(name)
+        )),
+        XattrPlan::LostMac => Some(crate::tr!(
+            "리소스 포크·확장 속성이 옮겨지지 않음: {}",
+            "Resource forks and extended attributes did not travel: {}",
+            lossy(name)
+        )),
+        XattrPlan::UnknownMac => Some(crate::tr!(
+            "리소스 포크·확장 속성이 옮겨졌는지 확인하지 못함: {}",
+            "Could not check whether resource forks and extended attributes travelled: {}",
+            lossy(name)
+        )),
+    };
+    if let Some(msg) = lost {
         if before.is_some() {
             return Step::Partial(crate::tr!(
                 "{msg}, 원본을 지우지 않음",
@@ -5577,7 +5604,7 @@ mod tests {
     fn mac_scan_and_plain_tar_commands() {
         let c = String::from_utf8(mac_xattr_scan_cmd(b"/s it's", b"-a")).unwrap();
         assert!(
-            c.starts_with("cd -- '/s it'\\''s' || exit 1; { find ./'-a' ! -type l"),
+            c.starts_with("cd -- '/s it'\\''s' || exit 1; { find ./'-a' -exec /bin/ls -ld@ --"),
             "{c}"
         );
         assert!(c.contains("com.apple.provenance"), "{c}");
@@ -5610,15 +5637,21 @@ mod tests {
         };
         let set = |p: &Path, n: &str| crate::platform::xattr_set_path(p, n, b"v").unwrap();
         set(&d.join("plain"), "com.apple.quarantine");
-        assert_eq!(scan(&src), "0", "what macOS adds itself does not count");
+        assert_eq!(scan(&src), "0 0", "what macOS adds itself does not count");
         set(&d, "user.folder");
         set(&d.join("tag"), "com.apple.metadata:_kMDItemUserTags");
         set(&d.join("tag"), "name with spaces");
         set(&d.join("fork"), "com.apple.ResourceFork");
-        assert_eq!(scan(&src), "4");
+        // a link's own, not its target's
+        let link = sh(&cat(&[
+            b"/usr/bin/xattr -s -w on.link v ",
+            &sh_quote(&b(&d.join("ln"))),
+        ]));
+        assert!(link.status.success(), "{link:?}");
+        assert_eq!(scan(&src), "5 5");
 
         let id = src_dir_id(&Side::Local, &src).unwrap();
-        for (no_mac, xattrs) in [(true, "0"), (false, "4")] {
+        for (no_mac, xattrs) in [(true, "0 0"), (false, "5 5")] {
             let into = private_dir(t.path(), if no_mac { "other" } else { "mac" });
             let meta = TarMeta {
                 no_mac,
@@ -5662,7 +5695,7 @@ mod tests {
                 return fake_scp(a);
             }
             if a[0] == "sh" {
-                assert!(a[2].contains("ls -ld@"), "{a:?}");
+                assert!(a[2].contains("/bin/ls -ld@"), "{a:?}");
                 return ok(arrived);
             }
             let c = remote_cmd(a).unwrap_or_default();
@@ -5685,7 +5718,8 @@ mod tests {
         Side::Remote(Arc::new(s))
     }
 
-    const CLEAN_TAR: &str = "COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -cf - ./";
+    const CLEAN_TAR: &str =
+        "COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs -cf - ./";
 
     /// HDIR-119: to a server that is not a Mac, resource forks and extended
     /// attributes cannot travel: no `._` files are sent in their place, a
@@ -5693,8 +5727,8 @@ mod tests {
     #[test]
     fn a_mac_server_source_whose_xattrs_cannot_travel_is_kept() {
         for (kind, scan) in [
-            (JobKind::Copy, "2\n"),
-            (JobKind::Move, "2\n"),
+            (JobKind::Copy, "2 9\n"),
+            (JobKind::Move, "2 9\n"),
             (JobKind::Move, "failed\n"), // unknown is never "none"
         ] {
             let (from, to) = (mac_host(scan, ""), appears_after_scp());
@@ -5727,7 +5761,7 @@ mod tests {
     /// `._` files (macOS itself marks nearly every file).
     #[test]
     fn a_mac_server_source_without_user_xattrs_moves_cleanly() {
-        let (from, to) = (mac_host("0\n", ""), appears_after_scp());
+        let (from, to) = (mac_host("0 0\n", ""), appears_after_scp());
         let s = spec(
             JobKind::Move,
             mac_side(&from),
@@ -5744,16 +5778,22 @@ mod tests {
         assert!(from.remote_cmds().iter().any(|c| c.contains(".hdir-del.")));
     }
 
-    /// Mac to Mac: tar carries them, and the source goes only once as many
-    /// arrived.
+    /// Mac to Mac: tar carries them, and the source goes only once the same
+    /// ones arrived.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_to_mac_move_deletes_the_source_only_when_the_xattrs_arrived() {
-        for (arrived, partial) in [("2\n", 0), ("1\n", 1), ("failed\n", 1)] {
+        for (kind, arrived, warning) in [
+            (JobKind::Move, "2 9\n", None),
+            (JobKind::Move, "1 9\n", Some("옮겨지지 않음")),
+            (JobKind::Move, "2 8\n", Some("옮겨지지 않음")), // cut short
+            (JobKind::Move, "failed\n", Some("확인하지 못함")),
+            (JobKind::Copy, "1 9\n", Some("옮겨지지 않음")),
+        ] {
             let t = tempfile::tempdir().unwrap();
-            let f = mac_host("2\n", arrived);
+            let f = mac_host("2 9\n", arrived);
             let s = spec(
-                JobKind::Move,
+                kind,
                 mac_side(&f),
                 &p("/srv"),
                 &["a"],
@@ -5762,14 +5802,75 @@ mod tests {
             );
             let r = run(&s, &mut Ctl::new());
             assert_eq!(r.outcome, OpOutcome::Done);
-            assert_eq!(r.partial, partial, "{arrived:?} {:?}", r.warnings);
+            let kept = kind == JobKind::Move && warning.is_some();
+            assert_eq!(r.partial, usize::from(kept), "{arrived:?} {:?}", r.warnings);
+            match warning {
+                Some(m) => assert!(r.warnings.iter().any(|w| w.contains(m)), "{:?}", r.warnings),
+                None => assert!(r.warnings.is_empty(), "{:?}", r.warnings),
+            }
             assert_eq!(
                 f.remote_cmds().iter().any(|c| c.contains(".hdir-del.")),
-                partial == 0
+                kind == JobKind::Move && !kept
             );
             let joined = f.pipe_calls()[0].join(" ");
             assert!(joined.contains("; tar -cf - ./"), "{joined}");
         }
+    }
+
+    /// Between two Mac servers the arrival is checked on the receiving one.
+    #[test]
+    fn between_mac_servers_the_xattrs_are_checked_where_they_arrive() {
+        for (arrived, partial) in [("2 9\n", 0), ("0 0\n", 1)] {
+            let from = mac_host("2 9\n", "");
+            let there = appears_after_scp();
+            let to = FakeCmd::new(move |a| {
+                let c = remote_cmd(a).unwrap_or_default();
+                if c == "uname -s" {
+                    return ok("Darwin\n");
+                }
+                if c.contains("ls -ld@") {
+                    return ok(arrived);
+                }
+                if a[0] == "pipe" {
+                    return fake_scp(a);
+                }
+                crate::session::Cmd::run(&*there, &a.iter().map(OsString::from).collect::<Vec<_>>())
+            });
+            let Side::Remote(mut d) = to_other(&to) else {
+                unreachable!()
+            };
+            Arc::get_mut(&mut d).unwrap().os = RemoteOs::Bsd;
+            let s = spec(
+                JobKind::Move,
+                mac_side(&from),
+                &p("/srv"),
+                &["a"],
+                Side::Remote(d),
+                &p("/dst"),
+            );
+            let r = run(&s, &mut Ctl::new());
+            assert_eq!(r.outcome, OpOutcome::Done);
+            assert_eq!(r.partial, partial, "{:?}", r.warnings);
+            assert!(from.pipe_calls()[0].join(" ").contains("; tar -cf - ./"));
+        }
+    }
+
+    /// The other BSDs share `RemoteOs::Bsd` but know none of this.
+    #[test]
+    fn only_darwin_counts_as_a_mac() {
+        for (uname, mac) in [
+            (ok("Darwin\n"), true),
+            (ok("FreeBSD\n"), false),
+            (code(1), true), // unknown: checked rather than skipped
+        ] {
+            let f = FakeCmd::new(move |_| uname.clone());
+            let Side::Remote(s) = mac_side(&f) else {
+                unreachable!()
+            };
+            assert_eq!(is_mac(Some(&s)), mac);
+        }
+        let f = FakeCmd::new(|_| ok("Darwin\n"));
+        assert!(!is_mac(Some(&session(f))), "a Linux session is never asked");
     }
 
     #[test]
