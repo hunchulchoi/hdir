@@ -2331,6 +2331,11 @@ pub(crate) const MAC_ROUTINE_XATTRS: [&str; 6] = [
     "com.apple.metadata:kMDItemDownloadedDate",
 ];
 
+/// Those macOS adds to symbolic links itself: Finder info that says it is an
+/// alias, and system protection. (On a file, Finder info holds its label.)
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const MAC_LINK_XATTRS: [&[u8]; 2] = [b"com.apple.FinderInfo", b"com.apple.rootless"];
+
 /// Whether the extended attribute `name` is something the user made that
 /// a plain tar to a server leaves out. macOS (`mac`): anything but the
 /// routine ones (resource forks, Finder info and tags included). Linux:
@@ -2369,7 +2374,10 @@ pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool)
             match xattr_sys::names(xattr_sys::On::Path(&c)) {
                 Ok(names) => {
                     let mac = cfg!(target_os = "macos");
-                    if names.iter().any(|n| lost_by_tar(mac, n.as_bytes())) {
+                    let link = m.file_type().is_symlink();
+                    let lost =
+                        |n: &[u8]| lost_by_tar(mac, n) && !(link && MAC_LINK_XATTRS.contains(&n));
+                    if names.iter().any(|n| lost(n.as_bytes())) {
                         return true;
                     }
                 }
@@ -2535,6 +2543,11 @@ mod acl_tests {
             std::os::unix::fs::symlink("nowhere", &l).unwrap();
             assert!(!tree_has_lost_xattrs(&l, &no));
             let c = xattr_sys::cpath(&l).unwrap();
+            // "this is an alias", which macOS writes itself
+            let mut info = [0u8; 32];
+            info[8] = 0x80;
+            xattr_sys::set(xattr_sys::On::Path(&c), c"com.apple.FinderInfo", &info).unwrap();
+            assert!(!tree_has_lost_xattrs(&l, &no));
             xattr_sys::set(xattr_sys::On::Path(&c), c"user.hdir", b"1").unwrap();
             assert!(tree_has_lost_xattrs(&l, &no));
         }

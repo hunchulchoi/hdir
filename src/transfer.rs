@@ -915,7 +915,16 @@ fn send_up_packaged(
             .load(Ordering::Relaxed)
             .then(|| crate::i18n::t("취소됨", "Cancelled").to_string())
     };
-    ran(d.run_local(&tar, cancel))?;
+    let packed = d.run_local(&tar, cancel);
+    // an NTSTATUS (0xC0000005 …): tar.exe itself crashed, as some versions do
+    // on names the code page lacks
+    if packed.code.is_some_and(|c| c < 0) && packed.stderr.trim_ascii().is_empty() {
+        return Err(crate::tr!(
+            "Windows의 tar.exe가 중단됨. 안에 이모지처럼 이 Windows의 코드 페이지에 없는 글자가 든 이름이 있으면 바꿔서 올리세요",
+            "Windows' tar.exe crashed. If a name inside has characters this Windows' code page lacks (such as emoji), rename it first"
+        ));
+    }
+    ran(packed)?;
     if let Some(e) = stopped() {
         return Err(e);
     }
@@ -8086,6 +8095,16 @@ mod packaged_upload_tests {
     }
 
     #[test]
+    fn a_crash_of_tar_says_what_to_do() {
+        let no = AtomicBool::new(false);
+        let t = tempfile::tempdir().unwrap();
+        let f = FakeCmd::new(|_| fail(0xC000_0005_u32 as i32, ""));
+        let r = send_up_packaged(&session(f), t.path(), &"a".into(), STAGE.as_bytes(), &no);
+        let e = r.unwrap_err();
+        assert!(e.contains("tar.exe") && e.contains("이모지"), "{e}");
+    }
+
+    #[test]
     fn a_failed_step_stops_the_ones_after_it() {
         for (tar, scp, unpack, want) in [
             (2, 0, 0, vec!["tar"]),
@@ -8138,7 +8157,8 @@ mod windows_stamp_tests {
 }
 
 /// tar.exe reads its arguments in the system's code page. No code page holds
-/// both Hangul and Thai, so these fail on every system when that matters.
+/// both Hangul and Thai, so a test with both fails on every system when that
+/// matters.
 #[cfg(all(test, windows))]
 mod windows_tar_name_tests {
     use super::*;
@@ -8185,7 +8205,8 @@ mod windows_tar_name_tests {
                 fs::canonicalize(&d).unwrap(),
             ] {
                 // not NAME: some versions of tar.exe cannot unpack a name
-                // the user's code page lacks (HDIR-133)
+                // the code page lacks (HDIR-133); Hangul is known to work on
+                // Korean Windows and with a Western system code page
                 for name in ["a", "한글"] {
                     let argv = local_tar_in(&d, TarMeta::NONE);
                     let f = archive(&format!("./{name}"));

@@ -156,6 +156,25 @@ type TreeListing = (u64, PathBuf, Result<Vec<crate::tree::Sub>, String>);
 pub type TreeReader =
     Arc<dyn Fn(&Path, bool) -> Result<Vec<crate::tree::Sub>, String> + Send + Sync>;
 
+/// A local folder chosen for a remote panel, and where the panel was then:
+/// once it has moved on, the choice is void.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaceChoice {
+    panel: usize,
+    /// Connection generation.
+    generation: u64,
+    from: PathBuf,
+    dir: PathBuf,
+}
+
+/// Status while a choice waits for its check to start.
+fn place_wait_msg() -> &'static str {
+    crate::i18n::t(
+        "앞서 고른 폴더가 응답하지 않아 기다리는 중",
+        "Waiting: the folders chosen before do not answer",
+    )
+}
+
 /// Whether a folder can be listed; a test can replace it.
 pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
@@ -682,16 +701,13 @@ pub struct App {
     fav_saver: Option<Sender<(PathBuf, Vec<PathBuf>)>>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// Results of checking a chosen local folder for a remote panel:
-    /// (panel, connection generation, request number, folder, listable).
-    place_tx: Sender<(usize, u64, u64, PathBuf, bool)>,
-    place_rx: Receiver<(usize, u64, u64, PathBuf, bool)>,
-    /// Number of the latest such request: older answers are dropped.
-    place_seq: u64,
-    /// Such checks under way, and the latest choice when it has to wait:
-    /// (panel, connection generation, request number, folder).
-    place_running: usize,
-    place_waiting: Option<(usize, u64, u64, PathBuf)>,
+    /// Answers about local folders chosen for a remote panel: listable?
+    place_tx: Sender<(PathBuf, bool)>,
+    place_rx: Receiver<(PathBuf, bool)>,
+    /// The folders being asked about, and the latest choice: the only one
+    /// that is acted on.
+    place_asked: Vec<PathBuf>,
+    place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
     /// The time source of the Classic clock (fixed in tests).
     pub clock: fn() -> std::time::SystemTime,
@@ -828,9 +844,8 @@ impl App {
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             place_tx,
             place_rx,
-            place_seq: 0,
-            place_running: 0,
-            place_waiting: None,
+            place_asked: Vec::new(),
+            place_wanted: None,
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
@@ -1127,35 +1142,46 @@ impl App {
         // leaving a server: check the folder first (on a worker: a stat can
         // hang on a dead mount), so a bad choice keeps the remote panel
         self.status = None;
-        self.place_seq += 1;
-        let choice = (idx, self.connect_gen, self.place_seq, dir);
-        if self.place_running < PLACE_CHECKS {
-            self.check_place(choice);
-        } else {
-            self.status = Some(
-                crate::i18n::t(
-                    "앞서 고른 폴더가 응답하지 않아 기다리는 중",
-                    "Waiting: the folders chosen before do not answer",
-                )
-                .into(),
-            );
-            self.place_waiting = Some(choice);
+        self.place_wanted = Some(PlaceChoice {
+            panel: idx,
+            generation: self.connect_gen,
+            from: self.panels[idx].cwd.clone(),
+            dir,
+        });
+        self.check_place();
+        if self.place_waits() {
+            self.status = Some(place_wait_msg().into());
         }
     }
 
-    /// Check the folder on a worker; the answer arrives in `tick_place`.
-    fn check_place(&mut self, (idx, generation, seq, dir): (usize, u64, u64, PathBuf)) {
-        let tx = self.place_tx.clone();
-        let check = Arc::clone(&self.place_check);
+    /// Whether the latest choice still waits for a free check.
+    fn place_waits(&self) -> bool {
+        (self.place_wanted.as_ref()).is_some_and(|w| !self.place_asked.contains(&w.dir))
+    }
+
+    /// Ask about the latest choice on a worker, unless that is already under
+    /// way or too many are; the answer arrives in `tick_place`.
+    fn check_place(&mut self) {
+        if !self.place_waits() || self.place_asked.len() >= PLACE_CHECKS {
+            return;
+        }
+        let Some(dir) = self.place_wanted.as_ref().map(|w| w.dir.clone()) else {
+            return;
+        };
+        let (tx, check) = (self.place_tx.clone(), Arc::clone(&self.place_check));
+        let asked = dir.clone();
         let started = std::thread::Builder::new()
             .name("hdir-place".into())
             .spawn(move || {
-                let ok = check(&dir);
-                let _ = tx.send((idx, generation, seq, dir, ok));
+                let ok = check(&asked);
+                let _ = tx.send((asked, ok));
             });
         match started {
-            Ok(_) => self.place_running += 1,
-            Err(e) => self.status = Some(crate::tr!("오류: {e}", "Error: {e}")),
+            Ok(_) => self.place_asked.push(dir),
+            Err(e) => {
+                self.place_wanted = None;
+                self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
+            }
         }
     }
 
@@ -1266,26 +1292,28 @@ impl App {
     /// Apply finished folder checks from [`App::go_to_place`].
     fn tick_place(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((idx, generation, seq, dir, ok)) = self.place_rx.try_recv() {
-            self.place_running = self.place_running.saturating_sub(1);
-            if let Some(next) = self.place_waiting.take()
-                && next.1 == self.connect_gen
-                && self.panels[next.0].location.is_remote()
-            {
+        while let Ok((dir, ok)) = self.place_rx.try_recv() {
+            self.place_asked.retain(|d| *d != dir);
+            // a reconnect, a switch or another folder meanwhile: drop it
+            let void = |w: &PlaceChoice| {
+                let p = &self.panels[w.panel];
+                w.generation != self.connect_gen || !p.location.is_remote() || p.cwd != w.from
+            };
+            if self.place_wanted.as_ref().is_some_and(void) {
+                self.place_wanted = None;
+            }
+            let chosen = self.place_wanted.take_if(|w| w.dir == dir);
+            self.check_place();
+            if !self.place_waits() && self.status.as_deref() == Some(place_wait_msg()) {
                 self.status = None;
                 changed = true;
-                self.check_place(next);
             }
-            // a newer choice, a reconnect or a switch meanwhile: drop it
-            if seq != self.place_seq
-                || generation != self.connect_gen
-                || !self.panels[idx].location.is_remote()
-            {
+            let Some(choice) = chosen else {
                 continue;
-            }
+            };
             changed = true;
             if ok {
-                self.go_local_dir(idx, dir);
+                self.go_local_dir(choice.panel, dir);
             } else {
                 let shown = ui::tilde_path(&dir);
                 self.status = Some(crate::tr!(
@@ -8077,7 +8105,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
-            app.preview.shown.is_none(),
+            // bdir's own result may already be here
+            !format!("{:?}", app.preview.shown).contains("content of f.txt"),
             "stale f.txt result must not be shown: {:?}",
             app.preview.shown
         );
@@ -11184,10 +11213,10 @@ mod tests {
                     ["adir", "bdir"]
                 };
                 go(order[0]);
-                tick_until(&mut app, |a| a.place_running == 1);
+                tick_until(&mut app, |a| a.place_asked.len() == 1);
                 assert_eq!(app.panels[1].location.is_remote(), !first_late);
                 go(order[1]);
-                tick_until(&mut app, |a| a.place_running == 0);
+                tick_until(&mut app, |a| a.place_asked.is_empty());
                 tick_until(&mut app, |a| {
                     !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
                 });
@@ -11206,7 +11235,7 @@ mod tests {
             }
             let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
             app.go_to_place(b.clone());
-            assert_eq!(app.place_running, PLACE_CHECKS);
+            assert_eq!(app.place_asked.len(), PLACE_CHECKS);
             assert!(app.status.as_deref().unwrap().contains("기다리는"));
             go("bdir");
             go("dead0"); // one answers: the latest choice takes its turn
@@ -11214,15 +11243,64 @@ mod tests {
                 !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
             });
             assert_eq!(app.panels[1].cwd, b);
-            assert_eq!(app.place_running, PLACE_CHECKS - 1);
+            assert_eq!(app.place_asked.len(), PLACE_CHECKS - 1);
+            // each has its own thread: let them all have started
+            tick_until(&mut app, |_| asked.lock().unwrap().len() > PLACE_CHECKS);
             let asked = asked.lock().unwrap().clone();
             assert_eq!(asked.len(), PLACE_CHECKS + 1, "{asked:?}");
             assert_eq!(app.status, None);
             for i in 1..PLACE_CHECKS {
                 go(&format!("dead{i}"));
             }
-            tick_until(&mut app, |a| a.place_running == 0);
+            tick_until(&mut app, |a| a.place_asked.is_empty());
             assert_eq!(app.panels[1].cwd, b, "late answers change nothing");
+        }
+
+        #[test]
+        fn choosing_a_dead_folder_again_asks_about_it_once() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, asked) = held_checks(&mut app);
+            for _ in 0..PLACE_CHECKS + 2 {
+                app.go_to_place(t.path().join("dead"));
+            }
+            assert_eq!(app.place_asked.len(), 1);
+            let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+            go("bdir");
+            app.go_to_place(b.clone());
+            tick_until(&mut app, |a| {
+                !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+            });
+            assert_eq!(app.panels[1].cwd, b, "a healthy one opens at once");
+            go("dead");
+            tick_until(&mut app, |a| a.place_asked.is_empty());
+            assert_eq!(app.panels[1].cwd, b);
+            assert_eq!(asked.lock().unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_choice_is_void_once_the_panel_moved_on() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, asked) = held_checks(&mut app);
+            for i in 0..PLACE_CHECKS {
+                app.go_to_place(t.path().join(format!("dead{i}")));
+            }
+            app.go_to_place(t.path().join("bdir"));
+            app.panels[1].cwd = "/elsewhere".into();
+            app.status = Some("copy failed".into());
+            for i in 0..PLACE_CHECKS {
+                go(&format!("dead{i}"));
+            }
+            tick_until(&mut app, |a| a.place_asked.is_empty());
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.place_wanted, None);
+            assert!(!asked.lock().unwrap().contains(&"bdir".to_string()));
+            assert_eq!(
+                app.status.as_deref(),
+                Some("copy failed"),
+                "not ours to clear"
+            );
         }
 
         #[test]
