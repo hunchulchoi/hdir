@@ -385,9 +385,9 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
     let _cleanup = RemoteDir(Arc::clone(&cmd), target.clone(), dir.clone());
     let q = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
     let mk = format!(
-        "cd -- {q} && umask 022 && mkdir -p tree/open tree/shut && \
-         for f in secret.txt down.txt tree/open/pub tree/open/key tree/shut/in; do echo x > $f; done && \
-         chmod 600 secret.txt tree/open/key && chmod 700 tree/shut"
+        "cd -- {q} && umask 022 && mkdir -p hd-tree/hd-open hd-tree/hd-shut && \
+         for f in secret.txt down.txt hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in; do echo x > $f; done && \
+         chmod 600 secret.txt hd-tree/hd-open/hd-key && chmod 700 hd-tree/hd-shut"
     );
     assert_eq!(cmd.run(&exec_argv(&target, mk.as_bytes())).code, Some(0));
 
@@ -398,7 +398,6 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
         let o = std::process::Command::new("icacls").args(args).output();
         let o = o.unwrap();
         assert!(o.status.success(), "{o:?}");
-        String::from_utf8_lossy(&o.stdout).into_owned()
     };
     // Everyone, by SID (the name is translated)
     icacls(&[
@@ -411,7 +410,7 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
             kind: JobKind::Copy,
             src: Side::Remote(Arc::clone(&s)),
             src_dir: dir.clone().into(),
-            names: ["secret.txt", "down.txt", "tree"]
+            names: ["secret.txt", "down.txt", "hd-tree"]
                 .map(OsString::from)
                 .to_vec(),
             dst: Side::Local,
@@ -421,7 +420,7 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
         &mut Ctl(AtomicBool::new(false)),
     );
     let rm = format!(
-        "cd -- {q} && rm -f tree/open/pub tree/open/key tree/shut/in && rmdir tree/open tree/shut tree"
+        "cd -- {q} && rm -f hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in && rmdir hd-tree/hd-open hd-tree/hd-shut hd-tree"
     );
     assert_eq!(cmd.run(&exec_argv(&target, rm.as_bytes())).code, Some(0));
     assert_eq!(
@@ -434,20 +433,28 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
     // /findsid lists the files a SID is named in
     for (p, everyone) in [
         ("down.txt", true),
-        ("tree", true),
-        ("tree/open", true),
-        ("tree/open/pub", true),
+        ("hd-tree", true),
+        ("hd-tree/hd-open", true),
+        ("hd-tree/hd-open/hd-pub", true),
         ("secret.txt", false),
-        ("tree/open/key", false),
-        ("tree/shut", false),
-        ("tree/shut/in", false),
+        ("hd-tree/hd-open/hd-key", false),
+        ("hd-tree/hd-shut", false),
+        ("hd-tree/hd-shut/hd-in", false),
     ] {
         let path = shared.join(p.replace('/', "\\"));
         assert!(path.exists(), "{p}");
-        let out = icacls(&[path.as_os_str(), "/findsid".as_ref(), "*S-1-1-0".as_ref()]);
-        let found = out
-            .to_lowercase()
-            .contains(&path.to_string_lossy().to_lowercase());
+        // icacls prints in the console's code page: run it on the bare name,
+        // which no message of its own contains
+        let name = path.file_name().unwrap();
+        let o = std::process::Command::new("icacls")
+            .current_dir(path.parent().unwrap())
+            .arg(name)
+            .args(["/findsid", "*S-1-1-0"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let found = out.contains(name.to_str().unwrap());
         assert_eq!(found, everyone, "{p}: {out}");
     }
 }

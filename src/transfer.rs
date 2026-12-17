@@ -8140,24 +8140,13 @@ mod windows_place_tests {
         assert_eq!(fs::read(&old).unwrap(), b"new");
     }
 
-    fn icacls(args: &[&std::ffi::OsStr]) -> String {
+    fn icacls(args: &[&std::ffi::OsStr]) {
         let o = std::process::Command::new("icacls").args(args).output();
         let o = o.unwrap();
         assert!(o.status.success(), "{o:?}");
-        String::from_utf8_lossy(&o.stdout).to_lowercase()
     }
 
-    /// Whether a rule for Everyone applies at `p` (itself, not what a link
-    /// points to).
-    fn everyone(p: &Path) -> bool {
-        icacls(&[
-            p.as_os_str(),
-            "/findsid".as_ref(),
-            "*S-1-1-0".as_ref(),
-            "/L".as_ref(),
-        ])
-        .contains(&p.to_string_lossy().to_lowercase())
-    }
+    use crate::platform::test_lets_everyone_in as everyone;
 
     fn shared(t: &Path) -> PathBuf {
         let d = t.join("shared");

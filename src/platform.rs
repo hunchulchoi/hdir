@@ -1493,6 +1493,8 @@ pub fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
 
 // ------------------------------------------------- private items (Windows)
 
+#[cfg(all(test, windows))]
+pub use private_win::test_lets_everyone_in;
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
 pub use private_win::{ItemId, PrivateDir, inherit_from_folder, make_private};
@@ -1730,6 +1732,26 @@ mod private_win {
             }
         }
         Ok(own && (!dir || (files && dirs)))
+    }
+
+    /// Whether a rule of `path` itself (a link is not followed) allows Everyone
+    /// something. Read here: what icacls prints depends on the system's
+    /// language and code page.
+    #[cfg(test)]
+    pub fn test_lets_everyone_in(path: &Path) -> bool {
+        use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, IsWellKnownSid, WinWorldSid};
+        let (_sd, acl) = dacl_of(&open_for_dacl(path).unwrap()).unwrap();
+        assert!(!acl.is_null());
+        // SAFETY: as in `lets_someone_in`; an allow entry ends with its SID.
+        unsafe {
+            (0..u32::from((*acl).AceCount)).any(|i| {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                assert_ne!(GetAce(acl, i, &mut ace), 0);
+                let a = ace.cast::<ACCESS_ALLOWED_ACE>();
+                u32::from((*a).Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && IsWellKnownSid((&raw mut (*a).SidStart).cast(), WinWorldSid) != 0
+            })
+        }
     }
 
     /// Which file or folder a path names, whatever it is called.
