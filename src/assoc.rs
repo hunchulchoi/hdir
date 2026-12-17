@@ -1236,7 +1236,6 @@ name = "build"
             for leaf in [
                 // passed as it is, without the space in the folder's name
                 r"$env:ProgramFiles\{name}",
-                "${env:{name}}",
                 "(Split-Path -Leaf {})",
                 "(Get-Item -LiteralPath {}).Name",
                 "([IO.Path]::GetFileName(\"{}\"))",
@@ -1245,6 +1244,8 @@ name = "build"
                 assert_eq!(got, GUARD_UNKNOWN, "{ps} {leaf}: {o}");
                 assert!(!ran.exists());
             }
+            // only text around the name, whatever it looks like
+            refused(tight, &format!("& '{tool}' ${{env:{{name}}}}"), GUARD_BATCH);
             for name in [tight, spaced] {
                 for cmd in [
                     "cmd /c echo {}".to_string(),

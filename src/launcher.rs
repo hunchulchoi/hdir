@@ -252,13 +252,9 @@ mod tests {
 
     #[test]
     fn a_watched_program_reports_its_exit_code() {
-        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
-        #[cfg(unix)]
-        let exits = v(&["sh", "-c", "exit 7"]);
-        #[cfg(windows)]
-        let exits = v(&["cmd", "/c", "exit 7"]);
         let t = tempfile::tempdir().unwrap();
-        for (argv, want) in [(exits, Some(7)), (v(&["hdir-no-such-program"]), None)] {
+        let missing = vec![OsString::from("hdir-no-such-program")];
+        for (argv, want) in [(sh("exit 7"), Some(7)), (missing, None)] {
             let (tx, rx) = std::sync::mpsc::channel();
             let done = Box::new(move |c| tx.send(c).unwrap());
             let r = SystemLauncher.spawn_watched(&argv, t.path(), done);
