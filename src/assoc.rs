@@ -505,8 +505,8 @@ pub fn guard_msg(code: i32) -> Option<&'static str> {
 /// that hand a name to another interpreter as code (`iex`,
 /// `powershell -Command`) are theirs to get right.
 ///
-/// `Statements[2]` is the first one of the rule: after the line that deletes
-/// the script and the two of the guard.
+/// It looks from `Statements[2]` on, its own last line; the rule follows. The
+/// script starts with the line that deletes it.
 #[cfg_attr(not(windows), allow(dead_code))]
 const PS_GUARD: &str = r#"
 $hdirStop = & {
@@ -522,6 +522,8 @@ $hdirStop = & {
     }
     if ($e -is [System.Management.Automation.Language.ConstantExpressionAst]) { return [string]$e.Value }
     if ($e -isnot [System.Management.Automation.Language.ExpandableStringExpressionAst] -or $changed) { return }
+    # an escaped `$env:X is only text
+    if ([regex]::Matches($e.Value, $var).Count -ne $e.NestedExpressions.Count) { return }
     foreach ($x in $e.NestedExpressions) { if ($x.Extent.Text -notmatch "^($var)$") { return } }
     for ($up = $e.Parent; $up; $up = $up.Parent) {
       if ($up -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
@@ -552,16 +554,18 @@ $hdirStop = & {
     $code = $ast.Extent.Text.Substring($rule - $ast.Extent.StartOffset)
     $own = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] })
     $set = @($all | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] } | ForEach-Object { $_.Left.Extent.Text })
-    $changed = ($set -match 'args|env:') -or $code -match '(?<![${])\benv:|SetEnvironmentVariable'
-    $renamed = ($set -match 'env:path|alias:|function:') -or $code -match '(?<![${])\benv:|alias:|function:|\b(Set-Alias|New-Alias|sal|nal|SetEnvironmentVariable)\b'
-    $hot = [bool]($given -match '[&^%]')
-    $wild = [bool]("$given$PWD" -match '[\[\]]')
+    $set += @($all | Where-Object { $_ -is [System.Management.Automation.Language.ForEachStatementAst] } | ForEach-Object { $_.Variable.Extent.Text })
+    $changed = ($set -match 'args|env:') -or $code -match '(?<![${])\benv:|Environment::|SetEnvironmentVariable'
+    $renamed = ($set -match 'env:path|alias:|function:') -or $code -match '(?<![${])\benv:|Environment::|alias:|function:|\b(Set-Alias|New-Alias|sal|nal|SetEnvironmentVariable)\b'
+    # a single % expands to nothing
+    $hot = $given -match '[&^]|%.*%' -or ("$given".Contains('%') -and $code.Contains('%'))
+    $wild = "$given$PWD" -match '[\[\]]'
     foreach ($n in $all) {
       if ($n -is [System.Management.Automation.Language.FileRedirectionAst]) {
         if (-not $wild -or $n.Location.Extent.Text -eq '$null') { continue }
         $to = Text $n.Location
         if (-not $to) { return 18502 }
-        if (-not [IO.Path]::IsPathRooted($to)) { $to = "$PWD\$to" }
+        if (-not [IO.Path]::IsPathRooted($to)) { $to = "$PWD\$($given[1])\$to" }
         if ($to -match '[\[\]]') { return 18502 }
         continue
       }
@@ -592,6 +596,7 @@ $hdirStop = & {
         if ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $e.Extent.Text -match '\$args') { $named += $text }
       }
       if ($changed) { return 18503 }
+      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd') { return 18501 }
       $odd = @($named -match '[&^]')
       if ($odd -and ($kind -ne 'batch' -or ($odd -notmatch '\s') -or "$texts".Contains('"'))) {
         if ($kind -eq 'unknown') { return 18503 }
@@ -1193,6 +1198,8 @@ name = "build"
                 "$env:F = {}; T \"$env:F\"",
                 "Set-Item env:F {}; cmd /c 'echo %F%'",
                 "$env:F = {}; cmd /c 'echo %F%'",
+                "foreach ($env:F in {}) {{ cmd /c 'echo %F%' }}",
+                "Set-Item Environment::F {}; cmd /c 'echo %F%'",
                 "Set-Alias findstr TOOL; findstr {}",
                 "$q = 'a\"b'; T $q {}",
                 "T ('a\"b') {}",
@@ -1206,7 +1213,16 @@ name = "build"
             // a folder with a space does not protect a name taken out of it
             let space = root.join("my dir");
             std::fs::create_dir_all(&space).unwrap();
+            let code = |dir: &Path, name: &str, cmd: &str| run_in(dir, ps, name, cmd);
+            let (got, o) = code(&odd, "ok.txt", "cmd /c 'echo %CD%'; gi -LiteralPath {}");
+            assert_eq!(got, GUARD_BATCH, "{ps}: {o}");
+            let wild = root.join("w[1]");
+            std::fs::create_dir_all(&wild).unwrap();
+            let (got, o) = code(&wild, "ok.txt", "Get-Content -LiteralPath {}>o.tmp");
+            assert_eq!(got, GUARD_REDIRECT, "{ps}: {o}");
             for leaf in [
+                // passed as it is, without the space in the folder's name
+                r"$env:ProgramFiles\{name}",
                 "(Split-Path -Leaf {})",
                 "(Get-Item -LiteralPath {}).Name",
                 "([IO.Path]::GetFileName(\"{}\"))",
@@ -1236,6 +1252,9 @@ name = "build"
                 assert!(got.contains(name), "{ps} {name}: {got}");
                 std::fs::remove_file(&ran).unwrap();
             }
+            // a single % is harmless
+            fine("100%.txt", &format!("& '{tool}' (Split-Path -Leaf {{}})"));
+            std::fs::remove_file(&ran).unwrap();
             // only the argument used counts
             let (got, o) = run_in(&odd, ps, "ok.txt", &format!("& '{tool}' {{name}}"));
             assert_eq!(got, 0, "{ps}: {o}");
