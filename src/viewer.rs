@@ -70,17 +70,24 @@ struct Layout {
     width: usize,
     lines: Vec<crate::markdown::MdLine>,
     plain: Vec<String>,
+    /// Width of each piece of each line.
+    widths: Vec<Vec<usize>>,
     max_width: usize,
 }
 
 fn layout(source: &str, width: usize) -> Layout {
     let lines = crate::markdown::render(source, width);
     let plain: Vec<String> = lines.iter().map(crate::markdown::plain).collect();
+    let widths = lines
+        .iter()
+        .map(|l| l.iter().map(|(text, _)| text.width()).collect())
+        .collect();
     let max_width = plain.iter().map(|l| l.width()).max().unwrap_or(0);
     Layout {
         width,
         lines,
         plain,
+        widths,
         max_width,
     }
 }
@@ -122,6 +129,10 @@ struct MdView {
     width: usize,
     lines: Vec<crate::markdown::MdLine>,
     plain: Vec<String>,
+    widths: Vec<Vec<usize>>,
+    /// Column indexes of the visible pieces that start left of the screen,
+    /// by line and piece.
+    index: HashMap<(usize, usize), LineIndex>,
     max_width: usize,
 }
 
@@ -252,6 +263,8 @@ impl Viewer {
         };
         m.lines = l.lines;
         m.plain = l.plain;
+        m.widths = l.widths;
+        m.index.clear();
         m.max_width = l.max_width;
         m.width = l.width;
         // line numbers changed: searches and indexes start over
@@ -281,6 +294,8 @@ impl Viewer {
                         width: 0,
                         lines: Vec::new(),
                         plain: Vec::new(),
+                        widths: Vec::new(),
+                        index: HashMap::new(),
                         max_width: 0,
                     });
                 }
@@ -514,8 +529,11 @@ fn md_style(st: &crate::markdown::Style, theme: &Theme) -> Style {
 }
 
 /// A formatted line from column `start`, exactly `width` columns wide.
+/// `widths`: of its pieces; `cut(piece, text, from, width)` is [`window`].
 fn md_window(
     line: &crate::markdown::MdLine,
+    widths: &[usize],
+    mut cut: impl FnMut(usize, &str, usize, usize) -> String,
     start: usize,
     width: usize,
     theme: &Theme,
@@ -523,13 +541,16 @@ fn md_window(
     use ratatui::text::Span;
     let mut out = Vec::new();
     let (mut col, mut used) = (0, 0);
-    for (text, st) in line {
-        let end = col + text.width();
-        if end > start && used < width {
+    for (i, ((text, st), w)) in line.iter().zip(widths).enumerate() {
+        if used >= width {
+            break;
+        }
+        let end = col + w;
+        if end > start {
             let from = col.max(start);
             let piece = (end - from).min(width - used);
             out.push(Span::styled(
-                window(text, from - col, piece),
+                cut(i, text, from - col, piece),
                 md_style(st, theme),
             ));
             used += piece;
@@ -571,15 +592,27 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
 
     match &v.content {
         Content::Text { .. } if v.formatted() => {
-            let m = v.md.as_ref().expect("formatted");
+            let m = v.md.as_mut().expect("formatted");
             if m.lines.is_empty() && m.pending.0.is_some() {
                 lines.push(Line::styled(
                     fit_width(t(" 서식 적용 중…", " Formatting…"), w),
                     base,
                 ));
             }
+            let visible = v.scroll..v.scroll + v.rows;
+            m.index.retain(|(i, _), _| visible.contains(i));
             for (i, l) in m.lines.iter().enumerate().skip(v.scroll).take(v.rows) {
-                let mut spans = md_window(l, v.hscroll, w, theme);
+                let cut = |piece: usize, text: &str, from: usize, width: usize| {
+                    if from == 0 {
+                        return window(text, 0, width);
+                    }
+                    let idx = m.index.entry((i, piece)).or_insert_with(|| {
+                        v.index_builds += 1;
+                        LineIndex::build(text)
+                    });
+                    window_indexed(text, idx, from, width)
+                };
+                let mut spans = md_window(l, &m.widths[i], cut, v.hscroll, w, theme);
                 if v.match_line == Some(i) {
                     let hl = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
                     for s in &mut spans {
@@ -898,6 +931,31 @@ mod tests {
         v.hscroll += 8;
         draw(&mut v, 20, 5);
         assert_eq!(v.index_builds, 1, "scrolling reuses the index");
+    }
+
+    #[test]
+    fn a_long_code_line_is_indexed_once_while_scrolling() {
+        let long: String = "가나다abc라마".repeat(300);
+        let mut v = Viewer::loading(PathBuf::from("/x.md"));
+        v.set_preview(Preview::Text {
+            lines: vec!["# t".into(), "```".into(), long.clone(), "```".into()],
+            truncated: false,
+        });
+        draw(&mut v, 20, 8);
+        assert!(v.formatted());
+        assert_eq!(v.index_builds, 0, "nothing to skip yet");
+        let shown = v.md.as_ref().unwrap().plain.clone();
+        let at = shown.iter().position(|l| l.contains(&long)).unwrap();
+        for h in [8, 9, 1001, 1002] {
+            v.hscroll = h;
+            let got = draw(&mut v, 20, 8);
+            assert_eq!(
+                got[1 + at].trim_end(),
+                window(&shown[at], h, 20).trim_end(),
+                "{h}"
+            );
+        }
+        assert_eq!(v.index_builds, 1);
     }
 
     #[test]

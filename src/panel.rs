@@ -158,6 +158,9 @@ impl Panel {
         self.error = None;
         self.loading = None;
         self.reload_after_load = false;
+        // maybe another disk: its own figure comes with its listing
+        self.space = None;
+        self.shown_load = None;
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -564,6 +567,8 @@ mod tests {
         p.cursor = 1;
         p.error = Some("x".into());
         p.begin_reload(1, None);
+        p.space = Some((1, 2));
+        p.shown_load = Some(7);
         let s = std::sync::Arc::new(RemoteSession::new(
             "web".into(),
             SshTarget {
@@ -581,6 +586,12 @@ mod tests {
         assert!(p.entries.is_empty() && p.selected.is_empty());
         assert!(p.error.is_none() && p.loading.is_none());
         assert_eq!((p.cursor, p.scroll), (0, 0));
+        // back to a local folder, maybe on another disk
+        p.space = Some((1, 2));
+        p.shown_load = Some(7);
+        p.set_location(Location::Local, t.path().to_path_buf());
+        assert_eq!(p.space, None, "the old disk's figure is gone");
+        assert!(!p.set_space(7, t.path(), Some((3, 4))), "a late answer");
     }
 
     use super::*;

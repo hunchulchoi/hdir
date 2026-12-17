@@ -1757,6 +1757,52 @@ mod tests {
         }
     }
 
+    /// Linux: the same for a POSIX ACL; a move to another disk keeps its
+    /// source then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_whose_posix_acl_cannot_follow_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempdir().unwrap();
+        let src = t.path().join("d");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("f"), "x").unwrap();
+        fs::set_permissions(src.join("f"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        for p in [src.join("f"), src.clone()] {
+            if !crate::platform::try_test_acl(&p) {
+                return;
+            }
+            // the test ACL shuts others out, its mask lets the group bits show
+            assert_ne!(fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
+        }
+        // what it may use itself stays
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let exdev = |_: &Path, _: &Path| Err(crate::platform::test_exdev());
+        for moving in [false, true] {
+            let dst = t.path().join(format!("dst{moving}"));
+            fs::create_dir(&dst).unwrap();
+            let from = std::slice::from_ref(&src);
+            let r = crate::platform::refuse_xattr_writes(|| {
+                if moving {
+                    move_items_with(from, &dst, &mut ctl(), &exdev)
+                } else {
+                    copy_items(from, &dst, &mut ctl())
+                }
+            });
+            assert!(
+                r.warnings.iter().any(|w| w.contains("ACL")),
+                "{:?}",
+                r.warnings
+            );
+            assert_eq!(mode(&dst.join("d/f")), 0o600, "{:?}", r.warnings);
+            assert_eq!(mode(&dst.join("d")), 0o700);
+            assert!(src.join("f").exists(), "source kept");
+            assert_eq!(r.partial, usize::from(moving), "{r:?}");
+        }
+    }
+
     /// Windows: access rules that cannot follow keep a source moved across
     /// volumes, and a copy warns.
     #[cfg(windows)]
