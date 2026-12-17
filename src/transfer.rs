@@ -227,6 +227,54 @@ fn dest_dirs(spec: &TransferSpec) -> Vec<bool> {
     }
 }
 
+/// Every path under `dir/name` that is not a link and whose mode gives
+/// others no read, NUL-terminated and starting with `./` (the received
+/// copy of these must stay private where Windows cannot map modes).
+pub fn private_paths_cmd(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"cd -- ",
+        &sh_quote(dir),
+        b" && find ./",
+        &sh_quote(name),
+        b" ! -type l ! -perm -004 -exec printf '%s\\0' {} +",
+    ])
+}
+
+/// [`private_paths_cmd`] output as paths relative to the folder holding
+/// the item. Anything that is not a plain relative path under it (empty,
+/// absolute, `..`, a drive or separator Windows would read differently) or
+/// not UTF-8 is an error: a wrong path must never be acted on.
+pub fn parse_private_paths(stdout: &[u8]) -> Result<Vec<PathBuf>, String> {
+    let bad = || {
+        crate::tr!(
+            "원격 권한 목록이 올바르지 않음",
+            "The remote permission list is not valid"
+        )
+    };
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = stdout.strip_suffix(b"\0").ok_or_else(bad)?;
+    body.split(|&c| c == 0)
+        .map(|rec| {
+            let text = std::str::from_utf8(rec).map_err(|_| bad())?;
+            let rest = text.strip_prefix("./").ok_or_else(bad)?;
+            // a drive, a separator or a stream Windows would read as another path
+            if cfg!(windows) && rest.contains(['\\', ':']) {
+                return Err(bad());
+            }
+            let path = PathBuf::from(rest);
+            let plain = path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if rest.is_empty() || !plain {
+                return Err(bad());
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
 /// Bytes per name from [`scan_cmd`] output; `None` unless it holds exactly
 /// `n` records (unknown sizes count as 0).
 pub fn parse_scan(stdout: &[u8], n: usize) -> Option<Vec<u64>> {
@@ -1633,10 +1681,98 @@ fn scan(
     Ok(Some(sizes))
 }
 
+/// The local staging directory; removed when dropped.
+#[cfg(unix)]
+type LocalDir = tempfile::TempDir;
+
+/// The local staging directory; removed when dropped. Windows: it is born
+/// with a DACL for the current user alone (what lands in it inherits that,
+/// not the destination's rules) and held open ([`DirGuard`]) so nobody can
+/// rename or replace it while it fills.
+///
+/// [`DirGuard`]: crate::platform::DirGuard
+#[cfg(windows)]
+struct LocalDir {
+    path: PathBuf,
+    guard: Option<crate::platform::DirGuard>,
+    /// The received top item was made private: placing must not hand it
+    /// the destination folder's rules.
+    top_private: AtomicBool,
+    removed: bool,
+}
+
+#[cfg(windows)]
+impl LocalDir {
+    /// A fresh `.hdir-xfer.*` folder in `dir`; nothing stays on failure.
+    fn create(dir: &Path) -> std::io::Result<Self> {
+        use std::hash::{BuildHasher, Hasher};
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut tries = 0;
+        let path = loop {
+            // RandomState is seeded randomly per instance
+            let mut n = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let mut name = String::from(STAGE_PREFIX);
+            for _ in 0..8 {
+                name.push(CHARS[(n % CHARS.len() as u64) as usize] as char);
+                n /= CHARS.len() as u64;
+            }
+            let path = dir.join(name);
+            match crate::platform::create_stage_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        match crate::platform::open_stage_guard(&path) {
+            Ok(g) => Ok(Self {
+                path,
+                guard: Some(g),
+                top_private: AtomicBool::new(false),
+                removed: false,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&path);
+                Err(e)
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Let go of the folder (so it can be removed or renamed).
+    fn release(&mut self) {
+        self.guard = None;
+    }
+
+    /// Remove the folder and what is left in it.
+    fn close(mut self) -> std::io::Result<()> {
+        self.release();
+        let r = std::fs::remove_dir_all(&self.path);
+        self.removed = r.is_ok();
+        r
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LocalDir {
+    fn drop(&mut self) {
+        if !self.removed {
+            self.release();
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// A staging directory inside the destination.
 enum Stage<'a> {
     /// The staging dir and the physical destination dir.
-    Local(tempfile::TempDir, PathBuf),
+    Local(LocalDir, PathBuf),
     /// Session, physical destination dir, staging dir.
     Remote(&'a RemoteSession, Vec<u8>, Vec<u8>),
 }
@@ -1657,22 +1793,23 @@ fn make_stage<'a>(
                     )
                 })?
                 .to_path_buf();
-            let mut b = tempfile::Builder::new();
-            b.prefix(STAGE_PREFIX);
             // private while it fills: others cannot list or open what lands
             #[cfg(unix)]
-            {
+            let made = {
                 use std::os::unix::fs::PermissionsExt;
+                let mut b = tempfile::Builder::new();
+                b.prefix(STAGE_PREFIX);
                 b.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            b.tempdir_in(&real)
-                .map(|t| Stage::Local(t, real))
-                .map_err(|e| {
-                    crate::tr!(
-                        "임시 폴더를 만들 수 없음: {e}",
-                        "Cannot create temp folder: {e}"
-                    )
-                })
+                b.tempdir_in(&real)
+            };
+            #[cfg(windows)]
+            let made = LocalDir::create(&real);
+            made.map(|t| Stage::Local(t, real)).map_err(|e| {
+                crate::tr!(
+                    "임시 폴더를 만들 수 없음: {e}",
+                    "Cannot create temp folder: {e}"
+                )
+            })
         }
         Side::Remote(s) => {
             let out = s
@@ -1715,6 +1852,66 @@ enum Placed {
     Taken,
 }
 
+/// Windows: a renamed item keeps the rules of the stage; take those of the
+/// destination folder instead (not for an item made private), once the stage
+/// is let go. Failing only leaves the item more restricted: a warning.
+#[cfg(windows)]
+fn after_rename(t: &mut LocalDir, to: &Path, name: &OsString) -> Option<String> {
+    t.release();
+    if t.top_private.load(Ordering::SeqCst) {
+        return None;
+    }
+    crate::platform::inherit_from_parent(to).err().map(|e| {
+        crate::tr!(
+            "받은 항목이 대상 폴더의 권한을 받지 못해 제한된 채로 남음: {} ({e})",
+            "The received item did not get the destination folder's permissions and stays restricted: {} ({e})",
+            lossy(name)
+        )
+    })
+}
+
+#[cfg(unix)]
+fn after_rename(_t: &mut LocalDir, _to: &Path, _name: &OsString) -> Option<String> {
+    None
+}
+
+/// Windows: tar there cannot map modes to access rules, so what the server
+/// keeps from others (no read for others) is made private in the stage: the
+/// paths [`private_paths_cmd`] lists get a DACL with only the current user.
+/// Fails closed: any doubt is an error and nothing is placed.
+#[cfg(windows)]
+fn privatize_received(
+    s: &RemoteSession,
+    src_dir: &Path,
+    name: &OsString,
+    stage: &LocalDir,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let out = s.exec_cancellable(&private_paths_cmd(&b(src_dir), &os_bytes(name)), cancel);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(crate::session::cancelled_msg().to_string());
+    }
+    let out = ran(out.map_err(|e| e.message())?).map_err(|e| {
+        crate::tr!(
+            "원격 항목의 권한을 확인할 수 없음: {e}",
+            "Cannot check the remote item's permissions: {e}"
+        )
+    })?;
+    for rel in parse_private_paths(&out.stdout)? {
+        crate::platform::make_private(&stage.path().join(&rel)).map_err(|e| {
+            crate::tr!(
+                "받은 항목을 비공개로 만들 수 없음: {}: {e}",
+                "Cannot make the received item private: {}: {e}",
+                rel.display()
+            )
+        })?;
+        if rel.as_os_str() == name.as_os_str() {
+            stage.top_private.store(true, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
 /// Put the staged item onto `dest_dir/name`; see [`place_cmd`] for what
 /// `replace` allows. The stage is removed either way, except that when the
 /// item cannot be placed and `restore` is given (a same-server move: the
@@ -1727,7 +1924,7 @@ fn place(
     restore: Option<&Path>,
 ) -> Result<Placed, String> {
     match stage {
-        Stage::Local(t, real) => {
+        Stage::Local(mut t, real) => {
             let (src, to) = (t.path().join(name), real.join(name));
             // rename(2) replaces a file or symlink at the target and never
             // follows it (on Windows also a read-only file, once approved);
@@ -1739,7 +1936,14 @@ fn place(
             };
             let path = t.path().to_string_lossy().into_owned();
             match res {
-                Ok(()) => Ok(Placed::Done(t.close().err().map(|_| left_behind(&path)))),
+                Ok(()) => {
+                    let inherit = after_rename(&mut t, &to, name);
+                    let left = t.close().err().map(|_| left_behind(&path));
+                    Ok(Placed::Done(match (left, inherit) {
+                        (Some(l), Some(i)) => Some(format!("{l} · {i}")),
+                        (l, i) => l.or(i),
+                    }))
+                }
                 Err(e) => {
                     let taken = e.kind() == std::io::ErrorKind::AlreadyExists;
                     let left = t.close().err().map(|_| left_behind(&path));
@@ -2177,6 +2381,10 @@ fn send(
                         "Cannot fix permissions of received files: {e}"
                     )
                 })?;
+                #[cfg(windows)]
+                if let Route::Down(s) = route {
+                    privatize_received(s, src_dir, name, t, cancel)?;
+                }
             }
             if plan != AclPlan::Restrict {
                 return Ok(None);
@@ -7835,10 +8043,7 @@ mod windows_place_tests {
         let mut ro = fs::metadata(&old).unwrap().permissions();
         ro.set_readonly(true);
         fs::set_permissions(&old, ro).unwrap();
-        let stage = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
-            .tempdir_in(&dest)
-            .unwrap();
+        let stage = LocalDir::create(&dest).unwrap();
         fs::write(stage.path().join("a.txt"), "new").unwrap();
         let r = place(
             Stage::Local(stage, dest.clone()),
@@ -7869,5 +8074,322 @@ mod windows_place_tests {
         });
         // the default language is still Korean
         assert_eq!(left_behind("/t"), "임시 폴더가 남음: /t");
+    }
+}
+
+#[cfg(test)]
+mod private_paths_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::fs;
+
+    fn cmd(dir: &str, name: &str) -> String {
+        String::from_utf8(private_paths_cmd(dir.as_bytes(), name.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn the_command_quotes_the_folder_and_name_and_lists_nul_separated() {
+        assert_eq!(
+            cmd("/srv/my dir", "a b"),
+            "cd -- '/srv/my dir' && find ./'a b' ! -type l ! -perm -004 -exec printf '%s\\0' {} +"
+        );
+        assert_eq!(
+            cmd("/d it's", "it's \"x\""),
+            "cd -- '/d it'\\''s' && find ./'it'\\''s \"x\"' ! -type l ! -perm -004 -exec printf '%s\\0' {} +"
+        );
+        // newline and Korean stay inside the quotes
+        assert!(cmd("/한글", "a\nb").contains("find ./'a\nb' "));
+        assert!(cmd("/한글", "한글").starts_with("cd -- '/한글' && find ./'한글' "));
+        // a name starting with `-` is a path (`./-x`), never an option
+        assert!(cmd("/d", "-rf").contains("find ./'-rf' "));
+    }
+
+    #[test]
+    fn the_output_is_parsed_into_relative_paths() {
+        let out = "./d/a b\0./d/it's\0./d/한글\0./d/x\ny\0./d/-f\0./d\0";
+        let got = parse_private_paths(out.as_bytes()).unwrap();
+        let want: Vec<PathBuf> = ["d/a b", "d/it's", "d/한글", "d/x\ny", "d/-f", "d"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(parse_private_paths(b"").unwrap(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn output_that_is_not_a_plain_path_under_the_folder_is_an_error() {
+        for bad in [
+            &b"./d/a"[..],    // not terminated: cut short
+            b"\0",            // empty record
+            b"./d/a\0\0",     // empty record
+            b"/etc/passwd\0", // absolute
+            b"d/a\0",         // not from `find ./`
+            b"./\0",          // nothing after ./
+            b"./.\0",         // not a name
+            b"./../x\0",      // leaves the folder
+            b"./d/../../x\0", // leaves the folder
+            b"./d/\xff\0",    // not UTF-8
+        ] {
+            assert!(parse_private_paths(bad).is_err(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            for bad in [&b"./d\\..\\x\0"[..], b"./C:x\0", b"./d/C:\\x\0"] {
+                assert!(parse_private_paths(bad).is_err(), "{bad:?}");
+            }
+        }
+    }
+
+    /// The command really finds only what others cannot read.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_finds_only_private_items_and_skips_links() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("it's 한글");
+        let top = root.join("-top");
+        fs::create_dir_all(top.join("p q")).unwrap();
+        fs::write(top.join("open"), "x").unwrap();
+        fs::write(top.join("secret\nfile"), "x").unwrap();
+        fs::write(top.join("p q/in"), "x").unwrap();
+        std::os::unix::fs::symlink("nowhere", top.join("link")).unwrap();
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        mode(&top.join("open"), 0o644);
+        mode(&top.join("secret\nfile"), 0o600);
+        mode(&top.join("p q/in"), 0o644);
+        mode(&top.join("p q"), 0o700);
+        mode(&top, 0o755);
+        let script = private_paths_cmd(&b(&root), b"-top");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&script))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mut got = parse_private_paths(&out.stdout).unwrap();
+        got.sort();
+        let want: Vec<PathBuf> = ["-top/p q", "-top/secret\nfile"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+        mode(&top.join("p q"), 0o755);
+    }
+}
+
+/// HDIR-86 / HDIR-110 end to end: a download into a shared Windows folder.
+#[cfg(all(test, windows))]
+mod windows_download_acl_tests {
+    use super::*;
+    use crate::job::{ConflictAnswer, ConflictPolicy};
+    use crate::platform::{current_user_sid, test_aces, test_dacl_sddl};
+    use crate::testutil::{FakeCmd, code, fail, ok, pipe_ends, remote_cmd, session};
+    use crate::trash::FakeTrash;
+    use std::fs;
+
+    struct Ctl {
+        cancel: Arc<AtomicBool>,
+        policy: ConflictPolicy,
+    }
+
+    impl OpControl for Ctl {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn is_cancelled(&self) -> bool {
+            self.cancel.load(Ordering::SeqCst)
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            self.policy.decide(ConflictAnswer::Cancel)
+        }
+    }
+
+    impl TransferCtl for Ctl {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.cancel
+        }
+    }
+
+    /// A server whose `d` folder holds `open.txt`, `secret 한글.txt` and the
+    /// folder `locked` (with `in.txt`); `private` is what it answers to the
+    /// private-paths listing.
+    fn host(private: &'static [u8], list_code: i32) -> Arc<FakeCmd> {
+        host_seen(private, list_code, Arc::default())
+    }
+
+    /// [`host`]; while the stream unpacks it notes the stage's DACL and
+    /// whether the stage can be renamed away.
+    fn host_seen(
+        private: &'static [u8],
+        list_code: i32,
+        seen: Arc<std::sync::Mutex<(String, bool)>>,
+    ) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            if a[0] == "pipe" {
+                let (_, dst) = pipe_ends(a);
+                let stage = Path::new(&dst);
+                let away = stage.with_file_name("renamed-away");
+                let pinned = fs::rename(stage, &away).is_err();
+                *seen.lock().unwrap() = (test_dacl_sddl(stage), pinned);
+                let d = stage.join("d");
+                fs::create_dir_all(d.join("locked")).unwrap();
+                fs::write(d.join("open.txt"), "o").unwrap();
+                fs::write(d.join("secret 한글.txt"), "s").unwrap();
+                fs::write(d.join("locked/in.txt"), "i").unwrap();
+                return ok("");
+            }
+            let c = remote_cmd(a).unwrap_or_default();
+            if c.contains(" && find ./") {
+                return if list_code == 0 {
+                    CmdOutput {
+                        code: Some(0),
+                        stdout: private.to_vec(),
+                        stderr: vec![],
+                    }
+                } else {
+                    fail(list_code, "find: denied\n")
+                };
+            }
+            if c.starts_with("if [ -d '") || c.ends_with("|| exit 46") {
+                return code(0);
+            }
+            if c.starts_with("if [ -L '") {
+                return code(IS_DIR);
+            }
+            if c.ends_with("&& stat -c %d:%i -- .") {
+                return ok("5:6\n");
+            }
+            if c.contains("| cksum") {
+                return ok("1 2\n");
+            }
+            if c.contains("ls -dn --") || c.contains("then python3 -c '") {
+                return ok("0\n");
+            }
+            if c.contains("for f do printf .") {
+                return ok("5\n");
+            }
+            if c.starts_with("cd -- ") && c.contains("du -sk") {
+                return ok("1\0");
+            }
+            ok("")
+        })
+    }
+
+    fn shared() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("shared 한글");
+        fs::create_dir(&dest).unwrap();
+        let o = std::process::Command::new("icacls")
+            .arg(&dest)
+            .args(["/grant", "*S-1-5-32-546:(OI)(CI)(R)"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        (t, dest)
+    }
+
+    fn download(f: &Arc<FakeCmd>, dest: &Path) -> OpReport {
+        let s = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(session(Arc::clone(f))),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("d")],
+            dst: Side::Local,
+            dest_dir: dest.to_path_buf(),
+            trash: Arc::new(FakeTrash::new()),
+        };
+        let mut c = Ctl {
+            cancel: Arc::new(AtomicBool::new(false)),
+            policy: ConflictPolicy::default(),
+        };
+        run(&s, &mut c)
+    }
+
+    fn acl(p: &Path) -> (String, Vec<String>, Vec<String>) {
+        test_aces(&test_dacl_sddl(p))
+    }
+
+    fn bg(a: &[String]) -> bool {
+        a.iter().any(|a| a.ends_with(";;;BG)"))
+    }
+
+    fn stages_in(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGE_PREFIX))
+            .count()
+    }
+
+    #[test]
+    fn a_private_remote_item_stays_user_only_and_the_rest_follows_the_folder() {
+        let (_t, dest) = shared();
+        let sid = current_user_sid().unwrap();
+        let f = host(b"./d/secret \xed\x95\x9c\xea\xb8\x80.txt\0./d/locked\0", 0);
+        let r = download(&f, &dest);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        assert_eq!(stages_in(&dest), 0);
+        let d = dest.join("d");
+        for n in ["", "open.txt"] {
+            let (flags, _, inh) = acl(&d.join(n));
+            assert!(bg(&inh), "{n:?} follows the shared folder: {inh:?}");
+            assert!(!flags.contains('P'), "{n:?}");
+        }
+        for (n, flag) in [("secret 한글.txt", ""), ("locked", "OICI")] {
+            let (flags, own, inh) = acl(&d.join(n));
+            assert!(flags.contains('P'), "{n}: {flags}");
+            assert_eq!(own, [format!("(A;{flag};FA;;;{sid})")], "{n}");
+            assert!(inh.is_empty(), "{n}: {inh:?}");
+        }
+        // what is inside a private folder stays behind it
+        let (_, _, inh) = acl(&d.join("locked/in.txt"));
+        assert!(!bg(&inh), "{inh:?}");
+    }
+
+    #[test]
+    fn the_stage_is_user_only_and_pinned_while_it_fills() {
+        let (_t, dest) = shared();
+        let sid = current_user_sid().unwrap();
+        let seen = Arc::default();
+        let f = host_seen(b"", 0, Arc::clone(&seen));
+        let r = download(&f, &dest);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        let (dacl, pinned) = seen.lock().unwrap().clone();
+        assert_eq!(dacl, format!("D:P(A;OICI;FA;;;{sid})"));
+        assert!(pinned, "the stage could be renamed away while filling");
+        // nothing private: everything follows the shared folder
+        for n in ["d", "d/open.txt", "d/secret 한글.txt", "d/locked/in.txt"] {
+            let (_, _, inh) = acl(&dest.join(n));
+            assert!(bg(&inh), "{n}: {inh:?}");
+        }
+        assert_eq!(stages_in(&dest), 0);
+    }
+
+    #[test]
+    fn a_private_top_folder_keeps_its_own_rules_and_covers_what_is_in_it() {
+        let (_t, dest) = shared();
+        let sid = current_user_sid().unwrap();
+        let f = host(b"./d\0", 0);
+        let r = download(&f, &dest);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
+        let (flags, own, inh) = acl(&dest.join("d"));
+        assert!(flags.contains('P'), "{flags}");
+        assert_eq!(own, [format!("(A;OICI;FA;;;{sid})")]);
+        assert!(inh.is_empty(), "{inh:?}");
+        for n in ["open.txt", "secret 한글.txt", "locked/in.txt"] {
+            let (_, _, inh) = acl(&dest.join("d").join(n));
+            assert!(!bg(&inh), "{n}: {inh:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_private_listing_places_nothing_and_leaves_no_stage() {
+        let (_t, dest) = shared();
+        for (out, c) in [(&b""[..], 1), (b"./d/../../x\0", 0), (b"./d/cut", 0)] {
+            let f = host(out, c);
+            let r = download(&f, &dest);
+            assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+            assert!(!dest.join("d").exists(), "nothing placed");
+            assert_eq!(stages_in(&dest), 0, "stage discarded");
+        }
     }
 }

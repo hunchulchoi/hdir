@@ -1491,6 +1491,297 @@ pub fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+// ---------------------------------------------------------------- stage ACLs
+
+/// SDDL of a protected DACL holding one rule: `sid` with full access, for a
+/// folder inherited by what it will hold.
+pub fn private_sddl(sid: &str, dir: bool) -> String {
+    let inherit = if dir { "OICI" } else { "" };
+    format!("D:P(A;{inherit};FA;;;{sid})")
+}
+
+/// Raw Win32 pieces of the stage ACLs below.
+#[cfg(windows)]
+mod winsec {
+    use super::{Path, io, long_path};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
+        GetTokenInformation, InitializeAcl, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_INFORMATION_CLASS,
+        TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub fn wide(p: &Path) -> Vec<u16> {
+        long_path(p).as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn win32(r: u32) -> io::Error {
+        io::Error::from_raw_os_error(r as i32)
+    }
+
+    /// Memory from the Win32 allocator, freed on drop.
+    pub struct Local(pub *mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by a call that documents LocalFree.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    struct Token(HANDLE);
+
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: opened by OpenProcessToken, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Our token's information of `class`, in a buffer aligned for structs
+    /// (the SIDs inside point into it).
+    fn token_info(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo handle of this process and a valid out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let tok = Token(tok);
+        let mut need = 0u32;
+        // SAFETY: a size query: no buffer.
+        unsafe { GetTokenInformation(tok.0, class, std::ptr::null_mut(), 0, &mut need) };
+        if need == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        // SAFETY: `buf` holds at least `need` bytes.
+        let ok =
+            unsafe { GetTokenInformation(tok.0, class, buf.as_mut_ptr().cast(), need, &mut need) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    pub fn user_sid_string() -> io::Result<String> {
+        let buf = token_info(TokenUser)?;
+        // SAFETY: filled by GetTokenInformation(TokenUser); the SID points
+        // into `buf`, which outlives the call below.
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: a valid SID and out pointer.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let text = Local(text.cast());
+        // SAFETY: a NUL-terminated string until `text` is dropped.
+        let len = (0..).take_while(|&i| unsafe { *text.0.cast::<u16>().add(i) } != 0);
+        let units: Vec<u16> = len
+            .map(|i| unsafe { *text.0.cast::<u16>().add(i) })
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
+
+    /// Whether the owner of the open `handle` is the owner our token gives
+    /// what it creates.
+    pub fn owned_by_default_owner(handle: HANDLE) -> io::Result<bool> {
+        let buf = token_info(TokenOwner)?;
+        // SAFETY: filled by GetTokenInformation(TokenOwner).
+        let mine: PSID = unsafe { (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a valid handle and out pointers; `sd` is freed below.
+        let r = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if r != ERROR_SUCCESS {
+            return Err(win32(r));
+        }
+        let _free = Local(sd);
+        // SAFETY: both are valid SIDs (`owner` lives inside `sd`).
+        Ok(!owner.is_null() && unsafe { EqualSid(owner, mine) } != 0)
+    }
+
+    /// A security descriptor built from SDDL text.
+    pub fn descriptor(sddl: &str) -> io::Result<Local> {
+        let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string and a valid out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Local(sd))
+    }
+
+    /// The DACL inside `sd`; never null (a null DACL grants everyone).
+    pub fn dacl_of(sd: &Local) -> io::Result<*mut ACL> {
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: a valid descriptor and out pointers.
+        let ok =
+            unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if present == 0 || dacl.is_null() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(dacl)
+    }
+
+    /// Replace the DACL of `path` (which also reaches what inherits from
+    /// it); `protected`: stop inheriting from its folder, else inherit.
+    pub fn set_dacl(path: &Path, dacl: *const ACL, protected: bool) -> io::Result<()> {
+        let w = wide(path);
+        let info = DACL_SECURITY_INFORMATION
+            | if protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+        // SAFETY: a NUL-terminated path and a valid, initialised ACL.
+        let r = unsafe {
+            SetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                info,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if r != ERROR_SUCCESS {
+            return Err(win32(r));
+        }
+        Ok(())
+    }
+
+    /// An initialised ACL without a single rule: unlike a null DACL it
+    /// grants nothing, so it only ever lets the folder's rules in.
+    pub fn with_empty_acl<R>(f: impl FnOnce(*const ACL) -> R) -> io::Result<R> {
+        let mut buf = [0u32; 2]; // the 8-byte ACL header
+        // SAFETY: `buf` is aligned and big enough for an empty ACL.
+        let ok = unsafe { InitializeAcl(buf.as_mut_ptr().cast(), 8, ACL_REVISION) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(f(buf.as_ptr().cast()))
+    }
+}
+
+/// The current user's SID as text (`S-1-5-...`).
+#[cfg(windows)]
+pub fn current_user_sid() -> io::Result<String> {
+    winsec::user_sid_string()
+}
+
+/// Create the folder `path` (it must not exist) with a protected DACL that
+/// has one rule: the current user, full access, inherited by its content.
+/// It is born with that DACL, so nobody gets to open it with wider rights
+/// in between.
+#[cfg(windows)]
+pub fn create_stage_dir(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let sd = winsec::descriptor(&private_sddl(&winsec::user_sid_string()?, true))?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let w = winsec::wide(path);
+    // SAFETY: a NUL-terminated path and valid attributes (`sd` is alive).
+    if unsafe { CreateDirectoryW(w.as_ptr(), &attrs) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A held handle on a stage folder: while it lives nobody can rename,
+/// delete or replace the folder (no `FILE_SHARE_DELETE`). Drop it before
+/// removing the folder.
+#[cfg(windows)]
+pub struct DirGuard(#[allow(dead_code)] fs::File);
+
+/// Hold `path` ([`DirGuard`]). Right after opening, the held folder must be
+/// a real folder (not a link) whose owner is the one our token gives what
+/// it creates, else it is not the folder we made.
+#[cfg(windows)]
+pub fn open_stage_guard(path: &Path) -> io::Result<DirGuard> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    if !winsec::owned_by_default_owner(f.as_raw_handle())? {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(DirGuard(f))
+}
+
+/// Give an existing item (never a link) a protected DACL with only the
+/// current user: full access, inherited by what a folder holds.
+#[cfg(windows)]
+pub fn make_private(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let sd = winsec::descriptor(&private_sddl(&winsec::user_sid_string()?, meta.is_dir()))?;
+    winsec::set_dacl(path, winsec::dacl_of(&sd)?, true)
+}
+
+/// Re-inherit the rules of `path`'s folder, down its tree (as if it had
+/// been created there): its own explicit rules go too. Items below with a
+/// protected DACL ([`make_private`]) keep theirs. Never a link. (A rename
+/// into a folder keeps the old rules, as explicit and protected ones.)
+#[cfg(windows)]
+pub fn inherit_from_parent(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    winsec::with_empty_acl(|acl| winsec::set_dacl(path, acl, false))?
+}
+
 /// `fs::canonicalize`, but on Windows without the `\\?\` prefix when the
 /// plain path names the same thing ([`simplify_verbatim`]): that is what
 /// people type, see, and hand to a shell.
@@ -2118,5 +2409,228 @@ mod acl_tests {
             &t.path().join("d"),
             &AtomicBool::new(true)
         ));
+    }
+}
+
+#[cfg(test)]
+mod stage_sddl_tests {
+    use super::*;
+
+    #[test]
+    fn the_private_rule_is_one_protected_full_access_ace() {
+        assert_eq!(
+            private_sddl("S-1-5-21-1-2-3-1001", true),
+            "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"
+        );
+        assert_eq!(
+            private_sddl("S-1-5-21-1-2-3-1001", false),
+            "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)"
+        );
+    }
+}
+
+/// The DACL of `p` in SDDL (SIDs, not names), for tests.
+#[cfg(all(test, windows))]
+pub fn test_dacl_sddl(p: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid wide string and out pointers; freed below.
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(r, 0, "GetNamedSecurityInfoW {r}");
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `sd` came from the call above; `text` is freed below.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut len,
+        )
+    };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    // SAFETY: `text` holds `len` UTF-16 units including the NUL.
+    let out = String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(text, len.saturating_sub(1) as usize)
+    });
+    // SAFETY: both were allocated by the calls above.
+    unsafe {
+        LocalFree(text.cast());
+        LocalFree(sd);
+    }
+    out
+}
+
+/// (flags before the first rule, explicit ACEs, inherited ACEs) of an SDDL
+/// DACL, each list sorted.
+#[cfg(all(test, windows))]
+pub fn test_aces(sddl: &str) -> (String, Vec<String>, Vec<String>) {
+    let d = sddl.split_once("D:").map_or("", |(_, d)| d);
+    let d = d.split_once("S:").map_or(d, |(d, _)| d);
+    let flags = d.split('(').next().unwrap_or("").to_string();
+    let mut own = Vec::new();
+    let mut inherited = Vec::new();
+    for ace in d.split('(').skip(1) {
+        let ace = format!("({})", ace.trim_end_matches(')'));
+        let f = ace.split(';').nth(1).unwrap_or("");
+        if f.contains("ID") {
+            inherited.push(ace);
+        } else {
+            own.push(ace);
+        }
+    }
+    own.sort();
+    inherited.sort();
+    (flags, own, inherited)
+}
+
+#[cfg(all(test, windows))]
+mod windows_stage_acl_tests {
+    use super::*;
+
+    const GUESTS: &str = "*S-1-5-32-546:(OI)(CI)(R)";
+
+    fn icacls(args: &[&str]) {
+        let o = std::process::Command::new("icacls")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    /// A folder that grants Guests (BG) to everything created in it.
+    fn shared() -> (tempfile::TempDir, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("shared 한글");
+        fs::create_dir(&d).unwrap();
+        icacls(&[d.to_str().unwrap(), "/grant", GUESTS]);
+        (t, d)
+    }
+
+    fn has_bg(a: &[String]) -> bool {
+        a.iter().any(|a| a.ends_with(";;;BG)"))
+    }
+
+    #[test]
+    fn a_stage_dir_has_one_protected_rule_for_the_current_user() {
+        let (_t, d) = shared();
+        let sid = current_user_sid().unwrap();
+        let st = d.join(".hdir-xfer.a 'b' 한글");
+        create_stage_dir(&st).unwrap();
+        let (flags, own, inh) = test_aces(&test_dacl_sddl(&st));
+        assert!(flags.contains('P'), "protected: {flags}");
+        assert_eq!(own, [format!("(A;OICI;FA;;;{sid})")]);
+        assert!(inh.is_empty(), "{inh:?}");
+        // what lands in it inherits only that
+        fs::write(st.join("f"), "x").unwrap();
+        fs::create_dir(st.join("sub")).unwrap();
+        for n in ["f", "sub"] {
+            let (_, own, inh) = test_aces(&test_dacl_sddl(&st.join(n)));
+            assert!(own.is_empty(), "{n}: {own:?}");
+            assert_eq!(inh.len(), 1, "{n}: {inh:?}");
+            assert!(inh[0].contains(&format!(";;;{sid})")), "{inh:?}");
+            assert!(!has_bg(&inh));
+        }
+        // taken names are an error, not a reuse
+        let again = create_stage_dir(&st).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn the_guard_pins_the_stage_dir_until_dropped() {
+        let (_t, d) = shared();
+        let st = d.join(".hdir-xfer.g");
+        create_stage_dir(&st).unwrap();
+        let g = open_stage_guard(&st).unwrap();
+        assert!(fs::rename(&st, d.join("moved")).is_err(), "no rename");
+        assert!(fs::remove_dir(&st).is_err(), "no delete");
+        fs::write(st.join("in"), "x").unwrap(); // content is still writable
+        fs::remove_file(st.join("in")).unwrap();
+        drop(g);
+        fs::rename(&st, d.join("moved")).unwrap();
+        fs::remove_dir(d.join("moved")).unwrap();
+        assert!(open_stage_guard(&d.join("none")).is_err());
+    }
+
+    #[test]
+    fn make_private_leaves_only_the_user_and_blocks_inheritance() {
+        let (_t, d) = shared();
+        let sid = current_user_sid().unwrap();
+        let f = d.join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let dir = d.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("in"), "x").unwrap();
+        assert!(has_bg(&test_aces(&test_dacl_sddl(&f)).2), "inherits Guests");
+        make_private(&f).unwrap();
+        make_private(&dir).unwrap();
+        let (flags, own, inh) = test_aces(&test_dacl_sddl(&f));
+        assert!(flags.contains('P'), "{flags}");
+        assert_eq!(own, [format!("(A;;FA;;;{sid})")]);
+        assert!(inh.is_empty(), "{inh:?}");
+        let (flags, own, inh) = test_aces(&test_dacl_sddl(&dir));
+        assert!(flags.contains('P'), "{flags}");
+        assert_eq!(own, [format!("(A;OICI;FA;;;{sid})")]);
+        assert!(inh.is_empty(), "{inh:?}");
+        // and what is inside follows
+        let (_, own, inh) = test_aces(&test_dacl_sddl(&dir.join("in")));
+        assert!(own.is_empty() && !has_bg(&inh), "{own:?} {inh:?}");
+    }
+
+    #[test]
+    fn a_moved_item_inherits_its_new_folder_but_private_parts_stay() {
+        let (_t, d) = shared();
+        let sid = current_user_sid().unwrap();
+        let st = d.join(".hdir-xfer.m");
+        create_stage_dir(&st).unwrap();
+        let item = st.join("item");
+        fs::create_dir_all(item.join("sub")).unwrap();
+        fs::write(item.join("a"), "x").unwrap();
+        fs::write(item.join("sub/b"), "x").unwrap();
+        fs::write(item.join("priv"), "x").unwrap();
+        make_private(&item.join("priv")).unwrap();
+        let to = d.join("item");
+        fs::rename(&item, &to).unwrap();
+        // a rename keeps the rules it had: still the stage's, user only
+        for n in ["", "a", "sub", "sub/b"] {
+            let (_, own, inh) = test_aces(&test_dacl_sddl(&to.join(n)));
+            assert!(!has_bg(&own) && !has_bg(&inh), "{n:?}: {own:?} {inh:?}");
+        }
+        inherit_from_parent(&to).unwrap();
+        for n in ["", "a", "sub", "sub/b"] {
+            let (flags, _, inh) = test_aces(&test_dacl_sddl(&to.join(n)));
+            assert!(has_bg(&inh), "{n:?} gets the folder's Guests: {inh:?}");
+            assert!(!flags.contains('P'), "{n:?}: {flags}");
+        }
+        // the private child keeps its own, protected rule
+        let (flags, own, inh) = test_aces(&test_dacl_sddl(&to.join("priv")));
+        assert!(flags.contains('P'), "{flags}");
+        assert_eq!(own, [format!("(A;;FA;;;{sid})")]);
+        assert!(inh.is_empty(), "{inh:?}");
+        // links are never followed
+        let link = d.join("link");
+        if std::os::windows::fs::symlink_file(to.join("a"), &link).is_ok() {
+            assert!(make_private(&link).is_err());
+            assert!(inherit_from_parent(&link).is_err());
+        }
     }
 }
