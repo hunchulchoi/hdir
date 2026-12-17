@@ -3046,7 +3046,15 @@ impl App {
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
         let outcome = suspend(&mut || {
-            let r = (job.plan.clone().into_argv()).and_then(|argv| launcher.run(&argv, &job.cwd));
+            // nothing ran: no output to wait for
+            let argv = match job.plan.clone().into_argv() {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            let r = launcher.run(&argv, &job.cwd).map_err(|e| {
+                let guard = crate::launcher::exit_code_of(&e).and_then(assoc::guard_msg);
+                guard.map_or(e, str::to_string)
+            });
             if wait {
                 launcher.wait_key();
             }

@@ -311,7 +311,8 @@ impl Plan {
 
 /// Command for running an association. unix: `[shell, "-c", script, "hdir",
 /// path, dir, name]` - the path reaches the script only as `$1`/`$2`/`$3`,
-/// never as script text. Windows: not supported yet.
+/// never as script text. Windows: a PowerShell script that gets them as
+/// `$args[0..3]`.
 pub fn plan_run(
     rule: &AssocRule,
     path: &Path,
@@ -338,7 +339,7 @@ pub fn plan_run(
 /// word that also has quotes cannot be expressed and are refused. `{{`/`}}`
 /// are literal braces; without any placeholder ` "$($args[0])"` is appended.
 pub fn render_ps(template: &str) -> Result<String, String> {
-    const OPS: &[char] = &[';', '|', '&', '(', ')', ',', '>'];
+    const OPS: &[char] = &[';', '|', '&', '(', ')', ','];
     // a real placeholder, not one written with doubled braces
     fn has_placeholder(w: &str) -> bool {
         let mut r = w;
@@ -366,6 +367,17 @@ pub fn render_ps(template: &str) -> Result<String, String> {
         PH.iter()
             .find_map(|(p, n)| s.strip_prefix(p).map(|r| (r.len(), *n)))
     };
+    // PowerShell takes `>` as a redirection at the start of a word (maybe after
+    // a stream number) and after a quoted string, which a placeholder
+    // becomes; in the middle of a bare word (`a->b`) it is text
+    let redirects_after = |piece: &str| {
+        let stream = matches!(piece, "" | "1" | "2" | "3" | "4" | "5" | "6" | "*");
+        let quoted = piece.len() > 1
+            && ['"', '\'']
+                .iter()
+                .any(|&q| piece.starts_with(q) && piece.ends_with(q));
+        stream || quoted || PH.iter().any(|(p, _)| piece.ends_with(p))
+    };
     let mut out = String::new();
     let mut used = false;
     let mut rest = template;
@@ -378,7 +390,7 @@ pub fn render_ps(template: &str) -> Result<String, String> {
         // one piece: up to the next whitespace or operator outside quotes.
         // Operators stay bare: `{};` is the path, then a separator, and in
         // `{}>{dir}\\o 2>{dir}\\e` only the paths are quoted
-        if OPS.contains(&c) {
+        if OPS.contains(&c) || c == '>' {
             out.push(c);
             rest = &rest[c.len_utf8()..];
             continue;
@@ -391,6 +403,7 @@ pub fn render_ps(template: &str) -> Result<String, String> {
                 Some(_) => {}
                 None if ch == '"' || ch == '\'' => q = Some(ch),
                 None if ch.is_whitespace() || OPS.contains(&ch) => break,
+                None if ch == '>' && redirects_after(&rest[..i]) => break,
                 None => {}
             }
             end = i + ch.len_utf8();
@@ -453,6 +466,59 @@ pub fn render_ps(template: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Exit codes of [`PS_GUARD`].
+pub const GUARD_BATCH: i32 = 18501;
+pub const GUARD_REDIRECT: i32 = 18502;
+
+/// What a [`PS_GUARD`] exit code means, for the user.
+pub fn guard_msg(code: i32) -> Option<&'static str> {
+    match code {
+        GUARD_BATCH => Some(crate::i18n::t(
+            "실행하지 않음: 이름의 &, ^, %가 배치 파일(.cmd, .bat)에서 명령으로 실행될 수 있음",
+            "Not run: the &, ^ or % in the name could run as a command in a batch file (.cmd, .bat)",
+        )),
+        GUARD_REDIRECT => Some(crate::i18n::t(
+            "실행하지 않음: 이름에 [ ]가 있으면 >가 다른 파일에 쓸 수 있음. Set-Content -LiteralPath를 쓰세요",
+            "Not run: with [ ] in the name, > could write to another file. Use Set-Content -LiteralPath",
+        )),
+        _ => None,
+    }
+}
+
+/// Start of every Windows rule script: stops where a file name would not
+/// stay a name.
+/// - cmd.exe parses a batch file's arguments again, so `a&md,x&.txt` would
+///   run `md x`. PowerShell quotes only arguments with spaces. A command that
+///   cannot be resolved counts as a batch file.
+/// - `>` takes its target as a wildcard: `r[1].log` would write `r1.log`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PS_GUARD: &str = r#"
+if ($args | Where-Object { ($_ -match '[&^]' -and $_ -notmatch '\s') -or $_ -match '%[^%]+%' }) {
+  $hdirBad = $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
+    $first = $_.CommandElements[0]
+    $name = $_.GetCommandName()
+    if (-not $name) { return $first -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst] }
+    $found = Get-Command -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found.ResolvedCommand) { $found = $found.ResolvedCommand }
+    if (-not $found) { return $true }
+    if ($found.Name -eq 'Start-Process') {
+      foreach ($e in $_.CommandElements) {
+        if ($e -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+          $p = Get-Command -Name $e.Value -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ("$($p.Source) $($e.Value)" -match '\.(cmd|bat)\b|\bcmd(\.exe)?$') { return $true }
+        }
+      }
+    }
+    $found.CommandType -eq 'Application' -and $found.Source -match '(\.(cmd|bat)|\\cmd\.exe)$'
+  }
+  if ($hdirBad) { exit 18501 }
+}
+if ("$args" -match '[\[\]]') {
+  $hdirBad = $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FileRedirectionAst] }, $true) | Where-Object { $_.Location.Extent.Text -match '\$args' }
+  if ($hdirBad) { exit 18502 }
+}
+"#;
+
 #[cfg(unix)]
 fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<Plan, String> {
     let dir = match path.parent() {
@@ -484,7 +550,7 @@ fn shell_argv(rule: &AssocRule, path: &Path, cwd: &Path, shell: &str) -> Result<
     };
     // BOM: Windows PowerShell reads a BOM-less script as the ANSI code page
     let script = format!(
-        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{body}\r\n"
+        "\u{feff}Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue\r\n{PS_GUARD}\r\n{body}\r\n"
     );
     let ps = if matches!(
         Path::new(shell)
@@ -908,6 +974,14 @@ name = "build"
             r"Set-Content -LiteralPath {dir}\out.txt -Value {name}",
         );
         let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
+        // planning writes nothing
+        assert!(
+            plan.script.is_some()
+                && !plan
+                    .argv
+                    .iter()
+                    .any(|a| a.to_string_lossy().ends_with(".ps1"))
+        );
         let argv = plan.into_argv().unwrap();
         assert_eq!(
             argv[1..5],
@@ -928,7 +1002,7 @@ name = "build"
             "the name stayed text, never code"
         );
         assert!(!script.exists(), "the script deleted itself");
-        // a redirection without spaces, to a folder with odd characters
+        // a redirection without spaces, to a folder from a file name with odd characters
         let r = ext_rule(&["txt"], r"Get-Content -LiteralPath {}>{dir}\copy.txt");
         let (plan, _) = plan_run(&r, &file, t.path(), "pwsh").unwrap();
         let argv = plan.into_argv().unwrap();
@@ -942,6 +1016,65 @@ name = "build"
             system_opener_argv(&file).unwrap(),
             vec![OsString::from("explorer.exe"), file.into_os_string()]
         );
+    }
+
+    /// cmd.exe would run a part of the name; `>` would write elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn names_that_would_not_stay_names_are_not_run() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::write(root.join("tool.cmd"), "@echo %* > ran.txt\r\n").unwrap();
+        let tool = root.join("tool.cmd");
+        let tool = tool.display();
+        let run = |ps: &str, name: &str, cmd: &str| {
+            let file = root.join(name);
+            std::fs::write(&file, "x").unwrap();
+            let (plan, _) = plan_run(&ext_rule(&["txt"], cmd), &file, root, ps).unwrap();
+            let argv = plan.into_argv().unwrap();
+            let o = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(!Path::new(&argv[5]).exists(), "the script is gone");
+            o.status.code().unwrap()
+        };
+        let evil = "a&md,pwned&b.txt";
+        for ps in ["pwsh", "powershell"] {
+            for cmd in [
+                format!("& '{tool}' {{}}"),
+                format!("Set-Location '{}'; .\\tool.cmd {{}}", root.display()),
+                format!("Start-Process -Wait '{tool}' {{}}"),
+                "cmd /c echo {}".to_string(),
+                "cmd /c echo %OS%{name}".to_string(),
+            ] {
+                assert_eq!(run(ps, evil, &cmd), GUARD_BATCH, "{ps} {cmd}");
+                assert!(!root.join("pwned").exists() && !root.join("ran.txt").exists());
+            }
+            // an ordinary name, and a name with a space, which is quoted
+            for name in ["ok.txt", "R & D.txt", "100%.txt"] {
+                assert_eq!(run(ps, name, &format!("& '{tool}' {{}}")), 0, "{ps} {name}");
+                let ran = std::fs::read_to_string(root.join("ran.txt")).unwrap();
+                assert!(ran.contains(name), "{ps} {name}: {ran}");
+                std::fs::remove_file(root.join("ran.txt")).unwrap();
+            }
+            // no batch file: any name is fine
+            let copy = "Get-Content -LiteralPath {} | Set-Content copy.txt";
+            assert_eq!(run(ps, evil, copy), 0, "{ps}");
+            std::fs::remove_file(root.join("copy.txt")).unwrap();
+            std::fs::write(root.join("r1.log"), "keep").unwrap();
+            let redirect = "Get-Content -LiteralPath {}>{name}.log";
+            assert_eq!(run(ps, "r[1].txt", redirect), GUARD_REDIRECT, "{ps}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("r1.log")).unwrap(),
+                "keep"
+            );
+            assert_eq!(run(ps, "r[1].txt", "Get-Item -LiteralPath {} 2>err"), 0);
+        }
+        for c in [GUARD_BATCH, GUARD_REDIRECT] {
+            assert!(PS_GUARD.contains(&format!("exit {c}")) && guard_msg(c).is_some());
+        }
     }
 
     #[test]
@@ -1066,6 +1199,9 @@ mod ps_tests {
                 r#"tool {}>"{dir}\a b.txt""#,
                 r#"tool "$($args[0])">"$($args[1])\a b.txt""#,
             ),
+            // a bare word with `>` in it is text to PowerShell
+            ("tool {name}->b", r#"tool "$($args[2])->b""#),
+            ("tool a->b {}", r#"tool a->b "$($args[0])""#),
             // inside quotes it is text
             (r#"echo "{} > x""#, r#"echo "$($args[0]) > x""#),
             ("echo 'a>b' {}", r#"echo 'a>b' "$($args[0])""#),

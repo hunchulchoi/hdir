@@ -667,12 +667,21 @@ fn copy_dir(
                 Some(d) => d.copy_xattrs_to(dest),
                 None => crate::platform::copy_xattrs_path(src, dest),
             };
-            set_dir_modified(dest, meta.modified()?)?;
-            fs::set_permissions(dest, kept_permissions(meta, meta_copy.acl_lost))?;
-            // last: restrictive rules could block the children and the times
+            let mode = kept_permissions(meta, meta_copy.acl_lost);
+            let finish = || {
+                set_dir_modified(dest, meta.modified()?)?;
+                fs::set_permissions(dest, mode.clone())
+            };
+            let first = finish();
+            // Windows: after the children and the times, which restrictive
+            // rules could block; but always, as they may keep others out
             if let Err(e) = crate::platform::copy_dacl(src, dest) {
                 meta_copy.lost.push("DACL".into());
                 meta_copy.err.get_or_insert(e);
+            }
+            // or it was the new folder's rules that blocked the times
+            if first.is_err() {
+                finish()?;
             }
         }
         Ok(Step::Done)
@@ -1836,7 +1845,23 @@ mod tests {
         }
         assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        // (an elevated process may change the times whatever the rules say)
+        // An elevated process may change the times whatever the rules say:
+        // this fails without the fix only for an ordinary one.
+        assert_eq!(time.unwrap(), old);
+
+        // the other way round: the new parent's rules refuse it
+        let (open, strict) = (t.path().join("open"), t.path().join("strict"));
+        fs::create_dir(&open).unwrap();
+        fs::create_dir(&strict).unwrap();
+        crate::platform::set_dir_modified(&open, old).unwrap();
+        let full = format!("{me}:(OI)(CI)(F)");
+        icacls(&open, &["/inheritance:r", "/grant:r", &full]);
+        let rule = format!("{me}:(OI)(CI)(RX,WD,AD,D,DC)");
+        icacls(&strict, &["/inheritance:r", "/grant:r", &rule]);
+        let r = copy_items(&[open], &strict, &mut ctl());
+        let time = fs::metadata(strict.join("open")).and_then(|m| m.modified());
+        icacls(&strict, &["/reset"]);
+        assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
         assert_eq!(time.unwrap(), old);
     }
 
