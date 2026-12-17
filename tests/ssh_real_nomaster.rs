@@ -360,3 +360,101 @@ fn acl_entries(
         .collect();
     parse_acl(&bytes)
 }
+
+/// Windows: what only its owner could read on the server stays so in a
+/// folder everyone may read; the rest follows that folder.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn private_files_stay_private_in_a_shared_windows_folder() {
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    let target = SshTarget {
+        host,
+        port: None,
+        control_path: PathBuf::new(),
+    };
+    let cmd: Arc<dyn Cmd> = Arc::new(SystemCmd);
+    let est = session::establish(&cmd, "it", target.clone(), Some("/tmp")).expect("establish");
+    let s = Arc::clone(&est.session);
+    let made = cmd.run(&exec_argv(&target, b"mktemp -d"));
+    let dir = String::from_utf8(made.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string();
+    assert!(dir.starts_with('/') && !dir.contains('\n'));
+    let _cleanup = RemoteDir(Arc::clone(&cmd), target.clone(), dir.clone());
+    let q = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
+    let mk = format!(
+        "cd -- {q} && umask 022 && mkdir -p hd-tree/hd-open hd-tree/hd-shut && \
+         for f in secret.txt down.txt hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in; do echo x > $f; done && \
+         chmod 600 secret.txt hd-tree/hd-open/hd-key && chmod 700 hd-tree/hd-shut"
+    );
+    assert_eq!(cmd.run(&exec_argv(&target, mk.as_bytes())).code, Some(0));
+
+    let t = tempfile::tempdir().unwrap();
+    let shared = t.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let icacls = |args: &[&std::ffi::OsStr]| {
+        let o = std::process::Command::new("icacls").args(args).output();
+        let o = o.unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    // Everyone, by SID (the name is translated)
+    icacls(&[
+        shared.as_os_str(),
+        "/grant".as_ref(),
+        "*S-1-1-0:(OI)(CI)(RX)".as_ref(),
+    ]);
+    let r = run(
+        &TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&s)),
+            src_dir: dir.clone().into(),
+            names: ["secret.txt", "down.txt", "hd-tree"]
+                .map(OsString::from)
+                .to_vec(),
+            dst: Side::Local,
+            dest_dir: shared.clone(),
+            trash: hdir::trash::system_store(),
+        },
+        &mut Ctl(AtomicBool::new(false)),
+    );
+    let rm = format!(
+        "cd -- {q} && rm -f hd-tree/hd-open/hd-pub hd-tree/hd-open/hd-key hd-tree/hd-shut/hd-in && rmdir hd-tree/hd-open hd-tree/hd-shut hd-tree"
+    );
+    assert_eq!(cmd.run(&exec_argv(&target, rm.as_bytes())).code, Some(0));
+    assert_eq!(
+        (r.outcome, r.copied),
+        (OpOutcome::Done, 3),
+        "{:?}",
+        r.warnings
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // /findsid lists the files a SID is named in
+    for (p, everyone) in [
+        ("down.txt", true),
+        ("hd-tree", true),
+        ("hd-tree/hd-open", true),
+        ("hd-tree/hd-open/hd-pub", true),
+        ("secret.txt", false),
+        ("hd-tree/hd-open/hd-key", false),
+        ("hd-tree/hd-shut", false),
+        ("hd-tree/hd-shut/hd-in", false),
+    ] {
+        let path = shared.join(p.replace('/', "\\"));
+        assert!(path.exists(), "{p}");
+        // icacls prints in the console's code page: run it on the bare name,
+        // which no message of its own contains
+        let name = path.file_name().unwrap();
+        let o = std::process::Command::new("icacls")
+            .current_dir(path.parent().unwrap())
+            .arg(name)
+            .args(["/findsid", "*S-1-1-0"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let found = out.contains(name.to_str().unwrap());
+        assert_eq!(found, everyone, "{p}: {out}");
+    }
+}
