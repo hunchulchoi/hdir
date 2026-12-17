@@ -3370,6 +3370,7 @@ mod tests {
                     TarMeta {
                         acls,
                         xattrs: false,
+                        ..TarMeta::NONE
                     },
                 ),
                 &local_tar_in(
@@ -3377,6 +3378,7 @@ mod tests {
                     TarMeta {
                         acls,
                         xattrs: false,
+                        ..TarMeta::NONE
                     },
                 ),
                 std::time::Duration::from_secs(30),
