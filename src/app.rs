@@ -156,6 +156,33 @@ type TreeListing = (u64, PathBuf, Result<Vec<crate::tree::Sub>, String>);
 pub type TreeReader =
     Arc<dyn Fn(&Path, bool) -> Result<Vec<crate::tree::Sub>, String> + Send + Sync>;
 
+/// A local folder chosen for a remote panel, and where the panel was then:
+/// once it has moved on, the choice is void.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlaceChoice {
+    panel: usize,
+    /// Connection generation.
+    generation: u64,
+    /// The folder it showed, and the one it was loading.
+    from: (PathBuf, Option<PathBuf>),
+    dir: PathBuf,
+}
+
+/// Status while a choice waits for its check to start.
+fn place_wait_msg() -> &'static str {
+    crate::i18n::t(
+        "앞서 고른 폴더가 응답하지 않아 기다리는 중",
+        "Waiting: the folders chosen before do not answer",
+    )
+}
+
+/// Whether a folder can be listed; a test can replace it.
+pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Folders chosen for a remote panel checked at once; after that only the
+/// latest choice waits (a dead mount never piles up threads).
+const PLACE_CHECKS: usize = 4;
+
 /// Tree folders read at once; the rest wait (a slow mount never piles up
 /// threads).
 const TREE_READERS: usize = 4;
@@ -675,12 +702,14 @@ pub struct App {
     fav_saver: Option<Sender<(PathBuf, Vec<PathBuf>)>>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// Results of checking a chosen local folder for a remote panel:
-    /// (panel, connection generation, request number, folder, listable).
-    place_tx: Sender<(usize, u64, u64, PathBuf, bool)>,
-    place_rx: Receiver<(usize, u64, u64, PathBuf, bool)>,
-    /// Number of the latest such request: older answers are dropped.
-    place_seq: u64,
+    /// Answers about local folders chosen for a remote panel: listable?
+    place_tx: Sender<(PathBuf, bool)>,
+    place_rx: Receiver<(PathBuf, bool)>,
+    /// The folders being asked about, and the latest choice: the only one
+    /// that is acted on.
+    place_asked: Vec<PathBuf>,
+    place_wanted: Option<PlaceChoice>,
+    pub place_check: PlaceCheck,
     /// The time source of the Classic clock (fixed in tests).
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
@@ -816,7 +845,10 @@ impl App {
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             place_tx,
             place_rx,
-            place_seq: 0,
+            place_asked: Vec::new(),
+            place_wanted: None,
+            // listable, not just there: a locked folder keeps the panel
+            place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
         }
@@ -1111,19 +1143,49 @@ impl App {
         // leaving a server: check the folder first (on a worker: a stat can
         // hang on a dead mount), so a bad choice keeps the remote panel
         self.status = None;
-        let generation = self.connect_gen;
-        self.place_seq += 1;
-        let seq = self.place_seq;
-        let tx = self.place_tx.clone();
+        self.place_wanted = Some(PlaceChoice {
+            panel: idx,
+            generation: self.connect_gen,
+            from: (
+                self.panels[idx].cwd.clone(),
+                self.panels[idx].loading.as_ref().map(|l| l.dir.clone()),
+            ),
+            dir,
+        });
+        self.check_place();
+        if self.place_waits() {
+            self.status = Some(place_wait_msg().into());
+        }
+    }
+
+    /// Whether the latest choice still waits for a free check.
+    fn place_waits(&self) -> bool {
+        (self.place_wanted.as_ref()).is_some_and(|w| !self.place_asked.contains(&w.dir))
+    }
+
+    /// Ask about the latest choice on a worker, unless that is already under
+    /// way or too many are; the answer arrives in `tick_place`.
+    fn check_place(&mut self) {
+        if !self.place_waits() || self.place_asked.len() >= PLACE_CHECKS {
+            return;
+        }
+        let Some(dir) = self.place_wanted.as_ref().map(|w| w.dir.clone()) else {
+            return;
+        };
+        let (tx, check) = (self.place_tx.clone(), Arc::clone(&self.place_check));
+        let asked = dir.clone();
         let started = std::thread::Builder::new()
             .name("hdir-place".into())
             .spawn(move || {
-                // listable, not just there: a locked folder keeps the panel
-                let ok = std::fs::read_dir(&dir).is_ok();
-                let _ = tx.send((idx, generation, seq, dir, ok));
+                let ok = check(&asked);
+                let _ = tx.send((asked, ok));
             });
-        if let Err(e) = started {
-            self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
+        match started {
+            Ok(_) => self.place_asked.push(dir),
+            Err(e) => {
+                self.place_wanted = None;
+                self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
+            }
         }
     }
 
@@ -1234,17 +1296,31 @@ impl App {
     /// Apply finished folder checks from [`App::go_to_place`].
     fn tick_place(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((idx, generation, seq, dir, ok)) = self.place_rx.try_recv() {
-            // a newer choice, a reconnect or a switch meanwhile: drop it
-            if seq != self.place_seq
-                || generation != self.connect_gen
-                || !self.panels[idx].location.is_remote()
-            {
-                continue;
+        while let Ok((dir, ok)) = self.place_rx.try_recv() {
+            self.place_asked.retain(|d| *d != dir);
+            // a reconnect, a switch or another folder meanwhile: drop it
+            let void = |w: &PlaceChoice| {
+                let p = &self.panels[w.panel];
+                let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
+                w.generation != self.connect_gen || !p.location.is_remote() || moved
+            };
+            if self.place_wanted.as_ref().is_some_and(void) {
+                self.place_wanted = None;
             }
+            let chosen = self.place_wanted.take_if(|w| w.dir == dir);
+            let before = self.status.clone();
+            self.check_place();
+            changed |= self.status != before;
+            if !self.place_waits() && self.status.as_deref() == Some(place_wait_msg()) {
+                self.status = None;
+                changed = true;
+            }
+            let Some(choice) = chosen else {
+                continue;
+            };
             changed = true;
             if ok {
-                self.go_local_dir(idx, dir);
+                self.go_local_dir(choice.panel, dir);
             } else {
                 let shown = ui::tilde_path(&dir);
                 self.status = Some(crate::tr!(
@@ -8036,7 +8112,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
-            app.preview.shown.is_none(),
+            // bdir's own result may already be here
+            !format!("{:?}", app.preview.shown).contains("content of f.txt"),
             "stale f.txt result must not be shown: {:?}",
             app.preview.shown
         );
@@ -11097,25 +11174,162 @@ mod tests {
             assert_eq!(app.panels[1].cwd, there);
         }
 
-        #[test]
-        fn only_the_latest_place_chosen_on_a_remote_panel_is_applied() {
-            let (t, mut app, _f) = env();
-            connect_prod(&mut app);
-            let (a, b) = (t.path().join("adir"), t.path().join("bdir"));
-            let b = crate::platform::canonicalize(&b).unwrap();
-            app.go_to_place(a);
-            app.go_to_place(b.clone());
+        /// A check that answers only when told to: `go(name)` lets the folder
+        /// `name` answer. Also: the folders asked about, in order.
+        fn held_checks(app: &mut App) -> (impl Fn(&str) + use<>, Arc<Mutex<Vec<String>>>) {
+            let open = Arc::new((Mutex::new(Vec::<String>::new()), std::sync::Condvar::new()));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (o, a) = (Arc::clone(&open), Arc::clone(&asked));
+            app.place_check = Arc::new(move |dir| {
+                let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+                a.lock().unwrap().push(name.clone());
+                let g = o.0.lock().unwrap();
+                let limit = Duration::from_secs(10);
+                drop(o.1.wait_timeout_while(g, limit, |v| !v.contains(&name)));
+                true
+            });
+            let go = move |name: &str| {
+                open.0.lock().unwrap().push(name.into());
+                open.1.notify_all();
+            };
+            (go, asked)
+        }
+
+        /// Tick until `done`.
+        fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
             let start = Instant::now();
-            while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
+            while !done(app) {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
-            // let any late result of the first choice arrive too
-            std::thread::sleep(Duration::from_millis(50));
-            app.tick();
-            settle(&mut app);
-            assert_eq!(app.panels[1].cwd, b, "the second choice wins");
+        }
+
+        #[test]
+        fn only_the_latest_place_chosen_on_a_remote_panel_is_applied() {
+            for first_late in [true, false] {
+                let (t, mut app, _f) = env();
+                connect_prod(&mut app);
+                let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+                let (go, _) = held_checks(&mut app);
+                app.go_to_place(t.path().join("adir"));
+                app.go_to_place(b.clone());
+                let order = if first_late {
+                    ["bdir", "adir"]
+                } else {
+                    ["adir", "bdir"]
+                };
+                go(order[0]);
+                tick_until(&mut app, |a| a.place_asked.len() == 1);
+                assert_eq!(app.panels[1].location.is_remote(), !first_late);
+                go(order[1]);
+                tick_until(&mut app, |a| a.place_asked.is_empty());
+                tick_until(&mut app, |a| {
+                    !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+                });
+                assert_eq!(app.panels[1].cwd, b, "the second choice wins");
+            }
+        }
+
+        #[test]
+        fn folders_that_do_not_answer_never_pile_up_checks() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, asked) = held_checks(&mut app);
+            let dead = |i: usize| t.path().join(format!("dead{i}"));
+            for i in 0..PLACE_CHECKS + 3 {
+                app.go_to_place(dead(i));
+            }
+            let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+            app.go_to_place(b.clone());
+            assert_eq!(app.place_asked.len(), PLACE_CHECKS);
+            assert!(app.status.as_deref().unwrap().contains("기다리는"));
+            go("bdir");
+            go("dead0"); // one answers: the latest choice takes its turn
+            tick_until(&mut app, |a| {
+                !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+            });
+            assert_eq!(app.panels[1].cwd, b);
+            assert_eq!(app.place_asked.len(), PLACE_CHECKS - 1);
+            // each has its own thread: let them all have started
+            tick_until(&mut app, |_| asked.lock().unwrap().len() > PLACE_CHECKS);
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.len(), PLACE_CHECKS + 1, "{asked:?}");
+            assert_eq!(app.status, None);
+            for i in 1..PLACE_CHECKS {
+                go(&format!("dead{i}"));
+            }
+            tick_until(&mut app, |a| a.place_asked.is_empty());
+            assert_eq!(app.panels[1].cwd, b, "late answers change nothing");
+        }
+
+        #[test]
+        fn choosing_a_dead_folder_again_asks_about_it_once() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, asked) = held_checks(&mut app);
+            for _ in 0..PLACE_CHECKS + 2 {
+                app.go_to_place(t.path().join("dead"));
+            }
+            assert_eq!(app.place_asked.len(), 1);
+            let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+            go("bdir");
+            app.go_to_place(b.clone());
+            tick_until(&mut app, |a| {
+                !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+            });
+            assert_eq!(app.panels[1].cwd, b, "a healthy one opens at once");
+            go("dead");
+            tick_until(&mut app, |a| a.place_asked.is_empty());
+            assert_eq!(app.panels[1].cwd, b);
+            assert_eq!(asked.lock().unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_choice_made_during_a_load_outlives_it() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, _) = held_checks(&mut app);
+            let b = crate::platform::canonicalize(&t.path().join("bdir")).unwrap();
+            let sub = app.panels[1].cwd.join("sub");
+            let load = app.panels[1].begin_reload(u64::MAX, None);
+            app.panels[1].loading = Some(LoadRequest {
+                dir: sub.clone(),
+                ..load
+            });
+            app.go_to_place(b.clone());
+            app.panels[1].loading = None;
+            app.panels[1].cwd = sub; // the load landed first
+            go("bdir");
+            tick_until(&mut app, |a| {
+                !a.panels[1].location.is_remote() && a.panels[1].loading.is_none()
+            });
+            assert_eq!(app.panels[1].cwd, b);
+        }
+
+        #[test]
+        fn a_choice_is_void_once_the_panel_moved_on() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let (go, asked) = held_checks(&mut app);
+            for i in 0..PLACE_CHECKS {
+                app.go_to_place(t.path().join(format!("dead{i}")));
+            }
+            app.go_to_place(t.path().join("bdir"));
+            app.panels[1].cwd = "/elsewhere".into();
+            app.status = Some("copy failed".into());
+            for i in 0..PLACE_CHECKS {
+                go(&format!("dead{i}"));
+            }
+            tick_until(&mut app, |a| a.place_asked.is_empty());
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.place_wanted, None);
+            assert!(!asked.lock().unwrap().contains(&"bdir".to_string()));
+            assert_eq!(
+                app.status.as_deref(),
+                Some("copy failed"),
+                "not ours to clear"
+            );
         }
 
         #[test]
@@ -11238,34 +11452,142 @@ mod tests {
         });
     }
 
+    /// The whole screen without what differs between runs and machines: every
+    /// digit is `0` and the original path `<path>`.
+    fn stable_text(app: &mut App, w: u16, h: u16) -> String {
+        // noon here, in any time zone, on 2001-09-12 (a Wednesday)
+        app.clock = || {
+            let utc = 1_000_296_000;
+            let at = crate::clock::local(utc).unwrap();
+            let hours = (i64::from(at.day) - 12) * 24 + i64::from(at.hour) - 12;
+            let off = hours * 3600 + i64::from(at.minute) * 60;
+            std::time::UNIX_EPOCH + Duration::from_secs((utc - off).unsigned_abs())
+        };
+        for p in &mut app.panels {
+            p.cwd = "/w".into();
+            p.space = None;
+            for e in &mut p.entries {
+                e.modified = None;
+            }
+        }
+        draw_text(app, w, h)
+            .lines()
+            .map(|row| {
+                assert_eq!(unicode_width::UnicodeWidthStr::width(row), w as usize);
+                let row: String = row
+                    .chars()
+                    .map(|c| if c.is_ascii_digit() { '0' } else { c })
+                    .collect();
+                match row.split_once("Original: ") {
+                    Some((head, _)) => format!("{head}Original: <path>"),
+                    None => row.trim_end().to_string(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn english_full_screens_fit_at_normal_and_narrow_sizes() {
+    fn english_full_screens_at_normal_and_narrow_sizes() {
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
-            let (tmp, mut app, fake) = fixture_trash();
+            let (_tmp, mut app, fake) = fixture_trash();
             let root = app.panels[0].cwd.clone();
             app.undo();
-            for (w, h) in [(80, 24), (40, 12)] {
-                let text = draw_text(&mut app, w, h);
-                assert!(text.contains("Nothing to undo"), "{w}x{h}\n{text}");
-                assert!(!text.chars().any(|c| ('가'..='힣').contains(&c)), "{text}");
-            }
+            assert_eq!(stable_text(&mut app, 80, 24), [
+                    "0Rename  │0View    │0Edit    │0Copy    │0Move    │0Mkdir   │0Del     │0Menu",
+                    " Path /w                                 Path /w",
+                    "────────────────────────────────────────────────────────────────────────────────",
+                    "..            [ UpDir ]                ▲..            [ UpDir ]                ▲",
+                    "adir         [ SubDir ]                 adir         [ SubDir ]",
+                    "f        txt          0                 f        txt          0",
+                    "g        txt          0                 g        txt          0",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "                                       ▼                                       ▼",
+                    "────────────────────────────────────────────────────────────────────────────────",
+                    " Nothing to undo",
+                    " Parent │ 00-00-00 │ Wed │ 00:00pm │                           │F0=Help│F00=Quit",
+                ]
+                .join("\n"));
+            assert_eq!(
+                stable_text(&mut app, 40, 12),
+                [
+                    "0Re…│0Vi…│0Ed…│0Co…│0Mo…│0Mk…│0Del│0Menu",
+                    " Path /w             Path /w",
+                    "────────────────────────────────────────",
+                    "..        [ UpDir ]▲..        [ UpDir ]▲",
+                    "adir     [ SubDir ] adir     [ SubDir ]",
+                    "f.txt             0 f.txt             0",
+                    "g.txt             0 g.txt             0",
+                    "",
+                    "                   ▼                   ▼",
+                    "────────────────────────────────────────",
+                    " Nothing to undo",
+                    " Parent │ 00-00-00 │   │F0=Help│F00=Quit",
+                ]
+                .join("\n")
+            );
+            app.panels[0].cwd = root.clone();
+            app.panels[1].cwd = root.clone();
             trash_files(&fake, &[root.join("f.txt")]);
             alt_f8(&mut app);
             wait_idle(&mut app);
-            for (w, h) in [(80, 24), (40, 12)] {
-                let text = draw_text(&mut app, w, h);
-                assert!(text.contains("Trash"), "{w}x{h}\n{text}");
-                assert!(text.contains("f.txt"), "{w}x{h}\n{text}");
-                assert!(!text.chars().any(|c| ('가'..='힣').contains(&c)), "{text}");
-                for row in text.lines() {
-                    assert_eq!(
-                        unicode_width::UnicodeWidthStr::width(row),
-                        w as usize,
-                        "{row}"
-                    );
-                }
-            }
-            let _ = tmp;
+            assert_eq!(stable_text(&mut app, 80, 24), [
+                    "0        │0        │0        │0Restore │0        │0        │0Purge   │EscBack",
+                    " Path Trash                              Path /w",
+                    "────────────────────────────────────────────────────────────────────────────────",
+                    " f.txt         0000-00-00 00:00      0B▲..            [ UpDir ]                ▲",
+                    "                                        adir         [ SubDir ]",
+                    "                                        f        txt          0",
+                    "                                        g        txt          0",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "                                       ▼                                       ▼",
+                    "────────────────────────────────────────────────────────────────────────────────",
+                    " Original: <path>",
+                    " 00-00-00 │ Wed │ 00:00pm │                                            │F00=Quit",
+                ]
+                .join("\n"));
+            assert_eq!(
+                stable_text(&mut app, 40, 12),
+                [
+                    "0   │0   │0   │0Re…│0   │0   │0Pu…│EscB…",
+                    " Path Trash          Path /w",
+                    "────────────────────────────────────────",
+                    " f.txt             ▲..        [ UpDir ]▲",
+                    "                    adir     [ SubDir ]",
+                    "                    f.txt             0",
+                    "                    g.txt             0",
+                    "",
+                    "                   ▼                   ▼",
+                    "────────────────────────────────────────",
+                    " Original: <path>",
+                    " 00-00-00 │ Wed │ 00:00pm │    │F00=Quit",
+                ]
+                .join("\n")
+            );
         });
     }
 

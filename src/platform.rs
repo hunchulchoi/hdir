@@ -1196,6 +1196,44 @@ fn kind_of(ft: &fs::FileType) -> SrcKind {
 /// Names read between two Esc checks while listing a folder.
 pub const LIST_POLL: usize = 256;
 
+/// Add the paths in the folder `dir` to `todo`, asking `stop` every
+/// [`LIST_POLL`] names so Esc works in a huge folder; `false` when it said
+/// stop. What was read before an error is added too.
+pub fn push_children(
+    dir: &Path,
+    todo: &mut Vec<std::path::PathBuf>,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    for (i, e) in fs::read_dir(dir)?.enumerate() {
+        if i % LIST_POLL == 0 && stop() {
+            return Ok(false);
+        }
+        todo.push(e?.path());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn a_huge_folder_stops_being_listed_on_esc() {
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..LIST_POLL * 2 {
+        fs::write(t.path().join(i.to_string()), "").unwrap();
+    }
+    let asked = std::cell::Cell::new(0);
+    let mut got = Vec::new();
+    let stop = |at: usize| {
+        asked.set(asked.get() + 1);
+        asked.get() == at
+    };
+    assert!(!push_children(t.path(), &mut got, &|| stop(2)).unwrap());
+    assert_eq!(got.len(), LIST_POLL, "stopped halfway");
+    got.clear();
+    assert!(push_children(t.path(), &mut got, &|| false).unwrap());
+    assert_eq!(got.len(), LIST_POLL * 2);
+    assert!(push_children(&t.path().join("gone"), &mut got, &|| false).is_err());
+}
+
 /// Open a source folder without following links (`None`: no longer a real
 /// folder). Off unix there is nothing to open: `None` always.
 pub fn open_src_dir(parent: Option<&DirFd>, path: &Path) -> io::Result<Option<DirFd>> {
@@ -2528,12 +2566,9 @@ pub fn tree_has_posix_acl(path: &Path, cancel: &std::sync::atomic::AtomicBool) -
                 return true;
             }
             if m.is_dir() {
-                let Ok(rd) = fs::read_dir(&q) else {
+                let stop = || cancel.load(Ordering::Relaxed);
+                if !matches!(push_children(&q, &mut todo, &stop), Ok(true)) {
                     return true;
-                };
-                for e in rd {
-                    let Ok(e) = e else { return true };
-                    todo.push(e.path());
                 }
             }
         }
@@ -2568,12 +2603,9 @@ pub fn tree_has_posix_acl(path: &Path, cancel: &std::sync::atomic::AtomicBool) -
                 }
             }
             if m.is_dir() {
-                let Ok(rd) = fs::read_dir(&q) else {
+                let stop = || cancel.load(Ordering::Relaxed);
+                if !matches!(push_children(&q, &mut todo, &stop), Ok(true)) {
                     return true;
-                };
-                for e in rd {
-                    let Ok(e) = e else { return true };
-                    todo.push(e.path());
                 }
             }
         }
@@ -2597,6 +2629,11 @@ pub(crate) const MAC_ROUTINE_XATTRS: [&str; 6] = [
     "com.apple.metadata:kMDItemWhereFroms",
     "com.apple.metadata:kMDItemDownloadedDate",
 ];
+
+/// Those macOS adds to symbolic links itself: Finder info that says it is an
+/// alias, and system protection. (On a file, Finder info holds its label.)
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const MAC_LINK_XATTRS: [&[u8]; 2] = [b"com.apple.FinderInfo", b"com.apple.rootless"];
 
 /// Whether the extended attribute `name` is something the user made that
 /// a plain tar to a server leaves out. macOS (`mac`): anything but the
@@ -2630,16 +2667,16 @@ pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool)
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return true,
             };
-            if m.file_type().is_symlink() {
-                continue;
-            }
             let Ok(c) = xattr_sys::cpath(&q) else {
                 return true;
             };
             match xattr_sys::names(xattr_sys::On::Path(&c)) {
                 Ok(names) => {
                     let mac = cfg!(target_os = "macos");
-                    if names.iter().any(|n| lost_by_tar(mac, n.as_bytes())) {
+                    let link = m.file_type().is_symlink();
+                    let lost =
+                        |n: &[u8]| lost_by_tar(mac, n) && !(link && MAC_LINK_XATTRS.contains(&n));
+                    if names.iter().any(|n| lost(n.as_bytes())) {
                         return true;
                     }
                 }
@@ -2647,12 +2684,9 @@ pub fn tree_has_lost_xattrs(path: &Path, cancel: &std::sync::atomic::AtomicBool)
                 Err(_) => return true,
             }
             if m.is_dir() {
-                let Ok(rd) = fs::read_dir(&q) else {
+                let stop = || cancel.load(Ordering::Relaxed);
+                if !matches!(push_children(&q, &mut todo, &stop), Ok(true)) {
                     return true;
-                };
-                for e in rd {
-                    let Ok(e) = e else { return true };
-                    todo.push(e.path());
                 }
             }
         }
@@ -2801,6 +2835,21 @@ mod acl_tests {
         xattr_set_path(&other, "com.apple.ResourceFork", b"fork").unwrap();
         std::os::unix::fs::symlink(&other, d.join("link")).unwrap();
         assert!(!tree_has_lost_xattrs(&d, &no), "links are not followed");
+        // but an attribute of the link itself is lost too
+        #[cfg(target_os = "macos")]
+        {
+            let l = t.path().join("only-link");
+            std::os::unix::fs::symlink("nowhere", &l).unwrap();
+            assert!(!tree_has_lost_xattrs(&l, &no));
+            let c = xattr_sys::cpath(&l).unwrap();
+            // "this is an alias", which macOS writes itself
+            let mut info = [0u8; 32];
+            info[8] = 0x80;
+            xattr_sys::set(xattr_sys::On::Path(&c), c"com.apple.FinderInfo", &info).unwrap();
+            assert!(!tree_has_lost_xattrs(&l, &no));
+            xattr_sys::set(xattr_sys::On::Path(&c), c"user.hdir", b"1").unwrap();
+            assert!(tree_has_lost_xattrs(&l, &no));
+        }
         assert!(tree_has_lost_xattrs(&other, &no));
 
         xattr_set_path(
