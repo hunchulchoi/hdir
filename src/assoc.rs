@@ -525,7 +525,7 @@ const PS_GUARD: &str = r#"
 $hdirStop = & {
   param([string[]]$given, $ast)
   $ErrorActionPreference = 'Stop'
-  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}]+)\}'
+  $var = '\$\(\$args\[(\d)\]\)|\$env:(\w+)|\$\{env:([^}$]+)\}'
   # what an argument becomes; nothing if that is not known
   function Text($e) {
     if ($e -is [System.Management.Automation.Language.CommandParameterAst]) {
@@ -609,7 +609,7 @@ $hdirStop = & {
         if ($e -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $e.Extent.Text -match '\$args') { $named += $text }
       }
       if ($changed) { return 18503 }
-      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd') { return 18501 }
+      if ($given[1] -match '[&^]' -and "$texts" -match '%(__)?cd|%=') { return 18501 }
       $odd = @($named -match '[&^]')
       if ($odd -and ($kind -ne 'batch' -or ($odd -notmatch '\s') -or "$texts".Contains('"'))) {
         if ($kind -eq 'unknown') { return 18503 }
@@ -1236,6 +1236,7 @@ name = "build"
             for leaf in [
                 // passed as it is, without the space in the folder's name
                 r"$env:ProgramFiles\{name}",
+                "${env:{name}}",
                 "(Split-Path -Leaf {})",
                 "(Get-Item -LiteralPath {}).Name",
                 "([IO.Path]::GetFileName(\"{}\"))",

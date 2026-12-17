@@ -249,4 +249,22 @@ mod tests {
             assert_eq!(SystemLauncher.run_shell(&sh("exit 3"), t.path()), Ok(3));
         });
     }
+
+    #[test]
+    fn a_watched_program_reports_its_exit_code() {
+        let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        #[cfg(unix)]
+        let exits = v(&["sh", "-c", "exit 7"]);
+        #[cfg(windows)]
+        let exits = v(&["cmd", "/c", "exit 7"]);
+        let t = tempfile::tempdir().unwrap();
+        for (argv, want) in [(exits, Some(7)), (v(&["hdir-no-such-program"]), None)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done = Box::new(move |c| tx.send(c).unwrap());
+            let r = SystemLauncher.spawn_watched(&argv, t.path(), done);
+            assert_eq!(r.is_ok(), want.is_some(), "{argv:?}: {r:?}");
+            let got = rx.recv_timeout(std::time::Duration::from_secs(20)).ok();
+            assert_eq!(got, want.map(Some), "{argv:?}");
+        }
+    }
 }
