@@ -21,7 +21,6 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `
 | `.env` (리포 루트, git 무시) | `PLANE_PROJECT=2574e50f-48e1-473e-9f73-4823cd87aee0` — 새 서버에 직접 만들 것 |
 | Plane CLI | `plane` (`~/.local/bin/plane`), 설정 `~/.config/plane` 에 `PLANE_BASE_URL=https://plane.devfor.link`, `PLANE_WORKSPACE=zodiac`, API 키. 봇 계정(codex bot)으로 동작 |
 | GitHub CLI | `gh auth login` (repo scope) |
-| Codex CLI | `codex` 0.165+ 로그인 (병렬 리뷰용) |
 | SSH | `choi@stage.devfor.link` (Linux 테스트 + 원격 패널 실서버), `win11.dgst` (Windows 테스트, 기본 셸 PowerShell 7). 새 서버의 공개키를 두 서버에 등록해야 함 |
 | 선택 | `zsh`, `bash` (셸 통합 테스트), `fish` (미설치 시 건너뜀) |
 
@@ -43,8 +42,8 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
    scripts/plane.sh state 45 done
    ```
    새 이슈는 `plane issues create` + `plane modules add-issue` (모듈 ID는 `plane modules list -p $PLANE_PROJECT`).
-4. **에이전트**: 메인(Opus)은 분해·판단·통합, `hdir-impl`(Sonnet)은 이슈 단위 TDD 구현, `hdir-ops`(Haiku)는 Plane·게이트, Codex는 리뷰. 서브에이전트에게는 이슈 ID·완료 조건·관련 파일을 명시.
-5. **리뷰 (PR마다)**: `scripts/codex-review.sh main` → `.reviews/<branch>/{correctness,tests,security-perf}.md`. Critical/High는 수정 후 재리뷰, Medium은 수정 또는 이슈 등록, 반박은 PR에 사유 기록.
+4. **에이전트**: 메인(Opus)은 분해·판단·통합, `hdir-impl`(Sonnet)은 이슈 단위 TDD 구현, `hdir-ops`(Haiku)는 Plane·게이트. 서브에이전트에게는 이슈 ID·완료 조건·관련 파일을 명시.
+5. **리뷰 (PR마다)**: 구현에 참여하지 않은 Claude 서브에이전트가 diff를 검토. Critical/High는 수정 후 재리뷰, Medium은 수정 또는 이슈 등록, 반박은 PR에 사유 기록.
 6. **3개 플랫폼 게이트 (PR 전 필수)**: CLAUDE.md 6절 명령 그대로. Windows는 "빌드·테스트 통과만, 기능은 지원 예정" (사용자 결정).
 7. **서버에서 정리할 때 `rm -rf <변수>` 금지**: 만든 파일만 지정해서 지우고 `rmdir`.
 

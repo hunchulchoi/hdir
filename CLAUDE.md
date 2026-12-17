@@ -41,14 +41,12 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 | 메인 세션 | Opus | 이슈 분해, 설계 판단, 서브에이전트 지시, 결과 통합, 리뷰 판정, 커밋·PR |
 | `hdir-impl` | Sonnet | 이슈 단위 TDD 구현. 파일이 겹치지 않는 독립 이슈는 `isolation: worktree`로 병렬 |
 | `hdir-ops` | Haiku | Plane 상태·코멘트 갱신, 게이트 실행·요약, 문서, 단순 수정 |
-| Codex | codex CLI | 병렬 코드 리뷰(필수), 난이도 높은 부분(ssh 출력 파서, scp 라우팅) 세컨드 오피니언: `codex exec -s read-only "<질문>"` |
 - 서브에이전트 지시에는 이슈 ID·완료 조건·관련 파일·TDD 룰을 명시. 결과는 메인이 diff 검토 후 채택.
 - 같은 파일 동시 수정 금지.
 - 서브에이전트는 커밋·Plane 갱신을 하지 않는다(메인 또는 hdir-ops가 수행).
 
-## 5. Codex 병렬 리뷰 (PR마다 필수)
-- `scripts/codex-review.sh <base>` → 3개 관점(정확성 / 테스트·TDD / 보안·성능)을 병렬 실행, 결과는 `.reviews/<branch>/`(gitignore).
-- 동시에 Claude `cavecrew-reviewer`로 교차 검토.
+## 5. 리뷰 (PR마다 필수)
+- 구현에 참여하지 않은 Claude 서브에이전트가 `git diff main...HEAD`를 읽기 전용으로 검토 (정확성 / 테스트·TDD / 보안·성능).
 - 판정(메인): Critical/High → 수정 후 재리뷰. Medium → 수정 또는 Plane 이슈 등록. 오탐 → PR 코멘트에 사유.
 - 리뷰 요약을 PR 본문과 Plane 이슈 코멘트에 기록.
 
