@@ -2795,13 +2795,18 @@ mod tests {
     /// HDIR-72: the ACL of a copy, as icacls prints it without the path.
     #[cfg(windows)]
     fn acl_of(p: &Path) -> Vec<String> {
+        // icacls prints in the console code page, not UTF-8: run it on the
+        // bare name so a non-ASCII parent folder (a Korean user profile)
+        // does not end up in the output, where it could not be stripped.
+        let name = p.file_name().unwrap();
         let out = std::process::Command::new("icacls")
-            .arg(p)
+            .current_dir(p.parent().unwrap())
+            .arg(name)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let shown = p.display().to_string();
+        let shown = name.to_string_lossy().into_owned();
         text.lines()
             .map(|l| l.replacen(&shown, "", 1).trim().to_string())
             .filter(|l| l.contains(':') && l.contains('('))
@@ -2947,15 +2952,15 @@ mod tests {
                 .unwrap();
             assert!(st.status.success(), "{st:?}");
         };
-        // source folder: Power Users (PU) inherit read; destination: Guests (BG)
-        icacls(&[s.to_str().unwrap(), "/grant", "*S-1-5-32-547:(OI)(CI)(R)"]);
+        // source folder: Event Log Readers (ER) inherit read (Power Users is missing on Home); destination: Guests (BG)
+        icacls(&[s.to_str().unwrap(), "/grant", "*S-1-5-32-573:(OI)(CI)(R)"]);
         icacls(&[d.to_str().unwrap(), "/grant", "*S-1-5-32-546:(OI)(CI)(R)"]);
         let f = s.join("f.txt");
         fs::write(&f, "x").unwrap();
         icacls(&[f.to_str().unwrap(), "/grant", "*S-1-1-0:(R)"]);
         let (_, from_old) = aces(&sddl(&f));
         assert!(
-            from_old.iter().any(|a| a.ends_with(";;;PU)")),
+            from_old.iter().any(|a| a.ends_with(";;;ER)")),
             "{from_old:?}"
         );
         let r = copy_items(std::slice::from_ref(&f), &d, &mut ctl());
@@ -2964,7 +2969,7 @@ mod tests {
         let (own, inherited) = aces(&copy);
         assert_eq!(own, aces(&sddl(&f)).0, "explicit rules kept: {copy}");
         assert!(inherited.iter().any(|a| a.ends_with(";;;BG)")), "{copy}");
-        assert!(!inherited.iter().any(|a| a.ends_with(";;;PU)")), "{copy}");
+        assert!(!inherited.iter().any(|a| a.ends_with(";;;ER)")), "{copy}");
         let flags = copy.split_once("D:").map_or("", |(_, d)| d);
         assert!(
             !flags.split('(').next().unwrap_or("").contains('P'),
