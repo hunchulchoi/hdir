@@ -1176,7 +1176,6 @@ mod tests {
         assert_eq!(first_line(&o.stderr, ""), cancelled_msg());
     }
 
-    #[cfg(windows)]
     #[test]
     fn tar_is_started_in_its_folder() {
         let v = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
@@ -1196,6 +1195,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn running_through_files_works_on_windows() {
         let no = AtomicBool::new(false);
