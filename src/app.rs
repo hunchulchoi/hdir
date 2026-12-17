@@ -5547,17 +5547,17 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         wait_idle(&mut app);
         settle(&mut app);
-        for i in 0..2 {
-            assert!(app.panels[i].entries.iter().any(|e| e.name == "h.txt"));
+        for panel in &app.panels {
+            assert!(panel.entries.iter().any(|e| e.name == "h.txt"));
         }
         ctrl_z(&mut app);
         wait_idle(&mut app);
         settle(&mut app);
         assert!(tmp.path().join("f.txt").exists());
         assert!(!tmp.path().join("h.txt").exists());
-        for i in 0..2 {
-            assert!(app.panels[i].entries.iter().any(|e| e.name == "f.txt"));
-            assert!(app.panels[i].entries.iter().all(|e| e.name != "h.txt"));
+        for panel in &app.panels {
+            assert!(panel.entries.iter().any(|e| e.name == "f.txt"));
+            assert!(panel.entries.iter().all(|e| e.name != "h.txt"));
         }
     }
 
@@ -7799,12 +7799,8 @@ mod tests {
         assert_eq!(got[2], "resume");
         assert!(!app.has_pending_edit());
         settle(&mut app);
-        for i in 0..2 {
-            let names: Vec<_> = app.panels[i]
-                .entries
-                .iter()
-                .map(|e| e.name.clone())
-                .collect();
+        for (i, panel) in app.panels.iter().enumerate() {
+            let names: Vec<_> = panel.entries.iter().map(|e| e.name.clone()).collect();
             assert!(
                 names.contains(&"new.txt".to_string()),
                 "panel {i} reloaded: {names:?}"

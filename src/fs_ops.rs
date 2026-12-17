@@ -1733,10 +1733,11 @@ mod tests {
         );
         assert_eq!(r.outcome, OpOutcome::Done);
         assert_eq!(mode(&t.path().join("dst2/d/f")), 0o644);
-        // the same ACL entries as the source, on the file and the folder
+        // the same ACL entries as the source, on the file and the folder;
+        // `-n` prints the UUID of `nobody`, as the name lookup can fail under load
         let entries = |p: &Path| -> Vec<String> {
             let out = std::process::Command::new("ls")
-                .arg("-led")
+                .arg("-lend")
                 .arg(p)
                 .output()
                 .unwrap();
@@ -1749,7 +1750,7 @@ mod tests {
         for rel in ["d/f", "d"] {
             let want = entries(&src.join(rel));
             assert!(
-                !want.is_empty() && want[0].contains("nobody deny"),
+                !want.is_empty() && want[0].contains("AAAAFFFFFFFE deny"),
                 "{want:?}"
             );
             assert_eq!(entries(&t.path().join("dst2").join(rel)), want, "{rel}");
