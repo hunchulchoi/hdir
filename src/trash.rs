@@ -463,35 +463,24 @@ impl TrashBackend for SystemTrash {
         trash::os_limited::list().map_err(|e| e.to_string())
     }
 
-    #[cfg(target_os = "linux")]
+    /// Size and kind come from the item itself (lstat), not from the crate:
+    /// that counts the entries of every folder, and takes a .zip for one on
+    /// Windows. A symlink to a directory is not shown as a directory.
+    #[cfg(any(target_os = "linux", windows))]
     fn list(&self) -> Result<Vec<TrashEntry>, String> {
         let mut entries: Vec<TrashEntry> = self
             .list_items()?
             .into_iter()
             .map(|item| {
-                // lstat of the payload: no directory child counting, and a
-                // symlink to a directory is not shown as a directory.
-                let meta = payload_path(&item.id).and_then(|p| p.symlink_metadata().ok());
+                #[cfg(target_os = "linux")]
+                let payload = payload_path(&item.id);
+                // the Recycle Bin's parsing name: `C:\$Recycle.Bin\S-1-…\$R…`
+                #[cfg(windows)]
+                let payload = Some(PathBuf::from(&item.id));
+                let meta = payload.and_then(|p| p.symlink_metadata().ok());
                 let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
                 let size = meta.filter(|m| m.is_file()).map(|m| m.len());
                 TrashEntry::new(item, size, is_dir)
-            })
-            .collect();
-        sort_newest_first(&mut entries);
-        Ok(entries)
-    }
-
-    /// Recycle Bin: size and kind come from the crate (a folder reports
-    /// its entry count, not bytes).
-    #[cfg(windows)]
-    fn list(&self) -> Result<Vec<TrashEntry>, String> {
-        let mut entries: Vec<TrashEntry> = self
-            .list_items()?
-            .into_iter()
-            .map(|item| {
-                let size = trash::os_limited::metadata(&item).ok().map(|m| m.size);
-                let is_dir = matches!(size, Some(trash::TrashItemSize::Entries(_)));
-                TrashEntry::new(item, size.and_then(|s| s.size()), is_dir)
             })
             .collect();
         sort_newest_first(&mut entries);
