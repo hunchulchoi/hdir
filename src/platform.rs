@@ -1540,6 +1540,72 @@ pub use private_win::{
     ItemId, PrivateDir, emptied_rules, inherit_from_folder, is_emptied_rules, make_private,
 };
 
+/// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
+/// the system's code page; a character missing there becomes `?`, a wildcard
+/// to tar, or one that looks like it: both can name another file.
+#[cfg(windows)]
+pub fn tar_reads(arg: &OsStr) -> bool {
+    // SAFETY: no arguments.
+    in_code_page(arg, unsafe { windows_sys::Win32::Globalization::GetACP() })
+}
+
+/// Whether the code page has every character of `arg`.
+#[cfg(windows)]
+fn in_code_page(arg: &OsStr, page: u32) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    const UTF8: u32 = 65001;
+    if arg.as_encoded_bytes().is_ascii() {
+        return true;
+    }
+    // it has every character, and takes none of the options below
+    if page == UTF8 {
+        return arg.to_str().is_some();
+    }
+    let wide: Vec<u16> = arg.encode_wide().collect();
+    let Ok(len) = i32::try_from(wide.len()) else {
+        return false;
+    };
+    let mut lost = 0;
+    // SAFETY: `wide` has `len` units; only the length is asked for.
+    let n = unsafe {
+        WideCharToMultiByte(
+            page,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &mut lost,
+        )
+    };
+    n > 0 && lost == 0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_code_page_has_only_its_own_characters() {
+    for (page, name, has) in [
+        (1252, "a b.txt", true),
+        (1252, "é€.txt", true),
+        (1252, "ő", false), // looks like `o`
+        (1252, "한글", false),
+        (1252, "＂", false), // looks like `"`
+        (949, "한글 똠방.txt", true),
+        (949, "é", false),
+        (949, "ไทย", false),
+        (65001, "한글é", true),
+    ] {
+        assert_eq!(in_code_page(OsStr::new(name), page), has, "{page} {name}");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn tar_reads(_: &OsStr) -> bool {
+    true
+}
+
 #[cfg(windows)]
 mod private_win {
     use super::{long_path, verbatim_form};

@@ -879,6 +879,12 @@ fn send_up_packaged(
     stage: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if !crate::platform::tar_reads(name) {
+        return Err(crate::tr!(
+            "이 Windows의 코드 페이지에 없는 글자가 이름에 있어 보내지 않음 (다른 파일이 갈 수 있음). 이 항목이 든 폴더를 올리세요",
+            "Not sent: this Windows' code page lacks some characters of the name, so another file could be picked. Upload the folder it is in instead"
+        ));
+    }
     let pkg = tempfile::Builder::new()
         .prefix("hdir-pkg-")
         .suffix(".tar")
@@ -889,6 +895,13 @@ fn send_up_packaged(
                 "Cannot create temp file: {e}"
             )
         })?;
+    if !crate::platform::tar_reads(pkg.path().as_os_str()) {
+        return Err(crate::tr!(
+            "임시 폴더 경로에 이 Windows의 코드 페이지에 없는 글자가 있어 보낼 수 없음. TEMP를 영문 경로로 바꾸세요: {}",
+            "Cannot send: this Windows' code page lacks some characters of the temp folder's path. Set TEMP to a plain path: {}",
+            pkg.path().display()
+        ));
+    }
     let mut item = OsString::from("./");
     item.push(name);
     let mut tar: Vec<OsString> = ["tar", "-cf"].map(OsString::from).to_vec();
@@ -929,7 +942,14 @@ pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
     if meta.xattrs {
         v.extend(["--xattrs", "--xattrs-include=user.*"].map(OsString::from));
     }
-    v.extend(["-xpof", "-", "-C"].map(OsString::from));
+    v.extend(["-xpof", "-"].map(OsString::from));
+    if cfg!(windows) {
+        // Linux' tar does not say its names are UTF-8, and tar.exe would
+        // read them in the code page of the user's language. Names that are
+        // not UTF-8 fail, as they cannot be shown in a panel either.
+        v.extend(["--options", "hdrcharset=UTF-8"].map(OsString::from));
+    }
+    v.push("-C".into());
     v.push(stage.as_os_str().to_os_string());
     v
 }
@@ -8145,6 +8165,106 @@ mod windows_stamp_tests {
             .set_modified(mtime)
             .unwrap();
         assert_ne!(stamp(&Side::Local, t.path(), &name, &no).unwrap(), before);
+    }
+}
+
+/// tar.exe reads its arguments in the system's code page. No code page holds
+/// both Hangul and Thai, so these fail on every system when that matters.
+#[cfg(all(test, windows))]
+mod windows_tar_name_tests {
+    use super::*;
+    use crate::session::run_through_files;
+    use crate::testutil::{FakeCmd, ok, session};
+    use std::fs;
+    use std::io::{Seek, Write};
+    use std::time::Duration;
+
+    const NAME: &str = "한글ไทย";
+
+    /// An archive of one empty file as GNU tar writes it: the name's bytes as
+    /// they are, nothing about their encoding.
+    fn archive(name: &str) -> fs::File {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(b"00000000000\0");
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'0';
+        h[257..265].copy_from_slice(b"ustar  \0");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&h).unwrap();
+        f.write_all(&[0; 1024]).unwrap();
+        f.rewind().unwrap();
+        f
+    }
+
+    #[test]
+    fn any_name_is_unpacked_into_any_folder() {
+        let t = tempfile::tempdir().unwrap();
+        for dir in ["plain", NAME] {
+            let d = t.path().join(dir);
+            fs::create_dir(&d).unwrap();
+            // as a panel gives it (`\\?\`), and as typed
+            for d in [
+                d.clone(),
+                crate::platform::canonicalize(&d).unwrap(),
+                fs::canonicalize(&d).unwrap(),
+            ] {
+                for name in ["a", NAME] {
+                    let argv = local_tar_in(&d, TarMeta::NONE);
+                    let f = archive(&format!("./{name}"));
+                    let (o, _) =
+                        run_through_files(&argv, Some(f), Duration::from_secs(30), None, false);
+                    assert_eq!(o.code, Some(0), "{d:?} {name} {o:?}");
+                    let got: Vec<_> = fs::read_dir(&d)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name())
+                        .collect();
+                    assert_eq!(got, [name], "{d:?}");
+                    fs::remove_file(d.join(name)).unwrap();
+                }
+            }
+        }
+    }
+
+    /// What tar.exe would take for another file (`?` is a wildcard to it, and
+    /// `ő` may become `o`) is not sent at all.
+    #[test]
+    fn a_name_tar_would_misread_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        for n in [NAME, "ab", "xไทยő한", "a＂b한ไ"] {
+            let f = FakeCmd::new(|_| ok(""));
+            let no = AtomicBool::new(false);
+            let r = send_up_packaged(&session(Arc::clone(&f)), t.path(), &n.into(), b"/st", &no);
+            let ran = !f.log.lock().unwrap().is_empty();
+            assert_eq!((r.is_ok(), ran), (n == "ab", n == "ab"), "{n}: {r:?}");
+        }
+    }
+
+    /// The real tar.exe, from a folder it could not be told the name of.
+    #[test]
+    fn an_upload_is_packed_from_any_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join(NAME);
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("a"), "x").unwrap();
+        let (out, no) = (t.path().join("o.tar"), AtomicBool::new(false));
+        let argv = [
+            "tar".into(),
+            "-cf".into(),
+            out.clone().into_os_string(),
+            "-C".into(),
+            d.into_os_string(),
+            OsString::from("./a"),
+        ];
+        let o = crate::session::run_cancellable(&argv, Duration::from_secs(30), &no);
+        assert_eq!(o.code, Some(0), "{o:?}");
+        assert!(fs::read(&out).unwrap().starts_with(b"./a\0"));
     }
 }
 
