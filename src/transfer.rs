@@ -540,7 +540,19 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn only_received(stage: &Path, list: Vec<PathBuf>) -> Vec<PathBuf> {
     use std::collections::{HashMap, HashSet};
-    let low = |n: &std::ffi::OsStr| n.to_string_lossy().to_lowercase();
+    // one upper case letter for each, as NTFS compares names
+    let fold = |n: &std::ffi::OsStr| -> String {
+        n.to_string_lossy()
+            .chars()
+            .map(|c| {
+                let mut u = c.to_uppercase();
+                match (u.next(), u.next()) {
+                    (Some(x), None) => x,
+                    _ => c,
+                }
+            })
+            .collect()
+    };
     // each folder is read once, however many entries lie in it
     let mut names: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut there = |p: &Path| {
@@ -548,10 +560,10 @@ fn only_received(stage: &Path, list: Vec<PathBuf>) -> Vec<PathBuf> {
         p.components().all(|c| {
             let here = names.entry(at.clone()).or_insert_with(|| {
                 std::fs::read_dir(stage.join(&at))
-                    .map(|rd| rd.flatten().map(|e| low(&e.file_name())).collect())
+                    .map(|rd| rd.flatten().map(|e| fold(&e.file_name())).collect())
                     .unwrap_or_default()
             });
-            let found = here.contains(&low(c.as_os_str()));
+            let found = here.contains(&fold(c.as_os_str()));
             at.push(c);
             found
         })
@@ -9331,7 +9343,8 @@ mod windows_place_tests {
             // a folder that was left out as `dir.` would reach `dir`
             "a/dir./x",
             // `Keys/id` beside `keys/` lands in `keys` on Windows: still private
-            "a/SUB/f",
+            "a/SUB/f", // and an alias stays an alias whatever its case
+            "a/TRAIL.", "a/DIR./x",
         ]
         .iter()
         .map(PathBuf::from)
