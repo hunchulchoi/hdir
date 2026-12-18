@@ -502,7 +502,10 @@ pub fn order_steps(
 /// A batch that stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchError {
+    /// What to tell the user (the step that failed, and what is left).
     pub message: String,
+    /// Just the step that failed, for places that list the leftovers apart.
+    pub cause: String,
     /// Everything done was put back.
     pub rolled_back: bool,
     /// Names the rollback could not put back: `(where it is now, where it was)`.
@@ -526,7 +529,8 @@ pub fn apply_steps(
                 stranded.push((t.clone(), f.clone()));
             }
         }
-        let mut message = crate::tr!("{from} → {to}: {e}", "{from} → {to}: {e}");
+        let cause = crate::tr!("{from} → {to}: {e}", "{from} → {to}: {e}");
+        let mut message = cause.clone();
         if !stranded.is_empty() {
             let left: Vec<String> = stranded
                 .iter()
@@ -539,6 +543,7 @@ pub fn apply_steps(
             ));
         }
         return Err(BatchError {
+            cause,
             message,
             rolled_back: stranded.is_empty(),
             stranded,
@@ -576,6 +581,7 @@ fn temp_name(orig: &str) -> String {
 /// replaces anything.
 pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<(), BatchError> {
     let steps = order_steps(pairs, fold_case, &mut temp_name).map_err(|message| BatchError {
+        cause: message.clone(),
         message,
         rolled_back: true,
         stranded: Vec::new(),
@@ -1366,6 +1372,11 @@ mod tests {
         assert!(!e.rolled_back);
         assert_eq!(e.stranded, pairs(&[("x", "a")]));
         assert!(e.message.contains('x'), "{}", e.message);
+        assert!(
+            e.cause.contains('y') && !e.cause.contains("x (a)"),
+            "the bare step error: {}",
+            e.cause
+        );
         assert_eq!(listing(t.path()), ["b", "x"]);
     }
 

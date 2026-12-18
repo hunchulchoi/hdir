@@ -587,10 +587,10 @@ fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
 
 /// The lines of the dialog shown when a failed batch could not be put back
 /// completely: what is left under which name, and what to do.
-fn stranded_lines(e: &crate::rename::BatchError) -> Vec<String> {
+fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
     const SHOWN: usize = 10;
     let mut lines = vec![
-        e.message.clone(),
+        cause.to_string(),
         String::new(),
         crate::i18n::t(
             "되돌리지 못한 파일 (지금 이름 → 원래 이름):",
@@ -598,14 +598,14 @@ fn stranded_lines(e: &crate::rename::BatchError) -> Vec<String> {
         )
         .into(),
     ];
-    for (now, was) in e.stranded.iter().take(SHOWN) {
+    for (now, was) in stranded.iter().take(SHOWN) {
         lines.push(format!("  {now} → {was}"));
     }
-    if e.stranded.len() > SHOWN {
+    if stranded.len() > SHOWN {
         lines.push(crate::tr!(
             "  … 외 {}개",
             "  … and {} more",
-            e.stranded.len() - SHOWN
+            stranded.len() - SHOWN
         ));
     }
     lines.push(String::new());
@@ -3959,17 +3959,7 @@ impl App {
                         ));
                     }
                     self.status = Some(msg);
-                    if !e.stranded.is_empty() {
-                        // a status line is too easy to miss: names are left
-                        // under temporary names
-                        self.dialog = Some((
-                            Dialog::danger(
-                                crate::i18n::t("이름 변경 실패", "Rename failed"),
-                                stranded_lines(&e),
-                            ),
-                            PendingAction::Notice,
-                        ));
-                    }
+                    self.notice_stranded(&e.cause, &e.stranded);
                 }
             },
             (
@@ -4124,9 +4114,11 @@ impl App {
                     self.undo.push(retry);
                 }
                 self.reload_both();
-                self.status = Some(match done.message {
+                let msg = match done.message {
                     Ok(m) | Err(m) => m,
-                });
+                };
+                self.status = Some(msg.clone());
+                self.notice_stranded(&msg, &done.stranded);
             }
             _ => {
                 self.reload_both();
@@ -4135,6 +4127,28 @@ impl App {
             }
         }
         true
+    }
+
+    /// Names left behind by a failed rename batch (or its undo) get a dialog
+    /// that cannot be missed; one that is already open is not replaced, so
+    /// they go to the status line instead.
+    fn notice_stranded(&mut self, cause: &str, stranded: &[(String, String)]) {
+        if stranded.is_empty() {
+            return;
+        }
+        if self.dialog.is_some() {
+            let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
+            let more = self.status.take().unwrap_or_default();
+            self.status = Some(format!("{more} · {}", left.join(", ")));
+            return;
+        }
+        self.dialog = Some((
+            Dialog::danger(
+                crate::i18n::t("이름 변경 실패", "Rename failed"),
+                stranded_lines(cause, stranded),
+            ),
+            PendingAction::Notice,
+        ));
     }
 
     /// A remote download finished: edit it, or run the program chosen for it.
@@ -7529,7 +7543,8 @@ mod tests {
             use crate::rename::BatchError;
             let (_t, mut app) = rename_app();
             let e = BatchError {
-                message: "boom".into(),
+                message: "boom · left: x (y)".into(),
+                cause: "boom".into(),
                 rolled_back: false,
                 stranded: vec![
                     (".hdir-rename-a 한글.1.tmp".into(), "a 한글".into()),
@@ -7560,9 +7575,75 @@ mod tests {
                 "{all}"
             );
             assert!(all.contains("x") && all.contains("boom"), "{all}");
+            assert_eq!(all.matches("boom").count(), 1, "the bare error: {all}");
             assert!(app.undo.is_empty());
             press(&mut app, KeyCode::Enter);
             assert!(app.dialog.is_none());
+        }
+
+        fn failed_batch_task(app: &mut App) {
+            use crate::rename::BatchError;
+            let e = BatchError {
+                message: "boom · left".into(),
+                cause: "boom".into(),
+                rolled_back: false,
+                stranded: vec![("t".into(), "o".into())],
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(BgResult::MultiRename(Err(e))).unwrap();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::MultiRename {
+                    panel: 0,
+                    dir: app.panels[0].cwd.clone(),
+                    pairs: vec![],
+                    focus: None,
+                },
+            });
+        }
+
+        #[test]
+        fn an_open_dialog_is_not_replaced_by_the_failure_notice() {
+            let (_t, mut app) = rename_app();
+            app.dialog = Some((
+                Dialog::confirm("other", vec!["keep me".into()]),
+                PendingAction::Notice,
+            ));
+            failed_batch_task(&mut app);
+            settle_task(&mut app);
+            let (Dialog::Confirm { title, .. }, _) = app.dialog.as_ref().unwrap() else {
+                panic!()
+            };
+            assert_eq!(title, "other");
+            let status = app.status.as_deref().unwrap();
+            assert!(status.contains("o") && status.contains("t"), "{status}");
+        }
+
+        #[test]
+        fn a_stranded_undo_opens_the_same_dialog() {
+            let (_t, mut app) = rename_app();
+            app.undo_runner = Arc::new(|_| crate::undo::UndoApplied {
+                message: Err("Cannot undo: boom".into()),
+                retry: None,
+                stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
+            });
+            app.undo.push(UndoOp::BatchRename {
+                dir: app.panels[0].cwd.clone(),
+                pairs: vec![("a".into(), "b".into())],
+            });
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            settle_task(&mut app);
+            let (Dialog::Confirm { message, .. }, PendingAction::Notice) =
+                app.dialog.as_ref().expect("dialog")
+            else {
+                panic!()
+            };
+            let all = message.join("\n");
+            assert!(
+                all.contains(".hdir-rename-a.1.tmp → a") && all.contains("boom"),
+                "{all}"
+            );
+            assert!(app.undo.is_empty());
         }
 
         #[test]
@@ -7571,6 +7652,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             let e = BatchError {
                 message: "boom".into(),
+                cause: "boom".into(),
                 rolled_back: true,
                 stranded: Vec::new(),
             };
