@@ -1695,7 +1695,7 @@ view        = []
             for mods in [NONE, CTRL, ALT] {
                 let got = look(&km, Context::Panel, KeyCode::Char(c), mods);
                 assert!(
-                    !got.is_some_and(|a| a.hotlist_number().is_some()),
+                    got.is_none_or(|a| a.hotlist_number().is_none()),
                     "{mods:?} {c}: {got:?}"
                 );
             }

@@ -105,10 +105,13 @@ pub enum PendingAction {
     /// Favorites list: the label of the folder `path` (empty clears it).
     FavoriteLabel {
         path: PathBuf,
+        /// The list row to come back to.
+        row: usize,
     },
     /// Favorites list: add the folder `path` under the typed label.
     FavoriteAdd {
         path: PathBuf,
+        row: usize,
     },
 }
 
@@ -1372,6 +1375,14 @@ impl App {
             return None;
         }
         let cwd = panel.cwd.clone();
+        if cwd.to_str().is_none() {
+            let shown = cwd.to_string_lossy().into_owned();
+            self.status = Some(crate::tr!(
+                "UTF-8이 아닌 경로는 즐겨찾기에 넣을 수 없음: {shown}",
+                "A path that is not UTF-8 cannot be a favorite: {shown}"
+            ));
+            return None;
+        }
         if self.favorites.contains(&cwd) {
             let shown = ui::tilde_path(&cwd);
             self.status = Some(crate::tr!(
@@ -1407,7 +1418,7 @@ impl App {
 
     /// Shift+Enter / `a`: ask for a label, then add the current folder.
     /// The remote and "already there" checks come before the question.
-    fn ask_favorite_label(&mut self) {
+    fn ask_favorite_label(&mut self, row: usize) {
         let Some(path) = self.favorite_candidate() else {
             self.menu = None;
             return;
@@ -1419,7 +1430,7 @@ impl App {
                 crate::i18n::t("표시 이름 (비우면 경로):", "Label (empty = show the path):"),
                 "",
             ),
-            PendingAction::FavoriteAdd { path },
+            PendingAction::FavoriteAdd { path, row },
         ));
     }
 
@@ -1442,7 +1453,7 @@ impl App {
                 crate::i18n::t("표시 이름 (비우면 경로):", "Label (empty = show the path):"),
                 &current,
             ),
-            PendingAction::FavoriteLabel { path },
+            PendingAction::FavoriteLabel { path, row },
         ));
     }
 
@@ -1451,7 +1462,7 @@ impl App {
         let entry = row.checked_sub(1);
         match action {
             Action::Rename => self.ask_favorite_rename(row),
-            Action::AddLabeled if row == 0 => self.ask_favorite_label(),
+            Action::AddLabeled => self.ask_favorite_label(row),
             Action::ItemUp | Action::ItemDown => {
                 let delta = if action == Action::ItemUp { -1 } else { 1 };
                 if let Some(to) = entry.and_then(|i| self.favorites.move_by(i, delta)) {
@@ -1521,13 +1532,14 @@ impl App {
                         let mut taken = 1;
                         // a few tries: on Windows a reader (an antivirus, a
                         // viewer) can briefly block replacing the file
-                        let mut last = Ok(());
+                        let mut last: Result<usize, String> = Ok(0);
                         for attempt in 0..10 {
                             while let Ok(newer) = rx.try_recv() {
                                 job = newer;
                                 taken += 1;
                             }
                             last = crate::places::save_favorites(&job.0, &job.1);
+                            // only an IO error is worth another try
                             if last.is_ok() {
                                 break;
                             }
@@ -1535,11 +1547,20 @@ impl App {
                                 20 << attempt.min(4),
                             ));
                         }
-                        if let Err(e) = last {
-                            let _ = report.send(crate::tr!(
-                                "즐겨찾기 저장 실패: {e}",
-                                "Favorites not saved: {e}"
-                            ));
+                        match last {
+                            Ok(0) => {}
+                            Ok(n) => {
+                                let _ = report.send(crate::tr!(
+                                    "UTF-8이 아닌 경로 {n}개는 저장하지 않음",
+                                    "{n} paths that are not UTF-8 were not saved"
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = report.send(crate::tr!(
+                                    "즐겨찾기 저장 실패: {e}",
+                                    "Favorites not saved: {e}"
+                                ));
+                            }
                         }
                         pending.fetch_sub(taken, Ordering::SeqCst);
                     }
@@ -5880,10 +5901,14 @@ impl App {
                     });
                 }
             }
-            (PendingAction::FavoriteAdd { path }, DialogResult::Submitted(label)) => {
+            (PendingAction::FavoriteAdd { path, .. }, DialogResult::Submitted(label)) => {
                 self.add_favorite_path(&path, Some(&label));
             }
-            (PendingAction::FavoriteLabel { path }, DialogResult::Submitted(label)) => {
+            (
+                PendingAction::FavoriteAdd { row, .. } | PendingAction::FavoriteLabel { row, .. },
+                DialogResult::Cancelled,
+            ) => self.open_favorites(row),
+            (PendingAction::FavoriteLabel { path, .. }, DialogResult::Submitted(label)) => {
                 let at = self
                     .favorites
                     .entries()
@@ -8289,7 +8314,7 @@ mod tests {
         assert!(app.menu.is_none());
         assert!(matches!(
             &app.dialog,
-            Some((Dialog::Input { .. }, PendingAction::FavoriteAdd { path })) if *path == root
+            Some((Dialog::Input { .. }, PendingAction::FavoriteAdd { path, .. })) if *path == root
         ));
         assert!(
             app.favorites.is_empty(),
@@ -8467,6 +8492,108 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         settle(&mut app);
         assert_eq!(app.panels[0].cwd, root.join("bdir"));
+    }
+
+    #[test]
+    fn a_and_shift_enter_work_from_any_row_and_esc_returns_to_the_list() {
+        let (_t, _cfg, mut app, dirs) = hot_app(&["a", "b"]);
+        let root = app.panels[0].cwd.clone();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('a'));
+        assert!(matches!(
+            &app.dialog,
+            Some((_, PendingAction::FavoriteAdd { path, .. })) if *path == root
+        ));
+        // Esc: the list is back, the cursor on the same row, nothing added
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 2);
+        assert_eq!(app.favorites.len(), 2);
+        shift(&mut app, KeyCode::Enter);
+        type_str(&mut app, "루트");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.len(), 3);
+        assert_eq!(app.favorites.entries()[2], labeled(&root, "루트"));
+        assert_eq!(fav_paths(&app)[..2], dirs[..]);
+    }
+
+    #[test]
+    fn esc_in_the_label_dialog_returns_to_the_list_where_it_was() {
+        let (_t, _cfg, mut app, _d) = hot_app(&["a", "b"]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(2));
+        type_str(&mut app, "x");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 2);
+        assert_eq!(app.favorites.entries()[1].label(), None);
+    }
+
+    #[test]
+    fn deleting_the_folder_between_separators_leaves_one_separator() {
+        let (_t, _cfg, mut app, _d) = hot_app(&["a", "b", "c"]);
+        let e = app.favorites.entries().to_vec();
+        app.favorites = Hotlist::from_entries(vec![
+            e[0].clone(),
+            HotEntry::Separator,
+            e[1].clone(),
+            HotEntry::Separator,
+            e[2].clone(),
+        ]);
+        press(&mut app, KeyCode::F(11));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(
+            app.menu.as_ref().unwrap().menu.rules,
+            [false, false, true, false]
+        );
+        assert_eq!(app.favorites.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_a_non_utf8_name_is_refused_and_never_blocks_saves() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_t, cfg, mut app, dirs) = hot_app(&["ok"]);
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/srv/x\xff"));
+        app.panels[0].cwd = bad.clone();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.len(), 1, "refused");
+        assert!(
+            app.status.is_some() && app.dialog.is_none(),
+            "{:?}",
+            app.status
+        );
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.dialog.is_none(), "no label is asked for it either");
+        assert_eq!(app.favorites.len(), 1);
+        // a list that somehow holds one: the others are still saved, and said
+        app.favorites.add(&bad, None);
+        app.save_favorites();
+        assert!(app.flush_favorites(Duration::from_secs(5)));
+        let (back, w) = crate::places::load_favorites(Some(cfg.path()));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            back.places()
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>(),
+            dirs
+        );
+        app.tick();
+        assert!(
+            app.status.as_deref().is_some_and(|s| s.contains("UTF-8")),
+            "{:?}",
+            app.status
+        );
     }
 
     #[test]

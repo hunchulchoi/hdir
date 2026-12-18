@@ -46,6 +46,8 @@ pub struct Row {
     pub name: String,
     pub depth: usize,
     pub kind: RowKind,
+    /// A place row whose `name` is `label  path` (a favorite with a label).
+    pub labeled: bool,
     /// For each level above and this one: is it the last child there?
     /// (Draws `│`, `├─`, `└─`.)
     pub lasts: Vec<bool>,
@@ -121,6 +123,7 @@ impl TreeView {
             name: String::new(),
             depth: 0,
             kind: RowKind::Heading(t.to_string()),
+            labeled: false,
             lasts: Vec::new(),
         };
         for (title, list) in sections {
@@ -136,6 +139,7 @@ impl TreeView {
                 },
                 depth: 0,
                 kind: RowKind::Place,
+                labeled: label.is_some(),
                 lasts: Vec::new(),
             }));
         }
@@ -234,6 +238,7 @@ impl TreeView {
             name,
             depth,
             kind: RowKind::Folder { expanded, link },
+            labeled: false,
             lasts: lasts.clone(),
         });
         if !expanded {
@@ -244,6 +249,7 @@ impl TreeView {
             name: String::new(),
             depth: depth + 1,
             kind,
+            labeled: false,
             lasts: [lasts.as_slice(), &[true]].concat(),
         };
         match self.children.get(path) {
@@ -454,10 +460,10 @@ pub fn row_text(row: &Row) -> String {
 /// A place row in `w` columns: a plain path keeps its end (which tells
 /// places apart), a labeled one keeps its start (the label).
 fn place_text(row: &Row, w: usize) -> String {
-    if row.name == crate::ui::tilde_path(&row.path) {
-        crate::ui::tail_width(&row.name, w)
-    } else {
+    if row.labeled {
         crate::ui::fit_width(&row.name, w).trim_end().to_string()
+    } else {
+        crate::ui::tail_width(&row.name, w)
     }
 }
 

@@ -324,6 +324,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_label_in_a_narrow_box_keeps_its_number() {
+        let m = Menu::new("m", vec![format!("3 {}", "긴이름".repeat(20))], 0)
+            .with_notes(vec!["/srv/some/where".into()])
+            .keeping_end_after(2);
+        let t = text(&draw(&m, 30, 6));
+        assert!(t.contains("│ 3 긴이름"), "{t}");
+        assert!(t.contains('…'), "{t}");
+    }
+
+    #[test]
     fn a_cut_keeps_the_number_in_front() {
         let m = Menu::new("m", vec![format!("3 /{}/end", "x".repeat(60))], 0).keeping_end_after(2);
         let t = text(&draw(&m, 40, 6));

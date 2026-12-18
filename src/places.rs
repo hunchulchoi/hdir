@@ -100,7 +100,29 @@ impl Hotlist {
                 HotEntry::Separator => out.entries.push(HotEntry::Separator),
             }
         }
+        out.normalize(0);
         out
+    }
+
+    /// No separator first, last or next to another. Returns where the
+    /// entry that was at `track` is now (the nearest one when it is gone).
+    fn normalize(&mut self, track: usize) -> usize {
+        let old = std::mem::take(&mut self.entries);
+        let mut tracked = None;
+        for (i, e) in old.into_iter().enumerate() {
+            let skip = e.is_separator() && self.entries.last().is_none_or(HotEntry::is_separator);
+            if !skip {
+                if i == track {
+                    tracked = Some(self.entries.len());
+                }
+                self.entries.push(e);
+            }
+        }
+        while self.entries.last().is_some_and(HotEntry::is_separator) {
+            self.entries.pop();
+        }
+        let last = self.entries.len().saturating_sub(1);
+        tracked.unwrap_or(track).min(last)
     }
 
     pub fn entries(&self) -> &[HotEntry] {
@@ -141,7 +163,12 @@ impl Hotlist {
     }
 
     pub fn remove(&mut self, index: usize) -> Option<HotEntry> {
-        (index < self.entries.len()).then(|| self.entries.remove(index))
+        if index >= self.entries.len() {
+            return None;
+        }
+        let e = self.entries.remove(index);
+        self.normalize(0);
+        Some(e)
     }
 
     /// Swap the entry with its neighbour above (`delta` < 0) or below;
@@ -152,18 +179,19 @@ impl Hotlist {
             return None;
         }
         self.entries.swap(index, to);
-        Some(to)
+        Some(self.normalize(to))
     }
 
     /// A separator below `index`; its index. Not below a separator and not
     /// next to another one.
     pub fn insert_separator_after(&mut self, index: usize) -> Option<usize> {
         let here = self.entries.get(index)?;
+        // not below a separator, not above one, not at the very end
         if here.is_separator()
             || self
                 .entries
                 .get(index + 1)
-                .is_some_and(HotEntry::is_separator)
+                .is_none_or(HotEntry::is_separator)
         {
             return None;
         }
@@ -222,7 +250,7 @@ pub fn favorites_file(dir: &Path) -> PathBuf {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct FavoritesFile {
-    paths: Vec<String>,
+    paths: Option<Vec<String>>,
     entries: Option<Vec<EntryFile>>,
 }
 
@@ -234,69 +262,133 @@ struct EntryFile {
     separator: bool,
 }
 
+fn plain(paths: Vec<String>) -> Hotlist {
+    Hotlist::from_entries(paths.into_iter().map(|p| HotEntry::dir(p, None)).collect())
+}
+
+fn folders(l: &Hotlist) -> Vec<&Path> {
+    l.entries().iter().filter_map(HotEntry::path).collect()
+}
+
+/// Warn about a folder listed twice under different labels.
+fn duplicate_label_warnings(items: &[HotEntry], warnings: &mut Vec<String>) {
+    let mut seen: Vec<(&Path, Option<&str>)> = Vec::new();
+    for e in items {
+        let HotEntry::Dir { path, label } = e else {
+            continue;
+        };
+        match seen.iter().find(|(p, _)| *p == path.as_path()) {
+            Some((_, l)) if *l != label.as_deref() => {
+                let shown = path.display().to_string();
+                warnings.push(crate::tr!(
+                    "favorites.toml: 같은 폴더가 다른 이름으로 또 있어 첫 항목만 씀: {shown}",
+                    "favorites.toml: the folder has another label too, the first is used: {shown}"
+                ));
+            }
+            Some(_) => {}
+            None => seen.push((path, label.as_deref())),
+        }
+    }
+}
+
 /// The favorites in `text`; problems become warnings (an unreadable file
 /// gives an empty list, never an error).
+///
+/// `paths` (the list an older hdir reads, and what a person edits by hand)
+/// decides which folders there are and in what order; `entries` adds the
+/// labels, by path. Separators survive only when `paths` lists the same
+/// folders in the same order as `entries`.
 pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
-    match toml::from_str::<FavoritesFile>(text) {
-        Ok(f) => {
-            let mut warnings = Vec::new();
-            let items = match f.entries {
-                Some(entries) => entries
-                    .into_iter()
-                    .filter_map(|e| match (e.separator, e.path) {
-                        (true, _) => Some(HotEntry::Separator),
-                        (false, Some(p)) => Some(HotEntry::dir(p, e.label.as_deref())),
-                        (false, None) => {
-                            warnings.push(crate::tr!(
-                                "favorites.toml: 경로 없는 항목은 건너뜀",
-                                "favorites.toml: an entry without a path is skipped"
-                            ));
-                            None
-                        }
-                    })
-                    .collect(),
-                None => f
-                    .paths
-                    .into_iter()
-                    .map(|p| HotEntry::dir(p, None))
-                    .collect(),
-            };
-            (Hotlist::from_entries(items), warnings)
-        }
+    let f = match toml::from_str::<FavoritesFile>(text) {
+        Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
             let first = msg.lines().next().unwrap_or("parse error").to_string();
-            (
+            return (
                 Hotlist::default(),
                 vec![crate::tr!(
                     "favorites.toml 해석 실패: {first}",
                     "favorites.toml could not be read: {first}"
                 )],
-            )
+            );
         }
-    }
+    };
+    let mut warnings = Vec::new();
+    let items: Option<Vec<HotEntry>> = f.entries.map(|entries| {
+        entries
+            .into_iter()
+            .filter_map(|e| match (e.separator, e.path) {
+                (true, _) => Some(HotEntry::Separator),
+                (false, Some(p)) => Some(HotEntry::dir(p, e.label.as_deref())),
+                (false, None) => {
+                    warnings.push(crate::tr!(
+                        "favorites.toml: 경로 없는 항목은 건너뜀",
+                        "favorites.toml: an entry without a path is skipped"
+                    ));
+                    None
+                }
+            })
+            .collect()
+    });
+    let list = match (f.paths, items) {
+        (None, None) => Hotlist::default(),
+        (Some(paths), None) => plain(paths),
+        (None, Some(items)) => {
+            duplicate_label_warnings(&items, &mut warnings);
+            Hotlist::from_entries(items)
+        }
+        (Some(paths), Some(items)) => {
+            duplicate_label_warnings(&items, &mut warnings);
+            let full = Hotlist::from_entries(items);
+            let by_paths = plain(paths);
+            if folders(&full) == folders(&by_paths) {
+                full
+            } else {
+                warnings.push(
+                    crate::i18n::t(
+                        "favorites.toml: paths가 entries와 달라 paths를 따름 (구분선은 없어짐)",
+                        "favorites.toml: paths differs from entries, so paths is used (separators are dropped)",
+                    )
+                    .into(),
+                );
+                let labels = full.places();
+                Hotlist::from_entries(
+                    folders(&by_paths)
+                        .into_iter()
+                        .map(|p| {
+                            let label = labels
+                                .iter()
+                                .find(|(lp, _)| lp == p)
+                                .and_then(|(_, l)| l.as_deref());
+                            HotEntry::dir(p, label)
+                        })
+                        .collect(),
+                )
+            }
+        }
+    };
+    (list, warnings)
 }
 
 fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-/// The file text for `list`. A path that is not valid UTF-8 cannot be
-/// written to TOML: an error names it.
-pub fn favorites_toml(list: &Hotlist) -> Result<String, String> {
+/// The file text for `list`, and how many folders were left out because
+/// their path is not valid UTF-8 (TOML cannot hold it; one such folder must
+/// not keep the others from being saved).
+pub fn favorites_toml(list: &Hotlist) -> (String, usize) {
     let mut paths = Vec::new();
     let mut tables = String::new();
+    let mut skipped = 0;
     for e in list.entries() {
         match e {
             HotEntry::Separator => tables.push_str("\n[[entries]]\nseparator = true\n"),
             HotEntry::Dir { path, label } => {
-                let s = path.to_str().ok_or_else(|| {
-                    crate::tr!(
-                        "UTF-8이 아닌 경로는 저장할 수 없음: {}",
-                        "A path that is not UTF-8 cannot be saved: {}",
-                        path.to_string_lossy()
-                    )
-                })?;
+                let Some(s) = path.to_str() else {
+                    skipped += 1;
+                    continue;
+                };
                 paths.push(toml_str(s));
                 tables.push_str(&format!("\n[[entries]]\npath = {}\n", toml_str(s)));
                 if let Some(l) = label {
@@ -306,14 +398,14 @@ pub fn favorites_toml(list: &Hotlist) -> Result<String, String> {
         }
     }
     let mut out = String::from(
-        "# hdir favorites (F11)\n# `paths` is for older versions; `entries` wins when present.\npaths = [\n",
+        "# hdir favorites (F11)\n# `paths` decides which folders there are and their order (edit it by\n# hand if you like); `entries` adds labels and separators.\npaths = [\n",
     );
     for p in paths {
         out.push_str(&format!("  {p},\n"));
     }
     out.push_str("]\n");
     out.push_str(&tables);
-    Ok(out)
+    (out, skipped)
 }
 
 /// Read `<dir>/favorites.toml`. No file: an empty list, no warning.
@@ -336,12 +428,14 @@ pub fn load_favorites(dir: Option<&Path>) -> (Hotlist, Vec<String>) {
 
 /// Write the list to `<dir>/favorites.toml` (creating `dir`), replacing the
 /// file atomically (a temporary file with its own name, then a rename, so
-/// two running hdir never leave a half-written file). Blocking: run off the
-/// UI thread.
-pub fn save_favorites(dir: &Path, list: &Hotlist) -> Result<(), String> {
-    let text = favorites_toml(list)?;
+/// two running hdir never leave a half-written file). `Ok(n)`: `n` folders
+/// were left out (see [`favorites_toml`]). The only errors are IO errors,
+/// worth a retry. Blocking: run off the UI thread.
+pub fn save_favorites(dir: &Path, list: &Hotlist) -> Result<usize, String> {
+    let (text, skipped) = favorites_toml(list);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::config::write_atomic(&favorites_file(dir), &text)
+    crate::config::write_atomic(&favorites_file(dir), &text)?;
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -411,7 +505,7 @@ mod tests {
             dir("C:\\Users\\me"),
             dir("/줄\n바꿈/폴더"),
         ]);
-        let text = favorites_toml(&l).unwrap();
+        let text = favorites_toml(&l).0;
         let (back, w) = parse_favorites(&text);
         assert!(w.is_empty(), "{w:?}\n{text}");
         assert_eq!(back, l, "{text}");
@@ -420,7 +514,7 @@ mod tests {
     #[test]
     fn the_file_still_has_paths_for_an_older_hdir() {
         let l = list(vec![labeled("/a", "A"), HotEntry::Separator, dir("/b")]);
-        let text = favorites_toml(&l).unwrap();
+        let text = favorites_toml(&l).0;
         let old: toml::Table = toml::from_str(&text).unwrap();
         let old_paths: Vec<&str> = old["paths"]
             .as_array()
@@ -432,10 +526,14 @@ mod tests {
     }
 
     #[test]
-    fn entries_win_over_paths_and_unknown_fields_are_tolerated() {
-        let text = "paths = [\"/old\"]\nfuture = 3\n\n[[entries]]\npath = \"/new\"\nlabel = \"N\"\ncolor = \"red\"\n\n[[entries]]\nseparator = true\nnote = 1\n\n[[entries]]\nlabel = \"no path\"\n";
+    fn unknown_fields_and_pathless_entries_are_tolerated() {
+        let text = "paths = [\"/new\"]\nfuture = 3\n\n[[entries]]\npath = \"/new\"\nlabel = \"N\"\ncolor = \"red\"\n\n[[entries]]\nseparator = true\nnote = 1\n\n[[entries]]\nlabel = \"no path\"\n";
         let (l, w) = parse_favorites(text);
-        assert_eq!(l.entries(), [labeled("/new", "N"), HotEntry::Separator]);
+        assert_eq!(
+            l.entries(),
+            [labeled("/new", "N")],
+            "a trailing separator is tidied away"
+        );
         assert_eq!(w.len(), 1, "the entry without a path is reported: {w:?}");
     }
 
@@ -490,10 +588,10 @@ mod tests {
         assert_eq!(paths(&l), ["/a", "-", "/b"]);
         assert_eq!(l.insert_separator_after(0), None, "one is already there");
         assert_eq!(l.insert_separator_after(1), None, "not below a separator");
-        assert_eq!(l.insert_separator_after(2), Some(3), "at the end");
-        assert_eq!(paths(&l), ["/a", "-", "/b", "-"]);
+        assert_eq!(l.insert_separator_after(2), None, "not past the last one");
+        assert_eq!(paths(&l), ["/a", "-", "/b"]);
         assert!(l.remove(1).is_some());
-        assert_eq!(paths(&l), ["/a", "/b", "-"]);
+        assert_eq!(paths(&l), ["/a", "/b"]);
         assert!(l.remove(7).is_none());
     }
 
@@ -517,10 +615,145 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_non_utf8_path_is_refused_by_name() {
+    fn a_non_utf8_path_is_skipped_when_saving_and_counted() {
         use std::os::unix::ffi::OsStrExt;
         let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/x\xff"));
-        assert!(favorites_toml(&list(vec![HotEntry::dir(bad, None)])).is_err());
+        let l = list(vec![dir("/ok"), HotEntry::dir(bad, None), dir("/ok2")]);
+        let (text, skipped) = favorites_toml(&l);
+        assert_eq!(skipped, 1);
+        let (back, w) = parse_favorites(&text);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(paths(&back), ["/ok", "/ok2"]);
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(save_favorites(t.path(), &l), Ok(1), "the rest is saved");
+        assert_eq!(load_favorites(Some(t.path())).0, back);
+    }
+
+    #[test]
+    fn separators_never_lead_trail_or_double_up() {
+        let l = list(vec![
+            HotEntry::Separator,
+            HotEntry::Separator,
+            dir("/a"),
+            HotEntry::Separator,
+            HotEntry::Separator,
+            dir("/b"),
+            HotEntry::Separator,
+        ]);
+        assert_eq!(paths(&l), ["/a", "-", "/b"], "tidied on load");
+        // delete: removing the folder between two separators joins them
+        let mut l = list(vec![
+            dir("/a"),
+            HotEntry::Separator,
+            dir("/b"),
+            HotEntry::Separator,
+            dir("/c"),
+        ]);
+        l.remove(2);
+        assert_eq!(paths(&l), ["/a", "-", "/c"]);
+        l.remove(0);
+        assert_eq!(paths(&l), ["/c"], "a leading separator goes");
+        // move: a folder passing the only separator leaves it at the edge
+        let mut l = list(vec![dir("/a"), HotEntry::Separator, dir("/b")]);
+        assert_eq!(l.move_by(0, 1), Some(0), "the index follows the folder");
+        assert_eq!(paths(&l), ["/a", "/b"]);
+        let mut l = list(vec![dir("/a"), dir("/b"), HotEntry::Separator, dir("/c")]);
+        assert_eq!(l.move_by(2, -1), Some(1));
+        assert_eq!(paths(&l), ["/a", "-", "/b", "/c"]);
+        assert_eq!(l.move_by(1, -1), Some(0), "moving a separator to the top");
+        assert_eq!(paths(&l), ["/a", "/b", "/c"], "removes it");
+    }
+
+    fn file(paths: &[&str], entries: &[&str]) -> String {
+        let p: Vec<String> = paths.iter().map(|p| format!("{p:?}")).collect();
+        let mut t = format!("paths = [{}]\n", p.join(", "));
+        for e in entries {
+            t.push_str(&format!("\n[[entries]]\n{e}\n"));
+        }
+        t
+    }
+
+    #[test]
+    fn a_hand_edited_paths_decides_membership_and_order() {
+        let entries = [
+            "path = \"/a\"\nlabel = \"A\"",
+            "separator = true",
+            "path = \"/b\"\nlabel = \"B\"",
+            "path = \"/c\"",
+        ];
+        // an extra folder: kept, labels by path, separators dropped, a notice
+        let (l, w) = parse_favorites(&file(&["/a", "/b", "/c", "/new"], &entries));
+        assert_eq!(
+            l.entries(),
+            [
+                labeled("/a", "A"),
+                labeled("/b", "B"),
+                dir("/c"),
+                dir("/new")
+            ]
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("paths"), "{w:?}");
+        // a removed folder: gone for good
+        let (l, w) = parse_favorites(&file(&["/a", "/c"], &entries));
+        assert_eq!(l.entries(), [labeled("/a", "A"), dir("/c")]);
+        assert_eq!(w.len(), 1);
+        // reordered by hand
+        let (l, w) = parse_favorites(&file(&["/c", "/b", "/a"], &entries));
+        assert_eq!(
+            l.entries(),
+            [dir("/c"), labeled("/b", "B"), labeled("/a", "A")]
+        );
+        assert_eq!(w.len(), 1);
+        // agreeing: the separators stay and there is no notice
+        let (l, w) = parse_favorites(&file(&["/a", "/b", "/c"], &entries));
+        assert_eq!(
+            l.entries(),
+            [
+                labeled("/a", "A"),
+                HotEntry::Separator,
+                labeled("/b", "B"),
+                dir("/c")
+            ]
+        );
+        assert!(w.is_empty(), "{w:?}");
+        // an empty paths on purpose empties the list; no paths at all means
+        // "entries only"
+        let (l, _) = parse_favorites(&file(&[], &entries));
+        assert!(l.is_empty());
+        let (l, w) = parse_favorites(&entries.iter().fold(String::new(), |mut t, e| {
+            t.push_str(&format!("[[entries]]\n{e}\n"));
+            t
+        }));
+        assert_eq!(l.len(), 4);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn a_duplicate_path_with_another_label_is_reported() {
+        let (l, w) = parse_favorites(
+            &file(
+                &[],
+                &[
+                    "path = \"/a\"\nlabel = \"first\"",
+                    "path = \"/a\"\nlabel = \"second\"",
+                ],
+            )
+            .replace("paths = []\n", ""),
+        );
+        assert_eq!(l.entries(), [labeled("/a", "first")]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (_, w) = parse_favorites(
+            &file(
+                &[],
+                &[
+                    "path = \"/a\"\nlabel = \"x\"",
+                    "path = \"/a\"\nlabel = \"x\"",
+                ],
+            )
+            .replace("paths = []\n", ""),
+        );
+        assert!(w.is_empty(), "the same label is no news: {w:?}");
     }
 
     #[test]
