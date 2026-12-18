@@ -11471,7 +11471,11 @@ mod tests {
                     if value == "*.log >10Q"
             ));
             let text = draw_text(&mut app, 100, 24);
-            assert!(text.contains(">10Q"), "{text}");
+            // the status line names the bad word, not just the reopened input
+            assert!(
+                text.contains("알 수 없음: >10Q") || text.contains("Unknown condition: >10Q"),
+                "{text}"
+            );
             assert!(
                 !text.contains("개 선택") && !text.contains(" selected"),
                 "{text}"

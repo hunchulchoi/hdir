@@ -402,8 +402,8 @@ impl Rule {
                             && size_unit(word).is_some()
                         {
                             return Err(crate::tr!(
-                                "단위는 숫자에 붙여 쓰세요: {prev}{word}",
-                                "Write the unit right after the number: {prev}{word}"
+                                "단위는 숫자에 붙여 쓰세요: {prev}{word} (이름이면 \\{word})",
+                                "Write the unit right after the number: {prev}{word} (for a name, \\{word})"
                             ));
                         }
                         push_word(&mut name, word, between, only_names_since_gap);
