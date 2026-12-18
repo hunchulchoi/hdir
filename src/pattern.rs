@@ -5,6 +5,13 @@
 //! is a part of the name. Case does not matter. A pattern ending in `/` is
 //! about folders only (see [`Matcher::filters`] and [`Matcher::selects`]).
 
+/// Names compare composed (NFC) and lowercase: a Finder name in NFD
+/// matches typed Hangul, and `?` is one syllable, not one jamo.
+fn fold(s: &str) -> Vec<char> {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase().chars().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pat {
     /// Lowercased, without the trailing `/`.
@@ -30,7 +37,7 @@ impl Matcher {
                     None => (p, false),
                 };
                 Pat {
-                    chars: body.to_lowercase().chars().collect(),
+                    chars: fold(body),
                     glob: body.contains(['*', '?']),
                     dirs,
                 }
@@ -53,7 +60,7 @@ impl Matcher {
     }
 
     fn any(&self, name: &str, is_dir: bool, strict_files: bool) -> bool {
-        let name: Vec<char> = name.to_lowercase().chars().collect();
+        let name = fold(name);
         self.pats.iter().any(|p| {
             let kind_ok = if p.dirs {
                 is_dir
@@ -146,6 +153,19 @@ mod tests {
         assert!(f("..", "a..b"));
         assert!(f("*.tar.gz", "x y.tar.gz"));
         assert!(f("it's", "IT'S \"q\""));
+    }
+
+    #[test]
+    fn composed_and_decomposed_hangul_match_each_other() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "월간 보고서.txt".nfd().collect();
+        assert_ne!(nfd, "월간 보고서.txt");
+        assert!(f("보고", &nfd), "typed NFC, name NFD");
+        assert!(f("*보고서.txt", &nfd));
+        assert!(f("월간?보고서*", &nfd), "? is one syllable, not one jamo");
+        assert!(!f("월???보고서*", &nfd));
+        let pat: String = "보고".nfd().collect();
+        assert!(f(&pat, "월간 보고서.txt"), "typed NFD, name NFC");
     }
 
     #[test]

@@ -739,6 +739,8 @@ fn panels_changed_msg() -> &'static str {
 /// The text being typed in the quick filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterInput {
+    /// The panel whose filter this edits (the one active when it opened).
+    pub panel: usize,
     pub value: String,
     /// Cursor as a char index.
     pub cursor: usize,
@@ -1695,7 +1697,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.sync_filter();
         self.handle_key_inner(key);
+        self.sync_filter();
         self.track_history();
         // Any overlay opened by this key supersedes a pending text probe.
         if self.dialog.is_some()
@@ -1786,6 +1790,7 @@ impl App {
         self.status = None;
         let value = self.active_panel().filter().unwrap_or("").to_string();
         self.filter_input = Some(FilterInput {
+            panel: self.active,
             cursor: value.chars().count(),
             value,
         });
@@ -1798,26 +1803,50 @@ impl App {
         let Some(input) = self.filter_input.as_mut() else {
             return;
         };
+        let idx = input.panel.min(1);
         match key.code {
             KeyCode::Esc => {
                 self.filter_input = None;
-                self.active_panel_mut().clear_filter();
+                self.panels[idx].clear_filter();
             }
             KeyCode::Enter => {
                 self.filter_input = None;
-                self.active_panel_mut().commit_filter();
+                self.panels[idx].commit_filter();
             }
-            KeyCode::Up => self.active_panel_mut().move_up(),
-            KeyCode::Down => self.active_panel_mut().move_down(),
-            KeyCode::PageUp => self.active_panel_mut().page_up(page),
-            KeyCode::PageDown => self.active_panel_mut().page_down(page),
+            KeyCode::Up => self.panels[idx].move_up(),
+            KeyCode::Down => self.panels[idx].move_down(),
+            KeyCode::PageUp => self.panels[idx].page_up(page),
+            KeyCode::PageDown => self.panels[idx].page_down(page),
             _ => {
                 let before = input.value.clone();
                 crate::dialog::input_key(&mut input.value, &mut input.cursor, key);
                 if input.value != before {
                     let text = input.value.clone();
-                    self.active_panel_mut().preview_filter(&text);
+                    self.panels[idx].preview_filter(&text);
                 }
+            }
+        }
+    }
+
+    /// Keep the typing state honest: the filter input ends (what it hides
+    /// leaves the selection) when another window shows or another panel
+    /// became active, and no panel stays in typing mode without an input.
+    fn sync_filter(&mut self) {
+        let other_window = self.dialog.is_some()
+            || self.screen.is_some()
+            || self.viewer.is_some()
+            || self.menu.is_some()
+            || self.tree.is_some()
+            || self.cmdline.is_some();
+        if let Some(f) = &self.filter_input
+            && (other_window || f.panel != self.active)
+        {
+            self.filter_input = None;
+        }
+        let open = self.filter_input.as_ref().map(|f| f.panel);
+        for (i, panel) in self.panels.iter_mut().enumerate() {
+            if panel.editing && open != Some(i) {
+                panel.commit_filter();
             }
         }
     }
@@ -3495,6 +3524,7 @@ impl App {
         let spawned = self.tick_spawn() | self.tick_place() | self.tick_tree();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
+        self.sync_filter();
         // the Classic clock: redraw once the minute it shows has passed
         let minute = self.mode == Mode::Classic
             && self
@@ -6767,6 +6797,66 @@ mod tests {
                 selected(&app).is_empty(),
                 "a committed filter prunes on reload"
             );
+        }
+
+        #[test]
+        fn switching_the_active_panel_ends_typing_and_prunes_the_old_panel() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            assert_eq!(selected(&app), ["a.rs"]);
+            // what a finished connect does to the active panel
+            app.active = 1;
+            app.tick();
+            assert!(app.filter_input.is_none());
+            assert!(!app.panels[0].editing);
+            assert!(selected(&app).is_empty(), "hidden items left the selection");
+            app.panels[0].reload();
+            assert!(selected(&app).is_empty());
+            assert_eq!(
+                app.panels[0].filter(),
+                Some("md"),
+                "the filter itself stays"
+            );
+        }
+
+        #[test]
+        fn a_blank_filter_does_not_wipe_the_selection_on_reload() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            press(&mut app, KeyCode::Char(' '));
+            app.panels[0].reload();
+            assert_eq!(selected(&app), ["a.rs"]);
+            press(&mut app, KeyCode::Esc);
+            app.panels[0].reload();
+            assert_eq!(selected(&app), ["a.rs"]);
+        }
+
+        #[test]
+        fn a_window_that_opens_meanwhile_gets_the_keys_and_closes_the_input() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            // e.g. an overwrite question from a running copy
+            app.dialog = Some((
+                Dialog::input("t", "p", ""),
+                PendingAction::SelectPattern { select: true },
+            ));
+            press(&mut app, KeyCode::Char('x'));
+            assert!(app.filter_input.is_none());
+            assert_eq!(app.panels[0].filter(), Some("md"), "not edited by the key");
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Input { ref value, .. }, _)) if value == "x"
+            ));
+            assert!(!app.panels[0].editing);
+            assert!(selected(&app).is_empty());
         }
 
         #[test]

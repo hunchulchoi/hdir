@@ -423,6 +423,7 @@ impl Panel {
 
     /// Show the whole list again.
     pub fn clear_filter(&mut self) {
+        self.editing = false;
         if self.filter.is_none() {
             return;
         }
@@ -1766,6 +1767,23 @@ mod tests {
             p.preview_filter("md");
             p.commit_filter();
             assert!(p.selected.is_empty());
+        }
+
+        #[test]
+        fn a_blank_preview_leaves_no_typing_state_behind() {
+            let t = dir_with(&["a.rs"]);
+            let mut p = Panel::new(t.path());
+            p.selected.insert("a.rs".into());
+            p.preview_filter(" ");
+            assert!(!p.editing && p.filter().is_none());
+            p.reload();
+            assert_eq!(p.selected.len(), 1, "the selection is not wiped");
+            p.preview_filter("zz");
+            p.preview_filter("");
+            assert!(!p.editing);
+            p.preview_filter("zz");
+            p.clear_filter();
+            assert!(!p.editing);
         }
 
         #[test]
