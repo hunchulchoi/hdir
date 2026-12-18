@@ -78,6 +78,9 @@ pub enum Action {
     CompareFiles,
     /// Compare two folders and copy what differs.
     CompareDirs,
+    /// Preview the cursor entry in the other panel's place (Total Commander's
+    /// Quick View).
+    QuickView,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -336,6 +339,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -1171,6 +1175,32 @@ mod tests {
     }
 
     #[test]
+    fn quick_view_has_keys_in_every_preset_and_takes_no_other_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('q', CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(p('q', ALT), Some(Action::QuickView), "{name}");
+            // plain q still quits
+            assert_eq!(p('q', NONE), Some(Action::Quit), "{name}");
+            // the key is only bound in the panel context
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('q'), CTRL),
+                None,
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::QuickView).len(), 2);
+        }
+        assert_eq!(Action::from_name("quick_view"), Some(Action::QuickView));
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('g'), CTRL),
+            Some(Action::QuickView)
+        );
+    }
+
+    #[test]
     fn dir_compare_has_keys_in_every_preset_and_its_own_context() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -1496,7 +1526,7 @@ preset = "mdir"
 [keys.bind]
 copy        = ["F5", "c"]
 delete      = ["F8", "Delete"]
-quit        = ["F10", "Ctrl+Q"]
+quit        = ["F10", "Ctrl+W"]
 toggle_mode = "Ctrl+T"
 view        = []
 "#;
@@ -1506,7 +1536,7 @@ view        = []
         assert_eq!(p(KeyCode::Char('c'), NONE), Some(Action::Copy));
         assert_eq!(p(KeyCode::Delete, NONE), Some(Action::Delete));
         assert_eq!(p(KeyCode::F(8), NONE), Some(Action::Delete));
-        assert_eq!(p(KeyCode::Char('q'), CTRL), Some(Action::Quit));
+        assert_eq!(p(KeyCode::Char('w'), CTRL), Some(Action::Quit));
         assert_eq!(p(KeyCode::F(10), NONE), Some(Action::Quit));
         assert_eq!(p(KeyCode::Char('q'), NONE), None); // quit replaced
         assert_eq!(p(KeyCode::Char('t'), CTRL), Some(Action::ToggleMode));

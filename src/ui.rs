@@ -624,6 +624,9 @@ fn fixed_rows(mode: Mode) -> u16 {
     }
 }
 
+/// Narrowest screen that still has room for Quick View's two halves.
+pub const QUICK_VIEW_MIN_WIDTH: u16 = 60;
+
 /// Smallest body (panels + preview) that still gets a preview area.
 const MIN_BODY_FOR_PREVIEW: u16 = 12;
 
@@ -1174,6 +1177,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             ..r
         };
         let active = view.active == i;
+        // Quick View: the preview takes the inactive half's place.
+        if !active && view.preview.is_some() && area.width >= QUICK_VIEW_MIN_WIDTH {
+            draw_preview(frame, r, view.preview.as_ref(), theme);
+            continue;
+        }
         let (lines, total, cursor, scroll) = match view.trash[i] {
             Some(tv) => (
                 trash_lines(tv, active, pt, list, view.icons),
@@ -2539,6 +2547,85 @@ mod tests {
         };
         t.draw(|f| draw(f, &view)).unwrap();
         rows_of(t.backend().buffer())
+    }
+
+    fn render_quick(active: usize, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        let (a, b) = setup();
+        let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let view = View {
+            panels: [&pa, &pb],
+            active,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode: Mode::Classic,
+            preview: Some(PreviewView {
+                title: "my file.txt".into(),
+                body: PreviewBody::Ready(p),
+            }),
+            trash: [None, None],
+            theme: &th(),
+            panel_themes: [&th(), &th()],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            cmdline: None,
+            now: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        rows_of(t.backend().buffer())
+    }
+
+    #[test]
+    fn quick_view_replaces_the_inactive_half_with_the_preview() {
+        let p = Preview::Text {
+            lines: vec!["첫 줄".into(), "second".into()],
+            truncated: false,
+        };
+        let packed = |s: &str| s.replace(' ', "");
+        // active left: the box is the right half
+        let rows = render_quick(0, &p, 100, 30);
+        let all = packed(&rows.join("\n"));
+        assert!(all.contains("미리보기:myfile.txt"), "{rows:?}");
+        assert!(all.contains("첫줄") && all.contains("second"), "{rows:?}");
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(
+            !rows[y].starts_with('┌'),
+            "the left half is the list: {:?}",
+            rows[y]
+        );
+        assert!(rows[y].trim_end().ends_with('┐'), "{:?}", rows[y]);
+        assert!(rows[y + 1].trim_end().ends_with('│'), "{:?}", rows[y + 1]);
+        // the active (left) list still shows its entries; the covered one does not
+        let left: String = rows
+            .iter()
+            .map(|r| r.chars().take(48).collect::<String>())
+            .collect();
+        assert!(left.contains("SubDir"), "{left}");
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+        // active right: the box is the left half
+        let rows = render_quick(1, &p, 100, 30);
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(rows[y].starts_with('┌'), "{:?}", rows[y]);
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+    }
+
+    #[test]
+    fn quick_view_gives_way_on_a_narrow_screen() {
+        let p = Preview::Text {
+            lines: vec!["secret preview".into()],
+            truncated: false,
+        };
+        let rows = render_quick(0, &p, 50, 20);
+        assert!(!rows.join("").contains("secret"), "{rows:?}");
+        assert!(!rows.join("").replace(' ', "").contains("미리보기"));
     }
 
     #[test]
