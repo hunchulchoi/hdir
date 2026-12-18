@@ -30,6 +30,20 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub mode: u32,
     pub hidden: bool,
+    /// Metadata only the column views need.
+    pub extra: Extra,
+}
+
+/// Listing metadata for the Classic custom columns, gathered by the loader
+/// worker (never at draw time). Blank where a source cannot tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extra {
+    /// Symlink target as written in the link.
+    pub link: Option<Box<str>>,
+    /// Owner name (numeric id when it has no name); unix local listings only.
+    pub owner: Option<std::sync::Arc<str>>,
+    /// Windows file attribute bits of a local listing; 0 elsewhere.
+    pub attrs: u32,
 }
 
 /// What a panel's list is ordered by. Folders stay above files and `..` on
@@ -218,6 +232,9 @@ pub struct Panel {
     /// Id of the load whose listing is shown: a disk space answer for an
     /// earlier visit of the same folder is not taken.
     pub shown_load: Option<u64>,
+    /// Index of the Classic column set this panel shows (0 = the default);
+    /// kept for the session only.
+    pub col_set: usize,
 }
 
 impl Panel {
@@ -240,6 +257,7 @@ impl Panel {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            col_set: 0,
             sort: Sort::default(),
         };
         panel.reload();
@@ -782,6 +800,7 @@ fn parent_entry() -> Entry {
         modified: None,
         mode: 0,
         hidden: false,
+        extra: Default::default(),
     }
 }
 
@@ -804,6 +823,92 @@ fn mode_of(meta: &fs::Metadata) -> u32 {
 #[cfg(not(any(unix, windows)))]
 fn mode_of(_meta: &fs::Metadata) -> u32 {
     0
+}
+
+/// The column metadata of a local entry. Runs on the loader worker, with the
+/// `lstat` already in hand: only a symlink costs one more `readlink`.
+fn extra_of(path: &Path, meta: &fs::Metadata) -> Extra {
+    let link = meta
+        .file_type()
+        .is_symlink()
+        .then(|| fs::read_link(path).ok())
+        .flatten()
+        .map(|t| t.to_string_lossy().into());
+    Extra {
+        link,
+        owner: owner_of(meta),
+        attrs: attrs_of(meta),
+    }
+}
+
+#[cfg(unix)]
+fn owner_of(meta: &fs::Metadata) -> Option<std::sync::Arc<str>> {
+    use std::os::unix::fs::MetadataExt;
+    Some(owner_for(meta.uid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_meta: &fs::Metadata) -> Option<std::sync::Arc<str>> {
+    None
+}
+
+#[cfg(windows)]
+fn attrs_of(meta: &fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+#[cfg(not(windows))]
+fn attrs_of(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+/// The user name of `uid` (the number when it has none), looked up once per
+/// process: only loader workers call this, never the UI thread.
+#[cfg(unix)]
+fn owner_for(uid: u32) -> std::sync::Arc<str> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<str>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(n) = cache.lock().ok().and_then(|c| c.get(&uid).cloned()) {
+        return n;
+    }
+    let name: Arc<str> = user_name(uid).unwrap_or_else(|| uid.to_string()).into();
+    if let Ok(mut c) = cache.lock() {
+        c.insert(uid, Arc::clone(&name));
+    }
+    name
+}
+
+#[cfg(unix)]
+fn user_name(uid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 1024];
+    loop {
+        // SAFETY: `pwd` and `buf` outlive the call; `getpwuid_r` only writes
+        // inside them, and `pw_name` points into `buf` when `found` is set.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+        return Some(name.to_string_lossy().into_owned());
+    }
 }
 
 /// Hidden by the platform: a leading dot everywhere, plus the hidden attribute on Windows.
@@ -892,6 +997,7 @@ fn build_listing_with(
             modified: meta.modified().ok(),
             mode: mode_of(&meta),
             hidden,
+            extra: extra_of(&path, &meta),
         });
     }
 
@@ -1036,6 +1142,38 @@ mod tests {
         assert_eq!(p.cursor, 2);
         p.toggle_hidden();
         assert_eq!(p.current().unwrap().name, "vis");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_local_listing_carries_windows_attributes() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("ro.txt");
+        fs::write(&f, "x").unwrap();
+        let mut perm = fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&f, perm).unwrap();
+        let (entries, _) = read_listing(t.path(), true).unwrap();
+        let e = entries.iter().find(|e| e.name == "ro.txt").unwrap();
+        assert_ne!(e.extra.attrs & 0x1, 0, "read-only bit");
+        assert!(crate::classic::perm_text(e).starts_with('R'));
+        assert!(e.extra.owner.is_none());
+        let mut perm = fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(false);
+        fs::set_permissions(&f, perm).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_names_are_looked_up_once_per_id() {
+        use std::os::unix::fs::MetadataExt;
+        let me = fs::metadata(".").unwrap().uid();
+        let a = owner_for(me);
+        assert!(!a.is_empty());
+        let b = owner_for(me);
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "cached");
+        // an id without a user shows as the number
+        assert_eq!(&*owner_for(4_000_000_123), "4000000123");
     }
 
     #[cfg(unix)]
@@ -1804,6 +1942,7 @@ mod tests {
                 modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
                 mode: 0,
                 hidden: false,
+                extra: Default::default(),
             }
         }
 

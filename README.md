@@ -113,6 +113,7 @@ source /path/to/hdir/shell/hdir.fish
 | Alt+F7 / Alt+G | 파일 찾기 (이름·내용) | Ctrl+R / Alt+R | 이름 일괄 변경 |
 | `*` | 선택 반전 (파일만) | Ctrl+K / Alt+K | 파일 내용 비교 |
 | Ctrl+Y / Alt+Y | 폴더 비교·선택 복사 | Ctrl+Q / Alt+Q | 빠른 보기 (반대편 패널에 미리보기) |
+| Ctrl+L / Alt+L | 열 구성 전환 (활성 패널, `[columns]`) | | |
 
 즐겨찾기(F11): 첫 줄 "+ 현재 폴더 추가"에서 Enter로 지금 폴더를 추가하고, 목록에서 Enter로 활성 패널을 그 폴더로 옮기며, Delete/F8로 지웁니다. 목록은 설정 폴더의 `favorites.toml`에 저장되어 다시 실행해도 남습니다. 최근 경로(F12)는 이번 실행에서 방문한 로컬 폴더를 최근 순으로 보여 줍니다(중복은 하나로). 원격 폴더는 아직 두 목록에 넣지 않습니다.
 
@@ -168,6 +169,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 `icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal에서 현재 프로필의 글꼴(`settings.json`의 `font.face`, 없으면 `profiles.defaults`)이 Nerd Font일 때만 켭니다. 글꼴 이름에 "Nerd Font"가 들어 있거나 ` NF`·` NFM`·` NFP`로 끝나는 경우입니다. 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 봅니다. Windows Terminal 안에서 실행한 프로그램은 `WT_SESSION`을 그대로 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, macOS·Linux 터미널)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. CJK 코드 페이지의 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에는 아직 붙지 않습니다.
 
+`[columns]`는 클래식 화면 목록에 보일 열과 그 순서를 정합니다. `classic`은 기본 열 구성이고 `sets`는 Ctrl+L(Alt+L, F9 메뉴)로 넘겨 보는 추가 구성들입니다. 설정이 없으면 지금까지와 똑같은 `["name", "ext", "size", "date", "time"]`입니다. 열 이름은 `name`(이름, 항상 있어야 하며 빠지면 맨 앞에 넣고 경고), `ext`(확장자), `size`(크기, 폴더는 `[ SubDir ]`), `date`, `time`, `mtime`(날짜+시간), `perm`(권한: 유닛스는 `rwxr-xr-x`, setuid/setgid/sticky는 `s`/`t`; Windows 로컬 폴더는 읽기 전용·숨김·시스템·보관 속성 `RHSA`), `owner`(소유자 이름, 유닛스 로컬 폴더만), `link`(심볼릭 링크가 가리키는 경로)입니다. 모르는 이름이나 중복은 경고하고 무시하며, 빈 목록이면 경고하고 기본값을 씁니다. `sets`는 목록의 목록이라 첫 번째가 구성 2, 두 번째가 구성 3이고, 키를 누를 때마다 기본 → 2 → 3 → 기본으로 돕니다. 구성은 패널마다 따로이며 이번 실행에서만 유지되고(설정을 다시 읽어 구성이 줄면 기본으로 돌아감), 기본이 아니면 경로 옆에 `[열 2]`처럼 표시됩니다. `name`은 남는 폭을 모두 쓰고 나머지 열은 제 폭을 가지며, 목록이 좁아지면 `name`을 뺀 열이 오른쪽부터 사라집니다. 기본 구성은 예전과 같은 규칙으로 좁아집니다. 소유자·링크 대상·속성은 폴더를 읽는 작업 스레드가 모으므로 화면을 그릴 때 따로 파일을 읽지 않습니다. 원격 패널은 권한만 보여 주고 소유자·링크 대상은 비워 두며, 압축 파일 안은 권한만 있으면 보여 줍니다. 휴지통 보기와 개발 모드(Ctrl+T) 목록은 이 설정을 따르지 않습니다. 키는 `[keys.bind]`의 `cycle_columns`로 바꿀 수 있습니다.
+
 전체 예시입니다(이 블록은 테스트에서 경고 없이 읽히는지 검사합니다).
 
 <!-- example: config.toml -->
@@ -182,6 +185,11 @@ icons = "auto"
 [theme]
 classic = "my-blue"     # 아래 사용자 테마
 dev = "dark"
+
+# 클래식 화면의 열: name ext size date time mtime perm owner link
+[columns]
+classic = ["name", "ext", "size", "date", "time"]   # 기본값
+sets = [["name", "size", "mtime", "perm"], ["name", "ext", "size", "owner", "link"]]
 
 # 키: 프리셋을 고른 뒤 동작별로 덮어쓴다. 동작 이름은 snake_case.
 # 값은 키 하나 또는 목록, []는 그 동작을 끈다.

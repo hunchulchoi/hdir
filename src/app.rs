@@ -236,6 +236,7 @@ const MENU_RENAME: usize = 11;
 const MENU_COMPARE: usize = 12;
 const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
+const MENU_COLUMNS: usize = 15;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -1217,6 +1218,7 @@ impl App {
         items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
         items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
+        items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -2398,6 +2400,7 @@ impl App {
                     MENU_COMPARE => self.panel_action(Action::CompareFiles),
                     MENU_DIRCMP => self.panel_action(Action::CompareDirs),
                     MENU_QUICK => self.panel_action(Action::QuickView),
+                    MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     _ => {}
                 }
             }
@@ -3316,6 +3319,7 @@ impl App {
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
+            Action::CycleColumns => self.cycle_columns(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::InvertSelect => {
@@ -3580,6 +3584,39 @@ impl App {
     }
 
     /// Ctrl+Q: show / hide the preview in the other panel's place.
+    /// Ctrl+L: the active panel shows the next column set of `[columns]`
+    /// (default, then each of `sets`, then the default again).
+    fn cycle_columns(&mut self) {
+        if self.mode == Mode::Dev {
+            self.status = Some(
+                crate::i18n::t(
+                    "열 구성은 Classic 화면에서만 바뀜",
+                    "Column sets only apply to the Classic screen",
+                )
+                .into(),
+            );
+            return;
+        }
+        let sets = &self.settings.columns;
+        if sets.len() < 2 {
+            self.status = Some(
+                crate::i18n::t(
+                    "다른 열 구성이 없음 (설정 [columns] sets 참고)",
+                    "No other column set (see [columns] sets in the config)",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (total, next) = (sets.len(), sets.next(self.active_panel().col_set));
+        self.active_panel_mut().col_set = next;
+        self.status = Some(crate::tr!(
+            "열 구성 {}/{total}",
+            "Column set {}/{total}",
+            next + 1
+        ));
+    }
+
     fn toggle_quick_view(&mut self) {
         if self.mode == Mode::Dev {
             self.status = Some(
@@ -4916,6 +4953,13 @@ impl App {
             }
             (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 self.settings = *settings;
+                // a set the new config no longer has falls back to the default
+                let sets = self.settings.columns.len();
+                for p in &mut self.panels {
+                    if p.col_set >= sets {
+                        p.col_set = 0;
+                    }
+                }
                 self.apply_theme();
                 self.apply_lang();
                 self.icons_on = icons_on;
@@ -5784,6 +5828,10 @@ impl App {
                 }),
             now: crate::clock::local(now_secs),
             icons: self.icons_on,
+            columns: [
+                self.settings.columns.get(self.panels[0].col_set),
+                self.settings.columns.get(self.panels[1].col_set),
+            ],
         };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
@@ -6383,7 +6431,8 @@ mod tests {
                 "이름 일괄 변경 (Ctrl+R)",
                 "파일 내용 비교 (Ctrl+K)",
                 "폴더 비교 (Ctrl+Y)",
-                "빠른 보기 (Ctrl+Q)"
+                "빠른 보기 (Ctrl+Q)",
+                "열 구성 전환 (Ctrl+L)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -8085,6 +8134,115 @@ mod tests {
         }
     }
 
+    // ---- HDIR-154: custom columns ----
+
+    mod columns_view {
+        use super::*;
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        const SETS: &str = "[columns]\nsets = [[\"name\", \"size\", \"mtime\", \"perm\"], [\"name\", \"ext\", \"size\"]]\n";
+
+        fn cycle(app: &mut App) {
+            press_mods(app, KeyCode::Char('l'), CTRL);
+        }
+
+        fn sets(i: usize, j: usize, app: &App) -> bool {
+            app.panels[0].col_set == i && app.panels[1].col_set == j
+        }
+
+        #[test]
+        fn the_key_cycles_default_two_three_default_for_the_active_panel_only() {
+            let (_t, mut app) = configured(SETS, Some("truecolor"));
+            assert!(sets(0, 0, &app));
+            cycle(&mut app);
+            assert!(sets(1, 0, &app));
+            cycle(&mut app);
+            assert!(sets(2, 0, &app));
+            cycle(&mut app);
+            assert!(sets(0, 0, &app));
+            // per panel: Tab moves the key to the other one
+            cycle(&mut app);
+            press(&mut app, KeyCode::Tab);
+            cycle(&mut app);
+            cycle(&mut app);
+            assert!(sets(1, 2, &app));
+            // Alt+L does the same
+            press_mods(&mut app, KeyCode::Char('l'), KeyModifiers::ALT);
+            assert!(sets(1, 0, &app));
+        }
+
+        #[test]
+        fn the_title_shows_the_set_and_the_rows_follow_it() {
+            let (_t, mut app) = configured(SETS, Some("truecolor"));
+            let before = draw_text(&mut app, 100, 14);
+            assert!(!before.contains("[열"), "{before}");
+            cycle(&mut app);
+            let after = draw_text(&mut app, 100, 14);
+            assert!(after.contains("[열 2]"), "{after}");
+            assert!(after.contains("rw"), "perm cells: {after}");
+            assert_eq!(after.matches("[열").count(), 1, "only the cycled panel");
+            cycle(&mut app);
+            assert!(draw_text(&mut app, 100, 14).contains("[열 3]"));
+            cycle(&mut app);
+            app.status = None;
+            assert_eq!(draw_text(&mut app, 100, 14), before);
+        }
+
+        #[test]
+        fn without_extra_sets_the_key_says_so_and_changes_nothing() {
+            let (_t, mut app) = fixture();
+            cycle(&mut app);
+            assert!(sets(0, 0, &app));
+            let s = app.status.clone().unwrap();
+            assert!(s.contains("sets"), "{s}");
+        }
+
+        #[test]
+        fn dev_mode_ignores_the_key_with_a_message() {
+            let (_t, mut app) = configured(SETS, Some("truecolor"));
+            press_mods(&mut app, KeyCode::Char('t'), CTRL);
+            assert_eq!(app.mode, Mode::Dev);
+            app.status = None;
+            cycle(&mut app);
+            assert!(sets(0, 0, &app));
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn a_reload_that_drops_sets_puts_the_panels_back_on_the_default() {
+            let cfg = config_with(SETS);
+            let (_t, mut app) = fixture();
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            cycle(&mut app);
+            cycle(&mut app);
+            assert!(sets(2, 0, &app));
+            fs::write(cfg.path().join("config.toml"), "").unwrap();
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(sets(0, 0, &app));
+        }
+
+        #[test]
+        fn help_and_the_menu_list_the_key() {
+            let (_t, mut app) = configured(SETS, Some("truecolor"));
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("열 구성") && help.contains("Ctrl+L"),
+                "{help}"
+            );
+            app.screen = None;
+            app.open_main_menu();
+            let items = menu_items(&app);
+            assert!(items[MENU_COLUMNS].contains("Ctrl+L"), "{items:?}");
+            for _ in 0..MENU_COLUMNS {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(sets(1, 0, &app));
+        }
+    }
+
     // ---- HDIR-148: find files ----
 
     mod find_files {
@@ -8976,7 +9134,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_QUICK + 1);
+            assert_eq!(items.len(), MENU_COLUMNS + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -9281,7 +9439,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_QUICK + 1);
+            assert_eq!(menu_items(&app).len(), MENU_COLUMNS + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -9422,7 +9580,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_QUICK + 1);
+            assert_eq!(menu_items(&app).len(), MENU_COLUMNS + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);

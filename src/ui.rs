@@ -10,6 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::assoc::AssocTable;
+use crate::classic::Columns;
 use crate::config::Mode;
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
@@ -62,6 +63,8 @@ pub struct View<'a> {
     pub now: Option<crate::clock::LocalTime>,
     /// Show file-type icons before the names (`icons = "nerd"`).
     pub icons: bool,
+    /// The Classic column set each panel shows.
+    pub columns: [&'a Columns; 2],
 }
 
 /// F-key bar slots: the action each slot stands for and its label.
@@ -279,6 +282,14 @@ fn title_for(panel: &Panel, width: usize) -> String {
     tail_width(&s, width)
 }
 
+/// ` [열 2]` after the Classic title of a panel on a non-default column set.
+fn columns_marker(panel: &Panel) -> String {
+    match panel.col_set {
+        0 => String::new(),
+        n => format!(" [{} {}]", crate::i18n::t("열", "cols"), n + 1),
+    }
+}
+
 fn is_dirlike(e: &Entry) -> bool {
     matches!(
         e.kind,
@@ -363,7 +374,7 @@ fn draw_panel(
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = panel_lines(panel, active, assoc, theme, inner, false, icons);
+    let lines = panel_lines(panel, active, assoc, theme, inner, None, icons);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -375,7 +386,7 @@ fn panel_lines(
     assoc: &AssocTable,
     theme: &Theme,
     area: Rect,
-    classic: bool,
+    classic: Option<&Columns>,
     icons: bool,
 ) -> Vec<Line<'static>> {
     let w = area.width as usize;
@@ -395,16 +406,17 @@ fn panel_lines(
             let sel = panel.selected.contains(&e.os_name);
             let has_rule = e.kind == EntryKind::File && assoc.find(&e.os_name).is_some();
             let mut style = entry_style(e, sel, has_rule, theme);
-            if classic && sel {
+            if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
             }
             if active && i == panel.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
-            let text = if classic {
-                crate::classic::row_local(e, w, icons)
-            } else {
-                row_text(e, sel, w, icons)
+            let text = match classic {
+                Some(cols) => crate::classic::row_cols(e, w, icons, cols, |t| {
+                    crate::clock::local(crate::clock::unix_secs(t))
+                }),
+                None => row_text(e, sel, w, icons),
             };
             Line::from(Span::styled(text, style))
         })
@@ -1169,7 +1181,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
                 }
             }
             Some(_) => crate::i18n::t("휴지통", "Trash").to_string(),
-            None => title_for(view.panels[i], room),
+            None => {
+                let marker = columns_marker(view.panels[i]);
+                let title = title_for(view.panels[i], room.saturating_sub(marker.width()));
+                format!("{title}{marker}")
+            }
         };
         let mut style = path_style;
         if i == view.active {
@@ -1211,7 +1227,15 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             None => {
                 let p = view.panels[i];
                 (
-                    panel_lines(p, active, view.assoc, pt, list, true, view.icons),
+                    panel_lines(
+                        p,
+                        active,
+                        view.assoc,
+                        pt,
+                        list,
+                        Some(view.columns[i]),
+                        view.icons,
+                    ),
                     p.entries.len(),
                     p.cursor,
                     p.scroll,
@@ -1396,8 +1420,25 @@ mod tests {
         w: u16,
         h: u16,
     ) -> Buffer {
+        let d = Columns::default_set();
+        render_cols(mode, icons, [&d, &d], a, b, active, status, w, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cols(
+        mode: Mode,
+        icons: bool,
+        columns: [&Columns; 2],
+        a: &Panel,
+        b: &Panel,
+        active: usize,
+        status: Option<&str>,
+        w: u16,
+        h: u16,
+    ) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns,
             panels: [a, b],
             active,
             status,
@@ -1432,6 +1473,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -1612,6 +1654,7 @@ mod tests {
             modified: None,
             mode: 0,
             hidden: false,
+            extra: Default::default(),
         }];
         for (n, kind, size) in names {
             entries.push(Entry {
@@ -1622,6 +1665,7 @@ mod tests {
                 modified: None,
                 mode: 0o644,
                 hidden: false,
+                extra: Default::default(),
             });
         }
         Panel {
@@ -1640,6 +1684,7 @@ mod tests {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            col_set: 0,
             sort: Default::default(),
         }
     }
@@ -1877,6 +1922,7 @@ mod tests {
             draw(
                 f,
                 &View {
+                    columns: [&Columns::default_set(), &Columns::default_set()],
                     panels: [&pa, &pb],
                     active: 0,
                     status: None,
@@ -1931,6 +1977,7 @@ mod tests {
     fn render_two_themes(a: &Panel, b: &Panel, active: usize, ta: &Theme, tb: &Theme) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active,
             status: None,
@@ -1992,6 +2039,7 @@ mod tests {
     fn render_assoc(a: &Panel, b: &Panel, theme: &Theme, assoc: &AssocTable) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active: 0,
             status: None,
@@ -2261,6 +2309,7 @@ mod tests {
         let fkeys = crate::i18n::with_lang(crate::i18n::Lang::En, || fkey_bar(&km, Context::Panel));
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2412,6 +2461,7 @@ mod tests {
         let (a, b) = (Panel::new(dir.path()), Panel::new(dir.path()));
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&a, &b],
             active,
             status: None,
@@ -2555,6 +2605,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2589,6 +2640,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             quick,
             panels: [&pa, &pb],
             active,
@@ -2798,6 +2850,7 @@ mod tests {
             modified: None,
             mode,
             hidden: false,
+            extra: Default::default(),
         };
         assert_eq!(
             kind_text(&e("a.ZIP", EntryKind::File, 0o644), &t),
@@ -2822,6 +2875,7 @@ mod tests {
     fn render_classic_now(a: &Panel, b: &Panel, w: u16, h: u16) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active: 0,
             status: None,
@@ -2876,6 +2930,73 @@ mod tests {
             "{info}"
         );
         assert!(info.contains("압축파일"), "{info}");
+    }
+
+    #[test]
+    fn a_custom_column_set_snapshot_and_the_default_stays_as_it_was() {
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("문서", EntryKind::Dir, 0),
+                ("이력서.HWP", EntryKind::File, 45_056),
+                ("a \"b\" 'c'.sh", EntryKind::File, 83),
+            ],
+        );
+        pa.entries[3].mode = 0o755;
+        let pb = fixed_panel("/tmp/b", &[]);
+        let custom = Columns::new(vec![
+            crate::classic::Column::Name,
+            crate::classic::Column::Size,
+            crate::classic::Column::Perm,
+        ]);
+        let d = Columns::default_set();
+        let buf = render_cols(
+            Mode::Classic,
+            false,
+            [&custom, &d],
+            &pa,
+            &pb,
+            0,
+            None,
+            80,
+            12,
+        );
+        let got: Vec<String> = (3..7).map(|y| cells(&buf, y, 0, 40)).collect();
+        assert_eq!(
+            got,
+            [
+                "..                  [ UpDir ]          ▲",
+                "문서               [ SubDir ] rw-r--r-- ",
+                "이력서.HWP              44.0K rw-r--r-- ",
+                "a \"b\" 'c'.sh              83B rwxr-xr-x ",
+            ]
+        );
+        // the other panel keeps its own (default) layout
+        let right = cells(&buf, 3, 40, 79);
+        assert_eq!(right, "..            [ UpDir ]                ");
+        // the same panels with the default set are the unchanged layout
+        let buf = render_cols(Mode::Classic, false, [&d, &d], &pa, &pb, 0, None, 80, 12);
+        assert_eq!(
+            cells(&buf, 4, 0, 40),
+            "문서         [ SubDir ]                 "
+        );
+    }
+
+    #[test]
+    fn the_title_marks_a_non_default_column_set_in_classic_only() {
+        let (a, b) = setup();
+        let (mut pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let d = Columns::default_set();
+        let title = |pa: &Panel, mode| {
+            let buf = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                render_cols(mode, false, [&d, &d], pa, &pb, 0, None, 100, 24)
+            });
+            (0..24).map(|y| row(&buf, y)).collect::<String>()
+        };
+        assert!(!title(&pa, Mode::Classic).contains("cols"));
+        pa.col_set = 2;
+        assert!(title(&pa, Mode::Classic).contains("[cols 3]"));
+        assert!(!title(&pa, Mode::Dev).contains("[cols"));
     }
 
     #[test]
@@ -3028,6 +3149,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             quick: false,
             preview: Some(pv),
             panels: [&pa, &pb],

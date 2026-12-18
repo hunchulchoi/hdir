@@ -383,6 +383,7 @@ pub fn list_entries(index: &Index, inner: &[String], show_hidden: bool) -> Optio
         modified: None,
         mode: 0,
         hidden: false,
+        extra: Default::default(),
     }];
     for (name, n) in children {
         let hidden = name.starts_with('.');
@@ -403,6 +404,7 @@ pub fn list_entries(index: &Index, inner: &[String], show_hidden: bool) -> Optio
             modified: n.mtime,
             mode: n.mode,
             hidden,
+            extra: Default::default(),
         });
     }
     sort_entries(&mut rows, Sort::default());

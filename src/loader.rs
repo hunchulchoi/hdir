@@ -288,6 +288,31 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_collects_perm_link_and_owner_for_the_columns() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("한글 \"q\" 'a'.sh");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        symlink("대상 파일/x y", t.path().join("link")).unwrap();
+        let loader = Loader::default();
+        loader.request(0, 1, t.path().to_path_buf(), false);
+        let got = wait_for(&loader, 1);
+        let (entries, _) = got[0].result.as_ref().unwrap();
+        let by = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        let file = by("한글 \"q\" 'a'.sh");
+        assert_eq!(crate::classic::perm_text(file), "rwxr-x---");
+        assert_eq!(file.extra.link, None);
+        let owner = file.extra.owner.as_deref().expect("owner of a local file");
+        assert!(!owner.is_empty());
+        let l = by("link");
+        assert_eq!(l.extra.link.as_deref(), Some("대상 파일/x y"));
+        assert!(l.extra.owner.is_some());
+        assert_eq!(by("..").extra, crate::panel::Extra::default());
+    }
+
     #[test]
     fn result_arrives_for_tempdir() {
         let t = tempfile::tempdir().unwrap();

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::assoc::{AssocRule, AssocTable};
+use crate::classic::{Column, Columns};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, IconMode};
 use crate::keymap::{self, Keymap, KeysConfig};
@@ -77,6 +78,9 @@ pub struct Config {
     pub lang: Option<String>,
     /// `auto` (default), `nerd` or `none`; see [`crate::icons`].
     pub icons: Option<String>,
+    /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
+    /// there never costs the rest of the config.
+    pub columns: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -151,6 +155,148 @@ pub fn load_config(dir: Option<&Path>) -> (Config, Vec<String>) {
     }
 }
 
+/// The Classic column sets of a session: index 0 is the one `[columns]
+/// classic` names (today's layout by default), the rest are `sets` in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnSets {
+    sets: Vec<Columns>,
+}
+
+impl Default for ColumnSets {
+    fn default() -> Self {
+        ColumnSets {
+            sets: vec![Columns::default_set()],
+        }
+    }
+}
+
+impl ColumnSets {
+    pub fn len(&self) -> usize {
+        self.sets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Set `i`; the default for an index that is out of range (a reload may
+    /// have removed sets).
+    pub fn get(&self, i: usize) -> &Columns {
+        self.sets.get(i).unwrap_or(&self.sets[0])
+    }
+
+    /// The set after `i`, wrapping to the default.
+    pub fn next(&self, i: usize) -> usize {
+        if i + 1 < self.sets.len() { i + 1 } else { 0 }
+    }
+}
+
+/// One column list of `[columns]`: unknown and repeated names are dropped
+/// and a missing `name` is put in front, each with a warning. `None` when
+/// nothing usable is left. `what` names the list in warnings.
+fn parse_column_list(
+    what: &str,
+    names: &[toml::Value],
+    warnings: &mut Vec<String>,
+) -> Option<Columns> {
+    let mut list: Vec<Column> = Vec::new();
+    for v in names {
+        let Some(text) = v.as_str() else {
+            warnings.push(crate::tr!(
+                "config: [columns] {what}: 문자열이 아닌 값은 무시",
+                "config: [columns] {what}: ignoring a value that is not a string"
+            ));
+            continue;
+        };
+        match Column::parse(text) {
+            None => warnings.push(crate::tr!(
+                "config: [columns] {what}: 알 수 없는 열 '{text}' 무시",
+                "config: [columns] {what}: ignoring unknown column '{text}'"
+            )),
+            Some(c) if list.contains(&c) => warnings.push(crate::tr!(
+                "config: [columns] {what}: 열 '{text}' 중복, 무시",
+                "config: [columns] {what}: ignoring repeated column '{text}'"
+            )),
+            Some(c) => list.push(c),
+        }
+    }
+    if list.is_empty() {
+        warnings.push(crate::tr!(
+            "config: [columns] {what}: 쓸 수 있는 열이 없어 건너뜀",
+            "config: [columns] {what}: no usable column, skipped"
+        ));
+        return None;
+    }
+    if !list.contains(&Column::Name) {
+        warnings.push(crate::tr!(
+            "config: [columns] {what}: name 열이 없어 맨 앞에 추가",
+            "config: [columns] {what}: no name column, added in front"
+        ));
+        list.insert(0, Column::Name);
+    }
+    Some(Columns::new(list))
+}
+
+/// Read `[columns]`: `classic = [..]` is the default set and `sets = [[..],
+/// ..]` the extra ones the column key cycles through. Anything unusable
+/// is skipped with a warning.
+pub fn resolve_columns(v: Option<&toml::Value>) -> (ColumnSets, Vec<String>) {
+    let mut out = ColumnSets::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: columns는 [columns] 표여야 함, 무시",
+            "config: columns must be a [columns] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        match key.as_str() {
+            "classic" => match val.as_array() {
+                Some(a) => {
+                    if let Some(c) = parse_column_list("classic", a, &mut warnings) {
+                        out.sets[0] = c;
+                    }
+                }
+                None => warnings.push(crate::tr!(
+                    "config: [columns] classic은 문자열 목록이어야 함, 무시",
+                    "config: [columns] classic must be a list of names, ignored"
+                )),
+            },
+            "sets" => match val.as_array() {
+                Some(list) => {
+                    for (i, item) in list.iter().enumerate() {
+                        let what = format!("sets[{}]", i + 1);
+                        match item.as_array() {
+                            Some(a) => {
+                                if let Some(c) = parse_column_list(&what, a, &mut warnings) {
+                                    out.sets.push(c);
+                                }
+                            }
+                            None => warnings.push(crate::tr!(
+                                "config: [columns] {what}은 문자열 목록이어야 함, 무시",
+                                "config: [columns] {what} must be a list of names, ignored"
+                            )),
+                        }
+                    }
+                }
+                None => warnings.push(crate::tr!(
+                    "config: [columns] sets는 목록의 목록이어야 함, 무시",
+                    "config: [columns] sets must be a list of lists, ignored"
+                )),
+            },
+            other => warnings.push(crate::tr!(
+                "config: [columns]의 알 수 없는 키 '{other}' 무시",
+                "config: ignoring unknown [columns] key '{other}'"
+            )),
+        }
+    }
+    (out, warnings)
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -164,7 +310,9 @@ pub struct Settings {
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
     pub icons: IconMode,
-    /// config, keymap, theme and assoc warnings, in that order.
+    /// The Classic column sets (`[columns]`).
+    pub columns: ColumnSets,
+    /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
 
@@ -212,6 +360,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (assoc, w) = AssocTable::from_rules(config.assoc.clone());
     warnings.extend(w);
+    let (columns, w) = resolve_columns(config.columns.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -221,6 +371,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         assoc,
         lang,
         icons,
+        columns,
         warnings,
     }
 }
@@ -834,5 +985,110 @@ cmd = "x {}"
                 "Config warning: a (+2 more)"
             );
         });
+    }
+
+    // ---- HDIR-154: [columns] ----
+
+    fn columns_of(text: &str) -> (ColumnSets, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(tmp.path(), text);
+        let s = load_settings(Some(tmp.path()));
+        (s.columns, s.warnings)
+    }
+
+    fn keys(c: &Columns) -> Vec<&'static str> {
+        c.list().iter().map(|c| c.key()).collect()
+    }
+
+    #[test]
+    fn without_a_columns_table_there_is_only_todays_layout() {
+        let (c, w) = columns_of("");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.len(), 1);
+        assert!(c.get(0).is_default());
+        assert!(load_settings(None).columns.get(0).is_default());
+        // an out-of-range set falls back to the default
+        assert!(c.get(5).is_default());
+        // with one set the key has nowhere to go
+        assert_eq!(c.next(0), 0);
+    }
+
+    #[test]
+    fn columns_classic_sets_the_order_and_names_are_case_insensitive() {
+        let (c, w) = columns_of("[columns]\nclassic = [\"size\", \"Name\", \"mtime\"]\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(keys(c.get(0)), ["size", "name", "mtime"]);
+        assert!(!c.get(0).is_default());
+        // spelling the default out is the default
+        let (c, w) =
+            columns_of("[columns]\nclassic = [\"name\", \"ext\", \"size\", \"date\", \"time\"]\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.get(0).is_default());
+    }
+
+    #[test]
+    fn unknown_duplicate_and_missing_names_warn() {
+        let (c, w) = columns_of("[columns]\nclassic = [\"size\", \"bogus\", \"size\", \"perm\"]\n");
+        // name is added in front; the unknown and the repeated one are dropped
+        assert_eq!(keys(c.get(0)), ["name", "size", "perm"]);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w.iter().any(|m| m.contains("bogus")), "{w:?}");
+        assert!(w.iter().any(|m| m.contains("name")), "{w:?}");
+        assert!(w.iter().any(|m| m.contains("size")), "{w:?}");
+    }
+
+    #[test]
+    fn an_empty_or_all_unknown_list_falls_back_to_the_default_with_a_warning() {
+        for text in [
+            "[columns]\nclassic = []\n",
+            "[columns]\nclassic = [\"bogus\"]\n",
+        ] {
+            let (c, w) = columns_of(text);
+            assert!(c.get(0).is_default(), "{text}");
+            assert!(!w.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn extra_sets_follow_the_default_in_order_and_cycle_back() {
+        let (c, w) = columns_of(
+            "[columns]\nsets = [[\"name\", \"size\", \"mtime\", \"perm\"], [\"name\", \"ext\", \"size\"]]\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.len(), 3);
+        assert!(c.get(0).is_default());
+        assert_eq!(keys(c.get(1)), ["name", "size", "mtime", "perm"]);
+        assert_eq!(keys(c.get(2)), ["name", "ext", "size"]);
+        assert_eq!((c.next(0), c.next(1), c.next(2)), (1, 2, 0));
+        assert_eq!(c.next(9), 0);
+    }
+
+    #[test]
+    fn a_bad_set_is_skipped_with_a_warning_and_the_rest_stay() {
+        let (c, w) = columns_of(
+            "[columns]\nsets = [[], [\"size\", \"nope\"], \"name\", [\"name\", \"link\"]]\n",
+        );
+        assert_eq!(c.len(), 3, "{w:?}");
+        assert_eq!(keys(c.get(1)), ["name", "size"]);
+        assert_eq!(keys(c.get(2)), ["name", "link"]);
+        assert!(w.len() >= 4, "{w:?}");
+    }
+
+    #[test]
+    fn wrong_types_in_columns_warn_without_losing_the_rest_of_the_config() {
+        for text in [
+            "[columns]\nclassic = \"name\"\n",
+            "[columns]\nclassic = [1, 2]\n",
+            "[columns]\nsets = 3\n",
+            "[columns]\nclasic = [\"name\"]\n",
+            "columns = 3\n",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_cfg(tmp.path(), &format!("icons = \"nerd\"\n{text}"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.icons, IconMode::Nerd, "{text}: config survived");
+            assert!(s.columns.get(0).is_default(), "{text}");
+            assert!(!s.warnings.is_empty(), "{text}");
+        }
     }
 }

@@ -908,6 +908,7 @@ impl RemoteEntry {
             modified: self.mtime,
             mode: self.mode,
             hidden: os_bytes(&self.name).first() == Some(&b'.'),
+            extra: Default::default(),
         }
     }
 }
@@ -1249,6 +1250,33 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     #[test]
     fn linux_list_cmd_real_find() {
         check_real_listing(&RemoteOs::Linux);
+    }
+
+    #[test]
+    fn remote_rows_show_perm_from_the_listing_and_blank_owner_and_link() {
+        use crate::classic::{Column, Columns, row_cols};
+        let r = RemoteEntry {
+            name: OsString::from("링크 \"x\".txt"),
+            kind: RemoteKind::Symlink,
+            size: 7,
+            mtime: None,
+            mode: 0o755,
+            target_is_dir: false,
+        };
+        let e = r.to_entry();
+        assert_eq!(e.extra, crate::panel::Extra::default());
+        let cols = Columns::new(vec![
+            Column::Name,
+            Column::Perm,
+            Column::Owner,
+            Column::Link,
+        ]);
+        let row = row_cols(&e, 60, false, &cols, |_| None);
+        assert!(row.contains("rwxr-xr-x"), "{row:?}");
+        assert!(
+            row[row.find("rwxr-xr-x").unwrap() + 9..].trim().is_empty(),
+            "{row:?}"
+        );
     }
 
     #[test]
