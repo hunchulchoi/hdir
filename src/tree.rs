@@ -483,11 +483,20 @@ pub fn render(
                     RowKind::Folder { .. } => base.fg(theme.dir),
                     RowKind::Loading => base.fg(theme.hidden),
                     RowKind::Error(_) => base.fg(theme.error),
-                    RowKind::Heading(_) => base.fg(theme.title),
+                    RowKind::Heading(_) => base
+                        .fg(theme.title)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
                     RowKind::Place => base.fg(theme.dir),
                 }
             };
-            Line::styled(crate::ui::fit_width(&row_text(r), w), style)
+            // a place keeps the end of its path, which tells them apart
+            let text = match r.kind {
+                RowKind::Place => {
+                    format!("  {}", crate::ui::tail_width(&r.name, w.saturating_sub(2)))
+                }
+                _ => row_text(r),
+            };
+            Line::styled(crate::ui::fit_width(&text, w), style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -867,5 +876,58 @@ mod tests {
         assert_eq!(rows[3].path, Path::new("/"));
         t.set_places(&[], &[]);
         assert_eq!(t.rows()[0].path, Path::new("/"), "no places, no headings");
+    }
+
+    #[test]
+    fn places_snapshot_styles_scroll_and_long_paths() {
+        use ratatui::style::Modifier;
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = tree();
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            t.set_places(
+                &[PathBuf::from("/home/me")],
+                &[PathBuf::from("/srv/projects/very-long-name/the-end")],
+            )
+        });
+        let b = draw(&mut t, 30, 14);
+        assert_eq!(
+            text_rows(&b)[1..6],
+            [
+                "│★ Favorites (F11)           │",
+                "│  /home/me                  │",
+                "│Recent (F12)                │",
+                "│  …ts/very-long-name/the-end│",
+                "│                            │",
+            ]
+        );
+        assert!(b[(1, 1)].modifier.contains(Modifier::BOLD), "a heading");
+        assert_eq!(b[(1, 1)].fg, theme.title);
+        assert_eq!(b[(3, 2)].fg, theme.dir, "a place");
+        // narrow: the end of a long path is what is kept
+        let b = draw(&mut t, 20, 14);
+        assert_eq!(text_rows(&b)[4], "│  …ng-name/the-end│");
+        // short: the cursor's row is in view, and moving up brings the places
+        let b = draw(&mut t, 30, 5);
+        assert!(
+            text_rows(&b).iter().any(|r| r.contains("-me")),
+            "{:?}",
+            text_rows(&b)
+        );
+        t.home();
+        t.move_by(-2);
+        let b = draw(&mut t, 30, 5);
+        assert!(text_rows(&b).iter().any(|r| r.contains("/home/me")));
+        // a listing that arrives while on a place leaves the cursor there
+        t.expand();
+        t.loaded(Path::new("/usr"), sorted(vec![sub("/usr", "lib")]));
+        assert_eq!(t.shown(), Path::new("/home/me"));
+        // PageDown from a place goes into the tree; End to the last folder
+        t.move_by(3);
+        assert!(matches!(
+            t.rows()[t.cursor_index(&t.rows())].kind,
+            RowKind::Folder { .. }
+        ));
+        t.end();
+        assert_eq!(t.shown(), Path::new("/usr"));
     }
 }

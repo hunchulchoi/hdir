@@ -1210,7 +1210,15 @@ impl App {
         self.tree_queue.clear();
         let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
         self.track_history();
-        let recent: Vec<PathBuf> = self.history.paths().into_iter().take(TREE_RECENT).collect();
+        // the folder it opens on is already highlighted in the tree
+        let here = self.active_panel().cwd.clone();
+        let recent: Vec<PathBuf> = self
+            .history
+            .paths()
+            .into_iter()
+            .filter(|p| *p != here)
+            .take(TREE_RECENT)
+            .collect();
         tree.set_places(&self.favorites, &recent);
         let wanted = tree.wanted();
         self.tree = Some(tree);
@@ -6340,6 +6348,10 @@ mod tests {
             .collect();
         assert_eq!(places.first(), Some(&bdir), "{places:?}");
         assert!(places.contains(&root.join("adir")), "{places:?}");
+        assert!(
+            !places.contains(&root),
+            "not the folder it opened on: {places:?}"
+        );
         // Home, then up past the recent folders to the favorite; Enter
         press(&mut app, KeyCode::Home);
         for _ in 0..places.len() {
