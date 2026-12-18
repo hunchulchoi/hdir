@@ -113,6 +113,19 @@ pub const MAX_NAME_BYTES: usize = 4096;
 pub const MAX_PARTS: usize = 256;
 /// Most tree items (folders and files) kept from one archive.
 pub const MAX_NODES: usize = 1_000_000;
+/// Most bytes of entry names kept from one archive.
+pub const MAX_NAME_BUDGET: usize = 64 << 20;
+
+/// What cut a listing short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// More entries than [`MAX_ENTRIES`].
+    Entries,
+    /// More tree items than [`MAX_NODES`].
+    Nodes,
+    /// More name bytes than [`MAX_NAME_BUDGET`].
+    Names,
+}
 
 fn is_drive(part: &str) -> bool {
     let mut c = part.chars();
@@ -179,6 +192,10 @@ pub struct Index {
     pub unsafe_skipped: usize,
     /// More than the cap: the rest was not read.
     pub truncated: bool,
+    /// Which limit did it.
+    pub cut: Option<Cut>,
+    max_names: usize,
+    name_bytes: usize,
 }
 
 impl Index {
@@ -192,11 +209,22 @@ impl Index {
 
     /// [`Index::with_cap`] with a limit on tree items too.
     pub fn with_caps(windows: bool, cap: usize, nodes: usize) -> Index {
+        Self::with_limits(windows, cap, nodes, MAX_NAME_BUDGET)
+    }
+
+    /// Items in the tree.
+    pub fn node_count(&self) -> usize {
+        self.nodes
+    }
+
+    /// [`Index::with_caps`] with a budget of name bytes too.
+    pub fn with_limits(windows: bool, cap: usize, nodes: usize, names: usize) -> Index {
         Index {
             dirs: vec![BTreeMap::new()],
             windows,
             cap,
             max_nodes: nodes,
+            max_names: names,
             ..Index::default()
         }
     }
@@ -205,6 +233,7 @@ impl Index {
     fn room(&mut self) -> bool {
         if self.nodes >= self.max_nodes {
             self.truncated = true;
+            self.cut = Some(Cut::Nodes);
             return false;
         }
         self.nodes += 1;
@@ -222,6 +251,13 @@ impl Index {
     pub fn add(&mut self, ordinal: usize, raw: &RawEntry) -> bool {
         if self.seen >= self.cap {
             self.truncated = true;
+            self.cut = Some(Cut::Entries);
+            return false;
+        }
+        self.name_bytes = self.name_bytes.saturating_add(raw.name.len());
+        if self.name_bytes > self.max_names {
+            self.truncated = true;
+            self.cut = Some(Cut::Names);
             return false;
         }
         self.seen += 1;
@@ -304,6 +340,36 @@ impl Index {
     pub fn node(&self, inner: &[String], name: &str) -> Option<&Node> {
         self.children(inner)?.get(name)
     }
+}
+
+/// Why a listing is not whole (or what was left out of it), for the status
+/// line; `None` when nothing was.
+pub fn cut_notice(index: &Index) -> Option<String> {
+    let mut notes = Vec::new();
+    if index.unsafe_skipped > 0 {
+        notes.push(crate::tr!(
+            "안전하지 않은 경로의 항목 {}개는 표시하지 않음",
+            "{} entries with unsafe paths are not shown",
+            index.unsafe_skipped
+        ));
+    }
+    match index.cut {
+        Some(Cut::Entries) => notes.push(crate::tr!(
+            "항목이 너무 많아 {}개까지만 표시함",
+            "Too many entries: only the first {} are shown",
+            MAX_ENTRIES
+        )),
+        Some(Cut::Nodes) => notes.push(crate::tr!(
+            "폴더와 파일이 너무 많아 일부만 표시함",
+            "Too many folders and files: only part of them is shown"
+        )),
+        Some(Cut::Names) => notes.push(crate::tr!(
+            "이름이 차지하는 크기가 너무 커서 일부만 표시함",
+            "The names take too much room: only part of the entries is shown"
+        )),
+        None => {}
+    }
+    (!notes.is_empty()).then(|| notes.join(" · "))
 }
 
 /// The panel rows of folder `inner` (with `..` first, in name order).
@@ -756,17 +822,13 @@ mod tests {
     fn many_deep_entries_stay_linear() {
         // 2000 entries 250 deep, each under its own root: a key per prefix
         // would take ~2000 * 250 * 250 bytes; this must stay small and quick
-        let t = std::time::Instant::now();
         let mut i = Index::new(false);
         for n in 0..2000 {
             let name = format!("r{n}/") + &"a/".repeat(249) + "f";
             assert!(i.add(n, &file(&name, 1)));
         }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            t.elapsed()
-        );
+        // one item per part (no wall-clock check: machines differ)
+        assert_eq!(i.node_count(), 2000 * 251);
         assert_eq!(i.seen, 2000);
         let inner: Vec<String> = std::iter::once("r7".to_string())
             .chain(std::iter::repeat_n("a".to_string(), 249))
@@ -807,6 +869,47 @@ mod tests {
         let p = plan_extract(&i, &[], &["a".into()], false);
         assert_eq!(p.items.len(), 251);
         assert_eq!(p.files, 1);
+    }
+
+    #[test]
+    fn the_name_budget_cuts_the_list() {
+        let mut i = Index::with_limits(false, 1000, 1000, 30);
+        assert!(i.add(0, &file(&"a".repeat(20), 1)));
+        assert!(!i.add(1, &file(&"b".repeat(20), 1)));
+        assert!(i.truncated);
+        assert_eq!(i.cut, Some(Cut::Names));
+        assert_eq!(names(&i, &[]), vec!["..", &"a".repeat(20)]);
+    }
+
+    #[test]
+    fn the_notice_says_what_cut_the_list() {
+        let mut i = Index::with_caps(false, 1, 1000);
+        i.add(0, &file("a", 1));
+        i.add(1, &file("b", 1));
+        assert_eq!(i.cut, Some(Cut::Entries));
+        let n = cut_notice(&i).unwrap();
+        assert!(n.contains(&MAX_ENTRIES.to_string()), "{n}");
+        let mut i = Index::with_caps(false, 1000, 2);
+        i.add(0, &file("a/b/c", 1));
+        assert_eq!(i.cut, Some(Cut::Nodes));
+        let n = cut_notice(&i).unwrap();
+        assert!(!n.contains(&MAX_ENTRIES.to_string()), "{n}");
+        let mut i = Index::with_limits(false, 1000, 1000, 3);
+        i.add(0, &file("abcd", 1));
+        assert!(cut_notice(&i).unwrap().contains("이름"));
+        let mut i = Index::new(false);
+        i.add(0, &file("/abs", 1));
+        assert!(cut_notice(&i).unwrap().contains('1'));
+        assert_eq!(cut_notice(&Index::new(false)), None);
+    }
+
+    #[test]
+    fn deep_entries_cost_one_item_per_part() {
+        let mut i = Index::new(false);
+        for n in 0..50 {
+            i.add(n, &file(&(format!("r{n}/") + &"a/".repeat(249) + "f"), 1));
+        }
+        assert_eq!(i.node_count(), 50 * 251);
     }
 
     #[test]

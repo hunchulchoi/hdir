@@ -11,6 +11,8 @@ use hdir::term;
 use ratatui::crossterm::event;
 
 fn main() -> ExitCode {
+    // before any thread: the umask can only be read by setting it
+    hdir::archive_io::init_umask();
     let lang = i18n::detect(|k| std::env::var(k).ok(), i18n::os_lang());
     i18n::set_lang(lang);
     let opts = match cli::parse_args(std::env::args_os().skip(1)) {

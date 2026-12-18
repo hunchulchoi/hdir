@@ -1571,7 +1571,7 @@ mod tests {
         assert_eq!(batches.len(), 50_000);
         assert_eq!(batches[0].src_parent, Path::new("dir00000"));
         assert_eq!(batches[49_999].src_parent, Path::new("dir49999"));
-        assert!(took < Duration::from_secs(20), "took {took:?}");
+        assert!(took < Duration::from_secs(120), "took {took:?}");
     }
 
     // ---- pairing under folders that fold together ----

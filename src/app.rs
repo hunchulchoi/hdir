@@ -5005,7 +5005,10 @@ impl App {
         self.clear_selection(job.src_panel, &job.src_cwd, &processed);
         let status = job_summary(job.kind, &report);
         // A conflict dialog may still be open for a job that just ended.
-        if matches!(self.dialog, Some((_, PendingAction::Conflict))) {
+        if matches!(
+            self.dialog,
+            Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
+        ) {
             self.dialog = None;
         }
         self.reload_both();
@@ -15820,6 +15823,21 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert!(dst.join("readme.txt").exists());
+        }
+
+        #[test]
+        fn a_finished_job_takes_its_big_question_away() {
+            let (_t, mut app) = env();
+            app.archive_ask_bytes = 5;
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+            app.job.as_ref().unwrap().handle.cancel();
+            wait_job(&mut app);
+            assert!(app.dialog.is_none(), "{:?}", app.dialog);
         }
 
         #[test]
