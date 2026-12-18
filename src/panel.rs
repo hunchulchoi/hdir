@@ -30,6 +30,26 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub mode: u32,
     pub hidden: bool,
+    /// Metadata only the column views need.
+    pub extra: Extra,
+}
+
+/// Listing metadata for the Classic custom columns, gathered by the loader
+/// worker (never at draw time). Blank where a source cannot tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extra {
+    /// Symlink target as written in the link.
+    pub link: Option<Box<str>>,
+    /// Owner user id (from the `lstat`); unix local listings only.
+    pub uid: Option<u32>,
+    /// Owner name (the number when it has none), filled by the loader worker
+    /// only while some column set shows `owner`.
+    pub owner: Option<std::sync::Arc<str>>,
+    /// No permission bits are known (an archive entry without a mode), as
+    /// opposed to a real mode 000.
+    pub no_mode: bool,
+    /// Windows file attribute bits of a local listing; 0 elsewhere.
+    pub attrs: u32,
 }
 
 /// What a panel's list is ordered by. Folders stay above files and `..` on
@@ -218,6 +238,9 @@ pub struct Panel {
     /// Id of the load whose listing is shown: a disk space answer for an
     /// earlier visit of the same folder is not taken.
     pub shown_load: Option<u64>,
+    /// Index of the Classic column set this panel shows (0 = the default);
+    /// kept for the session only.
+    pub col_set: usize,
 }
 
 impl Panel {
@@ -240,6 +263,7 @@ impl Panel {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            col_set: 0,
             sort: Sort::default(),
         };
         panel.reload();
@@ -782,6 +806,7 @@ fn parent_entry() -> Entry {
         modified: None,
         mode: 0,
         hidden: false,
+        extra: Default::default(),
     }
 }
 
@@ -804,6 +829,142 @@ fn mode_of(meta: &fs::Metadata) -> u32 {
 #[cfg(not(any(unix, windows)))]
 fn mode_of(_meta: &fs::Metadata) -> u32 {
     0
+}
+
+/// The column metadata of a local entry. Runs on the loader worker, with the
+/// `lstat` already in hand: only a symlink costs one more `readlink`.
+fn extra_of(path: &Path, meta: &fs::Metadata) -> Extra {
+    let link = meta
+        .file_type()
+        .is_symlink()
+        .then(|| fs::read_link(path).ok())
+        .flatten()
+        .map(|t| t.to_string_lossy().into());
+    Extra {
+        link,
+        uid: uid_of(meta),
+        owner: None,
+        no_mode: false,
+        attrs: attrs_of(meta),
+    }
+}
+
+#[cfg(unix)]
+fn uid_of(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.uid())
+}
+
+#[cfg(not(unix))]
+fn uid_of(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn attrs_of(meta: &fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+#[cfg(not(windows))]
+fn attrs_of(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+/// One user-name lookup: found, certainly no such user, or an error that
+/// may pass (EINTR, a slow directory service).
+#[cfg(unix)]
+enum Lookup {
+    Found(String),
+    NotFound,
+    Failed,
+}
+
+/// The name for `uid` through `cache`: names and "no such user" are kept,
+/// errors are not, so a later call asks again.
+#[cfg(unix)]
+fn owner_cached(
+    cache: &std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<str>>>,
+    uid: u32,
+    lookup: &dyn Fn(u32) -> Lookup,
+) -> std::sync::Arc<str> {
+    use std::sync::Arc;
+    if let Some(n) = cache.lock().ok().and_then(|c| c.get(&uid).cloned()) {
+        return n;
+    }
+    let (name, keep): (Arc<str>, bool) = match lookup(uid) {
+        Lookup::Found(n) => (n.into(), true),
+        Lookup::NotFound => (uid.to_string().into(), true),
+        Lookup::Failed => (uid.to_string().into(), false),
+    };
+    if keep && let Ok(mut c) = cache.lock() {
+        c.insert(uid, Arc::clone(&name));
+    }
+    name
+}
+
+/// The user name of `uid` (the number when it has none), looked up once per
+/// process. Blocking: only loader workers call this, never the UI thread.
+#[cfg(unix)]
+pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<str>>>> = OnceLock::new();
+    owner_cached(CACHE.get_or_init(Default::default), uid, &user_lookup)
+}
+
+#[cfg(not(unix))]
+pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
+    uid.to_string().into()
+}
+
+/// A non-zero `getpwuid_r` result: some systems and NSS backends report an
+/// unknown user this way instead of a null result.
+#[cfg(unix)]
+fn failed_lookup(rc: i32) -> Lookup {
+    match rc {
+        libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => Lookup::NotFound,
+        _ => Lookup::Failed,
+    }
+}
+
+#[cfg(unix)]
+fn user_lookup(uid: u32) -> Lookup {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 1024];
+    let mut tries = 0;
+    loop {
+        // SAFETY: `pwd` and `buf` outlive the call; `getpwuid_r` only writes
+        // inside them, and `pw_name` points into `buf` when `found` is set.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        tries += 1;
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc == libc::EINTR && tries < 8 {
+            continue;
+        }
+        if rc != 0 {
+            return failed_lookup(rc);
+        }
+        if found.is_null() || pwd.pw_name.is_null() {
+            return Lookup::NotFound;
+        }
+        // SAFETY: non-null, NUL-terminated inside `buf`.
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+        return Lookup::Found(name.to_string_lossy().into_owned());
+    }
 }
 
 /// Hidden by the platform: a leading dot everywhere, plus the hidden attribute on Windows.
@@ -892,6 +1053,7 @@ fn build_listing_with(
             modified: meta.modified().ok(),
             mode: mode_of(&meta),
             hidden,
+            extra: extra_of(&path, &meta),
         });
     }
 
@@ -1036,6 +1198,75 @@ mod tests {
         assert_eq!(p.cursor, 2);
         p.toggle_hidden();
         assert_eq!(p.current().unwrap().name, "vis");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_local_listing_carries_windows_attributes() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("ro.txt");
+        fs::write(&f, "x").unwrap();
+        let original = fs::metadata(&f).unwrap().permissions();
+        let mut perm = original.clone();
+        perm.set_readonly(true);
+        fs::set_permissions(&f, perm).unwrap();
+        let (entries, _) = read_listing(t.path(), true).unwrap();
+        let e = entries.iter().find(|e| e.name == "ro.txt").unwrap();
+        assert_ne!(e.extra.attrs & 0x1, 0, "read-only bit");
+        assert!(crate::classic::perm_text(e).starts_with('R'));
+        assert!(e.extra.owner.is_none());
+        // put the original permissions back (never `set_readonly(false)`)
+        fs::set_permissions(&f, original).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lookup_caches_found_and_not_found_but_never_errors() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        let cache = Mutex::new(HashMap::new());
+        let n = &Cell::new(0);
+        let look = |r: fn() -> Lookup| {
+            n.set(0);
+            move |_: u32| {
+                n.set(n.get() + 1);
+                r()
+            }
+        };
+        let f = look(|| Lookup::Found("bob".into()));
+        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
+        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
+        assert_eq!(n.get(), 1, "found is cached");
+        let f = look(|| Lookup::NotFound);
+        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
+        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
+        assert_eq!(n.get(), 1, "not found is cached");
+        let f = look(|| Lookup::Failed);
+        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
+        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
+        assert_eq!(n.get(), 2, "an error is retried next time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn some_errno_values_mean_no_such_user() {
+        for rc in [libc::ENOENT, libc::ESRCH, libc::EBADF, libc::EPERM] {
+            assert!(matches!(failed_lookup(rc), Lookup::NotFound), "{rc}");
+        }
+        for rc in [libc::EIO, libc::EMFILE, libc::ENOMEM] {
+            assert!(matches!(failed_lookup(rc), Lookup::Failed), "{rc}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_lookup_names_the_current_owner_and_numbers_unknown_ids() {
+        use std::os::unix::fs::MetadataExt;
+        let me = fs::metadata(".").unwrap().uid();
+        assert!(!owner_for(me).is_empty());
+        assert!(std::sync::Arc::ptr_eq(&owner_for(me), &owner_for(me)));
+        assert_eq!(&*owner_for(4_000_000_123), "4000000123");
     }
 
     #[cfg(unix)]
@@ -1804,6 +2035,7 @@ mod tests {
                 modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
                 mode: 0,
                 hidden: false,
+                extra: Default::default(),
             }
         }
 

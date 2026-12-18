@@ -81,6 +81,8 @@ pub enum Action {
     /// Preview the cursor entry in the other panel's place (Total Commander's
     /// Quick View).
     QuickView,
+    /// Switch the active panel to the next Classic column set.
+    CycleColumns,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -340,6 +342,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -1184,6 +1187,34 @@ mod tests {
         assert_eq!(
             look(&km, Context::Compare, KeyCode::Tab, NONE),
             Some(Action::NextHunk)
+        );
+    }
+
+    #[test]
+    fn cycle_columns_has_keys_in_every_preset_and_only_in_the_panel() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('l', CTRL), Some(Action::CycleColumns), "{name}");
+            assert_eq!(p('l', ALT), Some(Action::CycleColumns), "{name}");
+            // plain l keeps its preset meaning
+            assert_ne!(p('l', NONE), Some(Action::CycleColumns), "{name}");
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('l'), CTRL),
+                None,
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::CycleColumns).len(), 2);
+        }
+        assert_eq!(
+            Action::from_name("cycle_columns"),
+            Some(Action::CycleColumns)
+        );
+        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+E\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            Some(Action::CycleColumns)
         );
     }
 

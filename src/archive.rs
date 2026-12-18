@@ -383,6 +383,7 @@ pub fn list_entries(index: &Index, inner: &[String], show_hidden: bool) -> Optio
         modified: None,
         mode: 0,
         hidden: false,
+        extra: Default::default(),
     }];
     for (name, n) in children {
         let hidden = name.starts_with('.');
@@ -403,6 +404,10 @@ pub fn list_entries(index: &Index, inner: &[String], show_hidden: bool) -> Optio
             modified: n.mtime,
             mode: n.mode,
             hidden,
+            extra: crate::panel::Extra {
+                no_mode: n.mode == 0,
+                ..Default::default()
+            },
         });
     }
     sort_entries(&mut rows, Sort::default());
@@ -661,6 +666,21 @@ mod tests {
         assert_eq!(names(&i, &["empty"]), vec![".."]);
         assert_eq!(i.node(&[], "empty").unwrap().ordinal, Some(0));
         assert_eq!(i.node(&["x".to_string()], "f").unwrap().ordinal, Some(2));
+    }
+
+    #[test]
+    fn rows_without_a_mode_are_marked_so_perm_can_stay_blank() {
+        let mut i = Index::new(false);
+        i.add(0, &file("known", 1));
+        let mut nomode = file("unknown", 1);
+        nomode.mode = 0;
+        i.add(1, &nomode);
+        let all = list_entries(&i, &[], true).unwrap();
+        let by = |n: &str| all.iter().find(|e| e.name == n).unwrap().clone();
+        assert!(!by("known").extra.no_mode);
+        assert!(by("unknown").extra.no_mode);
+        assert_eq!(crate::classic::perm_text(&by("unknown")), "");
+        assert_eq!(crate::classic::perm_text(&by("known")), "rw-r--r--");
     }
 
     #[test]

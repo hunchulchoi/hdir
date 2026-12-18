@@ -129,6 +129,7 @@ pub fn action_label(a: Action) -> &'static str {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::CycleColumns => t("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::DirToRight => t("오른쪽으로 복사로 계획", "Plan copy to the right"),
         Action::DirToLeft => t("왼쪽으로 복사로 계획", "Plan copy to the left"),
         Action::DirSkip => t("건너뛰기 전환", "Toggle skip"),
