@@ -487,7 +487,7 @@ pub fn restrict_cmd(stage: &[u8], name: &[u8]) -> Vec<u8> {
 /// may not read (folders: list and enter). What is in such a folder is not
 /// listed, nor are links. Fails when some folder cannot be looked into, or
 /// `dir` is no longer the folder `id` names.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn private_scan_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8]) -> Vec<u8> {
     cat(&[
         &in_src_dir(os, dir, id),
@@ -500,7 +500,7 @@ pub fn private_scan_cmd(os: &RemoteOs, dir: &[u8], name: &[u8], id: &[u8]) -> Ve
 
 /// The answer of [`private_scan_cmd`] as local paths relative to the stage;
 /// `None` when one of them cannot be a path here, or is not in `name`.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
     if out.is_empty() {
         return Some(Vec::new());
@@ -536,7 +536,7 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
 /// What of `list` (paths under `stage`) is there by exactly that name,
 /// every part of it: a name Windows would read as another (`trail.` as
 /// `trail`) or an entry that was left out is dropped.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn only_received(stage: &Path, list: Vec<PathBuf>) -> Vec<PathBuf> {
     let there = |p: &Path| {
         let mut at = stage.to_path_buf();
