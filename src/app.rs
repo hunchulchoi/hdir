@@ -8192,7 +8192,9 @@ mod tests {
             cycle(&mut app);
             let after = draw_text(&mut app, 100, 14);
             assert!(after.contains("[열 2]"), "{after}");
-            assert!(after.contains("rw"), "perm cells: {after}");
+            // unix modes, or the Windows attribute letters
+            let perm = if cfg!(windows) { "---A" } else { "rw" };
+            assert!(after.contains(perm), "perm cells: {after}");
             assert_eq!(after.matches("[열").count(), 1, "only the cycled panel");
             cycle(&mut app);
             assert!(draw_text(&mut app, 100, 14).contains("[열 3]"));
