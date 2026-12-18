@@ -23,6 +23,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 tar = { version = "0.4.47", default-features = false }
 serde_json = "1.0.157"
 unicode-normalization = "0.1.26"
+regex = "1.13.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

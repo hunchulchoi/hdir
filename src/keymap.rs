@@ -72,6 +72,8 @@ pub enum Action {
     SelectPattern,
     UnselectPattern,
     InvertSelect,
+    /// Rename the selected items by a template, a counter and find / replace.
+    MultiRename,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
     /// Tree: open / close the folder under the cursor.
@@ -302,6 +304,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::FindFiles, &["Alt+F7", "Alt+G"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
+    (A::MultiRename, &["Ctrl+R", "Alt+R"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -1018,6 +1021,28 @@ mod tests {
             look(&km, Context::Search, KeyCode::Char('q'), NONE),
             Some(Action::Cancel)
         );
+    }
+
+    #[test]
+    fn multi_rename_has_keys_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let r = |m| look(&km, Context::Panel, KeyCode::Char('r'), m);
+            assert_eq!(r(CTRL), Some(Action::MultiRename), "{name}");
+            assert_eq!(r(ALT), Some(Action::MultiRename), "{name}");
+            // F2 / the vim letter are still the one-file rename
+            let f2 = look(&km, Context::Panel, KeyCode::F(2), NONE);
+            assert_eq!(f2, Some(Action::Rename), "{name}");
+            // Ctrl+M is Enter in a terminal: never bound
+            let m = look(&km, Context::Panel, KeyCode::Char('m'), CTRL);
+            assert_ne!(m, Some(Action::MultiRename), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(
+            look(&vim, Context::Panel, KeyCode::Char('r'), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(Action::from_name("multi_rename"), Some(Action::MultiRename));
     }
 
     #[test]

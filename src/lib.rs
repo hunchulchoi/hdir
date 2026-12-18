@@ -26,6 +26,8 @@ pub mod platform;
 pub mod preview;
 pub mod remote;
 pub mod remote_ops;
+pub mod rename;
+pub mod rename_view;
 pub mod screen;
 pub mod search;
 pub mod search_view;

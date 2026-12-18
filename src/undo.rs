@@ -28,6 +28,12 @@ pub enum UndoOp {
         /// Emptied source directories that were removed by a merge.
         removed_dirs: Vec<PathBuf>,
     },
+    /// A multi-rename (Ctrl+R) in one folder: `(old, new)` names. Undo is one
+    /// step, so swaps and cycles come back too.
+    BatchRename {
+        dir: PathBuf,
+        pairs: Vec<(String, String)>,
+    },
     /// A folder created on a remote host; undo runs `rmdir` there.
     RemoteMkdir {
         session: Arc<RemoteSession>,
@@ -140,6 +146,34 @@ fn apply_with(
                 })
                 .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         ),
+        UndoOp::BatchRename { dir, pairs } => {
+            let back: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(old, new)| (new.clone(), old.clone()))
+                .collect();
+            let fold = crate::rename::Rules::default().fold_case;
+            match crate::rename::apply(&dir, &back, fold) {
+                Ok(()) => done(Ok(crate::tr!(
+                    "되돌림: 이름 일괄 변경 {}개",
+                    "Undone: batch rename of {}",
+                    pairs.len()
+                ))),
+                // nothing was left half done: the op stays for another try
+                Err(e) if e.rolled_back => UndoApplied {
+                    message: Err(crate::tr!(
+                        "되돌릴 수 없음: {}",
+                        "Cannot undo: {}",
+                        e.message
+                    )),
+                    retry: Some(UndoOp::BatchRename { dir, pairs }),
+                },
+                Err(e) => done(Err(crate::tr!(
+                    "되돌릴 수 없음: {}",
+                    "Cannot undo: {}",
+                    e.message
+                ))),
+            }
+        }
         UndoOp::RemoteMkdir { session, path } => {
             let res = remote_ops::rmdir(&session, &path);
             remote_undo(
@@ -632,6 +666,52 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "old");
         assert_eq!(fs::read_to_string(&b).unwrap(), "new");
         assert!(u.is_empty());
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn batch_rename_undo_restores_a_swap_in_one_step() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a"), "A").unwrap();
+        fs::write(t.path().join("b c"), "B").unwrap();
+        // the batch swapped them (names now hold the other's content)
+        crate::rename::apply(t.path(), &pairs(&[("a", "b c"), ("b c", "a")]), false).unwrap();
+        assert_eq!(fs::read_to_string(t.path().join("a")).unwrap(), "B");
+        let mut u = UndoStack::default();
+        u.push(UndoOp::BatchRename {
+            dir: t.path().to_path_buf(),
+            pairs: pairs(&[("a", "b c"), ("b c", "a")]),
+        });
+        assert_eq!(u.len(), 1);
+        let msg = u.undo().unwrap();
+        assert!(msg.contains('2'), "{msg}");
+        assert_eq!(fs::read_to_string(t.path().join("a")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(t.path().join("b c")).unwrap(), "B");
+        assert!(u.is_empty());
+    }
+
+    #[test]
+    fn batch_rename_undo_of_new_names_and_a_blocked_one_keeps_the_op() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("x"), "X").unwrap();
+        fs::write(t.path().join("y"), "Y").unwrap();
+        let mut u = UndoStack::default();
+        let op = UndoOp::BatchRename {
+            dir: t.path().to_path_buf(),
+            pairs: pairs(&[("old1", "x"), ("old2", "y")]),
+        };
+        u.push(op.clone());
+        // something took the old name meanwhile
+        fs::write(t.path().join("old2"), "other").unwrap();
+        assert!(u.undo().is_err());
+        // all or nothing: x is back under its new name, and the op stays
+        assert!(t.path().join("x").exists() && !t.path().join("old1").exists());
+        assert_eq!(u.pop(), Some(op));
     }
 
     #[test]

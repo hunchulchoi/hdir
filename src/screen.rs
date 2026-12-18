@@ -123,6 +123,7 @@ pub fn action_label(a: Action) -> &'static str {
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
         Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
         Action::InvertSelect => t("선택 반전", "Invert selection"),
+        Action::MultiRename => t("이름 일괄 변경", "Rename many"),
         Action::ToggleMarkdown => t(
             "서식 / 원문 전환 (Markdown)",
             "Formatted / source (Markdown)",
