@@ -3,7 +3,7 @@
 //! entries, what a folder shows, and what an extraction would write where.
 //! Reading and extracting (zip / tar IO) live in [`crate::archive_io`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -76,6 +76,8 @@ pub struct Node {
     pub encrypted: bool,
     /// Position in the archive (None for a folder made up from a path).
     pub ordinal: Option<usize>,
+    /// For a folder: its number in the [`Index`].
+    dir: Option<usize>,
 }
 
 impl Node {
@@ -88,6 +90,7 @@ impl Node {
             mode: 0,
             encrypted: false,
             ordinal: None,
+            dir: None,
         }
     }
 }
@@ -100,7 +103,16 @@ pub enum Unsafe {
     Drive,
     Nul,
     WindowsName,
+    /// More than [`MAX_NAME_BYTES`] bytes or [`MAX_PARTS`] parts.
+    TooLong,
 }
+
+/// Longest entry path taken, in bytes.
+pub const MAX_NAME_BYTES: usize = 4096;
+/// Most folders (plus the name) in an entry path taken.
+pub const MAX_PARTS: usize = 256;
+/// Most tree items (folders and files) kept from one archive.
+pub const MAX_NODES: usize = 1_000_000;
 
 fn is_drive(part: &str) -> bool {
     let mut c = part.chars();
@@ -111,6 +123,9 @@ fn is_drive(part: &str) -> bool {
 /// are dropped (so `./` is no parts at all). With `windows`, `\` separates
 /// parts, a drive letter and names Windows cannot make are refused.
 pub fn normalize(raw: &str, windows: bool) -> Result<Vec<String>, Unsafe> {
+    if raw.len() > MAX_NAME_BYTES {
+        return Err(Unsafe::TooLong);
+    }
     if raw.contains('\0') {
         return Err(Unsafe::Nul);
     }
@@ -132,6 +147,9 @@ pub fn normalize(raw: &str, windows: bool) -> Result<Vec<String>, Unsafe> {
         .filter(|p| !p.is_empty() && *p != ".")
         .map(String::from)
         .collect();
+    if parts.len() > MAX_PARTS {
+        return Err(Unsafe::TooLong);
+    }
     if windows {
         if parts.first().is_some_and(|p| is_drive(p)) {
             return Err(Unsafe::Drive);
@@ -143,21 +161,18 @@ pub fn normalize(raw: &str, windows: bool) -> Result<Vec<String>, Unsafe> {
     Ok(parts)
 }
 
-fn join_key(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
-/// The whole entry list of an archive as folders.
+/// The whole entry list of an archive as folders. Folders are numbered (the
+/// top is 0) and each holds its items by name, so a path of N parts costs
+/// N items, not N prefixes.
 #[derive(Debug, Default)]
 pub struct Index {
-    /// Folder (parts joined by `/`, "" is the top) -> what it holds.
-    dirs: HashMap<String, BTreeMap<String, Node>>,
+    /// By folder number: what it holds.
+    dirs: Vec<BTreeMap<String, Node>>,
     windows: bool,
     cap: usize,
+    max_nodes: usize,
+    /// Items in the tree.
+    nodes: usize,
     /// Entries seen (kept or not).
     pub seen: usize,
     /// Entries left out for an unsafe path.
@@ -168,21 +183,41 @@ pub struct Index {
 
 impl Index {
     pub fn new(windows: bool) -> Index {
-        Self::with_cap(windows, MAX_ENTRIES)
+        Self::with_caps(windows, MAX_ENTRIES, MAX_NODES)
     }
 
     pub fn with_cap(windows: bool, cap: usize) -> Index {
-        let mut dirs = HashMap::new();
-        dirs.insert(String::new(), BTreeMap::new());
+        Self::with_caps(windows, cap, MAX_NODES)
+    }
+
+    /// [`Index::with_cap`] with a limit on tree items too.
+    pub fn with_caps(windows: bool, cap: usize, nodes: usize) -> Index {
         Index {
-            dirs,
+            dirs: vec![BTreeMap::new()],
             windows,
             cap,
+            max_nodes: nodes,
             ..Index::default()
         }
     }
 
-    /// Put entry number `ordinal` in the tree; false once the cap is hit
+    /// A new item will be kept: false (and the list is cut) at the limit.
+    fn room(&mut self) -> bool {
+        if self.nodes >= self.max_nodes {
+            self.truncated = true;
+            return false;
+        }
+        self.nodes += 1;
+        true
+    }
+
+    /// A new, empty folder: its number.
+    fn new_dir(&mut self) -> usize {
+        self.dirs.push(BTreeMap::new());
+        self.dirs.len() - 1
+    }
+
+    /// Put entry number `ordinal` in the tree; false once a cap is hit
     /// (stop reading).
     pub fn add(&mut self, ordinal: usize, raw: &RawEntry) -> bool {
         if self.seen >= self.cap {
@@ -197,23 +232,26 @@ impl Index {
         let Some((name, parents)) = parts.split_last() else {
             return true;
         };
-        let mut key = String::new();
+        let mut cur = 0;
         for p in parents {
-            let node = self
-                .dirs
-                .entry(key.clone())
-                .or_default()
-                .entry(p.clone())
-                .or_insert_with(Node::made_up_dir);
-            if node.kind != NodeKind::Dir {
-                // a folder with things in it wins over a file of that name
-                *node = Node::made_up_dir();
-            }
-            key = join_key(&key, p);
-            self.dirs.entry(key.clone()).or_default();
+            cur = match self.dirs[cur].get(p).and_then(|n| n.dir) {
+                Some(id) => id,
+                // missing, or a file of that name: a folder with things in
+                // it wins
+                None => {
+                    if !self.dirs[cur].contains_key(p) && !self.room() {
+                        return false;
+                    }
+                    let id = self.new_dir();
+                    let mut n = Node::made_up_dir();
+                    n.dir = Some(id);
+                    self.dirs[cur].insert(p.clone(), n);
+                    id
+                }
+            };
         }
-        let full = join_key(&key, name);
-        let node = Node {
+        let existing = self.dirs[cur].get(name).map(|n| n.dir);
+        let mut node = Node {
             kind: raw.kind,
             size: if raw.kind == NodeKind::Dir {
                 0
@@ -225,19 +263,42 @@ impl Index {
             mode: raw.mode,
             encrypted: raw.encrypted,
             ordinal: Some(ordinal),
+            dir: None,
         };
-        if raw.kind == NodeKind::Dir {
-            self.dirs.entry(full).or_default();
-            self.dirs.entry(key).or_default().insert(name.clone(), node);
-        } else if !self.dirs.contains_key(&full) {
-            self.dirs.entry(key).or_default().insert(name.clone(), node);
+        match (raw.kind, existing) {
+            // a folder entry again: keep what is in it
+            (NodeKind::Dir, Some(Some(id))) => node.dir = Some(id),
+            // a file or link where a folder with things in it is
+            (_, Some(Some(_))) => return true,
+            (NodeKind::Dir, _) => {
+                if existing.is_none() && !self.room() {
+                    return false;
+                }
+                node.dir = Some(self.new_dir());
+            }
+            (_, None) => {
+                if !self.room() {
+                    return false;
+                }
+            }
+            (_, Some(None)) => {}
         }
+        self.dirs[cur].insert(name.clone(), node);
         true
+    }
+
+    /// The number of folder `inner`.
+    fn dir_id(&self, inner: &[String]) -> Option<usize> {
+        let mut cur = 0;
+        for p in inner {
+            cur = self.dirs[cur].get(p)?.dir?;
+        }
+        Some(cur)
     }
 
     /// What folder `inner` holds.
     pub fn children(&self, inner: &[String]) -> Option<&BTreeMap<String, Node>> {
-        self.dirs.get(&inner.join("/"))
+        self.dirs.get(self.dir_id(inner)?)
     }
 
     pub fn node(&self, inner: &[String], name: &str) -> Option<&Node> {
@@ -320,21 +381,25 @@ pub struct Plan {
     pub bytes: u64,
     /// Entries that cannot be written here, with the reason.
     pub refused: Vec<String>,
+    /// The declared sizes add up to more than a `u64`: `bytes` is saturated.
+    pub overflow: bool,
 }
 
 /// The items to write for `names` of folder `inner`, folders recursively.
 /// Every `rel` is made of plain names only: it cannot leave the destination.
 pub fn plan_extract(index: &Index, inner: &[String], names: &[String], windows: bool) -> Plan {
     let mut plan = Plan::default();
-    let top = inner.join("/");
-    // (folder key, name, path under the destination); popped in order
-    let mut stack: Vec<(String, String, PathBuf)> = names
+    let Some(top) = index.dir_id(inner) else {
+        return plan;
+    };
+    // (folder number, name, path under the destination); popped in order
+    let mut stack: Vec<(usize, String, PathBuf)> = names
         .iter()
         .rev()
-        .map(|n| (top.clone(), n.clone(), PathBuf::from(n)))
+        .map(|n| (top, n.clone(), PathBuf::from(n)))
         .collect();
     while let Some((dir, name, rel)) = stack.pop() {
-        let Some(node) = index.dirs.get(&dir).and_then(|d| d.get(&name)) else {
+        let Some(node) = index.dirs[dir].get(&name) else {
             continue;
         };
         if windows && !crate::untar::windows_part_ok(&name) {
@@ -346,8 +411,14 @@ pub fn plan_extract(index: &Index, inner: &[String], names: &[String], windows: 
             continue;
         }
         if node.kind == NodeKind::File && !node.encrypted {
-            plan.files += 1;
-            plan.bytes += node.size;
+            plan.files = plan.files.saturating_add(1);
+            match plan.bytes.checked_add(node.size) {
+                Some(sum) => plan.bytes = sum,
+                None => {
+                    plan.bytes = u64::MAX;
+                    plan.overflow = true;
+                }
+            }
         }
         plan.items.push(PlanItem {
             ordinal: node.ordinal,
@@ -359,12 +430,9 @@ pub fn plan_extract(index: &Index, inner: &[String], names: &[String], windows: 
             mtime: node.mtime,
             mode: node.mode,
         });
-        if node.kind == NodeKind::Dir {
-            let key = join_key(&dir, &name);
-            if let Some(children) = index.dirs.get(&key) {
-                for child in children.keys().rev() {
-                    stack.push((key.clone(), child.clone(), rel.join(child)));
-                }
+        if let Some(id) = node.dir {
+            for child in index.dirs[id].keys().rev() {
+                stack.push((id, child.clone(), rel.join(child)));
             }
         }
     }
@@ -657,6 +725,88 @@ mod tests {
         assert_eq!(p.items.len(), 2); // d, d/fine
         assert_eq!(p.refused.len(), 1);
         assert!(p.refused[0].contains("a:b"));
+    }
+
+    #[test]
+    fn long_and_deep_names_are_refused() {
+        let ok = "a/".repeat(MAX_PARTS - 1) + "f";
+        assert_eq!(normalize(&ok, false).unwrap().len(), MAX_PARTS);
+        let deep = "a/".repeat(MAX_PARTS) + "f";
+        assert_eq!(normalize(&deep, false), Err(Unsafe::TooLong));
+        let long = "x".repeat(MAX_NAME_BYTES + 1);
+        assert_eq!(normalize(&long, false), Err(Unsafe::TooLong));
+        assert_eq!(
+            normalize(&"x".repeat(MAX_NAME_BYTES), false).unwrap().len(),
+            1
+        );
+        let huge = "a/".repeat(32_000) + "f";
+        assert_eq!(normalize(&huge, true), Err(Unsafe::TooLong));
+    }
+
+    #[test]
+    fn a_too_deep_entry_is_left_out_and_counted() {
+        let mut i = Index::new(false);
+        i.add(0, &file(&("a/".repeat(300) + "f"), 1));
+        i.add(1, &file("ok", 1));
+        assert_eq!(i.unsafe_skipped, 1);
+        assert_eq!(names(&i, &[]), vec!["..", "ok"]);
+    }
+
+    #[test]
+    fn many_deep_entries_stay_linear() {
+        // 2000 entries 250 deep, each under its own root: a key per prefix
+        // would take ~2000 * 250 * 250 bytes; this must stay small and quick
+        let t = std::time::Instant::now();
+        let mut i = Index::new(false);
+        for n in 0..2000 {
+            let name = format!("r{n}/") + &"a/".repeat(249) + "f";
+            assert!(i.add(n, &file(&name, 1)));
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(i.seen, 2000);
+        let inner: Vec<String> = std::iter::once("r7".to_string())
+            .chain(std::iter::repeat_n("a".to_string(), 249))
+            .collect();
+        assert_eq!(
+            names(&i, &inner.iter().map(String::as_str).collect::<Vec<_>>()),
+            vec!["..", "f"]
+        );
+    }
+
+    #[test]
+    fn the_node_cap_cuts_the_list() {
+        let mut i = Index::with_caps(false, 1000, 10);
+        assert!(i.add(0, &file("a/b/c/d", 1)));
+        assert!(i.add(1, &file("e/f/g/h", 1)));
+        let more = i.add(2, &file("i/j/k/l", 1));
+        assert!(!more && i.truncated);
+    }
+
+    #[test]
+    fn declared_sizes_that_overflow_are_flagged_not_wrapped() {
+        let mut i = Index::new(false);
+        i.add(0, &file("a", u64::MAX / 2 + 1));
+        i.add(1, &file("b", u64::MAX / 2 + 1));
+        let p = plan_extract(&i, &[], &["a".into(), "b".into()], false);
+        assert_eq!(p.bytes, u64::MAX);
+        assert!(p.overflow);
+        assert_eq!(p.files, 2);
+        let ok = plan_extract(&i, &[], &["a".into()], false);
+        assert!(!ok.overflow);
+    }
+
+    #[test]
+    fn plan_chains_of_folders_stay_cheap() {
+        let name = "a/".repeat(250) + "f";
+        let mut i = Index::new(false);
+        i.add(0, &file(&name, 1));
+        let p = plan_extract(&i, &[], &["a".into()], false);
+        assert_eq!(p.items.len(), 251);
+        assert_eq!(p.files, 1);
     }
 
     #[test]

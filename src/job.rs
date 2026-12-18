@@ -106,6 +106,11 @@ pub enum JobEvent {
     Conflict {
         dest: PathBuf,
     },
+    /// An extraction of this many bytes waits for [`JobHandle::answer`]
+    /// (`Overwrite` = go on, anything else stops it).
+    Large {
+        bytes: u64,
+    },
     /// The report's `outcome` says how the job ended.
     Finished {
         report: OpReport,
@@ -456,6 +461,27 @@ pub struct ExtractSpec {
     /// The panel folder the names were picked in (the archive's own path
     /// plus the folders in it): finished ones are reported as paths there.
     pub src_cwd: PathBuf,
+    /// An extraction of at least this many bytes asks first.
+    pub ask_bytes: u64,
+}
+
+impl Worker {
+    /// Ask the UI whether to go on with a big extraction; false on "no" or
+    /// a cancel.
+    fn confirm_large(&mut self, bytes: u64) -> bool {
+        let _ = self.events.send(JobEvent::Large { bytes });
+        loop {
+            match self.answers.recv_timeout(POLL) {
+                Ok(a) => return a == ConflictAnswer::Overwrite,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.is_cancelled() {
+                        return false;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
 }
 
 fn run_extract(spec: &ExtractSpec, w: &mut Worker) -> OpReport {
@@ -464,6 +490,12 @@ fn run_extract(spec: &ExtractSpec, w: &mut Worker) -> OpReport {
         Err(e) => return OpReport::failed(e),
     };
     let plan = crate::archive::plan_extract(&index, &spec.inner, &spec.names, cfg!(windows));
+    if !plan.overflow && plan.bytes >= spec.ask_bytes && !w.confirm_large(plan.bytes) {
+        return OpReport {
+            outcome: OpOutcome::Cancelled,
+            ..OpReport::failed("")
+        };
+    }
     let limits = crate::archive_io::Limits {
         free_bytes: crate::platform::disk_space(&spec.dest_dir).map(|(free, _)| free),
         ..crate::archive_io::Limits::default()
@@ -626,7 +658,7 @@ impl ProgressView {
                 self.bytes_done = *bytes_done;
                 self.current = Some(current.clone());
             }
-            JobEvent::Conflict { .. } | JobEvent::Finished { .. } => {}
+            JobEvent::Conflict { .. } | JobEvent::Large { .. } | JobEvent::Finished { .. } => {}
         }
     }
 
@@ -695,6 +727,7 @@ mod tests {
             names: vec!["d".into(), "top.txt".into()],
             dest_dir: dest.clone(),
             src_cwd: z.clone(),
+            ask_bytes: u64::MAX,
         });
         let mut events = Vec::new();
         let start = Instant::now();

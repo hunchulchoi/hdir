@@ -96,7 +96,7 @@ pub enum PendingAction {
     },
     /// Answer to a worker's overwrite question.
     Conflict,
-    /// "It is big, go on?" for the extraction in `App::pending_extract`.
+    /// The extraction job asks "it is big, go on?".
     ExtractLarge,
     TrashPurge {
         panel: usize,
@@ -790,8 +790,8 @@ pub struct App {
     viewer_session: Option<Arc<RemoteSession>>,
     /// The viewer shows a file inside an archive: no editing.
     viewer_readonly: bool,
-    /// An extraction waiting for the answer to "it is big, go on?".
-    pending_extract: Option<ExtractSpec>,
+    /// The size an extraction job asked about while another dialog was open.
+    pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
     pub archive_ask_bytes: u64,
     /// The F9 popup menu (or theme picker).
@@ -982,7 +982,7 @@ impl App {
             viewer_load: None,
             viewer_session: None,
             viewer_readonly: false,
-            pending_extract: None,
+            pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
             launcher: launcher::system_launcher(),
@@ -3048,6 +3048,18 @@ impl App {
     fn switch_local(&mut self, idx: usize) {
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
+        if self.panels[idx].location.is_archive() {
+            // "Local" leaves an archive too: to the folder that holds it
+            let p = &self.panels[idx];
+            let dir = p.real_cwd();
+            let name = p
+                .location
+                .archive()
+                .and_then(|a| a.path.file_name())
+                .map(OsString::from);
+            self.go_local_dir_focus(idx, dir, name);
+            return;
+        }
         if !self.panels[idx].location.is_remote() {
             self.status = Some(crate::i18n::t("이미 로컬 패널", "Already a local panel").into());
             return;
@@ -4370,29 +4382,24 @@ impl App {
             names,
             dest_dir,
             src_cwd: cwd,
+            ask_bytes: self.archive_ask_bytes,
         };
-        // The list is cached by now (the panel shows it); a size is only
-        // known from it, so with no list there is nothing to ask about.
-        let total = spec.session.cached().map(|index| {
-            crate::archive::plan_extract(&index, &spec.inner, &spec.names, cfg!(windows)).bytes
-        });
-        match total {
-            Some(bytes) if bytes >= self.archive_ask_bytes => {
-                self.dialog = Some((
-                    Dialog::confirm(
-                        crate::i18n::t("큰 압축 풀기", "Large extraction"),
-                        vec![crate::tr!(
-                            "풀면 {} 가 됩니다. 계속할까요?",
-                            "This takes {} when extracted. Go on?",
-                            ui::human_size(bytes)
-                        )],
-                    ),
-                    PendingAction::ExtractLarge,
-                ));
-                self.pending_extract = Some(spec);
-            }
-            _ => self.begin_extract(spec),
-        }
+        // the worker plans it, and asks when it is big, before writing
+        self.begin_extract(spec);
+    }
+
+    fn large_dialog(bytes: u64) -> (Dialog, PendingAction) {
+        (
+            Dialog::confirm(
+                crate::i18n::t("큰 압축 풀기", "Large extraction"),
+                vec![crate::tr!(
+                    "풀면 {} 가 됩니다. 계속할까요?",
+                    "This takes {} when extracted. Go on?",
+                    ui::human_size(bytes)
+                )],
+            ),
+            PendingAction::ExtractLarge,
+        )
     }
 
     fn begin_extract(&mut self, spec: ExtractSpec) {
@@ -4450,12 +4457,13 @@ impl App {
                 continue; // superseded
             };
             let kind = self.panels[idx].loading.as_ref().map(|r| r.kind);
-            let before = self.panels[idx].cwd.clone();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
                 changed = true;
-                if self.panels[idx].cwd != before {
+                // only a change of real folder counts: going into an archive,
+                // around in it and out again is not a trip somewhere else
+                if self.panels[idx].real_cwd() != before_real {
                     self.prev_dirs[idx] = Some(before_real);
                 }
                 self.preview_refresh();
@@ -4949,6 +4957,13 @@ impl App {
                         self.dialog = Some((conflict_dialog(dest), PendingAction::Conflict));
                     }
                 }
+                JobEvent::Large { bytes } => {
+                    if self.dialog.is_some() {
+                        self.pending_large = Some(*bytes);
+                    } else {
+                        self.dialog = Some(Self::large_dialog(*bytes));
+                    }
+                }
                 JobEvent::Finished { report } => finished = Some(report.clone()),
                 _ => {}
             }
@@ -4969,6 +4984,7 @@ impl App {
             return;
         };
         self.pending_conflict = None;
+        self.pending_large = None;
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
@@ -5005,6 +5021,10 @@ impl App {
             && self.job.is_some()
         {
             self.dialog = Some((conflict_dialog(&dest), PendingAction::Conflict));
+        } else if let Some(bytes) = self.pending_large.take()
+            && self.job.is_some()
+        {
+            self.dialog = Some(Self::large_dialog(bytes));
         }
     }
 
@@ -5481,12 +5501,15 @@ impl App {
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
             }
-            (PendingAction::ExtractLarge, DialogResult::Confirmed) => {
-                if let Some(spec) = self.pending_extract.take() {
-                    self.begin_extract(spec);
+            (PendingAction::ExtractLarge, result) => {
+                if let Some(job) = &self.job {
+                    job.handle.answer(if result == DialogResult::Confirmed {
+                        ConflictAnswer::Overwrite
+                    } else {
+                        ConflictAnswer::Cancel
+                    });
                 }
             }
-            (PendingAction::ExtractLarge, _) => self.pending_extract = None,
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Overwrite,
@@ -15770,18 +15793,20 @@ mod tests {
             cursor_to(&mut app, "readme.txt"); // 12 bytes
             press(&mut app, KeyCode::F(5));
             press(&mut app, KeyCode::Enter);
-            assert!(app.job.is_none(), "not yet");
+            wait_dialog(&mut app); // the worker planned it and asks
             assert!(
                 matches!(app.dialog, Some((Dialog::Confirm { .. }, _))),
                 "{:?}",
                 app.dialog
             );
             press(&mut app, KeyCode::Esc);
-            assert!(app.dialog.is_none() && app.job.is_none());
+            wait_job(&mut app);
+            assert!(app.dialog.is_none());
             assert!(!dst.join("readme.txt").exists());
             // again, and agree
             press(&mut app, KeyCode::F(5));
             press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
             press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert_eq!(
@@ -15808,6 +15833,33 @@ mod tests {
             assert_eq!(app.status.as_deref(), Some(READ_ONLY));
             assert!(app.pending_edit.is_none());
             assert!(app.viewer.is_some());
+        }
+
+        #[test]
+        fn going_in_and_out_of_an_archive_leaves_cd_dash_alone() {
+            let (_t, mut app) = env();
+            app.prev_dirs[0] = Some(PathBuf::from("/before"));
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.prev_dirs[0].as_deref(), Some(Path::new("/before")));
+        }
+
+        #[test]
+        fn the_location_menus_local_leaves_an_archive() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            app.active = 1;
+            app.switch_local(0);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, src);
+            assert_eq!(app.panels[0].current().unwrap().name, "a.zip");
         }
 
         #[test]

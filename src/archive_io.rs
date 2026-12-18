@@ -24,7 +24,10 @@ use crate::vfs::Vfs;
 pub struct ArchiveSession {
     pub path: PathBuf,
     pub kind: Kind,
+    /// The kept list; only ever held for a moment.
     cache: Mutex<Option<Cached>>,
+    /// Held while the file is read, so two askers do not both read it.
+    read_lock: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -39,7 +42,19 @@ impl ArchiveSession {
             path,
             kind,
             cache: Mutex::new(None),
+            read_lock: Mutex::new(()),
         }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Option<Cached>> {
+        // the cache is always whole: a poisoned lock is still good to use
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fresh(&self, stamp: &Option<(u64, Option<SystemTime>)>) -> Option<Arc<Index>> {
+        let cache = self.cache();
+        let c = cache.as_ref()?;
+        (stamp.is_some() && c.stamp == *stamp).then(|| Arc::clone(&c.index))
     }
 
     /// The entry list, read now when it is not cached (blocks: call it off
@@ -48,12 +63,12 @@ impl ArchiveSession {
         let stamp = fs::metadata(&self.path)
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
-        let mut cache = self.cache.lock().map_err(|_| poisoned())?;
-        if let Some(c) = cache.as_ref()
-            && stamp.is_some()
-            && c.stamp == stamp
-        {
-            return Ok(Arc::clone(&c.index));
+        if let Some(i) = self.fresh(&stamp) {
+            return Ok(i);
+        }
+        let _reading = self.read_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = self.fresh(&stamp) {
+            return Ok(i); // another asker read it meanwhile
         }
         let index = Arc::new(read_index(
             &self.path,
@@ -61,24 +76,22 @@ impl ArchiveSession {
             cfg!(windows),
             MAX_ENTRIES,
         )?);
-        *cache = Some(Cached {
+        *self.cache() = Some(Cached {
             stamp,
             index: Arc::clone(&index),
         });
         Ok(index)
     }
 
-    /// The entry list when it is already read; never waits.
+    /// The entry list when it is already read; never waits for a read.
     pub fn cached(&self) -> Option<Arc<Index>> {
-        let cache = self.cache.try_lock().ok()?;
-        cache.as_ref().map(|c| Arc::clone(&c.index))
+        self.cache().as_ref().map(|c| Arc::clone(&c.index))
     }
 
     /// A note about the cached list: entries left out, list cut short.
     /// Never waits for a read in progress.
     pub fn notice(&self) -> Option<String> {
-        let cache = self.cache.try_lock().ok()?;
-        let index = &cache.as_ref()?.index;
+        let index = self.cached()?;
         let mut notes = Vec::new();
         if index.unsafe_skipped > 0 {
             notes.push(crate::tr!(
@@ -96,10 +109,6 @@ impl ArchiveSession {
         }
         (!notes.is_empty()).then(|| notes.join(" · "))
     }
-}
-
-fn poisoned() -> String {
-    crate::i18n::t("내부 오류", "Internal error").to_string()
 }
 
 /// Lists an archive's folders for a panel.
@@ -159,7 +168,12 @@ fn dos_time(d: zip::DateTime) -> Option<SystemTime> {
     );
     u64::try_from(crate::clock::wall_to_unix(wall))
         .ok()
-        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+        .and_then(epoch_plus)
+}
+
+/// The moment `secs` after the epoch, or `None` when that is out of range.
+fn epoch_plus(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn zip_raw(e: &zip::read::ZipFileEntry<'_>) -> RawEntry {
@@ -196,6 +210,151 @@ fn tar_kind(t: tar::EntryType) -> Option<NodeKind> {
     }
 }
 
+/// Most bytes of a long-name or extended header taken (they are read whole).
+const MAX_EXT_HEADER: u64 = 64 * 1024;
+/// A tar stream may always grow this big, however small the file.
+const STREAM_FLOOR: u64 = 64 << 20;
+
+/// Most bytes a tar stream may produce from a file of `packed` bytes.
+fn stream_limit(packed: u64) -> u64 {
+    packed
+        .saturating_mul(crate::archive::MAX_RATIO)
+        .max(STREAM_FLOOR)
+}
+
+/// A tar size field: octal text, or base-256 when the top bit is set.
+fn tar_size(field: &[u8]) -> u64 {
+    if field.first().is_some_and(|b| b & 0x80 != 0) {
+        let mut v: u64 = 0;
+        for (i, b) in field.iter().enumerate() {
+            let b = if i == 0 { b & 0x7f } else { *b };
+            if v > u64::MAX >> 8 {
+                return u64::MAX;
+            }
+            v = (v << 8) | u64::from(b);
+        }
+        return v;
+    }
+    field
+        .iter()
+        .skip_while(|b| **b == b' ')
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .try_fold(0u64, |v, b| {
+            v.checked_mul(8)?.checked_add(u64::from(b - b'0'))
+        })
+        .unwrap_or(u64::MAX)
+}
+
+enum Walk {
+    /// Collecting the 512 bytes of a header.
+    Header(usize),
+    /// Passing over what a header said follows.
+    Skip(u64),
+}
+
+/// Sits under `tar::Archive`, which reads long-name and extended headers
+/// whole into memory: it refuses such a header over [`MAX_EXT_HEADER`] bytes
+/// before they are read, and any stream that yields more than `limit` bytes.
+struct TarGuard<R> {
+    inner: R,
+    limit: u64,
+    total: u64,
+    block: [u8; 512],
+    walk: Walk,
+}
+
+impl<R: Read> TarGuard<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        TarGuard {
+            inner,
+            limit,
+            total: 0,
+            block: [0; 512],
+            walk: Walk::Header(0),
+        }
+    }
+
+    fn feed(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            match &mut self.walk {
+                Walk::Skip(left) => {
+                    let n = (*left).min(data.len() as u64);
+                    *left -= n;
+                    data = &data[n as usize..];
+                    if *left == 0 {
+                        self.walk = Walk::Header(0);
+                    }
+                }
+                Walk::Header(have) => {
+                    let n = (512 - *have).min(data.len());
+                    self.block[*have..*have + n].copy_from_slice(&data[..n]);
+                    *have += n;
+                    data = &data[n..];
+                    if *have == 512 {
+                        let size = tar_size(&self.block[124..136]);
+                        if matches!(self.block[156], b'L' | b'K' | b'x' | b'g')
+                            && size > MAX_EXT_HEADER
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                crate::tr!(
+                                    "tar의 확장 헤더가 너무 큼 ({}바이트)",
+                                    "A tar extension header is too big ({} bytes)",
+                                    size
+                                ),
+                            ));
+                        }
+                        let padded = size.div_ceil(512).saturating_mul(512);
+                        self.walk = if padded == 0 {
+                            Walk::Header(0)
+                        } else {
+                            Walk::Skip(padded)
+                        };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for TarGuard<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.total = self.total.saturating_add(n as u64);
+        if self.total > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::i18n::t(
+                    "압축이 풀린 크기가 비정상적으로 큼 (압축 폭탄?)",
+                    "The unpacked size is unreasonably big (zip bomb?)",
+                ),
+            ));
+        }
+        self.feed(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+/// The tar stream of the file at `path`, guarded, and the count of packed
+/// bytes taken from the file so far.
+fn open_tar(path: &Path, gz: bool) -> Result<(Box<dyn Read>, Arc<AtomicU64>), String> {
+    let file = File::open(path).map_err(|e| read_err(path, e))?;
+    let len = file.metadata().map_or(0, |m| m.len());
+    let packed = Arc::new(AtomicU64::new(0));
+    let counted = BufReader::new(Counting {
+        inner: file,
+        n: Arc::clone(&packed),
+    });
+    let limit = stream_limit(len);
+    let r: Box<dyn Read> = if gz {
+        Box::new(TarGuard::new(flate2::read::GzDecoder::new(counted), limit))
+    } else {
+        Box::new(TarGuard::new(counted, limit))
+    };
+    Ok((r, packed))
+}
+
 fn tar_index(path: &Path, r: impl Read, idx: &mut Index) -> Result<(), String> {
     let mut archive = tar::Archive::new(r);
     let entries = archive.entries().map_err(|e| read_err(path, e))?;
@@ -209,11 +368,7 @@ fn tar_index(path: &Path, r: impl Read, idx: &mut Index) -> Result<(), String> {
             kind,
             size: if kind == NodeKind::File { e.size() } else { 0 },
             packed: 0,
-            mtime: e
-                .header()
-                .mtime()
-                .ok()
-                .map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+            mtime: e.header().mtime().ok().and_then(epoch_plus),
             mode: e.header().mode().unwrap_or(0) & 0o7777,
             encrypted: false,
         };
@@ -226,10 +381,21 @@ fn tar_index(path: &Path, r: impl Read, idx: &mut Index) -> Result<(), String> {
 
 /// Read the entry list of the archive at `path`.
 pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<Index, String> {
-    let file = File::open(path).map_err(|e| read_err(path, e))?;
     let mut idx = Index::with_cap(windows, cap);
     match kind {
         Kind::Zip => {
+            let mut file = File::open(path).map_err(|e| read_err(path, e))?;
+            // the whole central directory is parsed: refuse a crazy count first
+            if let Some(n) = zip_entry_count(&mut file)
+                && n > MAX_ENTRIES as u64
+            {
+                return Err(crate::tr!(
+                    "항목이 너무 많음 ({}개): {}",
+                    "Too many entries ({}): {}",
+                    n,
+                    path.display()
+                ));
+            }
             let z = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| read_err(path, e))?;
             for i in 0..z.len() {
                 let e = z.by_index_data(i).map_err(|e| read_err(path, e))?;
@@ -238,14 +404,41 @@ pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<
                 }
             }
         }
-        Kind::Tar => tar_index(path, BufReader::new(file), &mut idx)?,
-        Kind::TarGz => tar_index(
-            path,
-            flate2::read::GzDecoder::new(BufReader::new(file)),
-            &mut idx,
-        )?,
+        Kind::Tar | Kind::TarGz => {
+            let (r, _) = open_tar(path, kind == Kind::TarGz)?;
+            tar_index(path, r, &mut idx)?;
+        }
     }
     Ok(idx)
+}
+
+/// How many entries the end of a zip says it has (the zip64 record when
+/// there is one), from its last bytes only.
+fn zip_entry_count(f: &mut File) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    let len = f.seek(SeekFrom::End(0)).ok()?;
+    let take = len.min(22 + 65_535 + 20);
+    f.seek(SeekFrom::Start(len - take)).ok()?;
+    let mut tail = vec![0u8; take as usize];
+    f.read_exact(&mut tail).ok()?;
+    let at = tail.windows(4).rposition(|w| w == EOCD)?;
+    let rec = tail.get(at..at + 22)?;
+    let total = u64::from(u16::from_le_bytes([rec[10], rec[11]]));
+    if total != 0xffff {
+        return Some(total);
+    }
+    // zip64: the locator sits right before the record
+    let loc = tail.get(at.checked_sub(20)?..at)?;
+    if loc[..4] != [0x50, 0x4b, 0x06, 0x07] {
+        return Some(total);
+    }
+    let off = u64::from_le_bytes(loc[8..16].try_into().ok()?);
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut z = [0u8; 56];
+    f.read_exact(&mut z).ok()?;
+    (z[..4] == [0x50, 0x4b, 0x06, 0x06])
+        .then(|| u64::from_le_bytes(z[32..40].try_into().unwrap_or([0; 8])))
 }
 
 /// What an extraction may not do.
@@ -271,6 +464,32 @@ impl Limits {
     fn ratio_ok(&self, packed: u64, written: u64) -> bool {
         written <= self.ratio_floor || written <= packed.max(1).saturating_mul(self.max_ratio)
     }
+}
+
+/// Make one folder, never writable by others whatever the umask says.
+fn make_dir_safely(path: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o755);
+    }
+    b.create(path)
+}
+
+/// Whether `target` is the archive file itself.
+fn is_archive_itself(target: &Path, archive: &Path) -> bool {
+    if target == archive {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(target), fs::metadata(archive)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
 }
 
 fn encrypted_msg() -> String {
@@ -314,6 +533,8 @@ enum Stop {
 
 struct Extractor<'a> {
     dest: &'a Path,
+    /// The archive file: never written over.
+    archive: &'a Path,
     ctl: &'a mut dyn OpControl,
     limits: &'a Limits,
     made: HashSet<PathBuf>,
@@ -328,7 +549,13 @@ struct Extractor<'a> {
 }
 
 impl<'a> Extractor<'a> {
-    fn new(dest: &'a Path, ctl: &'a mut dyn OpControl, limits: &'a Limits, plan: &Plan) -> Self {
+    fn new(
+        dest: &'a Path,
+        archive: &'a Path,
+        ctl: &'a mut dyn OpControl,
+        limits: &'a Limits,
+        plan: &Plan,
+    ) -> Self {
         let mut tops: Vec<(std::ffi::OsString, bool)> = Vec::new();
         for it in &plan.items {
             if let Some(first) = it.rel.components().next() {
@@ -340,6 +567,7 @@ impl<'a> Extractor<'a> {
         }
         Extractor {
             dest,
+            archive,
             ctl,
             limits,
             made: HashSet::new(),
@@ -383,7 +611,7 @@ impl<'a> Extractor<'a> {
                     ));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+                    make_dir_safely(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
                 }
                 Err(e) => return Err(format!("{}: {e}", cur.display())),
             }
@@ -428,6 +656,17 @@ impl<'a> Extractor<'a> {
         let parent = item.rel.parent().unwrap_or(Path::new(""));
         if let Err(e) = self.ensure_dir(parent) {
             self.skip(&item.rel, e);
+            return Ok(());
+        }
+        if is_archive_itself(&target, self.archive) {
+            self.skip(
+                &item.rel,
+                crate::tr!(
+                    "압축 파일 자신이라 건너뜀: {}",
+                    "That is the archive itself, skipped: {}",
+                    item.rel.display()
+                ),
+            );
             return Ok(());
         }
         let mut replaces = false;
@@ -484,7 +723,8 @@ impl<'a> Extractor<'a> {
         #[cfg(unix)]
         if item.mode != 0 {
             use std::os::unix::fs::PermissionsExt;
-            let _ = out.set_permissions(fs::Permissions::from_mode((item.mode & 0o777) | 0o600));
+            // what the archive says, but never writable by others
+            let _ = out.set_permissions(fs::Permissions::from_mode((item.mode & 0o755) | 0o600));
         }
         drop(out);
         if replaces {
@@ -597,18 +837,13 @@ impl<'a> Extractor<'a> {
                 }
             }
         }
-        let file = File::open(path).map_err(|e| Stop::Fatal(read_err(path, e)))?;
-        let packed = Arc::new(AtomicU64::new(0));
-        let counted = Counting {
-            inner: file,
-            n: Arc::clone(&packed),
-        };
-        if gz {
-            let r = flate2::read::GzDecoder::new(BufReader::new(counted));
-            self.tar_stream(path, r, wanted, &Basis::Stream(packed))
+        let (r, packed) = open_tar(path, gz).map_err(Stop::Fatal)?;
+        let basis = if gz {
+            Basis::Stream(packed)
         } else {
-            self.tar_stream(path, BufReader::new(counted), wanted, &Basis::None)
-        }
+            Basis::None
+        };
+        self.tar_stream(path, r, wanted, &basis)
     }
 
     fn tar_stream(
@@ -664,6 +899,12 @@ pub fn extract(
             dest.display()
         ));
     }
+    if plan.overflow {
+        return OpReport::failed(crate::i18n::t(
+            "선언된 크기의 합이 너무 커서 풀지 않음",
+            "The declared sizes add up to too much, not extracting",
+        ));
+    }
     if let Some(free) = limits.free_bytes
         && plan.bytes > free
     {
@@ -674,7 +915,7 @@ pub fn extract(
             free
         ));
     }
-    let mut x = Extractor::new(dest, ctl, limits, plan);
+    let mut x = Extractor::new(dest, path, ctl, limits, plan);
     for why in &plan.refused {
         x.skipped += 1;
         x.warnings.push(why.clone());
@@ -713,7 +954,6 @@ pub fn extract_head(
     max_bytes: u64,
     out: &Path,
 ) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| read_err(path, e))?;
     let not_a_file = || {
         crate::i18n::t(
             "폴더나 링크는 열 수 없음",
@@ -728,6 +968,7 @@ pub fn extract_head(
     };
     match kind {
         Kind::Zip => {
+            let file = File::open(path).map_err(|e| read_err(path, e))?;
             let mut z =
                 zip::ZipArchive::new(BufReader::new(file)).map_err(|e| read_err(path, e))?;
             let raw = z.by_index_data(ordinal).map_err(|e| read_err(path, e))?;
@@ -741,14 +982,10 @@ pub fn extract_head(
             let mut f = z.by_index(ordinal).map_err(|e| read_err(path, e))?;
             write(&mut f)
         }
-        Kind::Tar => tar_head(path, BufReader::new(file), ordinal, &write, &not_a_file),
-        Kind::TarGz => tar_head(
-            path,
-            flate2::read::GzDecoder::new(BufReader::new(file)),
-            ordinal,
-            &write,
-            &not_a_file,
-        ),
+        Kind::Tar | Kind::TarGz => {
+            let (r, _) = open_tar(path, kind == Kind::TarGz)?;
+            tar_head(path, r, ordinal, &write, &not_a_file)
+        }
     }
 }
 
@@ -1601,6 +1838,384 @@ mod tests {
             );
             assert!(extract_head(&p, kind, 9, 10, &out).is_err());
         }
+    }
+
+    // ---- review round: limits, hostile archives ----
+
+    /// A tar header block of type `typeflag` that claims `size` bytes.
+    fn header_block(typeflag: u8, size: u64) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.set_path("x").unwrap();
+        h.set_size(size.min(0o77_777_777_777));
+        h.set_mode(0o644);
+        h.set_cksum();
+        let mut b = h.as_bytes().to_vec();
+        if size > 0o77_777_777_777 {
+            // base-256 size field
+            b[124] = 0x80;
+            b[125..136].fill(0);
+            b[128..136].copy_from_slice(&size.to_be_bytes());
+        }
+        b[156] = typeflag;
+        // checksum over the header with the field as spaces
+        let sum: u32 = b[..512]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    u32::from(*v)
+                }
+            })
+            .sum();
+        let f = format!("{sum:06o}\0 ");
+        b[148..156].copy_from_slice(f.as_bytes());
+        b
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn a_huge_tar_mtime_is_unknown_not_a_panic() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("m.tar");
+        let mut h = tar::Header::new_gnu();
+        h.set_path("x").unwrap();
+        h.set_size(0);
+        h.set_mode(0o644);
+        let m = &mut h.as_gnu_mut().unwrap().mtime;
+        m[0] = 0x80;
+        m[1..].fill(0xff);
+        h.set_cksum();
+        let mut v = h.as_bytes().to_vec();
+        v.extend([0u8; 1024]);
+        std::fs::write(&p, v).unwrap();
+        let s = ArchiveSession::new(p, Kind::Tar);
+        let idx = s.index().unwrap();
+        assert!(idx.node(&[], "x").unwrap().mtime.is_none());
+        // and the session is still usable
+        assert!(s.index().is_ok());
+    }
+
+    #[test]
+    fn a_poisoned_cache_does_not_break_the_session() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.zip");
+        zip_with(&p, &[Item::File("one", b"1")]);
+        let s = Arc::new(ArchiveSession::new(p, Kind::Zip));
+        let s2 = Arc::clone(&s);
+        let _ = std::thread::spawn(move || {
+            let _g = s2.cache.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(s.index().is_ok());
+        assert!(s.cached().is_some());
+        let _ = s.notice();
+    }
+
+    #[test]
+    fn peeking_at_the_cache_never_waits_for_a_read() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.zip");
+        zip_with(&p, &[Item::File("one", b"1")]);
+        let s = Arc::new(ArchiveSession::new(p, Kind::Zip));
+        let busy = s.read_lock.lock().unwrap(); // a read in progress
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = Arc::clone(&s);
+        std::thread::spawn(move || {
+            let _ = tx.send((s2.cached().is_none(), s2.notice().is_none()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(busy);
+        assert_eq!(got.unwrap(), (true, true));
+    }
+
+    #[test]
+    fn a_huge_longname_or_pax_header_is_refused_before_it_is_read() {
+        for flag in *b"LKxg" {
+            // only the header: the claimed 1 GiB never has to exist
+            let bytes = header_block(flag, 1 << 30);
+            for (kind, name, data) in [
+                (Kind::Tar, "a.tar", bytes.clone()),
+                (Kind::TarGz, "a.tar.gz", gz(&bytes)),
+            ] {
+                let t = tempfile::tempdir().unwrap();
+                let p = t.path().join(name);
+                std::fs::write(&p, data).unwrap();
+                let r = read_index(&p, kind, false, 100);
+                assert!(r.is_err(), "{flag} {kind:?}");
+                let out = t.path().join("o");
+                assert!(
+                    extract_head(&p, kind, 0, 10, &out).is_err(),
+                    "{flag} {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_streamed_longname_over_the_limit_is_refused_in_a_tgz() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("ln.tar.gz");
+        let mut e = flate2::write::GzEncoder::new(
+            std::fs::File::create(&p).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let size: u64 = 8 << 20;
+        e.write_all(&header_block(b'L', size)).unwrap();
+        let chunk = vec![b'a'; 1 << 20];
+        for _ in 0..(size >> 20) {
+            e.write_all(&chunk).unwrap();
+        }
+        e.write_all(&header_block(b'0', 0)).unwrap();
+        e.write_all(&[0u8; 1024]).unwrap();
+        e.finish().unwrap();
+        assert!(read_index(&p, Kind::TarGz, false, 100).is_err());
+    }
+
+    #[test]
+    fn an_ordinary_long_name_still_lists() {
+        for (kind, name) in [(Kind::Tar, "a.tar"), (Kind::TarGz, "a.tar.gz")] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join(name);
+            let long = format!("{}/f.txt", "d".repeat(150));
+            // the real Builder writes a longname entry for it
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, &long, &b"x"[..]).unwrap();
+            let bytes = b.into_inner().unwrap();
+            std::fs::write(&p, if kind == Kind::Tar { bytes } else { gz(&bytes) }).unwrap();
+            let idx = read_index(&p, kind, false, 100).unwrap();
+            assert_eq!(names_at(&idx, &[]), vec!["d".repeat(150)], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_stream_guard_stops_more_bytes_than_allowed() {
+        let data = vec![0u8; 5000];
+        let mut g = TarGuard::new(&data[..], 4096);
+        let mut out = Vec::new();
+        assert!(g.read_to_end(&mut out).is_err());
+        let mut g = TarGuard::new(&data[..], 5000);
+        let mut out = Vec::new();
+        assert!(g.read_to_end(&mut out).is_ok());
+        assert_eq!(out.len(), 5000);
+        assert!(stream_limit(10) >= 64 << 20);
+        assert_eq!(
+            stream_limit(1 << 30),
+            (1u64 << 30) * crate::archive::MAX_RATIO
+        );
+    }
+
+    #[test]
+    fn an_entry_bigger_than_its_header_says_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().to_path_buf();
+        let plan = Plan::default();
+        let mut ctl = Ctl::default();
+        let limits = Limits::default();
+        let arc = t.path().join("none.zip");
+        let mut x = Extractor::new(&dest, &arc, &mut ctl, &limits, &plan);
+        let item = PlanItem {
+            ordinal: Some(0),
+            rel: PathBuf::from("f.txt"),
+            kind: NodeKind::File,
+            size: 5,
+            packed: 5,
+            encrypted: false,
+            mtime: None,
+            mode: 0,
+        };
+        let mut data: &[u8] = b"0123456789";
+        let r = x.write_file(&item, &mut data, &Basis::None);
+        assert!(matches!(r, Err(Stop::Fatal(_))));
+        let left: Vec<_> = std::fs::read_dir(&dest).unwrap().collect();
+        assert!(left.is_empty(), "no partial file: {left:?}");
+    }
+
+    #[test]
+    fn overflowing_declared_sizes_stop_the_extraction() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let plan = Plan {
+            bytes: u64::MAX,
+            overflow: true,
+            ..Plan::default()
+        };
+        let r = extract(
+            &t.path().join("x.zip"),
+            Kind::Zip,
+            &plan,
+            &dest,
+            &mut Ctl::default(),
+            &Limits::default(),
+        );
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+    }
+
+    #[test]
+    fn case_variants_never_overwrite_without_asking() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("c.zip");
+        zip_with(
+            &p,
+            &[Item::File("A.txt", b"upper"), Item::File("a.txt", b"lower")],
+        );
+        let dest = t.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        // is this folder case-blind?
+        std::fs::write(dest.join("Probe"), "").unwrap();
+        let blind = dest.join("probe").exists();
+        std::fs::remove_file(dest.join("Probe")).unwrap();
+        let mut ctl = Ctl {
+            answer: Some(ConflictAction::Skip),
+            ..Ctl::default()
+        };
+        let r = run(
+            &p,
+            Kind::Zip,
+            &[],
+            &["A.txt", "a.txt"],
+            &dest,
+            &mut ctl,
+            &Limits::default(),
+        );
+        assert_eq!(r.outcome, OpOutcome::Done);
+        if blind {
+            assert_eq!(ctl.asked.len(), 1, "the second name hits the first file");
+            assert_eq!(
+                std::fs::read_to_string(dest.join("A.txt")).unwrap(),
+                "upper"
+            );
+            assert_eq!(r.skipped, 1);
+        } else {
+            assert!(ctl.asked.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(dest.join("a.txt")).unwrap(),
+                "lower"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_files_are_never_group_or_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.tar");
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, mode) in [("w.txt", 0o777u32), ("x.sh", 0o755), ("r.txt", 0o400)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(mode);
+            h.set_cksum();
+            b.append_data(&mut h, format!("d/{name}"), &b"x"[..])
+                .unwrap();
+        }
+        std::fs::write(&p, b.into_inner().unwrap()).unwrap();
+        let dest = t.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let r = run(
+            &p,
+            Kind::Tar,
+            &[],
+            &["d"],
+            &dest,
+            &mut Ctl::default(),
+            &Limits::default(),
+        );
+        assert_eq!(r.outcome, OpOutcome::Done);
+        let mode = |n: &str| {
+            std::fs::metadata(dest.join("d").join(n))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("w.txt") & 0o022, 0, "{:o}", mode("w.txt"));
+        assert_eq!(mode("x.sh") & 0o022, 0);
+        assert_ne!(mode("x.sh") & 0o100, 0, "still runnable");
+        assert_eq!(
+            mode("r.txt") & 0o600,
+            0o600,
+            "the owner can always replace it"
+        );
+        let dir = std::fs::metadata(dest.join("d"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir & 0o022, 0);
+    }
+
+    #[test]
+    fn an_entry_never_replaces_the_archive_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.zip");
+        zip_with(
+            &p,
+            &[Item::File("a.zip", b"not a zip"), Item::File("b.txt", b"b")],
+        );
+        let before = std::fs::read(&p).unwrap();
+        let mut ctl = Ctl {
+            answer: Some(ConflictAction::Overwrite),
+            ..Ctl::default()
+        };
+        let r = run(
+            &p,
+            Kind::Zip,
+            &[],
+            &["a.zip", "b.txt"],
+            t.path(),
+            &mut ctl,
+            &Limits::default(),
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        assert!(ctl.asked.is_empty(), "not even asked");
+        assert_eq!(r.skipped, 1);
+        assert!(t.path().join("b.txt").is_file());
+    }
+
+    #[test]
+    fn a_zip64_central_directory_with_too_many_entries_is_refused_unread() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("big.zip");
+        let mut v = Vec::new();
+        // zip64 end of central directory record
+        v.extend(0x0606_4b50u32.to_le_bytes());
+        v.extend(44u64.to_le_bytes());
+        v.extend([45u8, 0, 45, 0]);
+        v.extend([0u8; 8]); // disk numbers
+        v.extend(50_000_000u64.to_le_bytes()); // entries on this disk
+        v.extend(50_000_000u64.to_le_bytes()); // entries total
+        v.extend(0u64.to_le_bytes()); // size
+        v.extend(0u64.to_le_bytes()); // offset
+        // locator
+        v.extend(0x0706_4b50u32.to_le_bytes());
+        v.extend(0u32.to_le_bytes());
+        v.extend(0u64.to_le_bytes()); // where the record is
+        v.extend(1u32.to_le_bytes());
+        // end of central directory
+        v.extend(0x0605_4b50u32.to_le_bytes());
+        v.extend([0xffu8; 2]);
+        v.extend([0xffu8; 2]);
+        v.extend([0xffu8; 2]);
+        v.extend([0xffu8; 2]);
+        v.extend([0xffu8; 4]);
+        v.extend([0xffu8; 4]);
+        v.extend([0u8; 2]);
+        std::fs::write(&p, v).unwrap();
+        let e = read_index(&p, Kind::Zip, false, 1000).unwrap_err();
+        assert!(e.contains("50000000"), "{e}");
     }
 
     #[test]
