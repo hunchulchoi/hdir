@@ -186,6 +186,8 @@ const PLACE_CHECKS: usize = 4;
 /// Tree folders read at once; the rest wait (a slow mount never piles up
 /// threads).
 const TREE_READERS: usize = 4;
+/// How many recent folders the directory tree lists above it.
+const TREE_RECENT: usize = 10;
 
 /// The open popup menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1207,6 +1209,17 @@ impl App {
         // what an earlier tree still waits for is no longer wanted
         self.tree_queue.clear();
         let mut tree = crate::tree::TreeView::new(&self.active_panel().cwd);
+        self.track_history();
+        // the folder it opens on is already highlighted in the tree
+        let here = self.active_panel().cwd.clone();
+        let recent: Vec<PathBuf> = self
+            .history
+            .paths()
+            .into_iter()
+            .filter(|p| *p != here)
+            .take(TREE_RECENT)
+            .collect();
+        tree.set_places(&self.favorites, &recent);
         let wanted = tree.wanted();
         self.tree = Some(tree);
         self.read_tree(wanted);
@@ -6294,6 +6307,61 @@ mod tests {
         assert!(app.tree.is_none());
         settle(&mut app);
         assert_eq!(app.panels[0].cwd, root.join("bdir"));
+        drop(t);
+    }
+
+    #[test]
+    fn the_tree_lists_favorites_and_recent_folders_to_go_to() {
+        let (t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        let bdir = root.join("bdir");
+        app.favorites = vec![bdir.clone()];
+        // visit adir and come back: it is recent
+        cursor_to(&mut app, "adir");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        press(&mut app, KeyCode::Backspace);
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, root);
+        tree_inside(&mut app, t.path());
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.cursor(), root.as_path(), "still on the panel's folder");
+        let text = draw_text(&mut app, 80, 24);
+        assert!(
+            text.contains("즐겨찾기 (F11)") || text.contains("Favorites (F11)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("최근 방문 (F12)") || text.contains("Recent (F12)"),
+            "{text}"
+        );
+        let places: Vec<PathBuf> = app
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows()
+            .iter()
+            .filter(|r| r.kind == crate::tree::RowKind::Place)
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(places.first(), Some(&bdir), "{places:?}");
+        assert!(places.contains(&root.join("adir")), "{places:?}");
+        assert!(
+            !places.contains(&root),
+            "not the folder it opened on: {places:?}"
+        );
+        // Home, then up past the recent folders to the favorite; Enter
+        press(&mut app, KeyCode::Home);
+        for _ in 0..places.len() {
+            press(&mut app, KeyCode::Up);
+        }
+        assert_eq!(app.tree.as_ref().unwrap().cursor(), bdir.as_path());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.tree.is_none());
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, bdir);
         drop(t);
     }
 

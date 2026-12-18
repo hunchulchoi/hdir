@@ -34,6 +34,10 @@ pub enum RowKind {
     Loading,
     /// Placeholder under an expanded folder that could not be read.
     Error(String),
+    /// A section title above the tree (`★ 즐겨찾기`, or empty for a gap).
+    Heading(String),
+    /// A favorite or recent folder, `name` as shown.
+    Place,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,10 @@ pub struct TreeView {
     children: HashMap<PathBuf, Children>,
     /// The folder under the cursor (stays on it while rows change).
     cursor: PathBuf,
+    /// Favorites and recent folders: rows shown above the tree.
+    places: Vec<Row>,
+    /// The cursor is on `places[i]` instead of in the tree.
+    on_place: Option<usize>,
     pub scroll: usize,
     /// [`TreeView::rows`], kept until the tree changes (cursor moves and
     /// redraws reuse it).
@@ -83,10 +91,51 @@ impl TreeView {
             expanded: ch.into_iter().collect(),
             children: HashMap::new(),
             cursor: start.to_path_buf(),
+            places: Vec::new(),
+            on_place: None,
             scroll: 0,
             cache: Default::default(),
             builds: Default::default(),
         }
+    }
+
+    /// Show `favorites` and `recent` folders above the tree, each list
+    /// under its heading (an empty list is left out).
+    pub fn set_places(&mut self, favorites: &[PathBuf], recent: &[PathBuf]) {
+        let mut rows = Vec::new();
+        let sections = [
+            (
+                crate::i18n::t("★ 즐겨찾기 (F11)", "★ Favorites (F11)"),
+                favorites,
+            ),
+            (crate::i18n::t("최근 방문 (F12)", "Recent (F12)"), recent),
+        ];
+        let heading = |t: &str| Row {
+            path: PathBuf::new(),
+            name: String::new(),
+            depth: 0,
+            kind: RowKind::Heading(t.to_string()),
+            lasts: Vec::new(),
+        };
+        for (title, list) in sections {
+            if list.is_empty() {
+                continue;
+            }
+            rows.push(heading(title));
+            rows.extend(list.iter().map(|p| Row {
+                path: p.clone(),
+                name: crate::ui::tilde_path(p),
+                depth: 0,
+                kind: RowKind::Place,
+                lasts: Vec::new(),
+            }));
+        }
+        if !rows.is_empty() {
+            rows.push(heading(""));
+        }
+        self.places = rows;
+        self.on_place = None;
+        self.changed();
     }
 
     /// Expanded folders with no listing yet; each is marked as loading.
@@ -152,7 +201,7 @@ impl TreeView {
         if let Some(r) = self.cache.borrow().as_ref() {
             return std::sync::Arc::clone(r);
         }
-        let mut out = Vec::new();
+        let mut out = self.places.clone();
         let name = self.root.to_string_lossy().into_owned();
         self.push(&mut out, &self.root, name, false, 0, Vec::new());
         self.builds.set(self.builds.get() + 1);
@@ -204,6 +253,9 @@ impl TreeView {
     /// Index of the cursor row (the nearest folder row when the cursor's
     /// folder is not shown).
     pub fn cursor_index(&self, rows: &[Row]) -> usize {
+        if let Some(i) = self.on_place {
+            return i;
+        }
         rows.iter()
             .position(|r| r.path == self.cursor && matches!(r.kind, RowKind::Folder { .. }))
             .or_else(|| {
@@ -213,11 +265,15 @@ impl TreeView {
                         .position(|r| r.path == *a && matches!(r.kind, RowKind::Folder { .. }))
                 })
             })
-            .unwrap_or(0)
+            .unwrap_or(self.places.len())
     }
 
+    /// The folder under the cursor (a place's folder when on one).
     pub fn cursor(&self) -> &Path {
-        &self.cursor
+        match self.on_place {
+            Some(i) => &self.places[i].path,
+            None => &self.cursor,
+        }
     }
 
     /// The folder of the highlighted row: the cursor, or while it is not
@@ -229,21 +285,28 @@ impl TreeView {
             .map_or_else(|| self.cursor.clone(), |r| r.path.clone())
     }
 
-    /// Move by `delta` folder rows (placeholders are skipped).
+    /// Move by `delta` folder or place rows (placeholders and headings are
+    /// skipped).
     pub fn move_by(&mut self, delta: isize) {
         let rows = self.rows();
-        let folders: Vec<usize> = (0..rows.len())
-            .filter(|&i| matches!(rows[i].kind, RowKind::Folder { .. }))
+        let stops: Vec<usize> = (0..rows.len())
+            .filter(|&i| matches!(rows[i].kind, RowKind::Folder { .. } | RowKind::Place))
             .collect();
         let here = self.cursor_index(&rows);
-        let at = folders.iter().position(|&i| i == here).unwrap_or(0) as isize;
-        let to = (at + delta).clamp(0, folders.len() as isize - 1) as usize;
-        if let Some(&i) = folders.get(to) {
-            self.cursor = rows[i].path.clone();
+        let at = stops.iter().position(|&i| i == here).unwrap_or(0) as isize;
+        let to = (at + delta).clamp(0, stops.len() as isize - 1) as usize;
+        if let Some(&i) = stops.get(to) {
+            if i < self.places.len() {
+                self.on_place = Some(i);
+            } else {
+                self.on_place = None;
+                self.cursor = rows[i].path.clone();
+            }
         }
     }
 
     pub fn home(&mut self) {
+        self.on_place = None;
         self.cursor = self.root.clone();
     }
 
@@ -253,6 +316,9 @@ impl TreeView {
 
     /// Expand the cursor folder; the listings to read (empty if none).
     pub fn expand(&mut self) -> Vec<PathBuf> {
+        if self.on_place.is_some() {
+            return Vec::new();
+        }
         let rows = self.rows();
         let i = self.cursor_index(&rows);
         if let RowKind::Folder { link: false, .. } = rows[i].kind
@@ -266,6 +332,9 @@ impl TreeView {
     /// Collapse the cursor folder, or when it is collapsed (or a link) go
     /// to its parent.
     pub fn collapse(&mut self) {
+        if self.on_place.is_some() {
+            return;
+        }
         let rows = self.rows();
         let i = self.cursor_index(&rows);
         let p = rows[i].path.clone();
@@ -367,6 +436,8 @@ pub fn row_text(row: &Row) -> String {
                 crate::tr!("읽을 수 없음: {e}", "Cannot read: {e}")
             );
         }
+        RowKind::Heading(t) => return t.clone(),
+        RowKind::Place => return format!("  {}", row.name),
     };
     format!("{}{mark}{}", prefix(row), row.name)
 }
@@ -412,9 +483,20 @@ pub fn render(
                     RowKind::Folder { .. } => base.fg(theme.dir),
                     RowKind::Loading => base.fg(theme.hidden),
                     RowKind::Error(_) => base.fg(theme.error),
+                    RowKind::Heading(_) => base
+                        .fg(theme.title)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                    RowKind::Place => base.fg(theme.dir),
                 }
             };
-            Line::styled(crate::ui::fit_width(&row_text(r), w), style)
+            // a place keeps the end of its path, which tells them apart
+            let text = match r.kind {
+                RowKind::Place => {
+                    format!("  {}", crate::ui::tail_width(&r.name, w.saturating_sub(2)))
+                }
+                _ => row_text(r),
+            };
+            Line::styled(crate::ui::fit_width(&text, w), style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -731,5 +813,121 @@ mod tests {
         t.collapse();
         assert!(!names(&t).contains(&"        a".to_string()));
         assert!(t.row_builds() > built);
+    }
+
+    #[test]
+    fn favorites_and_recent_folders_come_first_and_can_be_picked() {
+        let mut t = tree();
+        t.set_places(
+            &[PathBuf::from("/home/me")],
+            &[PathBuf::from("/usr"), PathBuf::from("/home")],
+        );
+        let rows = t.rows();
+        let kinds: Vec<&RowKind> = rows.iter().take(7).map(|r| &r.kind).collect();
+        assert!(matches!(kinds[0], RowKind::Heading(_)));
+        assert!(matches!(kinds[1], RowKind::Place));
+        assert!(matches!(kinds[2], RowKind::Heading(_)));
+        assert!(matches!(kinds[3], RowKind::Place));
+        assert!(matches!(kinds[4], RowKind::Place));
+        assert!(
+            matches!(kinds[5], RowKind::Heading(_)),
+            "a gap before the tree"
+        );
+        assert_eq!(rows[6].path, Path::new("/"));
+        // the cursor stays on the start folder in the tree, not the favorite
+        assert_eq!(rows[t.cursor_index(&rows)].path, Path::new("/home/me"));
+        assert!(matches!(
+            rows[t.cursor_index(&rows)].kind,
+            RowKind::Folder { .. }
+        ));
+        // up from the tree's top reaches the places, skipping headings
+        t.home();
+        t.move_by(-1);
+        assert_eq!(t.shown(), Path::new("/home"));
+        t.move_by(-1);
+        assert_eq!(t.shown(), Path::new("/usr"));
+        t.move_by(-1);
+        assert_eq!(t.shown(), Path::new("/home/me"));
+        t.move_by(-5);
+        assert_eq!(t.shown(), Path::new("/home/me"), "the first favorite");
+        // a place is not expanded or collapsed
+        let before = names(&t);
+        assert!(t.expand().is_empty());
+        t.collapse();
+        assert_eq!(names(&t), before);
+        assert_eq!(t.shown(), Path::new("/home/me"));
+        // and down again into the tree
+        t.move_by(3);
+        assert_eq!(t.shown(), Path::new("/"));
+        assert!(matches!(
+            t.rows()[t.cursor_index(&t.rows())].kind,
+            RowKind::Folder { .. }
+        ));
+    }
+
+    #[test]
+    fn an_empty_section_is_not_shown() {
+        let mut t = tree();
+        t.set_places(&[], &[PathBuf::from("/usr")]);
+        let rows = t.rows();
+        assert!(matches!(rows[0].kind, RowKind::Heading(_)));
+        assert_eq!(rows[1].path, Path::new("/usr"));
+        assert!(matches!(rows[2].kind, RowKind::Heading(_)));
+        assert_eq!(rows[3].path, Path::new("/"));
+        t.set_places(&[], &[]);
+        assert_eq!(t.rows()[0].path, Path::new("/"), "no places, no headings");
+    }
+
+    #[test]
+    fn places_snapshot_styles_scroll_and_long_paths() {
+        use ratatui::style::Modifier;
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = tree();
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            t.set_places(
+                &[PathBuf::from("/home/me")],
+                &[PathBuf::from("/srv/projects/very-long-name/the-end")],
+            )
+        });
+        let b = draw(&mut t, 30, 14);
+        assert_eq!(
+            text_rows(&b)[1..6],
+            [
+                "│★ Favorites (F11)           │",
+                "│  /home/me                  │",
+                "│Recent (F12)                │",
+                "│  …ts/very-long-name/the-end│",
+                "│                            │",
+            ]
+        );
+        assert!(b[(1, 1)].modifier.contains(Modifier::BOLD), "a heading");
+        assert_eq!(b[(1, 1)].fg, theme.title);
+        assert_eq!(b[(3, 2)].fg, theme.dir, "a place");
+        // narrow: the end of a long path is what is kept
+        let b = draw(&mut t, 20, 14);
+        assert_eq!(text_rows(&b)[4], "│  …ng-name/the-end│");
+        // short: the cursor's row is in view, and moving up brings the places
+        let b = draw(&mut t, 30, 5);
+        assert!(
+            text_rows(&b).iter().any(|r| r.contains("-me")),
+            "{:?}",
+            text_rows(&b)
+        );
+        t.home();
+        t.move_by(-2);
+        let b = draw(&mut t, 30, 5);
+        assert!(text_rows(&b).iter().any(|r| r.contains("/home/me")));
+        // a listing that arrives while on a place leaves the cursor there
+        t.expand();
+        t.loaded(Path::new("/usr"), sorted(vec![sub("/usr", "lib")]));
+        assert_eq!(t.shown(), Path::new("/home/me"));
+        // PageDown from a place goes into the tree; End to the last folder
+        t.move_by(3);
+        assert!(matches!(
+            t.rows()[t.cursor_index(&t.rows())].kind,
+            RowKind::Folder { .. }
+        ));
+        t.end();
+        assert_eq!(t.shown(), Path::new("/usr"));
     }
 }
