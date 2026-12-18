@@ -2922,16 +2922,16 @@ impl App {
             (
                 crate::i18n::t("선택", "Select"),
                 crate::i18n::t(
-                    "패턴 (; 로 여러 개, 폴더는 끝에 /):",
-                    "Pattern (; for several, / ends a folder):",
+                    "패턴 (; 여러 개, 끝 /=폴더, 예 *.log >10M older:7d):",
+                    "Pattern (; several, end / = folders, e.g. *.log >10M older:7d):",
                 ),
             )
         } else {
             (
                 crate::i18n::t("선택 해제", "Unselect"),
                 crate::i18n::t(
-                    "패턴 (; 로 여러 개, 폴더는 끝에 /):",
-                    "Pattern (; for several, / ends a folder):",
+                    "패턴 (; 여러 개, 끝 /=폴더, 예 *.log >10M older:7d):",
+                    "Pattern (; several, end / = folders, e.g. *.log >10M older:7d):",
                 ),
             )
         };
@@ -2939,6 +2939,23 @@ impl App {
             Dialog::input(title, prompt, "*"),
             PendingAction::SelectPattern { select },
         ));
+    }
+
+    /// Alt+= / Alt+-: the files with the cursor file's extension.
+    fn select_same_extension(&mut self, select: bool) {
+        self.status = None;
+        match self.active_panel_mut().select_same_extension(select) {
+            Some(_) => self.selection_status(),
+            None => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "파일에 커서를 두고 누르세요 (폴더는 해당 없음)",
+                        "Put the cursor on a file (folders do not count)",
+                    )
+                    .to_string(),
+                )
+            }
+        }
     }
 
     fn selection_status(&mut self) {
@@ -3572,6 +3589,8 @@ impl App {
             Action::CycleColumns => self.cycle_columns(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
+            Action::SelectSameExt => self.select_same_extension(true),
+            Action::UnselectSameExt => self.select_same_extension(false),
             Action::InvertSelect => {
                 self.active_panel_mut().invert_selection();
                 self.selection_status();
@@ -5797,8 +5816,11 @@ impl App {
                 self.start_search(pattern, text);
             }
             (PendingAction::SelectPattern { select }, DialogResult::Submitted(text)) => {
-                self.active_panel_mut().select_matching(&text, select);
-                self.selection_status();
+                let now = (self.clock)();
+                match self.active_panel_mut().select_matching(&text, select, now) {
+                    Ok(_) => self.selection_status(),
+                    Err(msg) => self.status = Some(msg),
+                }
             }
             (PendingAction::Mkdir { .. }, DialogResult::Submitted(name)) => {
                 if self.busy() {
@@ -11375,6 +11397,121 @@ mod tests {
             };
             assert_eq!(paths, &[app.panels[0].cwd.join("c.md")]);
             drop(t);
+        }
+
+        /// `big.log` 20 MiB, `small.log`, `old.tmp` (10 days old), `new.tmp`
+        /// on top of [`files_app`]; sizes by `set_len`, no data written.
+        fn rules_app() -> (TempDir, App) {
+            let (t, mut app) = files_app();
+            let now = std::time::SystemTime::now();
+            for (n, size, age) in [
+                ("big.log", 20u64 << 20, 60u64),
+                ("small.log", 5, 60),
+                ("old.tmp", 5, 10 * 86_400),
+                ("new.tmp", 5, 60),
+            ] {
+                let f = fs::File::create(t.path().join(n)).unwrap();
+                f.set_len(size).unwrap();
+                f.set_modified(now - Duration::from_secs(age)).unwrap();
+            }
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        fn run_select(app: &mut App, key: char, rule: &str) {
+            press(app, KeyCode::Char(key));
+            press(app, KeyCode::Backspace);
+            type_text(app, rule);
+            press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn plus_with_conditions_selects_by_size_and_age() {
+            let (_t, mut app) = rules_app();
+            run_select(&mut app, '+', "*.log >10M; *.tmp older:7d");
+            assert_eq!(selected(&app), ["big.log", "old.tmp"]);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(
+                text.contains("2개 선택") || text.contains("2 selected"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn minus_with_conditions_unselects_only_what_matches() {
+            let (_t, mut app) = rules_app();
+            run_select(&mut app, '+', "*.log;*.tmp");
+            assert_eq!(selected(&app).len(), 4);
+            run_select(&mut app, '-', ">10M; older:7d");
+            assert_eq!(selected(&app), ["new.tmp", "small.log"]);
+        }
+
+        #[test]
+        fn a_bad_rule_shows_a_message_and_keeps_the_selection() {
+            let (_t, mut app) = rules_app();
+            run_select(&mut app, '+', "c.md");
+            run_select(&mut app, '+', "*.log >10Q");
+            assert_eq!(selected(&app), ["c.md"]);
+            assert!(app.dialog.is_none());
+            let text = draw_text(&mut app, 100, 24);
+            assert!(text.contains(">10Q"), "{text}");
+            assert!(
+                !text.contains("개 선택") && !text.contains(" selected"),
+                "{text}"
+            );
+            run_select(&mut app, '-', "newer:xx");
+            assert_eq!(selected(&app), ["c.md"]);
+        }
+
+        #[test]
+        fn alt_equals_and_alt_minus_select_and_unselect_the_cursor_extension() {
+            let (_t, mut app) = rules_app();
+            cursor_to(&mut app, "a.rs");
+            press_mods(&mut app, KeyCode::Char('='), KeyModifiers::ALT);
+            assert_eq!(selected(&app), ["B.RS", "a.rs", "한글 파일.rs"]);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(
+                text.contains("3개 선택") || text.contains("3 selected"),
+                "{text}"
+            );
+            cursor_to(&mut app, "B.RS");
+            press_mods(&mut app, KeyCode::Char('-'), KeyModifiers::ALT);
+            assert!(selected(&app).is_empty());
+            // a folder is ignored, with a hint
+            cursor_to(&mut app, "adir");
+            press_mods(&mut app, KeyCode::Char('='), KeyModifiers::ALT);
+            assert!(selected(&app).is_empty());
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn the_quick_filter_takes_conditions_and_ignores_a_half_typed_one() {
+            let (_t, mut app) = rules_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, ">");
+            assert!(app.filter_input.is_some());
+            assert!(
+                shown(&app).contains(&"small.log".to_string()),
+                "no filter yet"
+            );
+            assert!(app.panels[0].filter_invalid());
+            type_text(&mut app, "10M");
+            assert_eq!(shown(&app), ["..", "big.log"]);
+            assert!(!app.panels[0].filter_invalid());
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(shown(&app), ["..", "big.log"]);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(text.contains(">10M"), "{text}");
+        }
+
+        #[test]
+        fn the_help_lists_the_extension_keys_and_the_rule_syntax() {
+            let (_t, app) = rules_app();
+            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            assert!(help.contains("Alt+=") && help.contains("Alt+-"), "{help}");
+            for needle in [">10M", "newer:7d", "ext:rs,toml", "kind:dir", "\\>"] {
+                assert!(help.contains(needle), "{needle}");
+            }
         }
 
         #[test]

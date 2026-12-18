@@ -275,6 +275,10 @@ fn title_for(panel: &Panel, width: usize) -> String {
     }
     if let Some(f) = panel.filter() {
         s.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
+        if panel.filter_invalid() {
+            // a half-typed condition: nothing is hidden yet
+            s.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
+        }
     }
     if panel.loading.is_some() {
         s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
@@ -1527,6 +1531,20 @@ mod tests {
         assert!(t.contains("[크기↓]") || t.contains("[Size↓]"), "{t}");
         pa.clear_filter();
         assert!(!title_for(&pa, 200).contains(f));
+    }
+
+    #[test]
+    fn a_title_hints_at_a_filter_that_is_not_a_valid_rule() {
+        let (a, _) = setup();
+        let mut pa = Panel::new(a.path());
+        pa.set_filter(">1");
+        assert!(!title_for(&pa, 200).contains("확인") && !title_for(&pa, 200).contains("check"));
+        pa.set_filter(">1Q");
+        let t = title_for(&pa, 200);
+        assert!(
+            t.contains(">1Q") && (t.contains("(조건 확인)") || t.contains("(check condition)")),
+            "{t}"
+        );
     }
 
     #[test]

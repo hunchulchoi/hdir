@@ -48,6 +48,9 @@ pub struct Extra {
     /// No permission bits are known (an archive entry without a mode), as
     /// opposed to a real mode 000.
     pub no_mode: bool,
+    /// The listing has no size for this entry (an archive link) rather
+    /// than a real size of 0.
+    pub no_size: bool,
     /// Windows file attribute bits of a local listing; 0 elsewhere.
     pub attrs: u32,
 }
@@ -92,6 +95,17 @@ impl Sort {
     pub fn label(self) -> String {
         let down = matches!(self.key, SortKey::Size | SortKey::Time) != self.reverse;
         format!("{}{}", self.key.label(), if down { "↓" } else { "↑" })
+    }
+}
+
+/// What a selection rule sees of an entry: a folder has no usable size.
+pub(crate) fn subject(e: &Entry) -> crate::pattern::Subject<'_> {
+    let dir = is_dirlike(e);
+    crate::pattern::Subject {
+        name: &e.name,
+        is_dir: dir,
+        size: (!dir && !e.extra.no_size).then_some(e.size),
+        mtime: e.modified,
     }
 }
 
@@ -383,11 +397,17 @@ impl Panel {
             return;
         };
         let keep = self.current().map(|e| e.os_name.clone());
-        let m = crate::pattern::Matcher::new(text);
+        // a rule that does not parse (a condition still being typed) hides
+        // nothing
+        let rule = crate::pattern::Rule::parse(text).ok();
+        let now = SystemTime::now();
         self.entries = self
             .all
             .iter()
-            .filter(|e| e.kind == EntryKind::Parent || m.filters(&e.name, is_dirlike(e)))
+            .filter(|e| {
+                e.kind == EntryKind::Parent
+                    || rule.as_ref().is_none_or(|r| r.filters(&subject(e), now))
+            })
             .cloned()
             .collect();
         self.settle_after_narrowing(keep);
@@ -472,13 +492,27 @@ impl Panel {
         self.all.clear();
     }
 
-    /// Select (or unselect) the shown entries matching `text`; how many
-    /// matched. Folders match only a pattern ending in `/`.
-    pub fn select_matching(&mut self, text: &str, select: bool) -> usize {
-        let m = crate::pattern::Matcher::new(text);
+    /// The filter text is not a valid rule (so the list is not narrowed).
+    pub fn filter_invalid(&self) -> bool {
+        self.filter
+            .as_deref()
+            .is_some_and(|t| crate::pattern::Rule::parse(t).is_err())
+    }
+
+    /// Select (or unselect) the shown entries matching the rule `text` (see
+    /// [`crate::pattern::Rule`]) as of `now`; how many matched. Folders
+    /// match only a rule that asks for them. A rule that does not parse is
+    /// an error and changes nothing.
+    pub fn select_matching(
+        &mut self,
+        text: &str,
+        select: bool,
+        now: SystemTime,
+    ) -> Result<usize, String> {
+        let rule = crate::pattern::Rule::parse(text)?;
         let mut n = 0;
         for e in &self.entries {
-            if e.kind == EntryKind::Parent || !m.selects(&e.name, is_dirlike(e)) {
+            if e.kind == EntryKind::Parent || !rule.selects(&subject(e), now) {
                 continue;
             }
             n += 1;
@@ -488,7 +522,34 @@ impl Panel {
                 self.selected.remove(&e.os_name);
             }
         }
-        n
+        Ok(n)
+    }
+
+    /// Select (or unselect) the shown files with the cursor file's
+    /// extension (none: the files without one); how many. `None` when the
+    /// cursor is on a folder or `..`.
+    pub fn select_same_extension(&mut self, select: bool) -> Option<usize> {
+        let cur = self.current()?;
+        if cur.kind == EntryKind::Parent || is_dirlike(cur) {
+            return None;
+        }
+        let want = crate::pattern::extension(&cur.name);
+        let mut n = 0;
+        for e in &self.entries {
+            if e.kind == EntryKind::Parent
+                || is_dirlike(e)
+                || crate::pattern::extension(&e.name) != want
+            {
+                continue;
+            }
+            n += 1;
+            if select {
+                self.selected.insert(e.os_name.clone());
+            } else {
+                self.selected.remove(&e.os_name);
+            }
+        }
+        Some(n)
     }
 
     /// Swap selected and unselected among the shown files (not folders).
@@ -845,6 +906,7 @@ fn extra_of(path: &Path, meta: &fs::Metadata) -> Extra {
         uid: uid_of(meta),
         owner: None,
         no_mode: false,
+        no_size: false,
         attrs: attrs_of(meta),
     }
 }
@@ -2323,12 +2385,12 @@ mod tests {
             let mut p = Panel::new(t.path());
             p.set_filter("rs");
             assert_eq!(
-                p.select_matching("*", true),
-                2,
+                p.select_matching("*", true, now()),
+                Ok(2),
                 "folders are not taken by *"
             );
             assert_eq!(p.selected.len(), 2);
-            assert_eq!(p.select_matching("a*", false), 1);
+            assert_eq!(p.select_matching("a*", false, now()), Ok(1));
             assert_eq!(p.selected.len(), 1);
             p.invert_selection();
             assert_eq!(p.selected.len(), 1, "c.rs was selected, a.rs was not");
@@ -2337,18 +2399,161 @@ mod tests {
             assert!(!p.selected.contains(std::ffi::OsStr::new("b.md")));
         }
 
+        fn now() -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
+        /// `name -> size` files; modified `age` seconds ago when given.
+        fn sized(files: &[(&str, u64, u64)]) -> tempfile::TempDir {
+            let t = tempfile::tempdir().unwrap();
+            for (name, size, age) in files {
+                let f = fs::File::create(t.path().join(name)).unwrap();
+                f.set_len(*size).unwrap();
+                f.set_modified(now() - std::time::Duration::from_secs(*age))
+                    .unwrap();
+            }
+            fs::create_dir(t.path().join("dirs")).unwrap();
+            t
+        }
+
+        fn chosen(p: &Panel) -> Vec<String> {
+            let mut v: Vec<String> = p
+                .selected
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+
+        #[test]
+        fn select_matching_by_size_and_time() {
+            let t = sized(&[
+                ("big.log", 20 << 20, 10),
+                ("small.log", 5, 10),
+                ("old.tmp", 5, 10 * 86_400),
+                ("new.tmp", 5, 60),
+            ]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(
+                p.select_matching("*.log >10M; *.tmp older:7d", true, now()),
+                Ok(2)
+            );
+            assert_eq!(chosen(&p), ["big.log", "old.tmp"]);
+            assert_eq!(p.select_matching("*.tmp", false, now()), Ok(2));
+            assert_eq!(chosen(&p), ["big.log"]);
+            assert_eq!(p.select_matching(">10M", false, now()), Ok(1));
+            assert!(p.selected.is_empty());
+        }
+
+        #[test]
+        fn folders_are_not_selected_by_size_but_by_dir() {
+            let t = sized(&[("a", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.select_matching("<1G", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["a"]);
+            assert_eq!(p.select_matching("kind:dir", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["a", "dirs"]);
+        }
+
+        #[test]
+        fn a_bad_rule_is_an_error_and_changes_nothing() {
+            let t = sized(&[("a.rs", 5, 1), ("b.rs", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.select_matching("a*", true, now()).unwrap();
+            assert!(p.select_matching("*.rs >10Q", true, now()).is_err());
+            assert!(p.select_matching("*.rs newer:xx", false, now()).is_err());
+            assert_eq!(chosen(&p), ["a.rs"]);
+        }
+
+        #[test]
+        fn a_size_filter_narrows_the_list() {
+            let t = sized(&[("big", 5000, 1), ("small", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.set_filter(">1K");
+            assert_eq!(names(&p), vec!["..", "big"]);
+            assert!(!p.filter_invalid());
+            p.set_filter("<1K ext:nope;small");
+            assert_eq!(names(&p), vec!["..", "small"]);
+        }
+
+        #[test]
+        fn a_half_typed_condition_filters_nothing_and_is_flagged() {
+            let t = sized(&[("big", 5000, 1), ("small", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.preview_filter(">1");
+            assert!(!p.filter_invalid());
+            p.preview_filter(">1K");
+            assert_eq!(names(&p), vec!["..", "big"]);
+            for bad in [">", ">1KK", "newer:", "big newer:7"] {
+                p.preview_filter(bad);
+                assert!(p.filter_invalid(), "{bad}");
+                assert_eq!(
+                    names(&p),
+                    vec!["..", "dirs", "big", "small"],
+                    "{bad}: shows everything"
+                );
+                assert_eq!(p.filter(), Some(bad), "the text is kept");
+            }
+            p.preview_filter(">1K");
+            assert!(!p.filter_invalid());
+            assert_eq!(names(&p), vec!["..", "big"]);
+        }
+
+        #[test]
+        fn the_cursor_extension_selects_and_unselects_same_extension_files() {
+            let t = sized(&[
+                ("a.RS", 1, 1),
+                ("b.rs", 1, 1),
+                ("c.md", 1, 1),
+                ("README", 1, 1),
+                ("LICENSE", 1, 1),
+            ]);
+            let mut p = Panel::new(t.path());
+            let go = |p: &mut Panel, n: &str| {
+                p.cursor = p.entries.iter().position(|e| e.name == n).unwrap();
+            };
+            go(&mut p, "b.rs");
+            assert_eq!(p.select_same_extension(true), Some(2));
+            assert_eq!(chosen(&p), ["a.RS", "b.rs"], "folded, folders ignored");
+            go(&mut p, "a.RS");
+            assert_eq!(p.select_same_extension(false), Some(2));
+            assert!(p.selected.is_empty());
+            // no extension: every file without one
+            go(&mut p, "README");
+            assert_eq!(p.select_same_extension(true), Some(2));
+            assert_eq!(chosen(&p), ["LICENSE", "README"]);
+            // on a folder or `..` nothing happens
+            go(&mut p, "dirs");
+            assert_eq!(p.select_same_extension(true), None);
+            go(&mut p, "..");
+            assert_eq!(p.select_same_extension(true), None);
+            assert_eq!(chosen(&p), ["LICENSE", "README"]);
+        }
+
+        #[test]
+        fn the_cursor_extension_only_takes_shown_files() {
+            let t = sized(&[("a.rs", 1, 1), ("b.rs", 1, 1), ("c.rs", 1, 1)]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("a;b");
+            p.cursor = 1;
+            assert_eq!(p.select_same_extension(true), Some(2));
+            p.clear_filter();
+            assert_eq!(chosen(&p), ["a.rs", "b.rs"]);
+        }
+
         #[test]
         fn a_trailing_slash_selects_folders() {
             let t = dir_with(&["a.rs"]);
             let mut p = Panel::new(t.path());
-            assert_eq!(p.select_matching("d*/", true), 1);
+            assert_eq!(p.select_matching("d*/", true, now()), Ok(1));
             assert!(p.selected.contains(std::ffi::OsStr::new("dirs")));
-            p.select_matching("*", false);
+            p.select_matching("*", false, now()).unwrap();
             assert!(
                 p.selected.contains(std::ffi::OsStr::new("dirs")),
                 "* leaves folders"
             );
-            p.select_matching("d*/", false);
+            p.select_matching("d*/", false, now()).unwrap();
             assert!(p.selected.is_empty());
         }
     }

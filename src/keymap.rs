@@ -72,6 +72,9 @@ pub enum Action {
     SelectPattern,
     UnselectPattern,
     InvertSelect,
+    /// Select / unselect the files with the cursor file's extension.
+    SelectSameExt,
+    UnselectSameExt,
     /// Rename the selected items by a template, a counter and find / replace.
     MultiRename,
     /// Compare two files side by side.
@@ -377,6 +380,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
+    (A::SelectSameExt, &["Alt+="]),
+    (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
 ];
 
@@ -1127,6 +1132,22 @@ mod tests {
             // a shifted `+` / `*` event is the same key
             assert_eq!(p('+', SHIFT), Some(Action::SelectPattern), "{name}");
             assert_eq!(p('*', SHIFT), Some(Action::InvertSelect), "{name}");
+        }
+    }
+
+    #[test]
+    fn cursor_extension_selection_keys_exist_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('=', ALT), Some(Action::SelectSameExt), "{name}");
+            assert_eq!(p('-', ALT), Some(Action::UnselectSameExt), "{name}");
+            // plain `-` is still the pattern unselect
+            assert_eq!(p('-', NONE), Some(Action::UnselectPattern), "{name}");
+            assert_eq!(p('=', NONE), None, "{name}");
+            let keys = km.keys_for(Context::Panel, Action::SelectSameExt);
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].to_string(), "Alt+=");
         }
     }
 

@@ -123,6 +123,14 @@ pub fn action_label(a: Action) -> &'static str {
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
         Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
         Action::InvertSelect => t("선택 반전", "Invert selection"),
+        Action::SelectSameExt => t(
+            "커서 파일과 같은 확장자 선택",
+            "Select same extension as cursor file",
+        ),
+        Action::UnselectSameExt => t(
+            "커서 파일과 같은 확장자 선택 해제",
+            "Unselect same extension as cursor file",
+        ),
         Action::CompareFiles => t("파일 내용 비교", "Compare files"),
         Action::CompareDirs => t("폴더 비교·동기화", "Compare folders"),
         Action::QuickView => t(
@@ -193,7 +201,7 @@ const KEY_COL: usize = 26;
 
 /// Help text: every context's bindings, generated from the live keymap.
 pub fn help_lines(km: &Keymap) -> Vec<String> {
-    help_lines_for(
+    let mut out = help_lines_for(
         km,
         &[
             Context::Panel,
@@ -206,7 +214,78 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Compare,
             Context::DirCompare,
         ],
-    )
+    );
+    out.push(String::new());
+    out.extend(rule_help_lines());
+    out
+}
+
+/// The `+` / `-` / Ctrl+F rule syntax, for the help page.
+pub fn rule_help_lines() -> Vec<String> {
+    let rows: [(&str, &str); 9] = [
+        (
+            "*.log >10M; *.tmp older:7d",
+            t(
+                "공백으로 이은 조건은 모두, ; 로 이은 항목은 하나만 맞으면 됨",
+                "space joins conditions (all), ; joins terms (any)",
+            ),
+        ),
+        (
+            ">10M  >=1K  <500  <=2G  =0",
+            t(
+                "크기 (K M G T, 1024 단위, 폴더는 안 맞음)",
+                "size (K M G T, binary; never folders)",
+            ),
+        ),
+        (
+            "newer:7d  older:2h",
+            t("수정 시각 (m 분, h 시간, d 일, w 주)", "modified (m h d w)"),
+        ),
+        (
+            "newer:2024-01-31",
+            t(
+                "그날 0시(로컬) 이후 / older: 이전",
+                "on or after that local midnight / older: before",
+            ),
+        ),
+        (
+            "ext:rs,toml",
+            t("확장자 (대소문자 무시)", "extensions (case-blind)"),
+        ),
+        (
+            "kind:dir  kind:file",
+            t(
+                "폴더만 / 파일만 (조건만 쓰면 모든 이름)",
+                "folders / files only (conditions alone mean every name)",
+            ),
+        ),
+        ("docs/", t("끝에 / 이면 폴더", "a trailing / means folders")),
+        (
+            "\\>x  \\newer:x",
+            t(
+                "이름으로 쓰려면 앞에 \\ (>, <, =, newer:, older:, ext:, kind:로 시작할 때)",
+                "a leading \\ makes a word a name (for >, <, =, newer:, older:, ext:, kind:)",
+            ),
+        ),
+        (
+            "Ctrl+F >1M",
+            t(
+                "빠른 필터도 같은 규칙 (입력 중 덜 쓴 조건은 거르지 않음)",
+                "the quick filter takes the same rules (a half-typed one filters nothing)",
+            ),
+        ),
+    ];
+    let mut out = vec![format!(
+        "[{}]",
+        t(
+            "선택 규칙 (+ / - / Ctrl+F)",
+            "Selection rules (+ / - / Ctrl+F)"
+        )
+    )];
+    for (syntax, what) in rows {
+        out.push(format!("  {}{what}", fit_width(syntax, KEY_COL)));
+    }
+    out
 }
 
 /// Help text for just the given contexts.
