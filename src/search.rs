@@ -81,7 +81,7 @@ fn kind_of(ft: &std::fs::FileType, path: &Path) -> Kind {
 /// placeholder): reading it would download it. Windows attribute bits
 /// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
 #[cfg_attr(not(windows), allow(dead_code))] // Windows reads the attributes
-fn is_offline(attrs: u32) -> bool {
+pub(crate) fn is_offline(attrs: u32) -> bool {
     const OFFLINE: u32 = 0x1000;
     const RECALL_ON_OPEN: u32 = 0x40000;
     const RECALL_ON_DATA_ACCESS: u32 = 0x400000;

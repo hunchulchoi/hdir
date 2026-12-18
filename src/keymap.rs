@@ -74,6 +74,13 @@ pub enum Action {
     InvertSelect,
     /// Rename the selected items by a template, a counter and find / replace.
     MultiRename,
+    /// Compare two files side by side.
+    CompareFiles,
+    /// Compare view: jump to the next / previous changed block.
+    NextHunk,
+    PrevHunk,
+    /// Compare view: show only the changed blocks and their neighbours.
+    ToggleEqual,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
     /// Tree: open / close the folder under the cursor.
@@ -112,6 +119,8 @@ pub enum Context {
     Tree,
     /// The results of a file search.
     Search,
+    /// The side-by-side file compare.
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -305,6 +314,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
+    (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -410,6 +420,20 @@ const MDIR_SEARCH: &[(Action, &[&str])] = &[
     (A::Cancel, &["Esc"]),
 ];
 
+const MDIR_COMPARE: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown", "Space"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::NextHunk, &["n", "F7"]),
+    (A::PrevHunk, &["p", "Shift+F7"]),
+    (A::ToggleEqual, &["e"]),
+    (A::Cancel, &["Esc"]),
+    (A::Quit, &["q", "F10"]),
+];
+
 const VIM_TREE: &[(Action, &[&str])] = &[(A::Collapse, &["h"]), (A::Expand, &["l"])];
 
 const VIM_LIST: &[(Action, &[&str])] = &[
@@ -446,6 +470,7 @@ impl Keymap {
         km.add_table(Context::Trash, MDIR_TRASH);
         km.add_table(Context::Tree, MDIR_TREE);
         km.add_table(Context::Search, MDIR_SEARCH);
+        km.add_table(Context::Compare, MDIR_COMPARE);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -455,6 +480,7 @@ impl Keymap {
                 km.add_table(Context::Trash, VIM_LIST);
                 km.add_table(Context::Tree, VIM_LIST);
                 km.add_table(Context::Search, VIM_LIST);
+                km.add_table(Context::Compare, VIM_LIST);
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
             }
@@ -526,6 +552,7 @@ pub struct KeysConfig {
     pub trash: HashMap<String, StringOrVec>,
     pub tree: HashMap<String, StringOrVec>,
     pub search: HashMap<String, StringOrVec>,
+    pub compare: HashMap<String, StringOrVec>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).
@@ -631,6 +658,7 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         (Context::Trash, "keys.trash", &cfg.trash),
         (Context::Tree, "keys.tree", &cfg.tree),
         (Context::Search, "keys.search", &cfg.search),
+        (Context::Compare, "keys.compare", &cfg.compare),
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
@@ -1043,6 +1071,51 @@ mod tests {
             Some(Action::Rename)
         );
         assert_eq!(Action::from_name("multi_rename"), Some(Action::MultiRename));
+    }
+
+    #[test]
+    fn compare_has_keys_in_every_preset_and_its_own_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('k', CTRL), Some(Action::CompareFiles), "{name}");
+            assert_eq!(p('k', ALT), Some(Action::CompareFiles), "{name}");
+            let c = |code, m| look(&km, Context::Compare, code, m);
+            assert_eq!(
+                c(KeyCode::Char('n'), NONE),
+                Some(Action::NextHunk),
+                "{name}"
+            );
+            assert_eq!(
+                c(KeyCode::Char('p'), NONE),
+                Some(Action::PrevHunk),
+                "{name}"
+            );
+            assert_eq!(c(KeyCode::F(7), NONE), Some(Action::NextHunk), "{name}");
+            assert_eq!(c(KeyCode::F(7), SHIFT), Some(Action::PrevHunk), "{name}");
+            assert_eq!(
+                c(KeyCode::Char('e'), NONE),
+                Some(Action::ToggleEqual),
+                "{name}"
+            );
+            assert_eq!(c(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(c(KeyCode::Char('q'), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::F(10), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let j = look(&vim, Context::Compare, KeyCode::Char('j'), NONE);
+        assert_eq!(j, Some(Action::CursorDown));
+        assert_eq!(
+            Action::from_name("compare_files"),
+            Some(Action::CompareFiles)
+        );
+        let (km, warns) = build(&cfg("[keys.compare]\nnext_hunk = [\"Tab\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Compare, KeyCode::Tab, NONE),
+            Some(Action::NextHunk)
+        );
     }
 
     #[test]

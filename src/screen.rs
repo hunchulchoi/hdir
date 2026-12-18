@@ -123,6 +123,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
         Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
         Action::InvertSelect => t("선택 반전", "Invert selection"),
+        Action::CompareFiles => t("파일 내용 비교", "Compare files"),
+        Action::NextHunk => t("다음 차이", "Next difference"),
+        Action::PrevHunk => t("이전 차이", "Previous difference"),
+        Action::ToggleEqual => t("같은 줄 숨김 전환", "Hide / show equal lines"),
         Action::MultiRename => t("이름 일괄 변경", "Rename many"),
         Action::ToggleMarkdown => t(
             "서식 / 원문 전환 (Markdown)",
@@ -149,6 +153,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Menu => t("메뉴", "Menu"),
         Context::Tree => t("디렉터리 트리", "Directory tree"),
         Context::Search => t("파일 찾기 결과", "Find results"),
+        Context::Compare => t("파일 비교", "File compare"),
     }
 }
 
@@ -166,6 +171,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Menu,
             Context::Tree,
             Context::Search,
+            Context::Compare,
         ],
     )
 }
