@@ -89,7 +89,11 @@ pub fn link_target(raw: &[u8]) -> Result<PathBuf, String> {
     let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
     let fine = |p: &&str| matches!(*p, "." | "..") || windows_part_ok(p);
     if to.starts_with('/') || parts.is_empty() || !parts.iter().all(fine) {
-        return Err(bad_name(to));
+        return Err(crate::tr!(
+            "링크가 받은 폴더 밖의 절대 경로나 Windows에서 쓸 수 없는 경로를 가리켜 받지 않음: -> {}",
+            "Not received, the link points to an absolute path or one Windows cannot use: -> {}",
+            to
+        ));
     }
     Ok(PathBuf::from(parts.join(std::path::MAIN_SEPARATOR_STR)))
 }
@@ -151,6 +155,24 @@ fn is_reparse(m: &std::fs::Metadata) -> bool {
     {
         let _ = m;
         false
+    }
+}
+
+/// What to tell when the link `rel` could not be made.
+fn link_error(rel: &Path, e: &io::Error) -> String {
+    // ERROR_PRIVILEGE_NOT_HELD
+    if e.raw_os_error() == Some(1314) {
+        crate::tr!(
+            "{}: 이 Windows 계정은 심볼릭 링크를 만들 수 없어 받지 않음. 설정의 개발자 모드를 켜거나 링크가 없는 폴더를 받으세요",
+            "{}: not received, this Windows account cannot make symbolic links. Turn on Developer Mode in Settings, or receive a folder without links",
+            rel.display()
+        )
+    } else {
+        crate::tr!(
+            "받은 묶음을 풀 수 없음: {}: {e}",
+            "Cannot unpack what was received: {}: {e}",
+            rel.display()
+        )
     }
 }
 
@@ -223,7 +245,8 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), Str
                 }
             }
             T::Symlink => {
-                let to = link_target(&e.link_name_bytes().unwrap_or_default())?;
+                let to = link_target(&e.link_name_bytes().unwrap_or_default())
+                    .map_err(|m| format!("{}: {m}", rel.display()))?;
                 links.push((rel, to));
                 continue;
             }
@@ -259,8 +282,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), Str
         }
     }
     for (rel, to) in &links {
-        make_link(dst, rel, to)
-            .map_err(|e| failed(io::Error::new(e.kind(), format!("{}: {e}", rel.display()))))?;
+        make_link(dst, rel, to).map_err(|e| link_error(rel, &e))?;
     }
     // a folder's time, once nothing more is put in it
     dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
@@ -413,6 +435,11 @@ mod tests {
         }
         let sep = std::path::MAIN_SEPARATOR_STR;
         assert_eq!(link_target(b"f").unwrap(), Path::new("f"));
+        let e = link_target(b"/etc/hostname").unwrap_err();
+        assert!(
+            e.contains("-> /etc/hostname") && !e.contains("이름이라"),
+            "{e}"
+        );
         let up = format!("..{sep}lib{sep}x");
         assert_eq!(link_target(b"../lib//x").unwrap(), Path::new(&up));
         for bad in [
@@ -601,6 +628,23 @@ mod tests {
         a.extend(archive(&[(b"short", T::Regular, b"p")]));
         assert!(unpack(&a[..], t.path(), &AtomicBool::new(false)).is_err());
         assert!(names(t.path()).is_empty());
+    }
+
+    #[test]
+    fn no_right_to_make_links_says_what_to_do() {
+        let w = link_error(Path::new("d"), &io::Error::from_raw_os_error(1314));
+        assert!(
+            w.contains("개발자 모드") || w.contains("Developer Mode"),
+            "{w}"
+        );
+        let w = link_error(
+            Path::new("d"),
+            &io::Error::from(io::ErrorKind::AlreadyExists),
+        );
+        assert!(
+            !w.contains("개발자 모드") && !w.contains("Developer Mode"),
+            "{w}"
+        );
     }
 
     #[test]
