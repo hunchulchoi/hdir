@@ -33,7 +33,9 @@ use std::time::{Duration, SystemTime};
 /// Modified times this close count as equal (FAT keeps 2 s steps).
 pub const TOLERANCE: Duration = Duration::from_secs(2);
 
-/// Between the parts of a matching key (a NUL cannot be in a name).
+/// Between the parts of a matching key (a NUL cannot be in a name). The
+/// markers inside a part (`/p1`, `/L…`, a leading `/`) use `/`, which no
+/// name can hold, so no real name can pass for one.
 const SEP: char = '\0';
 
 /// How names are matched across the two sides.
@@ -64,7 +66,7 @@ impl NameRule {
     /// its exact bytes (never folded into another name via U+FFFD).
     fn part(&self, s: &OsStr) -> String {
         let Some(text) = s.to_str() else {
-            return format!("\u{2}{s:?}");
+            return format!("/{s:?}");
         };
         let composed;
         let text = if self.nfc && !text.is_ascii() {
@@ -366,7 +368,7 @@ fn pair_keys<'a>(
                     match map.get(p).and_then(|&j| keys[j].as_ref()) {
                         Some((k, a)) => (k.clone(), *a),
                         // a parent that is not listed: its folded path
-                        None => (format!("{}\u{3}", rule.key(p)), false),
+                        None => (format!("{}/", rule.key(p)), false),
                     }
                 }
                 _ => (String::new(), false),
@@ -417,7 +419,7 @@ fn pair_keys<'a>(
                         let token = if pairs == 0 {
                             fk.clone()
                         } else {
-                            format!("{fk}\u{1}p{pairs}")
+                            format!("{fk}/p{pairs}")
                         };
                         pairs += 1;
                         let key = below(&pk, &token);
@@ -428,7 +430,7 @@ fn pair_keys<'a>(
                 }
             }
             if left_over.len() == 1 && free_r.len() == 1 {
-                let key = below(&pk, &format!("{fk}\u{1}p{pairs}"));
+                let key = below(&pk, &format!("{fk}/p{pairs}"));
                 kl[left_over[0]] = Some((key.clone(), pa));
                 kr[free_r[0]] = Some((key, pa));
                 continue;
@@ -439,11 +441,11 @@ fn pair_keys<'a>(
                 || (!left_over.is_empty() && !rs.is_empty())
                 || (!free_r.is_empty() && !ls.is_empty());
             for &i in &left_over {
-                let token = format!("{fk}\u{1}L{:?}", last_name(&left[i]));
+                let token = format!("{fk}/L{:?}", last_name(&left[i]));
                 kl[i] = Some((below(&pk, &token), ambiguous));
             }
             for &j in &free_r {
-                let token = format!("{fk}\u{1}R{:?}", last_name(&right[j]));
+                let token = format!("{fk}/R{:?}", last_name(&right[j]));
                 kr[j] = Some((below(&pk, &token), ambiguous));
             }
         }
@@ -461,7 +463,11 @@ fn pair_keys<'a>(
 }
 
 /// The key a blocked folder has: its own entry's, or (a hidden folder has
-/// none) its parent's key and its folded name.
+/// none) its parent's key and its folded name. That last key can differ from
+/// the one the other side's folder was paired under (several spellings): then
+/// the folder is simply not found unknown (it shows as one-sided; the check
+/// before each copy still applies). Left as it is: it needs a hidden folder
+/// whose parent has several spellings.
 fn blocked_key(list: &[Keyed], rule: NameRule, rel: &Path) -> Option<String> {
     if let Some(k) = list.iter().find(|k| k.e.rel == rel) {
         return Some(k.key.clone());
@@ -1685,5 +1691,51 @@ mod tests {
             "{:?}",
             states(&rows)
         );
+    }
+
+    #[test]
+    fn names_that_look_like_key_markers_cannot_take_over_a_pairing() {
+        // `x\u{1}p1` is a legal name on Unix; it must not become the key of
+        // the second X/x pair, nor `\u{3}` / `\u{2}` a parent's
+        let blind = NameRule {
+            fold_case: true,
+            nfc: false,
+        };
+        let l = [file("X", 1, 0), file("x", 1, 0)];
+        let r = [
+            file("X", 1, 0),
+            file("x", 1, 0),
+            file("x\u{1}p1", 1, 0),
+            file("x\u{1}Lx", 1, 0),
+            file("x\u{1}L\"x\"", 1, 0),
+        ];
+        let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
+        let by = states(&rows);
+        assert_eq!(rows.len(), 5, "{by:?}");
+        assert!(by.contains(&("X".into(), State::Same)), "{by:?}");
+        assert!(by.contains(&("x".into(), State::Same)), "{by:?}");
+        for n in ["x\u{1}p1", "x\u{1}Lx", "x\u{1}L\"x\""] {
+            assert!(by.contains(&(n.into(), State::OnlyRight)), "{n:?} {by:?}");
+        }
+        // every right entry stays a distinct row: nothing is overwritten
+        let mut seen: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.right.as_ref())
+            .map(|e| e.rel.clone())
+            .collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 5);
+        // the same under a folder whose own key was formed from a marker name
+        let l = [dir("d"), file("d/a", 1, 0)];
+        let r = [
+            dir("d\u{3}"),
+            file("d\u{3}/a", 1, 0),
+            dir("d"),
+            file("d/a", 1, 0),
+        ];
+        let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
+        assert!(states(&rows).contains(&("d/a".into(), State::Same)));
+        assert!(states(&rows).contains(&("d\u{3}".into(), State::OnlyRight)));
     }
 }

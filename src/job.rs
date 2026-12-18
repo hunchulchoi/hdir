@@ -72,14 +72,23 @@ impl Seen {
 #[derive(Debug, Clone)]
 pub struct Check {
     pub src: Seen,
-    /// Where the copy lands, and what the compare saw there.
+    /// The counterpart the compare saw (the file this copy replaces, as the
+    /// destination side spells it), and what it looked like.
     pub dst: PathBuf,
     pub dst_seen: Option<Seen>,
+    /// Where the copy really writes: the destination folder and the SOURCE's
+    /// name. It is `dst` unless the two sides spell the name differently.
+    pub landing: PathBuf,
 }
 
 impl Check {
     fn holds(&self, source: &Path) -> bool {
-        Seen::now(source).as_ref() == Some(&self.src) && Seen::now(&self.dst) == self.dst_seen
+        Seen::now(source).as_ref() == Some(&self.src)
+            && Seen::now(&self.dst) == self.dst_seen
+            // a counterpart spelled another way is only the target when the
+            // landing name leads to it (a case-blind volume): on any other
+            // the copy would make a second file or replace one never listed
+            && (self.landing == self.dst || Seen::now(&self.landing) == self.dst_seen)
     }
 }
 
@@ -333,19 +342,24 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     let stop = move || cancel.load(Ordering::Relaxed);
     let mut totals = fs_ops::Totals { files: 0, bytes: 0 };
     let mut unmeasured: Vec<String> = Vec::new();
+    // what each kept source adds to the totals, for the ones skipped later
+    let mut sizes: Vec<Vec<fs_ops::Totals>> = Vec::new();
     for b in &mut live {
         let mut keep: Vec<(PathBuf, Option<Check>)> = Vec::new();
+        let mut own: Vec<fs_ops::Totals> = Vec::new();
         for (k, src) in b.sources.iter().enumerate() {
             match fs_ops::measure_cancellable(std::slice::from_ref(src), &stop) {
                 Ok(Some(t)) => {
                     totals.files += t.files;
                     totals.bytes += t.bytes;
                     keep.push((src.clone(), b.checks.get(k).cloned()));
+                    own.push(t);
                 }
                 Ok(None) => return stopped(changed),
                 Err(e) => unmeasured.push(format!("{}: {e}", src.display())),
             }
         }
+        sizes.push(own);
         b.sources = keep.iter().map(|(p, _)| p.clone()).collect();
         b.checks = keep.into_iter().filter_map(|(_, c)| c).collect();
     }
@@ -360,7 +374,10 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     // a batch that fails does not stop the others; the first failure is
     // reported at the end, a cancel stops everything
     let mut failures: Vec<String> = Vec::new();
-    'batches: for b in &live {
+    'batches: for (bi, b) in live.iter().enumerate() {
+        if b.sources.is_empty() {
+            continue; // nothing left to copy there: its folder does not matter
+        }
         // checked here (not on the UI thread): a path may sit on a slow mount
         if !b.dest_dir.is_dir() {
             failures.push(crate::tr!(
@@ -384,6 +401,11 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                 && !check.holds(src)
             {
                 total.changed += 1;
+                // counted as done, so the progress still reaches its total
+                if let Some(t) = sizes.get(bi).and_then(|v| v.get(k)) {
+                    w.files_done += t.files;
+                    w.bytes_done += t.bytes;
+                }
                 continue;
             }
             let r = fs_ops::copy_items(std::slice::from_ref(src), &b.dest_dir, w);
@@ -449,6 +471,7 @@ impl JobHandle {
 
     /// [`spawn_batches`](Self::spawn_batches) with a hook called with each
     /// source just before it is checked (for deterministic tests).
+    #[cfg(test)]
     pub fn spawn_batches_hooked(batches: Vec<CopyBatch>, hook: ChunkHook) -> JobHandle {
         Self::spawn_worker(false, None, move |w| run_batches(&batches, w, Some(&hook)))
     }
@@ -726,6 +749,7 @@ mod tests {
                 Check {
                     src: Seen::now(s).unwrap(),
                     dst_seen: Seen::now(&dst),
+                    landing: dst.clone(),
                     dst,
                 }
             })
@@ -990,6 +1014,100 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("good")).unwrap(), "g");
         assert_eq!(outcome(&ev), JobOutcome::Done);
         assert!(report(&ev).skipped >= 1);
+    }
+
+    #[test]
+    fn a_counterpart_spelled_another_way_is_only_the_target_when_the_landing_name_leads_to_it() {
+        let (_t, s, d) = dirs();
+        fs::write(s.join("New.txt"), "src").unwrap();
+        fs::write(d.join("other.txt"), "counterpart").unwrap();
+        let mk = |landing: &str| Check {
+            src: Seen::now(&s.join("New.txt")).unwrap(),
+            dst: d.join("other.txt"),
+            dst_seen: Seen::now(&d.join("other.txt")),
+            landing: d.join(landing),
+        };
+        // nothing at the landing name: a second file would appear
+        assert!(!mk("New.txt").holds(&s.join("New.txt")));
+        // something else, unlisted, at the landing name: it would be replaced
+        fs::write(d.join("New.txt"), "unlisted and longer").unwrap();
+        assert!(!mk("New.txt").holds(&s.join("New.txt")));
+        // the same spelling on both sides is the ordinary case
+        assert!(mk("other.txt").holds(&s.join("New.txt")));
+    }
+
+    #[test]
+    fn such_a_row_is_skipped_and_nothing_is_written() {
+        let (_t, s, d) = dirs();
+        fs::write(s.join("New.txt"), "src").unwrap();
+        fs::write(d.join("other.txt"), "counterpart").unwrap();
+        fs::write(d.join("New.txt"), "unlisted and longer").unwrap();
+        let mut b = batch(&[s.join("New.txt")], &d);
+        b.checks = vec![Check {
+            src: Seen::now(&s.join("New.txt")).unwrap(),
+            dst: d.join("other.txt"),
+            dst_seen: Seen::now(&d.join("other.txt")),
+            landing: d.join("New.txt"),
+        }];
+        let ev = run_batches_answering(vec![b], ConflictAnswer::Overwrite);
+        assert_eq!(report(&ev).changed, 1);
+        assert_eq!(
+            fs::read_to_string(d.join("New.txt")).unwrap(),
+            "unlisted and longer"
+        );
+        assert_eq!(count_conflicts(&ev), 0);
+    }
+
+    #[test]
+    fn what_the_check_skips_counts_as_done_so_the_progress_reaches_the_total() {
+        let (_t, s, d) = dirs();
+        fs::write(s.join("a"), "12345").unwrap();
+        fs::write(s.join("b"), "123").unwrap();
+        let b = checked(&[s.join("a"), s.join("b")], &d);
+        let s2 = s.clone();
+        let hook: ChunkHook = Arc::new(move |src: &Path| {
+            if src == s2.join("b") {
+                fs::write(s2.join("b"), "changed after the check").unwrap();
+            }
+        });
+        let h = JobHandle::spawn_batches_hooked(vec![b], hook);
+        let ev = wait_events(&h, finished);
+        let started = ev
+            .iter()
+            .find_map(|e| match e {
+                JobEvent::Started { totals } => Some(*totals),
+                _ => None,
+            })
+            .unwrap();
+        let last = ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                JobEvent::Progress {
+                    files_done,
+                    bytes_done,
+                    ..
+                } => Some((*files_done, *bytes_done)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(report(&ev).changed, 1);
+        assert_eq!(last, (started.files, started.bytes), "{ev:?}");
+    }
+
+    #[test]
+    fn a_batch_with_nothing_left_does_not_check_its_destination_folder() {
+        let (t, s, d) = dirs();
+        fs::write(s.join("ok"), "o").unwrap();
+        let ev = run_batches_answering(
+            vec![
+                batch(&[s.join("vanished")], &t.path().join("no such dest")),
+                batch(&[s.join("ok")], &d),
+            ],
+            ConflictAnswer::Skip,
+        );
+        assert_eq!(outcome(&ev), JobOutcome::Done, "{ev:?}");
+        assert!(d.join("ok").exists());
     }
 
     #[test]

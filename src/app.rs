@@ -1725,6 +1725,7 @@ impl App {
                             .as_ref()
                             .map_or_else(|| dest_dir.join(name), |d| to.join(&d.rel)),
                         dst_seen: dst.as_ref().map(crate::job::Seen::of),
+                        landing: dest_dir.join(name),
                     })
                     .collect();
                 crate::job::CopyBatch {
