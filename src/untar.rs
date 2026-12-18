@@ -85,15 +85,20 @@ pub fn stage_path(raw: &[u8]) -> Result<Option<PathBuf>, String> {
 /// between parts; `..` allowed): an error when it is empty, absolute, has a
 /// drive, stream or `\`, or a part Windows would read as another item.
 pub fn link_target(raw: &[u8]) -> Result<PathBuf, String> {
-    let to = utf8(raw)?;
+    let refused = || {
+        crate::tr!(
+            "절대 경로나 Windows에서 쓸 수 없는 경로를 가리키는 링크라 받지 않음: -> {}",
+            "Not received, the link points to an absolute path or one Windows cannot use: -> {}",
+            String::from_utf8_lossy(raw)
+        )
+    };
+    let Ok(to) = std::str::from_utf8(raw) else {
+        return Err(refused());
+    };
     let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
     let fine = |p: &&str| matches!(*p, "." | "..") || windows_part_ok(p);
     if to.starts_with('/') || parts.is_empty() || !parts.iter().all(fine) {
-        return Err(crate::tr!(
-            "링크가 받은 폴더 밖의 절대 경로나 Windows에서 쓸 수 없는 경로를 가리켜 받지 않음: -> {}",
-            "Not received, the link points to an absolute path or one Windows cannot use: -> {}",
-            to
-        ));
+        return Err(refused());
     }
     Ok(PathBuf::from(parts.join(std::path::MAIN_SEPARATOR_STR)))
 }
@@ -436,8 +441,19 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR_STR;
         assert_eq!(link_target(b"f").unwrap(), Path::new("f"));
         let e = link_target(b"/etc/hostname").unwrap_err();
+        assert!(e.contains("-> /etc/hostname"), "{e}");
         assert!(
-            e.contains("-> /etc/hostname") && !e.contains("이름이라"),
+            !e.contains(&bad_name("/etc/hostname")),
+            "a link, not a name: {e}"
+        );
+        let e = link_target(b"\xff").unwrap_err();
+        assert!(e.contains("-> "), "{e}");
+        // told with the link's own name
+        let t = tempfile::tempdir().unwrap();
+        let a = archive(&[(b"ln", T::Symlink, b"/etc/hostname")]);
+        let e = unpack(&a[..], t.path(), &AtomicBool::new(false)).unwrap_err();
+        assert!(
+            e.starts_with("ln: ") && e.contains("-> /etc/hostname"),
             "{e}"
         );
         let up = format!("..{sep}lib{sep}x");
@@ -637,6 +653,7 @@ mod tests {
             w.contains("개발자 모드") || w.contains("Developer Mode"),
             "{w}"
         );
+        assert!(w.starts_with("d: "), "{w}");
         let w = link_error(
             Path::new("d"),
             &io::Error::from(io::ErrorKind::AlreadyExists),
