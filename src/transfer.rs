@@ -5647,8 +5647,13 @@ mod tests {
         symlink(getfattr, bin.join("getfattr")).unwrap();
         assert_eq!(count(&bin, b"d"), Some(false), "no attribute");
         assert_eq!(count(&bin, b"missing"), Some(true), "a walk that fails");
-        if crate::platform::xattr_set_path(&src.join("d/f"), "user.hdir", b"v").is_err() {
-            return; // this file system has no user.* attributes
+        if let Err(e) = crate::platform::xattr_set_path(&src.join("d/f"), "user.hdir", b"v") {
+            assert!(
+                matches!(e.raw_os_error(), Some(c) if c == libc::ENOTSUP || c == libc::EOPNOTSUPP),
+                "{e}"
+            );
+            eprintln!("this file system has no user.* attributes: not checked with one");
+            return;
         }
         assert_eq!(count(&bin, b"d"), Some(true), "an attribute");
     }
