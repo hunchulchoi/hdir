@@ -73,7 +73,7 @@ shell/
      [[ -n $dir && -d $dir && $dir != $PWD ]] && cd -- "$dir"
    }
    ```
-   bash 버전 동일 로직. Ctrl+Q 등 "cd 없이 종료" 키도 제공.
+   bash 버전 동일 로직. Ctrl+X 등 "cd 없이 종료" 키도 제공 (Ctrl+Q는 빠른 보기).
 7. **모드 토글 (F9 메뉴 + Ctrl+T)** — 모드 = 레이아웃, 색은 테마가 담당
    - Classic: 2패널 + F키 바만.
    - Dev: 2패널 + 미리보기 + 명령줄 강조. (Git 상태/명령 팔레트 자리만 확보, 내용은 P1)
@@ -189,7 +189,7 @@ shell/
      [keys.bind]
      copy        = ["F5", "c"]          # 여러 키 바인딩
      delete      = ["F8", "Delete"]
-     quit        = ["F10", "Ctrl+Q"]
+     quit        = ["F10", "Ctrl+W"]
      toggle_mode = "Ctrl+T"
      view        = []                    # 빈 배열 = 비활성화
      ```
@@ -317,7 +317,7 @@ frontmatter `model: haiku`, tools: Bash/Read/Edit. 본문: plane CLI 사용법(`
 | **M3 뷰어·미리보기·모드** | F3 전체화면 텍스트 뷰어 (medium) · F4 `$EDITOR` suspend/resume (medium) · 미리보기 패널(64KB/200줄, 바이너리 감지, 디렉터리 요약) (medium) · Classic/Dev 모드 레이아웃 + Ctrl+T·F9 메뉴 (medium) |
 | **M4 설정·테마·키** | config.rs: config.toml 로드·기본값·오류 경고 (high) · 키 문자열 파서·Action enum·프리셋(mdir/vim) (high) · `[keys.bind]` 재정의·문맥별 키맵·중복/오류 검증 (high) · F키 바·F1 도움말 키맵 자동 생성, 키 설정 보기·재로드 (medium) · Theme 슬롯·색 파싱(이름/hex/256)·base 상속 (high) · 내장 테마 mdir(기본)·mdir-red·mdir-green·dark·light (high) · 확장자 그룹 색 `[ext_colors]` (medium) · 테마 선택 메뉴(즉시 미리보기/Esc 원복/저장) (medium) · truecolor 미지원 256색 근사 (low) |
 | **M5 확장자 연결** | assoc 규칙 파싱·매칭(glob→ext→기본) (high) · 명령 템플릿 `{}`/`{dir}`/`{name}` 이스케이프·실행(wait/background) (high) · Enter 기본 동작(텍스트→뷰어, 그외 open) (medium) · 연결 프로그램 선택 메뉴 (low) · assoc 단위 테스트 (medium) |
-| **M6 셸 통합** | 명령줄 `:`·내부 `cd`·`$SHELL -c` 실행 후 복귀 (high) · `--cwd-file` 종료 시 cwd 기록·Ctrl+Q cd 없이 종료 (high) · shell/hdir.zsh·hdir.bash 함수 (high) |
+| **M6 셸 통합** | 명령줄 `:`·내부 `cd`·`$SHELL -c` 실행 후 복귀 (high) · `--cwd-file` 종료 시 cwd 기록·Ctrl+X cd 없이 종료 (high) · shell/hdir.zsh·hdir.bash 함수 (high) |
 | **M7 SSH 원격 패널** | Vfs trait 추출·로컬 구현 이전 (high) · ControlMaster 연결(suspend 후 인증)·끊김 감지·재연결 (high) · 원격 OS 감지 + 목록(find -printf / stat -f) NUL 파서 (high) · 비동기 원격 로딩 `읽는 중…` (high) · 원격 mkdir/mv/rm(영구 삭제 경고) (medium) · 원격 미리보기·F3 (medium) · 원격 F4 편집(다운로드→편집→업로드)·원격 확장자 연결 (medium) · 원격 명령줄 `ssh -t` (low) · servers.rs: ssh config 파싱 + `[[servers]]` 병합 (high) · Alt+F1/F2 위치 선택·`:ssh host:/path`·`:local` (high) · 서버별 테마(패널 단위, 활성 패널 기준 상태줄) (high) |
 | **M8 scp 전송** | transfer 라우팅 4종(local↔local/local↔remote/remote↔local/remote↔remote `-3`) (high) · F6 이동 = 전송 성공 후 원본 삭제 (high) · 진행률(`du -sb` 총량, 항목별) (medium) · 전송 전 대상 충돌 확인 (medium) · Esc 취소·부분 파일 안내 (medium) · ssh/scp 인자 생성·파서 단위 테스트 (medium) · Docker openssh 컨테이너 통합 테스트 환경 (low) |
 | **M9 문서·릴리스** | README: 설치·셸 함수·config 예시(assoc/테마/서버) (medium) · `cargo build --release`·clippy 무경고 정리 (low) |

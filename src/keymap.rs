@@ -390,6 +390,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::SwitchPanel, &["Tab"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -1198,6 +1199,26 @@ mod tests {
             look(&km, Context::Panel, KeyCode::Char('g'), CTRL),
             Some(Action::QuickView)
         );
+    }
+
+    #[test]
+    fn a_user_quit_on_ctrl_q_warns_and_keeps_quit_while_alt_q_stays_quick_view() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquit = [\"F10\", \"Ctrl+Q\"]\n"));
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("Ctrl+Q"), "{warns:?}");
+        let p = |m| look(&km, Context::Panel, KeyCode::Char('q'), m);
+        assert_eq!(p(CTRL), Some(Action::Quit));
+        assert_eq!(p(ALT), Some(Action::QuickView));
+    }
+
+    #[test]
+    fn quick_view_can_be_turned_off_from_the_trash_context_too() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let t = |m| look(&km, Context::Trash, KeyCode::Char('q'), m);
+            assert_eq!(t(CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(t(ALT), Some(Action::QuickView), "{name}");
+        }
     }
 
     #[test]

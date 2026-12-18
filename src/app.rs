@@ -422,6 +422,9 @@ pub struct PreviewState {
     shown: Option<(PreviewTarget, Preview)>,
     tx: Sender<(u64, PreviewTarget, Preview)>,
     rx: Receiver<(u64, PreviewTarget, Preview)>,
+    /// Set when the worker's result is no longer wanted (an archive
+    /// extraction gives up on it); each request gets a fresh one.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PreviewState {
@@ -443,7 +446,14 @@ impl PreviewState {
             shown: None,
             tx,
             rx,
+            cancel: Arc::default(),
         }
+    }
+
+    /// Tell the running worker to stop; the next one starts clean.
+    fn cancel_in_flight(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel = Arc::default();
     }
 }
 
@@ -649,13 +659,16 @@ fn archive_unsupported() -> String {
     .into()
 }
 
-/// The start of archive entry `name` of folder `inner`, taken out to a temp
-/// copy and read by `loader` (blocking: run it on a worker).
+/// The first `max` bytes of archive entry `name` of folder `inner`, taken
+/// out to a temp copy and read by `loader` (blocking: run it on a worker).
+/// Setting `cancel` makes the extraction give up early.
 fn archive_entry_preview(
     sess: &crate::archive_io::ArchiveSession,
     inner: &[String],
     name: &str,
     loader: &ViewerLoader,
+    max: u64,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Preview {
     let run = || -> Result<Preview, String> {
         let index = sess.index()?;
@@ -669,9 +682,9 @@ fn archive_entry_preview(
         let file = tmp
             .path()
             .join(crate::archive::view_name(name, cfg!(windows)));
-        // one byte more than the viewer shows: it marks the cut
-        let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
-        crate::archive_io::extract_head(&sess.path, sess.kind, ordinal, max, &file)?;
+        crate::archive_io::extract_head_cancellable(
+            &sess.path, sess.kind, ordinal, max, &file, cancel,
+        )?;
         Ok(loader(&file))
     };
     run().unwrap_or_else(Preview::Error)
@@ -3428,6 +3441,12 @@ impl App {
         self.preview.shown_for_wanted()
     }
 
+    /// The flag the running preview worker watches (tests).
+    #[cfg(test)]
+    fn preview_cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.preview.cancel)
+    }
+
     /// Quick View is on and the window is wide enough to show it.
     fn quick_live(&self) -> bool {
         self.quick_view && self.mode == Mode::Classic && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
@@ -3446,11 +3465,13 @@ impl App {
 
     /// Path the preview should show: the active panel's cursor entry.
     fn preview_target(&self) -> Option<PreviewTarget> {
-        if !self.preview_enabled()
-            || self.viewer.is_some()
-            || self.trash_views[self.active].is_some()
-        {
+        if !self.preview_enabled() || self.trash_views[self.active].is_some() {
             return None;
+        }
+        if self.viewer.is_some() {
+            // Keep the answer while the viewer covers the screen: closing it
+            // on the same file needs no second read.
+            return self.preview.wanted.clone();
         }
         let panel = self.active_panel();
         if panel.location.is_archive() && self.mode == Mode::Dev {
@@ -3481,6 +3502,7 @@ impl App {
     /// result stays on screen until the new one lands).
     fn preview_refresh(&mut self) {
         self.preview.latest_id += 1;
+        self.preview.cancel_in_flight();
         self.preview.requested = false;
         self.preview.wanted_at = Instant::now();
     }
@@ -3495,6 +3517,7 @@ impl App {
             st.wanted_at = Instant::now();
             st.requested = false;
             st.latest_id += 1; // anything in flight is now stale
+            st.cancel_in_flight();
             if st.wanted.is_none() {
                 st.shown = None;
             }
@@ -3516,6 +3539,7 @@ impl App {
             st.in_flight = true;
             let (id, tx) = (st.latest_id, st.tx.clone());
             let runner = Arc::clone(&self.preview_runner);
+            let cancel = Arc::clone(&st.cancel);
             std::thread::spawn(move || {
                 // A panicking runner must still report back or the single
                 // slot would stay occupied forever.
@@ -3524,7 +3548,11 @@ impl App {
                         (Some(a), _) if !a.file => Preview::Info(
                             crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive").into(),
                         ),
-                        (Some(a), _) => archive_entry_preview(&a.sess, &a.inner, &a.name, &runner),
+                        (Some(a), _) => {
+                            // a few bytes past the shown part mark the cut
+                            let max = preview::Limits::PREVIEW.max_bytes as u64 + 3;
+                            archive_entry_preview(&a.sess, &a.inner, &a.name, &runner, max, &cancel)
+                        }
                         (None, Some(sess)) => {
                             remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                         }
@@ -3849,7 +3877,12 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
-            let _ = tx.send(archive_entry_preview(&sess, &inner, &name, &loader));
+            // one byte more than the viewer shows: it marks the cut
+            let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let _ = tx.send(archive_entry_preview(
+                &sess, &inner, &name, &loader, max, &never,
+            ));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -5250,6 +5283,7 @@ impl App {
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
+            Action::QuickView => self.toggle_quick_view(),
             Action::Delete => self.open_trash_purge(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
@@ -5678,18 +5712,37 @@ impl App {
             Context::Panel
         };
         let fkeys = ui::fkey_bar(&self.settings.keymap, bar_ctx);
+        let quick = self.quick_live();
+        let trash_note = Preview::Info(
+            crate::i18n::t(
+                "휴지통에서는 미리보기가 없음",
+                "No preview in the trash view",
+            )
+            .into(),
+        );
+        let in_trash = self.trash_views[self.active].is_some();
+        let loading = self.active_panel().loading.is_some();
         let preview_view = self.preview_enabled().then(|| {
+            // Nothing to name while the answer is a note or "loading".
+            let now = in_trash || loading;
             let title = self
                 .preview
                 .wanted
                 .as_ref()
+                .filter(|_| !now)
                 .and_then(|t| t.path.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let body = match (&self.preview.wanted, self.preview.shown_for_wanted()) {
-                (None, _) => PreviewBody::Idle,
-                (Some(_), Some(p)) => PreviewBody::Ready(p),
-                (Some(_), None) => PreviewBody::Loading,
+            let body = if in_trash {
+                PreviewBody::Ready(&trash_note)
+            } else if loading {
+                PreviewBody::Loading
+            } else {
+                match (&self.preview.wanted, self.preview.shown_for_wanted()) {
+                    (None, _) => PreviewBody::Idle,
+                    (Some(_), Some(p)) => PreviewBody::Ready(p),
+                    (Some(_), None) => PreviewBody::Loading,
+                }
             };
             PreviewView { title, body }
         });
@@ -5703,6 +5756,7 @@ impl App {
             os: std::env::consts::OS,
             mode: self.mode,
             preview: preview_view,
+            quick,
             trash: [self.trash_views[0].as_ref(), self.trash_views[1].as_ref()],
             theme: &themes[self.active],
             panel_themes: [&themes[0], &themes[1]],
@@ -7879,6 +7933,85 @@ mod tests {
             assert!(app.quick_view);
             press(&mut app, KeyCode::F(3));
             assert!(app.viewer.is_some());
+        }
+
+        fn ctrl_q(app: &mut App) {
+            press_mods(app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        }
+
+        #[test]
+        fn the_path_bar_of_the_preview_half_names_the_preview() {
+            let (_t, mut app) = quick_app();
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            let rows = cols(&mut app, 100, 20, 0, 100);
+            let packed = rows[1].replace(' ', "");
+            assert_eq!(packed.matches("경로").count(), 1, "{packed}");
+            assert!(packed.contains("빠른보기:f.txt"), "{packed}");
+            // it is on the preview's half (the right one while the left is active)
+            let right_half: String = cols(&mut app, 100, 20, 50, 100)[1].replace(' ', "");
+            assert!(right_half.contains("빠른보기:f.txt"), "{right_half}");
+            ctrl_q(&mut app);
+            let rows = cols(&mut app, 100, 20, 0, 100);
+            assert_eq!(rows[1].replace(' ', "").matches("경로").count(), 2);
+        }
+
+        #[test]
+        fn the_trash_view_shows_a_note_and_toggles_off_there() {
+            let (_t, mut app, _f) = fixture_trash();
+            app.preview_debounce = Duration::ZERO;
+            app.panel_action(Action::TrashView);
+            settle(&mut app);
+            assert!(app.trash_views[0].is_some());
+            ctrl_q(&mut app);
+            assert!(app.quick_view, "toggled from the trash view");
+            app.tick();
+            let r = right(&mut app).replace(' ', "");
+            assert!(r.contains("휴지통에서는미리보기가없음"), "{r}");
+            assert!(!app.preview_pending());
+            ctrl_q(&mut app);
+            assert!(!app.quick_view);
+        }
+
+        #[test]
+        fn a_loading_panel_shows_loading_not_the_old_preview() {
+            let (_t, mut app) = quick_app();
+            let _log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            assert!(right(&mut app).contains("content of f.txt"));
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.active_panel().loading.is_some());
+            let r = right(&mut app);
+            assert!(r.replace(' ', "").contains("읽는중…"), "{r}");
+            assert!(!r.contains("content of"), "{r}");
+        }
+
+        #[test]
+        fn closing_the_viewer_on_the_same_file_does_not_read_it_again() {
+            let (_t, mut app) = quick_app();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            let reads = log.lock().unwrap().len();
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_some());
+            for _ in 0..3 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.viewer.is_none());
+            app.tick();
+            settle_preview(&mut app);
+            std::thread::sleep(Duration::from_millis(20));
+            app.tick();
+            assert!(right(&mut app).contains("content of f.txt"));
+            assert_eq!(log.lock().unwrap().len(), reads, "no second read");
         }
 
         #[test]
@@ -16294,6 +16427,74 @@ mod tests {
             assert!(rows.contains("docs"), "{rows}");
             assert!(rows.contains("readme"), "{rows}");
             assert!(rows.contains("12B"), "{rows}");
+        }
+
+        #[test]
+        fn quick_view_extracts_only_what_the_preview_shows() {
+            let (_t, mut app) = env();
+            let big = app.panels[0].cwd.join("big.zip");
+            {
+                let mut w = zip::ZipWriter::new(fs::File::create(&big).unwrap());
+                let o = zip::write::SimpleFileOptions::default();
+                w.start_file("big.txt", o).unwrap();
+                w.write_all(&vec![b'x'; 300_000]).unwrap();
+                w.finish().unwrap();
+            }
+            app.active_panel_mut().reload();
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&sizes);
+            app.preview_runner = Arc::new(move |p: &Path| {
+                log.lock().unwrap().push(fs::metadata(p).unwrap().len());
+                Preview::Empty
+            });
+            app.preview_debounce = Duration::ZERO;
+            cursor_to(&mut app, "big.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "big.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            let limit = preview::Limits::PREVIEW.max_bytes as u64;
+            assert_eq!(*sizes.lock().unwrap(), vec![limit + 3]);
+        }
+
+        #[test]
+        fn moving_on_cancels_the_archive_preview_in_flight() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let gate = Arc::new(Mutex::new(()));
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (g, st) = (Arc::clone(&gate), Arc::clone(&started));
+            app.preview_runner = Arc::new(move |_p: &Path| {
+                st.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _wait = g.lock().unwrap();
+                Preview::Info("first".into())
+            });
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            let held = gate.lock().unwrap();
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            let start = Instant::now();
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "never started");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let flag = app.preview_cancel_flag();
+            assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+            cursor_to(&mut app, "docs");
+            app.tick();
+            assert!(
+                flag.load(std::sync::atomic::Ordering::SeqCst),
+                "told to stop"
+            );
+            drop(held);
+            settle_preview(&mut app);
+            assert_eq!(
+                app.preview_shown(),
+                Some(&Preview::Info("압축 파일 안의 폴더".into())),
+                "the new target is not stuck behind the old one"
+            );
         }
 
         #[test]

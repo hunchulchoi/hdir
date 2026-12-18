@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1020,6 +1020,27 @@ pub fn extract(
     report
 }
 
+/// The error text of an extraction stopped by its flag.
+pub fn cancelled_msg() -> String {
+    crate::i18n::t("중단됨", "Cancelled").to_string()
+}
+
+/// A reader that fails once `flag` is set, so a long read can be given up.
+struct CancelRead<'a, R> {
+    inner: R,
+    flag: &'a AtomicBool,
+}
+
+impl<R: Read> Read for CancelRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.flag.load(Ordering::Relaxed) {
+            // not `Interrupted`: copy loops would retry that
+            return Err(io::Error::other(cancelled_msg()));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Write the first `max_bytes` of entry number `ordinal` to the file `out`.
 pub fn extract_head(
     path: &Path,
@@ -1027,6 +1048,19 @@ pub fn extract_head(
     ordinal: usize,
     max_bytes: u64,
     out: &Path,
+) -> Result<(), String> {
+    extract_head_cancellable(path, kind, ordinal, max_bytes, out, &AtomicBool::new(false))
+}
+
+/// [`extract_head`] that gives up with [`cancelled_msg`] soon after `cancel`
+/// is set (also while a tar is skipped through to the entry).
+pub fn extract_head_cancellable(
+    path: &Path,
+    kind: Kind,
+    ordinal: usize,
+    max_bytes: u64,
+    out: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let not_a_file = || {
         crate::i18n::t(
@@ -1037,7 +1071,11 @@ pub fn extract_head(
     };
     let write = |r: &mut dyn Read| -> Result<(), String> {
         let mut f = File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
-        io::copy(&mut r.take(max_bytes), &mut f).map_err(|e| read_err(path, e))?;
+        let mut r = CancelRead {
+            inner: r.take(max_bytes),
+            flag: cancel,
+        };
+        io::copy(&mut r, &mut f).map_err(|e| read_err(path, e))?;
         Ok(())
     };
     match kind {
@@ -1058,6 +1096,10 @@ pub fn extract_head(
         }
         Kind::Tar | Kind::TarGz => {
             let (r, _) = open_tar(path, kind == Kind::TarGz)?;
+            let r = CancelRead {
+                inner: r,
+                flag: cancel,
+            };
             tar_head(path, r, ordinal, &write, &not_a_file)
         }
     }
@@ -1957,6 +1999,24 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         e.write_all(bytes).unwrap();
         e.finish().unwrap()
+    }
+
+    #[test]
+    fn extract_head_stops_when_cancelled_and_runs_when_not() {
+        use std::sync::atomic::AtomicBool;
+        let t = tempfile::tempdir().unwrap();
+        for (kind, name) in KINDS {
+            let p = t.path().join(name);
+            let big = vec![b'x'; 300_000];
+            make(kind, &p, &[Item::File("a", &big), Item::File("b", b"tail")]);
+            let out = t.path().join("o.bin");
+            let stop = AtomicBool::new(true);
+            let e = extract_head_cancellable(&p, kind, 1, 100, &out, &stop).unwrap_err();
+            assert!(e.contains(&cancelled_msg()), "{kind:?}: {e}");
+            let go = AtomicBool::new(false);
+            extract_head_cancellable(&p, kind, 1, 100, &out, &go).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"tail", "{kind:?}");
+        }
     }
 
     #[test]
