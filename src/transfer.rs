@@ -872,19 +872,20 @@ fn pkg_name(item: &[u8]) -> &'static [u8] {
 
 /// The first entry in `dir/name` (the item itself first, links not
 /// followed or looked at) that `closed` says was shut off from other users,
-/// relative to `dir`. `None` when there is none, or on Esc.
+/// relative to `dir`. `go_on` is told each entry before it is looked at
+/// (for progress); `None` when there is none, or once `go_on` says stop.
 pub fn first_closed_off(
     dir: &Path,
     name: &std::ffi::OsStr,
     closed: &dyn Fn(&Path) -> bool,
-    cancel: &AtomicBool,
+    go_on: &mut dyn FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
     let mut todo = vec![PathBuf::from(name)];
     while let Some(rel) = todo.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        let full = dir.join(&rel);
+        if !go_on(&full) {
             return None;
         }
-        let full = dir.join(&rel);
         let Ok(m) = std::fs::symlink_metadata(&full) else {
             continue;
         };
@@ -2870,7 +2871,16 @@ fn item(
     // when something was shut off from other users here
     let closed = match (&sent, route) {
         (Ok(_), Route::Up(_)) if cfg!(windows) => {
-            first_closed_off(&spec.src_dir, name, &closed_here, ctl.cancel_flag())
+            // shown as progress, a few times a second: a big folder takes a while
+            let mut shown = std::time::Instant::now();
+            let mut go_on = |p: &Path| {
+                if shown.elapsed() >= std::time::Duration::from_millis(100) {
+                    ctl.on_progress(0, p);
+                    shown = std::time::Instant::now();
+                }
+                !ctl.is_cancelled()
+            };
+            first_closed_off(&spec.src_dir, name, &closed_here, &mut go_on)
         }
         _ => None,
     };
@@ -5500,7 +5510,7 @@ mod tests {
                 t.path(),
                 name.as_ref(),
                 &|p| shut.iter().any(|s| s == p),
-                cancel,
+                &mut |_| !cancel.load(Ordering::Relaxed),
             )
         };
         assert_eq!(find("top", &[], &no), None);
@@ -5514,6 +5524,14 @@ mod tests {
         assert_eq!(find("one", &["top"], &no), None, "only the item sent");
         assert_eq!(find("missing", &[], &no), None);
         assert_eq!(find("top", &["top/b"], &AtomicBool::new(true)), None, "Esc");
+        // every entry passes by the progress hook, until it says stop
+        let mut seen = Vec::new();
+        let r = first_closed_off(t.path(), "top".as_ref(), &|_| false, &mut |p| {
+            seen.push(p.strip_prefix(t.path()).unwrap().to_path_buf());
+            seen.len() < 3
+        });
+        assert_eq!((r, seen.len()), (None, 3), "{seen:?}");
+        assert_eq!(seen[0], Path::new("top"));
         let w = closed_off_warning(Path::new("top/b"));
         assert!(w.contains("top/b"), "{w}");
     }
@@ -5536,7 +5554,7 @@ mod tests {
                 seen.lock().unwrap().push(p.to_path_buf());
                 p.starts_with(t.path().join("out")) || p.ends_with("ln")
             },
-            &AtomicBool::new(false),
+            &mut |_| true,
         );
         assert_eq!(r, None, "{:?}", seen.lock().unwrap());
     }
@@ -8672,7 +8690,11 @@ mod windows_place_tests {
     fn items_with_their_own_rules_are_found_but_not_behind_a_junction() {
         let t = tempfile::tempdir().unwrap();
         let no = AtomicBool::new(false);
-        let find = |name: &str| first_closed_off(t.path(), name.as_ref(), &closed_here, &no);
+        let find = |name: &str| {
+            first_closed_off(t.path(), name.as_ref(), &closed_here, &mut |_| {
+                !no.load(Ordering::Relaxed)
+            })
+        };
         fs::create_dir_all(t.path().join("top/d")).unwrap();
         fs::write(t.path().join("top/d/f"), "x").unwrap();
         assert_eq!(find("top"), None, "rules from the folder");
