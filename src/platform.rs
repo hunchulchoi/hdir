@@ -1575,8 +1575,8 @@ pub use private_win::test_lets_everyone_in;
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
 pub use private_win::{
-    ItemId, PrivateDir, emptied_rules, has_own_rules, inherit_from_folder, is_emptied_rules,
-    make_private,
+    ItemId, PrivateDir, Shared, emptied_rules, has_own_rules, inherit_from_folder,
+    is_emptied_rules, make_private,
 };
 
 /// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
@@ -1732,13 +1732,18 @@ mod private_win {
         if ok == 0 {
             return Err(e);
         }
-        let mut text: *mut u16 = std::ptr::null_mut();
         // SAFETY: filled in as a TOKEN_USER, whose SID points into `buf`.
-        let ok = unsafe {
-            let user = &*buf.as_ptr().cast::<TOKEN_USER>();
-            ConvertSidToStringSidW(user.User.Sid, &mut text)
-        };
-        if ok == 0 {
+        unsafe { sid_text(buf.as_ptr().cast::<TOKEN_USER>().read().User.Sid) }
+    }
+
+    /// The SID at `sid` as text (`S-1-5-…`).
+    ///
+    /// # Safety
+    /// `sid` points to a valid SID.
+    unsafe fn sid_text(sid: *mut core::ffi::c_void) -> io::Result<String> {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: a valid SID, as the caller promises; an out pointer.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: a NUL-terminated string from the call above, freed here.
@@ -1748,6 +1753,44 @@ mod private_win {
             LocalFree(text.cast());
             Ok(s)
         }
+    }
+
+    /// Whether the rules of `f` let in someone besides this user, the owner,
+    /// SYSTEM and Administrators (who could take it anyway).
+    fn lets_others_in(f: &fs::File) -> io::Result<bool> {
+        use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
+        let me = user_sid()?;
+        let (_sd, acl) = dacl_of(f)?;
+        if acl.is_null() {
+            return Ok(true);
+        }
+        // SAFETY: as in `lets_someone_in`; an allowed entry is an
+        // ACCESS_ALLOWED_ACE whose SID starts at SidStart.
+        unsafe {
+            for i in 0..u32::from((*acl).AceCount) {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                if GetAce(acl, i, &mut ace) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let h = &*ace.cast::<ACE_HEADER>();
+                if u32::from(h.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                    || u32::from(h.AceFlags) & INHERIT_ONLY_ACE != 0
+                {
+                    continue;
+                }
+                let a = ace.cast::<ACCESS_ALLOWED_ACE>();
+                let who = sid_text((&raw mut (*a).SidStart).cast())?;
+                if !(who == me
+                    || matches!(
+                        who.as_str(),
+                        "S-1-5-18" | "S-1-5-32-544" | "S-1-3-0" | "S-1-3-4"
+                    ))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Full access for this user, whoever owns the item (on a network share
@@ -2029,7 +2072,11 @@ mod private_win {
 
     impl std::fmt::Display for EmptiedRules {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "the rules were emptied and not set again: {}", self.0)
+            let what = crate::i18n::t(
+                "권한을 비운 뒤 다시 지정하지 못함",
+                "the rules were emptied and not set again",
+            );
+            write!(f, "{what}: {}", self.0)
         }
     }
 
@@ -2058,7 +2105,13 @@ mod private_win {
         if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let sd = private_sd(m.is_dir())?;
+        set_private(f, m.is_dir())
+    }
+
+    /// The private rules ([`private_sd`]) on the item open as `f` itself; a
+    /// link opened as itself gets them on the link, not on what it leads to.
+    fn set_private(f: &fs::File, dir: bool) -> io::Result<()> {
+        let sd = private_sd(dir)?;
         let (mut present, mut defaulted) = (0, 0);
         let mut acl: *mut ACL = std::ptr::null_mut();
         // SAFETY: a valid descriptor and out pointers; `acl` points into it.
@@ -2074,12 +2127,16 @@ mod private_win {
     /// its own; what is in it follows, except for private items. `was`: what
     /// it must still be, so that nothing put in its place loses its rules. A
     /// folder that hands down nothing to go by would leave an item nobody can
-    /// open: it is then this user's, as a new file there would be.
-    pub fn inherit_from_folder(path: &Path, was: ItemId) -> io::Result<()> {
+    /// open: it is then this user's, as a new file there would be, and so is a
+    /// folder whose files or subfolders would get nothing. A link likewise
+    /// (itself, not what it leads to), or nobody could open or delete it.
+    pub fn inherit_from_folder(path: &Path, was: ItemId) -> io::Result<Shared> {
         let f = open_for_dacl(path)?;
         if ItemId::of(&f)? != was {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
+        let m = f.metadata()?;
+        let link = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let mut acl = ACL::default();
         // SAFETY: an empty ACL is just this header.
         if unsafe { InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, ACL_REVISION) } == 0
@@ -2087,13 +2144,29 @@ mod private_win {
             return Err(io::Error::last_os_error());
         }
         set_dacl(&f, UNPROTECTED_DACL_SECURITY_INFORMATION, &acl)?;
-        let m = f.metadata()?;
-        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && !lets_someone_in(&f, m.is_dir())?
-        {
-            make_private_open(&f).map_err(emptied_rules)?;
+        // a link has nothing in it to hand rules down to
+        if lets_someone_in(&f, m.is_dir() && !link).unwrap_or(false) {
+            return Ok(Shared::Followed);
         }
-        Ok(())
+        // told only when others would have been let in by the folder
+        let others = lets_others_in(&f).unwrap_or(true);
+        set_private(&f, m.is_dir()).map_err(emptied_rules)?;
+        Ok(if others {
+            Shared::Yours
+        } else {
+            Shared::Followed
+        })
+    }
+
+    /// What [`inherit_from_folder`] did.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Shared {
+        /// The item has the rules its folder hands down, or it is this
+        /// user's only where the folder would have let nobody else in.
+        Followed,
+        /// The folder hands down too little to use the item, but would have
+        /// let others into part of it: it is this user's only now.
+        Yours,
     }
 
     /// Whether `path` is on another machine (a share or a mapped drive).
@@ -2129,11 +2202,6 @@ mod private_win {
         /// do not let them change rules. There, and only there, it is made with
         /// those of `parent` ([`is_private`](Self::is_private)).
         pub fn create_in(prefix: &str, parent: &Path) -> io::Result<Self> {
-            let e = match Self::create(prefix, parent, true) {
-                Ok(d) if d.holds_rules() => return Ok(d),
-                Ok(_) => io::Error::from(io::ErrorKind::PermissionDenied),
-                Err(e) => e,
-            };
             let no_rules = || {
                 fs::OpenOptions::new()
                     .access_mode(FILE_READ_ATTRIBUTES)
@@ -2141,7 +2209,26 @@ mod private_win {
                     .open(long_path(parent))
                     .is_ok_and(|f| !keeps_rules(&f))
             };
-            if is_remote(parent) || no_rules() {
+            Self::create_checked(prefix, parent, &Self::holds_rules, &|| {
+                is_remote(parent) || no_rules()
+            })
+        }
+
+        /// [`create_in`](Self::create_in) with its two checks given: whether
+        /// a private folder holds its rules, and whether this place may have
+        /// one that is not private instead.
+        pub(crate) fn create_checked(
+            prefix: &str,
+            parent: &Path,
+            holds: &dyn Fn(&Self) -> bool,
+            may_share: &dyn Fn() -> bool,
+        ) -> io::Result<Self> {
+            let e = match Self::create(prefix, parent, true) {
+                Ok(d) if holds(&d) => return Ok(d),
+                Ok(_) => io::Error::from(io::ErrorKind::PermissionDenied),
+                Err(e) => e,
+            };
+            if may_share() {
                 Self::create(prefix, parent, false)
             } else {
                 Err(e)
@@ -2149,7 +2236,7 @@ mod private_win {
         }
 
         /// Whether the rules asked for are there and can be changed again.
-        fn holds_rules(&self) -> bool {
+        pub(crate) fn holds_rules(&self) -> bool {
             open_for_dacl(&self.path)
                 .is_ok_and(|f| keeps_rules(&f) && is_protected(&f).unwrap_or(false))
         }
@@ -2350,6 +2437,27 @@ mod dacl_name_tests {
         assert_eq!(got, Path::new(&format!(r"\\?\C:\{x}")));
         let dd = format!(r"C:\{x}\..\f");
         assert_eq!(long_path(Path::new(&dd)), Path::new(&dd));
+    }
+
+    /// A private folder that does not hold its rules is replaced by one that
+    /// is not private only where that is allowed (a share, FAT); elsewhere
+    /// the folder is refused, and none is left behind either way.
+    #[test]
+    fn a_stage_falls_back_only_where_allowed() {
+        let t = tempfile::tempdir().unwrap();
+        let count = || fs::read_dir(t.path()).unwrap().count();
+        let holds = |d: &PrivateDir| d.holds_rules();
+        let d = PrivateDir::create_checked("s-", t.path(), &holds, &|| false).unwrap();
+        assert!(d.is_private(), "a local NTFS folder holds them");
+        drop(d);
+        let never = |_: &PrivateDir| false;
+        let d = PrivateDir::create_checked("s-", t.path(), &never, &|| true).unwrap();
+        assert!(!d.is_private(), "the fallback");
+        assert_eq!(count(), 1, "the private one is gone");
+        drop(d);
+        let e = PrivateDir::create_checked("s-", t.path(), &never, &|| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(count(), 0, "nothing left behind");
     }
 
     #[test]
