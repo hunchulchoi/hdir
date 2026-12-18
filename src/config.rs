@@ -553,7 +553,7 @@ cmd = "x {}"
     }
 
     #[test]
-    fn icons_setting_defaults_off_is_read_and_a_bad_one_warns() {
+    fn icons_setting_defaults_to_auto_is_read_and_a_bad_one_warns() {
         use crate::icons::IconMode;
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(load_settings(Some(tmp.path())).icons, IconMode::Auto);

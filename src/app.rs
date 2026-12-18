@@ -489,7 +489,7 @@ enum BgResult {
     Trash(TrackedDelete),
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
-    Settings(Box<Settings>),
+    Settings(Box<Settings>, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -904,8 +904,12 @@ impl App {
             return;
         }
         let dir = self.config_dir.clone();
+        let resolve_icons = self.icons_resolve;
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
-            BgResult::Settings(Box::new(config::load_settings(dir.as_deref())))
+            let settings = config::load_settings(dir.as_deref());
+            // `auto` reads a file, so it is decided here, off the UI thread
+            let icons_on = resolve_icons(settings.icons);
+            BgResult::Settings(Box::new(settings), icons_on)
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
     }
@@ -1552,14 +1556,15 @@ impl App {
         self.apply_theme();
     }
 
-    /// The config's `lang`, or the startup language when it has none.
     /// Decide whether the lists show icons for the current `icons` setting.
-    /// `auto` reads one small file (Windows Terminal's settings), so this runs
-    /// at startup and on config reload only.
+    /// `auto` reads Windows Terminal's settings file, so this is only for
+    /// startup (before the first draw); a reload resolves it on the
+    /// background runner and carries the result.
     fn apply_icons(&mut self) {
         self.icons_on = (self.icons_resolve)(self.settings.icons);
     }
 
+    /// The config's `lang`, or the startup language when it has none.
     fn apply_lang(&self) {
         crate::i18n::set_lang(self.settings.lang.unwrap_or(self.base_lang));
     }
@@ -3561,11 +3566,11 @@ impl App {
                     ),
                 });
             }
-            (BgKind::ConfigReload, Some(BgResult::Settings(settings))) => {
+            (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 self.settings = *settings;
                 self.apply_theme();
                 self.apply_lang();
-                self.apply_icons();
+                self.icons_on = icons_on;
                 self.status = Some(
                     config::warning_summary(&self.settings.warnings).unwrap_or_else(|| {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
@@ -5059,6 +5064,25 @@ mod tests {
         app.reload_config();
         settle_task(&mut app);
         assert!(app.icons_on);
+    }
+
+    #[test]
+    fn the_reload_result_carries_icons_resolved_off_the_ui_thread() {
+        static RESOLVED_ON: std::sync::Mutex<Option<std::thread::ThreadId>> =
+            std::sync::Mutex::new(None);
+        let cfg = config_with("");
+        let (_t, mut app) = fixture();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        app.icons_resolve = |_| {
+            *RESOLVED_ON.lock().unwrap() = Some(std::thread::current().id());
+            true
+        };
+        assert!(!app.icons_on);
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
+        let on = RESOLVED_ON.lock().unwrap().expect("resolver ran");
+        assert_ne!(on, std::thread::current().id());
     }
 
     #[test]

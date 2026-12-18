@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::icons::IconMode;
 
+/// Settings files over this size are not read: `auto` stays off.
+pub const MAX_SETTINGS_BYTES: usize = 1 << 20;
+
 /// WT's font when no profile sets one; not a Nerd Font.
 pub const WT_DEFAULT_FACE: &str = "Cascadia Mono";
 
@@ -97,10 +100,11 @@ fn face_of(obj: &serde_json::Value) -> Option<&str> {
         .and_then(|f| f.as_str())
 }
 
-/// The font face WT uses for profile `profile_id` (a GUID, braces as written
+/// The font families WT uses for profile `profile_id` (a GUID, braces as written
 /// in the file, case-insensitive) in `settings_text`. `None` when the text does
-/// not parse. A face list like `"A, B"` gives its first family.
-pub fn wt_font_face(settings_text: &str, profile_id: Option<&str>) -> Option<String> {
+/// not parse. A face list like `"A, B"` gives every family, trimmed: WT falls
+/// back to the later ones for glyphs the first lacks.
+pub fn wt_font_faces(settings_text: &str, profile_id: Option<&str>) -> Option<Vec<String>> {
     let root: serde_json::Value = serde_json::from_str(&strip_jsonc(settings_text)).ok()?;
     let profiles = root.get("profiles");
     // current layout: profiles { defaults, list }; old: profiles is the list
@@ -120,7 +124,7 @@ pub fn wt_font_face(settings_text: &str, profile_id: Option<&str>) -> Option<Str
         .and_then(face_of)
         .or_else(|| defaults.and_then(face_of))
         .unwrap_or(WT_DEFAULT_FACE);
-    Some(face.split(',').next().unwrap_or(face).trim().to_string())
+    Some(face.split(',').map(|f| f.trim().to_string()).collect())
 }
 
 /// Whether `face` names a Nerd Font (patched fonts say so in the family name).
@@ -151,16 +155,25 @@ pub fn resolve(
             wt_settings_paths(Path::new(&local))
                 .iter()
                 .find_map(|p| read(p))
-                .and_then(|text| wt_font_face(&text, profile.as_deref()))
-                .is_some_and(|face| is_nerd_font(&face))
+                .filter(|text| text.len() <= MAX_SETTINGS_BYTES)
+                .and_then(|text| wt_font_faces(&text, profile.as_deref()))
+                .is_some_and(|faces| faces.iter().any(|f| is_nerd_font(f)))
         }
     }
 }
 
-/// [`resolve`] against the real environment and file system.
+/// [`resolve`] against the real environment and file system. A file is read
+/// only up to one byte past the limit, so a huge one costs no more than that.
 pub fn system_resolve(mode: IconMode) -> bool {
+    use std::io::Read;
     resolve(mode, &|k| std::env::var(k).ok(), &|p| {
-        std::fs::read_to_string(p).ok()
+        let mut text = String::new();
+        std::fs::File::open(p)
+            .ok()?
+            .take(MAX_SETTINGS_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
     })
 }
 
@@ -232,8 +245,9 @@ mod tests {
 
     const GUID: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
 
+    /// The families joined with `|` (one family: just its name).
     fn face(text: &str, id: Option<&str>) -> Option<String> {
-        wt_font_face(text, id)
+        wt_font_faces(text, id).map(|f| f.join("|"))
     }
 
     #[test]
@@ -297,7 +311,38 @@ mod tests {
     "list": [],
   },
 }"#;
-        assert_eq!(face(t, None).as_deref(), Some("Cascadia Code NF"));
+        assert_eq!(
+            face(t, None).as_deref(),
+            Some("Cascadia Code NF|Segoe UI Emoji")
+        );
+    }
+
+    #[test]
+    fn a_symbols_font_in_the_fallback_list_counts() {
+        let t = wt_text("Cascadia Code, Symbols Nerd Font Mono");
+        let faces = wt_font_faces(&t, None).unwrap();
+        assert_eq!(faces, ["Cascadia Code", "Symbols Nerd Font Mono"]);
+        let env = env_of(&[("WT_SESSION", "x"), ("LOCALAPPDATA", "L")]);
+        assert!(resolve(IconMode::Auto, &env, &|_: &Path| Some(t.clone())));
+        let plain = wt_text("Cascadia Code, Segoe UI Emoji");
+        assert!(!resolve(IconMode::Auto, &env, &|_: &Path| Some(
+            plain.clone()
+        )));
+    }
+
+    #[test]
+    fn an_oversized_settings_file_means_off() {
+        let env = env_of(&[("WT_SESSION", "x"), ("LOCALAPPDATA", "L")]);
+        let mut big = wt_text("X Nerd Font");
+        big.push_str(&" ".repeat(MAX_SETTINGS_BYTES));
+        assert!(!resolve(IconMode::Auto, &env, &|_: &Path| Some(
+            big.clone()
+        )));
+        // right at the limit still reads
+        let mut ok = wt_text("X Nerd Font");
+        ok.push_str(&" ".repeat(MAX_SETTINGS_BYTES - ok.len()));
+        assert_eq!(ok.len(), MAX_SETTINGS_BYTES);
+        assert!(resolve(IconMode::Auto, &env, &|_: &Path| Some(ok.clone())));
     }
 
     #[test]
