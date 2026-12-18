@@ -133,6 +133,8 @@ enum MenuKind {
         /// Set when `path` is on a remote host.
         session: Option<Arc<RemoteSession>>,
     },
+    /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
+    Sort,
     /// Alt+F1/F2 location picker for `panel`: item 0 is local, then the
     /// drive roots (Windows), then `servers`.
     Location {
@@ -206,6 +208,7 @@ const MENU_OPEN_WITH: usize = 5;
 const MENU_FAVORITES: usize = 6;
 const MENU_HISTORY: usize = 7;
 const MENU_TREE: usize = 8;
+const MENU_SORT: usize = 9;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -984,6 +987,7 @@ impl App {
         items.push(
             crate::i18n::t("디렉터리 트리 (Alt+F10)", "Directory tree (Alt+F10)").to_string(),
         );
+        items.push(crate::i18n::t("정렬 (Ctrl+S)", "Sort (Ctrl+S)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -1001,6 +1005,31 @@ impl App {
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor).keeping_end(),
             kind: MenuKind::Favorites(self.favorites.clone()),
+        });
+    }
+
+    /// Ctrl+S: the sort keys, the cursor on the current one (choosing it
+    /// again turns the order round).
+    fn open_sort(&mut self) {
+        let now = self.active_panel().sort;
+        let items = crate::panel::SortKey::ALL
+            .iter()
+            .map(|&k| {
+                if k == now.key {
+                    format!("✓ {}", now.label())
+                } else {
+                    format!("  {}", k.label())
+                }
+            })
+            .collect();
+        let at = crate::panel::SortKey::ALL
+            .iter()
+            .position(|&k| k == now.key)
+            .unwrap_or(0);
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("정렬", "Sort"), items, at),
+            kind: MenuKind::Sort,
         });
     }
 
@@ -1459,6 +1488,22 @@ impl App {
                 }
                 return;
             }
+            MenuKind::Sort => {
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(&key) = crate::panel::SortKey::ALL.get(i) {
+                            let now = self.active_panel().sort;
+                            let reverse = key == now.key && !now.reverse;
+                            let a = self.active;
+                            self.panels[a].set_sort(crate::panel::Sort { key, reverse });
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
             MenuKind::History(paths) => {
                 let paths = paths.clone();
                 match event {
@@ -1547,6 +1592,7 @@ impl App {
                     MENU_FAVORITES => self.open_favorites(0),
                     MENU_HISTORY => self.open_history(),
                     MENU_TREE => self.open_tree(),
+                    MENU_SORT => self.open_sort(),
                     _ => {}
                 }
             }
@@ -2292,6 +2338,7 @@ impl App {
             Action::Favorites => self.open_favorites(0),
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
+            Action::Sort => self.open_sort(),
             Action::Confirm
             | Action::Cancel
             | Action::ScrollLeft
@@ -4886,7 +4933,8 @@ mod tests {
                 "연결 프로그램 선택",
                 "즐겨찾기 (F11)",
                 "최근 경로 (F12)",
-                "디렉터리 트리 (Alt+F10)"
+                "디렉터리 트리 (Alt+F10)",
+                "정렬 (Ctrl+S)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -6333,6 +6381,69 @@ mod tests {
         assert!(max.load(Ordering::SeqCst) <= TREE_READERS);
         drop(held);
         settle_tree(&mut app);
+    }
+
+    #[test]
+    fn ctrl_s_picks_how_the_panel_is_sorted_and_again_reverses() {
+        use crate::panel::{Sort, SortKey};
+        let (t, mut app) = fixture();
+        fs::write(t.path().join("big.bin"), "x".repeat(100)).unwrap();
+        fs::write(t.path().join("mid.txt"), "x".repeat(10)).unwrap();
+        app.panels[0].reload();
+        let files = |app: &App| -> Vec<String> {
+            app.panels[0]
+                .entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::File)
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        assert_eq!(files(&app), ["big.bin", "f.txt", "mid.txt"]);
+        press_mods(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("크기") || text.contains("Size"), "{text}");
+        // items: name, extension, size, time
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.menu.is_none());
+        assert_eq!(
+            app.panels[0].sort,
+            Sort {
+                key: SortKey::Size,
+                reverse: false
+            }
+        );
+        assert_eq!(files(&app), ["big.bin", "mid.txt", "f.txt"]);
+        let title = draw_text(&mut app, 80, 24);
+        assert!(
+            title.contains("크기↓") || title.contains("Size↓"),
+            "{title}"
+        );
+        // the same choice again turns it round; the menu opens on it
+        press_mods(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.panels[0].sort,
+            Sort {
+                key: SortKey::Size,
+                reverse: true
+            }
+        );
+        assert_eq!(files(&app), ["f.txt", "mid.txt", "big.bin"]);
+        // the other panel keeps its own order
+        assert_eq!(app.panels[1].sort, Sort::default());
+        // and a new folder keeps the order
+        cursor_to(&mut app, "adir");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert_eq!(
+            app.panels[0].sort,
+            Sort {
+                key: SortKey::Size,
+                reverse: true
+            }
+        );
     }
 
     #[test]

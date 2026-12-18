@@ -31,6 +31,109 @@ pub struct Entry {
     pub hidden: bool,
 }
 
+/// What a panel's list is ordered by. Folders stay above files and `..` on
+/// top whatever the order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortKey {
+    #[default]
+    Name,
+    /// Extension, then name; no extension first.
+    Ext,
+    /// Biggest first.
+    Size,
+    /// Newest first.
+    Time,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sort {
+    pub key: SortKey,
+    /// The other way round.
+    pub reverse: bool,
+}
+
+impl SortKey {
+    pub const ALL: [SortKey; 4] = [SortKey::Name, SortKey::Ext, SortKey::Size, SortKey::Time];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => crate::i18n::t("이름", "Name"),
+            SortKey::Ext => crate::i18n::t("확장자", "Extension"),
+            SortKey::Size => crate::i18n::t("크기", "Size"),
+            SortKey::Time => crate::i18n::t("날짜", "Date"),
+        }
+    }
+}
+
+impl Sort {
+    /// `크기↓`: the key and which way it runs (`↓` biggest, newest or Z
+    /// first).
+    pub fn label(self) -> String {
+        let down = matches!(self.key, SortKey::Size | SortKey::Time) != self.reverse;
+        format!("{}{}", self.key.label(), if down { "↓" } else { "↑" })
+    }
+}
+
+/// Order `entries` by `sort`: `..` first, then folders, then files.
+pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
+    let dirlike = |e: &Entry| {
+        matches!(
+            e.kind,
+            EntryKind::Dir
+                | EntryKind::Symlink {
+                    target_is_dir: true
+                }
+        )
+    };
+    let group = |e: &Entry| match e.kind {
+        EntryKind::Parent => 0u8,
+        _ if dirlike(e) => 1,
+        _ => 2,
+    };
+    // one key per entry (a big folder is not lowercased per comparison)
+    entries.sort_by_cached_key(|e| {
+        let (num, text) = match sort.key {
+            SortKey::Name => (0u128, String::new()),
+            SortKey::Ext => {
+                let ext = match e.name.rfind('.') {
+                    Some(i) if i > 0 && !dirlike(e) => e.name[i + 1..].to_lowercase(),
+                    _ => String::new(),
+                };
+                (0, ext)
+            }
+            SortKey::Size => (u128::from(u64::MAX - e.size), String::new()),
+            SortKey::Time => {
+                let t = e
+                    .modified
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (u128::MAX - t, String::new())
+            }
+        };
+        (
+            group(e),
+            num,
+            text,
+            e.name.to_lowercase(),
+            e.os_name.clone(),
+        )
+    });
+    if sort.reverse {
+        // within each group: `..`, folders and files keep their places
+        let mut start = 0;
+        while start < entries.len() {
+            let g = group(&entries[start]);
+            let end = start
+                + entries[start..]
+                    .iter()
+                    .take_while(|e| group(e) == g)
+                    .count();
+            entries[start..end].reverse();
+            start = end;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnterResult {
     Entered,
@@ -82,6 +185,8 @@ pub struct Panel {
     pub reload_after_load: bool,
     /// `(available, total)` bytes where a local listing came from.
     pub space: Option<(u64, u64)>,
+    /// How the list is ordered; kept across folders.
+    pub sort: Sort,
     /// Id of the load whose listing is shown: a disk space answer for an
     /// earlier visit of the same folder is not taken.
     pub shown_load: Option<u64>,
@@ -104,6 +209,7 @@ impl Panel {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            sort: Sort::default(),
         };
         panel.reload();
         panel
@@ -136,7 +242,11 @@ impl Panel {
         self.selected.retain(|n| present.contains(n.as_os_str()));
     }
 
-    fn apply_listing(&mut self, (entries, skipped): (Vec<Entry>, usize)) {
+    fn apply_listing(&mut self, (mut entries, skipped): (Vec<Entry>, usize)) {
+        // listings come by name already
+        if self.sort != Sort::default() {
+            sort_entries(&mut entries, self.sort);
+        }
         self.entries = entries;
         self.error = (skipped > 0).then(|| {
             crate::tr!(
@@ -161,6 +271,16 @@ impl Panel {
         // maybe another disk: its own figure comes with its listing
         self.space = None;
         self.shown_load = None;
+    }
+
+    /// Order the list by `sort` from now on, the cursor staying on its entry.
+    pub fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
+        let keep = self.current().map(|e| e.os_name.clone());
+        sort_entries(&mut self.entries, sort);
+        if let Some(i) = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n)) {
+            self.cursor = i;
+        }
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -1303,5 +1423,91 @@ mod tests {
         let (all, _) = read_listing(t.path(), true).unwrap();
         let hidden = |n: &str| all.iter().find(|e| e.name == n).unwrap().hidden;
         assert!(hidden("secret.txt") && hidden(".dot") && !hidden("plain.txt"));
+    }
+
+    mod sorting {
+        use super::super::*;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fn e(name: &str, kind: EntryKind, size: u64, secs: u64) -> Entry {
+            Entry {
+                name: name.into(),
+                os_name: name.into(),
+                kind,
+                size,
+                modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
+                mode: 0,
+                hidden: false,
+            }
+        }
+
+        fn names(v: &[Entry]) -> Vec<&str> {
+            v.iter().map(|e| e.name.as_str()).collect()
+        }
+
+        fn sample() -> Vec<Entry> {
+            vec![
+                e("..", EntryKind::Parent, 0, 0),
+                e("b.txt", EntryKind::File, 30, 1),
+                e("Zdir", EntryKind::Dir, 0, 5),
+                e("a.rs", EntryKind::File, 10, 3),
+                e("c", EntryKind::File, 20, 2),
+                e("adir", EntryKind::Dir, 0, 9),
+            ]
+        }
+
+        #[test]
+        fn each_key_keeps_the_parent_and_folders_first() {
+            let by = |key, reverse| {
+                let mut v = sample();
+                sort_entries(&mut v, Sort { key, reverse });
+                names(&v).join(" ")
+            };
+            assert_eq!(by(SortKey::Name, false), ".. adir Zdir a.rs b.txt c");
+            assert_eq!(by(SortKey::Name, true), ".. Zdir adir c b.txt a.rs");
+            // no extension first, then by extension
+            assert_eq!(by(SortKey::Ext, false), ".. adir Zdir c a.rs b.txt");
+            // biggest first is the useful default for size
+            assert_eq!(by(SortKey::Size, false), ".. adir Zdir b.txt c a.rs");
+            assert_eq!(by(SortKey::Size, true), ".. Zdir adir a.rs c b.txt");
+            // newest first for time
+            assert_eq!(by(SortKey::Time, false), ".. adir Zdir a.rs c b.txt");
+            assert_eq!(by(SortKey::Time, true), ".. Zdir adir b.txt c a.rs");
+        }
+
+        #[test]
+        fn choosing_a_sort_keeps_the_cursor_and_later_listings_follow_it() {
+            let t = tempfile::tempdir().unwrap();
+            for (n, len) in [("a", 3), ("b", 1), ("c", 2)] {
+                std::fs::write(t.path().join(n), "x".repeat(len)).unwrap();
+            }
+            let mut p = Panel::new(t.path());
+            let at = |p: &Panel| p.current().unwrap().name.clone();
+            let i = p.entries.iter().position(|e| e.name == "b").unwrap();
+            p.cursor = i;
+            p.set_sort(Sort {
+                key: SortKey::Size,
+                reverse: false,
+            });
+            assert_eq!(at(&p), "b", "the cursor stays on its file");
+            let files: Vec<&str> = names(&p.entries)
+                .into_iter()
+                .filter(|n| *n != "..")
+                .collect();
+            assert_eq!(files, ["a", "c", "b"]);
+            p.reload();
+            let files: Vec<&str> = names(&p.entries)
+                .into_iter()
+                .filter(|n| *n != "..")
+                .collect();
+            assert_eq!(files, ["a", "c", "b"], "a reload keeps the order");
+            assert_eq!(
+                p.sort,
+                Sort {
+                    key: SortKey::Size,
+                    reverse: false
+                }
+            );
+        }
     }
 }
