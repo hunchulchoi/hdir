@@ -720,6 +720,18 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
     }
+    // The trash view follows the panel's Quick View key unless it has its own.
+    if cfg.bind.contains_key("quick_view") && !cfg.trash.contains_key("quick_view") {
+        let keys = km.keys_for(Context::Panel, Action::QuickView);
+        let list = km.maps.entry(Context::Trash).or_default();
+        list.retain(|(_, a)| *a != Action::QuickView);
+        for k in keys {
+            // a key the trash view uses for something else stays with that
+            if !list.iter().any(|(o, _)| *o == k) {
+                list.push((k, Action::QuickView));
+            }
+        }
+    }
     (km, warns)
 }
 
@@ -1219,6 +1231,28 @@ mod tests {
             assert_eq!(t(CTRL), Some(Action::QuickView), "{name}");
             assert_eq!(t(ALT), Some(Action::QuickView), "{name}");
         }
+    }
+
+    #[test]
+    fn a_user_quick_view_key_reaches_the_trash_context_unless_it_has_its_own() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('g', CTRL), Some(Action::QuickView));
+        assert_eq!(t('q', CTRL), None, "the preset key is gone there too");
+        assert_eq!(t('q', ALT), None);
+        // a trash section of its own wins
+        let (km, warns) = build(&cfg(
+            "[keys.bind]\nquick_view = [\"Ctrl+G\"]\n[keys.trash]\nquick_view = [\"Ctrl+B\"]\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('b', CTRL), Some(Action::QuickView));
+        assert_eq!(t('g', CTRL), None);
+        // nothing set: the presets stay as they are
+        let (km, _) = build(&cfg("[keys]\npreset = \"vim\"\n"));
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('q', CTRL), Some(Action::QuickView));
     }
 
     #[test]

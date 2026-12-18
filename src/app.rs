@@ -672,12 +672,11 @@ fn archive_entry_preview(
 ) -> Preview {
     let run = || -> Result<Preview, String> {
         let index = sess.index()?;
-        let ordinal = index
-            .node(inner, name)
-            .and_then(|n| n.ordinal)
-            .ok_or_else(|| {
-                crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
-            })?;
+        let node = index.node(inner, name);
+        let ordinal = node.and_then(|n| n.ordinal).ok_or_else(|| {
+            crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
+        })?;
+        let real_size = node.map_or(0, |n| n.size);
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let file = tmp
             .path()
@@ -685,7 +684,14 @@ fn archive_entry_preview(
         crate::archive_io::extract_head_cancellable(
             &sess.path, sess.kind, ordinal, max, &file, cancel,
         )?;
-        Ok(loader(&file))
+        Ok(match loader(&file) {
+            // the temp copy is cut: the entry's own size is the real one
+            Preview::Binary { kind, .. } => Preview::Binary {
+                size: real_size,
+                kind,
+            },
+            other => other,
+        })
     };
     run().unwrap_or_else(Preview::Error)
 }
@@ -3531,6 +3537,7 @@ impl App {
             }
         }
         if let Some(target) = st.wanted.clone()
+            && self.viewer.is_none()
             && !st.requested
             && !st.in_flight
             && st.wanted_at.elapsed() >= self.preview_debounce
@@ -3549,8 +3556,8 @@ impl App {
                             crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive").into(),
                         ),
                         (Some(a), _) => {
-                            // a few bytes past the shown part mark the cut
-                            let max = preview::Limits::PREVIEW.max_bytes as u64 + 3;
+                            // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
+                            let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
                             archive_entry_preview(&a.sess, &a.inner, &a.name, &runner, max, &cancel)
                         }
                         (None, Some(sess)) => {
@@ -5721,7 +5728,8 @@ impl App {
             .into(),
         );
         let in_trash = self.trash_views[self.active].is_some();
-        let loading = self.active_panel().loading.is_some();
+        // Quick View says so; Dev keeps what it had instead of flickering.
+        let loading = quick && self.active_panel().loading.is_some();
         let preview_view = self.preview_enabled().then(|| {
             // Nothing to name while the answer is a note or "loading".
             let now = in_trash || loading;
@@ -8012,6 +8020,48 @@ mod tests {
             app.tick();
             assert!(right(&mut app).contains("content of f.txt"));
             assert_eq!(log.lock().unwrap().len(), reads, "no second read");
+        }
+
+        #[test]
+        fn dev_mode_keeps_the_old_preview_while_the_panel_loads() {
+            let (_t, mut app) = quick_app();
+            let _log = counting_runner(&mut app);
+            app.set_mode(Mode::Dev);
+            cursor_to(&mut app, "f.txt");
+            app.tick();
+            settle_preview(&mut app);
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.active_panel().loading.is_some());
+            let rows = draw_text(&mut app, 100, 30);
+            // the panel's own title says it is loading; the preview keeps its text
+            assert!(rows.contains("content of f.txt"), "{rows}");
+            assert!(rows.contains("미리보기: f.txt"), "{rows}");
+        }
+
+        #[test]
+        fn no_preview_request_goes_out_while_the_viewer_is_open() {
+            let (t, mut app) = quick_app();
+            fs::write(t.path().join("g.txt"), "g").unwrap();
+            app.active_panel_mut().reload();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            app.preview_debounce = Duration::from_millis(120);
+            cursor_to(&mut app, "g.txt");
+            app.tick(); // g.txt is wanted now, but waits out the debounce
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_some());
+            std::thread::sleep(Duration::from_millis(200));
+            for _ in 0..3 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(!log.lock().unwrap().contains(&"g.txt".to_string()));
+            press(&mut app, KeyCode::Char('q'));
+            settle_preview(&mut app);
+            assert!(log.lock().unwrap().contains(&"g.txt".to_string()));
         }
 
         #[test]
@@ -16455,7 +16505,64 @@ mod tests {
             press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
             settle_preview(&mut app);
             let limit = preview::Limits::PREVIEW.max_bytes as u64;
-            assert_eq!(*sizes.lock().unwrap(), vec![limit + 3]);
+            assert_eq!(*sizes.lock().unwrap(), vec![limit + 4]);
+        }
+
+        /// A zip next to `a.zip` with one entry; the panel is reloaded.
+        fn add_zip(app: &mut App, zip_name: &str, entry: &str, body: &[u8]) {
+            let path = app.panels[0].cwd.join(zip_name);
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file(entry, o).unwrap();
+            w.write_all(body).unwrap();
+            w.finish().unwrap();
+            app.active_panel_mut().reload();
+        }
+
+        #[test]
+        fn a_big_binary_entry_shows_its_real_size_not_the_cut_copy() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let mut body = vec![0u8; 200_000];
+            body[0] = 0x7f;
+            add_zip(&mut app, "bin.zip", "data.bin", &body);
+            cursor_to(&mut app, "bin.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "data.bin");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            match app.preview_shown() {
+                Some(Preview::Binary { size, .. }) => assert_eq!(*size, 200_000),
+                other => panic!("{other:?}"),
+            }
+            // the viewer's loader (cut at its own limit) is fixed up the same way
+            let sess = app.panels[0].location.archive().cloned().unwrap();
+            let loader: ViewerLoader = Arc::new(preview::preview_path);
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let p = archive_entry_preview(&sess, &[], "data.bin", &loader, 1000, &never);
+            assert!(matches!(p, Preview::Binary { size: 200_000, .. }), "{p:?}");
+        }
+
+        #[test]
+        fn the_cut_marker_survives_a_four_byte_char_at_the_limit() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let limit = preview::Limits::PREVIEW.max_bytes;
+            let mut body = "a".repeat(limit - 1).into_bytes();
+            body.extend("😀".as_bytes()); // bytes limit-1 .. limit+3
+            body.extend(b"more");
+            add_zip(&mut app, "emoji.zip", "t.txt", &body);
+            cursor_to(&mut app, "emoji.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "t.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            match app.preview_shown() {
+                Some(Preview::Text { truncated, .. }) => assert!(*truncated),
+                other => panic!("{other:?}"),
+            }
         }
 
         #[test]

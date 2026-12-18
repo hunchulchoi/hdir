@@ -2020,6 +2020,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_set_mid_read_stops_a_long_read_early() {
+        use std::sync::atomic::AtomicBool;
+        /// Hands out 1000-byte chunks, slowly, and counts what it gave.
+        struct Slow(Arc<AtomicU64>);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(1));
+                let n = buf.len().min(1000);
+                buf[..n].fill(b'x');
+                self.0.fetch_add(n as u64, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+        let given = Arc::new(AtomicU64::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (g, f) = (Arc::clone(&given), Arc::clone(&flag));
+        let setter = std::thread::spawn(move || {
+            // after the first chunk went through
+            while g.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            f.store(true, Ordering::SeqCst);
+        });
+        let mut r = CancelRead {
+            inner: Slow(Arc::clone(&given)).take(50_000_000),
+            flag: &flag,
+        };
+        let err = io::copy(&mut r, &mut io::sink()).unwrap_err();
+        setter.join().unwrap();
+        assert!(err.to_string().contains(&cancelled_msg()), "{err}");
+        let got = given.load(Ordering::SeqCst);
+        assert!(got > 0 && got < 1_000_000, "stopped early, read {got}");
+    }
+
+    #[test]
     fn a_huge_tar_mtime_is_unknown_not_a_panic() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("m.tar");
