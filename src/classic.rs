@@ -88,6 +88,15 @@ pub fn fit_tilde(s: &str, width: usize) -> String {
     out
 }
 
+/// [`fit_tilde`] of `lead` + `s`; no copy when there is no lead.
+fn fit_lead(lead: &str, s: &str, width: usize) -> String {
+    if lead.is_empty() {
+        fit_tilde(s, width)
+    } else {
+        fit_tilde(&format!("{lead}{s}"), width)
+    }
+}
+
 pub fn is_dirlike(e: &Entry) -> bool {
     matches!(
         e.kind,
@@ -144,9 +153,9 @@ pub fn row_icons(
 ) -> String {
     let c = cols(width);
     let lead = if icons {
-        crate::icons::prefix(crate::icons::icon_for(&e.kind, &e.name, e.mode))
+        crate::icons::icon_for(&e.kind, &e.name, e.mode)
     } else {
-        String::new()
+        ""
     };
     let mut out = String::new();
     match c.ext {
@@ -154,14 +163,14 @@ pub fn row_icons(
             let (stem, ext) = split_name(e);
             if ext.is_empty() {
                 // a folder or a name without extension may use both columns
-                out.push_str(&fit_tilde(&format!("{lead}{stem}"), c.name + 1 + ext_w));
+                out.push_str(&fit_lead(lead, stem, c.name + 1 + ext_w));
             } else {
-                out.push_str(&fit_tilde(&format!("{lead}{stem}"), c.name));
+                out.push_str(&fit_lead(lead, stem, c.name));
                 out.push(' ');
                 out.push_str(&fit_tilde(ext, ext_w));
             }
         }
-        None => out.push_str(&fit_tilde(&format!("{lead}{}", e.name), c.name)),
+        None => out.push_str(&fit_lead(lead, &e.name, c.name)),
     }
     if c.size {
         out.push_str(&format!(" {:>SIZE_W$}", size_text(e)));

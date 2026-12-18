@@ -320,9 +320,9 @@ fn row_text(e: &Entry, selected: bool, width: usize, icons: bool) -> String {
         human_size(e.size)
     };
     let lead = if icons {
-        crate::icons::prefix(crate::icons::icon_for(&e.kind, &e.name, e.mode))
+        crate::icons::icon_for(&e.kind, &e.name, e.mode)
     } else {
-        String::new()
+        ""
     };
     let name = format!("{}{lead}{}", if selected { "*" } else { " " }, e.name);
     if width < 10 {
@@ -421,17 +421,15 @@ fn trash_row_text(e: &TrashEntry, selected: bool, width: usize, icons: bool) -> 
     } else {
         e.size.map_or_else(|| "-".to_string(), human_size)
     };
-    let name = if icons {
+    let mut name = e.name();
+    if icons {
         let kind = if e.is_dir {
             EntryKind::Dir
         } else {
             EntryKind::File
         };
-        let icon = crate::icons::icon_for(&kind, &e.name(), 0);
-        format!("{}{}", crate::icons::prefix(icon), e.name())
-    } else {
-        e.name()
-    };
+        name.insert_str(0, crate::icons::icon_for(&kind, &name, 0));
+    }
     let time = e.deleted_at().map_or_else(|| "-".to_string(), format_local);
     // mark + name + ' ' + time + ' ' + size
     let fixed = 1 + 1 + TIME_W + 1 + SIZE_W;
@@ -1699,25 +1697,92 @@ mod tests {
         );
     }
 
+    /// Text of the left panel's list rows `y0..y0 + n`, cells `0..w`.
+    fn left_rows(buf: &Buffer, y0: u16, n: u16, w: u16) -> Vec<String> {
+        (y0..y0 + n).map(|y| cells(buf, y, 0, w)).collect()
+    }
+
     #[test]
     fn icons_off_renders_exactly_as_before() {
+        // Literals captured from origin/main (5628b43) with the same panels.
         let (pa, pb) = icon_panels();
-        for mode in [Mode::Classic, BOXED] {
-            let off = render_icons(mode, false, &pa, &pb, 0, None, 80, 14);
-            let default = render_in(mode, &pa, &pb, 0, None, 80, 14);
-            assert_eq!(off, default, "{mode:?}");
+        let dev = render_icons(BOXED, false, &pa, &pb, 0, None, 60, 14);
+        assert_eq!(
+            left_rows(&dev, 2, 4, 30),
+            [
+                "│ ..                 <UP-DIR>│",
+                "│ src                   <DIR>│",
+                "│ main.rs                  5B│",
+                "│ a.zip                  1.5K│",
+            ]
+        );
+        let classic = render_icons(Mode::Classic, false, &pa, &pb, 0, None, 80, 14);
+        assert_eq!(
+            left_rows(&classic, 3, 4, 40),
+            [
+                "..            [ UpDir ]                ▲",
+                "src          [ SubDir ]                 ",
+                "main     rs           5                 ",
+                "a        zip      1,536                 ",
+            ]
+        );
+        for (mode, buf) in [(BOXED, &dev), (Mode::Classic, &classic)] {
             for y in 0..14 {
                 assert!(
-                    !row(&off, y)
+                    !row(buf, y)
                         .chars()
                         .any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)),
                     "{mode:?} row {y}"
                 );
             }
         }
-        let buf = render_icons(BOXED, false, &pa, &pb, 0, None, 60, 14);
-        let y = row_with(&buf, "<DIR>");
-        assert_eq!(cells(&buf, y, 1, 29), " src                   <DIR>");
+    }
+
+    #[test]
+    fn dev_selected_row_puts_the_mark_before_the_icon_and_cjk_truncates() {
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("한글로만이루어진아주긴파일이름.pdf", EntryKind::File, 1),
+                ("short.rs", EntryKind::File, 1),
+            ],
+        );
+        pa.selected.insert("short.rs".into());
+        pa.selected
+            .insert("한글로만이루어진아주긴파일이름.pdf".into());
+        let pb = fixed_panel("/tmp/b", &[]);
+        let buf = render_icons(BOXED, true, &pa, &pb, 1, None, 60, 14);
+        let y = row_with(&buf, "short");
+        assert_eq!(cells(&buf, y, 1, 29), "*\u{e7a8} short.rs               1B");
+        // 19-cell name column: mark + icon + space + 7 wide chars + "…" (+1 pad)
+        let y = row_with(&buf, "…");
+        assert_eq!(cells(&buf, y, 1, 29), "*\u{f1c1} 한글로만이루어…        1B");
+        // the right border and the size column are where they always are
+        for y in [row_with(&buf, "short"), y] {
+            assert_eq!(buf[(29, y)].symbol(), "│", "row {y}");
+            assert_eq!(buf[(28, y)].symbol(), "B", "row {y}");
+        }
+    }
+
+    #[test]
+    fn classic_icons_in_a_narrow_list() {
+        let (pa, pb) = icon_panels();
+        // 56 wide: each list is 27 cells, so Classic drops the date column
+        let buf = render_icons(Mode::Classic, true, &pa, &pb, 0, None, 56, 14);
+        let rows = left_rows(&buf, 3, 4, 28);
+        assert_eq!(rows.len(), 4);
+        for (r, want) in
+            rows.iter()
+                .zip(["\u{e5fe} ..", "\u{f07b} src", "\u{e7a8} main", "\u{f410} a"])
+        {
+            assert!(r.starts_with(want), "{r:?} vs {want:?}");
+        }
+        // the size column keeps its place with and without icons
+        let off = render_icons(Mode::Classic, false, &pa, &pb, 0, None, 56, 14);
+        for y in 3..7 {
+            let tail = |b: &Buffer| cells(b, y, 12, 27);
+            assert_eq!(tail(&buf), tail(&off), "row {y}");
+        }
     }
 
     #[test]
