@@ -603,6 +603,10 @@ pub struct App {
     pub config_dir: Option<PathBuf>,
     /// Config-derived state (keymap, themes, assoc, warnings).
     pub settings: Settings,
+    /// Whether the lists show file icons: the `icons` setting resolved.
+    icons_on: bool,
+    /// Resolves the setting; the real terminal check, a stub in tests.
+    icons_resolve: fn(crate::icons::IconMode) -> bool,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
     truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
@@ -776,6 +780,13 @@ impl App {
             mode: Mode::Classic,
             config_dir: None,
             settings: config::load_settings(None),
+            icons_on: false,
+            // Tests never look at the real terminal: only a forced `nerd` is on.
+            icons_resolve: if cfg!(test) {
+                |m| m == crate::icons::IconMode::Nerd
+            } else {
+                crate::nerdfont::system_resolve
+            },
             truecolor: true,
             screen: None,
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
@@ -882,6 +893,7 @@ impl App {
         self.settings = config::load_settings(self.config_dir.as_deref());
         self.apply_theme();
         self.apply_lang();
+        self.apply_icons();
     }
 
     /// Re-read config, themes, keymap and assoc on the background runner; the
@@ -1541,6 +1553,13 @@ impl App {
     }
 
     /// The config's `lang`, or the startup language when it has none.
+    /// Decide whether the lists show icons for the current `icons` setting.
+    /// `auto` reads one small file (Windows Terminal's settings), so this runs
+    /// at startup and on config reload only.
+    fn apply_icons(&mut self) {
+        self.icons_on = (self.icons_resolve)(self.settings.icons);
+    }
+
     fn apply_lang(&self) {
         crate::i18n::set_lang(self.settings.lang.unwrap_or(self.base_lang));
     }
@@ -3546,6 +3565,7 @@ impl App {
                 self.settings = *settings;
                 self.apply_theme();
                 self.apply_lang();
+                self.apply_icons();
                 self.status = Some(
                     config::warning_summary(&self.settings.warnings).unwrap_or_else(|| {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
@@ -4294,7 +4314,7 @@ impl App {
             fkeys: &fkeys,
             cmdline: self.cmdline.as_ref().map(|c| (c.value.as_str(), c.cursor)),
             now: crate::clock::local(now_secs),
-            icons: self.settings.icons == crate::icons::IconMode::Nerd,
+            icons: self.icons_on,
         };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
@@ -5020,6 +5040,25 @@ mod tests {
         open_theme_menu(&mut app);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.theme, theme::builtin("mdir-red").unwrap().to_256());
+    }
+
+    #[test]
+    fn icons_follow_the_setting_at_startup_and_on_reload() {
+        let cfg = config_with("icons = \"nerd\"\n");
+        let (_t, mut app) = fixture();
+        assert!(!app.icons_on);
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(app.icons_on);
+        fs::write(cfg.path().join("config.toml"), "icons = \"none\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+        // the resolver gets the parsed setting, so `auto` can say yes
+        app.icons_resolve = |m| m == crate::icons::IconMode::Auto;
+        fs::write(cfg.path().join("config.toml"), "").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
     }
 
     #[test]

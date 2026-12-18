@@ -13,21 +13,28 @@ pub const ICON_CELLS: usize = 2;
 /// Whether the file lists show icons: the `icons` config value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconMode {
+    /// On only when the terminal font is known to be a Nerd Font
+    /// ([`crate::nerdfont::resolve`]).
     #[default]
-    None,
+    Auto,
+    /// Always on.
     Nerd,
+    /// Always off.
+    None,
 }
 
-/// Config value: `none` (default, also empty) or `nerd`, case-insensitive.
+/// Config value: `auto` (default, also empty), `nerd` or `none`,
+/// case-insensitive.
 pub fn parse_setting(v: &str) -> Result<IconMode, String> {
     match v.trim().to_ascii_lowercase().as_str() {
-        "" | "none" => Ok(IconMode::None),
+        "" | "auto" => Ok(IconMode::Auto),
+        "none" => Ok(IconMode::None),
         "nerd" => Ok(IconMode::Nerd),
         _ => Err(format!(
             "{}: {v}",
             crate::i18n::t(
-                "icons 값은 none, nerd 중 하나여야 함",
-                "icons must be none or nerd"
+                "icons 값은 auto, nerd, none 중 하나여야 함",
+                "icons must be auto, nerd or none"
             )
         )),
     }
@@ -178,7 +185,9 @@ mod tests {
         assert_eq!(parse_setting("nerd"), Ok(IconMode::Nerd));
         assert_eq!(parse_setting(" NERD "), Ok(IconMode::Nerd));
         assert_eq!(parse_setting("none"), Ok(IconMode::None));
-        assert_eq!(parse_setting(""), Ok(IconMode::None));
+        assert_eq!(parse_setting(""), Ok(IconMode::Auto));
+        assert_eq!(parse_setting("auto"), Ok(IconMode::Auto));
+        assert_eq!(parse_setting("AUTO"), Ok(IconMode::Auto));
         assert!(parse_setting("emoji").is_err());
     }
 

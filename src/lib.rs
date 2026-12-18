@@ -18,6 +18,7 @@ pub mod launcher;
 pub mod loader;
 pub mod markdown;
 pub mod menu;
+pub mod nerdfont;
 pub mod panel;
 pub mod places;
 pub mod platform;
