@@ -56,6 +56,12 @@ pub enum PendingAction {
     SelectPattern {
         select: bool,
     },
+    /// Alt+F7, first question: the name pattern.
+    FindName,
+    /// Alt+F7, second question: the text to find (may be empty).
+    FindText {
+        pattern: String,
+    },
     Rename {
         from: PathBuf,
         at: PanelsAt,
@@ -213,6 +219,7 @@ const MENU_FAVORITES: usize = 6;
 const MENU_HISTORY: usize = 7;
 const MENU_TREE: usize = 8;
 const MENU_SORT: usize = 9;
+const MENU_FIND: usize = 10;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -702,6 +709,8 @@ pub struct App {
     history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
+    /// The results of a file search (Alt+F7), full screen.
+    pub search: Option<crate::search_view::SearchView>,
     /// Generation of `tree`: listings for an older tree are dropped.
     tree_gen: u64,
     tree_tx: Sender<TreeListing>,
@@ -868,6 +877,7 @@ impl App {
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
+            search: None,
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -1005,6 +1015,7 @@ impl App {
             crate::i18n::t("디렉터리 트리 (Alt+F10)", "Directory tree (Alt+F10)").to_string(),
         );
         items.push(crate::i18n::t("정렬 (Ctrl+S)", "Sort (Ctrl+S)").to_string());
+        items.push(crate::i18n::t("파일 찾기 (Alt+F7)", "Find files (Alt+F7)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -1285,6 +1296,96 @@ impl App {
         let wanted = tree.wanted();
         self.tree = Some(tree);
         self.read_tree(wanted);
+    }
+
+    /// Alt+F7: ask what to find under the active panel's folder.
+    fn open_find_files(&mut self) {
+        if self.active_panel().location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 파일 찾기를 아직 지원하지 않음",
+                    "Finding files is not available on remote panels yet",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.status = None;
+        self.dialog = Some((
+            Dialog::input_optional(
+                crate::i18n::t("파일 찾기", "Find files"),
+                crate::i18n::t(
+                    "이름 (; 로 여러 개, 비우면 모두):",
+                    "Name (; for several, empty = all):",
+                ),
+                "",
+            ),
+            PendingAction::FindName,
+        ));
+    }
+
+    /// Start the search worker and show its results page.
+    fn start_search(&mut self, pattern: String, text: String) {
+        if self.active_panel().location.is_remote() {
+            return;
+        }
+        let root = self.active_panel().cwd.clone();
+        let hidden = self.active_panel().show_hidden;
+        let text = (!text.is_empty()).then_some(text);
+        self.status = None;
+        self.search = Some(crate::search_view::SearchView::spawn(
+            root, pattern, text, hidden,
+        ));
+    }
+
+    fn tick_search(&mut self) -> bool {
+        self.search.as_mut().is_some_and(|s| s.poll())
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let Some(action) = self.settings.keymap.lookup(Context::Search, &key) else {
+            return;
+        };
+        let page = self.page_height.max(1) as isize;
+        let Some(view) = self.search.as_mut() else {
+            return;
+        };
+        match action {
+            Action::CursorUp => view.move_by(-1),
+            Action::CursorDown => view.move_by(1),
+            Action::PageUp => view.move_by(-page),
+            Action::PageDown => view.move_by(page),
+            Action::Home => view.home(),
+            Action::End => view.end(),
+            Action::Cancel if view.running() => view.cancel(),
+            Action::Cancel => self.search = None,
+            Action::Enter => {
+                let Some(hit) = view.current() else {
+                    return;
+                };
+                let path = view.path_of(hit);
+                self.search = None;
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    self.go_local_dir_focus(
+                        self.active,
+                        dir.to_path_buf(),
+                        Some(name.to_os_string()),
+                    );
+                }
+            }
+            Action::View | Action::Edit => {
+                let Some(hit) = view.current().filter(|h| !h.is_dir) else {
+                    return;
+                };
+                let path = view.path_of(hit);
+                if action == Action::View {
+                    self.view_path(path);
+                } else {
+                    self.queue_edit(&path);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Queue these tree folders; at most [`TREE_READERS`] are read at
@@ -1613,6 +1714,7 @@ impl App {
                     MENU_HISTORY => self.open_history(),
                     MENU_TREE => self.open_tree(),
                     MENU_SORT => self.open_sort(),
+                    MENU_FIND => self.open_find_files(),
                     _ => {}
                 }
             }
@@ -1706,6 +1808,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.menu.is_some()
+            || self.search.is_some()
         {
             self.invalidate_probe();
         }
@@ -1737,6 +1840,10 @@ impl App {
         }
         if self.viewer.is_some() {
             self.handle_viewer_key(key);
+            return;
+        }
+        if self.search.is_some() {
+            self.handle_search_key(key);
             return;
         }
         if self.menu.is_some() {
@@ -1837,6 +1944,7 @@ impl App {
             || self.viewer.is_some()
             || self.menu.is_some()
             || self.tree.is_some()
+            || self.search.is_some()
             || self.cmdline.is_some();
         // its panel went to another folder: the filter was dropped with the
         // old listing, and the typed text is not about the new one
@@ -2258,6 +2366,11 @@ impl App {
     /// Show the local folder `dir` in panel `idx` (leaving a server if it
     /// showed one): a drive picked in the location menu.
     fn go_local_dir(&mut self, idx: usize, dir: PathBuf) {
+        self.go_local_dir_focus(idx, dir, None);
+    }
+
+    /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
+    fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         self.invalidate_probe();
@@ -2265,11 +2378,11 @@ impl App {
         if self.panels[idx].location.is_remote() {
             self.prev_dirs[idx] = None;
             self.panels[idx].set_location(Location::Local, dir);
-            self.reload_panel(idx, None);
+            self.reload_panel(idx, focus);
             return;
         }
         let id = self.next_id();
-        let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Enter);
+        let req = self.panels[idx].begin_change_dir(id, dir, focus, LoadKind::Enter);
         self.dispatch(idx, req);
     }
 
@@ -2466,6 +2579,7 @@ impl App {
             Action::Favorites => self.open_favorites(0),
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
+            Action::FindFiles => self.open_find_files(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::SelectPattern => self.open_select_pattern(true),
@@ -3526,7 +3640,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
-        let spawned = self.tick_spawn() | self.tick_place() | self.tick_tree();
+        let spawned = self.tick_spawn() | self.tick_place() | self.tick_tree() | self.tick_search();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
         self.sync_filter();
@@ -4282,6 +4396,27 @@ impl App {
             {
                 self.status = Some(panels_changed_msg().into());
             }
+            (PendingAction::FindName, DialogResult::Submitted(pattern)) => {
+                let pattern = if pattern.trim().is_empty() {
+                    "*".to_string()
+                } else {
+                    pattern
+                };
+                self.dialog = Some((
+                    Dialog::input_optional(
+                        crate::i18n::t("파일 찾기", "Find files"),
+                        crate::i18n::t(
+                            "찾을 글자 (비우면 이름만 찾음):",
+                            "Text to find in files (empty = names only):",
+                        ),
+                        "",
+                    ),
+                    PendingAction::FindText { pattern },
+                ));
+            }
+            (PendingAction::FindText { pattern }, DialogResult::Submitted(text)) => {
+                self.start_search(pattern, text);
+            }
             (PendingAction::SelectPattern { select }, DialogResult::Submitted(text)) => {
                 self.active_panel_mut().select_matching(&text, select);
                 self.selection_status();
@@ -4549,6 +4684,12 @@ impl App {
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
             viewer::render(frame, v, &self.theme, hint);
+        } else if let Some(sv) = self.search.as_mut() {
+            let hint = crate::i18n::t(
+                "Enter 이동 · F3 보기 · F4 편집 · Esc 중단/닫기",
+                "Enter go · F3 view · F4 edit · Esc stop/close",
+            );
+            crate::search_view::render(frame, sv, &self.theme, hint);
         } else {
             ui::draw(frame, &view);
         }
@@ -5086,7 +5227,8 @@ mod tests {
                 "즐겨찾기 (F11)",
                 "최근 경로 (F12)",
                 "디렉터리 트리 (Alt+F10)",
-                "정렬 (Ctrl+S)"
+                "정렬 (Ctrl+S)",
+                "파일 찾기 (Alt+F7)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -6447,6 +6589,285 @@ mod tests {
         let help = page_text(&app);
         assert!(help.contains("F11") && help.contains("즐겨찾기"), "{help}");
         assert!(help.contains("F12") && help.contains("최근 경로"), "{help}");
+    }
+
+    // ---- HDIR-148: find files ----
+
+    mod find_files {
+        use super::*;
+
+        /// `.., adir, bdir, f.txt, .h`; adir holds inner.txt, 한글 폴더 and
+        /// sub folders hold files with text.
+        fn find_app() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            let r = t.path();
+            fs::write(r.join("adir/inner.txt"), "first\nthe Needle is here\n").unwrap();
+            fs::create_dir(r.join("bdir/한글 폴더")).unwrap();
+            fs::write(r.join("bdir/한글 폴더/내 파일.md"), "찾을 글자\n").unwrap();
+            fs::write(r.join("bdir/it's \"q\".rs"), "fn needle() {}\n").unwrap();
+            fs::write(r.join(".h"), "needle").unwrap();
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        fn alt_f7(app: &mut App) {
+            press_mods(app, KeyCode::F(7), KeyModifiers::ALT);
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        /// Tick until the search is no longer running (5s timeout).
+        fn settle_search(app: &mut App) {
+            let start = Instant::now();
+            while app.search.as_ref().is_some_and(|s| s.running()) {
+                assert!(start.elapsed() < Duration::from_secs(5), "search timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn find(app: &mut App, pattern: &str, text: &str) {
+            alt_f7(app);
+            type_text(app, pattern);
+            press(app, KeyCode::Enter);
+            type_text(app, text);
+            press(app, KeyCode::Enter);
+            settle_search(app);
+        }
+
+        fn rels(app: &App) -> Vec<String> {
+            app.search
+                .as_ref()
+                .expect("results open")
+                .hits
+                .iter()
+                .map(|h| h.rel.to_string_lossy().replace('\\', "/"))
+                .collect()
+        }
+
+        #[test]
+        fn alt_f7_asks_the_name_then_the_text_which_may_stay_empty() {
+            let (_t, mut app) = find_app();
+            alt_f7(&mut app);
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Input { .. }, PendingAction::FindName))
+            ));
+            type_text(&mut app, "*.txt");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                &app.dialog,
+                Some((Dialog::Input { .. }, PendingAction::FindText { pattern })) if pattern == "*.txt"
+            ));
+            press(&mut app, KeyCode::Enter); // empty: names only
+            assert!(app.dialog.is_none());
+            settle_search(&mut app);
+            assert_eq!(rels(&app), ["adir/inner.txt", "f.txt"]);
+        }
+
+        #[test]
+        fn the_letter_key_and_the_menu_open_it_too() {
+            let (_t, mut app) = find_app();
+            press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
+            assert!(matches!(app.dialog, Some((_, PendingAction::FindName))));
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.dialog.is_none() && app.search.is_none(),
+                "Esc asks nothing"
+            );
+            app.open_main_menu();
+            assert!(menu_items(&app).iter().any(|i| i.contains("Alt+F7")));
+            for _ in 0..MENU_FIND {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.dialog, Some((_, PendingAction::FindName))));
+        }
+
+        #[test]
+        fn esc_in_the_second_question_starts_nothing() {
+            let (_t, mut app) = find_app();
+            alt_f7(&mut app);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none() && app.search.is_none());
+        }
+
+        #[test]
+        fn an_empty_name_finds_everything_below_and_hidden_follows_the_panel() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "", "needle");
+            assert_eq!(
+                rels(&app),
+                ["adir/inner.txt", "bdir/it's \"q\".rs"],
+                "the hidden .h is left out"
+            );
+            app.search = None;
+            press(&mut app, KeyCode::Char('.')); // show hidden
+            find(&mut app, "", "needle");
+            assert_eq!(rels(&app), [".h", "adir/inner.txt", "bdir/it's \"q\".rs"]);
+        }
+
+        #[test]
+        fn content_hits_carry_the_line_and_a_snippet() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.txt", "NEEDLE");
+            let v = app.search.as_ref().unwrap();
+            assert_eq!(v.hits.len(), 1);
+            assert_eq!(v.hits[0].line, Some((2, "the Needle is here".to_string())));
+            assert!(v.status().contains('1'), "{}", v.status());
+            let text = draw_text(&mut app, 80, 12);
+            assert!(
+                text.contains("adir/inner.txt:2  the Needle is here"),
+                "{text}"
+            );
+            assert!(
+                text.contains("1개 찾음") || text.contains("1 found"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn korean_names_and_text_are_found() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "한글", "");
+            assert_eq!(rels(&app), ["bdir/한글 폴더"]);
+            app.search = None;
+            find(&mut app, "*.md", "찾을");
+            assert_eq!(rels(&app), ["bdir/한글 폴더/내 파일.md"]);
+        }
+
+        #[test]
+        fn the_page_shows_a_name_hit_and_a_content_hit() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*", "needle");
+            let text = draw_text(&mut app, 80, 12);
+            assert!(text.contains("adir/inner.txt:2"), "{text}");
+            assert!(text.contains("needle()"), "{text}");
+            app.search = None;
+            find(&mut app, "bdir", "");
+            let text = draw_text(&mut app, 80, 12);
+            assert!(text.contains("bdir"), "{text}");
+            assert!(!text.contains(":1"), "no line for a name hit: {text}");
+        }
+
+        #[test]
+        fn enter_goes_to_the_folder_with_the_cursor_on_the_file() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.rs", "");
+            assert_eq!(rels(&app), ["bdir/it's \"q\".rs"]);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.search.is_none());
+            settle(&mut app);
+            assert!(
+                app.panels[0].cwd.ends_with("bdir"),
+                "{:?}",
+                app.panels[0].cwd
+            );
+            assert_eq!(name_at(&app, 0), "it's \"q\".rs");
+        }
+
+        #[test]
+        fn enter_on_a_folder_hit_lands_on_that_folder_in_its_parent() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "한글", "");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(
+                app.panels[0].cwd.ends_with("bdir"),
+                "{:?}",
+                app.panels[0].cwd
+            );
+            assert_eq!(name_at(&app, 0), "한글 폴더");
+        }
+
+        #[test]
+        fn keys_move_the_cursor_through_the_hits() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*", "needle");
+            assert_eq!(app.search.as_ref().unwrap().cursor, 0);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 1);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 1, "last hit");
+            press(&mut app, KeyCode::Home);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 0);
+            press(&mut app, KeyCode::End);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 1);
+            press(&mut app, KeyCode::PageUp);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 0);
+            press(&mut app, KeyCode::PageDown);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 1);
+            press(&mut app, KeyCode::Up);
+            assert_eq!(app.search.as_ref().unwrap().cursor, 0);
+        }
+
+        #[test]
+        fn f3_views_the_hit_and_esc_returns_to_the_results() {
+            let (_t, mut app) = find_app();
+            // the search root is the panel's folder, however it is spelled
+            let root = app.panels[0].cwd.clone();
+            find(&mut app, "*.txt", "needle");
+            press(&mut app, KeyCode::F(3));
+            let v = app.viewer.as_ref().expect("viewer open");
+            assert_eq!(v.path, root.join("adir").join("inner.txt"));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_none());
+            assert!(app.search.is_some(), "back on the results");
+        }
+
+        #[test]
+        fn f3_on_a_folder_hit_does_nothing_and_f4_queues_the_editor() {
+            let (_t, mut app) = find_app();
+            let root = app.panels[0].cwd.clone();
+            find(&mut app, "한글", "");
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_none());
+            app.search = None;
+            app.editor_vars = (None, Some("ed".into()));
+            find(&mut app, "*.rs", "");
+            press(&mut app, KeyCode::F(4));
+            let job = app.pending_edit.as_ref().expect("edit queued");
+            let want = root.join("bdir").join("it's \"q\".rs");
+            assert_eq!(job.argv.last(), Some(&want.into_os_string()));
+        }
+
+        #[test]
+        fn esc_stops_a_running_search_keeping_hits_then_closes() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*", "needle");
+            // as if the worker were still going
+            app.search.as_mut().unwrap().state = crate::search_view::State::Running;
+            press(&mut app, KeyCode::Esc);
+            let v = app.search.as_ref().expect("results stay");
+            assert_eq!(v.state, crate::search_view::State::Cancelled);
+            assert_eq!(v.hits.len(), 2);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.search.is_none());
+        }
+
+        #[test]
+        fn esc_on_a_finished_search_closes_at_once() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*", "");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.search.is_none());
+        }
+
+        #[test]
+        fn find_files_is_in_the_help() {
+            let (_t, mut app) = find_app();
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("Alt+F7") && help.contains("파일 찾기"),
+                "{help}"
+            );
+        }
     }
 
     // ---- HDIR-97: directory tree ----
@@ -12198,6 +12619,19 @@ mod tests {
             connect_prod(&mut app);
             press_mods(&mut app, KeyCode::F(10), KeyModifiers::ALT);
             assert!(app.tree.is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("원격"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn finding_files_is_for_local_panels_for_now() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+            assert!(app.dialog.is_none() && app.search.is_none());
             assert!(
                 app.status.as_deref().unwrap().contains("원격"),
                 "{:?}",

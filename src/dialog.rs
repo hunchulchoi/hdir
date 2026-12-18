@@ -43,6 +43,8 @@ pub enum Dialog {
         value: String,
         /// Cursor position as a char index (0..=value.chars().count()).
         cursor: usize,
+        /// Enter on an empty value submits it (else it is ignored).
+        allow_empty: bool,
     },
     Confirm {
         title: String,
@@ -74,7 +76,17 @@ impl Dialog {
             prompt: prompt.to_string(),
             value: initial.to_string(),
             cursor: initial.chars().count(),
+            allow_empty: false,
         }
+    }
+
+    /// An input that may be left empty.
+    pub fn input_optional(title: &str, prompt: &str, initial: &str) -> Self {
+        let mut d = Self::input(title, prompt, initial);
+        if let Dialog::Input { allow_empty, .. } = &mut d {
+            *allow_empty = true;
+        }
+        d
     }
 
     pub fn confirm(title: &str, message: Vec<String>) -> Self {
@@ -126,7 +138,12 @@ impl Dialog {
             return DialogResult::Cancelled;
         }
         match self {
-            Dialog::Input { value, cursor, .. } => input_key(value, cursor, key),
+            Dialog::Input {
+                value,
+                cursor,
+                allow_empty,
+                ..
+            } => input_key_with(value, cursor, key, *allow_empty),
             Dialog::Confirm { .. } => match key.code {
                 KeyCode::Enter | KeyCode::Char('y' | 'Y') => DialogResult::Confirmed,
                 KeyCode::Char('n' | 'N') => DialogResult::Cancelled,
@@ -164,6 +181,16 @@ fn byte_index(s: &str, chars: usize) -> usize {
 }
 
 pub fn input_key(value: &mut String, cursor: &mut usize, key: KeyEvent) -> DialogResult {
+    input_key_with(value, cursor, key, false)
+}
+
+/// [`input_key`]; `allow_empty` lets Enter submit an empty value.
+pub fn input_key_with(
+    value: &mut String,
+    cursor: &mut usize,
+    key: KeyEvent,
+    allow_empty: bool,
+) -> DialogResult {
     let len = value.chars().count();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -186,7 +213,7 @@ pub fn input_key(value: &mut String, cursor: &mut usize, key: KeyEvent) -> Dialo
         KeyCode::Right => *cursor = (*cursor + 1).min(len),
         KeyCode::Home => *cursor = 0,
         KeyCode::End => *cursor = len,
-        KeyCode::Enter if !value.is_empty() => {
+        KeyCode::Enter if allow_empty || !value.is_empty() => {
             return DialogResult::Submitted(value.clone());
         }
         _ => {}
@@ -569,6 +596,17 @@ mod tests {
             d.handle_key(key(KeyCode::Enter)),
             DialogResult::Submitted("  ".into())
         );
+    }
+
+    #[test]
+    fn an_optional_input_submits_empty() {
+        let mut d = Dialog::input_optional("t", "p", "");
+        assert_eq!(
+            d.handle_key(key(KeyCode::Enter)),
+            DialogResult::Submitted(String::new())
+        );
+        // Esc still cancels
+        assert_eq!(d.handle_key(key(KeyCode::Esc)), DialogResult::Cancelled);
     }
 
     #[test]

@@ -62,6 +62,8 @@ pub enum Action {
     History,
     /// The directory tree view (Alt+F10).
     Tree,
+    /// Find files by name / content under the panel's folder (Alt+F7).
+    FindFiles,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -106,6 +108,8 @@ pub enum Context {
     Menu,
     Trash,
     Tree,
+    /// The results of a file search.
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,6 +299,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Favorites, &["F11", "Alt+D"]),
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
+    (A::FindFiles, &["Alt+F7", "Alt+G"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::SelectPattern, &["+"]),
@@ -389,6 +394,19 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::Cancel, &["Esc", "Alt+F10"]),
 ];
 
+const MDIR_SEARCH: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::Enter, &["Enter"]),
+    (A::View, &["F3"]),
+    (A::Edit, &["F4"]),
+    (A::Cancel, &["Esc"]),
+];
+
 const VIM_TREE: &[(Action, &[&str])] = &[(A::Collapse, &["h"]), (A::Expand, &["l"])];
 
 const VIM_LIST: &[(Action, &[&str])] = &[
@@ -424,6 +442,7 @@ impl Keymap {
         km.add_table(Context::Menu, MDIR_MENU);
         km.add_table(Context::Trash, MDIR_TRASH);
         km.add_table(Context::Tree, MDIR_TREE);
+        km.add_table(Context::Search, MDIR_SEARCH);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -432,6 +451,7 @@ impl Keymap {
                 km.add_table(Context::Menu, VIM_LIST);
                 km.add_table(Context::Trash, VIM_LIST);
                 km.add_table(Context::Tree, VIM_LIST);
+                km.add_table(Context::Search, VIM_LIST);
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
             }
@@ -502,6 +522,7 @@ pub struct KeysConfig {
     pub menu: HashMap<String, StringOrVec>,
     pub trash: HashMap<String, StringOrVec>,
     pub tree: HashMap<String, StringOrVec>,
+    pub search: HashMap<String, StringOrVec>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).
@@ -606,6 +627,7 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         (Context::Menu, "keys.menu", &cfg.menu),
         (Context::Trash, "keys.trash", &cfg.trash),
         (Context::Tree, "keys.tree", &cfg.tree),
+        (Context::Search, "keys.search", &cfg.search),
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
@@ -966,6 +988,36 @@ mod tests {
             assert_eq!(p('+', SHIFT), Some(Action::SelectPattern), "{name}");
             assert_eq!(p('*', SHIFT), Some(Action::InvertSelect), "{name}");
         }
+    }
+
+    #[test]
+    fn find_files_has_keys_in_every_preset_and_the_results_have_a_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let f7 = look(&km, Context::Panel, KeyCode::F(7), ALT);
+            assert_eq!(f7, Some(Action::FindFiles), "{name}");
+            let g = look(&km, Context::Panel, KeyCode::Char('g'), ALT);
+            assert_eq!(g, Some(Action::FindFiles), "{name}");
+            // plain F7 is still the new folder
+            let plain = look(&km, Context::Panel, KeyCode::F(7), NONE);
+            assert_eq!(plain, Some(Action::Mkdir), "{name}");
+            let s = |c, m| look(&km, Context::Search, c, m);
+            assert_eq!(s(KeyCode::Enter, NONE), Some(Action::Enter), "{name}");
+            assert_eq!(s(KeyCode::F(3), NONE), Some(Action::View), "{name}");
+            assert_eq!(s(KeyCode::F(4), NONE), Some(Action::Edit), "{name}");
+            assert_eq!(s(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(s(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let j = look(&vim, Context::Search, KeyCode::Char('j'), NONE);
+        assert_eq!(j, Some(Action::CursorDown));
+        assert_eq!(Action::from_name("find_files"), Some(Action::FindFiles));
+        let (km, warns) = build(&cfg("[keys.search]\ncancel = [\"Esc\", \"q\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Search, KeyCode::Char('q'), NONE),
+            Some(Action::Cancel)
+        );
     }
 
     #[test]

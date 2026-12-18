@@ -117,6 +117,7 @@ pub fn action_label(a: Action) -> &'static str {
         Action::Favorites => t("즐겨찾기", "Favorites"),
         Action::History => t("최근 경로", "History"),
         Action::Tree => t("디렉터리 트리", "Directory tree"),
+        Action::FindFiles => t("파일 찾기", "Find files"),
         Action::Sort => t("정렬", "Sort"),
         Action::Filter => t("빠른 필터", "Quick filter"),
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
@@ -146,6 +147,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Dialog => t("대화상자", "Dialog"),
         Context::Menu => t("메뉴", "Menu"),
         Context::Tree => t("디렉터리 트리", "Directory tree"),
+        Context::Search => t("파일 찾기 결과", "Find results"),
     }
 }
 
@@ -162,6 +164,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Dialog,
             Context::Menu,
             Context::Tree,
+            Context::Search,
         ],
     )
 }
@@ -355,8 +358,13 @@ mod tests {
         let h = help_lines(&km("[bind]\ncopy = [\"c\"]\nview = []\n"));
         let copy = find(&h, "복사").unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
+        // the panel list only: the results page has its own F3 "보기"
+        let panel = help_lines_for(
+            &km("[bind]\ncopy = [\"c\"]\nview = []\n"),
+            &[Context::Panel],
+        );
         assert!(
-            !h.iter().any(|l| l.trim_end().ends_with("  보기")),
+            !panel.iter().any(|l| l.trim_end().ends_with("  보기")),
             "disabled action is not listed"
         );
     }
