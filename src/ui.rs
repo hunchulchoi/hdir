@@ -1695,6 +1695,7 @@ mod tests {
             entries,
             all: Vec::new(),
             filter: None,
+            filter_now: std::time::SystemTime::now(),
             editing: false,
             cursor: 0,
             scroll: 0,

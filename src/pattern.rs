@@ -180,11 +180,21 @@ fn unit_secs(c: char) -> Option<u64> {
     }
 }
 
+fn kind_conflict() -> String {
+    crate::tr!(
+        "종류 조건이 서로 맞지 않음 (폴더와 파일)",
+        "Conflicting kinds (folders and files)"
+    )
+}
+
 fn bad(word: &str) -> String {
     crate::tr!("조건을 알 수 없음: {word}", "Unknown condition: {word}")
 }
 
 /// `>10M`, `<=500`, `=0`: the comparison, then a size (binary K/M/G/T).
+/// A decimal size (`1.5`) is rounded to the whole bytes the comparison
+/// means (`>1.5` is more than 1, `>=1.5` at least 2); `=` needs a whole
+/// number of bytes.
 fn parse_size_cond(word: &str) -> Result<Cond, String> {
     let (cmp, rest) = if let Some(r) = word.strip_prefix(">=") {
         (Cmp::Ge, r)
@@ -199,24 +209,23 @@ fn parse_size_cond(word: &str) -> Result<Cond, String> {
     } else {
         return Err(bad(word));
     };
-    parse_size(rest)
-        .map(|n| Cond::Size(cmp, n))
-        .ok_or_else(|| bad(word))
+    let (floor, ceil) = parse_size(rest).ok_or_else(|| bad(word))?;
+    let n = match cmp {
+        Cmp::Gt | Cmp::Le => floor,
+        Cmp::Ge | Cmp::Lt => ceil,
+        Cmp::Eq if floor == ceil => floor,
+        Cmp::Eq => return Err(bad(word)),
+    };
+    Ok(Cond::Size(cmp, n))
 }
 
-fn parse_size(s: &str) -> Option<u64> {
+/// A size in bytes, rounded down and up (equal for a whole number).
+fn parse_size(s: &str) -> Option<(u64, u64)> {
     let digits_end = s
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(s.len());
     let (num, unit) = s.split_at(digits_end);
-    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        "t" | "tb" | "tib" => 1 << 40,
-        _ => return None,
-    };
+    let mult = size_unit(unit)?;
     if num.is_empty() {
         return None;
     }
@@ -225,12 +234,24 @@ fn parse_size(s: &str) -> Option<u64> {
         if int.is_empty() || frac.is_empty() || frac.contains('.') {
             return None;
         }
-        let v: f64 = num.parse().ok()?;
-        let n = (v * mult as f64).round();
-        (n.is_finite() && n < u64::MAX as f64).then_some(n as u64)
+        let v = num.parse::<f64>().ok()? * mult as f64;
+        (v.is_finite() && v < u64::MAX as f64).then(|| (v.floor() as u64, v.ceil() as u64))
     } else {
-        num.parse::<u64>().ok()?.checked_mul(mult)
+        let n = num.parse::<u64>().ok()?.checked_mul(mult)?;
+        Some((n, n))
     }
+}
+
+/// The multiplier of a size unit (`k`, `MB`, `GiB`, none = bytes).
+fn size_unit(unit: &str) -> Option<u64> {
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        "t" | "tb" | "tib" => 1 << 40,
+        _ => return None,
+    })
 }
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -347,6 +368,8 @@ impl Rule {
     fn parse_term(raw: &str) -> Result<Term, String> {
         let mut kind = Kind::Default;
         let mut conds = Vec::new();
+        // the previous word was a size condition (a unit may not follow)
+        let mut after_size: Option<&str> = None;
         // name text rebuilt from the name words, original gaps kept
         let mut name = String::new();
         let mut prev_end = 0;
@@ -362,9 +385,12 @@ impl Rule {
             rest = &tail[len..];
             offset = we;
             prev_end = we;
-            let text = word
-                .strip_prefix('\\')
-                .filter(|esc| esc.starts_with('\\') || is_condition_word(esc));
+            let prev_size = after_size.take();
+            let text = word.strip_prefix('\\').filter(|esc| {
+                esc.starts_with('\\')
+                    || is_condition_word(esc)
+                    || (prev_size.is_some() && size_unit(esc).is_some())
+            });
             let is_name = match text {
                 Some(t) => {
                     push_word(&mut name, t, between, only_names_since_gap);
@@ -372,13 +398,34 @@ impl Rule {
                 }
                 None => match condition(word) {
                     None => {
+                        if let Some(prev) = prev_size
+                            && size_unit(word).is_some()
+                        {
+                            return Err(crate::tr!(
+                                "단위는 숫자에 붙여 쓰세요: {prev}{word}",
+                                "Write the unit right after the number: {prev}{word}"
+                            ));
+                        }
                         push_word(&mut name, word, between, only_names_since_gap);
                         true
                     }
                     Some(r) => {
                         match r? {
-                            Word::Kind(k) => kind = k,
-                            Word::Cond(c) => conds.push(c),
+                            Word::Kind(k) => {
+                                if kind != Kind::Default && kind != k {
+                                    return Err(kind_conflict());
+                                }
+                                kind = k;
+                            }
+                            Word::Cond(c) => {
+                                // only a bare number lacks its unit
+                                if matches!(c, Cond::Size(..))
+                                    && word.ends_with(|c: char| c.is_ascii_digit() || c == '.')
+                                {
+                                    after_size = Some(word);
+                                }
+                                conds.push(c);
+                            }
                         }
                         false
                     }
@@ -391,6 +438,9 @@ impl Rule {
             None => (name.as_str(), false),
         };
         if dirs {
+            if kind == Kind::File {
+                return Err(kind_conflict());
+            }
             kind = Kind::Dir;
         }
         Ok(Term {
@@ -925,6 +975,72 @@ mod rule_tests {
     fn the_error_names_the_bad_word() {
         let e = Rule::parse("*.log >10Q").unwrap_err();
         assert!(e.contains(">10Q"), "{e}");
+    }
+
+    #[test]
+    fn a_unit_after_a_space_is_an_error_not_a_name_word() {
+        for t in [
+            ">10 M",
+            ">10 mb",
+            "<1 KiB",
+            "=0 b",
+            ">=2 G",
+            "*.log >10 t",
+            ">1K >10 M",
+        ] {
+            let e = Rule::parse(t).unwrap_err();
+            assert!(
+                e.contains("M")
+                    || e.contains("b")
+                    || e.contains("t")
+                    || e.contains("G")
+                    || e.contains("KiB"),
+                "{t}: {e}"
+            );
+        }
+        let e = Rule::parse(">10 M").unwrap_err();
+        assert!(e.contains(">10M"), "suggests the joined form: {e}");
+        // an escaped word is a name, and a unit away from a size is a name
+        assert!(sel(r">10 \M", &file("M", 11, None)));
+        assert!(!sel(r">10 \M", &file("M", 5, None)));
+        assert!(sel("m", &file("m", 1, None)));
+        assert!(
+            sel("<1G m", &file("mm", 1, None)),
+            "a name word after another word"
+        );
+        assert!(Rule::parse(">10M m").is_ok(), "the unit is already joined");
+    }
+
+    #[test]
+    fn decimal_sizes_round_toward_what_the_comparison_means() {
+        let at = |n: u64| file("a", n, None);
+        // size > 1.5 means 2 and more; size >= 1.5 the same
+        assert!(!sel(">1.5", &at(1)) && sel(">1.5", &at(2)));
+        assert!(!sel(">=1.5", &at(1)) && sel(">=1.5", &at(2)));
+        // size < 1.5 means 1 and less; size <= 1.5 the same
+        assert!(sel("<1.5", &at(1)) && !sel("<1.5", &at(2)));
+        assert!(sel("<=1.5", &at(1)) && !sel("<=1.5", &at(2)));
+        // whole values are unchanged
+        assert!(!sel(">1.0K", &at(K)) && sel(">=1.0K", &at(K)));
+        // = needs a whole number of bytes
+        assert!(Rule::parse("=1.5").is_err());
+        assert!(Rule::parse("=0.1K").is_err());
+        assert!(sel("=1.5K", &at(1536)));
+        assert!(sel("=2.0", &at(2)));
+    }
+
+    #[test]
+    fn conflicting_kinds_are_an_error() {
+        assert!(Rule::parse("docs/ kind:file").is_err());
+        assert!(Rule::parse("kind:dir kind:file").is_err());
+        assert!(Rule::parse("kind:file docs/").is_err());
+        assert!(Rule::parse("docs/ kind:dir").is_ok());
+        assert!(Rule::parse("kind:dir kind:dir").is_ok());
+        assert!(Rule::parse("docs/ kind:file; x kind:file").is_err());
+        assert!(
+            Rule::parse("docs/; x kind:file").is_ok(),
+            "other terms are free"
+        );
     }
 
     #[test]

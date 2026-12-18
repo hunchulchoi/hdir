@@ -10,6 +10,8 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -222,7 +224,31 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
 
 /// The `+` / `-` / Ctrl+F rule syntax, for the help page.
 pub fn rule_help_lines() -> Vec<String> {
-    let rows: [(&str, &str); 9] = [
+    let mut out = vec![format!(
+        "[{}]",
+        t(
+            "선택 규칙 (+ / - / Ctrl+F)",
+            "Selection rules (+ / - / Ctrl+F)"
+        )
+    )];
+    out.extend(
+        rule_help_rows()
+            .into_iter()
+            .map(|(syntax, what)| rule_help_row(syntax, what)),
+    );
+    out
+}
+
+/// One row: the syntax padded to the key column, always with a gap.
+fn rule_help_row(syntax: &str, what: &str) -> String {
+    let pad = KEY_COL
+        .saturating_sub(UnicodeWidthStr::width(syntax))
+        .max(1);
+    format!("  {syntax}{}{what}", " ".repeat(pad))
+}
+
+fn rule_help_rows() -> [(&'static str, &'static str); 9] {
+    [
         (
             "*.log >10M; *.tmp older:7d",
             t(
@@ -274,18 +300,7 @@ pub fn rule_help_lines() -> Vec<String> {
                 "the quick filter takes the same rules (a half-typed one filters nothing)",
             ),
         ),
-    ];
-    let mut out = vec![format!(
-        "[{}]",
-        t(
-            "선택 규칙 (+ / - / Ctrl+F)",
-            "Selection rules (+ / - / Ctrl+F)"
-        )
-    )];
-    for (syntax, what) in rows {
-        out.push(format!("  {}{what}", fit_width(syntax, KEY_COL)));
-    }
-    out
+    ]
 }
 
 /// Help text for just the given contexts.
@@ -553,6 +568,27 @@ mod en_tests {
             assert!(lines.contains(&"[Dialog]".to_string()));
             assert!(lines.iter().any(|l| l.ends_with("Toggle hidden files")));
         });
+    }
+
+    #[test]
+    fn every_rule_help_row_has_a_gap_before_its_description() {
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                for (syntax, what) in rule_help_rows() {
+                    let line = rule_help_row(syntax, what);
+                    let rest = line.strip_prefix(&format!("  {syntax}")).unwrap();
+                    assert!(rest.starts_with(' '), "{line:?}");
+                    assert!(rest.ends_with(what) && !rest.trim_start().is_empty());
+                    // descriptions line up where the syntax is short enough
+                    if UnicodeWidthStr::width(syntax) < KEY_COL {
+                        assert_eq!(
+                            UnicodeWidthStr::width(&line[..line.len() - what.len()]),
+                            2 + KEY_COL
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

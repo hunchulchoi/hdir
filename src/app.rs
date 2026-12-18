@@ -2867,6 +2867,8 @@ impl App {
             KeyCode::Enter => {
                 self.filter_input = None;
                 self.panels[idx].commit_filter();
+                // typing showed nothing; say now why the list is not narrowed
+                self.status = self.panels[idx].filter_error();
             }
             KeyCode::Up => self.panels[idx].move_up(),
             KeyCode::Down => self.panels[idx].move_down(),
@@ -2877,7 +2879,8 @@ impl App {
                 crate::dialog::input_key(&mut input.value, &mut input.cursor, key);
                 if input.value != before {
                     let text = input.value.clone();
-                    self.panels[idx].preview_filter(&text);
+                    let now = (self.clock)();
+                    self.panels[idx].preview_filter_at(&text, now);
                 }
             }
         }
@@ -2918,6 +2921,11 @@ impl App {
     /// `+` / `-`: ask for a pattern.
     fn open_select_pattern(&mut self, select: bool) {
         self.status = None;
+        self.show_select_pattern(select, "*");
+    }
+
+    /// The `+` / `-` input holding `initial`.
+    fn show_select_pattern(&mut self, select: bool, initial: &str) {
         let (title, prompt) = if select {
             (
                 crate::i18n::t("선택", "Select"),
@@ -2936,7 +2944,7 @@ impl App {
             )
         };
         self.dialog = Some((
-            Dialog::input(title, prompt, "*"),
+            Dialog::input(title, prompt, initial),
             PendingAction::SelectPattern { select },
         ));
     }
@@ -5819,7 +5827,11 @@ impl App {
                 let now = (self.clock)();
                 match self.active_panel_mut().select_matching(&text, select, now) {
                     Ok(_) => self.selection_status(),
-                    Err(msg) => self.status = Some(msg),
+                    Err(msg) => {
+                        // back to the input with the text, to fix it
+                        self.show_select_pattern(select, &text);
+                        self.status = Some(msg);
+                    }
                 }
             }
             (PendingAction::Mkdir { .. }, DialogResult::Submitted(name)) => {
@@ -11447,20 +11459,107 @@ mod tests {
         }
 
         #[test]
-        fn a_bad_rule_shows_a_message_and_keeps_the_selection() {
+        fn a_bad_rule_shows_a_message_keeps_the_selection_and_reopens_the_text() {
             let (_t, mut app) = rules_app();
             run_select(&mut app, '+', "c.md");
             run_select(&mut app, '+', "*.log >10Q");
             assert_eq!(selected(&app), ["c.md"]);
-            assert!(app.dialog.is_none());
+            // the dialog is back with what was typed, ready to fix
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Input { ref value, .. }, PendingAction::SelectPattern { select: true }))
+                    if value == "*.log >10Q"
+            ));
             let text = draw_text(&mut app, 100, 24);
             assert!(text.contains(">10Q"), "{text}");
             assert!(
                 !text.contains("개 선택") && !text.contains(" selected"),
                 "{text}"
             );
+            press(&mut app, KeyCode::Backspace);
+            type_text(&mut app, "M");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            assert_eq!(selected(&app), ["big.log", "c.md"]);
+            // `-` keeps its direction when reopened
             run_select(&mut app, '-', "newer:xx");
-            assert_eq!(selected(&app), ["c.md"]);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::SelectPattern { select: false }))
+            ));
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(selected(&app), ["big.log", "c.md"]);
+        }
+
+        #[test]
+        fn the_select_prompt_fits_80_columns() {
+            use crate::i18n::{Lang, with_lang};
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    let (_t, mut app) = rules_app();
+                    press(&mut app, KeyCode::Char('+'));
+                    let Some((Dialog::Input { prompt, .. }, _)) = &app.dialog else {
+                        panic!("no dialog");
+                    };
+                    let prompt = prompt.clone();
+                    let text = draw_text(&mut app, 80, 24);
+                    assert!(text.contains(&prompt), "{lang:?} cut: {prompt:?}\n{text}");
+                });
+            }
+        }
+
+        #[test]
+        fn enter_on_an_invalid_filter_repeats_the_error_in_the_status() {
+            let (_t, mut app) = rules_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, ">10Q");
+            assert!(app.status.is_none(), "no error while typing");
+            press(&mut app, KeyCode::Enter);
+            let st = app.status.clone().unwrap();
+            assert!(st.contains(">10Q"), "{st}");
+            // a valid one leaves no message
+            ctrl_f(&mut app);
+            press(&mut app, KeyCode::Backspace);
+            press(&mut app, KeyCode::Char('M'));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.status.is_none(), "{:?}", app.status);
+        }
+
+        #[test]
+        fn the_quick_filter_uses_the_apps_clock_for_time_rules() {
+            let (_t, mut app) = rules_app();
+            // every file is minutes old; as of 3 days from now they are
+            // older than 2 days
+            app.clock = || std::time::SystemTime::now() + Duration::from_secs(3 * 86_400);
+            ctrl_f(&mut app);
+            type_text(&mut app, "older:2d");
+            assert!(shown(&app).contains(&"new.tmp".to_string()));
+            press(&mut app, KeyCode::Enter);
+            app.panels[0].reload();
+            assert!(
+                shown(&app).contains(&"new.tmp".to_string()),
+                "a reload keeps the moment the filter was typed"
+            );
+        }
+
+        #[test]
+        fn the_cursor_extension_of_a_dot_name_means_files_without_one() {
+            let (t, mut app) = rules_app();
+            fs::write(t.path().join(".gitignore"), "x").unwrap();
+            fs::write(t.path().join("x.tar.gz"), "x").unwrap();
+            fs::write(t.path().join("y.gz"), "x").unwrap();
+            press(&mut app, KeyCode::Char('.')); // show hidden
+            app.panels[0].reload();
+            cursor_to(&mut app, ".gitignore");
+            press_mods(&mut app, KeyCode::Char('='), KeyModifiers::ALT);
+            assert_eq!(selected(&app), [".gitignore", ".h"]);
+            cursor_to(&mut app, "x.tar.gz");
+            press_mods(&mut app, KeyCode::Char('='), KeyModifiers::ALT);
+            assert_eq!(
+                selected(&app),
+                [".gitignore", ".h", "x.tar.gz", "y.gz"],
+                "the extension is the last one"
+            );
         }
 
         #[test]

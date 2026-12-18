@@ -101,11 +101,13 @@ impl Sort {
 /// What a selection rule sees of an entry: a folder has no usable size.
 pub(crate) fn subject(e: &Entry) -> crate::pattern::Subject<'_> {
     let dir = is_dirlike(e);
+    // a link's own size and time (lstat) say nothing about the file it names
+    let link = matches!(e.kind, EntryKind::Symlink { .. });
     crate::pattern::Subject {
         name: &e.name,
         is_dir: dir,
-        size: (!dir && !e.extra.no_size).then_some(e.size),
-        mtime: e.modified,
+        size: (!dir && !link && !e.extra.no_size).then_some(e.size),
+        mtime: if link { None } else { e.modified },
     }
 }
 
@@ -255,6 +257,10 @@ pub struct Panel {
     /// Index of the Classic column set this panel shows (0 = the default);
     /// kept for the session only.
     pub col_set: usize,
+    /// The moment time conditions of the filter are measured from: set
+    /// with the filter text, so a reload does not move the threshold (and
+    /// hide selected entries behind the user's back).
+    pub(crate) filter_now: SystemTime,
 }
 
 impl Panel {
@@ -267,6 +273,7 @@ impl Panel {
             entries: Vec::new(),
             all: Vec::new(),
             filter: None,
+            filter_now: SystemTime::now(),
             editing: false,
             cursor: 0,
             scroll: 0,
@@ -400,7 +407,7 @@ impl Panel {
         // a rule that does not parse (a condition still being typed) hides
         // nothing
         let rule = crate::pattern::Rule::parse(text).ok();
-        let now = SystemTime::now();
+        let now = self.filter_now;
         self.entries = self
             .all
             .iter()
@@ -441,15 +448,27 @@ impl Panel {
     /// Narrow the list to the entries matching `text` (see
     /// [`crate::pattern`]); empty text clears the filter.
     pub fn set_filter(&mut self, text: &str) {
+        self.set_filter_at(text, SystemTime::now());
+    }
+
+    /// [`Panel::set_filter`] with the moment time conditions (`newer:7d`)
+    /// count from. A reload keeps that moment: time filters are evaluated
+    /// as of when the filter was typed.
+    pub fn set_filter_at(&mut self, text: &str, now: SystemTime) {
         self.editing = false;
-        self.apply_filter(text);
+        self.apply_filter(text, now);
     }
 
     /// Like [`Panel::set_filter`] for text still being typed: hidden entries
     /// keep their selection until [`Panel::commit_filter`].
     pub fn preview_filter(&mut self, text: &str) {
+        self.preview_filter_at(text, SystemTime::now());
+    }
+
+    /// [`Panel::preview_filter`] counting time conditions from `now`.
+    pub fn preview_filter_at(&mut self, text: &str, now: SystemTime) {
         self.editing = true;
-        self.apply_filter(text);
+        self.apply_filter(text, now);
     }
 
     /// The typed filter is final: what it hides leaves the selection.
@@ -458,7 +477,7 @@ impl Panel {
         self.prune_selection();
     }
 
-    fn apply_filter(&mut self, text: &str) {
+    fn apply_filter(&mut self, text: &str, now: SystemTime) {
         if text.trim().is_empty() {
             self.clear_filter();
             return;
@@ -467,6 +486,7 @@ impl Panel {
             self.all = std::mem::take(&mut self.entries);
         }
         self.filter = Some(text.to_string());
+        self.filter_now = now;
         self.refilter();
     }
 
@@ -494,9 +514,14 @@ impl Panel {
 
     /// The filter text is not a valid rule (so the list is not narrowed).
     pub fn filter_invalid(&self) -> bool {
+        self.filter_error().is_some()
+    }
+
+    /// Why the filter text is not a valid rule.
+    pub fn filter_error(&self) -> Option<String> {
         self.filter
             .as_deref()
-            .is_some_and(|t| crate::pattern::Rule::parse(t).is_err())
+            .and_then(|t| crate::pattern::Rule::parse(t).err())
     }
 
     /// Select (or unselect) the shown entries matching the rule `text` (see
@@ -2540,6 +2565,80 @@ mod tests {
             assert_eq!(p.select_same_extension(true), Some(2));
             p.clear_filter();
             assert_eq!(chosen(&p), ["a.rs", "b.rs"]);
+        }
+
+        fn link_entry(name: &str, size: u64) -> Entry {
+            Entry {
+                name: name.into(),
+                os_name: name.into(),
+                kind: EntryKind::Symlink {
+                    target_is_dir: false,
+                },
+                size,
+                modified: Some(now()),
+                mode: 0o777,
+                hidden: false,
+                extra: Extra::default(),
+            }
+        }
+
+        #[test]
+        fn a_file_symlink_has_no_size_or_time_for_a_rule() {
+            // lstat gives the link's own size (the path length, or 0 on
+            // Windows) and time, not the file's
+            let l = link_entry("l", 0);
+            let s = subject(&l);
+            assert_eq!((s.size, s.mtime), (None, None));
+            let rule = |t: &str| crate::pattern::Rule::parse(t).unwrap();
+            for t in ["=0", "<1G", ">=0", "newer:1d", "older:1d"] {
+                assert!(!rule(t).selects(&s, now()), "{t}");
+                assert!(!rule(t).filters(&s, now()), "{t}");
+            }
+            assert!(rule("l").selects(&s, now()), "by name it is a file");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_real_symlink_is_never_taken_by_size_or_time_rules() {
+            let t = sized(&[("target", 5, 1)]);
+            std::os::unix::fs::symlink("target", t.path().join("lnk")).unwrap();
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.select_matching("<1G", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["target"]);
+            assert_eq!(p.select_matching("newer:1d", true, now()), Ok(1));
+            assert_eq!(p.select_matching("lnk", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["lnk", "target"]);
+        }
+
+        #[test]
+        fn time_filters_use_the_moment_the_filter_was_set() {
+            // files are 3 hours old; "now" is fixed 5 hours back
+            let t = sized(&[("a", 1, 3 * 3600), ("b", 1, 3 * 3600)]);
+            let mut p = Panel::new(t.path());
+            let then = now() - std::time::Duration::from_secs(5 * 3600);
+            p.set_filter_at("older:1h", then);
+            assert_eq!(names(&p), vec![".."], "not older than 1h as of `then`");
+            // a reload (the time has moved on) neither shows them nor drops
+            // anything from the selection
+            p.reload();
+            assert_eq!(names(&p), vec![".."]);
+            p.set_filter_at("older:1h", now());
+            assert_eq!(names(&p), vec!["..", "a", "b"]);
+            p.selected.insert("a".into());
+            p.reload();
+            assert_eq!(names(&p), vec!["..", "a", "b"]);
+            assert_eq!(chosen(&p), ["a"], "a reload keeps the selection");
+        }
+
+        #[test]
+        fn filter_error_carries_the_parse_message() {
+            let t = sized(&[("a", 1, 1)]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.filter_error(), None);
+            p.set_filter(">1Q");
+            assert!(p.filter_error().unwrap().contains(">1Q"));
+            p.set_filter(">1K");
+            assert_eq!(p.filter_error(), None);
         }
 
         #[test]
