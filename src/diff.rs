@@ -108,6 +108,9 @@ pub enum ByteCmp {
     /// The first byte that differs, counted from 0; when one file is a prefix
     /// of the other this is the shorter length.
     DiffersAt(u64),
+    /// Nothing differed in what was read, but a size limit stopped the read:
+    /// the file grew (or never ends), so it cannot be called the same.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +124,12 @@ pub enum Outcome {
     Bytes(Why, ByteCmp),
     /// Stopped by the user; nobody reads this.
     Cancelled,
+}
+
+/// A text offset / row index as the compact `u32` the tables hold.
+fn u(n: usize) -> u32 {
+    debug_assert!(n < NONE as usize, "{n} does not fit the u32 tables");
+    n as u32
 }
 
 /// `(start, end)` of every line, without its ending (`\n` or `\r\n`). `""`
@@ -138,8 +147,33 @@ fn line_table(text: &str) -> Vec<(u32, u32)> {
         if end > start && bytes[end - 1] == b'\r' && nl.is_some() {
             end -= 1;
         }
-        out.push((start as u32, end as u32));
+        out.push((u(start), u(end)));
         start = next;
+    }
+    out
+}
+
+/// The two byte strings have the same lines once endings are ignored.
+fn same_raw_lines(a: &[u8], b: &[u8]) -> bool {
+    let (ta, tb) = (raw_lines(a), raw_lines(b));
+    ta.len() == tb.len() && ta.iter().zip(&tb).all(|(x, y)| x == y)
+}
+
+fn raw_lines(d: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = d;
+    while !rest.is_empty() {
+        match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                let line = &rest[..i];
+                out.push(line.strip_suffix(b"\r").unwrap_or(line));
+                rest = &rest[i + 1..];
+            }
+            None => {
+                out.push(rest);
+                break;
+            }
+        }
     }
     out
 }
@@ -175,10 +209,14 @@ pub fn diff_text(old: &str, new: &str) -> Outcome {
     diff_strings(old.to_string(), new.to_string(), &AtomicBool::new(false))
 }
 
-/// Line diff taking the texts over (they stay in the result).
+/// Line diff taking the texts over (they stay in the result). `cancel` is
+/// only looked at around the diff: similar offers no hook inside it, so a
+/// cancel takes effect when it ends, which [`DEADLINE`] bounds.
 pub fn diff_strings(old: String, new: String, cancel: &AtomicBool) -> Outcome {
     use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
     let (old_lines, new_lines) = (line_table(&old), line_table(&new));
+    // the line diff below holds no line of either file by more than a u32
+    debug_assert!(old_lines.len().max(new_lines.len()) < NONE as usize);
     let ops = {
         fn slice<'a>(text: &'a str, t: &[(u32, u32)]) -> Vec<&'a str> {
             t.iter()
@@ -201,8 +239,8 @@ pub fn diff_strings(old: String, new: String, cancel: &AtomicBool) -> Outcome {
                 for (i, j) in old_r.zip(new_r) {
                     rows.push(Row {
                         kind: Kind::Equal,
-                        left: i as u32,
-                        right: j as u32,
+                        left: u(i),
+                        right: u(j),
                     });
                 }
             }
@@ -211,12 +249,12 @@ pub fn diff_strings(old: String, new: String, cancel: &AtomicBool) -> Outcome {
                 added += new_r.len();
                 for k in 0..old_r.len().max(new_r.len()) {
                     let l = if k < old_r.len() {
-                        (old_r.start + k) as u32
+                        u(old_r.start + k)
                     } else {
                         NONE
                     };
                     let r = if k < new_r.len() {
-                        (new_r.start + k) as u32
+                        u(new_r.start + k)
                     } else {
                         NONE
                     };
@@ -239,7 +277,7 @@ pub fn diff_strings(old: String, new: String, cancel: &AtomicBool) -> Outcome {
     for (i, r) in rows.iter().enumerate() {
         let changed = r.kind != Kind::Equal;
         if changed && !in_hunk {
-            hunks.push(i as u32);
+            hunks.push(u(i));
         }
         in_hunk = changed;
     }
@@ -306,6 +344,21 @@ pub fn compare_bytes<A: Read, B: Read>(
     }
 }
 
+/// [`compare_bytes`] of two size-limited readers.
+fn compare_limited<A: Read, B: Read>(
+    a: std::io::Take<A>,
+    b: std::io::Take<B>,
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<ByteCmp>> {
+    let (mut a, mut b) = (a, b);
+    let r = compare_bytes(&mut a, &mut b, cancel)?;
+    Ok(match r {
+        // equal so far, but a limit cut the read short
+        Some(ByteCmp::Same) if a.limit() == 0 || b.limit() == 0 => Some(ByteCmp::Unknown),
+        other => other,
+    })
+}
+
 /// Why a path cannot be compared, if it cannot.
 fn reject(is_file: bool, offline: bool) -> Option<&'static str> {
     if !is_file {
@@ -331,6 +384,21 @@ fn offline(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Undo `O_NONBLOCK` once the handle is known to be a regular file.
+#[cfg(unix)]
+fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    // SAFETY: fcntl on a descriptor `f` owns, with no pointer arguments
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Open `p` once and check the opened handle: a regular file, not a cloud
 /// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
 fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
@@ -349,6 +417,9 @@ fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
     if let Some(why) = reject(meta.is_file(), offline(&meta)) {
         return Err(err(&why));
     }
+    // a regular file: reads may block again like any other
+    #[cfg(unix)]
+    clear_nonblock(&f).map_err(|e| err(&e))?;
     Ok((f, meta.len()))
 }
 
@@ -380,15 +451,21 @@ fn stream(
     seek(&mut fa, pa)?;
     seek(&mut fb, pb)?;
     let (xa, xb) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
-    let ra = Track {
-        inner: fa.take(la + STREAM_SLACK),
-        failed: &xa,
-    };
-    let rb = Track {
-        inner: fb.take(lb + STREAM_SLACK),
-        failed: &xb,
-    };
-    match compare_bytes(ra, rb, cancel) {
+    let ra = Read::take(
+        Track {
+            inner: fa,
+            failed: &xa,
+        },
+        la + STREAM_SLACK,
+    );
+    let rb = Read::take(
+        Track {
+            inner: fb,
+            failed: &xb,
+        },
+        lb + STREAM_SLACK,
+    );
+    match compare_limited(ra, rb, cancel) {
         Ok(Some(cmp)) => Ok(Outcome::Bytes(why, cmp)),
         Ok(None) => Ok(Outcome::Cancelled),
         Err(e) => {
@@ -452,7 +529,11 @@ pub fn compare_files(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Resul
         return Ok(Outcome::Same);
     }
     if lines(&da) > MAX_LINES || lines(&db) > MAX_LINES {
-        return stream((fa, la, a), (fb, lb, b), Why::Large, cancel);
+        // both are in memory already
+        return match compare_bytes(&da[..], &db[..], cancel).map_err(|e| e.to_string())? {
+            Some(cmp) => Ok(Outcome::Bytes(Why::Large, cmp)),
+            None => Ok(Outcome::Cancelled),
+        };
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(Outcome::Cancelled);
@@ -467,6 +548,8 @@ pub fn compare_files(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Resul
     };
     let out = diff_strings(decode(da), decode(db), cancel);
     Ok(match (out, raw) {
+        // the raw lines are equal too: only the endings differ
+        (Outcome::EolOnly, Some((ra, rb))) if same_raw_lines(&ra, &rb) => Outcome::EolOnly,
         // different bytes, same decoded lines: not just line endings
         (Outcome::Same | Outcome::EolOnly, Some((ra, rb))) => {
             match compare_bytes(&ra[..], &rb[..], cancel).map_err(|e| e.to_string())? {
@@ -868,5 +951,53 @@ mod tests {
         assert!(std::mem::size_of::<Row>() <= 12, "rows own no strings");
         assert_eq!((d.left_len(), d.right_len()), (2, 2));
         assert_eq!(d.left(&d.rows[0]), Some((1, "a")));
+    }
+
+    #[test]
+    fn crlf_to_lf_of_a_non_utf8_file_is_still_only_line_endings() {
+        // a CP949 file converted from CRLF to LF: the raw lines are equal
+        let (_t, a, b) = two(b"\xb0\xa1\r\nok\r\n", b"\xb0\xa1\nok\n");
+        assert_eq!(cf(&a, &b, MAX_BYTES).unwrap(), Outcome::EolOnly);
+        let (_t, a, b) = two(b"\xff\r\n", b"\xff\n");
+        assert_eq!(cf(&a, &b, MAX_BYTES).unwrap(), Outcome::EolOnly);
+    }
+
+    #[test]
+    fn a_limited_stream_that_hits_its_limit_is_not_called_the_same() {
+        let nc = nc();
+        let ok = compare_limited(
+            Read::take(Cursor::new(b"abc"), 10),
+            Read::take(Cursor::new(b"abc"), 10),
+            &nc,
+        )
+        .unwrap();
+        assert_eq!(ok, Some(ByteCmp::Same));
+        let endless = compare_limited(
+            Read::take(std::io::repeat(0), 100),
+            Read::take(std::io::repeat(0), 100),
+            &nc,
+        )
+        .unwrap();
+        assert_eq!(endless, Some(ByteCmp::Unknown));
+        // a difference before the limit is still found
+        let diff = compare_limited(
+            Read::take(Cursor::new(b"abc"), 3),
+            Read::take(Cursor::new(b"abX"), 3),
+            &nc,
+        )
+        .unwrap();
+        assert_eq!(diff, Some(ByteCmp::DiffersAt(2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_opened_handle_is_left_blocking() {
+        use std::os::fd::AsRawFd;
+        let (_t, a, _b) = two(b"x", b"y");
+        let (f, _) = open_regular(&a).unwrap();
+        // SAFETY: plain fcntl query on a descriptor we own
+        let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "O_NONBLOCK was left on");
     }
 }

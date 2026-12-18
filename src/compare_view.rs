@@ -54,6 +54,12 @@ pub struct Disp {
 
 /// The screen lines of `diff` for a layout; with `hide_equal` only changed
 /// rows and [`CONTEXT`] rows around them stay, the rest become `Gap`s.
+/// A row or position as the compact `u32` the layouts hold.
+fn u(n: usize) -> u32 {
+    debug_assert!(n < u32::MAX as usize, "{n} does not fit a u32");
+    n as u32
+}
+
 pub fn build_disps(diff: &LineDiff, unified: bool, hide_equal: bool) -> Vec<Disp> {
     let n = diff.rows.len();
     let mut keep = vec![!hide_equal; n];
@@ -75,12 +81,12 @@ pub fn build_disps(diff: &LineDiff, unified: bool, hide_equal: bool) -> Vec<Disp
                 i += 1;
             }
             out.push(Disp {
-                row: start as u32,
-                part: Part::Gap((i - start) as u32),
+                row: u(start),
+                part: Part::Gap(u(i - start)),
             });
             continue;
         }
-        let row = i as u32;
+        let row = u(i);
         let mut push = |part| out.push(Disp { row, part });
         match (unified, diff.rows[i].kind) {
             (true, Kind::Replace) => {
@@ -105,7 +111,7 @@ pub fn hunk_positions(diff: &LineDiff, disps: &[Disp]) -> Vec<u32> {
     for (i, d) in disps.iter().enumerate() {
         let c = changed(d);
         if c && !prev {
-            out.push(i as u32);
+            out.push(u(i));
         }
         prev = c;
     }
@@ -315,6 +321,10 @@ impl CompareView {
         change(self);
         if let (Some(t), Some(l)) = (top, self.layout()) {
             let pos = l.disps.partition_point(|d| d.row < t);
+            // the row itself, or when it is hidden the gap that holds it
+            // (the last line at or before it)
+            let hit = l.disps.get(pos).is_some_and(|d| d.row == t);
+            let pos = if hit { pos } else { pos.saturating_sub(1) };
             self.scroll = pos.min(l.disps.len().saturating_sub(1));
         }
     }
@@ -455,6 +465,10 @@ impl CompareView {
                 };
                 match cmp {
                     ByteCmp::Same => crate::tr!("{what}: 같음", "{what}: identical"),
+                    ByteCmp::Unknown => crate::tr!(
+                        "{what}: 비교 중 파일이 바뀐 듯함",
+                        "{what}: the file seems to have changed while comparing"
+                    ),
                     ByteCmp::DiffersAt(n) => crate::tr!(
                         "{what}: 바이트 {n}에서 다름 (0부터, 0x{n:X})",
                         "{what}: differs at byte {n} (from 0, 0x{n:X})"
@@ -516,11 +530,67 @@ fn digits(mut n: usize) -> usize {
     d
 }
 
+/// A colour as RGB, whatever way the theme holds it (truecolor, xterm-256
+/// index, one of the 16 ANSI colours).
+fn rgb_of(c: ratatui::style::Color) -> Option<(u8, u8, u8)> {
+    use ratatui::style::Color as C;
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (170, 0, 0),
+        (0, 170, 0),
+        (170, 85, 0),
+        (0, 0, 170),
+        (170, 0, 170),
+        (0, 170, 170),
+        (170, 170, 170),
+        (85, 85, 85),
+        (255, 85, 85),
+        (85, 255, 85),
+        (255, 255, 85),
+        (85, 85, 255),
+        (255, 85, 255),
+        (85, 255, 255),
+        (255, 255, 255),
+    ];
+    let indexed = |i: u8| match i {
+        0..=15 => Some(ANSI[i as usize]),
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let n = (i - 16) as usize;
+            Some((LEVELS[n / 36], LEVELS[n / 6 % 6], LEVELS[n % 6]))
+        }
+        _ => {
+            let g = 8 + 10 * (i - 232);
+            Some((g, g, g))
+        }
+    };
+    match c {
+        C::Rgb(r, g, b) => Some((r, g, b)),
+        C::Indexed(i) => indexed(i),
+        C::Black => indexed(0),
+        C::Red => indexed(1),
+        C::Green => indexed(2),
+        C::Yellow => indexed(3),
+        C::Blue => indexed(4),
+        C::Magenta => indexed(5),
+        C::Cyan => indexed(6),
+        C::Gray => indexed(7),
+        C::DarkGray => indexed(8),
+        C::LightRed => indexed(9),
+        C::LightGreen => indexed(10),
+        C::LightYellow => indexed(11),
+        C::LightBlue => indexed(12),
+        C::LightMagenta => indexed(13),
+        C::LightCyan => indexed(14),
+        C::White => indexed(15),
+        C::Reset => None,
+    }
+}
+
 /// Colours that are the background's own family cannot carry a change.
 fn low_contrast(c: ratatui::style::Color, bg: ratatui::style::Color) -> bool {
-    use ratatui::style::Color::Rgb;
-    match (c, bg) {
-        (Rgb(a, b, c2), Rgb(x, y, z)) => {
+    match (rgb_of(c), rgb_of(bg)) {
+        (Some((a, b, c2)), Some((x, y, z))) => {
             u32::from(a.abs_diff(x)) + u32::from(b.abs_diff(y)) + u32::from(c2.abs_diff(z))
                 < MIN_CONTRAST
         }
@@ -1243,5 +1313,59 @@ mod tests {
         let t0 = Instant::now();
         drop(v);
         assert!(t0.elapsed() < Duration::from_secs(2), "dropping is cheap");
+    }
+
+    #[test]
+    fn the_reversed_fallback_also_works_in_256_colours() {
+        use ratatui::style::Modifier;
+        for (name, red) in [("mdir-red", true), ("mdir-green", false)] {
+            let th = crate::theme::resolve(name, &[]).0.to_256();
+            let base = ratatui::style::Style::default().fg(th.fg).bg(th.bg);
+            let st = if red {
+                change_style(base, th.error, th.bg)
+            } else {
+                change_style(base, th.exec, th.bg)
+            };
+            assert!(
+                st.add_modifier.contains(Modifier::REVERSED),
+                "{name} in 256 colours: {st:?} on {:?}",
+                th.bg
+            );
+        }
+        let th = crate::theme::resolve("mdir", &[]).0.to_256();
+        let base = ratatui::style::Style::default().fg(th.fg).bg(th.bg);
+        let st = change_style(base, th.error, th.bg);
+        assert!(!st.add_modifier.contains(Modifier::REVERSED), "{st:?}");
+    }
+
+    #[test]
+    fn hiding_equal_lines_keeps_the_top_at_the_gap_that_holds_it() {
+        let old: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+        let new = old.replace("l3\n", "X\n").replace("l28\n", "Y\n");
+        let mut v = view(&old, &new);
+        v.scroll_by(12); // a row far from both blocks
+        v.toggle_equal();
+        let l = v.layout().unwrap();
+        assert!(
+            matches!(l.disps[v.scroll].part, Part::Gap(_)),
+            "the top is the gap, not the next visible line: {:?}",
+            l.disps[v.scroll]
+        );
+        v.toggle_equal();
+        assert_eq!(
+            v.layout().unwrap().disps[v.scroll].row,
+            6,
+            "back at the gap's first row"
+        );
+    }
+
+    #[test]
+    fn more_invisible_characters_are_replaced() {
+        for c in [
+            '\u{2028}', '\u{2029}', '\u{2060}', '\u{2064}', '\u{061C}', '\u{00AD}',
+        ] {
+            assert_eq!(sanitize(&format!("a{c}b")), "a?b", "{c:?}");
+            assert_eq!(crate::search_view::clean(&format!("a{c}b")), "a?b", "{c:?}");
+        }
     }
 }

@@ -1553,6 +1553,13 @@ impl App {
             } else {
                 &active.all
             };
+            // `..` in the selection is a folder, not a stale name
+            if listing
+                .iter()
+                .any(|e| e.kind == EntryKind::Parent && active.selected.contains(&e.os_name))
+            {
+                return Err(not_file());
+            }
             let picked: Vec<&crate::panel::Entry> = listing
                 .iter()
                 .filter(|e| e.kind != EntryKind::Parent && active.selected.contains(&e.os_name))
@@ -8064,6 +8071,20 @@ mod tests {
                     .is_some_and(|m| m.contains("no longer listed")),
                 "{:?}",
                 app.status
+            );
+        }
+
+        #[test]
+        fn a_selected_parent_entry_gets_the_regular_files_message() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = cmp_app();
+            select(&mut app, &["a b.txt"]);
+            app.panels[0].selected.insert("..".into());
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("Only regular files can be compared")
             );
         }
 
