@@ -445,8 +445,9 @@ pub fn run_pipe_through_file(
 /// [`crate::untar::unpack`] of `file` into `dst`, told as a command's run.
 fn untar_file(file: std::fs::File, dst: &Path, cancel: &AtomicBool) -> CmdOutput {
     match crate::untar::unpack(std::io::BufReader::new(file), dst, cancel) {
-        Ok(()) => CmdOutput {
+        Ok(skips) => CmdOutput {
             code: Some(0),
+            stdout: skips.to_stdout(),
             ..CmdOutput::default()
         },
         Err(_) if is_set(cancel) => spawn_failed(cancelled_msg()),
@@ -1141,6 +1142,60 @@ mod tests {
         let (_, b) =
             run_pipe_through_file(&cat("a.tar"), &into("esc"), limit, &AtomicBool::new(true));
         assert_ne!(b.code, Some(0), "{b:?}");
+    }
+
+    /// What the unpack left out is told in the run's stdout (exit code 0),
+    /// not as a failure; a stream with nothing receivable still fails.
+    #[test]
+    fn an_untar_that_left_entries_out_tells_so_in_its_output() {
+        use std::fs;
+        let t = tempfile::tempdir().unwrap();
+        let tarball = |name: &str, items: &[&str]| {
+            let mut out = Vec::new();
+            for n in items {
+                // the name as it is, which a Builder would refuse on Windows
+                let mut h = tar::Header::new_gnu();
+                h.as_old_mut().name[..n.len()].copy_from_slice(n.as_bytes());
+                h.set_size(1);
+                h.set_mode(0o644);
+                h.set_cksum();
+                out.extend_from_slice(h.as_bytes());
+                out.extend_from_slice(&[b'x'; 1]);
+                out.resize(out.len().div_ceil(512) * 512, 0);
+            }
+            out.extend_from_slice(&[0; 1024]);
+            fs::write(t.path().join(name), out).unwrap();
+        };
+        tarball("mixed.tar", &["good.txt", "a:b", "what?.txt"]);
+        tarball("none.tar", &["a:b"]);
+        let cat = |f: &str| -> Vec<OsString> {
+            let f = t.path().join(f);
+            if cfg!(windows) {
+                vec!["cmd".into(), "/c".into(), {
+                    let mut c = OsString::from("type ");
+                    c.push(&f);
+                    c
+                }]
+            } else {
+                vec!["cat".into(), f.into()]
+            }
+        };
+        let into = |d: &str| -> Vec<OsString> {
+            let d = t.path().join(d);
+            fs::create_dir(&d).unwrap();
+            vec![crate::untar::UNTAR.into(), d.into()]
+        };
+        let no = AtomicBool::new(false);
+        let limit = Duration::from_secs(10);
+        let (_, b) = run_pipe_through_file(&cat("mixed.tar"), &into("m"), limit, &no);
+        assert_eq!(b.code, Some(0), "{b:?}");
+        assert!(b.stderr.is_empty(), "{b:?}");
+        let w = crate::untar::skipped_in(&b.stdout).expect("told in stdout");
+        assert!(w.contains("a:b") && w.contains("what?.txt"), "{w}");
+        assert_eq!(fs::read(t.path().join("m").join("good.txt")).unwrap(), b"x");
+        let (_, b) = run_pipe_through_file(&cat("none.tar"), &into("n"), limit, &no);
+        assert_eq!(b.code, Some(1), "{b:?}");
+        assert!(String::from_utf8_lossy(&b.stderr).contains("a:b"), "{b:?}");
     }
 
     // ---- control path ----

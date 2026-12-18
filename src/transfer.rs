@@ -2404,7 +2404,10 @@ fn keep_private(
 /// Copy `src_dir/name` into `stage` over the route: a tar stream between
 /// the two sides (links stay links), or `cp -Rp` on one server (which
 /// keeps ACLs itself). `Ok(Some(warning))` when ACLs could not travel and
-/// the copy was made private instead.
+/// the copy was made private instead. `left_out` is set to the warning of
+/// [`crate::untar`] when it left entries out of a download (Windows can not
+/// make them): the rest arrived.
+#[allow(clippy::too_many_arguments)]
 fn send(
     route: &Route,
     src_dir: &Path,
@@ -2413,6 +2416,7 @@ fn send(
     stage: &Stage,
     xattrs: bool,
     cancel: &AtomicBool,
+    left_out: &mut Option<String>,
 ) -> Result<Option<String>, String> {
     let (n, sd) = (os_bytes(name).into_owned(), b(src_dir));
     let plan = match route {
@@ -2523,6 +2527,9 @@ fn send(
     }
     match (oa.code, ob.code) {
         (Some(0), Some(0)) => {
+            if matches!(stage, Stage::Local(..)) {
+                *left_out = crate::untar::skipped_in(&ob.stdout);
+            }
             if let Stage::Local(t, _) = stage {
                 tidy_received(t.path(), meta.acls).map_err(|e| {
                     crate::tr!(
@@ -2858,6 +2865,7 @@ fn item(
     // On one server a move first renames the source into the stage (a copy
     // there when it crosses filesystems), then places it like any item, so
     // an existing target is never written over in place.
+    let mut left_out = None;
     let sent = if on_host_move {
         let Stage::Remote(s, _, p) = &stage else {
             return fail(crate::tr!(
@@ -2893,6 +2901,7 @@ fn item(
             &stage,
             xattrs == XattrPlan::Keep,
             ctl.cancel_flag(),
+            &mut left_out,
         )
     };
     // Windows upload: the server unpacks with its own permissions; told
@@ -2995,10 +3004,20 @@ fn item(
     }
     r.warnings.extend(closed.map(|p| closed_off_warning(&p)));
     r.overwritten += usize::from(overwrite);
+    // what Windows could not make is not in the copy: told, and a move's
+    // source stays (it is the only place those entries are left)
+    let left_out = left_out.inspect(|w| r.warnings.push(w.clone())).is_some();
     if acls_lost && before.is_some() {
         return Step::Partial(crate::tr!(
             "ACL을 옮길 수 없어 원본을 지우지 않음: {}",
             "Source kept: its ACLs could not travel: {}",
+            lossy(name)
+        ));
+    }
+    if left_out && before.is_some() {
+        return Step::Partial(crate::tr!(
+            "Windows에서 만들 수 없는 항목이 있어 원본을 지우지 않음: {}",
+            "Source kept: Windows cannot make some of its entries: {}",
             lossy(name)
         ));
     }
@@ -3056,7 +3075,7 @@ fn item(
     let Some(before) = before else {
         // a copied folder: names differing only in case may have become one
         // on the way (a move checks this below, before deleting)
-        if src_is_dir && !on_host_move {
+        if src_is_dir && !on_host_move && !left_out {
             let sent = count(&spec.src, &spec.src_dir, name, ctl.cancel_flag());
             let got = count(&spec.dst, &spec.dest_dir, name, ctl.cancel_flag());
             if ctl.is_cancelled() {
@@ -8603,7 +8622,7 @@ mod windows_tar_name_tests {
                     assert_eq!(argv, [crate::untar::UNTAR.as_ref(), d.as_os_str()]);
                     let f = archive(&format!("./{name}"));
                     let r = crate::untar::unpack(f, &d, &AtomicBool::new(false));
-                    assert_eq!(r, Ok(()), "{d:?} {name}");
+                    assert_eq!(r, Ok(crate::untar::Skips::default()), "{d:?} {name}");
                     let got: Vec<_> = fs::read_dir(&d)
                         .unwrap()
                         .map(|e| e.unwrap().file_name())
@@ -8648,6 +8667,167 @@ mod windows_tar_name_tests {
         let o = crate::session::run_cancellable(&argv, Duration::from_secs(30), &no);
         assert_eq!(o.code, Some(0), "{o:?}");
         assert!(fs::read(&out).unwrap().starts_with(b"./a\0"));
+    }
+}
+
+/// HDIR-139/140: a download whose unpack left entries out (told by the
+/// run's stdout) is a copy with a warning, and a move that keeps its source.
+#[cfg(all(test, windows))]
+mod windows_skip_tests {
+    use super::*;
+    use crate::testutil::{FakeCmd, code, fake_mktemp, ok, remote_cmd, session};
+    use std::fs;
+
+    /// A tar stream of folders (`/` at the end) and one-byte files, names as
+    /// given.
+    fn tar_of(names: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in names {
+            let dir = n.ends_with('/');
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..n.len()].copy_from_slice(n.as_bytes());
+            h.set_entry_type(if dir {
+                tar::EntryType::Directory
+            } else {
+                tar::EntryType::Regular
+            });
+            h.set_mode(0o644);
+            h.set_mtime(1_600_000_000);
+            h.set_size(u64::from(!dir));
+            h.set_cksum();
+            out.extend_from_slice(h.as_bytes());
+            if !dir {
+                out.extend_from_slice(&[b'x'; 1]);
+                out.resize(out.len().div_ceil(512) * 512, 0);
+            }
+        }
+        out.extend_from_slice(&[0; 1024]);
+        out
+    }
+
+    struct Quiet(Arc<AtomicBool>);
+
+    impl OpControl for Quiet {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn on_conflict(&mut self, dest: &Path) -> ConflictAction {
+            panic!("no conflict here: {dest:?}")
+        }
+    }
+
+    impl TransferCtl for Quiet {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.0
+        }
+    }
+
+    /// Downloads the folder `/srv/d` that holds a good file and `a:b` into
+    /// `dest`; the server counts `remote_count` entries. The pipe is
+    /// answered as the real one would: the stream unpacked by
+    /// [`crate::untar::unpack`], told as `session::untar_file` tells it.
+    fn download(
+        kind: JobKind,
+        dest: &Path,
+        remote_count: &'static str,
+    ) -> (OpReport, Arc<FakeCmd>, Arc<crate::trash::FakeTrash>) {
+        let f = FakeCmd::new(move |a| {
+            if a[0] == "pipe" {
+                let stage = Path::new(a.last().unwrap());
+                let tarball = tar_of(&["d/", "d/good.txt", "d/a:b"]);
+                let skips = crate::untar::unpack(&tarball[..], stage, &AtomicBool::new(false))
+                    .expect("the good file is received");
+                return crate::session::CmdOutput {
+                    code: Some(0),
+                    stdout: skips.to_stdout(),
+                    stderr: Vec::new(),
+                };
+            }
+            let c = remote_cmd(a).unwrap_or_default();
+            if c.starts_with("if [ -L '") {
+                return code(IS_DIR);
+            }
+            if c.contains("for f do printf .") {
+                return ok(remote_count);
+            }
+            if c.starts_with("cd -- ") && c.contains("du -sk") {
+                return ok("0\0"); // the size scan: one record
+            }
+            if c.ends_with("&& stat -c %d:%i -- .") {
+                return ok("5:6\n");
+            }
+            if c.contains("| cksum") {
+                return ok("1 2\n");
+            }
+            if c.contains("ls -dn --") || c.contains("then python3 -c '") {
+                return ok("0\n"); // no ACLs, no user.* xattrs
+            }
+            if let Some(o) = crate::testutil::fake_quarantine(c) {
+                return o;
+            }
+            fake_mktemp(c).unwrap_or_else(|| ok(""))
+        });
+        let trash = Arc::new(crate::trash::FakeTrash::new());
+        let spec = TransferSpec {
+            kind,
+            src: Side::Remote(session(Arc::clone(&f))),
+            src_dir: PathBuf::from("/srv"),
+            names: vec!["d".into()],
+            dst: Side::Local,
+            dest_dir: dest.to_path_buf(),
+            trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
+        };
+        let r = run(&spec, &mut Quiet(Arc::new(AtomicBool::new(false))));
+        (r, f, trash)
+    }
+
+    #[test]
+    fn a_copy_that_left_names_out_is_done_with_a_warning() {
+        let t = tempfile::tempdir().unwrap();
+        // the server's count differs from what arrived, as it must
+        let (r, _, _) = download(JobKind::Copy, t.path(), "9\n");
+        assert_eq!(
+            (&r.outcome, r.copied, r.partial),
+            (&OpOutcome::Done, 1, 0),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(t.path().join("d").join("good.txt")).unwrap(), b"x");
+        assert!(!t.path().join("d").join("a:b").exists());
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("a:b"), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn a_move_that_left_names_out_keeps_the_source() {
+        let t = tempfile::tempdir().unwrap();
+        // as many entries as arrived (d and good.txt): only the skip tells
+        let (r, f, trash) = download(JobKind::Move, t.path(), "2\n");
+        assert_eq!(
+            (&r.outcome, r.copied, r.partial),
+            (&OpOutcome::Done, 0, 1),
+            "{r:?}"
+        );
+        assert!(
+            !f.remote_cmds().iter().any(|c| c.contains("rm -rf")),
+            "the server's source stays: {:?}",
+            f.remote_cmds()
+        );
+        assert!(trash.trashed.lock().unwrap().is_empty());
+        assert_eq!(fs::read(t.path().join("d").join("good.txt")).unwrap(), b"x");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("a:b")),
+            "what was left out is told: {:?}",
+            r.warnings
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("원본") || w.contains("ource")),
+            "and that the source stayed: {:?}",
+            r.warnings
+        );
     }
 }
 
