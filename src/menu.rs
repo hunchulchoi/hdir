@@ -19,6 +19,14 @@ pub struct Menu {
     pub cursor: usize,
     /// Cut long items at the front (`…/end`), for paths.
     pub keep_end: bool,
+    /// With `keep_end`: how many leading characters of an item (a number)
+    /// stay when the rest is cut.
+    pub lead: usize,
+    /// Dimmed text after an item (parallel to `items`; may be shorter).
+    pub notes: Vec<String>,
+    /// Rows drawn as a line that Enter cannot choose (parallel to
+    /// `items`; may be shorter). The cursor can still rest on one.
+    pub rules: Vec<bool>,
 }
 
 /// What a menu key did.
@@ -42,7 +50,33 @@ impl Menu {
             items,
             cursor,
             keep_end: false,
+            lead: 0,
+            notes: Vec::new(),
+            rules: Vec::new(),
         }
+    }
+
+    /// Cut long items after their first `lead` characters (see `lead`).
+    pub fn keeping_end_after(mut self, lead: usize) -> Self {
+        self.keep_end = true;
+        self.lead = lead;
+        self
+    }
+
+    /// Dimmed text after each item, parallel to the items.
+    pub fn with_notes(mut self, notes: Vec<String>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    /// Mark the rows that are separator lines.
+    pub fn with_rules(mut self, rules: Vec<bool>) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    fn is_rule(&self, i: usize) -> bool {
+        self.rules.get(i).copied().unwrap_or(false)
     }
 
     /// Long items lose their start rather than their end.
@@ -60,7 +94,9 @@ impl Menu {
             Action::CursorDown => self.cursor = (self.cursor + 1).min(last),
             Action::Home => self.cursor = 0,
             Action::End => self.cursor = last,
-            Action::Enter if !self.items.is_empty() => return MenuEvent::Chosen(self.cursor),
+            Action::Enter if !self.items.is_empty() && !self.is_rule(self.cursor) => {
+                return MenuEvent::Chosen(self.cursor);
+            }
             Action::Delete if !self.items.is_empty() => return MenuEvent::Delete(self.cursor),
             Action::Cancel => return MenuEvent::Cancelled,
             _ => {}
@@ -79,7 +115,11 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
     let content_w = menu
         .items
         .iter()
-        .map(|i| i.width())
+        .enumerate()
+        .map(|(i, item)| {
+            let note = menu.notes.get(i).map_or(0, |n| n.width());
+            item.width() + if note > 0 { note + 2 } else { 0 }
+        })
         .chain([menu.title.width()])
         .max()
         .unwrap_or(0);
@@ -107,13 +147,43 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         .skip(offset)
         .take(rows)
         .map(|(i, item)| {
-            let style = if i == menu.cursor { sel } else { base };
-            let text = if menu.keep_end {
-                crate::ui::tail_width(item, w.saturating_sub(1))
+            let cur = i == menu.cursor;
+            let style = if cur { sel } else { base };
+            let dim = if cur { sel } else { base.fg(theme.hidden) };
+            if menu.is_rule(i) {
+                return Line::styled("─".repeat(w), dim);
+            }
+            let note = menu.notes.get(i).map(String::as_str).unwrap_or("");
+            if note.is_empty() {
+                let text = if menu.keep_end {
+                    let at = item
+                        .char_indices()
+                        .nth(menu.lead)
+                        .map_or(item.len(), |(b, _)| b);
+                    let (lead, rest) = item.split_at(at);
+                    let room = w.saturating_sub(1 + lead.width());
+                    format!("{lead}{}", crate::ui::tail_width(rest, room))
+                } else {
+                    item.clone()
+                };
+                return Line::styled(fit_width(&format!(" {text}"), w), style);
+            }
+            // label first; the note takes what is left (its end is kept)
+            let avail = w.saturating_sub(1);
+            let item_w = item.width().min(avail);
+            let room = avail.saturating_sub(item_w + 2);
+            let head = fit_width(&format!(" {item}"), item_w + 1);
+            let tail = if room == 0 {
+                String::new()
             } else {
-                item.clone()
+                format!("  {}", crate::ui::tail_width(note, room))
             };
-            Line::styled(fit_width(&format!(" {text}"), w), style)
+            let used = head.width() + tail.width();
+            Line::from(vec![
+                Span::styled(head, style),
+                Span::styled(tail, dim),
+                Span::styled(" ".repeat(w.saturating_sub(used)), style),
+            ])
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -239,6 +309,78 @@ mod tests {
         m.apply(Action::End);
         let t = text(&draw(&m, 40, 10));
         assert!(t.contains("item29") && !t.contains("item0 "), "{t}");
+    }
+
+    #[test]
+    fn enter_skips_a_rule_row_but_the_cursor_can_rest_on_it() {
+        let mut m = Menu::new("m", vec!["a".into(), "─".into(), "b".into()], 0)
+            .with_rules(vec![false, true, false]);
+        m.apply(Action::CursorDown);
+        assert_eq!(m.cursor, 1, "the cursor lands on a rule");
+        assert_eq!(m.apply(Action::Enter), MenuEvent::None);
+        assert_eq!(m.apply(Action::Delete), MenuEvent::Delete(1));
+        m.apply(Action::CursorDown);
+        assert_eq!(m.apply(Action::Enter), MenuEvent::Chosen(2));
+    }
+
+    #[test]
+    fn a_cut_keeps_the_number_in_front() {
+        let m = Menu::new("m", vec![format!("3 /{}/end", "x".repeat(60))], 0).keeping_end_after(2);
+        let t = text(&draw(&m, 40, 6));
+        assert!(t.contains("│ 3 …xx") && t.contains("x/end│"), "{t}");
+    }
+
+    #[test]
+    fn notes_are_dimmed_and_a_rule_is_a_line() {
+        let th = th();
+        let m = Menu::new(
+            "Hotlist",
+            vec!["+ Add".into(), "1 집".into(), "─".into(), "2 ~/b".into()],
+            3,
+        )
+        .with_notes(vec![
+            String::new(),
+            "~/문서/집".into(),
+            String::new(),
+            String::new(),
+        ])
+        .with_rules(vec![false, false, true, false]);
+        let buf = draw(&m, 40, 10);
+        let rows: Vec<String> = text(&buf).lines().map(String::from).collect();
+        let top = rows.iter().position(|r| r.contains('┌')).unwrap();
+        assert!(rows[top + 1].contains("│ + Add"), "{rows:?}");
+        assert!(rows[top + 2].contains("│ 1 집  ~/문서/집"), "{rows:?}");
+        let rule = &rows[top + 3];
+        assert!(rule.contains("│────") && rule.contains("────│"), "{rule}");
+        assert!(rows[top + 4].contains("│ 2 ~/b"), "{rows:?}");
+        // the note is dim, the label is not; the cursor row is one block
+        let row = |needle: &str| {
+            (0..10u16)
+                .find(|&y| {
+                    (0..40u16)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap()
+        };
+        let y = row("1 집");
+        let nx = (0..40u16).find(|&x| buf[(x, y)].symbol() == "~").unwrap();
+        assert_eq!(buf[(nx, y)].fg, th.hidden);
+        let lx = (0..40u16).find(|&x| buf[(x, y)].symbol() == "1").unwrap();
+        assert_eq!(buf[(lx, y)].fg, th.dialog_fg);
+        let yc = row("2 ~/b");
+        assert_eq!(buf[(lx, yc)].bg, th.cursor_bg);
+        assert_eq!(buf[(nx, row("│───"))].fg, th.hidden, "a rule is dim");
+    }
+
+    #[test]
+    fn a_long_note_gives_way_before_the_label() {
+        let m = Menu::new("m", vec!["1 짧은 이름".into()], 0)
+            .with_notes(vec![format!("/{}/끝", "x".repeat(60))]);
+        let t = text(&draw(&m, 40, 6));
+        assert!(t.contains("1 짧은 이름  …"), "{t}");
+        assert!(t.contains("/끝"), "{t}");
     }
 
     #[test]

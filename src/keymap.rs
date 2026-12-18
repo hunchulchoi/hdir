@@ -116,6 +116,22 @@ pub enum Action {
     /// Viewer: start a forward search / jump to the next match.
     Search,
     SearchNext,
+    /// Favorites list: move the entry up / down, put a separator below it,
+    /// add the current folder under a label.
+    ItemUp,
+    ItemDown,
+    Separator,
+    AddLabeled,
+    /// Panel: go to favorite number 1-9 without opening the list.
+    Hotlist1,
+    Hotlist2,
+    Hotlist3,
+    Hotlist4,
+    Hotlist5,
+    Hotlist6,
+    Hotlist7,
+    Hotlist8,
+    Hotlist9,
     /// Dialog: accept.
     Confirm,
     /// Dialog/menu: dismiss.
@@ -123,6 +139,18 @@ pub enum Action {
 }
 
 impl Action {
+    /// `Hotlist1`..`Hotlist9`: the favorite number they go to.
+    pub fn hotlist_number(self) -> Option<usize> {
+        use Action::*;
+        [
+            Hotlist1, Hotlist2, Hotlist3, Hotlist4, Hotlist5, Hotlist6, Hotlist7, Hotlist8,
+            Hotlist9,
+        ]
+        .iter()
+        .position(|a| *a == self)
+        .map(|i| i + 1)
+    }
+
     /// Parse a snake_case action name (as used in config files).
     pub fn from_name(s: &str) -> Option<Action> {
         use serde::de::IntoDeserializer;
@@ -343,6 +371,9 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
+    // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
+    // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit
+    // is taken. Bind them under [keys.bind] to a key your terminal sends.
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -375,6 +406,12 @@ const MDIR_MENU: &[(Action, &[&str])] = &[
     (A::End, &["End"]),
     (A::Delete, &["Delete", "F8"]),
     (A::Enter, &["Enter"]),
+    // the favorites list
+    (A::Rename, &["F2", "r"]),
+    (A::ItemUp, &["Shift+Up", "Alt+Up"]),
+    (A::ItemDown, &["Shift+Down", "Alt+Down"]),
+    (A::Separator, &["-"]),
+    (A::AddLabeled, &["a", "Shift+Enter"]),
     (A::Cancel, &["Esc", "F9"]),
 ];
 
@@ -1648,5 +1685,87 @@ view        = []
             assert_eq!(Action::from_name(n), Some(a));
         }
         assert_eq!(Action::from_name("nope"), None);
+    }
+
+    #[test]
+    fn hotlist_jumps_have_no_default_key_and_can_be_bound() {
+        let km = mdir();
+        for n in 1..=9u32 {
+            let c = char::from_digit(n, 10).unwrap();
+            for mods in [NONE, CTRL, ALT] {
+                let got = look(&km, Context::Panel, KeyCode::Char(c), mods);
+                assert!(
+                    !got.is_some_and(|a| a.hotlist_number().is_some()),
+                    "{mods:?} {c}: {got:?}"
+                );
+            }
+            assert_eq!(
+                Action::from_name(&format!("hotlist{n}"))
+                    .unwrap()
+                    .hotlist_number(),
+                Some(n as usize)
+            );
+        }
+        let (km, w) = build(&cfg(
+            "[keys.bind]\nhotlist3 = [\"Alt+!\", \"Ctrl+F5\"]\nhotlist1 = \"Ctrl+1\"\n",
+        ));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('!'), ALT),
+            Some(Action::Hotlist3)
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(5), CTRL),
+            Some(Action::Hotlist3)
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('1'), CTRL),
+            Some(Action::Hotlist1)
+        );
+    }
+
+    #[test]
+    fn the_hotlist_list_has_keys_for_label_move_separator_and_add() {
+        let km = mdir();
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('r'), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::F(2), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, SHIFT),
+            Some(Action::ItemUp)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, ALT),
+            Some(Action::ItemUp)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Down, SHIFT),
+            Some(Action::ItemDown)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Down, ALT),
+            Some(Action::ItemDown)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('-'), NONE),
+            Some(Action::Separator)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('a'), NONE),
+            Some(Action::AddLabeled)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Enter, SHIFT),
+            Some(Action::AddLabeled)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, NONE),
+            Some(Action::CursorUp)
+        );
     }
 }

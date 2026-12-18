@@ -102,6 +102,14 @@ pub enum PendingAction {
         panel: usize,
         entries: Vec<TrashEntry>,
     },
+    /// Favorites list: the label of the folder `path` (empty clears it).
+    FavoriteLabel {
+        path: PathBuf,
+    },
+    /// Favorites list: add the folder `path` under the typed label.
+    FavoriteAdd {
+        path: PathBuf,
+    },
 }
 
 /// What a connect worker should establish.
@@ -142,8 +150,9 @@ enum ConnectMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuKind {
     Main,
-    /// Item 0 adds the current folder; then these folders.
-    Favorites(Vec<PathBuf>),
+    /// Row 0 adds the current folder; row `i` is `self.favorites` entry
+    /// `i - 1` (separators included).
+    Favorites,
     /// Visited folders, newest first.
     History(Vec<PathBuf>),
     /// Theme names, parallel to the menu items.
@@ -627,9 +636,9 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
         return match action {
             Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
-            CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree => {
-                Some(ArchiveBlock::Unsupported)
-            }
+            CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree
+            | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
+            | Hotlist8 | Hotlist9 => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -888,7 +897,7 @@ pub struct App {
     /// Language detected at startup; used when the config has no `lang`.
     pub base_lang: crate::i18n::Lang,
     /// Favorite folders (`favorites.toml`).
-    pub favorites: Vec<PathBuf>,
+    pub favorites: crate::places::Hotlist,
     /// Local folders visited in this run.
     history: crate::places::History,
     /// The open directory tree (Alt+F10).
@@ -913,7 +922,7 @@ pub struct App {
     /// Each panel's folder as last recorded in `history`.
     seen: [Option<PathBuf>; 2],
     /// The one worker that writes favorites, in order (started on first use).
-    fav_saver: Option<Sender<(PathBuf, Vec<PathBuf>)>>,
+    fav_saver: Option<Sender<(PathBuf, crate::places::Hotlist)>>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about local folders chosen for a remote panel: listable?
@@ -1069,7 +1078,7 @@ impl App {
             connect_rx,
             pending_master: VecDeque::new(),
             base_lang: crate::i18n::Lang::default(),
-            favorites: Vec::new(),
+            favorites: crate::places::Hotlist::default(),
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
@@ -1240,17 +1249,61 @@ impl App {
         });
     }
 
-    /// F11: "add the current folder", then the favorites; the cursor on
-    /// item `cursor`.
+    /// F11: "add the current folder", then the favorites with their
+    /// numbers, labels and separators; the cursor on row `cursor`.
     fn open_favorites(&mut self, cursor: usize) {
         let mut items =
             vec![crate::i18n::t("+ 현재 폴더 추가", "+ Add current folder").to_string()];
-        items.extend(self.favorites.iter().map(|p| ui::tilde_path(p)));
+        let mut notes = vec![String::new()];
+        let mut rules = vec![false];
+        for (i, e) in self.favorites.entries().iter().enumerate() {
+            let num = match self.favorites.number_of(i) {
+                Some(n) => format!("{n} "),
+                None => "  ".to_string(),
+            };
+            match e {
+                crate::places::HotEntry::Separator => {
+                    items.push(String::new());
+                    notes.push(String::new());
+                    rules.push(true);
+                }
+                crate::places::HotEntry::Dir { path, label } => {
+                    let shown = ui::tilde_path(path);
+                    match label {
+                        Some(l) => {
+                            items.push(format!("{num}{l}"));
+                            notes.push(shown);
+                        }
+                        None => {
+                            items.push(format!("{num}{shown}"));
+                            notes.push(String::new());
+                        }
+                    }
+                    rules.push(false);
+                }
+            }
+        }
         self.status = None;
         self.menu = Some(OpenMenu {
-            menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor).keeping_end(),
-            kind: MenuKind::Favorites(self.favorites.clone()),
+            menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor)
+                .keeping_end_after(2)
+                .with_notes(notes)
+                .with_rules(rules),
+            kind: MenuKind::Favorites,
         });
+    }
+
+    /// Ctrl+1..9: go to favorite number `n` without opening the list.
+    fn jump_favorite(&mut self, n: usize) {
+        match self.favorites.numbered(n).map(Path::to_path_buf) {
+            Some(p) => self.go_to_place(p),
+            None => {
+                self.status = Some(crate::tr!(
+                    "즐겨찾기 {n}번이 없음",
+                    "There is no favorite number {n}"
+                ));
+            }
+        }
     }
 
     /// Ctrl+S: the sort keys, the cursor on the current one (choosing it
@@ -1304,7 +1357,9 @@ impl App {
         }
     }
 
-    fn add_favorite(&mut self) {
+    /// The folder "add to favorites" would add, or `None` with the reason
+    /// in the status line (a remote folder, or one already in the list).
+    fn favorite_candidate(&mut self) -> Option<PathBuf> {
         let panel = self.active_panel();
         if panel.location.is_remote() {
             self.status = Some(
@@ -1314,11 +1369,29 @@ impl App {
                 )
                 .into(),
             );
-            return;
+            return None;
         }
         let cwd = panel.cwd.clone();
-        let shown = ui::tilde_path(&cwd);
-        if !crate::places::add_favorite(&mut self.favorites, &cwd) {
+        if self.favorites.contains(&cwd) {
+            let shown = ui::tilde_path(&cwd);
+            self.status = Some(crate::tr!(
+                "이미 즐겨찾기에 있음: {shown}",
+                "Already in favorites: {shown}"
+            ));
+            return None;
+        }
+        Some(cwd)
+    }
+
+    fn add_favorite(&mut self) {
+        if let Some(cwd) = self.favorite_candidate() {
+            self.add_favorite_path(&cwd, None);
+        }
+    }
+
+    fn add_favorite_path(&mut self, path: &Path, label: Option<&str>) {
+        let shown = ui::tilde_path(path);
+        if !self.favorites.add(path, label) {
             self.status = Some(crate::tr!(
                 "이미 즐겨찾기에 있음: {shown}",
                 "Already in favorites: {shown}"
@@ -1332,15 +1405,95 @@ impl App {
         self.save_favorites();
     }
 
-    /// Delete the favorite at menu row `row` and reopen the list there.
-    fn delete_favorite(&mut self, path: &Path, row: usize) {
-        self.favorites.retain(|p| p != path);
-        let shown = ui::tilde_path(path);
-        self.open_favorites(row.min(self.favorites.len()));
-        self.status = Some(crate::tr!(
-            "즐겨찾기에서 지움: {shown}",
-            "Removed from favorites: {shown}"
+    /// Shift+Enter / `a`: ask for a label, then add the current folder.
+    /// The remote and "already there" checks come before the question.
+    fn ask_favorite_label(&mut self) {
+        let Some(path) = self.favorite_candidate() else {
+            self.menu = None;
+            return;
+        };
+        self.menu = None;
+        self.dialog = Some((
+            Dialog::input_optional(
+                crate::i18n::t("즐겨찾기 추가", "Add favorite"),
+                crate::i18n::t("표시 이름 (비우면 경로):", "Label (empty = show the path):"),
+                "",
+            ),
+            PendingAction::FavoriteAdd { path },
         ));
+    }
+
+    /// F2 / `r` on row `row`: ask for the label of that folder.
+    fn ask_favorite_rename(&mut self, row: usize) {
+        let Some(e) = row
+            .checked_sub(1)
+            .and_then(|i| self.favorites.entries().get(i))
+        else {
+            return;
+        };
+        let Some(path) = e.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let current = e.label().unwrap_or("").to_string();
+        self.menu = None;
+        self.dialog = Some((
+            Dialog::input_optional(
+                crate::i18n::t("이름 붙이기", "Label"),
+                crate::i18n::t("표시 이름 (비우면 경로):", "Label (empty = show the path):"),
+                &current,
+            ),
+            PendingAction::FavoriteLabel { path },
+        ));
+    }
+
+    /// Keys that only the favorites list has. `true` when handled.
+    fn favorites_menu_action(&mut self, action: Action, row: usize) -> bool {
+        let entry = row.checked_sub(1);
+        match action {
+            Action::Rename => self.ask_favorite_rename(row),
+            Action::AddLabeled if row == 0 => self.ask_favorite_label(),
+            Action::ItemUp | Action::ItemDown => {
+                let delta = if action == Action::ItemUp { -1 } else { 1 };
+                if let Some(to) = entry.and_then(|i| self.favorites.move_by(i, delta)) {
+                    self.open_favorites(to + 1);
+                    self.save_favorites();
+                }
+            }
+            Action::Separator => {
+                if let Some(at) = entry.and_then(|i| self.favorites.insert_separator_after(i)) {
+                    self.open_favorites(at + 1);
+                    self.save_favorites();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A digit in the favorites list: go to that numbered folder.
+    fn favorites_digit(&mut self, n: usize) {
+        if let Some(p) = self.favorites.numbered(n).map(Path::to_path_buf) {
+            self.menu = None;
+            self.go_to_place(p);
+        }
+    }
+
+    /// Delete the entry at menu row `row` and reopen the list there.
+    fn delete_favorite(&mut self, row: usize) {
+        let Some(e) = row.checked_sub(1).and_then(|i| self.favorites.remove(i)) else {
+            return;
+        };
+        self.open_favorites(row.min(self.favorites.len()));
+        self.status = Some(match e.path() {
+            Some(p) => {
+                let shown = ui::tilde_path(p);
+                crate::tr!(
+                    "즐겨찾기에서 지움: {shown}",
+                    "Removed from favorites: {shown}"
+                )
+            }
+            None => crate::i18n::t("구분선을 지움", "Separator removed").to_string(),
+        });
         self.save_favorites();
     }
 
@@ -1357,7 +1510,7 @@ impl App {
             return;
         };
         if self.fav_saver.is_none() {
-            let (tx, rx) = mpsc::channel::<(PathBuf, Vec<PathBuf>)>();
+            let (tx, rx) = mpsc::channel::<(PathBuf, crate::places::Hotlist)>();
             let report = self.spawn_tx.clone();
             let pending = Arc::clone(&self.fav_pending);
             let started = std::thread::Builder::new()
@@ -1509,7 +1662,7 @@ impl App {
             .filter(|p| *p != here)
             .take(TREE_RECENT)
             .collect();
-        tree.set_places(&self.favorites, &recent);
+        tree.set_places(&self.favorites.places(), &recent);
         let wanted = tree.wanted();
         self.tree = Some(tree);
         self.read_tree(wanted);
@@ -2272,9 +2425,28 @@ impl App {
     }
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
+        let in_favorites = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::Favorites)
+        );
+        if in_favorites
+            && let KeyCode::Char(c @ '1'..='9') = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.favorites_digit(c as usize - '0' as usize);
+            return;
+        }
         let Some(action) = self.settings.keymap.lookup(Context::Menu, &key) else {
             return;
         };
+        if in_favorites {
+            let row = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
+            if self.favorites_menu_action(action, row) {
+                return;
+            }
+        }
         let Some(open) = self.menu.as_mut() else {
             return;
         };
@@ -2282,20 +2454,21 @@ impl App {
         let theme_names = match &open.kind {
             MenuKind::Theme(names) => Some(names.clone()),
             MenuKind::Main => None,
-            MenuKind::Favorites(paths) => {
-                let paths = paths.clone();
+            MenuKind::Favorites => {
                 match event {
                     MenuEvent::Chosen(0) => {
                         self.menu = None;
                         self.add_favorite();
                     }
                     MenuEvent::Chosen(i) => {
+                        let path = self.favorites.entries().get(i - 1).and_then(|e| e.path());
+                        let path = path.map(Path::to_path_buf);
                         self.menu = None;
-                        if let Some(p) = paths.get(i - 1) {
-                            self.go_to_place(p.clone());
+                        if let Some(p) = path {
+                            self.go_to_place(p);
                         }
                     }
-                    MenuEvent::Delete(i) if i > 0 => self.delete_favorite(&paths[i - 1], i),
+                    MenuEvent::Delete(i) if i > 0 => self.delete_favorite(i),
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
                 }
@@ -3324,6 +3497,15 @@ impl App {
             Action::Menu => self.open_main_menu(),
             Action::Help => self.open_help(),
             Action::Favorites => self.open_favorites(0),
+            Action::Hotlist1
+            | Action::Hotlist2
+            | Action::Hotlist3
+            | Action::Hotlist4
+            | Action::Hotlist5
+            | Action::Hotlist6
+            | Action::Hotlist7
+            | Action::Hotlist8
+            | Action::Hotlist9 => self.jump_favorite(action.hotlist_number().unwrap_or(0)),
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
@@ -3362,6 +3544,10 @@ impl App {
             | Action::NextHunk
             | Action::PrevHunk
             | Action::ToggleEqual
+            | Action::ItemUp
+            | Action::ItemDown
+            | Action::Separator
+            | Action::AddLabeled
             | Action::Search
             | Action::SearchNext => {}
         }
@@ -5694,6 +5880,23 @@ impl App {
                     });
                 }
             }
+            (PendingAction::FavoriteAdd { path }, DialogResult::Submitted(label)) => {
+                self.add_favorite_path(&path, Some(&label));
+            }
+            (PendingAction::FavoriteLabel { path }, DialogResult::Submitted(label)) => {
+                let at = self
+                    .favorites
+                    .entries()
+                    .iter()
+                    .position(|e| e.path() == Some(path.as_path()));
+                match at {
+                    Some(i) if self.favorites.set_label(i, Some(&label)) => {
+                        self.open_favorites(i + 1);
+                        self.save_favorites();
+                    }
+                    _ => {}
+                }
+            }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Overwrite,
@@ -7649,6 +7852,19 @@ mod tests {
         }
     }
 
+    fn hot(paths: Vec<PathBuf>) -> crate::places::Hotlist {
+        crate::places::Hotlist::from_entries(
+            paths
+                .into_iter()
+                .map(|p| crate::places::HotEntry::dir(p, None))
+                .collect(),
+        )
+    }
+
+    fn fav_paths(app: &App) -> Vec<PathBuf> {
+        app.favorites.places().into_iter().map(|(p, _)| p).collect()
+    }
+
     #[test]
     fn f11_adds_the_current_folder_and_keeps_it_for_the_next_run() {
         let (t, mut app) = fixture();
@@ -7659,7 +7875,7 @@ mod tests {
         assert_eq!(menu_items(&app), ["+ 현재 폴더 추가"]);
         press(&mut app, KeyCode::Enter);
         assert!(app.menu.is_none());
-        assert_eq!(app.favorites, std::slice::from_ref(&root));
+        assert_eq!(fav_paths(&app), std::slice::from_ref(&root));
         assert!(
             app.status.as_deref().unwrap().contains("즐겨찾기에 추가"),
             "{:?}",
@@ -7681,7 +7897,7 @@ mod tests {
         // a new run reads them back
         let (_t2, mut again) = fixture();
         again.configure(Some(cfg.path().to_path_buf()), None);
-        assert_eq!(again.favorites, [root]);
+        assert_eq!(fav_paths(&again), [root]);
         drop(t);
     }
 
@@ -7702,8 +7918,8 @@ mod tests {
         }
         for i in (0..20).step_by(2) {
             app.open_favorites(0);
-            let row = 1 + app.favorites.iter().position(|p| *p == dirs[i]).unwrap();
-            app.delete_favorite(&dirs[i].clone(), row);
+            let at = fav_paths(&app).iter().position(|p| *p == dirs[i]).unwrap();
+            app.delete_favorite(1 + at);
         }
         app.menu = None;
         let want = app.favorites.clone();
@@ -7737,7 +7953,7 @@ mod tests {
         let target = t.path().join("한글 폴더 a");
         fs::create_dir(&target).unwrap();
         let target = crate::platform::canonicalize(&target).unwrap();
-        app.favorites = vec![target.clone(), t.path().join("gone")];
+        app.favorites = hot(vec![target.clone(), t.path().join("gone")]);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::F(11));
         let items = menu_items(&app);
@@ -7760,12 +7976,512 @@ mod tests {
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Delete);
-        assert_eq!(app.favorites, std::slice::from_ref(&target));
+        assert_eq!(fav_paths(&app), std::slice::from_ref(&target));
         assert_eq!(menu_items(&app).len(), 2);
         // the "add" row cannot be deleted
         press(&mut app, KeyCode::Home);
         press(&mut app, KeyCode::Delete);
-        assert_eq!(app.favorites, [target]);
+        assert_eq!(fav_paths(&app), [target]);
+    }
+
+    // ---- HDIR-155: the hotlist (labels, order, separators, numbers) ----
+
+    use crate::places::{HotEntry, Hotlist};
+
+    fn labeled(p: &Path, l: &str) -> HotEntry {
+        HotEntry::dir(p, Some(l))
+    }
+
+    /// An app with a config dir and folders `names` (hard ones: a space,
+    /// Korean, an apostrophe) under the panel's folder, all in the list.
+    fn hot_app(names: &[&str]) -> (TempDir, TempDir, App, Vec<PathBuf>) {
+        let (t, mut app) = fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        let root = app.panels[0].cwd.clone();
+        let dirs: Vec<PathBuf> = names
+            .iter()
+            .map(|n| {
+                let d = root.join(n);
+                fs::create_dir(&d).unwrap();
+                d
+            })
+            .collect();
+        app.favorites = hot(dirs.clone());
+        (t, cfg, app, dirs)
+    }
+
+    /// What is on disk once the saves are done.
+    fn saved(app: &App, cfg: &TempDir) -> Hotlist {
+        assert!(app.flush_favorites(Duration::from_secs(5)));
+        let (l, w) = crate::places::load_favorites(Some(cfg.path()));
+        assert!(w.is_empty(), "{w:?}");
+        l
+    }
+
+    fn shift(app: &mut App, code: KeyCode) {
+        press_mods(app, code, KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn the_list_shows_numbers_labels_notes_and_a_rule() {
+        let (_t, mut app) = fixture();
+        app.favorites = Hotlist::from_entries(vec![
+            labeled(Path::new("/srv/web"), "웹 \"서버\""),
+            HotEntry::Separator,
+            HotEntry::dir("/srv/docs", None),
+        ]);
+        press(&mut app, KeyCode::F(11));
+        let m = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(
+            m.items,
+            ["+ 현재 폴더 추가", "1 웹 \"서버\"", "", "2 /srv/docs"]
+        );
+        assert_eq!(m.notes[1], "/srv/web", "the label's path, dimmed");
+        assert_eq!(m.rules, [false, false, true, false]);
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            app.open_favorites(1);
+            let text = draw_text(&mut app, 60, 14);
+            for want in [
+                " Favorites ",
+                "│ + Add current folder",
+                "│ 1 웹 \"서버\"  /srv/web",
+                "│──────",
+                "│ 2 /srv/docs",
+            ] {
+                assert!(text.contains(want), "{want}\n{text}");
+            }
+            let rows: Vec<&str> = text.lines().collect();
+            let top = rows.iter().position(|r| r.contains("Favorites")).unwrap();
+            let box_rows: Vec<String> = rows[top..top + 6]
+                .iter()
+                .map(|r| {
+                    let from = r.find(['┌', '│', '└']).unwrap();
+                    let rest = &r[from..];
+                    let skip = rest.chars().next().unwrap().len_utf8();
+                    let end = rest[skip..].find(['┐', '│', '┘']).unwrap() + skip;
+                    rest[..end + 3].to_string()
+                })
+                .collect();
+            assert_eq!(
+                box_rows,
+                [
+                    "┌ Favorites ─────────────────┐",
+                    "│ + Add current folder       │",
+                    "│ 1 웹 \"서버\"  /srv/web      │",
+                    "│────────────────────────────│",
+                    "│ 2 /srv/docs                │",
+                    "└────────────────────────────┘",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn only_the_first_nine_folders_get_numbers() {
+        let (_t, mut app) = fixture();
+        let mut l = Vec::new();
+        for i in 0..11 {
+            l.push(HotEntry::dir(format!("/d{i}"), None));
+            if i == 3 {
+                l.push(HotEntry::Separator);
+            }
+        }
+        app.favorites = Hotlist::from_entries(l);
+        press(&mut app, KeyCode::F(11));
+        let items = menu_items(&app);
+        assert_eq!(items[4], "4 /d3");
+        assert_eq!(items[5], "", "the separator has no number");
+        assert_eq!(items[6], "5 /d4");
+        assert_eq!(items[10], "9 /d8");
+        assert_eq!(items[11], "  /d9", "no digit past nine");
+    }
+
+    #[test]
+    fn f2_and_r_label_a_folder_and_an_empty_label_clears_it() {
+        let (_t, cfg, mut app, dirs) = hot_app(&["한글 폴더", "it's b"]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(2));
+        assert!(app.menu.is_none());
+        assert!(matches!(
+            &app.dialog,
+            Some((Dialog::Input { value, .. }, PendingAction::FavoriteLabel { .. })) if value.is_empty()
+        ));
+        type_str(&mut app, "내 \"작업\"");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries()[0], labeled(&dirs[0], "내 \"작업\""));
+        let m = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(m.items[1], "1 내 \"작업\"", "the list is back");
+        assert_eq!(m.cursor, 1, "on the same row");
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // `r` on the second one, then clear the first with an empty answer
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('r'));
+        type_str(&mut app, "b");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries()[1].label(), Some("b"));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('r'));
+        let Some((Dialog::Input { value, .. }, _)) = &app.dialog else {
+            panic!("{:?}", app.dialog);
+        };
+        assert_eq!(value, "내 \"작업\"", "starts from the label");
+        for _ in 0..value.chars().count() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries()[0], HotEntry::dir(&dirs[0], None));
+        assert!(menu_items(&app)[1].contains("한글 폴더"), "the path again");
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // Esc leaves the label alone
+        press(&mut app, KeyCode::F(2));
+        type_str(&mut app, "x");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.favorites.entries()[0], HotEntry::dir(&dirs[0], None));
+    }
+
+    #[test]
+    fn labels_are_not_asked_for_on_the_add_row_or_a_separator() {
+        let (_t, _cfg, mut app, _d) = hot_app(&["a"]);
+        app.favorites = Hotlist::from_entries(vec![HotEntry::Separator]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::F(2));
+        assert!(app.dialog.is_none() && app.menu.is_some(), "add row");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.dialog.is_none() && app.menu.is_some(), "separator");
+    }
+
+    #[test]
+    fn shift_and_alt_arrows_move_an_entry_and_the_order_is_saved() {
+        let (_t, cfg, mut app, dirs) = hot_app(&["a", "b", "c"]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        // the first one cannot go up
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(fav_paths(&app), dirs);
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1);
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(
+            fav_paths(&app),
+            [dirs[1].clone(), dirs[0].clone(), dirs[2].clone()]
+        );
+        assert_eq!(
+            app.menu.as_ref().unwrap().menu.cursor,
+            2,
+            "the cursor follows"
+        );
+        press_mods(&mut app, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(
+            fav_paths(&app),
+            [dirs[1].clone(), dirs[2].clone(), dirs[0].clone()]
+        );
+        // the last one cannot go down
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(
+            fav_paths(&app),
+            [dirs[1].clone(), dirs[2].clone(), dirs[0].clone()]
+        );
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 3);
+        press_mods(&mut app, KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(
+            fav_paths(&app),
+            [dirs[1].clone(), dirs[0].clone(), dirs[2].clone()]
+        );
+        assert_eq!(saved(&app, &cfg), app.favorites, "the order is on disk");
+        // on the add row nothing moves
+        press(&mut app, KeyCode::Home);
+        shift(&mut app, KeyCode::Down);
+        assert_eq!(
+            fav_paths(&app),
+            [dirs[1].clone(), dirs[0].clone(), dirs[2].clone()]
+        );
+    }
+
+    #[test]
+    fn a_separator_goes_below_the_cursor_and_delete_removes_it() {
+        let (_t, cfg, mut app, dirs) = hot_app(&["a", "b"]);
+        press(&mut app, KeyCode::F(11));
+        // not on the add row
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.favorites.len(), 2);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.favorites.entries()[1], HotEntry::Separator);
+        let m = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(
+            (m.cursor, m.rules.clone()),
+            (2, vec![false, false, true, false])
+        );
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // `-` again below a separator does nothing
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.favorites.len(), 3);
+        // Enter on it neither closes the list nor moves a panel
+        let here = app.panels[0].cwd.clone();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.menu.is_some(), "still open");
+        assert_eq!(app.panels[0].cwd, here);
+        // the numbers skip it: b is 2
+        assert_eq!(
+            menu_items(&app)[3],
+            format!("2 {}", ui::tilde_path(&dirs[1]))
+        );
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(fav_paths(&app), dirs);
+        assert_eq!(app.favorites.len(), 2, "the separator is gone");
+        assert!(app.menu.is_some());
+        assert_eq!(saved(&app, &cfg), app.favorites);
+    }
+
+    #[test]
+    fn a_digit_in_the_list_goes_straight_to_that_folder() {
+        let (_t, _cfg, mut app, dirs) = hot_app(&["a b", "한글", "it's"]);
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::dir(&dirs[0], None),
+            HotEntry::Separator,
+            labeled(&dirs[1], "둘"),
+            HotEntry::dir(&dirs[2], None),
+        ]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('9'));
+        assert!(app.menu.is_some(), "no ninth: the list stays");
+        press(&mut app, KeyCode::Char('3'));
+        settle(&mut app);
+        assert!(app.menu.is_none());
+        assert_eq!(app.panels[0].cwd, dirs[2], "3 skips the separator");
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('2'));
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, dirs[1]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('1'));
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, dirs[0]);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_reported_not_fatal() {
+        let (_t, _cfg, mut app, dirs) = hot_app(&["a", "b"]);
+        let here = app.panels[0].cwd.clone();
+        fs::remove_dir(&dirs[0]).unwrap();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('1'));
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, here);
+        assert!(app.panels[0].error.is_some() || app.status.is_some());
+        // the entry stays: it may be a drive that is not mounted right now
+        assert_eq!(app.favorites.len(), 2);
+    }
+
+    #[test]
+    fn a_and_shift_enter_add_the_current_folder_under_a_label() {
+        let (_t, cfg, mut app) = {
+            let (t, mut app) = fixture();
+            let cfg = tempfile::tempdir().unwrap();
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            (t, cfg, app)
+        };
+        let root = app.panels[0].cwd.clone();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.menu.is_none());
+        assert!(matches!(
+            &app.dialog,
+            Some((Dialog::Input { .. }, PendingAction::FavoriteAdd { path })) if *path == root
+        ));
+        assert!(
+            app.favorites.is_empty(),
+            "nothing is added before the answer"
+        );
+        type_str(&mut app, "프로젝트 루트");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries(), [labeled(&root, "프로젝트 루트")]);
+        assert!(app.status.as_deref().unwrap().contains("즐겨찾기에 추가"));
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // already there: said before any question
+        press(&mut app, KeyCode::F(11));
+        shift(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert!(
+            app.status.as_deref().unwrap().contains("이미"),
+            "{:?}",
+            app.status
+        );
+        assert_eq!(app.favorites.len(), 1);
+        // an empty answer adds it without a label
+        app.favorites = Hotlist::default();
+        press(&mut app, KeyCode::F(11));
+        shift(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_some(), "Shift+Enter asks too");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries(), [HotEntry::dir(&root, None)]);
+        // Esc adds nothing
+        app.favorites = Hotlist::default();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.favorites.is_empty() && app.dialog.is_none());
+    }
+
+    #[test]
+    fn a_remote_folder_is_refused_before_the_label_is_asked() {
+        let (_t, mut app) = fixture();
+        let sess =
+            crate::testutil::session(crate::testutil::FakeCmd::new(|_| crate::testutil::ok("")));
+        app.panels[0].location = Location::Remote(sess);
+        app.panels[0].cwd = PathBuf::from("/srv");
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.dialog.is_none() && app.menu.is_none());
+        assert!(
+            app.status.as_deref().unwrap().contains("원격"),
+            "{:?}",
+            app.status
+        );
+        assert!(app.favorites.is_empty());
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.favorites.is_empty(), "the plain add is refused too");
+    }
+
+    #[test]
+    fn an_archive_panel_does_not_use_the_hotlist() {
+        for a in [Action::Favorites, Action::Hotlist1, Action::Hotlist9] {
+            assert_eq!(
+                archive_block(a, true, false),
+                Some(ArchiveBlock::Unsupported),
+                "{a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bound_keys_go_to_a_numbered_favorite_from_the_panel() {
+        let (_t, mut app) = configured(
+            "[keys.bind]\nhotlist1 = [\"Ctrl+1\"]\nhotlist2 = [\"Alt+@\"]\n",
+            None,
+        );
+        let root = app.panels[0].cwd.clone();
+        let dirs: Vec<PathBuf> = ["a b", "한글"]
+            .iter()
+            .map(|n| {
+                let d = root.join(n);
+                fs::create_dir(&d).unwrap();
+                d
+            })
+            .collect();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::Separator,
+            HotEntry::dir(&dirs[0], None),
+            HotEntry::dir(&dirs[1], None),
+        ]);
+        press_mods(&mut app, KeyCode::Char('@'), KeyModifiers::ALT);
+        settle(&mut app);
+        assert!(app.menu.is_none(), "the list never opened");
+        assert_eq!(app.panels[0].cwd, dirs[1]);
+        press_mods(&mut app, KeyCode::Char('1'), KeyModifiers::CONTROL);
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, dirs[0]);
+        // an unbound number: the reason, and the panel stays
+        let mut keys = crate::keymap::KeysConfig::default();
+        keys.bind.insert(
+            "hotlist7".into(),
+            crate::keymap::StringOrVec::One("Alt+&".into()),
+        );
+        app.settings.keymap = crate::keymap::build(&keys).0;
+        press_mods(&mut app, KeyCode::Char('&'), KeyModifiers::ALT);
+        assert!(
+            app.status.as_deref().unwrap().contains('7'),
+            "{:?}",
+            app.status
+        );
+        assert_eq!(app.panels[0].cwd, dirs[0]);
+        // by default nothing is bound: plain and Ctrl digits are not jumps
+        app.settings.keymap = crate::keymap::Keymap::preset("mdir").unwrap();
+        app.status = None;
+        press_mods(&mut app, KeyCode::Char('2'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.panels[0].cwd, dirs[0]);
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn an_old_favorites_file_loads_and_is_rewritten_in_the_new_form() {
+        let (_t, mut app) = fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        fs::write(
+            crate::places::favorites_file(cfg.path()),
+            "# hdir favorites (F11)\npaths = [\n  \"/srv/a b\",\n  \"/홈/c\",\n]\n",
+        )
+        .unwrap();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        assert_eq!(app.settings.warnings, Vec::<String>::new());
+        assert_eq!(
+            fav_paths(&app),
+            [PathBuf::from("/srv/a b"), PathBuf::from("/홈/c")]
+        );
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(2));
+        type_str(&mut app, "A");
+        press(&mut app, KeyCode::Enter);
+        let back = saved(&app, &cfg);
+        assert_eq!(back.entries()[0].label(), Some("A"));
+        assert_eq!(back.entries()[1], HotEntry::dir("/홈/c", None));
+    }
+
+    #[test]
+    fn the_tree_shows_the_labels_of_favorites() {
+        let (t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        app.favorites = Hotlist::from_entries(vec![
+            labeled(&root.join("bdir"), "비 폴더"),
+            HotEntry::Separator,
+            HotEntry::dir(root.join("adir"), None),
+        ]);
+        tree_inside(&mut app, t.path());
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        let rows = app.tree.as_ref().unwrap().rows();
+        let places: Vec<&crate::tree::Row> = rows
+            .iter()
+            .filter(|r| r.kind == crate::tree::RowKind::Place)
+            .collect();
+        assert_eq!(places[0].path, root.join("bdir"));
+        assert!(
+            places[0].name.starts_with("비 폴더  "),
+            "{:?}",
+            places[0].name
+        );
+        assert_eq!(places[1].name, ui::tilde_path(&root.join("adir")));
+        let text = draw_text(&mut app, 80, 24);
+        assert!(text.contains("비 폴더"), "{text}");
+        // Enter on the labeled one goes there
+        press(&mut app, KeyCode::Home);
+        for _ in 0..places.len() + 2 {
+            press(&mut app, KeyCode::Up);
+        }
+        assert_eq!(app.tree.as_ref().unwrap().cursor(), root.join("bdir"));
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, root.join("bdir"));
+    }
+
+    #[test]
+    fn the_readme_describes_the_hotlist() {
+        let readme = include_str!("../README.md");
+        for want in [
+            "hotlist1",
+            "F2",
+            "Shift+↑",
+            "구분선",
+            "[[entries]]",
+            "favorites.toml",
+        ] {
+            assert!(readme.contains(want), "README lacks {want}");
+        }
     }
 
     #[test]
@@ -10489,7 +11205,7 @@ mod tests {
         let (t, mut app) = fixture();
         let root = app.panels[0].cwd.clone();
         let bdir = root.join("bdir");
-        app.favorites = vec![bdir.clone()];
+        app.favorites = hot(vec![bdir.clone()]);
         // visit adir and come back: it is recent
         cursor_to(&mut app, "adir");
         press(&mut app, KeyCode::Enter);
@@ -15525,7 +16241,7 @@ mod tests {
             connect_prod(&mut app);
             assert_eq!(app.active, 1);
             let there = crate::platform::canonicalize(&t.path().join("adir")).unwrap();
-            app.favorites = vec![t.path().join("gone"), there.clone()];
+            app.favorites = hot(vec![t.path().join("gone"), there.clone()]);
             press(&mut app, KeyCode::F(11));
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);

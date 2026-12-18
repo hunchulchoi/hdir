@@ -99,16 +99,22 @@ impl TreeView {
         }
     }
 
-    /// Show `favorites` and `recent` folders above the tree, each list
-    /// under its heading (an empty list is left out).
-    pub fn set_places(&mut self, favorites: &[PathBuf], recent: &[PathBuf]) {
+    /// Show `favorites` (a folder and its label, if any) and `recent`
+    /// folders above the tree, each list under its heading (an empty list
+    /// is left out).
+    pub fn set_places(&mut self, favorites: &[(PathBuf, Option<String>)], recent: &[PathBuf]) {
         let mut rows = Vec::new();
+        let recent: Vec<(PathBuf, Option<String>)> =
+            recent.iter().map(|p| (p.clone(), None)).collect();
         let sections = [
             (
                 crate::i18n::t("★ 즐겨찾기 (F11)", "★ Favorites (F11)"),
                 favorites,
             ),
-            (crate::i18n::t("최근 방문 (F12)", "Recent (F12)"), recent),
+            (
+                crate::i18n::t("최근 방문 (F12)", "Recent (F12)"),
+                &recent[..],
+            ),
         ];
         let heading = |t: &str| Row {
             path: PathBuf::new(),
@@ -122,9 +128,12 @@ impl TreeView {
                 continue;
             }
             rows.push(heading(title));
-            rows.extend(list.iter().map(|p| Row {
+            rows.extend(list.iter().map(|(p, label)| Row {
                 path: p.clone(),
-                name: crate::ui::tilde_path(p),
+                name: match label {
+                    Some(l) => format!("{l}  {}", crate::ui::tilde_path(p)),
+                    None => crate::ui::tilde_path(p),
+                },
                 depth: 0,
                 kind: RowKind::Place,
                 lasts: Vec::new(),
@@ -442,6 +451,16 @@ pub fn row_text(row: &Row) -> String {
     format!("{}{mark}{}", prefix(row), row.name)
 }
 
+/// A place row in `w` columns: a plain path keeps its end (which tells
+/// places apart), a labeled one keeps its start (the label).
+fn place_text(row: &Row, w: usize) -> String {
+    if row.name == crate::ui::tilde_path(&row.path) {
+        crate::ui::tail_width(&row.name, w)
+    } else {
+        crate::ui::fit_width(&row.name, w).trim_end().to_string()
+    }
+}
+
 /// Full-screen tree with `hint` in the bottom border.
 pub fn render(
     frame: &mut ratatui::Frame,
@@ -491,9 +510,7 @@ pub fn render(
             };
             // a place keeps the end of its path, which tells them apart
             let text = match r.kind {
-                RowKind::Place => {
-                    format!("  {}", crate::ui::tail_width(&r.name, w.saturating_sub(2)))
-                }
+                RowKind::Place => format!("  {}", place_text(r, w.saturating_sub(2))),
                 _ => row_text(r),
             };
             Line::styled(crate::ui::fit_width(&text, w), style)
@@ -819,7 +836,7 @@ mod tests {
     fn favorites_and_recent_folders_come_first_and_can_be_picked() {
         let mut t = tree();
         t.set_places(
-            &[PathBuf::from("/home/me")],
+            &[(PathBuf::from("/home/me"), None)],
             &[PathBuf::from("/usr"), PathBuf::from("/home")],
         );
         let rows = t.rows();
@@ -885,7 +902,7 @@ mod tests {
         let mut t = tree();
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
             t.set_places(
-                &[PathBuf::from("/home/me")],
+                &[(PathBuf::from("/home/me"), None)],
                 &[PathBuf::from("/srv/projects/very-long-name/the-end")],
             )
         });
@@ -929,5 +946,26 @@ mod tests {
         ));
         t.end();
         assert_eq!(t.shown(), Path::new("/usr"));
+    }
+
+    #[test]
+    fn a_labeled_place_keeps_its_label_and_a_plain_one_its_path_end() {
+        let mut t = tree();
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            t.set_places(
+                &[
+                    (PathBuf::from("/srv/web"), Some("웹 \"서버\"".into())),
+                    (PathBuf::from("/srv/projects/very-long-name/the-end"), None),
+                ],
+                &[],
+            )
+        });
+        let rows = t.rows();
+        assert_eq!(rows[1].name, "웹 \"서버\"  /srv/web");
+        assert_eq!(rows[1].path, Path::new("/srv/web"));
+        let b = draw(&mut t, 20, 12);
+        let r = text_rows(&b);
+        assert_eq!(r[2], "│  웹 \"서버\"  /srv…│", "{r:?}");
+        assert_eq!(r[3], "│  …ng-name/the-end│", "{r:?}");
     }
 }
