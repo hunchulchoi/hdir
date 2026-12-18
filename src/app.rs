@@ -1496,7 +1496,10 @@ impl App {
                             let now = self.active_panel().sort;
                             let reverse = key == now.key && !now.reverse;
                             let a = self.active;
-                            self.panels[a].set_sort(crate::panel::Sort { key, reverse });
+                            let sort = crate::panel::Sort { key, reverse };
+                            self.panels[a].set_sort(sort);
+                            // its later listings are sorted on the loader
+                            self.loader.set_sort(a, sort);
                         }
                     }
                     MenuEvent::Cancelled => self.menu = None,
@@ -6433,7 +6436,8 @@ mod tests {
         assert_eq!(files(&app), ["f.txt", "mid.txt", "big.bin"]);
         // the other panel keeps its own order
         assert_eq!(app.panels[1].sort, Sort::default());
-        // and a new folder keeps the order
+        // and a new folder comes in that order (sorted on the loader)
+        fs::write(t.path().join("adir/a.big"), "x".repeat(50)).unwrap();
         cursor_to(&mut app, "adir");
         press(&mut app, KeyCode::Enter);
         settle(&mut app);
@@ -6444,6 +6448,7 @@ mod tests {
                 reverse: true
             }
         );
+        assert_eq!(files(&app), ["inner.txt", "a.big"], "smallest first");
     }
 
     #[test]

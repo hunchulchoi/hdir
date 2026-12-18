@@ -101,6 +101,8 @@ pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
                 };
                 (0, ext)
             }
+            // a folder's own size means nothing here: folders go by name
+            SortKey::Size if dirlike(e) => (0, String::new()),
             SortKey::Size => (u128::from(u64::MAX - e.size), String::new()),
             SortKey::Time => {
                 let t = e
@@ -242,9 +244,14 @@ impl Panel {
         self.selected.retain(|n| present.contains(n.as_os_str()));
     }
 
-    fn apply_listing(&mut self, (mut entries, skipped): (Vec<Entry>, usize)) {
-        // listings come by name already
-        if self.sort != Sort::default() {
+    fn apply_listing(&mut self, listing: (Vec<Entry>, usize)) {
+        self.apply_listing_sorted(listing, Sort::default());
+    }
+
+    /// Show `entries`, which are in `sorted` order (by name when read here;
+    /// a background load sorts on its worker).
+    fn apply_listing_sorted(&mut self, (mut entries, skipped): (Vec<Entry>, usize), sorted: Sort) {
+        if sorted != self.sort {
             sort_entries(&mut entries, self.sort);
         }
         self.entries = entries;
@@ -438,6 +445,7 @@ impl Panel {
         let Some(req) = self.loading.take() else {
             return false;
         };
+        let sorted = res.sorted;
         let listing = match res.result {
             Ok(l) => {
                 // another folder may be on another disk: no figure until its
@@ -462,7 +470,7 @@ impl Panel {
                 self.cursor = 0;
                 self.scroll = 0;
                 self.selected.clear();
-                self.apply_listing(listing);
+                self.apply_listing_sorted(listing, sorted);
                 if let Some(i) = req
                     .focus
                     .and_then(|n| self.entries.iter().position(|e| e.os_name == n))
@@ -474,7 +482,7 @@ impl Panel {
                 let keep = req
                     .focus
                     .or_else(|| self.current().map(|e| e.os_name.clone()));
-                self.apply_listing(listing);
+                self.apply_listing_sorted(listing, sorted);
                 let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
                 self.cursor = found.unwrap_or(self.cursor);
                 self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
@@ -1221,6 +1229,7 @@ mod tests {
             id: req.id,
             dir: req.dir.clone(),
             result: read_listing(&req.dir, show_hidden),
+            sorted: Sort::default(),
         }
     }
 
@@ -1449,7 +1458,9 @@ mod tests {
             vec![
                 e("..", EntryKind::Parent, 0, 0),
                 e("b.txt", EntryKind::File, 30, 1),
-                e("Zdir", EntryKind::Dir, 0, 5),
+                // a folder's own size means nothing to the user (APFS: grows
+                // with its entries): folders sort by name for size
+                e("Zdir", EntryKind::Dir, 4096, 5),
                 e("a.rs", EntryKind::File, 10, 3),
                 e("c", EntryKind::File, 20, 2),
                 e("adir", EntryKind::Dir, 0, 9),
