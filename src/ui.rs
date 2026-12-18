@@ -219,7 +219,7 @@ pub(crate) fn tail_width(s: &str, width: usize) -> String {
 }
 
 pub(crate) fn human_size(size: u64) -> String {
-    const UNITS: [&str; 3] = ["K", "M", "G"];
+    const UNITS: [&str; 4] = ["K", "M", "G", "T"];
     if size < 1024 {
         return format!("{size}B");
     }
@@ -958,10 +958,9 @@ pub fn kind_text(e: &Entry, theme: &Theme) -> &'static str {
     }
 }
 
-/// Status row: `16 File  5 Dir  19,973,961 Byte.` and, for a local panel,
-/// the free space; with a selection, its count and size instead.
+/// Status row: `16 File  5 Dir  19.0M` and, for a local panel, the free
+/// space (`188.7G(19%) free`); with a selection, its count and size instead.
 pub fn classic_status(panel: &Panel) -> String {
-    use crate::clock::group_digits;
     if panel.loading.is_some() {
         return crate::i18n::t("읽는 중…", "Loading…").to_string();
     }
@@ -970,25 +969,17 @@ pub fn classic_status(panel: &Panel) -> String {
         let dirs = real().filter(|e| is_dirlike(e)).count();
         let files: Vec<&Entry> = real().filter(|e| !is_dirlike(e)).collect();
         let bytes: u64 = files.iter().map(|e| e.size).sum();
-        format!(
-            "{} File  {dirs} Dir  {} Byte.",
-            files.len(),
-            group_digits(bytes)
-        )
+        format!("{} File  {dirs} Dir  {}", files.len(), human_size(bytes))
     } else {
         let sel: Vec<&Entry> = real()
             .filter(|e| panel.selected.contains(&e.os_name))
             .collect();
         let bytes: u64 = sel.iter().filter(|e| !is_dirlike(e)).map(|e| e.size).sum();
-        format!("{} Selected  {} Byte.", sel.len(), group_digits(bytes))
+        format!("{} Selected  {}", sel.len(), human_size(bytes))
     };
     if let (Location::Local, Some((free, total))) = (&panel.location, panel.space) {
         let pct = (free as u128 * 100).checked_div(total as u128).unwrap_or(0);
-        s.push_str(&format!(
-            "  {}({pct}%)byte free. ({})",
-            group_digits(free),
-            human_size(free)
-        ));
+        s.push_str(&format!("  {}({pct}%) free", human_size(free)));
     }
     s
 }
@@ -1329,6 +1320,7 @@ mod tests {
         assert_eq!(human_size(10), "10B");
         assert_eq!(human_size(1536), "1.5K");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0M");
+        assert_eq!(human_size(2_000_000_000_000), "1.8T");
     }
 
     fn render(a: &Panel, b: &Panel, active: usize, status: Option<&str>, w: u16, h: u16) -> Buffer {
@@ -1477,11 +1469,11 @@ mod tests {
         assert!(all.contains("[ UpDir ]"));
         assert!(row(&buf, 21).starts_with("──"));
         assert!(
-            row(&buf, 22).starts_with(" 2 File  1 Dir  10 Byte."),
+            row(&buf, 22).starts_with(" 2 File  1 Dir  10B  "),
             "{}",
             row(&buf, 22)
         );
-        assert!(row(&buf, 22).contains("byte free."), "{}", row(&buf, 22));
+        assert!(row(&buf, 22).contains(") free"), "{}", row(&buf, 22));
         assert!(row(&buf, 23).contains("F1=Help"), "{}", row(&buf, 23));
         assert!(row(&buf, 23).ends_with("F10=Quit"), "{}", row(&buf, 23));
     }
@@ -1584,12 +1576,12 @@ mod tests {
             &"─".repeat(60),
             "..                  [ UpDir ]▲..                  [ UpDir ]▲",
             "src                [ SubDir ] docs               [ SubDir ]",
-            "a              txt          5",
-            "b              bin      1,536",
+            "a              txt         5B",
+            "b              bin       1.5K",
             "",
             "                             ▼                             ▼",
             &"─".repeat(60),
-            " 1 Selected  1,536 Byte.",
+            " 1 Selected  1.5K",
             " Parent │                                  │F1=Help│F10=Quit",
         ]
         .map(|l| fit_width(l, 60));
@@ -1679,7 +1671,7 @@ mod tests {
     fn classic_rows_show_icons_inside_the_name_column() {
         let (pa, pb) = icon_panels();
         let buf = render_icons(Mode::Classic, true, &pa, &pb, 0, None, 80, 20);
-        let rows: Vec<String> = ["UpDir", "SubDir", "main", "1,536", "very", "pdf"]
+        let rows: Vec<String> = ["UpDir", "SubDir", "main", "1.5K", "very", "pdf"]
             .iter()
             .map(|n| (row_with(&buf, n), n))
             .map(|(y, _)| cells(&buf, y, 0, 24))
@@ -1689,10 +1681,10 @@ mod tests {
             [
                 "\u{e5fe} ..          [ UpDir ] ",
                 "\u{f07b} src        [ SubDir ] ",
-                "\u{e7a8} main   rs           5 ",
-                "\u{f410} a      zip      1,536 ",
-                "\u{e7a8} very_~ rs           1 ",
-                "\u{f1c1} 한글 ~ pdf          1 ",
+                "\u{e7a8} main   rs          5B ",
+                "\u{f410} a      zip       1.5K ",
+                "\u{e7a8} very_~ rs          1B ",
+                "\u{f1c1} 한글 ~ pdf         1B ",
             ]
         );
     }
@@ -1722,8 +1714,8 @@ mod tests {
             [
                 "..            [ UpDir ]                ▲",
                 "src          [ SubDir ]                 ",
-                "main     rs           5                 ",
-                "a        zip      1,536                 ",
+                "main     rs          5B                 ",
+                "a        zip       1.5K                 ",
             ]
         );
         for (mode, buf) in [(BOXED, &dev), (Mode::Classic, &classic)] {
@@ -2541,15 +2533,12 @@ mod tests {
                 ("b", EntryKind::File, 234),
             ],
         );
-        assert_eq!(classic_status(&p), "2 File  1 Dir  1,234 Byte.");
+        assert_eq!(classic_status(&p), "2 File  1 Dir  1.2K");
         p.space = Some((202_584_666_112, 1_066_235_084_800));
-        assert_eq!(
-            classic_status(&p),
-            "2 File  1 Dir  1,234 Byte.  202,584,666,112(19%)byte free. (188.7G)"
-        );
+        assert_eq!(classic_status(&p), "2 File  1 Dir  1.2K  188.7G(19%) free");
         p.selected.insert("a.zip".into());
         p.selected.insert("d".into());
-        assert!(classic_status(&p).starts_with("2 Selected  1,000 Byte."));
+        assert!(classic_status(&p).starts_with("2 Selected  1000B  "));
         p.location =
             crate::vfs::Location::Remote(std::sync::Arc::new(crate::session::RemoteSession::new(
                 "srv".into(),
@@ -2677,9 +2666,9 @@ mod tests {
             [
                 "..            [ UpDir ]                ▲",
                 "문서         [ SubDir ]                 ",
-                "이력서   HWP     45,056                 ",
-                "2026 여~ do~     28,734                 ",
-                "졸업앨범 zip  5,242,880                 ",
+                "이력서   HWP      44.0K                 ",
+                "2026 여~ do~      28.1K                 ",
+                "졸업앨범 zip       5.0M                 ",
             ]
         );
         // the extension column starts at the same cell on every file row

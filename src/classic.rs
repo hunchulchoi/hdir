@@ -6,10 +6,10 @@ use std::time::SystemTime;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::clock::{LocalTime, group_digits};
+use crate::clock::LocalTime;
 use crate::panel::{Entry, EntryKind};
 
-/// Width of the size column: fits `[ SubDir ]` and `99,999,999`.
+/// Width of the size column: fits `[ SubDir ]` and `1023.9K`.
 pub const SIZE_W: usize = 10;
 const DATE_W: usize = 8;
 const TIME_W: usize = 6;
@@ -120,8 +120,7 @@ pub fn split_name(e: &Entry) -> (&str, &str) {
     }
 }
 
-/// `[ UpDir ]`, `[ SubDir ]`, or the size with separators (a short unit
-/// form when that does not fit).
+/// `[ UpDir ]`, `[ SubDir ]`, or the size with a unit (`1.5K`, `95.4M`).
 pub fn size_text(e: &Entry) -> String {
     if e.kind == EntryKind::Parent {
         return "[ UpDir ]".to_string();
@@ -129,12 +128,7 @@ pub fn size_text(e: &Entry) -> String {
     if is_dirlike(e) {
         return "[ SubDir ]".to_string();
     }
-    let g = group_digits(e.size);
-    if g.len() <= SIZE_W {
-        g
-    } else {
-        crate::ui::human_size(e.size)
-    }
+    crate::ui::human_size(e.size)
 }
 
 /// One list row, exactly `width` cells. `local` turns the modification time
@@ -234,7 +228,7 @@ mod tests {
         );
         assert_eq!(
             row(&entry("ARJ.ZIP", EntryKind::File, 1_238_417), w, fixed),
-            "ARJ      ZIP  1,238,417 25-11-17 10:20p"
+            "ARJ      ZIP       1.2M 25-11-17 10:20p"
         );
         assert_eq!(
             row(&entry("..", EntryKind::Parent, 0), w, fixed),
@@ -242,7 +236,7 @@ mod tests {
         );
         assert_eq!(
             row(&entry("README", EntryKind::File, 83), w, fixed),
-            "README               83 25-11-17 10:20p"
+            "README              83B 25-11-17 10:20p"
         );
         for r in [
             row(&entry("GAMES", EntryKind::Dir, 0), w, fixed),
@@ -260,7 +254,7 @@ mod tests {
             w,
             fixed,
         );
-        assert_eq!(r, "2026 여~ do~     28,734 25-11-17 10:20p");
+        assert_eq!(r, "2026 여~ do~      28.1K 25-11-17 10:20p");
         assert_eq!(r.width(), w);
         // a wide character never straddles the cut
         assert_eq!(fit_tilde("가나다라", 6), "가나~ ");
@@ -277,15 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn huge_sizes_fall_back_to_units() {
-        assert_eq!(
-            size_text(&entry("a", EntryKind::File, 9_999_999_999)),
-            "9.3G"
-        );
-        assert_eq!(
-            size_text(&entry("a", EntryKind::File, 99_999_999)),
-            "99,999,999"
-        );
+    fn sizes_are_shown_with_units() {
+        let size = |n| size_text(&entry("a", EntryKind::File, n));
+        assert_eq!(size(9_999_999_999), "9.3G");
+        assert_eq!(size(99_999_999), "95.4M");
+        assert_eq!(size(1536), "1.5K");
+        assert_eq!(size(10), "10B");
     }
 
     #[test]

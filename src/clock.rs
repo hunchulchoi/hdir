@@ -121,19 +121,6 @@ pub fn local(ts: i64) -> Option<LocalTime> {
     })
 }
 
-/// `n` with thousands separators: `1,238,417`.
-pub fn group_digits(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,15 +156,6 @@ mod tests {
         use crate::i18n::{Lang, with_lang};
         assert_eq!(with_lang(Lang::Ko, || at(1, 1).weekday_name()), "금");
         assert_eq!(with_lang(Lang::En, || at(1, 1).weekday_name()), "Fri");
-    }
-
-    #[test]
-    fn digits_are_grouped_by_three() {
-        assert_eq!(group_digits(0), "0");
-        assert_eq!(group_digits(999), "999");
-        assert_eq!(group_digits(1000), "1,000");
-        assert_eq!(group_digits(1_238_417), "1,238,417");
-        assert_eq!(group_digits(202_584_666_112), "202,584,666,112");
     }
 
     #[test]
