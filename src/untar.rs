@@ -128,23 +128,37 @@ fn shown(parts: &[impl AsRef<[u8]>]) -> String {
         .join("/")
 }
 
+/// The names under which nothing is received: each as its parts, lowercased
+/// as Windows folds case.
+type LeftOut = std::collections::HashSet<Vec<Vec<u8>>>;
+
+fn fold(parts: &[impl AsRef<[u8]>]) -> Vec<Vec<u8>> {
+    parts
+        .iter()
+        .map(|p| p.as_ref().to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether the entry `name`, or a folder on its way, was left out.
+fn is_left_out(left_out: &LeftOut, name: &[&[u8]]) -> bool {
+    if left_out.is_empty() {
+        return false;
+    }
+    let mut at: Vec<Vec<u8>> = Vec::with_capacity(name.len());
+    name.iter().any(|p| {
+        at.push(p.to_ascii_lowercase());
+        left_out.contains(&at)
+    })
+}
+
 /// `all`, the name of an entry, is left out: it is told, and nothing under
 /// it is received.
-fn leave(skips: &mut Skips, left_out: &mut Vec<Vec<Vec<u8>>>, all: &[&[u8]], why: Why) {
+fn leave(skips: &mut Skips, left_out: &mut LeftOut, all: &[&[u8]], why: Why) {
     skips.items.push(Skipped {
         path: shown(all),
         why,
     });
-    left_out.push(all.iter().map(|p| p.to_vec()).collect());
-}
-
-/// Whether `name` is `root` or lies under it, case ignored as Windows does.
-fn under_root(name: &[&[u8]], root: &[Vec<u8>]) -> bool {
-    name.len() >= root.len()
-        && root
-            .iter()
-            .zip(name)
-            .all(|(r, n)| r.eq_ignore_ascii_case(n))
+    left_out.insert(fold(all));
 }
 
 /// What a symbolic link `raw` points to, as a relative Windows path (`\`
@@ -304,7 +318,7 @@ pub struct Skips {
 const LISTED: usize = 5;
 
 /// Start of what the stream's reader prints when it left entries out; the
-/// warning follows (see [`Skips::to_stdout`]).
+/// count of them and the warning follow (see [`Skips::to_stdout`]).
 const STDOUT_MARK: &str = "hdir:skipped\n";
 
 impl Skips {
@@ -371,19 +385,32 @@ impl Skips {
     }
 
     /// How a finished unpack tells its skips as a command's stdout (exit
-    /// code 0): [`STDOUT_MARK`] and the warning. Empty when nothing was
-    /// left out.
+    /// code 0): [`STDOUT_MARK`], [`Skips::count`] on a line of its own, then
+    /// the warning. Empty when nothing was left out.
     pub fn to_stdout(&self) -> Vec<u8> {
         self.warning()
-            .map(|w| format!("{STDOUT_MARK}{w}").into_bytes())
+            .map(|w| format!("{STDOUT_MARK}{}\n{w}", self.count()).into_bytes())
             .unwrap_or_default()
     }
 }
 
-/// The warning [`Skips::to_stdout`] wrote, if `stdout` holds one.
-pub fn skipped_in(stdout: &[u8]) -> Option<String> {
+/// What [`Skips::to_stdout`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// Entries left out, those inside left-out folders included: with the
+    /// entries that arrived, as many as the sender counted.
+    pub count: usize,
+    pub warning: String,
+}
+
+/// What [`Skips::to_stdout`] wrote, if `stdout` holds it.
+pub fn skipped_in(stdout: &[u8]) -> Option<Left> {
     let s = std::str::from_utf8(stdout).ok()?;
-    s.strip_prefix(STDOUT_MARK).map(str::to_string)
+    let (count, warning) = s.strip_prefix(STDOUT_MARK)?.split_once('\n')?;
+    Some(Left {
+        count: count.parse().ok()?,
+        warning: warning.to_string(),
+    })
 }
 
 /// Unpack the tar stream `src` into the folder `dst`, entry by entry: every
@@ -414,7 +441,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<Skips, 
     let mut dirs: Vec<(PathBuf, u64)> = Vec::new();
     // what is left out, and the names under which nothing is received
     let mut skips = Skips::default();
-    let mut left_out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut left_out = LeftOut::new();
     let mut written = 0usize;
     for e in entries {
         if cancel.load(Ordering::Relaxed) {
@@ -436,7 +463,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<Skips, 
             continue;
         }
         let all = parts(&raw);
-        if left_out.iter().any(|r| under_root(&all, r)) {
+        if is_left_out(&left_out, &all) {
             skips.inside += 1;
             continue;
         }
@@ -447,7 +474,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<Skips, 
                     path: shown(&root),
                     why: Why::Name,
                 });
-                left_out.push(root);
+                left_out.insert(fold(&root));
                 continue;
             }
             Named::Stage => continue,
@@ -486,7 +513,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<Skips, 
                         if links.iter().any(|(l, _)| under(&at, l)) {
                             return Err(refused(&at));
                         }
-                        if left_out.iter().any(|r| under_root(&parts(&to), r)) {
+                        if is_left_out(&left_out, &parts(&to)) {
                             leave(&mut skips, &mut left_out, &all, Why::HardLink);
                             continue;
                         }
@@ -1116,6 +1143,43 @@ mod tests {
         }
         assert!(!w.contains("d/p5"), "only a few listed: {w}");
         assert!(w.contains("7"), "and the rest: {w}");
-        assert_eq!(skipped_in(&many.to_stdout()), Some(w));
+        let left = skipped_in(&many.to_stdout()).unwrap();
+        assert_eq!((left.count, left.warning), (12, w));
+        // the count comes before the warning, whatever the warning holds
+        assert_eq!(skipped_in(b"hdir:skipped\n3\nline\nmore").unwrap().count, 3);
+        assert_eq!(skipped_in(b"hdir:skipped\nmany\nw"), None);
+    }
+
+    /// Left-out names are matched by whole parts, case ignored.
+    #[test]
+    fn a_left_out_folder_hides_what_is_under_it_by_whole_parts() {
+        let t = tempfile::tempdir().unwrap();
+        let a = archive(&[
+            (b"d/", T::Directory, b""),
+            (b"d/Bad:Dir/", T::Directory, b""),
+            (b"d/bad:dir/x", T::Regular, b"x"),
+            (b"d/BAD:DIR/sub/y", T::Regular, b"y"),
+            // a link left out, and a sibling that only starts with its name
+            (b"d/a", T::Symlink, b"/etc/hostname"),
+            (b"d/ab/", T::Directory, b""),
+            (b"d/ab/x", T::Regular, b"ab"),
+            (b"d/A/x", T::Regular, b"under a"),
+            (b"d/hl", T::Link, b"d/ab/x"),
+            (b"d/hl2", T::Link, b"d/BAD:DIR/sub/y"),
+        ]);
+        let skips = unpack(&a[..], t.path(), &AtomicBool::new(false)).unwrap();
+        let d = t.path().join("d");
+        assert_eq!(names(&d), ["ab", "hl"]);
+        assert_eq!(fs::read(d.join("ab").join("x")).unwrap(), b"ab");
+        let got = paths(&skips);
+        assert_eq!(
+            got,
+            [
+                ("d/Bad:Dir", Why::Name),
+                ("d/a", Why::LinkAbsolute),
+                ("d/hl2", Why::HardLink)
+            ]
+        );
+        assert_eq!(skips.inside, 3, "x, sub/y and A/x");
     }
 }

@@ -1190,7 +1190,9 @@ mod tests {
         let (_, b) = run_pipe_through_file(&cat("mixed.tar"), &into("m"), limit, &no);
         assert_eq!(b.code, Some(0), "{b:?}");
         assert!(b.stderr.is_empty(), "{b:?}");
-        let w = crate::untar::skipped_in(&b.stdout).expect("told in stdout");
+        let left = crate::untar::skipped_in(&b.stdout).expect("told in stdout");
+        let w = left.warning;
+        assert_eq!(left.count, 2);
         assert!(w.contains("a:b") && w.contains("what?.txt"), "{w}");
         assert_eq!(fs::read(t.path().join("m").join("good.txt")).unwrap(), b"x");
         let (_, b) = run_pipe_through_file(&cat("none.tar"), &into("n"), limit, &no);
