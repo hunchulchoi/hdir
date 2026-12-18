@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::loader::LoadResult;
@@ -178,6 +179,10 @@ pub struct LoadRequest {
     /// Entry to put the cursor on once loaded.
     pub focus: Option<OsString>,
     pub kind: LoadKind,
+    /// Where `dir` is read from when that is not where the panel is now
+    /// (into or out of an archive); taken over once the load lands, so a
+    /// failed load leaves the panel as it was.
+    pub location: Option<Location>,
 }
 
 #[derive(Debug, Clone)]
@@ -556,14 +561,62 @@ impl Panel {
         focus: Option<OsString>,
         kind: LoadKind,
     ) -> LoadRequest {
+        // a folder outside the archive file is read from the disk
+        let location = match &self.location {
+            Location::Archive(s) if !dir.starts_with(&s.path) => Some(Location::Local),
+            _ => None,
+        };
+        self.begin_change_dir_in(id, dir, focus, kind, location)
+    }
+
+    /// [`Panel::begin_change_dir`] reading `dir` from `location` (None: here).
+    fn begin_change_dir_in(
+        &mut self,
+        id: u64,
+        dir: PathBuf,
+        focus: Option<OsString>,
+        kind: LoadKind,
+        location: Option<Location>,
+    ) -> LoadRequest {
         let req = LoadRequest {
             id,
             dir,
             focus,
             kind,
+            location,
         };
         self.loading = Some(req.clone());
         req
+    }
+
+    /// Open the archive file `path` in this panel (the panel shows the
+    /// archive once the load lands).
+    pub fn begin_open_archive(
+        &mut self,
+        id: u64,
+        path: PathBuf,
+        kind: crate::archive::Kind,
+    ) -> LoadRequest {
+        let session = Arc::new(crate::archive_io::ArchiveSession::new(path.clone(), kind));
+        self.begin_change_dir_in(
+            id,
+            path,
+            None,
+            LoadKind::Enter,
+            Some(Location::Archive(session)),
+        )
+    }
+
+    /// The real folder this panel is in: the one holding the archive file
+    /// while inside an archive.
+    pub fn real_cwd(&self) -> PathBuf {
+        match &self.location {
+            Location::Archive(s) => s
+                .path
+                .parent()
+                .map_or_else(|| self.cwd.clone(), Path::to_path_buf),
+            _ => self.cwd.clone(),
+        }
     }
 
     /// Async counterpart of `go_parent`; None at the filesystem root.
@@ -651,6 +704,9 @@ impl Panel {
         };
         match req.kind {
             LoadKind::Enter | LoadKind::Parent => {
+                if let Some(location) = req.location {
+                    self.location = location;
+                }
                 self.cwd = req.dir;
                 self.cursor = 0;
                 self.scroll = 0;
@@ -1489,10 +1545,127 @@ mod tests {
             dir: p.cwd.join("adir"),
             focus: None,
             kind: LoadKind::Enter,
+            location: None,
         };
         let old = p.cwd.clone();
         assert!(!p.finish_load(load_of(&req, false)));
         assert_eq!(p.cwd, old);
+    }
+
+    // ---- archives (HDIR-152) ----
+
+    fn zip_in(dir: &Path, name: &str) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut w = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("d/in side.txt", o).unwrap();
+        w.write_all(b"x").unwrap();
+        w.start_file("top.txt", o).unwrap();
+        w.write_all(b"y").unwrap();
+        w.finish().unwrap();
+        path
+    }
+
+    /// Run `req` the way the loader does: from the panel's location, or the
+    /// one the request names.
+    fn archive_load_of(p: &Panel, req: &LoadRequest) -> crate::loader::LoadResult {
+        let loc = req.location.clone().unwrap_or_else(|| p.location.clone());
+        crate::loader::LoadResult {
+            id: req.id,
+            dir: req.dir.clone(),
+            result: loc.vfs().list(&req.dir, false),
+            sorted: Sort::default(),
+        }
+    }
+
+    #[test]
+    fn open_archive_switches_the_location_when_the_load_lands() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a b.zip");
+        let before = p.cwd.clone();
+        let req = p.begin_open_archive(3, z.clone(), crate::archive::Kind::Zip);
+        assert_eq!(req.dir, z);
+        assert!(matches!(req.location, Some(Location::Archive(_))));
+        assert_eq!(p.location, Location::Local, "not yet");
+        assert_eq!(p.cwd, before);
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert!(p.location.is_archive());
+        assert_eq!(p.cwd, z);
+        assert_eq!(names(&p), vec!["..", "d", "top.txt"]);
+        assert_eq!(p.real_cwd(), before);
+    }
+
+    #[test]
+    fn a_broken_archive_leaves_the_panel_where_it_was() {
+        let (_t, mut p) = tree();
+        let bad = p.cwd.join("bad.zip");
+        fs::write(&bad, "not a zip").unwrap();
+        let before = p.cwd.clone();
+        let req = p.begin_open_archive(1, bad, crate::archive::Kind::Zip);
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(p.location, Location::Local);
+        assert_eq!(p.cwd, before);
+        assert!(p.error.is_some());
+        assert!(names(&p).contains(&"adir"));
+    }
+
+    #[test]
+    fn folders_in_an_archive_enter_and_leave_like_folders() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let req = p.begin_open_archive(1, z.clone(), crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        p.cursor = 1; // d
+        let req = started(p.begin_enter(2));
+        assert_eq!(req.dir, z.join("d"));
+        assert!(req.location.is_none(), "still the same archive");
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(names(&p), vec!["..", "in side.txt"]);
+        let req = p.begin_parent(3).unwrap();
+        assert_eq!(req.dir, z);
+        assert!(req.location.is_none());
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert!(p.location.is_archive());
+        assert_eq!(p.current().unwrap().name, "d", "back on the folder");
+    }
+
+    #[test]
+    fn parent_at_the_top_of_an_archive_leaves_it_onto_the_archive_file() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let folder = p.cwd.clone();
+        let req = p.begin_open_archive(1, z, crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        p.cursor = 0; // ..
+        let req = started(p.begin_enter(2));
+        assert_eq!(req.dir, folder);
+        assert_eq!(req.focus, Some(OsString::from("a.zip")));
+        assert_eq!(req.location, Some(Location::Local));
+        assert!(p.location.is_archive(), "until the folder is read");
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(p.location, Location::Local);
+        assert_eq!(p.cwd, folder);
+        assert_eq!(p.current().unwrap().name, "a.zip");
+    }
+
+    #[test]
+    fn a_failed_leave_keeps_the_archive() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let req = p.begin_open_archive(1, z, crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        let req = p.begin_parent(2).unwrap();
+        let failed = crate::loader::LoadResult {
+            id: req.id,
+            dir: req.dir.clone(),
+            result: Err("gone".into()),
+            sorted: Sort::default(),
+        };
+        assert!(p.finish_load(failed));
+        assert!(p.location.is_archive());
+        assert_eq!(p.error.as_deref(), Some("gone"));
+        assert!(names(&p).contains(&"top.txt"));
     }
 
     #[test]

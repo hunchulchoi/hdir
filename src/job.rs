@@ -445,6 +445,52 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
     total
 }
 
+/// What to take out of an archive: `names` of folder `inner` (recursively)
+/// into `dest_dir`.
+#[derive(Debug, Clone)]
+pub struct ExtractSpec {
+    pub session: Arc<crate::archive_io::ArchiveSession>,
+    pub inner: Vec<String>,
+    pub names: Vec<String>,
+    pub dest_dir: PathBuf,
+    /// The panel folder the names were picked in (the archive's own path
+    /// plus the folders in it): finished ones are reported as paths there.
+    pub src_cwd: PathBuf,
+}
+
+fn run_extract(spec: &ExtractSpec, w: &mut Worker) -> OpReport {
+    let index = match spec.session.index() {
+        Ok(i) => i,
+        Err(e) => return OpReport::failed(e),
+    };
+    let plan = crate::archive::plan_extract(&index, &spec.inner, &spec.names, cfg!(windows));
+    let limits = crate::archive_io::Limits {
+        free_bytes: crate::platform::disk_space(&spec.dest_dir).map(|(free, _)| free),
+        ..crate::archive_io::Limits::default()
+    };
+    let _ = w.events.send(JobEvent::Started {
+        totals: fs_ops::Totals {
+            files: plan.files,
+            bytes: plan.bytes,
+        },
+    });
+    let mut report = crate::archive_io::extract(
+        &spec.session.path,
+        spec.session.kind,
+        &plan,
+        &spec.dest_dir,
+        w,
+        &limits,
+    );
+    report.done_sources = report
+        .done_sources
+        .iter()
+        .map(|p| spec.src_cwd.join(p))
+        .collect();
+    w.send_progress();
+    report
+}
+
 pub struct JobHandle {
     events: Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
@@ -483,6 +529,11 @@ impl JobHandle {
             w.send_progress();
             report
         })
+    }
+
+    /// Copy out of an archive ([`crate::archive_io::extract`]).
+    pub fn spawn_extract(spec: ExtractSpec) -> JobHandle {
+        Self::spawn_worker(false, None, move |w| run_extract(&spec, w))
     }
 
     fn spawn_worker(
@@ -619,6 +670,60 @@ impl ProgressView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_job_reports_totals_progress_and_finished_sources() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("a b.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("d/한글 1.txt", o).unwrap();
+        w.write_all(b"12345").unwrap();
+        w.start_file("top.txt", o).unwrap();
+        w.write_all(b"678").unwrap();
+        w.finish().unwrap();
+        let dest = t.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let session = Arc::new(crate::archive_io::ArchiveSession::new(
+            z.clone(),
+            crate::archive::Kind::Zip,
+        ));
+        let h = JobHandle::spawn_extract(ExtractSpec {
+            session,
+            inner: vec![],
+            names: vec!["d".into(), "top.txt".into()],
+            dest_dir: dest.clone(),
+            src_cwd: z.clone(),
+        });
+        let mut events = Vec::new();
+        let start = Instant::now();
+        loop {
+            events.extend(h.try_events());
+            if events
+                .iter()
+                .any(|e| matches!(e, JobEvent::Finished { .. }))
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "timeout");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let totals = events.iter().find_map(|e| match e {
+            JobEvent::Started { totals } => Some(*totals),
+            _ => None,
+        });
+        assert_eq!(totals, Some(fs_ops::Totals { files: 2, bytes: 8 }));
+        let Some(JobEvent::Finished { report }) = events.pop() else {
+            panic!("no finish");
+        };
+        assert_eq!(report.outcome, OpOutcome::Done);
+        assert_eq!(report.copied, 2);
+        let mut done = report.done_sources.clone();
+        done.sort();
+        assert_eq!(done, vec![z.join("d"), z.join("top.txt")]);
+        assert_eq!(std::fs::read(dest.join("d/한글 1.txt")).unwrap(), b"12345");
+    }
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};

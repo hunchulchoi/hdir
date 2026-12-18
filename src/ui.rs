@@ -255,7 +255,7 @@ fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
 
 fn title_for(panel: &Panel, width: usize) -> String {
     let mut s = match &panel.location {
-        Location::Local => tilde(&panel.cwd),
+        Location::Local | Location::Archive(_) => tilde(&panel.cwd),
         Location::Remote(sess) => {
             let mut t = format!("{}:{}", sess.name, panel.cwd.to_string_lossy());
             if !sess.is_alive() {
@@ -2282,6 +2282,7 @@ mod tests {
             dir: "/tmp/a".into(),
             focus: None,
             kind: crate::panel::LoadKind::Enter,
+            location: None,
         });
         let pb = fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]);
         let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
@@ -2301,6 +2302,50 @@ mod tests {
         assert!(buf[(1, 1)].modifier.contains(Modifier::BOLD));
         assert!(!buf[(31, 1)].modifier.contains(Modifier::BOLD));
         assert!(!got[1].chars().skip(30).any(|c| c == '읽'));
+    }
+
+    // ---- HDIR-152: an archive panel ----
+
+    #[test]
+    fn archive_panel_snapshot_60x12() {
+        let archive = std::path::PathBuf::from("/tmp/a/x 한글.zip");
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("docs", EntryKind::Dir, 0),
+                ("it's.txt", EntryKind::File, 1234),
+                (
+                    "link",
+                    EntryKind::Symlink {
+                        target_is_dir: false,
+                    },
+                    0,
+                ),
+            ],
+        );
+        pa.cwd = archive.join("inner dir");
+        pa.location = crate::vfs::Location::Archive(std::sync::Arc::new(
+            crate::archive_io::ArchiveSession::new(archive, crate::archive::Kind::Zip),
+        ));
+        let pb = fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]);
+        let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
+        let got: Vec<String> = (0..12).map(|y| row(&buf, y)).collect();
+        let sep = std::path::MAIN_SEPARATOR;
+        // wide glyphs leave blank continuation cells in the buffer, so the
+        // title is looked at without its spaces
+        let title: String = got[1].chars().filter(|c| !c.is_whitespace()).collect();
+        let want = format!("x한글.zip{sep}innerdir");
+        assert!(title.contains(&want), "{title}");
+        assert!(got[3].starts_with(".."), "{}", got[3]);
+        assert!(got[4].starts_with("docs"), "{}", got[4]);
+        assert!(got[5].starts_with("it's"), "{}", got[5]);
+        assert!(got[6].starts_with("link"), "{}", got[6]);
+        // no disk space line: it is not a disk
+        assert!(
+            !got[10].contains("free") && !got[10].contains("여유"),
+            "{}",
+            got[10]
+        );
     }
 
     // ---- HDIR-62: trash view ----

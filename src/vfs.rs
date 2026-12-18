@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::archive_io::{ArchiveSession, ArchiveVfs};
 use crate::loader::Listing;
 use crate::session::{RemoteSession, SshVfs};
 
@@ -43,7 +44,24 @@ pub enum Location {
     #[default]
     Local,
     Remote(Arc<RemoteSession>),
+    /// Inside an archive file (read-only). The panel's `cwd` is the archive
+    /// file's path followed by the folders in it, so `..` at the top of the
+    /// archive is the folder that holds the file.
+    Archive(Arc<ArchiveSession>),
 }
+
+impl PartialEq for Location {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Location::Local, Location::Local) => true,
+            (Location::Remote(a), Location::Remote(b)) => Arc::ptr_eq(a, b),
+            (Location::Archive(a), Location::Archive(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Location {}
 
 impl Location {
     pub fn vfs(&self) -> Arc<dyn Vfs> {
@@ -52,6 +70,20 @@ impl Location {
             Location::Remote(s) => Arc::new(SshVfs {
                 session: Arc::clone(s),
             }),
+            Location::Archive(s) => Arc::new(ArchiveVfs {
+                session: Arc::clone(s),
+            }),
+        }
+    }
+
+    pub fn is_archive(&self) -> bool {
+        matches!(self, Location::Archive(_))
+    }
+
+    pub fn archive(&self) -> Option<&Arc<ArchiveSession>> {
+        match self {
+            Location::Archive(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -62,7 +94,7 @@ impl Location {
     pub fn session(&self) -> Option<&Arc<RemoteSession>> {
         match self {
             Location::Remote(s) => Some(s),
-            Location::Local => None,
+            Location::Local | Location::Archive(_) => None,
         }
     }
 }
