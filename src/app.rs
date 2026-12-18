@@ -18,7 +18,9 @@ use crate::dialog::{self, Dialog, DialogResult};
 use crate::editor::{self, EditResult, EditorRunner};
 use crate::fs_ops::{self};
 use crate::fs_ops::{OpOutcome, OpReport};
-use crate::job::{ConflictAnswer, JobEvent, JobHandle, JobKind, JobSpec, ProgressView};
+use crate::job::{
+    ConflictAnswer, ExtractSpec, JobEvent, JobHandle, JobKind, JobSpec, ProgressView,
+};
 use crate::keymap::{Action, Context};
 use crate::launcher::{self, SharedLauncher};
 use crate::loader::Loader;
@@ -94,6 +96,8 @@ pub enum PendingAction {
     },
     /// Answer to a worker's overwrite question.
     Conflict,
+    /// The extraction job asks "it is big, go on?".
+    ExtractLarge,
     TrashPurge {
         panel: usize,
         entries: Vec<TrashEntry>,
@@ -356,6 +360,8 @@ struct ProbeReq {
     cwd: PathBuf,
     /// The host the file lives on (`None`: local).
     session: Option<Arc<RemoteSession>>,
+    /// Said again once the probe's own outcome has set the status.
+    note: Option<String>,
 }
 
 /// Computes one preview off the UI thread; tests may swap in a gated fake.
@@ -575,6 +581,84 @@ fn current_uid() -> u32 {
     0
 }
 
+/// Why an action is not done inside (or into) an archive panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveBlock {
+    /// It would change the archive.
+    ReadOnly,
+    /// It needs a real folder.
+    Unsupported,
+}
+
+/// Whether `action` may run when the active panel is in an archive (`here`)
+/// or the other one is (`other`). Anything not listed here is fine.
+fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock> {
+    use Action::*;
+    if here {
+        return match action {
+            Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
+            | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
+            CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree => {
+                Some(ArchiveBlock::Unsupported)
+            }
+            Copy if other => Some(ArchiveBlock::ReadOnly),
+            _ => None,
+        };
+    }
+    if other {
+        return match action {
+            Copy | Move => Some(ArchiveBlock::ReadOnly),
+            CompareDirs | CompareFiles => Some(ArchiveBlock::Unsupported),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn archive_read_only() -> String {
+    crate::i18n::t(
+        "압축 파일 안에서는 읽기만 가능",
+        "Read-only inside an archive",
+    )
+    .into()
+}
+
+fn archive_unsupported() -> String {
+    crate::i18n::t(
+        "압축 파일 안에서는 지원하지 않음",
+        "Not supported inside an archive",
+    )
+    .into()
+}
+
+/// The start of archive entry `name` of folder `inner`, taken out to a temp
+/// copy and read by `loader` (blocking: run it on a worker).
+fn archive_entry_preview(
+    sess: &crate::archive_io::ArchiveSession,
+    inner: &[String],
+    name: &str,
+    loader: &ViewerLoader,
+) -> Preview {
+    let run = || -> Result<Preview, String> {
+        let index = sess.index()?;
+        let ordinal = index
+            .node(inner, name)
+            .and_then(|n| n.ordinal)
+            .ok_or_else(|| {
+                crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
+            })?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = tmp
+            .path()
+            .join(crate::archive::view_name(name, cfg!(windows)));
+        // one byte more than the viewer shows: it marks the cut
+        let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
+        crate::archive_io::extract_head(&sess.path, sess.kind, ordinal, max, &file)?;
+        Ok(loader(&file))
+    };
+    run().unwrap_or_else(Preview::Error)
+}
+
 fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let expanded = if input == "~" {
@@ -704,6 +788,12 @@ pub struct App {
     viewer_load: Option<ViewerLoad>,
     /// The session the open viewer's file lives on (`None`: a local file).
     viewer_session: Option<Arc<RemoteSession>>,
+    /// The viewer shows a file inside an archive: no editing.
+    viewer_readonly: bool,
+    /// The size an extraction job asked about while another dialog was open.
+    pending_large: Option<u64>,
+    /// An extraction of at least this many bytes asks first.
+    pub archive_ask_bytes: u64,
     /// The F9 popup menu (or theme picker).
     pub menu: Option<OpenMenu>,
     /// Starts association programs; tests inject a fake.
@@ -891,6 +981,9 @@ impl App {
             viewer_loader: Arc::new(|p| preview::preview_path_with(p, preview::Limits::VIEWER)),
             viewer_load: None,
             viewer_session: None,
+            viewer_readonly: false,
+            pending_large: None,
+            archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
             launcher: launcher::system_launcher(),
             text_probe: Arc::new(probe_text),
@@ -1140,7 +1233,7 @@ impl App {
     fn track_history(&mut self) {
         for i in 0..2 {
             let p = &self.panels[i];
-            if p.location.is_remote() || p.loading.is_some() {
+            if p.location.is_remote() || p.location.is_archive() || p.loading.is_some() {
                 continue;
             }
             if self.seen[i].as_ref() != Some(&p.cwd) {
@@ -2250,15 +2343,15 @@ impl App {
                     MENU_KEYS => self.open_key_settings(),
                     MENU_RELOAD => self.reload_config(),
                     MENU_WARNINGS => self.open_warnings(),
-                    MENU_OPEN_WITH => self.open_with_menu(),
-                    MENU_FAVORITES => self.open_favorites(0),
-                    MENU_HISTORY => self.open_history(),
-                    MENU_TREE => self.open_tree(),
+                    MENU_OPEN_WITH => self.panel_action(Action::OpenWith),
+                    MENU_FAVORITES => self.panel_action(Action::Favorites),
+                    MENU_HISTORY => self.panel_action(Action::History),
+                    MENU_TREE => self.panel_action(Action::Tree),
                     MENU_SORT => self.open_sort(),
-                    MENU_FIND => self.open_find_files(),
-                    MENU_RENAME => self.open_multi_rename(),
-                    MENU_COMPARE => self.open_compare(),
-                    MENU_DIRCMP => self.open_dircmp(),
+                    MENU_FIND => self.panel_action(Action::FindFiles),
+                    MENU_RENAME => self.panel_action(Action::MultiRename),
+                    MENU_COMPARE => self.panel_action(Action::CompareFiles),
+                    MENU_DIRCMP => self.panel_action(Action::CompareDirs),
                     _ => {}
                 }
             }
@@ -2433,6 +2526,10 @@ impl App {
         if self.active_panel().location.is_remote() {
             // The shell cannot cd to a remote path: use the last local dir.
             return self.local_cwds[self.active].as_deref();
+        }
+        if let Location::Archive(a) = &self.active_panel().location {
+            // the shell cannot cd into an archive: the folder that holds it
+            return a.path.parent();
         }
         Some(self.active_panel().cwd.as_path())
     }
@@ -2904,7 +3001,7 @@ impl App {
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
         if !self.panels[idx].location.is_remote() {
-            self.local_cwds[idx] = Some(self.panels[idx].cwd.clone());
+            self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
         self.trash_views[idx] = None;
         self.prev_dirs[idx] = None;
@@ -2951,6 +3048,18 @@ impl App {
     fn switch_local(&mut self, idx: usize) {
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
+        if self.panels[idx].location.is_archive() {
+            // "Local" leaves an archive too: to the folder that holds it
+            let p = &self.panels[idx];
+            let dir = p.real_cwd();
+            let name = p
+                .location
+                .archive()
+                .and_then(|a| a.path.file_name())
+                .map(OsString::from);
+            self.go_local_dir_focus(idx, dir, name);
+            return;
+        }
         if !self.panels[idx].location.is_remote() {
             self.status = Some(crate::i18n::t("이미 로컬 패널", "Already a local panel").into());
             return;
@@ -3045,6 +3154,17 @@ impl App {
     /// Run a panel-context action.
     fn panel_action(&mut self, action: Action) {
         let page = self.page_height.max(1);
+        if let Some(block) = archive_block(
+            action,
+            self.active_panel().location.is_archive(),
+            self.other_panel().location.is_archive(),
+        ) {
+            self.status = Some(match block {
+                ArchiveBlock::ReadOnly => archive_read_only(),
+                ArchiveBlock::Unsupported => archive_unsupported(),
+            });
+            return;
+        }
         let remote_here = self.active_panel().location.is_remote();
         if action == Action::TrashView && remote_here {
             self.status = Some(crate::i18n::t("원격: 휴지통 없음", "Remote: no trash").into());
@@ -3292,6 +3412,9 @@ impl App {
             return None;
         }
         let panel = self.active_panel();
+        if panel.location.is_archive() {
+            return None;
+        }
         if panel.loading.is_some() {
             // Navigating: keep what we had instead of flickering.
             return self.preview.wanted.clone();
@@ -3596,6 +3719,10 @@ impl App {
 
     /// F3: view the current file (directories and `..` do nothing).
     fn open_viewer(&mut self) {
+        if self.active_panel().location.is_archive() {
+            self.view_archive_entry();
+            return;
+        }
         if let Some(path) = self.current_file() {
             match self.active_panel().location.session().cloned() {
                 Some(session) => self.view_remote(session, path),
@@ -3616,9 +3743,42 @@ impl App {
         (!is_dir).then(|| panel.cwd.join(&e.os_name))
     }
 
+    /// F3 / Enter on a file inside an archive: a worker takes the start of
+    /// the entry out to a temp file, reads it like any file, and removes it.
+    fn view_archive_entry(&mut self) {
+        let panel = self.active_panel();
+        let (Some(e), Some(sess)) = (panel.current(), panel.location.archive().cloned()) else {
+            return;
+        };
+        match e.kind {
+            EntryKind::Parent | EntryKind::Dir => return,
+            EntryKind::Symlink { .. } => {
+                self.status =
+                    Some(crate::i18n::t("링크는 열지 않음", "Links are not opened").into());
+                return;
+            }
+            EntryKind::File => {}
+        }
+        let Some(inner) = crate::archive::inner_of(&panel.cwd, &sess.path) else {
+            return;
+        };
+        let (name, shown) = (e.name.clone(), panel.cwd.join(&e.os_name));
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_readonly = true;
+        self.viewer = Some(Viewer::loading(shown));
+        let (tx, rx) = mpsc::channel();
+        let loader = Arc::clone(&self.viewer_loader);
+        std::thread::spawn(move || {
+            let _ = tx.send(archive_entry_preview(&sess, &inner, &name, &loader));
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
+    }
+
     fn view_path(&mut self, path: PathBuf) {
         self.status = None;
         self.viewer_session = None;
+        self.viewer_readonly = false;
         self.viewer = Some(Viewer::loading(path.clone()));
         self.start_viewer_load(path);
     }
@@ -3626,6 +3786,7 @@ impl App {
     /// F3 on a remote file: read its head over ssh.
     fn view_remote(&mut self, session: Arc<RemoteSession>, path: PathBuf) {
         self.status = None;
+        self.viewer_readonly = false;
         self.viewer_session = Some(session);
         self.viewer = Some(Viewer::loading(path.clone()));
         self.start_viewer_load(path);
@@ -3649,6 +3810,7 @@ impl App {
 
     fn close_viewer(&mut self) {
         self.viewer = None;
+        self.viewer_readonly = false;
         self.viewer_session = None;
         self.viewer_load = None; // abandon: the worker's send just fails
     }
@@ -3682,8 +3844,30 @@ impl App {
         let Some(name) = path.file_name() else {
             return;
         };
+        if self.active_panel().location.is_archive() {
+            self.view_archive_entry();
+            return;
+        }
         let session = self.active_panel().location.session().cloned();
-        if let Some(rule) = self.settings.assoc.find(name).cloned() {
+        let rule = self.settings.assoc.find(name).cloned();
+        let mut note = None;
+        // an archive opens as a folder, unless the user made a rule for it
+        if rule.is_none()
+            && let Some(kind) = crate::archive::kind_of(&name.to_string_lossy())
+        {
+            if session.is_none() {
+                self.open_archive(path, kind);
+                return;
+            }
+            let said: String = crate::i18n::t(
+                "원격 압축 파일 탐색은 아직 지원하지 않음 (로컬만)",
+                "Browsing archives is local-only for now",
+            )
+            .into();
+            self.status = Some(said.clone());
+            note = Some(said);
+        }
+        if let Some(rule) = rule {
             match session {
                 Some(s) => self.start_remote_fetch(s, path, FetchPurpose::Rule(rule)),
                 None => {
@@ -3699,6 +3883,7 @@ impl App {
             active: self.active,
             cwd: self.active_panel().cwd.clone(),
             session,
+            note,
         };
         if self.probe.is_some() {
             // One probe at a time: the newest request replaces any waiting one.
@@ -3706,6 +3891,15 @@ impl App {
         } else {
             self.start_probe(req);
         }
+    }
+
+    /// Open the archive file `path` in the active panel as a folder.
+    fn open_archive(&mut self, path: PathBuf, kind: crate::archive::Kind) {
+        self.invalidate_probe();
+        self.status = None;
+        let id = self.next_id();
+        let req = self.active_panel_mut().begin_open_archive(id, path, kind);
+        self.dispatch(self.active, req);
     }
 
     /// Drop every pending text probe's result (a newer action took over).
@@ -3774,6 +3968,7 @@ impl App {
             changed = true;
             let path = load.req.path;
             let session = load.req.session;
+            let note = load.req.note;
             match result {
                 Ok(is_text) => match (assoc::default_action(is_text), session) {
                     (DefaultAction::View, None) => self.view_path(path),
@@ -3790,6 +3985,12 @@ impl App {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.status = Some(crate::tr!("오류: {name}: {e}", "Error: {name}: {e}"));
                 }
+            }
+            if let Some(note) = note {
+                self.status = Some(match self.status.take() {
+                    Some(s) => format!("{note} · {s}"),
+                    None => note,
+                });
             }
         }
         if let Some(next) = self.probe_next.take()
@@ -4017,6 +4218,7 @@ impl App {
             return;
         };
         match action {
+            Action::Edit if self.viewer_readonly => self.status = Some(archive_read_only()),
             Action::Edit if self.viewer_session.is_some() => {
                 let path = v.path.clone();
                 if let Some(session) = self.viewer_session.clone() {
@@ -4044,6 +4246,16 @@ impl App {
         }
         let names = self.selected_or_current();
         if names.is_empty() {
+            return;
+        }
+        if self.active_panel().location.is_archive() && self.other_panel().location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "압축 파일에서 원격 패널로는 복사할 수 없음",
+                    "Cannot copy from an archive to a remote panel",
+                )
+                .into(),
+            );
             return;
         }
         let dead = [self.active_panel(), self.other_panel()]
@@ -4095,6 +4307,10 @@ impl App {
                 Some(crate::i18n::t("오류: 대상 폴더 없음", "Error: target folder missing").into());
             return;
         }
+        if let Location::Archive(sess) = self.active_panel().location.clone() {
+            self.start_extract(sess, &sources, input);
+            return;
+        }
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
         let handle = if src_loc.is_remote() || dst_loc.is_remote() {
@@ -4102,11 +4318,11 @@ impl App {
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
             let dest_dir = match dst_loc {
-                Location::Local => resolve_dest(input, other),
+                Location::Local | Location::Archive(_) => resolve_dest(input, other),
                 Location::Remote(_) => other.join(input),
             };
             let side = |l: Location| match l {
-                Location::Local => transfer::Side::Local,
+                Location::Local | Location::Archive(_) => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
             JobHandle::spawn_transfer(transfer::TransferSpec {
@@ -4138,6 +4354,70 @@ impl App {
         });
     }
 
+    /// F5 in an archive panel: take `sources` (names in the panel's folder)
+    /// out into the folder `input` on a worker.
+    fn start_extract(
+        &mut self,
+        session: Arc<crate::archive_io::ArchiveSession>,
+        sources: &[PathBuf],
+        input: &str,
+    ) {
+        let (cwd, other) = (self.active_panel().cwd.clone(), self.other_panel());
+        if !matches!(other.location, Location::Local) {
+            self.status = Some(archive_unsupported());
+            return;
+        }
+        let dest_dir = resolve_dest(input, &other.cwd);
+        let Some(inner) = crate::archive::inner_of(&cwd, &session.path) else {
+            return;
+        };
+        let names = sources
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        let spec = ExtractSpec {
+            session,
+            inner,
+            names,
+            dest_dir,
+            src_cwd: cwd,
+            ask_bytes: self.archive_ask_bytes,
+        };
+        // the worker plans it, and asks when it is big, before writing
+        self.begin_extract(spec);
+    }
+
+    fn large_dialog(bytes: u64) -> (Dialog, PendingAction) {
+        (
+            Dialog::confirm(
+                crate::i18n::t("큰 압축 풀기", "Large extraction"),
+                vec![crate::tr!(
+                    "풀면 {} 가 됩니다. 계속할까요?",
+                    "This takes {} when extracted. Go on?",
+                    ui::human_size(bytes)
+                )],
+            ),
+            PendingAction::ExtractLarge,
+        )
+    }
+
+    fn begin_extract(&mut self, spec: ExtractSpec) {
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let src_cwd = spec.src_cwd.clone();
+        self.job = Some(RunningJob {
+            handle: JobHandle::spawn_extract(spec),
+            view: ProgressView::new(JobKind::Copy),
+            kind: JobKind::Copy,
+            cancelling: false,
+            src_panel: self.active,
+            src_cwd,
+        });
+    }
+
     fn next_id(&mut self) -> u64 {
         self.next_load_id += 1;
         self.next_load_id
@@ -4146,11 +4426,14 @@ impl App {
     /// Hand a panel's pending load request to the background loader.
     fn dispatch(&mut self, idx: usize, req: LoadRequest) {
         let hidden = self.panels[idx].show_hidden;
-        // Local panels use the loader's default reader; remote ones list over ssh.
-        let vfs = self.panels[idx]
+        // Local panels use the loader's default reader; remote ones list over
+        // ssh, archives from their entry list. A request may read from
+        // another place than the panel is in now (into or out of an archive).
+        let from = req
             .location
-            .is_remote()
-            .then(|| self.panels[idx].location.vfs());
+            .clone()
+            .unwrap_or_else(|| self.panels[idx].location.clone());
+        let vfs = (!matches!(from, Location::Local)).then(|| from.vfs());
         self.loader.request_vfs(idx, req.id, req.dir, hidden, vfs);
     }
 
@@ -4174,11 +4457,14 @@ impl App {
                 continue; // superseded
             };
             let kind = self.panels[idx].loading.as_ref().map(|r| r.kind);
-            let before = self.panels[idx].cwd.clone();
+            // `cd -` needs a real folder, not a path inside an archive
+            let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
                 changed = true;
-                if self.panels[idx].cwd != before {
-                    self.prev_dirs[idx] = Some(before);
+                // only a change of real folder counts: going into an archive,
+                // around in it and out again is not a trip somewhere else
+                if self.panels[idx].real_cwd() != before_real {
+                    self.prev_dirs[idx] = Some(before_real);
                 }
                 self.preview_refresh();
                 if idx == self.active
@@ -4186,6 +4472,12 @@ impl App {
                     && let Some(err) = self.panels[idx].error.clone()
                 {
                     self.status = Some(err);
+                }
+                if idx == self.active
+                    && kind == Some(LoadKind::Enter)
+                    && let Some(note) = self.panels[idx].location.archive().and_then(|a| a.notice())
+                {
+                    self.status = Some(note);
                 }
                 if idx == self.active
                     && self.panels[idx]
@@ -4665,6 +4957,13 @@ impl App {
                         self.dialog = Some((conflict_dialog(dest), PendingAction::Conflict));
                     }
                 }
+                JobEvent::Large { bytes } => {
+                    if self.dialog.is_some() {
+                        self.pending_large = Some(*bytes);
+                    } else {
+                        self.dialog = Some(Self::large_dialog(*bytes));
+                    }
+                }
                 JobEvent::Finished { report } => finished = Some(report.clone()),
                 _ => {}
             }
@@ -4685,6 +4984,7 @@ impl App {
             return;
         };
         self.pending_conflict = None;
+        self.pending_large = None;
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
@@ -4705,7 +5005,10 @@ impl App {
         self.clear_selection(job.src_panel, &job.src_cwd, &processed);
         let status = job_summary(job.kind, &report);
         // A conflict dialog may still be open for a job that just ended.
-        if matches!(self.dialog, Some((_, PendingAction::Conflict))) {
+        if matches!(
+            self.dialog,
+            Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
+        ) {
             self.dialog = None;
         }
         self.reload_both();
@@ -4721,6 +5024,10 @@ impl App {
             && self.job.is_some()
         {
             self.dialog = Some((conflict_dialog(&dest), PendingAction::Conflict));
+        } else if let Some(bytes) = self.pending_large.take()
+            && self.job.is_some()
+        {
+            self.dialog = Some(Self::large_dialog(bytes));
         }
     }
 
@@ -5196,6 +5503,15 @@ impl App {
             ) => self.start_dircmp_copy(left, right, batches),
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
+            }
+            (PendingAction::ExtractLarge, result) => {
+                if let Some(job) = &self.job {
+                    job.handle.answer(if result == DialogResult::Confirmed {
+                        ConflictAnswer::Overwrite
+                    } else {
+                        ConflictAnswer::Cancel
+                    });
+                }
             }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
@@ -15055,5 +15371,603 @@ mod tests {
             app.undo();
             assert_eq!(app.status.as_deref(), Some("Nothing to undo"));
         });
+    }
+
+    // ---- HDIR-152: browsing archives ----
+
+    mod archive_app {
+        use super::*;
+        use std::io::Write;
+
+        const READ_ONLY: &str = "압축 파일 안에서는 읽기만 가능";
+
+        pub(super) fn make_zip(path: &Path) {
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("readme.txt", o).unwrap();
+            w.write_all("hello 안녕".as_bytes()).unwrap();
+            w.start_file("docs/guide.md", o).unwrap();
+            w.write_all(b"# guide").unwrap();
+            w.start_file("docs/sub dir/it's.txt", o).unwrap();
+            w.write_all(b"quote").unwrap();
+            w.start_file("docs/.dot", o).unwrap();
+            w.write_all(b"hidden").unwrap();
+            w.add_directory("docs/empty/", o).unwrap();
+            w.finish().unwrap();
+        }
+
+        /// Left: a folder with `a.zip`; right: an empty folder.
+        fn env() -> (TempDir, App) {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            let dst = tmp.path().join("dst");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("plain.txt"), "p").unwrap();
+            make_zip(&src.join("a.zip"));
+            let app = App::new(src, dst);
+            (tmp, app)
+        }
+
+        fn open_zip(app: &mut App) {
+            cursor_to(app, "a.zip");
+            press(app, KeyCode::Enter);
+            settle(app);
+        }
+
+        fn names(app: &App) -> Vec<String> {
+            app.active_panel()
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        }
+
+        fn enter_folder(app: &mut App, name: &str) {
+            cursor_to(app, name);
+            press(app, KeyCode::Enter);
+            settle(app);
+        }
+
+        #[test]
+        fn enter_opens_the_archive_and_the_title_shows_the_inner_path() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            assert_eq!(app.panels[0].cwd, src.join("a.zip"));
+            assert_eq!(names(&app), vec!["..", "docs", "readme.txt"]);
+            enter_folder(&mut app, "docs");
+            assert_eq!(app.panels[0].cwd, src.join("a.zip").join("docs"));
+            assert_eq!(names(&app), vec!["..", "empty", "sub dir", "guide.md"]);
+            let rows = draw_app(&mut app, 100, 12);
+            let want = format!("a.zip{}docs", std::path::MAIN_SEPARATOR);
+            assert!(rows.iter().any(|r| r.contains(&want)), "{rows:?}");
+            // the other panel is untouched
+            assert!(!app.panels[1].location.is_archive());
+        }
+
+        #[test]
+        fn dotted_names_follow_the_hidden_toggle() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            assert!(!names(&app).contains(&".dot".to_string()));
+            app.panel_action(Action::ToggleHidden);
+            settle(&mut app);
+            assert!(names(&app).contains(&".dot".to_string()));
+            assert!(app.panels[0].location.is_archive());
+        }
+
+        #[test]
+        fn leaving_lands_on_the_archive_file() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            enter_folder(&mut app, "sub dir");
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            assert_eq!(name_at(&app, 0), "sub dir", "back on the folder it left");
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            assert_eq!(name_at(&app, 0), "docs");
+            assert!(app.panels[0].location.is_archive());
+            assert_eq!(app.panels[0].cwd, src.join("a.zip"), "the root");
+            // `..` on the top row leaves the archive
+            cursor_to(&mut app, "..");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, src);
+            assert_eq!(name_at(&app, 0), "a.zip");
+        }
+
+        #[test]
+        fn backspace_at_the_top_leaves_too() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, src);
+            assert_eq!(name_at(&app, 0), "a.zip");
+        }
+
+        #[test]
+        fn tar_gz_opens_too() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            let f = fs::File::create(src.join("b.tar.gz")).unwrap();
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+                f,
+                flate2::Compression::default(),
+            ));
+            let mut h = tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "x/y z.txt", &b"hi"[..]).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+            app.panels[0].reload();
+            cursor_to(&mut app, "b.tar.gz");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            enter_folder(&mut app, "x");
+            assert_eq!(names(&app), vec!["..", "y z.txt"]);
+        }
+
+        #[test]
+        fn a_broken_archive_stays_a_file_with_an_error() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            fs::write(src.join("bad.zip"), "nope").unwrap();
+            app.panels[0].reload();
+            cursor_to(&mut app, "bad.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, src);
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn a_rule_for_the_extension_beats_browsing() {
+            let (_t, mut app) = env();
+            app.settings.assoc = crate::assoc::AssocTable::from_rules(vec![AssocRule {
+                ext: Some(vec!["zip".into()]),
+                glob: None,
+                cmd: "true {}".into(),
+                wait: false,
+                background: false,
+                name: None,
+            }])
+            .0;
+            cursor_to(&mut app, "a.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert!(app.has_pending_run(), "the rule ran, not the browser");
+        }
+
+        #[test]
+        fn f3_and_enter_view_an_entry_from_a_temp_copy() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            open_view(&mut app, "readme.txt");
+            settle_view(&mut app);
+            let v = app.viewer.as_ref().unwrap();
+            assert_eq!(v.path.file_name().unwrap(), "readme.txt");
+            assert_eq!(text_of(v), "hello 안녕");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_none());
+            // the archive is still what the panel shows
+            assert!(app.panels[0].location.is_archive());
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::Enter);
+            settle_view(&mut app);
+            assert_eq!(text_of(app.viewer.as_ref().unwrap()), "hello 안녕");
+        }
+
+        #[test]
+        fn viewing_an_encrypted_entry_says_it_is_not_supported() {
+            let (t, mut app) = env();
+            let p = app.panels[0].cwd.join("a.zip");
+            let mut b = fs::read(&p).unwrap();
+            for i in 0..b.len().saturating_sub(10) {
+                if b[i..i + 4] == [0x50, 0x4b, 0x03, 0x04] {
+                    b[i + 6] |= 1;
+                } else if b[i..i + 4] == [0x50, 0x4b, 0x01, 0x02] {
+                    b[i + 8] |= 1;
+                }
+            }
+            fs::write(&p, b).unwrap();
+            let _ = t;
+            open_zip(&mut app);
+            open_view(&mut app, "readme.txt");
+            settle_view(&mut app);
+            let c = format!("{:?}", app.viewer.as_ref().unwrap().content);
+            assert!(c.contains("암호화된 항목은 지원하지 않음"), "{c}");
+        }
+
+        fn pick(app: &mut App, names: &[&str]) {
+            for n in names {
+                cursor_to(app, n);
+                press(app, KeyCode::Char(' '));
+            }
+        }
+
+        #[test]
+        fn f5_extracts_files_and_folders_to_the_other_panel() {
+            let (_t, mut app) = env();
+            let dst = app.panels[1].cwd.clone();
+            open_zip(&mut app);
+            pick(&mut app, &["docs", "readme.txt"]);
+            press(&mut app, KeyCode::F(5));
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Input { value, .. } => assert_eq!(Path::new(value), dst),
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(
+                fs::read_to_string(dst.join("readme.txt")).unwrap(),
+                "hello 안녕"
+            );
+            assert_eq!(
+                fs::read_to_string(dst.join("docs/sub dir/it's.txt")).unwrap(),
+                "quote"
+            );
+            assert!(dst.join("docs/empty").is_dir());
+            assert!(
+                app.status.as_deref().unwrap().contains("복사 완료: 2개"),
+                "{:?}",
+                app.status
+            );
+            assert!(
+                app.panels[0].selected.is_empty(),
+                "done ones are unselected"
+            );
+            assert!(app.panels[0].location.is_archive());
+            settle(&mut app);
+            assert!(app.panels[1].entries.iter().any(|e| e.name == "readme.txt"));
+        }
+
+        #[test]
+        fn f5_extracts_from_a_folder_inside_and_to_a_typed_path() {
+            let (t, mut app) = env();
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            cursor_to(&mut app, "sub dir");
+            press(&mut app, KeyCode::F(5));
+            let other = t.path().join("typed 한글");
+            fs::create_dir(&other).unwrap();
+            let initial = match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Input { value, .. } => value.chars().count(),
+                d => panic!("{d:?}"),
+            };
+            for _ in 0..initial {
+                press(&mut app, KeyCode::Backspace);
+            }
+            for c in other.to_string_lossy().chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            let got = fs::read_to_string(other.join("sub dir/it's.txt"));
+            assert_eq!(got.ok().as_deref(), Some("quote"), "{:?}", app.status);
+        }
+
+        #[test]
+        fn an_existing_file_asks_before_it_is_replaced() {
+            let (_t, mut app) = env();
+            let dst = app.panels[1].cwd.clone();
+            fs::write(dst.join("readme.txt"), "OLD").unwrap();
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            press(&mut app, KeyCode::Char('s'));
+            wait_job(&mut app);
+            assert_eq!(fs::read_to_string(dst.join("readme.txt")).unwrap(), "OLD");
+            // and the same again, replacing it this time
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert_eq!(
+                fs::read_to_string(dst.join("readme.txt")).unwrap(),
+                "hello 안녕"
+            );
+        }
+
+        #[test]
+        fn everything_that_changes_files_is_refused() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            let before = names(&app);
+            for key in [KeyCode::F(6), KeyCode::F(7), KeyCode::F(8), KeyCode::F(4)] {
+                app.status = None;
+                press(&mut app, key);
+                assert_eq!(app.status.as_deref(), Some(READ_ONLY), "{key:?}");
+                assert!(app.dialog.is_none(), "{key:?}");
+            }
+            for action in [
+                Action::Move,
+                Action::Mkdir,
+                Action::Rename,
+                Action::Delete,
+                Action::Edit,
+                Action::MultiRename,
+                Action::CompareDirs,
+                Action::CompareFiles,
+                Action::FindFiles,
+                Action::Undo,
+                Action::TrashView,
+            ] {
+                app.status = None;
+                app.panel_action(action);
+                assert_eq!(app.status.as_deref(), Some(READ_ONLY), "{action:?}");
+                assert!(app.dialog.is_none() && app.rename.is_none(), "{action:?}");
+                assert!(app.search.is_none() && app.compare.is_none() && app.dircmp.is_none());
+            }
+            assert_eq!(names(&app), before);
+            assert!(app.job.is_none() && app.task.is_none());
+        }
+
+        #[test]
+        fn what_needs_a_real_folder_says_it_is_not_supported() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            for action in [Action::CommandLine, Action::OpenWith, Action::Tree] {
+                app.status = None;
+                app.panel_action(action);
+                assert_eq!(
+                    app.status.as_deref(),
+                    Some("압축 파일 안에서는 지원하지 않음"),
+                    "{action:?}"
+                );
+                assert!(app.cmdline.is_none() && app.menu.is_none() && app.tree.is_none());
+            }
+        }
+
+        #[test]
+        fn nothing_can_be_copied_or_moved_into_an_archive() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            press(&mut app, KeyCode::Tab);
+            // the other (right) panel has no files, so give it one
+            let dst = app.panels[1].cwd.clone();
+            fs::write(dst.join("x.txt"), "x").unwrap();
+            app.panels[1].reload();
+            press(&mut app, KeyCode::Tab);
+            // now the archive is on the right: swap the roles
+            app.panels.swap(0, 1);
+            app.active = 0;
+            assert!(!app.panels[0].location.is_archive());
+            assert!(app.panels[1].location.is_archive());
+            cursor_to(&mut app, "x.txt");
+            for key in [KeyCode::F(5), KeyCode::F(6)] {
+                app.status = None;
+                press(&mut app, key);
+                assert_eq!(app.status.as_deref(), Some(READ_ONLY), "{key:?}");
+                assert!(app.dialog.is_none());
+            }
+            assert!(fs::read_to_string(dst.join("x.txt")).is_ok());
+        }
+
+        #[test]
+        fn an_archive_in_a_remote_panel_keeps_the_old_way_with_a_note() {
+            let (_t, mut app) = env();
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv");
+            app.activate_file(PathBuf::from("/srv/a.zip"));
+            // the old flow goes on (a text probe), the note stays on screen
+            let start = Instant::now();
+            while app.probe.is_some() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "probe timeout");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.tick();
+            assert!(app.panels[0].location.is_remote());
+            assert!(app.panels[0].loading.is_none(), "no archive load");
+            let s = app.status.clone().unwrap();
+            assert!(s.contains("원격") && s.contains("로컬"), "{s}");
+        }
+
+        #[test]
+        fn a_big_extraction_asks_first() {
+            let (_t, mut app) = env();
+            app.archive_ask_bytes = 5;
+            let dst = app.panels[1].cwd.clone();
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt"); // 12 bytes
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app); // the worker planned it and asks
+            assert!(
+                matches!(app.dialog, Some((Dialog::Confirm { .. }, _))),
+                "{:?}",
+                app.dialog
+            );
+            press(&mut app, KeyCode::Esc);
+            wait_job(&mut app);
+            assert!(app.dialog.is_none());
+            assert!(!dst.join("readme.txt").exists());
+            // again, and agree
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(
+                fs::read_to_string(dst.join("readme.txt")).unwrap(),
+                "hello 안녕"
+            );
+            // a small one just runs
+            app.archive_ask_bytes = 1000;
+            fs::remove_file(dst.join("readme.txt")).unwrap();
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(dst.join("readme.txt").exists());
+        }
+
+        #[test]
+        fn a_finished_job_takes_its_big_question_away() {
+            let (_t, mut app) = env();
+            app.archive_ask_bytes = 5;
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+            app.job.as_ref().unwrap().handle.cancel();
+            wait_job(&mut app);
+            assert!(app.dialog.is_none(), "{:?}", app.dialog);
+        }
+
+        #[test]
+        fn the_viewer_of_an_archive_entry_cannot_edit_it() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            open_view(&mut app, "readme.txt");
+            settle_view(&mut app);
+            app.status = None;
+            press(&mut app, KeyCode::F(4));
+            assert_eq!(app.status.as_deref(), Some(READ_ONLY));
+            assert!(app.pending_edit.is_none());
+            assert!(app.viewer.is_some());
+        }
+
+        #[test]
+        fn going_in_and_out_of_an_archive_leaves_cd_dash_alone() {
+            let (_t, mut app) = env();
+            app.prev_dirs[0] = Some(PathBuf::from("/before"));
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            press(&mut app, KeyCode::Backspace);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.prev_dirs[0].as_deref(), Some(Path::new("/before")));
+        }
+
+        #[test]
+        fn the_location_menus_local_leaves_an_archive() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            app.active = 1;
+            app.switch_local(0);
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, src);
+            assert_eq!(app.panels[0].current().unwrap().name, "a.zip");
+        }
+
+        #[test]
+        fn cd_dash_never_goes_back_into_an_archive_path() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            let a = app.panels[0].cwd.clone();
+            app.go_to_place(app.panels[1].cwd.clone());
+            settle(&mut app);
+            assert_ne!(app.prev_dirs[0].as_deref(), Some(a.as_path()));
+            assert_eq!(app.prev_dirs[0].as_deref(), Some(src.as_path()));
+        }
+
+        #[test]
+        fn the_shell_follows_the_folder_that_holds_the_archive() {
+            let (_t, mut app) = env();
+            let src = app.panels[0].cwd.clone();
+            open_zip(&mut app);
+            enter_folder(&mut app, "docs");
+            app.quit(true);
+            assert_eq!(app.exit_cwd(), Some(src.as_path()));
+        }
+
+        #[test]
+        fn the_block_table() {
+            use Action::*;
+            let b = archive_block;
+            assert_eq!(b(Copy, false, false), None);
+            assert_eq!(b(Move, false, false), None);
+            assert_eq!(b(Copy, true, false), None, "copy out is the point");
+            assert_eq!(b(Move, true, false), Some(ArchiveBlock::ReadOnly));
+            assert_eq!(b(Copy, false, true), Some(ArchiveBlock::ReadOnly));
+            assert_eq!(b(Copy, true, true), Some(ArchiveBlock::ReadOnly));
+            assert_eq!(b(Move, false, true), Some(ArchiveBlock::ReadOnly));
+            assert_eq!(b(CompareDirs, false, true), Some(ArchiveBlock::Unsupported));
+            assert_eq!(b(CommandLine, true, false), Some(ArchiveBlock::Unsupported));
+            for ok in [
+                View,
+                Enter,
+                Parent,
+                Sort,
+                Filter,
+                ToggleSelect,
+                SwitchPanel,
+                Quit,
+            ] {
+                assert_eq!(b(ok, true, false), None, "{ok:?}");
+            }
+        }
+
+        #[test]
+        fn copying_out_to_a_remote_panel_is_refused() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[1].location = Location::Remote(sess);
+            app.panels[1].cwd = PathBuf::from("/srv");
+            cursor_to(&mut app, "readme.txt");
+            press(&mut app, KeyCode::F(5));
+            assert!(app.dialog.is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("원격"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn leaving_an_archive_by_a_typed_path_reads_the_disk() {
+            let (_t, mut app) = env();
+            let dst = app.panels[1].cwd.clone();
+            open_zip(&mut app);
+            app.go_to_place(dst.clone());
+            settle(&mut app);
+            assert_eq!(app.panels[0].location, Location::Local);
+            assert_eq!(app.panels[0].cwd, dst);
+        }
+
+        #[test]
+        fn the_panel_draws_the_archive_listing() {
+            let (_t, mut app) = env();
+            open_zip(&mut app);
+            let rows = draw_app(&mut app, 100, 12).join("\n");
+            assert!(rows.contains("docs"), "{rows}");
+            assert!(rows.contains("readme"), "{rows}");
+            assert!(rows.contains("12B"), "{rows}");
+        }
     }
 }

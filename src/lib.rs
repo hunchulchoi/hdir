@@ -1,6 +1,8 @@
 //! hdir: Mdir-style dual-panel TUI file manager.
 
 pub mod app;
+pub mod archive;
+pub mod archive_io;
 pub mod assoc;
 pub mod classic;
 pub mod cli;
