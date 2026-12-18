@@ -899,10 +899,38 @@ pub fn first_closed_off(
             let Ok(rd) = std::fs::read_dir(&full) else {
                 continue;
             };
-            todo.extend(rd.flatten().map(|e| rel.join(e.file_name())));
+            // a folder with very many entries: asked again while listing
+            for (i, e) in rd.flatten().enumerate() {
+                if i % 1024 == 1023 && !go_on(&full) {
+                    return None;
+                }
+                todo.push(rel.join(e.file_name()));
+            }
         }
     }
     None
+}
+
+/// Says yes at most once per `gap`, for progress that need not be shown
+/// more often.
+pub struct Every {
+    gap: std::time::Duration,
+    last: Option<std::time::Instant>,
+}
+
+impl Every {
+    pub fn new(gap: std::time::Duration) -> Self {
+        Self { gap, last: None }
+    }
+
+    /// Whether it is time at `now` (the first time always is).
+    pub fn due(&mut self, now: std::time::Instant) -> bool {
+        let due = self.last.is_none_or(|l| now.duration_since(l) >= self.gap);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
 }
 
 /// Windows: a junction or other reparse point, not looked into.
@@ -2872,15 +2900,16 @@ fn item(
     let closed = match (&sent, route) {
         (Ok(_), Route::Up(_)) if cfg!(windows) => {
             // shown as progress, a few times a second: a big folder takes a while
-            let mut shown = std::time::Instant::now();
+            let mut every = Every::new(std::time::Duration::from_millis(100));
             let mut go_on = |p: &Path| {
-                if shown.elapsed() >= std::time::Duration::from_millis(100) {
+                if every.due(std::time::Instant::now()) {
                     ctl.on_progress(0, p);
-                    shown = std::time::Instant::now();
                 }
                 !ctl.is_cancelled()
             };
-            first_closed_off(&spec.src_dir, name, &closed_here, &mut go_on)
+            let found = first_closed_off(&spec.src_dir, name, &closed_here, &mut go_on);
+            ctl.on_progress(0, &spec.src_dir.join(name));
+            found
         }
         _ => None,
     };
@@ -5532,6 +5561,30 @@ mod tests {
         });
         assert_eq!((r, seen.len()), (None, 3), "{seen:?}");
         assert_eq!(seen[0], Path::new("top"));
+        // a big folder is asked about again while it is listed
+        let big = t.path().join("big");
+        fs::create_dir(&big).unwrap();
+        for i in 0..1100 {
+            fs::write(big.join(i.to_string()), "").unwrap();
+        }
+        let mut asked = 0;
+        let r = first_closed_off(t.path(), "big".as_ref(), &|_| false, &mut |_| {
+            asked += 1;
+            asked < 2
+        });
+        assert_eq!((r, asked), (None, 2), "stopped inside the listing");
+    }
+
+    #[test]
+    fn progress_is_shown_at_most_once_per_gap() {
+        use std::time::{Duration, Instant};
+        let mut e = Every::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        assert!(e.due(t0), "the first time");
+        assert!(!e.due(t0 + Duration::from_millis(50)));
+        assert!(e.due(t0 + Duration::from_millis(100)));
+        assert!(!e.due(t0 + Duration::from_millis(150)));
+        assert!(e.due(t0 + Duration::from_millis(250)));
         let w = closed_off_warning(Path::new("top/b"));
         assert!(w.contains("top/b"), "{w}");
     }
