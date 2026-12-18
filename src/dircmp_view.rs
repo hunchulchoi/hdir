@@ -5,13 +5,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::dircmp::{self, Category, Plan, Row};
-use crate::dircmp_fs::{self, Options, Outcome};
+use crate::dircmp_fs::{self, Options, Outcome, Progress};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Running,
     /// Stopped by the user; there are no rows.
@@ -20,6 +20,8 @@ pub enum State {
     Done {
         skipped: usize,
     },
+    /// Nothing could be compared; why.
+    Failed(String),
 }
 
 pub struct DirCmpView {
@@ -36,7 +38,7 @@ pub struct DirCmpView {
     /// Rows drawn last time (for the page keys).
     pub body_h: usize,
     cancel: Arc<AtomicBool>,
-    seen: Arc<AtomicUsize>,
+    progress: Arc<Progress>,
     rx: Receiver<Option<Outcome>>,
 }
 
@@ -51,9 +53,9 @@ impl DirCmpView {
     /// Start the compare on a worker thread.
     pub fn spawn(left: PathBuf, right: PathBuf, opts: Options) -> DirCmpView {
         let cancel = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
-        let (flag, count) = (Arc::clone(&cancel), Arc::clone(&seen));
+        let (flag, count) = (Arc::clone(&cancel), Arc::clone(&progress));
         let (l, r) = (left.clone(), right.clone());
         let started = std::thread::Builder::new()
             .name("hdir-dircmp".into())
@@ -76,7 +78,7 @@ impl DirCmpView {
             state,
             body_h: 0,
             cancel,
-            seen,
+            progress,
             rx,
         }
     }
@@ -95,7 +97,7 @@ impl DirCmpView {
             state: State::Done { skipped: 0 },
             body_h: 0,
             cancel: Arc::new(AtomicBool::new(false)),
-            seen: Arc::new(AtomicUsize::new(0)),
+            progress: Arc::new(Progress::default()),
             rx,
         }
     }
@@ -106,7 +108,7 @@ impl DirCmpView {
     }
 
     pub fn running(&self) -> bool {
-        self.state == State::Running
+        matches!(self.state, State::Running)
     }
 
     /// Compare again with the (changed) options: the old worker stops and the
@@ -126,8 +128,11 @@ impl DirCmpView {
         match self.rx.try_recv() {
             Ok(Some(out)) => {
                 self.rows = out.rows;
-                self.state = State::Done {
-                    skipped: out.skipped,
+                self.state = match out.error {
+                    Some(msg) => State::Failed(msg),
+                    None => State::Done {
+                        skipped: out.skipped,
+                    },
                 };
                 true
             }
@@ -218,22 +223,49 @@ impl DirCmpView {
         }
     }
 
+    /// Counts of every row; the copy totals are of the rows shown.
     pub fn summary(&self) -> dircmp::Summary {
-        dircmp::summarize(&self.rows)
+        dircmp::summarize_where(&self.rows, |r| self.show[r.state.category().index()])
     }
 
-    /// The copies the plan asks for.
+    /// The copies the plan asks for: the rows that show only, so a hidden
+    /// group is never copied behind the user's back.
     pub fn batches(&self) -> Vec<dircmp::Batch> {
-        dircmp::plan_copies(&self.rows)
+        dircmp::plan_copies(
+            self.rows
+                .iter()
+                .filter(|r| self.show[r.state.category().index()]),
+        )
+    }
+
+    /// Rows with a copy planned that a filter hides (and Apply leaves out).
+    pub fn hidden_planned(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.plan != Plan::Skip && !self.show[r.state.category().index()])
+            .count()
     }
 
     /// "Comparing… 12 entries" / "5 rows · 2 not read" ...
     pub fn status(&self) -> String {
         match self.state {
             State::Running => {
-                let n = self.seen.load(Ordering::Relaxed);
+                let total = self.progress.content_total.load(Ordering::Relaxed);
+                if total > 0 {
+                    let done = self
+                        .progress
+                        .content_done
+                        .load(Ordering::Relaxed)
+                        .min(total);
+                    return crate::tr!(
+                        "내용 비교 {done}/{total}",
+                        "Comparing content {done}/{total}"
+                    );
+                }
+                let n = self.progress.seen.load(Ordering::Relaxed);
                 crate::tr!("비교 중… {n}개 훑음", "Comparing… {n} entries seen")
             }
+            State::Failed(ref msg) => crate::search_view::clean(msg),
             State::Cancelled => crate::tr!("비교 중단됨", "Compare stopped"),
             State::Done { skipped } => {
                 let n = self.rows.len();
@@ -288,7 +320,8 @@ fn symbol(row: &Row) -> &'static str {
         (Plan::ToLeft, _) => "←",
         (Plan::Skip, dircmp::State::Same) => "=",
         (Plan::Skip, dircmp::State::Differs) => "≠",
-        (Plan::Skip, dircmp::State::TypeMismatch) => "!",
+        (Plan::Skip, dircmp::State::TypeMismatch | dircmp::State::Ambiguous) => "!",
+        (Plan::Skip, dircmp::State::Unknown) => "?",
         // a copy the user skipped
         (Plan::Skip, _) => "·",
     }
@@ -433,9 +466,13 @@ pub fn render_with(
             Line::styled(fit_width(&format!("{l}{sym}{r}"), w), style)
         } else {
             let sym_style = match (row.plan, row.state) {
-                (Plan::Skip, dircmp::State::Differs | dircmp::State::TypeMismatch) => {
-                    base.fg(theme.error)
-                }
+                (
+                    Plan::Skip,
+                    dircmp::State::Differs
+                    | dircmp::State::TypeMismatch
+                    | dircmp::State::Unknown
+                    | dircmp::State::Ambiguous,
+                ) => base.fg(theme.error),
                 (Plan::Skip, _) => base.fg(theme.hidden),
                 _ => base.fg(theme.exec),
             };
@@ -752,5 +789,63 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (10, 3), (30, 6), (200, 3)] {
             let _ = draw(&mut v, w, h);
         }
+    }
+
+    #[test]
+    fn only_the_rows_that_show_are_planned_and_totalled() {
+        let mut v = sample();
+        assert_eq!(v.batches().iter().map(|b| b.names.len()).sum::<usize>(), 3);
+        assert_eq!(v.hidden_planned(), 0);
+        v.toggle_category(Category::OnlyRight); // o goes to the left: hidden
+        let names: Vec<_> = v.batches().iter().flat_map(|b| b.names.clone()).collect();
+        assert_eq!(names, [std::ffi::OsString::from("a"), "n".into()]);
+        assert_eq!(v.hidden_planned(), 1);
+        assert_eq!(v.summary().to_left.items, 0, "the totals are of what shows");
+        assert_eq!(v.summary().counts[Category::OnlyRight.index()], 1);
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_compared_is_a_failed_state_with_its_message() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let t = tempfile::tempdir().unwrap();
+        let mut v = DirCmpView::spawn(t.path().into(), t.path().into(), Options::default());
+        let start = std::time::Instant::now();
+        while v.running() {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            v.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let State::Failed(msg) = &v.state else {
+            panic!("{:?}", v.state)
+        };
+        assert!(!msg.is_empty());
+        assert!(v.rows.is_empty());
+        // the worker words it in its own language: just see it is shown
+        assert_eq!(&v.status(), msg);
+        let msg = msg.clone();
+        let lines = draw(&mut v, 120, 12);
+        assert!(lines.join("\n").contains(&msg), "{lines:?}");
+    }
+
+    #[test]
+    fn the_content_pass_shows_how_far_it_is() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = sample();
+        v.state = State::Running;
+        v.progress.content_total.store(8, Ordering::Relaxed);
+        v.progress.content_done.store(3, Ordering::Relaxed);
+        assert!(v.status().contains("3/8"), "{}", v.status());
+    }
+
+    #[test]
+    fn unknown_and_ambiguous_rows_show_a_question_mark_and_a_bang() {
+        let (l, r) = ([file("u", 1, 0), file("z", 1, 0)], [file("z", 1, 0)]);
+        let mut rs = rows(&l, &r);
+        rs[0].state = St::Unknown;
+        rs[0].plan = Plan::Skip;
+        rs[1].state = St::Ambiguous;
+        let mut v = DirCmpView::with_rows("/l".into(), "/r".into(), rs);
+        let text = draw(&mut v, 100, 12).join("\n");
+        assert!(text.contains('?') && text.contains('!'), "{text}");
     }
 }

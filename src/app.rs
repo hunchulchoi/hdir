@@ -436,8 +436,6 @@ pub struct RunningJob {
     pub handle: JobHandle,
     pub view: ProgressView,
     pub kind: JobKind,
-    pub sources: Vec<PathBuf>,
-    pub dest_dir: PathBuf,
     /// Esc was pressed; keep the "취소 중…" status until the worker finishes.
     pub cancelling: bool,
     /// Panel the job was started from, and its directory at that time.
@@ -1650,6 +1648,20 @@ impl App {
                 ui::human_size(sum.to_left.bytes)
             ));
         }
+        let hidden = view.hidden_planned();
+        if hidden > 0 {
+            lines.push(crate::tr!(
+                "숨긴 그룹의 {hidden}개는 복사하지 않음",
+                "{hidden} in hidden groups are not copied"
+            ));
+        }
+        lines.push(
+            crate::i18n::t(
+                "크기는 숨김·마운트된 폴더 안의 내용만큼 늘 수 있음",
+                "Sizes may grow by hidden or mounted content inside folders",
+            )
+            .to_string(),
+        );
         lines.push(String::new());
         lines.push(
             crate::i18n::t(
@@ -1700,25 +1712,39 @@ impl App {
                     (&right, &left)
                 };
                 let src_dir = at(from, &b.src_parent);
+                let dest_dir = at(to, &b.dest_parent);
+                let checks = b
+                    .seen
+                    .iter()
+                    .zip(&b.names)
+                    .map(|((src, dst), name)| crate::job::Check {
+                        src: crate::job::Seen::of(src),
+                        // where the copy lands: on the file it replaces, as
+                        // that side spells it, else under the source's name
+                        dst: dst
+                            .as_ref()
+                            .map_or_else(|| dest_dir.join(name), |d| to.join(&d.rel)),
+                        dst_seen: dst.as_ref().map(crate::job::Seen::of),
+                    })
+                    .collect();
                 crate::job::CopyBatch {
                     sources: b.names.iter().map(|n| src_dir.join(n)).collect(),
-                    dest_dir: at(to, &b.dest_parent),
+                    dest_dir,
+                    checks,
                 }
             })
             .collect();
-        let sources: Vec<PathBuf> = jobs.iter().flat_map(|j| j.sources.clone()).collect();
-        let dest_dir = jobs.first().map(|j| j.dest_dir.clone()).unwrap_or_default();
         self.dircmp = None;
         self.status = None;
         self.job = Some(RunningJob {
             handle: JobHandle::spawn_batches(jobs),
             view: ProgressView::new(JobKind::Copy),
             kind: JobKind::Copy,
-            sources,
-            dest_dir,
             cancelling: false,
+            // the user's selection is not this job's to clear: no folder
+            // is "the source folder", so nothing matches
             src_panel: 0,
-            src_cwd: left,
+            src_cwd: PathBuf::new(),
         });
     }
 
@@ -4070,7 +4096,7 @@ impl App {
         }
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
-        let (handle, dest_dir) = if src_loc.is_remote() || dst_loc.is_remote() {
+        let handle = if src_loc.is_remote() || dst_loc.is_remote() {
             // With a remote side the destination is on the other panel's
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
@@ -4082,7 +4108,7 @@ impl App {
                 Location::Local => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
-            let handle = JobHandle::spawn_transfer(transfer::TransferSpec {
+            JobHandle::spawn_transfer(transfer::TransferSpec {
                 kind,
                 src: side(src_loc),
                 src_dir: self.active_panel().cwd.clone(),
@@ -4091,25 +4117,20 @@ impl App {
                     .filter_map(|p| p.file_name().map(OsString::from))
                     .collect(),
                 dst: side(dst_loc),
-                dest_dir: dest_dir.clone(),
+                dest_dir,
                 trash: Arc::clone(&self.trash),
-            });
-            (handle, dest_dir)
+            })
         } else {
-            let dest_dir = resolve_dest(input, &self.active_panel().cwd);
-            let handle = JobHandle::spawn(JobSpec {
+            JobHandle::spawn(JobSpec {
                 kind,
-                sources: sources.clone(),
-                dest_dir: dest_dir.clone(),
-            });
-            (handle, dest_dir)
+                sources,
+                dest_dir: resolve_dest(input, &self.active_panel().cwd),
+            })
         };
         self.job = Some(RunningJob {
             handle,
             view: ProgressView::new(kind),
             kind,
-            sources,
-            dest_dir,
             cancelling: false,
             src_panel: self.active,
             src_cwd: self.active_panel().cwd.clone(),
@@ -5418,8 +5439,18 @@ fn job_summary(kind: JobKind, report: &OpReport) -> String {
             s
         }
         OpOutcome::Cancelled => crate::tr!("취소됨 (처리 {n}개)", "Cancelled ({n} done)"),
+        OpOutcome::Failed(msg) if msg.is_empty() => {
+            crate::tr!("오류 (처리 {n}개)", "Error ({n} done)")
+        }
         OpOutcome::Failed(msg) => crate::tr!("오류: {msg} (처리 {n}개)", "Error: {msg} ({n} done)"),
     };
+    if report.changed > 0 {
+        status.push_str(&crate::tr!(
+            " · 비교 뒤 바뀜 {}개 건너뜀",
+            " · {} changed since the compare, skipped",
+            report.changed
+        ));
+    }
     if let Some(first) = report.warnings.first() {
         let shown: String = first.chars().take(60).collect();
         status.push_str(&crate::tr!(
@@ -8796,8 +8827,6 @@ mod tests {
                 handle: h,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
-                sources: vec![],
-                dest_dir: PathBuf::new(),
                 cancelling: false,
                 src_panel: 0,
                 src_cwd: PathBuf::new(),
@@ -8899,6 +8928,115 @@ mod tests {
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Up);
             assert_eq!(app.dircmp.as_ref().unwrap().cursor, 0);
+        }
+
+        fn confirm_text(app: &App) -> String {
+            match &app.dialog.as_ref().expect("a dialog").0 {
+                Dialog::Confirm { message, .. } => message.join("\n"),
+                d => panic!("{d:?}"),
+            }
+        }
+
+        #[test]
+        fn a_hidden_group_is_not_copied_and_the_dialog_says_so() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, r, mut app) = dc_app();
+            open(&mut app);
+            press(&mut app, KeyCode::Char('1')); // hide "left only"
+            press(&mut app, KeyCode::F(5));
+            let text = confirm_text(&app);
+            assert!(text.contains("hidden") && text.contains("2"), "{text}");
+            assert!(text.contains("grow"), "the size may be more: {text}");
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert!(
+                !r.path().join("only left.txt").exists(),
+                "hidden: not copied"
+            );
+            assert!(!r.path().join("newdir").exists());
+            assert_eq!(
+                fs::read_to_string(r.path().join("newer.txt")).unwrap(),
+                "NEW",
+                "what shows is copied"
+            );
+        }
+
+        #[test]
+        fn a_file_changed_after_the_compare_is_skipped_and_the_result_says_so() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (l, r, mut app) = dc_app();
+            open(&mut app);
+            put(l.path(), "newer.txt", "NEWER STILL", 5_000_300);
+            fs::remove_file(l.path().join("only left.txt")).unwrap();
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(
+                app.dialog.is_none(),
+                "no overwrite question for a skipped row"
+            );
+            let st = app.status.clone().unwrap();
+            assert!(
+                st.contains("2") && st.contains("changed since the compare"),
+                "{st}"
+            );
+            assert_eq!(
+                fs::read_to_string(r.path().join("newer.txt")).unwrap(),
+                "OLD"
+            );
+            assert_eq!(
+                fs::read_to_string(r.path().join("newdir/deep 한글.txt")).unwrap(),
+                "deep",
+                "the other rows went on"
+            );
+        }
+
+        #[test]
+        fn apply_leaves_the_users_selection_alone() {
+            let (_l, _r, mut app) = dc_app();
+            app.panels[0].selected.insert("only left.txt".into());
+            open(&mut app);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("only left.txt")));
+        }
+
+        #[test]
+        fn the_same_folder_on_both_panels_is_a_message_not_a_compare() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            ctrl_y(&mut app);
+            settle(&mut app);
+            let v = app.dircmp.as_ref().unwrap();
+            assert!(
+                matches!(v.state, crate::dircmp_view::State::Failed(_)),
+                "{:?}",
+                v.state
+            );
+            assert!(v.rows.is_empty());
+            press(&mut app, KeyCode::F(5));
+            assert!(app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_failed_job_never_shows_an_empty_error() {
+            let r = OpReport::failed("");
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                let s = crate::i18n::with_lang(lang, || job_summary(JobKind::Copy, &r));
+                assert!(!s.contains(":  ") && !s.contains(": ("), "{s}");
+            }
+            let mut ok = OpReport::failed("");
+            ok.outcome = OpOutcome::Done;
+            ok.changed = 3;
+            let s =
+                crate::i18n::with_lang(crate::i18n::Lang::En, || job_summary(JobKind::Copy, &ok));
+            assert!(s.contains("3 changed since the compare"), "{s}");
         }
 
         #[test]

@@ -5,11 +5,18 @@
 //!
 //! Rules in short:
 //! - Entries match by their path below each root, name by name, under a
-//!   [`NameRule`] (case-blind on macOS / Windows, NFC = NFD on macOS).
+//!   [`NameRule`] (case-blind on macOS / Windows, NFC = NFD on macOS). Names
+//!   that are spelled the same pair first; only what is left pairs by the
+//!   folded name. Several names that fold together with no exact partner are
+//!   `Ambiguous`: shown, never copied.
 //! - A folder present on both sides gets no row of its own; its entries do.
 //! - A folder present on one side only (or a file on the other side) is ONE
 //!   row carrying the total size of what it holds; its children get no rows.
 //!   Copying it copies the whole folder.
+//! - A folder the walk could not look into on either side (unreadable, on
+//!   another device, hidden on one side) is ONE `Unknown` row when the other
+//!   side has the folder: what is in it is not known, so nothing there is
+//!   planned or copied.
 //! - Files: size and modified time (within [`TOLERANCE`], for FAT / SMB), or
 //!   with `content` the bytes of same-size files (the layer above decides
 //!   that through a callback). Equal bytes are `Same` whatever the times;
@@ -18,13 +25,16 @@
 //! - Links compare by their target text and are never followed.
 //! - Nothing here deletes: a plan holds copies only.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Modified times this close count as equal (FAT keeps 2 s steps).
 pub const TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Between the parts of a matching key (a NUL cannot be in a name).
+const SEP: char = '\0';
 
 /// How names are matched across the two sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +64,7 @@ impl NameRule {
     /// its exact bytes (never folded into another name via U+FFFD).
     fn part(&self, s: &OsStr) -> String {
         let Some(text) = s.to_str() else {
-            return format!("\u{0}{s:?}");
+            return format!("\u{2}{s:?}");
         };
         let composed;
         let text = if self.nfc && !text.is_ascii() {
@@ -71,9 +81,16 @@ impl NameRule {
         }
     }
 
-    /// The matching key of `rel`, component by component.
-    pub fn key(&self, rel: &Path) -> Vec<String> {
-        rel.components().map(|c| self.part(c.as_os_str())).collect()
+    /// The matching key of `rel`: its components joined by NUL.
+    pub fn key(&self, rel: &Path) -> String {
+        let mut out = String::new();
+        for c in rel.components() {
+            if !out.is_empty() {
+                out.push(SEP);
+            }
+            out.push_str(&self.part(c.as_os_str()));
+        }
+        out
     }
 }
 
@@ -97,6 +114,24 @@ pub struct Entry {
     pub mtime: Option<SystemTime>,
 }
 
+/// Why the walk did not look into a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It could not be read (or only in part).
+    Unreadable,
+    /// It is on another filesystem (a mount, a share).
+    OtherDevice,
+    /// It is hidden and hidden entries are off.
+    Hidden,
+}
+
+/// A folder the walk left unlooked, below its root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    pub rel: PathBuf,
+    pub why: Why,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     OnlyLeft,
@@ -108,6 +143,10 @@ pub enum State {
     Differs,
     /// A file on one side, a folder (or a link) on the other.
     TypeMismatch,
+    /// A folder one side could not show: what is in it is not known.
+    Unknown,
+    /// Names that fold together with no exact partner: not told apart.
+    Ambiguous,
 }
 
 /// What the filter keys show and hide.
@@ -118,7 +157,7 @@ pub enum Category {
     Same,
     /// Left or right newer.
     Newer,
-    /// Differs and type mismatch.
+    /// Differs, type mismatch, unknown and ambiguous.
     Different,
 }
 
@@ -143,8 +182,18 @@ impl State {
             State::OnlyRight => Category::OnlyRight,
             State::Same => Category::Same,
             State::LeftNewer | State::RightNewer => Category::Newer,
-            State::Differs | State::TypeMismatch => Category::Different,
+            State::Differs | State::TypeMismatch | State::Unknown | State::Ambiguous => {
+                Category::Different
+            }
         }
+    }
+
+    /// States whose rows are never copied.
+    fn never_copied(self) -> bool {
+        matches!(
+            self,
+            State::Same | State::TypeMismatch | State::Unknown | State::Ambiguous
+        )
     }
 }
 
@@ -163,7 +212,9 @@ pub fn default_plan(state: State) -> Plan {
     match state {
         State::OnlyLeft | State::LeftNewer => Plan::ToRight,
         State::OnlyRight | State::RightNewer => Plan::ToLeft,
-        State::Same | State::Differs | State::TypeMismatch => Plan::Skip,
+        State::Same | State::Differs | State::TypeMismatch | State::Unknown | State::Ambiguous => {
+            Plan::Skip
+        }
     }
 }
 
@@ -173,6 +224,8 @@ pub struct Row {
     pub right: Option<Entry>,
     pub state: State,
     pub plan: Plan,
+    /// For an `Unknown` row: why the folder was not looked into.
+    pub why: Option<Why>,
     /// The folder holding the row below each root, as that side spells it
     /// (a side without the entry: as its own matching folder is spelled).
     pub left_parent: PathBuf,
@@ -189,11 +242,12 @@ impl Row {
     }
 
     /// Whether `plan` may be set: a direction needs its source side, and a
-    /// row that is the same or a type mismatch is never copied.
+    /// row that is the same, a type mismatch, unknown or ambiguous is never
+    /// copied.
     pub fn can_plan(&self, plan: Plan) -> bool {
         match plan {
             Plan::Skip => true,
-            _ if matches!(self.state, State::Same | State::TypeMismatch) => false,
+            _ if self.state.never_copied() => false,
             Plan::ToRight => self.left.is_some(),
             Plan::ToLeft => self.right.is_some(),
         }
@@ -233,80 +287,183 @@ pub struct Opts {
     pub tolerance: Duration,
 }
 
-/// One side of the listings, keyed and with the folders shown as one row
-/// folded down.
-struct Side {
-    /// Matching key -> entry.
-    kept: BTreeMap<Vec<String>, Entry>,
-    /// Matching key -> the folder's own spelling, for every folder.
-    dirs: HashMap<Vec<String>, PathBuf>,
+/// Whether one folder is the other or lies inside it (compare their
+/// resolved paths: copying between them would be a loop).
+pub fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
-/// Key every entry of one side. A second entry with a key already taken
-/// (two names one rule folds together) gets a key of its own so that no row
-/// is lost; it then has no partner.
-fn keyed(list: &[Entry], rule: NameRule) -> Vec<(Vec<String>, &Entry)> {
-    let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
-    list.iter()
-        .map(|e| {
-            let mut key = rule.key(&e.rel);
-            let n = seen.entry(key.clone()).or_insert(0);
-            if *n > 0
-                && let Some(last) = key.last_mut()
-            {
-                last.push_str(&format!("\u{1}{n}"));
-            }
-            *n += 1;
-            (key, e)
-        })
-        .collect()
+/// An entry with its matching key.
+struct Keyed<'a> {
+    key: String,
+    e: &'a Entry,
+    /// Several names fold to this one with no exact partner.
+    ambiguous: bool,
 }
 
-fn kinds_of(list: &[(Vec<String>, &Entry)]) -> HashMap<Vec<String>, Kind> {
-    list.iter()
-        .map(|(k, e)| (k.clone(), e.kind.clone()))
-        .collect()
+fn last_name(e: &Entry) -> &OsStr {
+    e.rel.file_name().unwrap_or_default()
 }
 
-fn side(list: &[(Vec<String>, &Entry)], other: &HashMap<Vec<String>, Kind>, opts: &Opts) -> Side {
-    let dirs: HashMap<Vec<String>, PathBuf> = list
-        .iter()
-        .filter(|(_, e)| e.kind == Kind::Dir)
-        .map(|(k, e)| (k.clone(), e.rel.clone()))
-        .collect();
-    // folders with no folder of that name on the other side are one row each
-    let collapsed: HashSet<Vec<String>> = list
-        .iter()
-        .filter(|(k, e)| e.kind == Kind::Dir && other.get(k) != Some(&Kind::Dir))
-        .map(|(k, _)| k.clone())
-        .collect();
-    let mut kept: BTreeMap<Vec<String>, Entry> = BTreeMap::new();
-    let mut inside: HashMap<Vec<String>, u64> = HashMap::new();
-    for (key, e) in list {
-        if !opts.subdirs {
-            // the top level only; a folder only to show a name clash
-            let clash = e.kind == Kind::Dir && other.get(key).is_some_and(|k| *k != Kind::Dir);
-            if key.len() > 1 || (e.kind == Kind::Dir && !clash) {
-                continue;
-            }
+/// Key both listings. Entries pair by the folded path; where one side has
+/// several names that fold alike, spelled-alike names pair first, and what is
+/// left pairs only when it is one against one. Anything else gets a key of its
+/// own (nothing is lost), flagged ambiguous when the other side has a
+/// candidate it cannot be told from.
+fn pair_keys<'a>(
+    left: &'a [Entry],
+    right: &'a [Entry],
+    rule: NameRule,
+) -> (Vec<Keyed<'a>>, Vec<Keyed<'a>>) {
+    let fl: Vec<String> = left.iter().map(|e| rule.key(&e.rel)).collect();
+    let fr: Vec<String> = right.iter().map(|e| rule.key(&e.rel)).collect();
+    fn group(f: &[String]) -> HashMap<&str, Vec<usize>> {
+        let mut g: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, k) in f.iter().enumerate() {
+            g.entry(k.as_str()).or_default().push(i);
         }
-        if let Some(outer) = (1..key.len())
-            .map(|n| &key[..n])
-            .find(|p| collapsed.contains(*p))
-        {
-            if e.kind == Kind::File {
-                *inside.entry(outer.to_vec()).or_insert(0) += e.size;
+        g
+    }
+    let (gl, gr) = (group(&fl), group(&fr));
+    // (key, ambiguous) for each entry
+    let mut kl: Vec<Option<(String, bool)>> = vec![None; left.len()];
+    let mut kr: Vec<Option<(String, bool)>> = vec![None; right.len()];
+    let folded: BTreeSet<&str> = gl.keys().chain(gr.keys()).copied().collect();
+    let none: Vec<usize> = Vec::new();
+    for fk in folded {
+        let ls = gl.get(fk).unwrap_or(&none);
+        let rs = gr.get(fk).unwrap_or(&none);
+        if ls.len() <= 1 && rs.len() <= 1 {
+            for &i in ls {
+                kl[i] = Some((fk.to_string(), false));
+            }
+            for &j in rs {
+                kr[j] = Some((fk.to_string(), false));
             }
             continue;
         }
-        kept.insert(key.clone(), (*e).clone());
-    }
-    for (key, e) in &mut kept {
-        if e.kind == Kind::Dir {
-            e.size = inside.get(key).copied().unwrap_or(0);
+        let mut free_r: Vec<usize> = rs.clone();
+        let mut left_over: Vec<usize> = Vec::new();
+        let mut pairs = 0;
+        for &i in ls {
+            let at = free_r
+                .iter()
+                .position(|&j| last_name(&right[j]) == last_name(&left[i]));
+            match at {
+                Some(p) => {
+                    let j = free_r.remove(p);
+                    let key = if pairs == 0 {
+                        fk.to_string()
+                    } else {
+                        format!("{fk}\u{1}p{pairs}")
+                    };
+                    pairs += 1;
+                    kl[i] = Some((key.clone(), false));
+                    kr[j] = Some((key, false));
+                }
+                None => left_over.push(i),
+            }
+        }
+        if left_over.len() == 1 && free_r.len() == 1 {
+            let key = format!("{fk}\u{1}p{pairs}");
+            kl[left_over[0]] = Some((key.clone(), false));
+            kr[free_r[0]] = Some((key, false));
+            continue;
+        }
+        let ambiguous = !left_over.is_empty() && !free_r.is_empty();
+        for &i in &left_over {
+            kl[i] = Some((format!("{fk}\u{1}L{i}"), ambiguous));
+        }
+        for &j in &free_r {
+            kr[j] = Some((format!("{fk}\u{1}R{j}"), ambiguous));
         }
     }
-    Side { kept, dirs }
+    let build = |list: &'a [Entry], keys: Vec<Option<(String, bool)>>| -> Vec<Keyed<'a>> {
+        list.iter()
+            .zip(keys)
+            .map(|(e, k)| {
+                let (key, ambiguous) = k.unwrap_or_default();
+                Keyed { key, e, ambiguous }
+            })
+            .collect()
+    };
+    (build(left, kl), build(right, kr))
+}
+
+/// One side after the folders shown as one row are folded down.
+struct Side<'a> {
+    /// Matching key -> entry, in name order.
+    kept: BTreeMap<&'a str, &'a Entry>,
+    /// Matching key -> the folder's own spelling, for every folder.
+    dirs: HashMap<&'a str, &'a Path>,
+    /// Matching key of a folder shown as one row -> bytes of what it holds.
+    inside: HashMap<&'a str, u64>,
+    ambiguous: HashSet<&'a str>,
+}
+
+/// The prefixes of a key that end a path part (the keys of its parents).
+fn parents(key: &str) -> impl Iterator<Item = &str> {
+    key.match_indices(SEP).map(move |(i, _)| &key[..i])
+}
+
+fn side<'a>(
+    list: &'a [Keyed<'a>],
+    other: &HashMap<&str, &Kind>,
+    unknown: &HashSet<String>,
+    opts: &Opts,
+) -> Side<'a> {
+    let dirs: HashMap<&str, &Path> = list
+        .iter()
+        .filter(|k| k.e.kind == Kind::Dir)
+        .map(|k| (k.key.as_str(), k.e.rel.as_path()))
+        .collect();
+    // folders with no folder of that name on the other side are one row each
+    // (unless the other side's folder is only unknown to us)
+    let collapsed: HashSet<&str> = list
+        .iter()
+        .filter(|k| {
+            k.e.kind == Kind::Dir
+                && other.get(k.key.as_str()).copied() != Some(&Kind::Dir)
+                && !unknown.contains(&k.key)
+        })
+        .map(|k| k.key.as_str())
+        .collect();
+    let mut kept: BTreeMap<&str, &Entry> = BTreeMap::new();
+    let mut inside: HashMap<&str, u64> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for k in list {
+        let key = k.key.as_str();
+        if !opts.subdirs {
+            // the top level only; a folder only to show a name clash
+            let clash = k.e.kind == Kind::Dir && other.get(key).is_some_and(|o| **o != Kind::Dir);
+            if parents(key).next().is_some() || (k.e.kind == Kind::Dir && !clash) {
+                continue;
+            }
+        }
+        if parents(key).any(|p| unknown.contains(p)) {
+            continue; // inside a folder nobody could look into
+        }
+        if let Some(outer) = parents(key).find(|p| collapsed.contains(p)) {
+            if k.e.kind == Kind::File {
+                *inside.entry(outer).or_insert(0) += k.e.size;
+            }
+            continue;
+        }
+        if k.ambiguous {
+            ambiguous.insert(key);
+        }
+        kept.insert(key, k.e);
+    }
+    Side {
+        kept,
+        dirs,
+        inside,
+        ambiguous,
+    }
+}
+
+fn kinds_of<'a>(list: &'a [Keyed<'a>]) -> HashMap<&'a str, &'a Kind> {
+    list.iter().map(|k| (k.key.as_str(), &k.e.kind)).collect()
 }
 
 /// Rows of the two listings, sorted by name. `same_content(left, right)` is
@@ -318,54 +475,118 @@ pub fn compare(
     opts: &Opts,
     same_content: &mut dyn FnMut(&Entry, &Entry) -> Option<bool>,
 ) -> Vec<Row> {
-    let (lk, rk) = (keyed(left, opts.rule), keyed(right, opts.rule));
-    let (l, r) = (
-        side(&lk, &kinds_of(&rk), opts),
-        side(&rk, &kinds_of(&lk), opts),
-    );
-    let mut keys: BTreeMap<Vec<String>, ()> = BTreeMap::new();
-    keys.extend(l.kept.keys().map(|k| (k.clone(), ())));
-    keys.extend(r.kept.keys().map(|k| (k.clone(), ())));
-    let mut rows = Vec::new();
-    for key in keys.into_keys() {
-        let (le, re) = (l.kept.get(&key), r.kept.get(&key));
-        let state = match (le, re) {
-            (Some(a), Some(b)) => {
-                if a.kind == Kind::Dir && b.kind == Kind::Dir {
-                    continue; // its entries have the rows
-                }
-                let content = (opts.content
-                    && a.kind == Kind::File
-                    && b.kind == Kind::File
-                    && a.size == b.size)
-                    .then(|| same_content(a, b))
-                    .flatten();
-                classify(a, b, content, opts.tolerance)
-            }
-            (Some(_), None) => State::OnlyLeft,
-            (None, Some(_)) => State::OnlyRight,
-            (None, None) => continue,
-        };
-        let parent_key = &key[..key.len().saturating_sub(1)];
-        let parent_of =
-            |own: Option<&Entry>, dirs: &HashMap<Vec<String>, PathBuf>, other: Option<&Entry>| {
-                match own {
-                    Some(e) => e.rel.parent().map(Path::to_path_buf).unwrap_or_default(),
-                    None if parent_key.is_empty() => PathBuf::new(),
-                    None => dirs
-                        .get(parent_key)
-                        .cloned()
-                        .or_else(|| other.and_then(|e| e.rel.parent().map(Path::to_path_buf)))
-                        .unwrap_or_default(),
-                }
+    compare_with(left, right, (&[], &[]), opts, same_content, &mut |_| {})
+}
+
+/// [`compare`] with the folders each walk left unlooked, and a hook told how
+/// many pairs `same_content` will be asked about (before the first ask).
+pub fn compare_with(
+    left: &[Entry],
+    right: &[Entry],
+    blocked: (&[Blocked], &[Blocked]),
+    opts: &Opts,
+    same_content: &mut dyn FnMut(&Entry, &Entry) -> Option<bool>,
+    on_total: &mut dyn FnMut(usize),
+) -> Vec<Row> {
+    let (lk, rk) = pair_keys(left, right, opts.rule);
+    let (lkinds, rkinds) = (kinds_of(&lk), kinds_of(&rk));
+    // folders one side could not show while the other has them
+    let blocked_keys = |list: &[Blocked]| -> HashMap<String, Why> {
+        list.iter()
+            .map(|b| (opts.rule.key(&b.rel), b.why))
+            .collect()
+    };
+    let (bl, br) = (blocked_keys(blocked.0), blocked_keys(blocked.1));
+    let mut unknown: HashSet<String> = HashSet::new();
+    let mut why: HashMap<String, Why> = HashMap::new();
+    for (k, w) in &bl {
+        if rkinds.get(k.as_str()).copied() == Some(&Kind::Dir) {
+            unknown.insert(k.clone());
+            why.insert(k.clone(), *w);
+        }
+    }
+    for (k, w) in &br {
+        if lkinds.get(k.as_str()).copied() == Some(&Kind::Dir) {
+            unknown.insert(k.clone());
+            // an unreadable folder says more than a hidden one
+            let w = if *w == Why::Hidden {
+                why.get(k).copied().unwrap_or(*w)
+            } else {
+                *w
             };
+            why.insert(k.clone(), w);
+        }
+    }
+    let (l, r) = (
+        side(&lk, &rkinds, &unknown, opts),
+        side(&rk, &lkinds, &unknown, opts),
+    );
+    let keys: BTreeSet<&str> = l.kept.keys().chain(r.kept.keys()).copied().collect();
+    let pairs: Vec<(&str, Option<&Entry>, Option<&Entry>)> = keys
+        .into_iter()
+        .map(|k| (k, l.kept.get(k).copied(), r.kept.get(k).copied()))
+        .collect();
+    let wants_bytes = |a: &Entry, b: &Entry| {
+        opts.content && a.kind == Kind::File && b.kind == Kind::File && a.size == b.size
+    };
+    on_total(
+        pairs
+            .iter()
+            .filter(|(k, a, b)| {
+                !unknown.contains(*k) && matches!((a, b), (Some(a), Some(b)) if wants_bytes(a, b))
+            })
+            .count(),
+    );
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (key, le, re) in pairs {
+        let mut row_why = None;
+        let state = if unknown.contains(key) {
+            row_why = why.get(key).copied();
+            State::Unknown
+        } else if l.ambiguous.contains(key) || r.ambiguous.contains(key) {
+            State::Ambiguous
+        } else {
+            match (le, re) {
+                (Some(a), Some(b)) => {
+                    if a.kind == Kind::Dir && b.kind == Kind::Dir {
+                        continue; // its entries have the rows
+                    }
+                    let content = wants_bytes(a, b).then(|| same_content(a, b)).flatten();
+                    classify(a, b, content, opts.tolerance)
+                }
+                (Some(_), None) => State::OnlyLeft,
+                (None, Some(_)) => State::OnlyRight,
+                (None, None) => continue,
+            }
+        };
+        let parent_key = key.rfind(SEP).map_or("", |p| &key[..p]);
+        let parent_of =
+            |own: Option<&Entry>, dirs: &HashMap<&str, &Path>, other: Option<&Entry>| match own {
+                Some(e) => e.rel.parent().map(Path::to_path_buf).unwrap_or_default(),
+                None if parent_key.is_empty() => PathBuf::new(),
+                None => dirs
+                    .get(parent_key)
+                    .map(|p| p.to_path_buf())
+                    .or_else(|| other.and_then(|e| e.rel.parent().map(Path::to_path_buf)))
+                    .unwrap_or_default(),
+            };
+        let own = |e: Option<&Entry>, inside: &HashMap<&str, u64>| {
+            e.map(|e| {
+                let mut e = e.clone();
+                if e.kind == Kind::Dir {
+                    e.size = inside.get(key).copied().unwrap_or(0);
+                }
+                e
+            })
+        };
         rows.push(Row {
             left_parent: parent_of(le, &l.dirs, re),
             right_parent: parent_of(re, &r.dirs, le),
-            left: le.cloned(),
-            right: re.cloned(),
+            left: own(le, &l.inside),
+            right: own(re, &r.inside),
             state,
             plan: default_plan(state),
+            why: row_why,
         });
     }
     rows
@@ -428,10 +649,14 @@ pub struct Totals {
     pub bytes: u64,
 }
 
-pub fn summarize(rows: &[Row]) -> Summary {
+/// Counts of every row, copy totals of the rows that `counted` lets in.
+pub fn summarize_where(rows: &[Row], counted: impl Fn(&Row) -> bool) -> Summary {
     let mut sum = Summary::default();
     for r in rows {
         sum.counts[r.state.category().index()] += 1;
+        if !counted(r) {
+            continue;
+        }
         let (totals, from) = match r.plan {
             Plan::ToRight => (&mut sum.to_right, &r.left),
             Plan::ToLeft => (&mut sum.to_left, &r.right),
@@ -441,6 +666,10 @@ pub fn summarize(rows: &[Row]) -> Summary {
         totals.bytes += from.as_ref().map_or(0, |e| e.size);
     }
     sum
+}
+
+pub fn summarize(rows: &[Row]) -> Summary {
+    summarize_where(rows, |_| true)
 }
 
 /// Copies into one folder: what [`plan_copies`] hands the copy job.
@@ -453,37 +682,40 @@ pub struct Batch {
     pub dest_parent: PathBuf,
     /// Names of the sources inside `src_parent`.
     pub names: Vec<OsString>,
+    /// For each name: the source and the destination entry (when there is
+    /// one) as the compare saw them, to check before the copy.
+    pub seen: Vec<(Entry, Option<Entry>)>,
 }
 
 /// The copies the rows plan, grouped by direction and folder (left to right
-/// first), in row order.
-pub fn plan_copies(rows: &[Row]) -> Vec<Batch> {
+/// first, then by source folder, ties in row order).
+pub fn plan_copies<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<Batch> {
     let mut out: Vec<Batch> = Vec::new();
-    for to_right in [true, false] {
-        for r in rows {
-            let (src, src_parent, dest_parent) = match (r.plan, to_right) {
-                (Plan::ToRight, true) => (&r.left, &r.left_parent, &r.right_parent),
-                (Plan::ToLeft, false) => (&r.right, &r.right_parent, &r.left_parent),
-                _ => continue,
-            };
-            let Some(name) = src.as_ref().and_then(|e| e.rel.file_name()) else {
-                continue;
-            };
-            let at = out.iter().position(|b| {
-                b.to_right == to_right
-                    && b.src_parent == *src_parent
-                    && b.dest_parent == *dest_parent
-            });
-            match at {
-                Some(i) => out[i].names.push(name.to_os_string()),
-                None => out.push(Batch {
+    let mut at: HashMap<(bool, &Path, &Path), usize> = HashMap::new();
+    for r in rows {
+        let (to_right, src, dst, src_parent, dest_parent) = match r.plan {
+            Plan::ToRight => (true, &r.left, &r.right, &r.left_parent, &r.right_parent),
+            Plan::ToLeft => (false, &r.right, &r.left, &r.right_parent, &r.left_parent),
+            Plan::Skip => continue,
+        };
+        let Some(src) = src else { continue };
+        let Some(name) = src.rel.file_name() else {
+            continue;
+        };
+        let i = *at
+            .entry((to_right, src_parent.as_path(), dest_parent.as_path()))
+            .or_insert_with(|| {
+                out.push(Batch {
                     to_right,
                     src_parent: src_parent.clone(),
                     dest_parent: dest_parent.clone(),
-                    names: vec![name.to_os_string()],
-                }),
-            }
-        }
+                    names: Vec::new(),
+                    seen: Vec::new(),
+                });
+                out.len() - 1
+            });
+        out[i].names.push(name.to_os_string());
+        out[i].seen.push((src.clone(), dst.clone()));
     }
     // left to right first, folders in path order
     out.sort_by(|a, b| (!a.to_right, &a.src_parent).cmp(&(!b.to_right, &b.src_parent)));
@@ -998,41 +1230,42 @@ mod tests {
         ];
         let rows = cmp(&l, &r);
         let b = plan_copies(&rows);
+        let shape: Vec<(bool, String, String, Vec<String>)> = b
+            .iter()
+            .map(|b| {
+                (
+                    b.to_right,
+                    b.src_parent.to_string_lossy().into_owned(),
+                    b.dest_parent.to_string_lossy().into_owned(),
+                    b.names
+                        .iter()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        let want = |r: bool, sp: &str, dp: &str, n: &[&str]| {
+            (
+                r,
+                sp.to_string(),
+                dp.to_string(),
+                n.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
         assert_eq!(
-            b,
+            shape,
             [
-                Batch {
-                    to_right: true,
-                    src_parent: PathBuf::new(),
-                    dest_parent: PathBuf::new(),
-                    names: vec!["newdir".into(), "top".into()],
-                },
-                Batch {
-                    to_right: true,
-                    src_parent: "d".into(),
-                    dest_parent: "d".into(),
-                    names: vec!["a".into(), "b".into()],
-                },
-                Batch {
-                    to_right: true,
-                    src_parent: "keep".into(),
-                    dest_parent: "keep".into(),
-                    names: vec!["x".into()],
-                },
-                Batch {
-                    to_right: false,
-                    src_parent: PathBuf::new(),
-                    dest_parent: PathBuf::new(),
-                    names: vec!["rtop".into()],
-                },
-                Batch {
-                    to_right: false,
-                    src_parent: "d".into(),
-                    dest_parent: "d".into(),
-                    names: vec!["r".into()],
-                },
+                want(true, "", "", &["newdir", "top"]),
+                want(true, "d", "d", &["a", "b"]),
+                want(true, "keep", "keep", &["x"]),
+                want(false, "", "", &["rtop"]),
+                want(false, "d", "d", &["r"]),
             ]
         );
+        // what each copy saw: the source, and the file it would replace
+        let keep = &b[2];
+        assert_eq!(keep.seen.len(), 1);
+        assert!(keep.seen[0].0.mtime.is_some() && keep.seen[0].1.is_some());
     }
 
     #[test]
@@ -1081,5 +1314,173 @@ mod tests {
         assert_eq!(State::Same.category(), Category::Same);
         assert_eq!(State::OnlyLeft.category(), Category::OnlyLeft);
         assert_eq!(State::OnlyRight.category(), Category::OnlyRight);
+    }
+
+    // ---- review fixes: unknown folders, ambiguity, scale, overlap ----
+
+    fn blocked(rel: &str, why: Why) -> Blocked {
+        Blocked {
+            rel: PathBuf::from(rel),
+            why,
+        }
+    }
+
+    fn cmp_blocked(l: &[Entry], r: &[Entry], bl: &[Blocked], br: &[Blocked]) -> Vec<Row> {
+        compare_with(
+            l,
+            r,
+            (bl, br),
+            &opts(NameRule::EXACT),
+            &mut |_, _| None,
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn a_folder_the_walk_could_not_read_is_one_unknown_row_never_a_copy_plan() {
+        // left/data holds a newer x; right/data could not be read (it looks empty)
+        let l = [dir("data"), file("data/x", 5, 500), file("ok", 1, 0)];
+        let r = [dir("data"), file("ok", 1, 0)];
+        let rows = cmp_blocked(&l, &r, &[], &[blocked("data", Why::Unreadable)]);
+        assert_eq!(
+            states(&rows),
+            [("data".into(), State::Unknown), ("ok".into(), State::Same)]
+        );
+        let d = &rows[0];
+        assert_eq!(d.plan, Plan::Skip);
+        assert_eq!(d.why, Some(Why::Unreadable));
+        assert!(!d.can_plan(Plan::ToRight) && !d.can_plan(Plan::ToLeft));
+        assert!(plan_copies(&rows).is_empty());
+        // the same from the other side, and for a folder on another device
+        let rows = cmp_blocked(&r, &l, &[blocked("data", Why::OtherDevice)], &[]);
+        assert_eq!(rows[0].state, State::Unknown);
+        assert_eq!(rows[0].why, Some(Why::OtherDevice));
+        assert!(!rows[0].can_plan(Plan::ToLeft));
+    }
+
+    #[test]
+    fn a_hidden_folder_one_side_skipped_is_unknown_but_hidden_on_both_is_nothing() {
+        let l = [dir(".cfg")];
+        let r = [dir(".cfg"), file(".cfg/y", 1, 0)];
+        // left skipped it as hidden (no entry), right shows it: unknown
+        let rows = cmp_blocked(&[], &r, &[blocked(".cfg", Why::Hidden)], &[]);
+        assert_eq!(states(&rows), [(".cfg".into(), State::Unknown)]);
+        // hidden on both sides: neither lists it and there is no row
+        let rows = cmp_blocked(
+            &[],
+            &[],
+            &[blocked(".cfg", Why::Hidden)],
+            &[blocked(".cfg", Why::Hidden)],
+        );
+        assert!(rows.is_empty());
+        let _ = l;
+    }
+
+    #[test]
+    fn an_unreadable_folder_with_no_counterpart_is_still_a_one_sided_folder() {
+        let l = [dir("only"), file("only/a", 3, 0)];
+        let rows = cmp_blocked(&l, &[], &[blocked("only", Why::Unreadable)], &[]);
+        assert_eq!(states(&rows), [("only".into(), State::OnlyLeft)]);
+    }
+
+    #[test]
+    fn exact_names_pair_first_and_only_the_rest_fold() {
+        let blind = NameRule {
+            fold_case: true,
+            nfc: false,
+        };
+        let l = [file("a.txt", 1, 0), file("A.txt", 2, 0)];
+        let r = [file("A.txt", 2, 0)];
+        let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
+        let by: Vec<(String, State)> = states(&rows);
+        assert!(by.contains(&("A.txt".into(), State::Same)), "{by:?}");
+        assert!(by.contains(&("a.txt".into(), State::OnlyLeft)), "{by:?}");
+        assert_eq!(rows.len(), 2);
+        // the same either way round
+        let rows = compare(&r, &l, &opts(blind), &mut |_, _| None);
+        assert!(states(&rows).contains(&("A.txt".into(), State::Same)));
+    }
+
+    #[test]
+    fn several_names_folding_together_without_an_exact_match_are_ambiguous() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfc = "é.txt".to_string();
+        let nfd: String = nfc.nfd().collect();
+        let blind = NameRule {
+            fold_case: true,
+            nfc: true,
+        };
+        let l = [file(&nfc, 1, 0), file(&nfd, 1, 0)];
+        let r = [file("É.txt", 1, 0)];
+        let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row.state, State::Ambiguous);
+            assert_eq!(row.plan, Plan::Skip);
+            assert!(!row.can_plan(Plan::ToRight) && !row.can_plan(Plan::ToLeft));
+        }
+        assert!(plan_copies(&rows).is_empty());
+        assert_eq!(State::Ambiguous.category(), Category::Different);
+        assert_eq!(State::Unknown.category(), Category::Different);
+    }
+
+    #[test]
+    fn the_content_hook_learns_how_many_pairs_will_be_read() {
+        let mut o = opts(NameRule::EXACT);
+        o.content = true;
+        let mut total = None;
+        compare_with(
+            &[file("a", 5, 0), file("b", 5, 0), file("c", 1, 0)],
+            &[
+                file("a", 5, 0),
+                file("b", 6, 0),
+                file("c", 1, 0),
+                file("d", 1, 0),
+            ],
+            (&[], &[]),
+            &o,
+            &mut |_, _| Some(true),
+            &mut |n| total = Some(n),
+        );
+        assert_eq!(total, Some(2), "a and c: same size on both sides");
+    }
+
+    #[test]
+    fn a_plan_can_take_just_the_rows_it_is_given() {
+        let rows = cmp(&[file("a", 1, 0), file("b", 1, 0)], &[]);
+        assert_eq!(plan_copies(&rows[..1])[0].names, [OsString::from("a")]);
+        let s = summarize_where(&rows, |r| r.rel() == Path::new("b"));
+        assert_eq!(s.to_right.items, 1);
+        assert_eq!(s.counts.iter().sum::<usize>(), 2, "counts are of all rows");
+    }
+
+    #[test]
+    fn roots_that_overlap_are_told_apart_from_siblings() {
+        assert!(overlap(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(overlap(Path::new("/a"), Path::new("/a/b/c")));
+        assert!(overlap(Path::new("/a/b/c"), Path::new("/a")));
+        assert!(!overlap(Path::new("/a/b"), Path::new("/a/bc")));
+        assert!(!overlap(Path::new("/a/x"), Path::new("/a/y")));
+    }
+
+    #[test]
+    fn fifty_thousand_folders_compare_and_plan_quickly() {
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for i in 0..50_000 {
+            let d = format!("dir{i:05}");
+            l.push(dir(&d));
+            r.push(dir(&d));
+            l.push(file(&format!("{d}/f"), 1, 500));
+            r.push(file(&format!("{d}/f"), 1, 0));
+        }
+        let start = std::time::Instant::now();
+        let rows = cmp(&l, &r);
+        let batches = plan_copies(&rows);
+        let took = start.elapsed();
+        assert_eq!(rows.len(), 50_000);
+        assert_eq!(batches.len(), 50_000);
+        assert_eq!(batches[0].src_parent, Path::new("dir00000"));
+        assert_eq!(batches[49_999].src_parent, Path::new("dir49999"));
+        assert!(took < Duration::from_secs(20), "took {took:?}");
     }
 }

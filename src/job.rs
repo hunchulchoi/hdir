@@ -32,6 +32,55 @@ pub struct JobSpec {
 pub struct CopyBatch {
     pub sources: Vec<PathBuf>,
     pub dest_dir: PathBuf,
+    /// What the compare saw of each source (same order); empty: not checked.
+    pub checks: Vec<Check>,
+}
+
+/// What an entry looked like when it was compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// A file: its size and modified time.
+    File(u64, Option<std::time::SystemTime>),
+    Dir,
+    Link,
+}
+
+impl Seen {
+    pub fn of(e: &crate::dircmp::Entry) -> Seen {
+        match e.kind {
+            crate::dircmp::Kind::File => Seen::File(e.size, e.mtime),
+            crate::dircmp::Kind::Dir => Seen::Dir,
+            crate::dircmp::Kind::Link(_) => Seen::Link,
+        }
+    }
+
+    /// What `path` is now (not following links); `None` when it is not there.
+    pub fn now(path: &Path) -> Option<Seen> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(if m.file_type().is_symlink() {
+            Seen::Link
+        } else if m.is_dir() {
+            Seen::Dir
+        } else {
+            Seen::File(m.len(), m.modified().ok())
+        })
+    }
+}
+
+/// What a copy expects to find before it runs: the source as compared, and
+/// the file it replaces (or nothing there).
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub src: Seen,
+    /// Where the copy lands, and what the compare saw there.
+    pub dst: PathBuf,
+    pub dst_seen: Option<Seen>,
+}
+
+impl Check {
+    fn holds(&self, source: &Path) -> bool {
+        Seen::now(source).as_ref() == Some(&self.src) && Seen::now(&self.dst) == self.dst_seen
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -243,33 +292,72 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
 }
 
 fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
-    // Checked here (not on the UI thread): a path may sit on a slow mount.
-    if let Some(b) = batches.iter().find(|b| !b.dest_dir.is_dir()) {
-        return OpReport::failed(crate::tr!(
-            "대상 폴더 없음: {}",
-            "Destination folder missing: {}",
-            b.dest_dir.display()
-        ));
+    let cancelled = |w: &Worker| w.cancel.load(Ordering::Relaxed);
+    let stopped = |changed| OpReport {
+        outcome: OpOutcome::Cancelled,
+        changed,
+        ..OpReport::failed("")
+    };
+    // What changed since the compare is left out, before anything is
+    // measured or copied: a source that is gone is no reason to give up.
+    let mut changed = 0;
+    let mut live: Vec<CopyBatch> = Vec::new();
+    for b in batches {
+        if b.checks.is_empty() {
+            live.push(b.clone());
+            continue;
+        }
+        let mut keep = CopyBatch {
+            sources: Vec::new(),
+            dest_dir: b.dest_dir.clone(),
+            checks: Vec::new(),
+        };
+        for (src, check) in b.sources.iter().zip(&b.checks) {
+            if cancelled(w) {
+                return stopped(changed);
+            }
+            if check.holds(src) {
+                keep.sources.push(src.clone());
+                keep.checks.push(check.clone());
+            } else {
+                changed += 1;
+            }
+        }
+        if !keep.sources.is_empty() {
+            live.push(keep);
+        }
     }
-    let all: Vec<PathBuf> = batches.iter().flat_map(|b| b.sources.clone()).collect();
+    let all: Vec<PathBuf> = live.iter().flat_map(|b| b.sources.clone()).collect();
     let cancel = Arc::clone(&w.cancel);
     let stop = move || cancel.load(Ordering::Relaxed);
     let totals = match fs_ops::measure_cancellable(&all, &stop) {
         Ok(Some(t)) => t,
-        Ok(None) => {
-            return OpReport {
-                outcome: OpOutcome::Cancelled,
-                ..OpReport::failed("")
-            };
+        Ok(None) => return stopped(changed),
+        Err(e) => {
+            let mut r = OpReport::failed(e.to_string());
+            r.changed = changed;
+            return r;
         }
-        Err(e) => return OpReport::failed(e.to_string()),
     };
     let _ = w.events.send(JobEvent::Started { totals });
     let mut total = OpReport {
         outcome: OpOutcome::Done,
+        changed,
         ..OpReport::failed("")
     };
-    for b in batches {
+    // a batch that fails does not stop the others; the first failure is
+    // reported at the end, a cancel stops everything
+    let mut failures: Vec<String> = Vec::new();
+    for b in &live {
+        // checked here (not on the UI thread): a path may sit on a slow mount
+        if !b.dest_dir.is_dir() {
+            failures.push(crate::tr!(
+                "대상 폴더 없음: {}",
+                "Destination folder missing: {}",
+                b.dest_dir.display()
+            ));
+            continue;
+        }
         let r = fs_ops::copy_items(&b.sources, &b.dest_dir, w);
         total.moved.extend(r.moved);
         total.overwritten += r.overwritten;
@@ -279,10 +367,28 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
         total.removed_dirs.extend(r.removed_dirs);
         total.warnings.extend(r.warnings);
         total.done_sources.extend(r.done_sources);
-        if r.outcome != OpOutcome::Done {
-            total.outcome = r.outcome;
-            break;
+        match r.outcome {
+            OpOutcome::Done => {}
+            OpOutcome::Cancelled => {
+                total.outcome = OpOutcome::Cancelled;
+                break;
+            }
+            OpOutcome::Failed(msg) => failures.push(msg),
         }
+    }
+    if total.outcome == OpOutcome::Done && !failures.is_empty() {
+        let mut msg = failures[0].clone();
+        if msg.is_empty() {
+            msg = crate::i18n::t("복사하지 못함", "Could not copy").to_string();
+        }
+        if failures.len() > 1 {
+            msg.push_str(&crate::tr!(
+                " (외 {}곳 실패)",
+                " ({} more failed)",
+                failures.len() - 1
+            ));
+        }
+        total.outcome = OpOutcome::Failed(msg);
     }
     w.send_progress();
     total
@@ -571,7 +677,119 @@ mod tests {
         CopyBatch {
             sources: sources.to_vec(),
             dest_dir: dest.to_path_buf(),
+            checks: Vec::new(),
         }
+    }
+
+    /// A batch whose checks are what the files look like right now.
+    fn checked(sources: &[PathBuf], dest: &Path) -> CopyBatch {
+        let mut b = batch(sources, dest);
+        b.checks = sources
+            .iter()
+            .map(|s| {
+                let dst = dest.join(s.file_name().unwrap());
+                Check {
+                    src: Seen::now(s).unwrap(),
+                    dst_seen: Seen::now(&dst),
+                    dst,
+                }
+            })
+            .collect();
+        b
+    }
+
+    fn report(ev: &[JobEvent]) -> OpReport {
+        ev.iter()
+            .find_map(|e| match e {
+                JobEvent::Finished { report } => Some(report.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn touch_later(p: &Path, secs: u64) {
+        let f = fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn rows_that_changed_since_the_compare_are_skipped_and_counted() {
+        let (t, s, d) = dirs();
+        let d2 = t.path().join("d2");
+        fs::create_dir(&d2).unwrap();
+        for n in [
+            "ok",
+            "src-changed",
+            "src-gone",
+            "dst-changed",
+            "dst-appeared",
+        ] {
+            fs::write(s.join(n), "1234").unwrap();
+        }
+        fs::write(d.join("dst-changed"), "old").unwrap();
+        let b1 = checked(
+            &[
+                "ok",
+                "src-changed",
+                "src-gone",
+                "dst-changed",
+                "dst-appeared",
+            ]
+            .map(|n| s.join(n)),
+            &d,
+        );
+        // after the compare:
+        fs::write(s.join("src-changed"), "12345").unwrap(); // size
+        fs::remove_file(s.join("src-gone")).unwrap();
+        fs::write(d.join("dst-changed"), "newer old").unwrap();
+        fs::write(d.join("dst-appeared"), "x").unwrap(); // was not there
+        let ev = run_batches_answering(vec![b1], ConflictAnswer::Overwrite);
+        let r = report(&ev);
+        assert_eq!(r.outcome, JobOutcome::Done, "a vanished source is no abort");
+        assert_eq!(r.changed, 4);
+        assert_eq!(r.copied, 1);
+        assert_eq!(fs::read_to_string(d.join("ok")).unwrap(), "1234");
+        assert_eq!(
+            fs::read_to_string(d.join("dst-changed")).unwrap(),
+            "newer old"
+        );
+        assert_eq!(fs::read_to_string(d.join("dst-appeared")).unwrap(), "x");
+        assert!(!d.join("src-changed").exists() && !d.join("src-gone").exists());
+        // no overwrite question for what was skipped
+        assert_eq!(count_conflicts(&ev), 0);
+    }
+
+    #[test]
+    fn a_changed_modified_time_alone_counts_as_changed() {
+        let (_t, s, d) = dirs();
+        fs::write(s.join("f"), "same size").unwrap();
+        touch_later(&s.join("f"), 1_000_000);
+        let b = checked(&[s.join("f")], &d);
+        touch_later(&s.join("f"), 2_000_000);
+        let ev = run_batches_answering(vec![b], ConflictAnswer::Skip);
+        assert_eq!(report(&ev).changed, 1);
+        assert!(!d.join("f").exists());
+    }
+
+    #[test]
+    fn a_failing_batch_does_not_stop_the_others_and_is_reported() {
+        let (t, s, d) = dirs();
+        fs::write(s.join("a"), "a").unwrap();
+        fs::write(s.join("b"), "b").unwrap();
+        let ev = run_batches_answering(
+            vec![
+                batch(&[s.join("a")], &t.path().join("nope")),
+                batch(&[s.join("b")], &d),
+            ],
+            ConflictAnswer::Skip,
+        );
+        let JobOutcome::Failed(msg) = outcome(&ev) else {
+            panic!("{ev:?}")
+        };
+        assert!(!msg.is_empty());
+        assert_eq!(fs::read_to_string(d.join("b")).unwrap(), "b", "went on");
+        assert_eq!(report(&ev).copied, 1);
     }
 
     /// Run a batch job answering every conflict with `ans`.
@@ -650,22 +868,6 @@ mod tests {
         assert_eq!(outcome(&ev), JobOutcome::Done);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "new");
         assert_eq!(fs::read_to_string(d2.join("y")).unwrap(), "new");
-    }
-
-    #[test]
-    fn a_missing_destination_fails_the_job_before_anything_is_copied() {
-        let (t, s, d) = dirs();
-        fs::write(s.join("a"), "a").unwrap();
-        fs::write(s.join("b"), "b").unwrap();
-        let ev = run_batches_answering(
-            vec![
-                batch(&[s.join("a")], &d),
-                batch(&[s.join("b")], &t.path().join("nope")),
-            ],
-            ConflictAnswer::Skip,
-        );
-        assert!(matches!(outcome(&ev), JobOutcome::Failed(_)));
-        assert!(!d.join("a").exists(), "checked up front");
     }
 
     #[test]

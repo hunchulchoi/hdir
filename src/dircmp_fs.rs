@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::dircmp::{self, Entry, Kind, NameRule, Opts, Row};
+use crate::dircmp::{self, Blocked, Entry, Kind, NameRule, Opts, Row, Why};
 
 /// What the user chose besides the folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,24 @@ pub struct Listing {
     pub skipped: usize,
     /// Files whose bytes are not on this machine (never opened).
     pub offline: HashSet<PathBuf>,
+    /// Folders listed but not looked into (unreadable, another device, hidden).
+    pub blocked: Vec<Blocked>,
+    /// The root itself could not be read: there is nothing to compare.
+    pub root_error: Option<String>,
 }
+
+/// How far the worker has got, for the status text.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Entries listed.
+    pub seen: AtomicUsize,
+    /// File pairs whose bytes are to be compared, and those done.
+    pub content_total: AtomicUsize,
+    pub content_done: AtomicUsize,
+}
+
+/// The device a folder is on; `None` when there is no such thing.
+pub type DeviceFn<'a> = &'a dyn Fn(&Path) -> Option<u64>;
 
 /// List `root` below. `None` when cancelled. `seen` counts the entries listed
 /// (for a progress text).
@@ -48,43 +65,78 @@ pub fn list_tree(
     cancel: &AtomicBool,
     seen: &AtomicUsize,
 ) -> Option<Listing> {
+    list_tree_with(root, opts, cancel, seen, &crate::search::device_of)
+}
+
+/// [`list_tree`] with the device lookup replaceable (tests).
+pub fn list_tree_with(
+    root: &Path,
+    opts: Options,
+    cancel: &AtomicBool,
+    seen: &AtomicUsize,
+    device: DeviceFn,
+) -> Option<Listing> {
     let mut out = Listing::default();
-    let root_dev = crate::search::device_of(root);
+    let root_dev = device(root);
     // folders still to read: where they are, and their path below the root
     let mut todo: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
     while let Some((dir, rel)) = todo.pop() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        // what could not be read of a folder makes the whole folder unknown
+        let mut incomplete = false;
+        let give_up = |out: &mut Listing, incomplete: &mut bool| {
             out.skipped += 1;
-            continue;
+            *incomplete = true;
+        };
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if rel.as_os_str().is_empty() => {
+                out.root_error = Some(format!("{}: {e}", dir.display()));
+                out.skipped += 1;
+                continue;
+            }
+            Err(_) => {
+                out.skipped += 1;
+                out.blocked.push(Blocked {
+                    rel,
+                    why: Why::Unreadable,
+                });
+                continue;
+            }
         };
         for e in rd {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let Ok(e) = e else {
-                out.skipped += 1;
+                give_up(&mut out, &mut incomplete);
                 continue;
             };
             let name = e.file_name();
-            if !opts.hidden && crate::search::is_hidden(&e, &name.to_string_lossy()) {
-                continue;
-            }
             let Ok(ft) = e.file_type() else {
-                out.skipped += 1;
+                give_up(&mut out, &mut incomplete);
                 continue;
             };
-            let path = e.path();
             let entry_rel = rel.join(&name);
+            if !opts.hidden && crate::search::is_hidden(&e, &name.to_string_lossy()) {
+                if ft.is_dir() && opts.subdirs {
+                    out.blocked.push(Blocked {
+                        rel: entry_rel,
+                        why: Why::Hidden,
+                    });
+                }
+                continue;
+            }
+            let path = e.path();
             let meta = e.metadata().ok();
             let mtime = meta.as_ref().and_then(|m| m.modified().ok());
             let (kind, size) = if ft.is_symlink() {
                 match std::fs::read_link(&path) {
                     Ok(target) => (Kind::Link(target.into_os_string()), 0),
                     Err(_) => {
-                        out.skipped += 1;
+                        give_up(&mut out, &mut incomplete);
                         continue;
                     }
                 }
@@ -102,11 +154,15 @@ pub fn list_tree(
             };
             seen.fetch_add(1, Ordering::Relaxed);
             if kind == Kind::Dir && opts.subdirs {
-                if root_dev.is_none() || crate::search::device_of(&path) == root_dev {
+                if root_dev.is_none() || device(&path) == root_dev {
                     todo.push((path, entry_rel.clone()));
                 } else {
                     // another filesystem (a mount, a share): listed, not entered
                     out.skipped += 1;
+                    out.blocked.push(Blocked {
+                        rel: entry_rel.clone(),
+                        why: Why::OtherDevice,
+                    });
                 }
             }
             out.entries.push(Entry {
@@ -114,6 +170,12 @@ pub fn list_tree(
                 kind,
                 size,
                 mtime,
+            });
+        }
+        if incomplete && !rel.as_os_str().is_empty() {
+            out.blocked.push(Blocked {
+                rel,
+                why: Why::Unreadable,
             });
         }
     }
@@ -144,6 +206,19 @@ pub fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Option<bool> {
 pub struct Outcome {
     pub rows: Vec<Row>,
     pub skipped: usize,
+    /// Nothing could be compared: a root that cannot be read, or roots that
+    /// are one folder.
+    pub error: Option<String>,
+}
+
+impl Outcome {
+    fn failed(msg: String) -> Outcome {
+        Outcome {
+            rows: Vec::new(),
+            skipped: 0,
+            error: Some(msg),
+        }
+    }
 }
 
 /// Compare the two folders. `None` when cancelled.
@@ -153,38 +228,84 @@ pub fn run(
     opts: Options,
     rule: NameRule,
     cancel: &AtomicBool,
-    seen: &AtomicUsize,
+    progress: &Progress,
 ) -> Option<Outcome> {
-    let l = list_tree(left, opts, cancel, seen)?;
-    let r = list_tree(right, opts, cancel, seen)?;
+    run_with(
+        left,
+        right,
+        opts,
+        rule,
+        cancel,
+        progress,
+        &crate::search::device_of,
+    )
+}
+
+/// [`run`] with the device lookup replaceable (tests).
+pub fn run_with(
+    left: &Path,
+    right: &Path,
+    opts: Options,
+    rule: NameRule,
+    cancel: &AtomicBool,
+    progress: &Progress,
+    device: DeviceFn,
+) -> Option<Outcome> {
+    // resolved here, on the worker: it may touch a slow mount
+    let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if dircmp::overlap(&resolved(left), &resolved(right)) {
+        return Some(Outcome::failed(
+            crate::i18n::t(
+                "같은 폴더이거나 한쪽이 다른 쪽 안에 있어 비교할 수 없음",
+                "The folders are the same, or one is inside the other",
+            )
+            .to_string(),
+        ));
+    }
+    let l = list_tree_with(left, opts, cancel, &progress.seen, device)?;
+    let r = list_tree_with(right, opts, cancel, &progress.seen, device)?;
+    if let Some(e) = l.root_error.clone().or_else(|| r.root_error.clone()) {
+        return Some(Outcome::failed(e));
+    }
     let cmp_opts = Opts {
         rule,
         subdirs: opts.subdirs,
         content: opts.content,
         tolerance: dircmp::TOLERANCE,
     };
-    let rows = dircmp::compare(&l.entries, &r.entries, &cmp_opts, &mut |a, b| {
-        // after a cancel the pairs still to do are not even opened
-        if cancel.load(Ordering::Relaxed)
-            || l.offline.contains(&a.rel)
-            || r.offline.contains(&b.rel)
-        {
-            return None;
-        }
-        same_bytes(&left.join(&a.rel), &right.join(&b.rel), cancel)
-    });
+    let rows = dircmp::compare_with(
+        &l.entries,
+        &r.entries,
+        (&l.blocked, &r.blocked),
+        &cmp_opts,
+        &mut |a, b| {
+            // after a cancel the pairs still to do are not even opened
+            if cancel.load(Ordering::Relaxed)
+                || l.offline.contains(&a.rel)
+                || r.offline.contains(&b.rel)
+            {
+                return None;
+            }
+            let same = same_bytes(&left.join(&a.rel), &right.join(&b.rel), cancel);
+            progress.content_done.fetch_add(1, Ordering::Relaxed);
+            same
+        },
+        &mut |n| progress.content_total.store(n, Ordering::Relaxed),
+    );
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
     Some(Outcome {
         rows,
         skipped: l.skipped + r.skipped,
+        error: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dircmp::{State, Why};
     use std::fs;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -281,11 +402,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_root_is_skipped_not_a_panic() {
+    fn an_unreadable_root_is_an_error_not_an_empty_listing() {
         let t = tempfile::tempdir().unwrap();
-        let l = list(&t.path().join("nope"), Options::default());
+        let gone = t.path().join("nope");
+        let l = list(&gone, Options::default());
         assert!(l.entries.is_empty());
-        assert_eq!(l.skipped, 1);
+        assert!(l.root_error.is_some());
+        let out = go(&gone, t.path(), Options::default());
+        assert!(out.rows.is_empty());
+        assert!(out.error.as_deref().is_some_and(|e| !e.is_empty()));
     }
 
     #[cfg(unix)]
@@ -387,14 +512,13 @@ mod tests {
             opts,
             NameRule::platform(),
             &no(),
-            &AtomicUsize::new(0),
+            &Progress::default(),
         )
         .unwrap()
     }
 
     #[test]
     fn run_compares_two_real_folders() {
-        use crate::dircmp::State;
         let (l, r) = pair();
         for (root, only) in [(l.path(), "only-left.txt"), (r.path(), "only-right.txt")] {
             fs::create_dir(root.join("sub")).unwrap();
@@ -429,7 +553,6 @@ mod tests {
 
     #[test]
     fn content_mode_catches_same_size_same_time_files_that_differ() {
-        use crate::dircmp::State;
         let (l, r) = pair();
         fs::write(l.path().join("f"), "aaaa").unwrap();
         fs::write(r.path().join("f"), "aaab").unwrap();
@@ -471,7 +594,7 @@ mod tests {
             Options::default(),
             NameRule::EXACT,
             &stop,
-            &AtomicUsize::new(0),
+            &Progress::default(),
         );
         assert!(out.is_none());
     }
@@ -491,5 +614,166 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["a b", "it's \"q\".txt", "two\nlines"]);
+    }
+
+    // ---- review fixes ----
+
+    fn blocked_of(l: &Listing) -> Vec<(String, Why)> {
+        let mut v: Vec<(String, Why)> = l
+            .blocked
+            .iter()
+            .map(|b| (b.rel.to_string_lossy().replace('\\', "/"), b.why))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subfolder_is_recorded_and_makes_an_unknown_row() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // root reads everything
+        }
+        let (l, r) = pair();
+        put(l.path(), "data/x", "NEW", 9_000_100);
+        put(r.path(), "data/x", "OLD", 9_000_000);
+        put(l.path(), "ok", "k", 9_000_000);
+        put(r.path(), "ok", "k", 9_000_000);
+        let locked = r.path().join("data");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let lst = list(r.path(), Options::default());
+        assert_eq!(blocked_of(&lst), [("data".into(), Why::Unreadable)]);
+        assert!(lst.entries.iter().any(|e| e.rel == Path::new("data")));
+        let out = go(l.path(), r.path(), Options::default());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let got: Vec<(String, State)> = out
+            .rows
+            .iter()
+            .map(|r| (r.rel().to_string_lossy().into_owned(), r.state))
+            .collect();
+        assert_eq!(
+            got,
+            [("data".into(), State::Unknown), ("ok".into(), State::Same)]
+        );
+        assert!(out.rows[0].plan == crate::dircmp::Plan::Skip);
+        assert!(out.skipped >= 1);
+    }
+
+    #[test]
+    fn a_folder_on_another_device_is_listed_blocked_and_never_entered() {
+        let (l, r) = pair();
+        put(l.path(), "mnt/x", "NEW", 9_000_100);
+        put(r.path(), "mnt/x", "OLD", 9_000_000);
+        let dev = |p: &Path| {
+            // the left mnt is "mounted": another device than its root
+            Some(if p.ends_with("mnt") && p.starts_with(l.path()) {
+                2
+            } else {
+                1
+            })
+        };
+        let lst = list_tree_with(
+            l.path(),
+            Options::default(),
+            &no(),
+            &AtomicUsize::new(0),
+            &dev,
+        )
+        .unwrap();
+        assert_eq!(rels(&lst), ["mnt"], "listed, not entered");
+        assert_eq!(blocked_of(&lst), [("mnt".into(), Why::OtherDevice)]);
+        let out = run_with(
+            l.path(),
+            r.path(),
+            Options::default(),
+            NameRule::EXACT,
+            &no(),
+            &Progress::default(),
+            &dev,
+        )
+        .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.rows[0].state, State::Unknown);
+        assert_eq!(out.rows[0].why, Some(Why::OtherDevice));
+        assert_eq!(out.rows[0].plan, crate::dircmp::Plan::Skip);
+        assert!(out.skipped >= 1, "counted as not read");
+    }
+
+    #[test]
+    fn a_hidden_folder_is_not_entered_and_is_unknown_only_when_one_side_shows_it() {
+        let (l, r) = pair();
+        put(l.path(), ".cfg/a", "1", 9_000_000);
+        let lst = list(l.path(), Options::default());
+        assert_eq!(rels(&lst), Vec::<String>::new());
+        assert_eq!(blocked_of(&lst), [(".cfg".into(), Why::Hidden)]);
+        // hidden on both: no row at all, whatever is inside
+        put(r.path(), ".cfg/b", "2", 9_000_000);
+        assert!(go(l.path(), r.path(), Options::default()).rows.is_empty());
+        // hidden shown: compared as usual
+        let on = Options {
+            hidden: true,
+            ..Options::default()
+        };
+        let out = go(l.path(), r.path(), on);
+        assert_eq!(out.rows.len(), 2);
+    }
+
+    #[test]
+    fn roots_that_are_the_same_or_nested_are_refused_but_siblings_are_not() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let inner = a.join("in er");
+        let b = t.path().join("b");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir(&b).unwrap();
+        let same = go(&a, &a, Options::default());
+        assert!(same.error.is_some() && same.rows.is_empty());
+        let nested = go(&a, &inner, Options::default());
+        assert!(nested.error.is_some());
+        let nested = go(&inner, &a, Options::default());
+        assert!(nested.error.is_some());
+        assert!(go(&a, &b, Options::default()).error.is_none());
+        // the same folder spelled another way (a trailing dot component)
+        let dotted = a.join(".");
+        assert!(go(&a, &dotted, Options::default()).error.is_some());
+        #[cfg(unix)]
+        {
+            let link = t.path().join("link-to-a");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert!(go(&a, &link, Options::default()).error.is_some());
+        }
+    }
+
+    #[test]
+    fn content_progress_counts_the_pairs_it_reads() {
+        let (l, r) = pair();
+        for n in ["a", "b", "c"] {
+            put(l.path(), n, "same", 9_000_000);
+            put(r.path(), n, "same", 9_000_000);
+        }
+        put(l.path(), "other", "x", 9_000_000);
+        put(r.path(), "other", "yy", 9_000_000);
+        let prog = Progress::default();
+        let opts = Options {
+            content: true,
+            ..Options::default()
+        };
+        run(l.path(), r.path(), opts, NameRule::EXACT, &no(), &prog).unwrap();
+        assert_eq!(prog.content_total.load(Ordering::Relaxed), 3);
+        assert_eq!(prog.content_done.load(Ordering::Relaxed), 3);
+    }
+
+    fn put(root: &Path, rel: &str, text: &str, secs: u64) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, text).unwrap();
+        set_mtime(&p, secs);
     }
 }

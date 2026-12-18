@@ -66,6 +66,8 @@ pub struct OpReport {
     pub warnings: Vec<String>,
     /// Top-level sources that were fully copied / moved (not skipped, not partial).
     pub done_sources: Vec<PathBuf>,
+    /// Rows a folder compare skipped because they changed after it ran.
+    pub changed: usize,
 }
 
 impl OpReport {
@@ -80,6 +82,7 @@ impl OpReport {
             removed_dirs: vec![],
             warnings: vec![],
             done_sources: vec![],
+            changed: 0,
         }
     }
 }
@@ -114,6 +117,7 @@ impl Acc {
             removed_dirs: self.removed_dirs,
             warnings: self.warnings,
             done_sources: self.done_sources,
+            changed: 0,
         }
     }
 }
