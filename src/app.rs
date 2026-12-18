@@ -52,6 +52,10 @@ pub enum PendingAction {
     Mkdir {
         at: PanelsAt,
     },
+    /// `+` / `-`: the pattern of the files to select / unselect.
+    SelectPattern {
+        select: bool,
+    },
     Rename {
         from: PathBuf,
         at: PanelsAt,
@@ -651,6 +655,8 @@ pub struct App {
     pending_run: Option<RunJob>,
     /// The open `:` command line.
     pub cmdline: Option<CmdLine>,
+    /// The open quick-filter input (it edits the active panel's filter).
+    pub filter_input: Option<FilterInput>,
     pub cmd_history: History,
     pending_shell: Option<ShellJob>,
     /// Shell used for `-c` commands (`$SHELL`, else `/bin/sh`).
@@ -728,6 +734,16 @@ pub struct App {
 /// A prompt answered after its panels moved (a connect or a load landed).
 fn panels_changed_msg() -> &'static str {
     crate::i18n::t("패널이 바뀌어 작업을 취소함", "Panels changed, cancelled")
+}
+
+/// The text being typed in the quick filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterInput {
+    /// The panel whose filter this edits (the one active when it opened).
+    pub panel: usize,
+    pub value: String,
+    /// Cursor as a char index.
+    pub cursor: usize,
 }
 
 /// Which panel was active and where each one was (server and folder).
@@ -814,6 +830,7 @@ impl App {
             text_probe: Arc::new(probe_text),
             pending_run: None,
             cmdline: None,
+            filter_input: None,
             cmd_history: History::default(),
             pending_shell: None,
             shell_path: cmdline::default_shell(
@@ -1680,7 +1697,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.sync_filter();
         self.handle_key_inner(key);
+        self.sync_filter();
         self.track_history();
         // Any overlay opened by this key supersedes a pending text probe.
         if self.dialog.is_some()
@@ -1698,6 +1717,10 @@ impl App {
         }
         if self.cmdline.is_some() {
             self.handle_cmdline_key(key);
+            return;
+        }
+        if self.filter_input.is_some() {
+            self.handle_filter_key(key);
             return;
         }
         if self.dialog.is_some() {
@@ -1760,6 +1783,108 @@ impl App {
                 self.run_command_line(cmd.trim());
             }
         }
+    }
+
+    /// Quick filter (Ctrl+F): open the input on the active panel's filter.
+    fn open_filter(&mut self) {
+        self.status = None;
+        let value = self.active_panel().filter().unwrap_or("").to_string();
+        self.filter_input = Some(FilterInput {
+            panel: self.active,
+            cursor: value.chars().count(),
+            value,
+        });
+    }
+
+    /// Each edit narrows the panel at once; Enter keeps the filter, Esc
+    /// removes it. Up/Down and paging still move the cursor in the list.
+    fn handle_filter_key(&mut self, key: KeyEvent) {
+        let page = self.page_height.max(1);
+        let Some(input) = self.filter_input.as_mut() else {
+            return;
+        };
+        let idx = input.panel.min(1);
+        match key.code {
+            KeyCode::Esc => {
+                self.filter_input = None;
+                self.panels[idx].clear_filter();
+            }
+            KeyCode::Enter => {
+                self.filter_input = None;
+                self.panels[idx].commit_filter();
+            }
+            KeyCode::Up => self.panels[idx].move_up(),
+            KeyCode::Down => self.panels[idx].move_down(),
+            KeyCode::PageUp => self.panels[idx].page_up(page),
+            KeyCode::PageDown => self.panels[idx].page_down(page),
+            _ => {
+                let before = input.value.clone();
+                crate::dialog::input_key(&mut input.value, &mut input.cursor, key);
+                if input.value != before {
+                    let text = input.value.clone();
+                    self.panels[idx].preview_filter(&text);
+                }
+            }
+        }
+    }
+
+    /// Keep the typing state honest: the filter input ends (what it hides
+    /// leaves the selection) when another window shows or another panel
+    /// became active, and no panel stays in typing mode without an input.
+    fn sync_filter(&mut self) {
+        let other_window = self.dialog.is_some()
+            || self.screen.is_some()
+            || self.viewer.is_some()
+            || self.menu.is_some()
+            || self.tree.is_some()
+            || self.cmdline.is_some();
+        // its panel went to another folder: the filter was dropped with the
+        // old listing, and the typed text is not about the new one
+        let dropped = |f: &FilterInput, panels: &[Panel; 2]| {
+            !f.value.trim().is_empty() && panels[f.panel].filter().is_none()
+        };
+        if let Some(f) = &self.filter_input
+            && (other_window || f.panel != self.active || dropped(f, &self.panels))
+        {
+            self.filter_input = None;
+        }
+        let open = self.filter_input.as_ref().map(|f| f.panel);
+        for (i, panel) in self.panels.iter_mut().enumerate() {
+            if panel.editing && open != Some(i) {
+                panel.commit_filter();
+            }
+        }
+    }
+
+    /// `+` / `-`: ask for a pattern.
+    fn open_select_pattern(&mut self, select: bool) {
+        self.status = None;
+        let (title, prompt) = if select {
+            (
+                crate::i18n::t("선택", "Select"),
+                crate::i18n::t(
+                    "패턴 (; 로 여러 개, 폴더는 끝에 /):",
+                    "Pattern (; for several, / ends a folder):",
+                ),
+            )
+        } else {
+            (
+                crate::i18n::t("선택 해제", "Unselect"),
+                crate::i18n::t(
+                    "패턴 (; 로 여러 개, 폴더는 끝에 /):",
+                    "Pattern (; for several, / ends a folder):",
+                ),
+            )
+        };
+        self.dialog = Some((
+            Dialog::input(title, prompt, "*"),
+            PendingAction::SelectPattern { select },
+        ));
+    }
+
+    fn selection_status(&mut self) {
+        let n = self.active_panel().selected.len();
+        self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
     }
 
     fn run_command_line(&mut self, cmd: &str) {
@@ -2342,6 +2467,13 @@ impl App {
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
             Action::Sort => self.open_sort(),
+            Action::Filter => self.open_filter(),
+            Action::SelectPattern => self.open_select_pattern(true),
+            Action::UnselectPattern => self.open_select_pattern(false),
+            Action::InvertSelect => {
+                self.active_panel_mut().invert_selection();
+                self.selection_status();
+            }
             Action::Confirm
             | Action::Cancel
             | Action::ScrollLeft
@@ -3397,6 +3529,7 @@ impl App {
         let spawned = self.tick_spawn() | self.tick_place() | self.tick_tree();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
+        self.sync_filter();
         // the Classic clock: redraw once the minute it shows has passed
         let minute = self.mode == Mode::Classic
             && self
@@ -4149,6 +4282,10 @@ impl App {
             {
                 self.status = Some(panels_changed_msg().into());
             }
+            (PendingAction::SelectPattern { select }, DialogResult::Submitted(text)) => {
+                self.active_panel_mut().select_matching(&text, select);
+                self.selection_status();
+            }
             (PendingAction::Mkdir { .. }, DialogResult::Submitted(name)) => {
                 if self.busy() {
                     self.status =
@@ -4380,7 +4517,19 @@ impl App {
             theme: &themes[self.active],
             panel_themes: [&themes[0], &themes[1]],
             fkeys: &fkeys,
-            cmdline: self.cmdline.as_ref().map(|c| (c.value.as_str(), c.cursor)),
+            cmdline: self
+                .cmdline
+                .as_ref()
+                .map(|c| (c.value.as_str(), c.cursor, None))
+                .or_else(|| {
+                    self.filter_input.as_ref().map(|f| {
+                        (
+                            f.value.as_str(),
+                            f.cursor,
+                            Some(crate::i18n::t("필터", "Filter")),
+                        )
+                    })
+                }),
             now: crate::clock::local(now_secs),
             icons: self.icons_on,
         };
@@ -6449,6 +6598,389 @@ mod tests {
             }
         );
         assert_eq!(files(&app), ["inner.txt", "a.big"], "smallest first");
+    }
+
+    mod filter_and_pattern {
+        use super::*;
+
+        /// `.., adir, bdir, a.rs, B.RS, c.md, f.txt, 한글 파일.rs`
+        fn files_app() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            for n in ["a.rs", "B.RS", "c.md", "한글 파일.rs"] {
+                fs::write(t.path().join(n), "x").unwrap();
+            }
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        fn shown(app: &App) -> Vec<String> {
+            app.panels[0]
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        }
+
+        fn ctrl_f(app: &mut App) {
+            press_mods(app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        #[test]
+        fn typing_narrows_the_list_live_and_enter_keeps_it() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            assert!(app.filter_input.is_some());
+            type_text(&mut app, "rs");
+            assert_eq!(
+                shown(&app),
+                ["..", "a.rs", "B.RS", "한글 파일.rs"],
+                "folders without rs are gone too"
+            );
+            press(&mut app, KeyCode::Backspace);
+            // `r` alone: adir, bdir and the three .rs files
+            assert_eq!(
+                shown(&app),
+                ["..", "adir", "bdir", "a.rs", "B.RS", "한글 파일.rs"]
+            );
+        }
+
+        #[test]
+        fn enter_closes_the_input_and_keeps_the_filter() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "*.md");
+            assert_eq!(shown(&app), ["..", "c.md"]);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.filter_input.is_none());
+            assert_eq!(shown(&app), ["..", "c.md"]);
+            // keys act on the list again
+            press(&mut app, KeyCode::Down);
+            assert_eq!(name_at(&app, 0), "c.md");
+        }
+
+        #[test]
+        fn esc_clears_the_filter_and_restores_the_list() {
+            let (_t, mut app) = files_app();
+            let full = shown(&app);
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.filter_input.is_none());
+            assert_eq!(app.panels[0].filter(), None);
+            assert_eq!(shown(&app), full);
+        }
+
+        #[test]
+        fn the_filter_key_again_reopens_with_the_current_text() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            press(&mut app, KeyCode::Enter);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+            assert_eq!(app.filter_input.as_ref().unwrap().value, "md");
+            press(&mut app, KeyCode::Backspace);
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(app.panels[0].filter(), None, "empty text = no filter");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(shown(&app).len(), 8);
+        }
+
+        #[test]
+        fn the_title_and_the_input_line_show_the_filter() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "rs");
+            let text = draw_text(&mut app, 100, 24);
+            assert!(
+                text.contains("필터: rs") || text.contains("Filter: rs"),
+                "input line: {text}"
+            );
+            assert!(
+                text.contains("[필터: rs]") || text.contains("[filter: rs]"),
+                "title: {text}"
+            );
+            press(&mut app, KeyCode::Enter);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(!text.contains("Filter: rs") && !text.contains("필터: rs "));
+            assert!(text.contains("[필터: rs]") || text.contains("[filter: rs]"));
+        }
+
+        #[test]
+        fn arrow_keys_move_the_cursor_while_typing() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "rs");
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(name_at(&app, 0), "B.RS");
+            assert!(app.filter_input.is_some());
+        }
+
+        #[test]
+        fn entering_a_folder_clears_the_filter_and_a_reload_keeps_it() {
+            let (t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "d");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(shown(&app), ["..", "adir", "bdir", "c.md"]);
+            fs::create_dir(t.path().join("ddir")).unwrap();
+            fs::write(t.path().join("zz.rs"), "x").unwrap();
+            app.reload_both();
+            settle(&mut app);
+            assert_eq!(shown(&app), ["..", "adir", "bdir", "ddir", "c.md"]);
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].filter(), None);
+            assert_eq!(shown(&app), ["..", "inner.txt"]);
+        }
+
+        fn selected(app: &App) -> Vec<String> {
+            let mut v: Vec<String> = app.panels[0]
+                .selected
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+
+        #[test]
+        fn typing_a_glob_does_not_lose_the_selection_on_the_way() {
+            let (t, mut app) = files_app();
+            fs::write(t.path().join("d.md"), "x").unwrap();
+            app.panels[0].reload();
+            for n in ["c.md", "d.md"] {
+                cursor_to(&mut app, n);
+                press(&mut app, KeyCode::Char(' '));
+            }
+            ctrl_f(&mut app);
+            for (i, c) in "*.md".chars().enumerate() {
+                press(&mut app, KeyCode::Char(c));
+                assert_eq!(selected(&app), ["c.md", "d.md"], "after {i} chars");
+            }
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(selected(&app), ["c.md", "d.md"]);
+        }
+
+        #[test]
+        fn esc_keeps_the_selection_and_enter_drops_what_is_hidden() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            assert_eq!(selected(&app), ["a.rs"], "untouched while typing");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(selected(&app), ["a.rs"]);
+            assert_eq!(shown(&app).len(), 8);
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            press(&mut app, KeyCode::Enter);
+            assert!(selected(&app).is_empty(), "a.rs is not shown: dropped");
+        }
+
+        #[test]
+        fn a_reload_while_typing_keeps_the_hidden_selection_and_after_enter_prunes() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            app.panels[0].reload();
+            assert_eq!(selected(&app), ["a.rs"]);
+            press(&mut app, KeyCode::Enter);
+            app.panels[0].selected.insert("a.rs".into());
+            app.panels[0].reload();
+            assert!(
+                selected(&app).is_empty(),
+                "a committed filter prunes on reload"
+            );
+        }
+
+        #[test]
+        fn switching_the_active_panel_ends_typing_and_prunes_the_old_panel() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            assert_eq!(selected(&app), ["a.rs"]);
+            // what a finished connect does to the active panel
+            app.active = 1;
+            app.tick();
+            assert!(app.filter_input.is_none());
+            assert!(!app.panels[0].editing);
+            assert!(selected(&app).is_empty(), "hidden items left the selection");
+            app.panels[0].reload();
+            assert!(selected(&app).is_empty());
+            assert_eq!(
+                app.panels[0].filter(),
+                Some("md"),
+                "the filter itself stays"
+            );
+        }
+
+        #[test]
+        fn the_input_closes_when_its_panel_lands_in_another_folder() {
+            let (t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            // a load started before Ctrl+F lands on the same panel
+            let sub = t.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let to = app.panels[0].cwd.join("sub");
+            app.panels[0].set_location(crate::vfs::Location::Local, to);
+            app.panels[0].reload();
+            app.tick();
+            assert!(
+                app.filter_input.is_none(),
+                "no stale text over the new folder"
+            );
+            assert_eq!(app.panels[0].filter(), None);
+            press(&mut app, KeyCode::Char('x'));
+            assert_eq!(app.panels[0].filter(), None, "keys are panel keys again");
+        }
+
+        #[test]
+        fn a_blank_filter_does_not_wipe_the_selection_on_reload() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            press(&mut app, KeyCode::Char(' '));
+            app.panels[0].reload();
+            assert_eq!(selected(&app), ["a.rs"]);
+            press(&mut app, KeyCode::Esc);
+            app.panels[0].reload();
+            assert_eq!(selected(&app), ["a.rs"]);
+        }
+
+        #[test]
+        fn a_window_that_opens_meanwhile_gets_the_keys_and_closes_the_input() {
+            let (_t, mut app) = files_app();
+            cursor_to(&mut app, "a.rs");
+            press(&mut app, KeyCode::Char(' '));
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            // e.g. an overwrite question from a running copy
+            app.dialog = Some((
+                Dialog::input("t", "p", ""),
+                PendingAction::SelectPattern { select: true },
+            ));
+            press(&mut app, KeyCode::Char('x'));
+            assert!(app.filter_input.is_none());
+            assert_eq!(app.panels[0].filter(), Some("md"), "not edited by the key");
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Input { ref value, .. }, _)) if value == "x"
+            ));
+            assert!(!app.panels[0].editing);
+            assert!(selected(&app).is_empty());
+        }
+
+        #[test]
+        fn plus_selects_by_pattern_minus_unselects_star_inverts() {
+            let (_t, mut app) = files_app();
+            press(&mut app, KeyCode::Char('+'));
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Input { ref value, .. }, PendingAction::SelectPattern { select: true }))
+                    if value == "*"
+            ));
+            // replace the initial `*`
+            press(&mut app, KeyCode::Backspace);
+            type_text(&mut app, "*.rs");
+            press(&mut app, KeyCode::Enter);
+            let mut sel: Vec<String> = app.panels[0]
+                .selected
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            sel.sort();
+            assert_eq!(sel, ["B.RS", "a.rs", "한글 파일.rs"]);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(
+                text.contains("3개 선택") || text.contains("3 selected"),
+                "{text}"
+            );
+            // unselect one with `-`
+            press(&mut app, KeyCode::Char('-'));
+            press(&mut app, KeyCode::Backspace);
+            type_text(&mut app, "b.rs");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.panels[0].selected.len(), 2);
+            // `*` swaps files: c.md and f.txt come in, the two others go
+            press(&mut app, KeyCode::Char('*'));
+            let mut sel: Vec<String> = app.panels[0]
+                .selected
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            sel.sort();
+            assert_eq!(sel, ["B.RS", "c.md", "f.txt"]);
+        }
+
+        #[test]
+        fn pattern_dialog_escape_changes_nothing_and_folders_need_a_slash() {
+            let (_t, mut app) = files_app();
+            press(&mut app, KeyCode::Char('+'));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none() && app.panels[0].selected.is_empty());
+            press(&mut app, KeyCode::Char('+'));
+            press(&mut app, KeyCode::Enter); // `*`
+            assert!(
+                !app.panels[0]
+                    .selected
+                    .contains(std::ffi::OsStr::new("adir"))
+            );
+            press(&mut app, KeyCode::Char('+'));
+            press(&mut app, KeyCode::Backspace);
+            type_text(&mut app, "a*/");
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.panels[0]
+                    .selected
+                    .contains(std::ffi::OsStr::new("adir"))
+            );
+        }
+
+        #[test]
+        fn delete_after_filtering_leaves_out_what_is_hidden() {
+            let (t, mut app) = files_app();
+            press(&mut app, KeyCode::Char('+'));
+            press(&mut app, KeyCode::Enter); // every file
+            assert_eq!(app.panels[0].selected.len(), 5);
+            ctrl_f(&mut app);
+            type_text(&mut app, "*.md");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.panels[0].selected.len(), 1);
+            press(&mut app, KeyCode::F(8));
+            let Some((_, PendingAction::Trash { paths })) = &app.dialog else {
+                panic!("no trash dialog: {:?}", app.dialog);
+            };
+            assert_eq!(paths, &[app.panels[0].cwd.join("c.md")]);
+            drop(t);
+        }
+
+        #[test]
+        fn pattern_select_only_reaches_what_the_filter_shows() {
+            let (_t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('+'));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.panels[0].selected.len(), 1);
+            press(&mut app, KeyCode::Esc); // nothing open: harmless
+            assert_eq!(app.panels[0].filter(), Some("md"));
+        }
     }
 
     #[test]

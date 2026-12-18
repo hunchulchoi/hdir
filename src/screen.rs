@@ -118,6 +118,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::History => t("최근 경로", "History"),
         Action::Tree => t("디렉터리 트리", "Directory tree"),
         Action::Sort => t("정렬", "Sort"),
+        Action::Filter => t("빠른 필터", "Quick filter"),
+        Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
+        Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
+        Action::InvertSelect => t("선택 반전", "Invert selection"),
         Action::ToggleMarkdown => t(
             "서식 / 원문 전환 (Markdown)",
             "Formatted / source (Markdown)",
