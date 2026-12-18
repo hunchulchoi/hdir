@@ -165,18 +165,20 @@ fn leave(skips: &mut Skips, left_out: &mut LeftOut, all: &[&[u8]], why: Why) {
 /// between parts; `..` allowed): an error when it is empty, absolute, has a
 /// drive, stream or `\`, or a part Windows would read as another item.
 pub fn link_target(raw: &[u8]) -> Result<PathBuf, String> {
-    let to = utf8(raw)?;
-    if to.starts_with('/') {
-        return Err(crate::tr!(
-            "링크 대상이 절대 경로라 받지 않음: {}",
-            "Not received, the link points to an absolute path: {}",
-            to
-        ));
-    }
+    let refused = || {
+        crate::tr!(
+            "절대 경로나 Windows에서 쓸 수 없는 경로를 가리키는 링크라 받지 않음: -> {}",
+            "Not received, the link points to an absolute path or one Windows cannot use: -> {}",
+            String::from_utf8_lossy(raw)
+        )
+    };
+    let Ok(to) = std::str::from_utf8(raw) else {
+        return Err(refused());
+    };
     let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
     let fine = |p: &&str| matches!(*p, "." | "..") || windows_part_ok(p);
-    if parts.is_empty() || !parts.iter().all(fine) {
-        return Err(bad_name(to));
+    if to.starts_with('/') || parts.is_empty() || !parts.iter().all(fine) {
+        return Err(refused());
     }
     Ok(PathBuf::from(parts.join(std::path::MAIN_SEPARATOR_STR)))
 }
@@ -241,6 +243,24 @@ fn is_reparse(m: &std::fs::Metadata) -> bool {
     }
 }
 
+/// What to tell when the link `rel` could not be made.
+fn link_error(rel: &Path, e: &io::Error) -> String {
+    // ERROR_PRIVILEGE_NOT_HELD
+    if e.raw_os_error() == Some(1314) {
+        crate::tr!(
+            "{}: 이 Windows 계정은 심볼릭 링크를 만들 수 없어 받지 않음. 설정의 개발자 모드를 켜거나 링크가 없는 폴더를 받으세요",
+            "{}: not received, this Windows account cannot make symbolic links. Turn on Developer Mode in Settings, or receive a folder without links",
+            rel.display()
+        )
+    } else {
+        crate::tr!(
+            "받은 묶음을 풀 수 없음: {}: {e}",
+            "Cannot unpack what was received: {}: {e}",
+            rel.display()
+        )
+    }
+}
+
 /// Stops reading once `cancel` is set.
 struct Cancellable<'a, R> {
     inner: R,
@@ -285,8 +305,8 @@ impl Why {
                 "link target Windows cannot use",
             ),
             Why::NoLinkRight => t(
-                "링크를 만들 권한이 없음 (개발자 모드나 관리자 권한 필요)",
-                "no right to make links (needs Developer Mode or administrator)",
+                "이 계정은 링크를 만들 수 없음 (설정에서 개발자 모드를 켜면 받을 수 있음)",
+                "this account cannot make links (turn on Developer Mode in Settings)",
             ),
             Why::Kind => t("Windows에 없는 종류", "a kind Windows does not have"),
             Why::HardLink => t(
@@ -549,12 +569,7 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<Skips, 
                     .join("/"),
                 why: Why::NoLinkRight,
             }),
-            Err(e) => {
-                return Err(failed(io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", rel.display()),
-                )));
-            }
+            Err(e) => return Err(link_error(rel, &e)),
         }
     }
     // nothing of the item came: that is no success
@@ -712,6 +727,21 @@ mod tests {
         }
         let sep = std::path::MAIN_SEPARATOR_STR;
         assert_eq!(link_target(b"f").unwrap(), Path::new("f"));
+        let e = link_target(b"/etc/hostname").unwrap_err();
+        assert!(e.contains("-> /etc/hostname"), "{e}");
+        assert!(
+            !e.contains(&bad_name("/etc/hostname")),
+            "a link, not a name: {e}"
+        );
+        let e = link_target(b"\xff").unwrap_err();
+        assert!(e.contains("-> "), "{e}");
+        // an item that is only such a link: not received, told with the
+        // link's own name and why
+        let t = tempfile::tempdir().unwrap();
+        let a = archive(&[(b"ln", T::Symlink, b"/etc/hostname")]);
+        let e = unpack(&a[..], t.path(), &AtomicBool::new(false)).unwrap_err();
+        assert!(e.ends_with(": ln"), "{e}");
+        assert!(e.contains(&Why::LinkAbsolute.text()), "{e}");
         let up = format!("..{sep}lib{sep}x");
         assert_eq!(link_target(b"../lib//x").unwrap(), Path::new(&up));
         for bad in [
@@ -918,6 +948,24 @@ mod tests {
         a.extend(archive(&[(b"short", T::Regular, b"p")]));
         assert!(unpack(&a[..], t.path(), &AtomicBool::new(false)).is_err());
         assert!(names(t.path()).is_empty());
+    }
+
+    #[test]
+    fn no_right_to_make_links_says_what_to_do() {
+        let w = link_error(Path::new("d"), &io::Error::from_raw_os_error(1314));
+        assert!(
+            w.contains("개발자 모드") || w.contains("Developer Mode"),
+            "{w}"
+        );
+        assert!(w.starts_with("d: "), "{w}");
+        let w = link_error(
+            Path::new("d"),
+            &io::Error::from(io::ErrorKind::AlreadyExists),
+        );
+        assert!(
+            !w.contains("개발자 모드") && !w.contains("Developer Mode"),
+            "{w}"
+        );
     }
 
     #[test]
