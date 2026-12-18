@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::assoc::{AssocRule, AssocTable};
 use crate::i18n::{self, Lang};
+use crate::icons::{self, IconMode};
 use crate::keymap::{self, Keymap, KeysConfig};
 use crate::servers::ServerConfig;
 use crate::theme::{self, Theme};
@@ -74,6 +75,8 @@ pub struct Config {
     pub servers: Vec<ServerConfig>,
     /// `ko`, `en` or `auto`; see [`crate::i18n`].
     pub lang: Option<String>,
+    /// `none` (default) or `nerd`; see [`crate::icons`].
+    pub icons: Option<String>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -159,6 +162,8 @@ pub struct Settings {
     pub assoc: AssocTable,
     /// Screen language from the config; `None` keeps the startup language.
     pub lang: Option<Lang>,
+    /// File-type icons in the lists; off unless the config says `nerd`.
+    pub icons: IconMode,
     /// config, keymap, theme and assoc warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -181,6 +186,14 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             None
         }
         None => None,
+    };
+    let icons = match config.icons.as_deref().map(icons::parse_setting) {
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
+            warnings.push(format!("config: {e}"));
+            IconMode::None
+        }
+        None => IconMode::None,
     };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
@@ -207,6 +220,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         dev,
         assoc,
         lang,
+        icons,
         warnings,
     }
 }
@@ -535,6 +549,31 @@ cmd = "x {}"
         assert_eq!(
             s.keymap.lookup(keymap::Context::Panel, &ev),
             Some(keymap::Action::Copy)
+        );
+    }
+
+    #[test]
+    fn icons_setting_defaults_off_is_read_and_a_bad_one_warns() {
+        use crate::icons::IconMode;
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).icons, IconMode::None);
+        assert_eq!(load_settings(None).icons, IconMode::None);
+
+        write_cfg(tmp.path(), "icons = \"nerd\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(s.icons, IconMode::Nerd);
+
+        write_cfg(tmp.path(), "icons = \"none\"\n");
+        assert_eq!(load_settings(Some(tmp.path())).icons, IconMode::None);
+
+        write_cfg(tmp.path(), "icons = \"emoji\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.icons, IconMode::None);
+        assert!(
+            s.warnings.iter().any(|w| w.contains("emoji")),
+            "{:?}",
+            s.warnings
         );
     }
 

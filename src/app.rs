@@ -4294,6 +4294,7 @@ impl App {
             fkeys: &fkeys,
             cmdline: self.cmdline.as_ref().map(|c| (c.value.as_str(), c.cursor)),
             now: crate::clock::local(now_secs),
+            icons: self.settings.icons == crate::icons::IconMode::Nerd,
         };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
