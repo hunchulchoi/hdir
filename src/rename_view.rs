@@ -186,6 +186,14 @@ impl RenameForm {
             }
             KeyCode::Tab if !shift => self.focus = (self.focus + 1) % FIELDS,
             KeyCode::Tab | KeyCode::BackTab => self.focus = (self.focus + FIELDS - 1) % FIELDS,
+            KeyCode::F(5) => {
+                self.regex = !self.regex;
+                self.refresh();
+            }
+            KeyCode::F(6) => {
+                self.ignore_case = !self.ignore_case;
+                self.refresh();
+            }
             KeyCode::Char(c) if alt && c.eq_ignore_ascii_case(&'x') => {
                 self.regex = !self.regex;
                 self.refresh();
@@ -274,8 +282,8 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
         " Rename many · {changes} of {total} change · {dir} "
     );
     let hint = crate::i18n::t(
-        " Tab 다음 · Enter 적용 · Esc 취소 · Alt+X 정규식 · Alt+I 대소문자 · ↑↓ 스크롤 ",
-        " Tab next · Enter apply · Esc cancel · Alt+X regex · Alt+I case · ↑↓ scroll ",
+        " Tab 다음 · Enter 적용 · Esc 취소 · F5/Alt+X 정규식 · F6/Alt+I 대소문자 · ↑↓ ",
+        " Tab next · Enter apply · Esc cancel · F5/Alt+X regex · F6/Alt+I case · ↑↓ ",
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -341,7 +349,7 @@ pub fn render(frame: &mut ratatui::Frame, form: &mut RenameForm, theme: &crate::
     let check = |on: bool| if on { "[x]" } else { "[ ]" };
     spans.push(Span::styled(
         format!(
-            "{} {} Alt+X  {} {} Alt+I",
+            "{} {} (F5)  {} {} (F6)",
             check(form.regex),
             crate::i18n::t("정규식", "Regex"),
             check(form.ignore_case),
@@ -544,6 +552,20 @@ mod tests {
     }
 
     #[test]
+    fn f5_and_f6_toggle_too_for_terminals_where_alt_is_a_compose_key() {
+        let mut f = form(&["a.txt"]);
+        press(&mut f, KeyCode::F(5));
+        assert!(f.regex && !f.ignore_case);
+        press(&mut f, KeyCode::F(6));
+        assert!(f.ignore_case);
+        press(&mut f, KeyCode::F(5));
+        press(&mut f, KeyCode::F(6));
+        assert!(!f.regex && !f.ignore_case);
+        // and they type nothing into the field
+        assert_eq!(f.fields[TEMPLATE].value, "[N].[E]");
+    }
+
+    #[test]
     fn alt_i_toggles_ignore_case() {
         let mut f = form(&["ABC.txt"]);
         press(&mut f, KeyCode::Tab);
@@ -661,7 +683,7 @@ mod tests {
     fn the_form_and_the_preview_are_drawn() {
         let mut f = form(&["a.txt", "b c.txt", "여행.jpg"]);
         set(&mut f, "img_[C].[E]");
-        let rows = crate::i18n::with_lang(crate::i18n::Lang::En, || drawn(&mut f, 70, 14));
+        let rows = crate::i18n::with_lang(crate::i18n::Lang::En, || drawn(&mut f, 80, 14));
         let all = rows.join("\n");
         assert!(
             rows[0].contains("Rename many") && rows[0].contains("3 of 3"),
@@ -674,7 +696,9 @@ mod tests {
         assert!(rows[2].starts_with("│Find:"), "{all}");
         assert!(rows[3].starts_with("│Replace:"), "{all}");
         assert!(
-            rows[4].contains("Start: 1") && rows[4].contains("[ ] Regex Alt+X"),
+            rows[4].contains("Start: 1")
+                && rows[4].contains("[ ] Regex (F5)")
+                && rows[4].contains("[ ] Ignore case (F6)"),
             "{all}"
         );
         assert!(rows[5].contains("Enter: rename 3"), "{all}");

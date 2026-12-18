@@ -49,6 +49,8 @@ pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 /// What a currently open dialog will do once answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
+    /// A message to read; Enter or Esc closes it.
+    Notice,
     Mkdir {
         at: PanelsAt,
     },
@@ -581,6 +583,40 @@ fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
     } else {
         cwd.join(expanded)
     }
+}
+
+/// The lines of the dialog shown when a failed batch could not be put back
+/// completely: what is left under which name, and what to do.
+fn stranded_lines(e: &crate::rename::BatchError) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let mut lines = vec![
+        e.message.clone(),
+        String::new(),
+        crate::i18n::t(
+            "되돌리지 못한 파일 (지금 이름 → 원래 이름):",
+            "Files left behind (name now → original name):",
+        )
+        .into(),
+    ];
+    for (now, was) in e.stranded.iter().take(SHOWN) {
+        lines.push(format!("  {now} → {was}"));
+    }
+    if e.stranded.len() > SHOWN {
+        lines.push(crate::tr!(
+            "  … 외 {}개",
+            "  … and {} more",
+            e.stranded.len() - SHOWN
+        ));
+    }
+    lines.push(String::new());
+    lines.push(
+        crate::i18n::t(
+            "이름을 직접 원래대로 바꿔 주세요.",
+            "Rename them back by hand.",
+        )
+        .into(),
+    );
+    lines
 }
 
 fn conflict_dialog(dest: &std::path::Path) -> Dialog {
@@ -3923,6 +3959,17 @@ impl App {
                         ));
                     }
                     self.status = Some(msg);
+                    if !e.stranded.is_empty() {
+                        // a status line is too easy to miss: names are left
+                        // under temporary names
+                        self.dialog = Some((
+                            Dialog::danger(
+                                crate::i18n::t("이름 변경 실패", "Rename failed"),
+                                stranded_lines(&e),
+                            ),
+                            PendingAction::Notice,
+                        ));
+                    }
                 }
             },
             (
@@ -7475,6 +7522,74 @@ mod tests {
             assert!(!t.path().join(".1").exists());
             assert_eq!(fs::read_to_string(t.path().join(".2")).unwrap(), "H");
             assert!(app.undo.is_empty(), "nothing to undo");
+        }
+
+        #[test]
+        fn a_failed_rollback_opens_a_dialog_listing_what_is_left() {
+            use crate::rename::BatchError;
+            let (_t, mut app) = rename_app();
+            let e = BatchError {
+                message: "boom".into(),
+                rolled_back: false,
+                stranded: vec![
+                    (".hdir-rename-a 한글.1.tmp".into(), "a 한글".into()),
+                    ("x".into(), "y".into()),
+                ],
+            };
+            app.task = Some(BgTask {
+                rx: {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    tx.send(BgResult::MultiRename(Err(e))).unwrap();
+                    rx
+                },
+                kind: BgKind::MultiRename {
+                    panel: 0,
+                    dir: app.panels[0].cwd.clone(),
+                    pairs: vec![("a".into(), "b".into())],
+                    focus: None,
+                },
+            });
+            settle_task(&mut app);
+            let (dlg, _) = app.dialog.as_ref().expect("a dialog that cannot be missed");
+            let Dialog::Confirm { message, .. } = dlg else {
+                panic!("{dlg:?}");
+            };
+            let all = message.join("\n");
+            assert!(
+                all.contains(".hdir-rename-a 한글.1.tmp") && all.contains("a 한글"),
+                "{all}"
+            );
+            assert!(all.contains("x") && all.contains("boom"), "{all}");
+            assert!(app.undo.is_empty());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_clean_rollback_needs_no_dialog() {
+            use crate::rename::BatchError;
+            let (_t, mut app) = rename_app();
+            let e = BatchError {
+                message: "boom".into(),
+                rolled_back: true,
+                stranded: Vec::new(),
+            };
+            app.task = Some(BgTask {
+                rx: {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    tx.send(BgResult::MultiRename(Err(e))).unwrap();
+                    rx
+                },
+                kind: BgKind::MultiRename {
+                    panel: 0,
+                    dir: app.panels[0].cwd.clone(),
+                    pairs: vec![],
+                    focus: None,
+                },
+            });
+            settle_task(&mut app);
+            assert!(app.dialog.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("boom")));
         }
 
         #[test]
