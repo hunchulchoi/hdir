@@ -38,10 +38,22 @@ fn plain(p: &Path) -> PathBuf {
 }
 
 fn env() -> Env {
-    let root = tempfile::tempdir().unwrap();
+    env_named("hdir 한글 repo")
+}
+
+fn env_named(repo_name: &str) -> Env {
+    env_in(None, repo_name)
+}
+
+/// `parent`: where the temp dir goes (default: the system temp dir).
+fn env_in(parent: Option<&Path>, repo_name: &str) -> Env {
+    let root = match parent {
+        Some(p) => tempfile::tempdir_in(p).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
     let base = plain(&fs::canonicalize(root.path()).unwrap());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = base.join("hdir 한글 repo");
+    let repo = base.join(repo_name);
     fs::create_dir_all(repo.join("scripts")).unwrap();
     fs::create_dir_all(repo.join("shell")).unwrap();
     fs::copy(
@@ -336,6 +348,7 @@ fn profile_line_is_added_once_and_quoted_for_odd_paths() {
         assert!(ok, "{out}");
     }
     let text = fs::read_to_string(&profile).unwrap();
+    let text = text.trim_start_matches('\u{feff}');
     assert!(text.starts_with("Set-Alias ll Get-ChildItem"), "{text}");
     let script = e.repo.join("shell").join("hdir.ps1");
     assert_eq!(
@@ -430,4 +443,252 @@ fn the_build_step_runs_cargo_install_on_the_repo_root_locked() {
         "{logged}"
     );
     assert!(logged.trim_end().ends_with("--locked"), "{logged}");
+}
+
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Dot-source `profile` in `exe` and report whether `h` is a function.
+fn loads_h(exe: &str, profile: &Path) -> (bool, String) {
+    let mut c = Command::new(exe);
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(format!(
+            ". '{}'; if (Get-Command h -CommandType Function -ErrorAction SilentlyContinue) {{ 'LOADED' }}",
+            profile.to_string_lossy().replace('\'', "''")
+        ))
+        .env_remove("PSModulePath"); // keep 5.1 away from pwsh 7's modules
+    let out = c.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (text.contains("LOADED"), text)
+}
+
+#[test]
+fn a_bomless_profile_gets_a_bom_when_the_path_is_not_ascii() {
+    need_pwsh!();
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    fs::write(&profile, "Set-Alias ll Get-ChildItem\r\n").unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let bytes = fs::read(&profile).unwrap();
+    assert_eq!(
+        &bytes[..3],
+        BOM,
+        "5.1 reads a BOM-less file as the ANSI code page"
+    );
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(text.starts_with("Set-Alias ll Get-ChildItem\r\n"), "{text}");
+    assert!(text.contains("hdir.ps1"), "{text}");
+}
+
+#[test]
+fn an_existing_bom_is_kept_not_doubled() {
+    need_pwsh!();
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    fs::write(&profile, b"\xEF\xBB\xBFSet-Alias ll Get-ChildItem\r\n").unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let bytes = fs::read(&profile).unwrap();
+    assert_eq!(&bytes[..3], BOM);
+    assert_ne!(&bytes[3..6], BOM, "no second BOM");
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(text.starts_with("Set-Alias ll Get-ChildItem\r\n"), "{text}");
+    assert_eq!(text.matches("hdir.ps1").count(), 1, "{text}");
+}
+
+#[test]
+fn an_all_ascii_profile_stays_without_a_bom() {
+    need_pwsh!();
+    // the system temp dir may be under a Korean user name: use a public, ASCII one
+    let public = PathBuf::from(std::env::var("PUBLIC").unwrap_or_default());
+    if !public.is_dir() || !public.to_string_lossy().is_ascii() {
+        eprintln!("skipped: no ASCII public dir");
+        return;
+    }
+    let e = env_in(Some(&public), "plain-repo");
+    assert!(e.base.to_string_lossy().is_ascii());
+    let profile = e.base.join("plain-profile.ps1");
+    fs::write(&profile, "Set-Alias ll Get-ChildItem\r\n").unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let bytes = fs::read(&profile).unwrap();
+    assert_ne!(&bytes[..3], BOM);
+    assert!(String::from_utf8(bytes).unwrap().contains("plain-repo"));
+}
+
+#[test]
+fn a_utf16_profile_is_refused_and_left_alone() {
+    need_pwsh!();
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "Set-Alias ll Get-ChildItem\r\n".encode_utf16() {
+        utf16.extend(u.to_le_bytes());
+    }
+    fs::write(&profile, &utf16).unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(!ok, "{out}");
+    assert_eq!(fs::read(&profile).unwrap(), utf16);
+    assert!(out.contains("UTF-16"), "{out}");
+}
+
+#[test]
+fn windows_powershell_5_1_loads_the_profile_the_script_wrote() {
+    need_pwsh!();
+    let has_51 = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", "exit 0"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_51 {
+        eprintln!("skipped: no powershell.exe");
+        return;
+    }
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    fs::write(&profile, "Set-Alias ll Get-ChildItem\r\n").unwrap(); // BOM-less, the risky case
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let (loaded, text) = loads_h("powershell.exe", &profile);
+    assert!(loaded, "{text}");
+}
+
+#[test]
+fn smart_single_quotes_in_the_path_are_doubled() {
+    need_pwsh!();
+    let e = env_named("repo \u{2018}q\u{2019} \u{201A}\u{201B}");
+    let profile = e.profile();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let text = fs::read_to_string(&profile).unwrap();
+    assert!(
+        text.contains("\u{2018}\u{2018}q\u{2019}\u{2019} \u{201A}\u{201A}\u{201B}\u{201B}"),
+        "{text}"
+    );
+    let (loaded, text) = loads_h("pwsh", &profile);
+    assert!(loaded, "{text}");
+    // a rerun sees the entry and adds nothing
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    assert_eq!(
+        fs::read_to_string(&profile)
+            .unwrap()
+            .matches("hdir.ps1")
+            .count(),
+        1
+    );
+}
+
+/// Run `Get-ExpectedFontSha256` with the test override set; `archive` is the
+/// `-FontArchive` given to the dot-sourced script. Nothing is downloaded.
+fn expected_hash(e: &Env, archive: Option<&str>) -> String {
+    let script = e.repo.join("scripts/install.ps1");
+    let extra = archive
+        .map(|a| format!(" -FontArchive '{a}'"))
+        .unwrap_or_default();
+    let out = Command::new("pwsh")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(format!(
+            ". '{}'{extra}; Get-ExpectedFontSha256",
+            script.display()
+        ))
+        .env("HDIR_INSTALL_TEST_SHA256", "ABCDEF")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn the_test_hash_override_needs_a_local_archive_and_warns() {
+    need_pwsh!();
+    let e = env();
+    let without = expected_hash(&e, None);
+    assert!(
+        without.contains("8d1597b1537afdc8f2f7c75036a8224bc837e6c248062b80013a13258258541d")
+            && !without.contains("abcdef"),
+        "{without}"
+    );
+    let with = expected_hash(&e, Some("x.zip"));
+    assert!(with.contains("abcdef"), "{with}");
+    assert!(
+        with.contains("HDIR_INSTALL_TEST_SHA256"),
+        "a warning: {with}"
+    );
+}
+
+#[test]
+fn profiles_with_their_own_font_are_warned_about_and_icons_are_not_assumed() {
+    need_pwsh!();
+    let e = env();
+    e.write_wt(
+        "{ \"profiles\": { \"defaults\": {}, \"list\": [ { \"name\": \"PS7\", \"font\": { \"face\": \"Consolas\" } }, { \"name\": \"Old\", \"fontFace\": \"Courier New\" }, { \"name\": \"Fine\" } ] } }",
+    );
+    let (ok, out) = e.run_yes(&["-NoShell"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("PS7") && out.contains("Consolas"), "{out}");
+    assert!(out.contains("Old") && !out.contains("Fine"), "{out}");
+    // the terminal font counts as not changed: icons = "nerd" is suggested
+    assert!(out.contains("icons = \"nerd\""), "{out}");
+    assert!(!out.contains("(auto)"), "{out}");
+    // defaults still got the font
+    let new = fs::read_to_string(e.wt()).unwrap();
+    assert!(new.contains(FAMILY), "{new}");
+}
+
+#[test]
+fn a_profile_with_a_nerd_font_of_its_own_still_counts_as_changed() {
+    need_pwsh!();
+    let e = env();
+    e.write_wt(
+        "{ \"profiles\": { \"defaults\": {}, \"list\": [ { \"name\": \"N\", \"font\": { \"face\": \"JetBrainsMono Nerd Font\" } } ] } }",
+    );
+    let (ok, out) = e.run_yes(&["-NoShell"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("(auto)"), "{out}");
+}
+
+#[test]
+fn under_the_test_switch_real_user_paths_are_refused() {
+    need_pwsh!();
+    let e = env();
+    // no -Yes: even if the guard were missing, nothing would be written
+    let real_local = std::env::var("LOCALAPPDATA").unwrap();
+    let real_app = std::env::var("APPDATA").unwrap();
+    let (ok, out) = e.run(&["-SkipBuild"], &[("LOCALAPPDATA", &real_local)]);
+    assert!(!ok && out.contains("LOCALAPPDATA"), "{out}");
+    let (ok, out) = e.run(&["-SkipBuild"], &[("APPDATA", &real_app)]);
+    assert!(!ok && out.contains("APPDATA"), "{out}");
+    // the real $PROFILE is the default without -ProfilePath
+    let (ok, out) = e.run(&["-SkipBuild"], &[]);
+    assert!(!ok && out.contains("-ProfilePath"), "{out}");
+    // injected paths and -NoShell are fine
+    let (ok, out) = e.run(&["-SkipBuild", "-NoShell"], &[]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn a_failing_step_sets_the_exit_code_but_later_steps_still_run() {
+    need_pwsh!();
+    let e = env();
+    // APPDATA\hdir is a file, so writing config.toml throws
+    fs::write(e.appdata.join("hdir"), "not a dir").unwrap();
+    let profile = e.profile();
+    let (ok, out) = e.run_yes(&[
+        "-NoTerminalFont",
+        "-IconsNerd",
+        "-ProfilePath",
+        &profile.to_string_lossy(),
+    ]);
+    assert!(!ok, "{out}");
+    assert!(
+        fs::read_to_string(&profile).unwrap().contains("hdir.ps1"),
+        "{out}"
+    );
 }

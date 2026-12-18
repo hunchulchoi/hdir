@@ -34,17 +34,20 @@ cargo build --release         # target/release/hdir
 릴리스 바이너리는 없으므로 clone한 폴더에서 스크립트를 실행하면 아래 단계를 차례로 처리합니다. 단계마다 묻고, 기본값은 대부분 "예"입니다. 수동 설치(`cargo install --path .`)만으로도 충분하며, 스크립트는 편의입니다.
 
 ```sh
-pwsh -File scripts/install.ps1     # Windows (PowerShell 7 또는 Windows PowerShell 5.1)
-sh scripts/install.sh              # macOS, Linux
+pwsh -File scripts/install.ps1                                  # Windows, PowerShell 7
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1    # Windows PowerShell 5.1
+sh scripts/install.sh                                           # macOS, Linux
 ```
+
+PowerShell 7과 5.1은 `$PROFILE`이 서로 다릅니다. 둘 다에서 `h`를 쓰려면 스크립트를 각각 한 번씩 실행하세요(두 번째는 `-SkipBuild -NoFont`로 충분합니다). 프로필은 실행 정책이 스크립트를 허용할 때만 읽힙니다. 5.1의 기본 정책(`Restricted`)에서는 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`가 필요합니다. 한글 경로가 있는 프로필은 5.1이 읽도록 UTF-8 BOM으로 저장합니다.
 
 | 단계 | 하는 일 |
 |---|---|
 | 1. 설치 | `cargo install --path <저장소> --locked`. `cargo`가 없으면 [rustup](https://rustup.rs) 안내 후 멈춥니다. |
 | 2. 아이콘 글꼴 | Nerd Fonts v3.5.1의 D2Coding(`D2KodingLigature Nerd Font Mono`) Regular·Bold를 사용자 폴더에 설치합니다. 공식 릴리스에서 내려받고 SHA-256을 고정값과 비교해, 다르면 아무것도 설치하지 않습니다. 글꼴은 SIL OFL 라이선스입니다. 이미 같은 크기의 파일이 있으면 건너뜁니다. 위치: Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts`(관리자 권한 불필요, 사용자 레지스트리에 등록), macOS `~/Library/Fonts`, Linux `${XDG_DATA_HOME:-~/.local/share}/fonts`(`fc-cache -f`). |
-| 3. 터미널 글꼴 | Windows: Windows Terminal `settings.json`이 있으면 `profiles.defaults.font.face`를 설정합니다(원본은 `settings.json.hdir-backup-<시각>`으로 백업, 주석·서식 유지, 결과가 파싱되지 않으면 되돌림). `defaults`에 이미 글꼴이 있거나 구조가 낯설면 건드리지 않고 직접 하는 방법만 알려 줍니다. macOS·Linux: 터미널별 설정 방법만 안내합니다. |
-| 4. icons | macOS·Linux: `auto`는 Windows Terminal만 감지하므로 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
-| 5. 셸 통합 | PowerShell `$PROFILE` 또는 `~/.bashrc`·`~/.zshrc`·`~/.config/fish/config.fish`에 `shell/hdir.*`를 불러오는 줄을 한 번만 추가합니다(백업 후, 경로는 인용). |
+| 3. 터미널 글꼴 | Windows: Windows Terminal `settings.json`이 있으면 `profiles.defaults.font.face`를 설정합니다(원본은 `settings.json.hdir-backup-<시각>`으로 백업, 주석·서식 유지, 결과가 파싱되지 않으면 되돌림). `defaults`에 이미 글꼴이 있거나 구조가 낯설면 건드리지 않고 직접 하는 방법만 알려 줍니다. `profiles.list`의 프로필이 자체 `font.face`를 가지면 그 프로필은 기본 글꼴을 따르지 않으므로 경고하고, 그 글꼴이 Nerd Font가 아니면 icons를 `auto`로 두어도 된다고 보지 않습니다. macOS·Linux: 터미널별 설정 방법만 안내합니다. |
+| 4. icons | macOS·Linux: `auto`는 Windows Terminal만 감지하므로 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음, 같은 폴더의 임시 파일에 써서 바꾸므로 실패해도 원본은 그대로). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
+| 5. 셸 통합 | PowerShell `$PROFILE`, 또는 현재 셸의 설정 파일에 `shell/hdir.*`를 불러오는 줄을 한 번만 추가합니다(백업 후, 경로는 인용). bash는 Linux에서 `~/.bashrc`, macOS에서 `~/.bash_profile`(터미널이 로그인 셸이라 이 파일을 읽습니다), zsh는 `$ZDOTDIR/.zshrc`(`ZDOTDIR`가 없으면 `~/.zshrc`), fish는 `~/.config/fish/config.fish`입니다. |
 
 옵션 (Windows / Unix):
 

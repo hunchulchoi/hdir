@@ -251,7 +251,13 @@ fn an_existing_icons_line_is_not_replaced_without_asking() {
 #[test]
 fn bashrc_line_is_added_once_and_quoted_for_odd_paths() {
     let e = env();
-    let rc = e.home.join(".bashrc");
+    // macOS login shells read .bash_profile, not .bashrc
+    let rc_name = if cfg!(target_os = "macos") {
+        ".bash_profile"
+    } else {
+        ".bashrc"
+    };
+    let rc = e.home.join(rc_name);
     fs::write(&rc, "alias ll='ls -l'").unwrap(); // no trailing newline
     for _ in 0..2 {
         let (ok, out) = e.run_yes(&["--no-font"]);
@@ -267,7 +273,10 @@ fn bashrc_line_is_added_once_and_quoted_for_odd_paths() {
         1,
         "added exactly once: {text}"
     );
-    assert_eq!(e.backups(&e.home, ".bashrc.hdir-backup-").len(), 1);
+    assert_eq!(
+        e.backups(&e.home, &format!("{rc_name}.hdir-backup-")).len(),
+        1
+    );
     // the line really loads the wrapper, spaces, Korean and the quote included
     let out = Command::new("bash")
         .arg("-c")
@@ -328,7 +337,7 @@ fn without_yes_and_without_a_terminal_optional_steps_are_skipped() {
     );
     assert!(ok, "{out}");
     assert!(!e.fonts().exists() && !e.config().exists());
-    assert!(!e.home.join(".bashrc").exists());
+    assert!(!e.home.join(".bashrc").exists() && !e.home.join(".bash_profile").exists());
 }
 
 #[test]
@@ -354,4 +363,87 @@ fn the_build_step_runs_cargo_install_on_the_repo_root_locked() {
         fs::read_to_string(&log).unwrap(),
         format!("install\n--path\n{}\n--locked\n", e.repo.display())
     );
+}
+
+#[test]
+fn zsh_honours_zdotdir() {
+    let e = env();
+    let zdot = e.base.join("zdot 한글");
+    fs::create_dir(&zdot).unwrap();
+    let (ok, out) = e.run(
+        &["--yes", "--skip-build", "--no-font"],
+        &[("SHELL", "/bin/zsh"), ("ZDOTDIR", &zdot.to_string_lossy())],
+    );
+    assert!(ok, "{out}");
+    assert!(
+        fs::read_to_string(zdot.join(".zshrc"))
+            .unwrap()
+            .contains("hdir.zsh'")
+    );
+    assert!(!e.home.join(".zshrc").exists());
+}
+
+#[test]
+fn a_config_that_cannot_be_written_is_left_intact_and_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let dir = e.config().parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).unwrap();
+    let original = "theme = \"mdir\"\n";
+    fs::write(e.config(), original).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let writable_anyway = fs::write(dir.join("probe"), "x").is_ok(); // root
+    let (ok, out) = e.run_yes(&["--no-shell", "--no-terminal-font", "--icons-nerd"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if writable_anyway {
+        eprintln!("skipped: directory permissions are not enforced here");
+        return;
+    }
+    assert!(!ok, "{out}");
+    assert_eq!(fs::read_to_string(e.config()).unwrap(), original);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no stray temp file");
+}
+
+/// Source the script (functions only) and run `code`.
+fn sourced(e: &Env, code: &str, extra: &[(&str, &str)]) -> String {
+    let mut c = Command::new("sh");
+    c.arg("-c")
+        .arg(format!(". \"$1\"; {code}"))
+        .arg("sh")
+        .arg(e.repo.join("scripts/install.sh"))
+        .env("HDIR_INSTALL_SOURCE_ONLY", "1");
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn the_test_hash_override_needs_a_local_archive_and_warns() {
+    let e = env();
+    let pinned = "acdc66f5df6e64a7e1d41f89930b163da5345cf45f7dd08e41a98da255002c95";
+    let over = [("HDIR_INSTALL_TEST_SHA256", "abcdef")];
+    let without = sourced(&e, "FONT_ARCHIVE=; expected_sha256 tar", &over);
+    assert!(
+        without.contains(pinned) && !without.contains("abcdef"),
+        "{without}"
+    );
+    let with = sourced(&e, "FONT_ARCHIVE=/x.tar; expected_sha256 tar", &over);
+    assert!(with.contains("abcdef"), "{with}");
+    assert!(
+        with.contains("HDIR_INSTALL_TEST_SHA256"),
+        "a warning: {with}"
+    );
+}
+
+#[test]
+fn source_only_mode_says_that_it_does_nothing() {
+    let e = env();
+    let out = sourced(&e, "true", &[]);
+    assert!(out.contains("HDIR_INSTALL_SOURCE_ONLY"), "{out}");
 }

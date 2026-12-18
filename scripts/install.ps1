@@ -57,6 +57,7 @@ function Confirm-Step([string]$Question, [bool]$Default = $true) {
 function Backup-File([string]$Path) {
     $backup = "$Path.hdir-backup-$($script:Stamp)"
     Copy-Item -LiteralPath $Path -Destination $backup -Force
+    $script:LastBackup = $backup
     Say "  백업: $backup"
 }
 
@@ -77,7 +78,9 @@ function Install-Hdir {
     }
     $cargoArgs = Get-CargoInstallArgs (Get-RepoRoot)
     Say "hdir 설치: cargo $($cargoArgs -join ' ')"
-    & cargo @cargoArgs
+    # 5.1은 stderr를 그대로 두면 오류로 바꾸지 않지만, 어느 쪽이든 진행 표시가 중단되지 않게 한다
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & cargo @cargoArgs } finally { $ErrorActionPreference = $old }
     if ($LASTEXITCODE -ne 0) {
         Say "cargo install이 실패했습니다 (코드 $LASTEXITCODE)."
         exit 1
@@ -86,8 +89,15 @@ function Install-Hdir {
 
 # ---- 2. 아이콘 글꼴 --------------------------------------------------------
 
+# 테스트 전용 환경 변수는 로컬 아카이브(-FontArchive)와 함께일 때만 따른다.
 function Get-ExpectedFontSha256 {
-    if ($env:HDIR_INSTALL_TEST_SHA256) { return $env:HDIR_INSTALL_TEST_SHA256.ToLowerInvariant() }
+    if ($env:HDIR_INSTALL_TEST_SHA256) {
+        if ($script:FontArchive) {
+            Say '경고: HDIR_INSTALL_TEST_SHA256 때문에 기대 해시를 바꿨습니다 (테스트 전용).'
+            return $env:HDIR_INSTALL_TEST_SHA256.ToLowerInvariant()
+        }
+        Say '경고: HDIR_INSTALL_TEST_SHA256은 -FontArchive와 함께일 때만 쓰므로 무시합니다.'
+    }
     return $script:FontSha256
 }
 
@@ -354,7 +364,42 @@ function Show-WtManualSteps([string]$Path, [string]$Reason) {
     Say "  (또는 $Path 의 profiles.defaults에 `"font`": { `"face`": `"$($script:FontFamily)`" } 추가)"
 }
 
-# 터미널 글꼴을 바꿨으면(또는 이미 그 글꼴이면) $true
+function Test-NerdFace([string]$Face) {
+    foreach ($f in $Face.Split(',')) {
+        $f = $f.Trim().ToLowerInvariant()
+        if ($f.Contains('nerd font') -or $f.EndsWith(' nf') -or $f.EndsWith(' nfm') -or $f.EndsWith(' nfp') -or $f.Contains(' nf ')) { return $true }
+    }
+    return $false
+}
+
+# profiles.list에서 자체 글꼴(font.face 또는 fontFace)을 가진 프로필들 (Name, Face)
+function Get-WtProfileFonts([string]$Text) {
+    $result = @()
+    try {
+        $json = (Convert-JsoncToJson $Text) | ConvertFrom-Json
+        foreach ($p in @($json.profiles.list)) {
+            if ($null -eq $p) { continue }
+            $face = $null
+            if ($p.PSObject.Properties['font'] -and $p.font -and $p.font.PSObject.Properties['face']) { $face = $p.font.face }
+            elseif ($p.PSObject.Properties['fontFace']) { $face = $p.fontFace }
+            if ($face) { $result += [pscustomobject]@{ Name = [string]$p.name; Face = [string]$face } }
+        }
+    } catch { }
+    return $result
+}
+
+# 자체 글꼴을 가진 프로필을 알리고, 모두 Nerd Font(또는 없음)이면 $true
+function Show-WtOverrides([string]$Text) {
+    $safe = $true
+    foreach ($p in @(Get-WtProfileFonts $Text)) {
+        Say "  경고: 프로필 '$($p.Name)'은(는) 자체 글꼴 '$($p.Face)'을(를) 써서 기본 글꼴이 적용되지 않습니다."
+        if (-not (Test-NerdFace $p.Face)) { $safe = $false }
+    }
+    if (-not $safe) { Say '  그 프로필의 글꼴을 직접 바꾸거나 icons = "nerd"를 쓰세요.' }
+    return $safe
+}
+
+# 터미널 글꼴이 아이콘에 쓸 수 있게 되었으면 $true
 function Set-WtFont {
     $path = $null
     foreach ($p in Get-WtSettingsPaths) { if (Test-Path -LiteralPath $p -PathType Leaf) { $path = $p; break } }
@@ -365,23 +410,35 @@ function Set-WtFont {
     $off = if ($bom) { 3 } else { 0 }
     $text = (New-Object System.Text.UTF8Encoding $false).GetString($bytes, $off, $bytes.Length - $off)
     $edit = Get-WtFontEdit $text $script:FontFamily
-    if ($edit.Already) { Say '  이미 이 글꼴로 설정되어 있습니다.'; return $true }
+    if ($edit.Already) { Say '  이미 이 글꼴로 설정되어 있습니다.'; return (Show-WtOverrides $text) }
     if ($edit.Manual) { Show-WtManualSteps $path $edit.Manual; return $false }
-    Backup-File $path
-    Write-Utf8 $path $edit.Text $bom
+    # 쓰기 전에 메모리에서 검증
     $ok = $false
     try {
         $json = (Convert-JsoncToJson $edit.Text) | ConvertFrom-Json
         $ok = $json.profiles.defaults.font.face -eq $script:FontFamily
     } catch { $ok = $false }
     if (-not $ok) {
-        [System.IO.File]::WriteAllBytes($path, $bytes)
-        Say '  수정 결과를 확인하지 못해 원래대로 되돌렸습니다.'
-        Show-WtManualSteps $path '결과 검증 실패'
+        Show-WtManualSteps $path '수정 결과를 검증하지 못했습니다 (파일은 그대로)'
         return $false
     }
-    Say "  글꼴을 설정했습니다. 설정은 Windows Terminal이 바로 다시 읽습니다."
-    return $true
+    Backup-File $path
+    $backup = $script:LastBackup
+    $tmp = "$path.hdir-tmp-$($script:Stamp)"
+    try {
+        Write-Utf8 $tmp $edit.Text $bom
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+    } catch {
+        Say "  쓰기에 실패했습니다: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        try { Copy-Item -LiteralPath $backup -Destination $path -Force; Say '  백업으로 되돌렸습니다.' }
+        catch { Say "  되돌리지 못했습니다. 백업에서 직접 복구하세요: $backup" }
+        $script:Failed = $true
+        Show-WtManualSteps $path '쓰기 실패'
+        return $false
+    }
+    Say '  글꼴을 설정했습니다. 설정은 Windows Terminal이 바로 다시 읽습니다.'
+    return (Show-WtOverrides $edit.Text)
 }
 
 # ---- 4. icons 설정 ---------------------------------------------------------
@@ -426,52 +483,115 @@ function Set-IconsNerd([string]$ConfigPath) {
 
 # ---- 5. 셸 통합 ------------------------------------------------------------
 
-function Get-ProfileLine([string]$ScriptPath) {
-    ". '" + $ScriptPath.Replace("'", "''") + "'"
+# PowerShell 작은따옴표 문자열로 인용: ' 와 곧은/굽은 작은따옴표(U+2018 2019 201A 201B)는 두 번 쓴다
+function ConvertTo-PsQuoted([string]$Text) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("'")
+    $quotes = @([char]0x27, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
+    foreach ($c in $Text.ToCharArray()) {
+        [void]$sb.Append($c)
+        if ($quotes -contains $c) { [void]$sb.Append($c) }
+    }
+    [void]$sb.Append("'")
+    return $sb.ToString()
 }
+
+function Get-ProfileLine([string]$ScriptPath) { ". " + (ConvertTo-PsQuoted $ScriptPath) }
 
 function Add-ProfileLine([string]$Profile, [string]$ScriptPath) {
     $line = Get-ProfileLine $ScriptPath
+    $add = "# hdir shell integration`r`n$line`r`n"
     if (Test-Path -LiteralPath $Profile -PathType Leaf) {
-        $content = [System.IO.File]::ReadAllText($Profile)
+        $bytes = [System.IO.File]::ReadAllBytes($Profile)
+        if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) {
+            Say "  프로필이 UTF-16이라 고치지 않습니다 (UTF-16 profile): $Profile"
+            Say "  직접 추가하세요: $line"
+            $script:Failed = $true
+            return
+        }
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $off = if ($bom) { 3 } else { 0 }
+        try {
+            $content = (New-Object System.Text.UTF8Encoding $false, $true).GetString($bytes, $off, $bytes.Length - $off)
+        } catch {
+            Say "  프로필이 UTF-8이 아니라 고치지 않습니다: $Profile"
+            Say "  직접 추가하세요: $line"
+            $script:Failed = $true
+            return
+        }
+        $quoted = ConvertTo-PsQuoted $ScriptPath
         if ($content.IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-            $content.IndexOf($ScriptPath.Replace("'", "''"), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $content.IndexOf($quoted.Substring(1, $quoted.Length - 2), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             Say "  프로필에 이미 hdir.ps1 항목이 있습니다: $Profile"
             return
         }
         Backup-File $Profile
         $head = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { "`r`n" } else { '' }
-        [System.IO.File]::AppendAllText($Profile, "$head# hdir shell integration`r`n$line`r`n", (New-Object System.Text.UTF8Encoding $false))
+        $new = $content + $head + $add
+        # 5.1은 BOM 없는 파일을 ANSI 코드 페이지로 읽으므로, 비ASCII가 생기면 BOM을 붙여 다시 쓴다
+        $needBom = $bom -or ($new -match '[^\x00-\x7F]')
+        Write-Utf8 $Profile $new $needBom
     } else {
         New-Item -ItemType Directory -Path (Split-Path -Parent $Profile) -Force | Out-Null
-        # 5.1이 한글 경로를 읽도록 BOM을 붙임
-        Write-Utf8 $Profile "# hdir shell integration`r`n$line`r`n" $true
+        Write-Utf8 $Profile $add ($add -match '[^\x00-\x7F]')
     }
     Say "  프로필에 추가했습니다: $Profile"
-    Say '  새 PowerShell 창에서 h 로 실행하세요.'
+    Say '  새 PowerShell 창에서 h 로 실행하세요. (프로필은 실행 정책이 허용할 때만 읽힙니다)'
+}
+
+# 테스트 전환 중에는 실제 사용자 경로를 쓰지 않는다
+function Assert-InjectedPaths {
+    if ($env:HDIR_INSTALL_TEST_NO_SYSTEM -ne '1') { return }
+    $pairs = @(
+        @('LOCALAPPDATA', $env:LOCALAPPDATA, [Environment]::GetFolderPath('LocalApplicationData')),
+        @('APPDATA', $env:APPDATA, [Environment]::GetFolderPath('ApplicationData'))
+    )
+    foreach ($p in $pairs) {
+        if (-not $p[1] -or $p[1].TrimEnd('\') -ieq $p[2].TrimEnd('\')) {
+            Say "HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 $($p[0])을(를) 쓰지 않습니다. 임시 폴더로 바꿔 지정하세요."
+            exit 2
+        }
+    }
+    if (-not $ProfilePath -and -not $NoShell) {
+        Say 'HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 $PROFILE을 쓰지 않습니다. -ProfilePath를 주세요.'
+        exit 2
+    }
 }
 
 # ---- 실행 ------------------------------------------------------------------
 
+# 선택 단계는 예외가 나도 나머지를 계속 실행하고 마지막에 종료 코드 1로 알린다
+function Invoke-Step([string]$Name, [scriptblock]$Body) {
+    try { & $Body } catch {
+        Say "$Name 실패: $($_.Exception.Message)"
+        $script:Failed = $true
+    }
+}
+
 function Main {
+    Assert-InjectedPaths
+    if ($FontArchive) {
+        $script:FontArchive = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FontArchive)
+    }
     $root = Get-RepoRoot
     if (-not $SkipBuild) { Install-Hdir } else { Say '[1] hdir 설치: 건너뜀 (-SkipBuild)' }
 
-    $fontReady = $false
+    $script:FontReady = $false
     if ($NoFont) {
         Say '[2] 글꼴: 건너뜀 (-NoFont)'
     } elseif (Confirm-Step "[2] 아이콘 글꼴 '$($script:FontFamily)' (Nerd Fonts $($script:FontVersion), OFL)를 설치할까요?" $true) {
-        $fontReady = Install-HdirFont
+        Invoke-Step '글꼴' { $script:FontReady = [bool](Install-HdirFont) }
     }
 
-    $terminalChanged = $false
-    if ($fontReady -and -not $NoTerminalFont) { $terminalChanged = Set-WtFont }
-    elseif ($NoTerminalFont) { Say '[3] 터미널 글꼴: 건너뜀 (-NoTerminalFont)' }
+    $script:TerminalChanged = $false
+    if ($script:FontReady -and -not $NoTerminalFont) {
+        Invoke-Step '터미널 글꼴' { $script:TerminalChanged = [bool](Set-WtFont) }
+    } elseif ($NoTerminalFont) { Say '[3] 터미널 글꼴: 건너뜀 (-NoTerminalFont)' }
 
-    if ($fontReady) {
-        if ($IconsNerd) { Set-IconsNerd (Get-ConfigPath) }
-        elseif (-not $terminalChanged) {
-            Say '[4] 터미널 글꼴이 바뀌지 않았습니다. 아이콘이 필요하면 config.toml에 icons = "nerd"를 직접 넣으세요 (기본 auto는 Windows Terminal의 글꼴이 Nerd Font일 때만 켭니다).'
+    if ($script:FontReady) {
+        if ($IconsNerd) { Invoke-Step 'icons 설정' { Set-IconsNerd (Get-ConfigPath) } }
+        elseif (-not $script:TerminalChanged) {
+            Say '[4] 터미널 글꼴이 아이콘에 쓸 수 있는 상태가 아닙니다. 아이콘이 필요하면 config.toml에 icons = "nerd"를 직접 넣으세요 (기본 auto는 Windows Terminal의 글꼴이 Nerd Font일 때만 켭니다).'
         } else {
             Say '[4] icons는 기본값(auto)으로 둡니다: Windows Terminal 글꼴로 자동 감지합니다.'
         }
@@ -482,7 +602,7 @@ function Main {
     } else {
         $profilePath = if ($ProfilePath) { $ProfilePath } else { $PROFILE }
         if (Confirm-Step "[5] PowerShell 프로필($profilePath)에 h 명령(hdir.ps1)을 추가할까요?" $true) {
-            Add-ProfileLine $profilePath (Join-Path $root 'shell\hdir.ps1')
+            Invoke-Step '셸 통합' { Add-ProfileLine $profilePath (Join-Path $root 'shell\hdir.ps1') }
         }
     }
     if ($script:Failed) { Say '일부 단계가 실패했습니다.'; exit 1 }

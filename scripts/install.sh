@@ -38,9 +38,17 @@ NO_SHELL=0
 ICONS_NERD=0
 FONT_ARCHIVE=
 FAILED=0
+TMP_FONT_DIR=
+TMP_CONFIG=
 STAMP=$(date +%Y%m%d%H%M%S)
 
 say() { printf '%s\n' "$*"; }
+
+# 임시 파일·폴더 정리 (EXIT, INT, TERM에서 호출)
+cleanup_tmp() {
+  if [ -n "$TMP_FONT_DIR" ]; then rm -rf -- "$TMP_FONT_DIR"; fi
+  if [ -n "$TMP_CONFIG" ]; then rm -f -- "$TMP_CONFIG"; fi
+}
 
 # 질문. --yes면 기본값, 입력이 터미널이 아니면 안전한 기본값(아니오).
 # ask "질문" y|n
@@ -73,11 +81,6 @@ backup_file() {
 repo_root() {
   dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || return 1
   dirname -- "$dir"
-}
-
-# cargo 인자를 한 줄에 하나씩 (생성과 실행을 분리)
-cargo_install_args() {
-  printf '%s\n' install --path "$1" --locked
 }
 
 install_hdir() {
@@ -117,9 +120,12 @@ sha256_of() {
 
 # expected_sha256 zip|tar
 expected_sha256() {
-  if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ]; then
+  # 테스트 전용 환경 변수는 로컬 아카이브(--font-archive)와 함께일 때만 따른다
+  if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ] && [ -n "$FONT_ARCHIVE" ]; then
+    say '경고: HDIR_INSTALL_TEST_SHA256 때문에 기대 해시를 바꿨습니다 (테스트 전용).' >&2
     printf '%s\n' "$HDIR_INSTALL_TEST_SHA256"
   elif [ "$1" = zip ]; then
+    if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ]; then say '경고: HDIR_INSTALL_TEST_SHA256은 --font-archive와 함께일 때만 쓰므로 무시합니다.' >&2; fi
     printf '%s\n' "$FONT_SHA256_ZIP"
   else
     printf '%s\n' "$FONT_SHA256_TARXZ"
@@ -130,9 +136,9 @@ file_size() { wc -c <"$1" | tr -d ' '; }
 
 download() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "$2" -- "$1"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$2" -- "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" -- "$1"
+    wget --https-only -q -O "$2" -- "$1"
   else
     say 'curl 또는 wget이 필요합니다.'
     return 1
@@ -211,9 +217,11 @@ font_work() {
 # 글꼴을 쓸 수 있는 상태(설치됨 또는 이미 있음)면 0
 install_font() {
   if_tmp=$(mktemp -d "${TMPDIR:-/tmp}/hdir-font.XXXXXX") || return 1
+  TMP_FONT_DIR=$if_tmp
   font_work "$if_tmp"
   if_rc=$?
   rm -rf -- "$if_tmp"
+  TMP_FONT_DIR=
   if [ "$if_rc" != 0 ]; then FAILED=1; fi
   return "$if_rc"
 }
@@ -242,27 +250,29 @@ set_icons_nerd() {
     say "  $si_cfg 를 만들고 $si_line 을 넣었습니다."
     return 0
   fi
-  si_n=$(awk '/^[[:space:]]*\[/ {exit} /^[[:space:]]*icons[[:space:]]*=/ {print NR; exit}' "$si_cfg")
-  si_tmp=$(mktemp "${TMPDIR:-/tmp}/hdir-config.XXXXXX") || return 1
+  si_n=$(awk '/^[[:space:]]*\[/ {exit} /^[[:space:]]*icons[[:space:]]*=/ {print NR; exit}' "$si_cfg") || return 1
   if [ -n "$si_n" ]; then
     si_cur=$(sed -n "${si_n}p" "$si_cfg")
     if printf '%s\n' "$si_cur" | grep -Eq '^[[:space:]]*icons[[:space:]]*=[[:space:]]*"nerd"[[:space:]]*(#.*)?$'; then
       say '  config.toml에 이미 icons = "nerd"가 있습니다.'
-      rm -f -- "$si_tmp"
       return 0
     fi
     if ! ask "config.toml에 이미 '$si_cur'가 있습니다. $si_line 으로 바꿀까요?" n; then
       say "  바꾸지 않았습니다. 직접 $si_line 으로 고치세요."
-      rm -f -- "$si_tmp"
       return 0
     fi
-    awk -v n="$si_n" -v line="$si_line" 'NR == n {print line; next} {print}' "$si_cfg" >"$si_tmp"
-  else
-    awk -v line="$si_line" '!d && /^[[:space:]]*\[/ {print line; print ""; d = 1} {print} END {if (!d) print line}' "$si_cfg" >"$si_tmp"
   fi
-  backup_file "$si_cfg"
-  cat -- "$si_tmp" >"$si_cfg"
-  rm -f -- "$si_tmp"
+  # 같은 폴더의 임시 파일에 쓰고 mv로 바꾼다: 원본을 자르지 않는다. cp -p로 권한을 그대로 가져온다.
+  TMP_CONFIG=$(mktemp "$(dirname -- "$si_cfg")/.hdir-config.XXXXXX") || { say '  config.toml 폴더에 쓸 수 없습니다.'; return 1; }
+  if ! cp -p -- "$si_cfg" "$TMP_CONFIG"; then say '  임시 파일을 만들지 못했습니다.'; return 1; fi
+  if [ -n "$si_n" ]; then
+    awk -v n="$si_n" -v line="$si_line" 'NR == n {print line; next} {print}' "$si_cfg" >"$TMP_CONFIG"
+  else
+    awk -v line="$si_line" '!d && /^[[:space:]]*\[/ {print line; print ""; d = 1} {print} END {if (!d) print line}' "$si_cfg" >"$TMP_CONFIG"
+  fi || { say '  config.toml을 만들지 못했습니다. 원본은 그대로입니다.'; return 1; }
+  backup_file "$si_cfg" || { say '  백업에 실패했습니다. 원본은 그대로입니다.'; return 1; }
+  if ! mv -f -- "$TMP_CONFIG" "$si_cfg"; then say '  config.toml을 바꾸지 못했습니다. 원본은 그대로입니다.'; return 1; fi
+  TMP_CONFIG=
   say "  $si_cfg 에 $si_line 을 넣었습니다."
 }
 
@@ -281,8 +291,11 @@ quote_fish() {
 # rc_for SHELL: 셸 이름 -> rc 파일 (모르면 실패)
 rc_for() {
   case $1 in
-    bash) printf '%s\n' "$HOME/.bashrc" ;;
-    zsh) printf '%s\n' "$HOME/.zshrc" ;;
+    bash)
+      # macOS 터미널은 로그인 셸이라 .bash_profile을 읽는다
+      if [ "$(uname -s)" = Darwin ]; then printf '%s\n' "$HOME/.bash_profile"; else printf '%s\n' "$HOME/.bashrc"; fi
+      ;;
+    zsh) printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
     fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
     *) return 1 ;;
   esac
@@ -325,6 +338,9 @@ setup_shell() {
 usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
+  trap cleanup_tmp EXIT
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
   while [ $# -gt 0 ]; do
     case $1 in
       -y | --yes) YES=1 ;;
@@ -368,4 +384,8 @@ main() {
   say '끝났습니다.'
 }
 
-if [ "${HDIR_INSTALL_SOURCE_ONLY:-}" != 1 ]; then main "$@"; fi
+if [ "${HDIR_INSTALL_SOURCE_ONLY:-}" = 1 ]; then
+  say 'HDIR_INSTALL_SOURCE_ONLY=1: 함수만 읽고 아무것도 실행하지 않습니다 (테스트 전용).' >&2
+else
+  main "$@"
+fi
