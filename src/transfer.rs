@@ -533,18 +533,27 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
     Some(all)
 }
 
-/// What of `list` (paths under `stage`) is there by exactly that name,
-/// every part of it: a name Windows would read as another (`trail.` as
-/// `trail`) or an entry that was left out is dropped.
+/// What of `list` (paths under `stage`) is there by that name, every part
+/// of it, case aside: a name Windows would read as another (`trail.` as
+/// `trail`) or an entry that was left out is dropped. Case is ignored as
+/// Windows does, so `Keys/id` merged into a received `keys` stays private.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn only_received(stage: &Path, list: Vec<PathBuf>) -> Vec<PathBuf> {
-    let there = |p: &Path| {
-        let mut at = stage.to_path_buf();
+    use std::collections::{HashMap, HashSet};
+    let low = |n: &std::ffi::OsStr| n.to_string_lossy().to_lowercase();
+    // each folder is read once, however many entries lie in it
+    let mut names: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut there = |p: &Path| {
+        let mut at = PathBuf::new();
         p.components().all(|c| {
-            let exact = std::fs::read_dir(&at)
-                .is_ok_and(|mut rd| rd.any(|e| e.is_ok_and(|e| e.file_name() == c.as_os_str())));
+            let here = names.entry(at.clone()).or_insert_with(|| {
+                std::fs::read_dir(stage.join(&at))
+                    .map(|rd| rd.flatten().map(|e| low(&e.file_name())).collect())
+                    .unwrap_or_default()
+            });
+            let found = here.contains(&low(c.as_os_str()));
             at.push(c);
-            exact
+            found
         })
     };
     list.into_iter().filter(|p| there(p)).collect()
@@ -9321,12 +9330,21 @@ mod windows_place_tests {
             "a/trail", "a/trail.", "a/trail ", "a/gone", "a/gone/x", "a/sub/f", "a/sub/g",
             // a folder that was left out as `dir.` would reach `dir`
             "a/dir./x",
+            // `Keys/id` beside `keys/` lands in `keys` on Windows: still private
+            "a/SUB/f",
         ]
         .iter()
         .map(PathBuf::from)
         .collect();
         let got = only_received(t.path(), list);
-        assert_eq!(got, [Path::new("a/trail"), Path::new("a/sub/f")]);
+        assert_eq!(
+            got,
+            [
+                Path::new("a/trail"),
+                Path::new("a/sub/f"),
+                Path::new("a/SUB/f")
+            ]
+        );
     }
 
     /// Something else under the name after the rename keeps its own rules.
