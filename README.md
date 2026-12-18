@@ -29,6 +29,38 @@ cargo install --path .        # ~/.cargo/bin/hdir 설치
 cargo build --release         # target/release/hdir
 ```
 
+### 설치 스크립트
+
+릴리스 바이너리는 없으므로 clone한 폴더에서 스크립트를 실행하면 아래 단계를 차례로 처리합니다. 단계마다 묻고, 기본값은 대부분 "예"입니다. 수동 설치(`cargo install --path .`)만으로도 충분하며, 스크립트는 편의입니다.
+
+```sh
+pwsh -File scripts/install.ps1     # Windows (PowerShell 7 또는 Windows PowerShell 5.1)
+sh scripts/install.sh              # macOS, Linux
+```
+
+| 단계 | 하는 일 |
+|---|---|
+| 1. 설치 | `cargo install --path <저장소> --locked`. `cargo`가 없으면 [rustup](https://rustup.rs) 안내 후 멈춥니다. |
+| 2. 아이콘 글꼴 | Nerd Fonts v3.5.1의 D2Coding(`D2KodingLigature Nerd Font Mono`) Regular·Bold를 사용자 폴더에 설치합니다. 공식 릴리스에서 내려받고 SHA-256을 고정값과 비교해, 다르면 아무것도 설치하지 않습니다. 글꼴은 SIL OFL 라이선스입니다. 이미 같은 크기의 파일이 있으면 건너뜁니다. 위치: Windows `%LOCALAPPDATA%\Microsoft\Windows\Fonts`(관리자 권한 불필요, 사용자 레지스트리에 등록), macOS `~/Library/Fonts`, Linux `${XDG_DATA_HOME:-~/.local/share}/fonts`(`fc-cache -f`). |
+| 3. 터미널 글꼴 | Windows: Windows Terminal `settings.json`이 있으면 `profiles.defaults.font.face`를 설정합니다(원본은 `settings.json.hdir-backup-<시각>`으로 백업, 주석·서식 유지, 결과가 파싱되지 않으면 되돌림). `defaults`에 이미 글꼴이 있거나 구조가 낯설면 건드리지 않고 직접 하는 방법만 알려 줍니다. macOS·Linux: 터미널별 설정 방법만 안내합니다. |
+| 4. icons | macOS·Linux: `auto`는 Windows Terminal만 감지하므로 `config.toml` 최상위에 `icons = "nerd"`를 넣을지 묻습니다(없으면 파일 생성, 이미 `icons =` 줄이 있으면 확인 후에만 교체, 중복 없음). Windows: 기본값 `auto`를 두고, 터미널 글꼴을 바꾸지 않았다면 `icons = "nerd"` 안내만 합니다. |
+| 5. 셸 통합 | PowerShell `$PROFILE` 또는 `~/.bashrc`·`~/.zshrc`·`~/.config/fish/config.fish`에 `shell/hdir.*`를 불러오는 줄을 한 번만 추가합니다(백업 후, 경로는 인용). |
+
+옵션 (Windows / Unix):
+
+| Windows | Unix | 뜻 |
+|---|---|---|
+| `-Yes` | `-y`, `--yes` | 모든 질문에 기본값으로 답합니다. 터미널에 연결되지 않은 입력(파이프 등)이고 이 옵션이 없으면 선택 단계를 건너뜁니다. |
+| `-SkipBuild` | `--skip-build` | 1단계 생략 |
+| `-NoFont` | `--no-font` | 2단계 생략 |
+| `-NoTerminalFont` | `--no-terminal-font` | 3단계 생략 |
+| `-NoShell` | `--no-shell` | 5단계 생략 |
+| `-IconsNerd` | `--icons-nerd` | 글꼴이 준비되면 묻지 않고 `icons = "nerd"` 기록 |
+| `-FontArchive 경로` | `--font-archive 경로` | 내려받는 대신 로컬 아카이브 사용(해시는 그대로 검증) |
+| `-ProfilePath 경로` | | 셸 통합을 넣을 프로필 파일 |
+
+Unix에서는 `xz`가 있으면 `D2Coding.tar.xz`, 없으면 `unzip`으로 `D2Coding.zip`을 씁니다. 스크립트의 테스트 전용 환경 변수(`HDIR_INSTALL_TEST_*`)는 시험용이며 일반 사용에는 필요 없습니다.
+
 `hdir`가 `PATH`에 있으면 됩니다. SSH 기능은 시스템의 `ssh`·`scp`(OpenSSH)와 `tar`를 그대로 씁니다.
 
 ```
