@@ -1528,8 +1528,8 @@ mod tests {
             &"─".repeat(60),
             "..                  [ UpDir ]▲..                  [ UpDir ]▲",
             "src                [ SubDir ] docs               [ SubDir ]",
-            "a              txt          5",
-            "b              bin      1,536",
+            "a              txt         5B",
+            "b              bin       1.5K",
             "",
             "                             ▼                             ▼",
             &"─".repeat(60),
@@ -2404,9 +2404,9 @@ mod tests {
             [
                 "..            [ UpDir ]                ▲",
                 "문서         [ SubDir ]                 ",
-                "이력서   HWP     45,056                 ",
-                "2026 여~ do~     28,734                 ",
-                "졸업앨범 zip  5,242,880                 ",
+                "이력서   HWP      44.0K                 ",
+                "2026 여~ do~      28.1K                 ",
+                "졸업앨범 zip       5.0M                 ",
             ]
         );
         // the extension column starts at the same cell on every file row
