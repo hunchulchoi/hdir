@@ -71,6 +71,12 @@ pub enum PendingAction {
     Trash {
         paths: Vec<PathBuf>,
     },
+    /// Folder compare, Apply: the copies, confirmed once before they start.
+    DirApply {
+        left: PathBuf,
+        right: PathBuf,
+        batches: Vec<crate::dircmp::Batch>,
+    },
     /// Permanent delete on a remote host (no trash there).
     RemoteDelete {
         panel: usize,
@@ -224,6 +230,7 @@ const MENU_SORT: usize = 9;
 const MENU_FIND: usize = 10;
 const MENU_RENAME: usize = 11;
 const MENU_COMPARE: usize = 12;
+const MENU_DIRCMP: usize = 13;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -429,8 +436,6 @@ pub struct RunningJob {
     pub handle: JobHandle,
     pub view: ProgressView,
     pub kind: JobKind,
-    pub sources: Vec<PathBuf>,
-    pub dest_dir: PathBuf,
     /// Esc was pressed; keep the "취소 중…" status until the worker finishes.
     pub cancelling: bool,
     /// Panel the job was started from, and its directory at that time.
@@ -759,6 +764,8 @@ pub struct App {
     pub search: Option<crate::search_view::SearchView>,
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
+    /// The folder compare (Ctrl+Y), full screen.
+    pub dircmp: Option<crate::dircmp_view::DirCmpView>,
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -930,6 +937,7 @@ impl App {
             tree: None,
             search: None,
             compare: None,
+            dircmp: None,
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -1070,6 +1078,7 @@ impl App {
         items.push(crate::i18n::t("파일 찾기 (Alt+F7)", "Find files (Alt+F7)").to_string());
         items.push(crate::i18n::t("이름 일괄 변경 (Ctrl+R)", "Rename many (Ctrl+R)").to_string());
         items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
+        items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -1502,6 +1511,244 @@ impl App {
 
     /// Ctrl+K: the two files to compare (see [`App::compare_targets`]) open in
     /// the compare view; the diff itself runs on a worker.
+    /// Ctrl+Y: compare the folders of the two panels; the walk runs on a
+    /// worker and the results page fills in when it is done.
+    fn open_dircmp(&mut self) {
+        if self.panels.iter().any(|p| p.location.is_remote()) {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 아직 지원하지 않음",
+                    "Not supported on remote panels yet",
+                )
+                .to_string(),
+            );
+            return;
+        }
+        if self.trash_views.iter().any(Option::is_some) {
+            self.status = Some(
+                crate::i18n::t(
+                    "휴지통 보기에서는 쓸 수 없음",
+                    "Not available in the trash view",
+                )
+                .to_string(),
+            );
+            return;
+        }
+        let opts = crate::dircmp_fs::Options {
+            hidden: self.active_panel().show_hidden,
+            ..crate::dircmp_fs::Options::default()
+        };
+        self.status = None;
+        // paths as the panels hold them: never canonicalized
+        self.dircmp = Some(crate::dircmp_view::DirCmpView::spawn(
+            self.panels[0].cwd.clone(),
+            self.panels[1].cwd.clone(),
+            opts,
+        ));
+    }
+
+    fn tick_dircmp(&mut self) -> bool {
+        self.dircmp.as_mut().is_some_and(|v| v.poll())
+    }
+
+    fn handle_dircmp_key(&mut self, key: KeyEvent) {
+        use crate::dircmp::{Category, Plan};
+        let Some(action) = self.settings.keymap.lookup(Context::DirCompare, &key) else {
+            return;
+        };
+        let Some(view) = self.dircmp.as_mut() else {
+            return;
+        };
+        self.status = None;
+        match action {
+            Action::CursorUp => view.move_by(-1),
+            Action::CursorDown => view.move_by(1),
+            Action::PageUp => view.move_by(-view.page()),
+            Action::PageDown => view.move_by(view.page()),
+            Action::Home => view.home(),
+            Action::End => view.end(),
+            Action::DirToRight | Action::DirToLeft => {
+                let plan = if action == Action::DirToRight {
+                    Plan::ToRight
+                } else {
+                    Plan::ToLeft
+                };
+                if view.current().is_some() && !view.set_plan(plan) {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "그 항목은 그 방향으로 복사할 수 없음",
+                            "That row cannot be copied that way",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            Action::DirSkip => view.toggle_skip(),
+            Action::DirClear => view.clear_plan(),
+            Action::DirShowOnlyLeft => view.toggle_category(Category::OnlyLeft),
+            Action::DirShowOnlyRight => view.toggle_category(Category::OnlyRight),
+            Action::DirShowSame => view.toggle_category(Category::Same),
+            Action::DirShowNewer => view.toggle_category(Category::Newer),
+            Action::DirShowDiffer => view.toggle_category(Category::Different),
+            Action::DirSubdirs => {
+                view.opts.subdirs = !view.opts.subdirs;
+                view.restart();
+            }
+            Action::DirContent => {
+                view.opts.content = !view.opts.content;
+                view.restart();
+            }
+            Action::ToggleHidden => {
+                view.opts.hidden = !view.opts.hidden;
+                view.restart();
+            }
+            Action::DirApply => self.confirm_dircmp_apply(),
+            // the first Esc stops a running compare, the next closes
+            Action::Cancel if view.running() => view.cancel(),
+            // closing drops the view: its worker is told to stop
+            Action::Cancel | Action::Quit => self.dircmp = None,
+            _ => {}
+        }
+    }
+
+    /// F5 / Enter in the folder compare: ask once, then copy as planned.
+    fn confirm_dircmp_apply(&mut self) {
+        let Some(view) = self.dircmp.as_ref() else {
+            return;
+        };
+        if view.running() {
+            self.status = Some(crate::i18n::t("비교 중", "Still comparing").to_string());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let batches = view.batches();
+        if batches.is_empty() {
+            self.status =
+                Some(crate::i18n::t("복사할 항목이 없음", "Nothing planned to copy").to_string());
+            return;
+        }
+        let sum = view.summary();
+        let mut lines = Vec::new();
+        if sum.to_right.items > 0 {
+            lines.push(crate::tr!(
+                "→ 오른쪽으로 {}개 ({})",
+                "→ to the right: {} ({})",
+                sum.to_right.items,
+                ui::human_size(sum.to_right.bytes)
+            ));
+        }
+        if sum.to_left.items > 0 {
+            lines.push(crate::tr!(
+                "← 왼쪽으로 {}개 ({})",
+                "← to the left: {} ({})",
+                sum.to_left.items,
+                ui::human_size(sum.to_left.bytes)
+            ));
+        }
+        let hidden = view.hidden_planned();
+        if hidden > 0 {
+            lines.push(crate::tr!(
+                "숨긴 그룹의 {hidden}개는 복사하지 않음",
+                "{hidden} in hidden groups are not copied"
+            ));
+        }
+        lines.push(
+            crate::i18n::t(
+                "크기는 숨김·마운트된 폴더 안의 내용만큼 늘 수 있음",
+                "Sizes may grow by hidden or mounted content inside folders",
+            )
+            .to_string(),
+        );
+        lines.push(String::new());
+        lines.push(
+            crate::i18n::t(
+                "이미 있는 파일은 덮어쓸지 하나씩 묻습니다.",
+                "Files that exist are asked about one by one.",
+            )
+            .to_string(),
+        );
+        lines.push(crate::i18n::t("삭제는 하지 않습니다.", "Nothing is deleted.").to_string());
+        self.status = None;
+        let (left, right) = (view.left.clone(), view.right.clone());
+        self.dialog = Some((
+            Dialog::confirm(crate::i18n::t("계획대로 복사", "Copy as planned"), lines),
+            PendingAction::DirApply {
+                left,
+                right,
+                batches,
+            },
+        ));
+    }
+
+    /// The confirmed plan runs as ONE copy job (progress, overwrite questions
+    /// and cancel work as for F5); the page closes and both panels reload when
+    /// it ends.
+    fn start_dircmp_copy(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        batches: Vec<crate::dircmp::Batch>,
+    ) {
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let at = |root: &Path, rel: &Path| {
+            if rel.as_os_str().is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(rel)
+            }
+        };
+        let jobs: Vec<crate::job::CopyBatch> = batches
+            .iter()
+            .map(|b| {
+                let (from, to) = if b.to_right {
+                    (&left, &right)
+                } else {
+                    (&right, &left)
+                };
+                let src_dir = at(from, &b.src_parent);
+                let dest_dir = at(to, &b.dest_parent);
+                let checks = b
+                    .seen
+                    .iter()
+                    .zip(&b.names)
+                    .map(|((src, dst), name)| crate::job::Check {
+                        src: crate::job::Seen::of(src),
+                        // where the copy lands: on the file it replaces, as
+                        // that side spells it, else under the source's name
+                        dst: dst
+                            .as_ref()
+                            .map_or_else(|| dest_dir.join(name), |d| to.join(&d.rel)),
+                        dst_seen: dst.as_ref().map(crate::job::Seen::of),
+                        landing: dest_dir.join(name),
+                    })
+                    .collect();
+                crate::job::CopyBatch {
+                    sources: b.names.iter().map(|n| src_dir.join(n)).collect(),
+                    dest_dir,
+                    checks,
+                }
+            })
+            .collect();
+        self.dircmp = None;
+        self.status = None;
+        self.job = Some(RunningJob {
+            handle: JobHandle::spawn_batches(jobs),
+            view: ProgressView::new(JobKind::Copy),
+            kind: JobKind::Copy,
+            cancelling: false,
+            // the user's selection is not this job's to clear: no folder
+            // is "the source folder", so nothing matches
+            src_panel: 0,
+            src_cwd: PathBuf::new(),
+        });
+    }
+
     fn open_compare(&mut self) {
         match self.compare_targets() {
             Ok((left, right)) => {
@@ -2011,6 +2258,7 @@ impl App {
                     MENU_FIND => self.open_find_files(),
                     MENU_RENAME => self.open_multi_rename(),
                     MENU_COMPARE => self.open_compare(),
+                    MENU_DIRCMP => self.open_dircmp(),
                     _ => {}
                 }
             }
@@ -2106,6 +2354,7 @@ impl App {
             || self.menu.is_some()
             || self.search.is_some()
             || self.compare.is_some()
+            || self.dircmp.is_some()
             || self.rename.is_some()
         {
             self.invalidate_probe();
@@ -2146,6 +2395,10 @@ impl App {
         }
         if self.compare.is_some() {
             self.handle_compare_key(key);
+            return;
+        }
+        if self.dircmp.is_some() {
+            self.handle_dircmp_key(key);
             return;
         }
         if self.rename.is_some() {
@@ -2252,6 +2505,7 @@ impl App {
             || self.tree.is_some()
             || self.search.is_some()
             || self.compare.is_some()
+            || self.dircmp.is_some()
             || self.rename.is_some()
             || self.cmdline.is_some();
         // its panel went to another folder: the filter was dropped with the
@@ -2892,6 +3146,7 @@ impl App {
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
             Action::CompareFiles => self.open_compare(),
+            Action::CompareDirs => self.open_dircmp(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::InvertSelect => {
@@ -2905,6 +3160,18 @@ impl App {
             | Action::Expand
             | Action::Collapse
             | Action::ToggleMarkdown
+            | Action::DirToRight
+            | Action::DirToLeft
+            | Action::DirSkip
+            | Action::DirClear
+            | Action::DirApply
+            | Action::DirShowOnlyLeft
+            | Action::DirShowOnlyRight
+            | Action::DirShowSame
+            | Action::DirShowNewer
+            | Action::DirShowDiffer
+            | Action::DirSubdirs
+            | Action::DirContent
             | Action::NextHunk
             | Action::PrevHunk
             | Action::ToggleEqual
@@ -3830,7 +4097,7 @@ impl App {
         }
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
-        let (handle, dest_dir) = if src_loc.is_remote() || dst_loc.is_remote() {
+        let handle = if src_loc.is_remote() || dst_loc.is_remote() {
             // With a remote side the destination is on the other panel's
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
@@ -3842,7 +4109,7 @@ impl App {
                 Location::Local => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
-            let handle = JobHandle::spawn_transfer(transfer::TransferSpec {
+            JobHandle::spawn_transfer(transfer::TransferSpec {
                 kind,
                 src: side(src_loc),
                 src_dir: self.active_panel().cwd.clone(),
@@ -3851,25 +4118,20 @@ impl App {
                     .filter_map(|p| p.file_name().map(OsString::from))
                     .collect(),
                 dst: side(dst_loc),
-                dest_dir: dest_dir.clone(),
+                dest_dir,
                 trash: Arc::clone(&self.trash),
-            });
-            (handle, dest_dir)
+            })
         } else {
-            let dest_dir = resolve_dest(input, &self.active_panel().cwd);
-            let handle = JobHandle::spawn(JobSpec {
+            JobHandle::spawn(JobSpec {
                 kind,
-                sources: sources.clone(),
-                dest_dir: dest_dir.clone(),
-            });
-            (handle, dest_dir)
+                sources,
+                dest_dir: resolve_dest(input, &self.active_panel().cwd),
+            })
         };
         self.job = Some(RunningJob {
             handle,
             view: ProgressView::new(kind),
             kind,
-            sources,
-            dest_dir,
             cancelling: false,
             src_panel: self.active,
             src_cwd: self.active_panel().cwd.clone(),
@@ -3957,7 +4219,8 @@ impl App {
             | self.tick_place()
             | self.tick_tree()
             | self.tick_search()
-            | self.tick_compare();
+            | self.tick_compare()
+            | self.tick_dircmp();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
         self.sync_filter();
@@ -4923,6 +5186,14 @@ impl App {
                 }));
                 self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
             }
+            (
+                PendingAction::DirApply {
+                    left,
+                    right,
+                    batches,
+                },
+                DialogResult::Confirmed,
+            ) => self.start_dircmp_copy(left, right, batches),
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
             }
@@ -5089,6 +5360,17 @@ impl App {
                 "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
             );
             crate::compare_view::render(frame, cv, &self.theme, hint);
+        } else if let Some(dv) = self.dircmp.as_mut() {
+            let hint = crate::i18n::t(
+                "F5/Enter 복사(삭제 안 함) · Esc 닫기 · ←→ 방향 · Space 건너뜀 · = 지움",
+                "F5/Enter copy (no deletes) · Esc close · ←→ way · Space skip · = clear",
+            );
+            // a message set here (a direction that cannot be) shows too
+            let hint = match &self.status {
+                Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
+                None => hint.to_string(),
+            };
+            crate::dircmp_view::render(frame, dv, &self.theme, &hint);
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
         } else {
@@ -5158,8 +5440,18 @@ fn job_summary(kind: JobKind, report: &OpReport) -> String {
             s
         }
         OpOutcome::Cancelled => crate::tr!("취소됨 (처리 {n}개)", "Cancelled ({n} done)"),
+        OpOutcome::Failed(msg) if msg.is_empty() => {
+            crate::tr!("오류 (처리 {n}개)", "Error ({n} done)")
+        }
         OpOutcome::Failed(msg) => crate::tr!("오류: {msg} (처리 {n}개)", "Error: {msg} ({n} done)"),
     };
+    if report.changed > 0 {
+        status.push_str(&crate::tr!(
+            " · 비교 뒤 바뀜 {}개 건너뜀",
+            " · {} changed since the compare, skipped",
+            report.changed
+        ));
+    }
     if let Some(first) = report.warnings.first() {
         let shown: String = first.chars().take(60).collect();
         status.push_str(&crate::tr!(
@@ -5631,7 +5923,8 @@ mod tests {
                 "정렬 (Ctrl+S)",
                 "파일 찾기 (Alt+F7)",
                 "이름 일괄 변경 (Ctrl+R)",
-                "파일 내용 비교 (Ctrl+K)"
+                "파일 내용 비교 (Ctrl+K)",
+                "폴더 비교 (Ctrl+Y)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -7885,7 +8178,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_COMPARE + 1);
+            assert_eq!(items.len(), MENU_DIRCMP + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -8190,7 +8483,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_COMPARE + 1);
+            assert_eq!(menu_items(&app).len(), MENU_DIRCMP + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -8204,6 +8497,557 @@ mod tests {
                 "{help}"
             );
             assert!(help.contains("Next difference"), "{help}");
+        }
+    }
+
+    mod dircmp_app {
+        use super::*;
+        use crate::dircmp::{Plan, State as St};
+        use std::time::UNIX_EPOCH;
+
+        fn set_mtime(p: &Path, secs: u64) {
+            let f = fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        fn put(root: &Path, rel: &str, text: &str, secs: u64) {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+            set_mtime(&p, secs);
+        }
+
+        /// Left and right folders:
+        /// - `only left.txt`, `newdir/deep 한글.txt`: left only
+        /// - `only-right.txt`: right only
+        /// - `newer.txt`: left newer (NEW / OLD)
+        /// - `same.txt`: same
+        /// - `differs.txt`: one byte against two, same time
+        fn dc_app() -> (TempDir, TempDir, App) {
+            let (l, r) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let t0 = 5_000_000;
+            put(l.path(), "only left.txt", "L1", t0);
+            put(l.path(), "newdir/deep 한글.txt", "deep", t0);
+            put(l.path(), "newer.txt", "NEW", t0 + 100);
+            put(r.path(), "newer.txt", "OLD", t0);
+            put(l.path(), "same.txt", "S", t0);
+            put(r.path(), "same.txt", "S", t0);
+            put(l.path(), "differs.txt", "a", t0);
+            put(r.path(), "differs.txt", "bb", t0);
+            put(r.path(), "only-right.txt", "R1", t0);
+            let app = App::new(l.path().to_path_buf(), r.path().to_path_buf());
+            (l, r, app)
+        }
+
+        fn ctrl_y(app: &mut App) {
+            press_mods(app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        }
+
+        fn settle(app: &mut App) {
+            let start = Instant::now();
+            while app.dircmp.as_ref().is_some_and(|v| v.running()) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "compare timed out"
+                );
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn open(app: &mut App) {
+            ctrl_y(app);
+            settle(app);
+            assert!(app.dircmp.is_some(), "opened: {:?}", app.status);
+        }
+
+        fn state_of(app: &App, name: &str) -> St {
+            let v = app.dircmp.as_ref().unwrap();
+            v.rows
+                .iter()
+                .find(|r| r.rel() == Path::new(name))
+                .unwrap_or_else(|| panic!("no row {name}"))
+                .state
+        }
+
+        fn plan_of(app: &App, name: &str) -> Plan {
+            let v = app.dircmp.as_ref().unwrap();
+            v.rows
+                .iter()
+                .find(|r| r.rel() == Path::new(name))
+                .unwrap()
+                .plan
+        }
+
+        fn at(app: &mut App, name: &str) {
+            let v = app.dircmp.as_mut().unwrap();
+            let vis = v.visible();
+            v.cursor = vis
+                .iter()
+                .position(|&i| v.rows[i].rel() == Path::new(name))
+                .unwrap_or_else(|| panic!("{name} not shown"));
+        }
+
+        fn wait_entry(app: &mut App, panel: usize, name: &str) {
+            let start = Instant::now();
+            while !app.panels[panel].entries.iter().any(|e| e.name == name) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no {name}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn ctrl_y_and_alt_y_open_it_with_the_states_of_the_folders() {
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            assert_eq!(state_of(&app, "only left.txt"), St::OnlyLeft);
+            assert_eq!(state_of(&app, "newdir"), St::OnlyLeft);
+            assert_eq!(state_of(&app, "only-right.txt"), St::OnlyRight);
+            assert_eq!(state_of(&app, "newer.txt"), St::LeftNewer);
+            assert_eq!(state_of(&app, "same.txt"), St::Same);
+            assert_eq!(state_of(&app, "differs.txt"), St::Differs);
+            let v = app.dircmp.as_ref().unwrap();
+            // the folders as the panels hold them
+            assert_eq!(v.left, app.panels[0].cwd);
+            assert_eq!(v.right, app.panels[1].cwd);
+            assert_eq!(v.rows.len(), 6, "a one-sided folder is one row");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dircmp.is_none());
+            press_mods(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+            assert!(app.dircmp.is_some(), "Alt+Y opens it too");
+        }
+
+        #[test]
+        fn the_f9_menu_and_help_list_it() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = dc_app();
+            app.open_main_menu();
+            assert_eq!(menu_items(&app).len(), MENU_DIRCMP + 1);
+            assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
+            for _ in 0..MENU_DIRCMP {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dircmp.is_some(), "the F9 menu item opens it");
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc);
+            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            assert!(
+                help.contains("Ctrl+Y") && help.contains("Compare folders"),
+                "{help}"
+            );
+            assert!(help.contains("Copy as planned"), "{help}");
+        }
+
+        #[test]
+        fn arrows_set_the_direction_space_skips_and_equals_clears() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            at(&mut app, "differs.txt");
+            assert_eq!(plan_of(&app, "differs.txt"), Plan::Skip);
+            press(&mut app, KeyCode::Right);
+            assert_eq!(plan_of(&app, "differs.txt"), Plan::ToRight);
+            press(&mut app, KeyCode::Left);
+            assert_eq!(plan_of(&app, "differs.txt"), Plan::ToLeft);
+            press(&mut app, KeyCode::Char(' '));
+            assert_eq!(plan_of(&app, "differs.txt"), Plan::Skip);
+            at(&mut app, "only left.txt");
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::ToRight);
+            press(&mut app, KeyCode::Left);
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::ToRight, "no source");
+            assert!(app.status.is_some(), "it says why");
+            press(&mut app, KeyCode::Char(' '));
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::Skip);
+            press(&mut app, KeyCode::Char(' '));
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::ToRight);
+            press(&mut app, KeyCode::Char('='));
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::Skip);
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(plan_of(&app, "only left.txt"), Plan::Skip);
+            // the same file: no direction
+            at(&mut app, "same.txt");
+            press(&mut app, KeyCode::Right);
+            assert_eq!(plan_of(&app, "same.txt"), Plan::Skip);
+        }
+
+        #[test]
+        fn filter_keys_hide_and_show_groups() {
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            let shown = |a: &App| a.dircmp.as_ref().unwrap().visible().len();
+            assert_eq!(shown(&app), 6);
+            press(&mut app, KeyCode::Char('3'));
+            assert_eq!(shown(&app), 5);
+            press(&mut app, KeyCode::Char('1'));
+            assert_eq!(shown(&app), 3, "only left: 2 rows");
+            press(&mut app, KeyCode::Char('2'));
+            press(&mut app, KeyCode::Char('4'));
+            press(&mut app, KeyCode::Char('5'));
+            assert_eq!(shown(&app), 0);
+            press(&mut app, KeyCode::Char('3'));
+            assert_eq!(shown(&app), 1);
+        }
+
+        #[test]
+        fn f5_asks_first_and_apply_copies_both_ways_and_deletes_nothing() {
+            let (l, r, mut app) = dc_app();
+            open(&mut app);
+            press(&mut app, KeyCode::F(5));
+            assert!(
+                matches!(app.dialog, Some((_, PendingAction::DirApply { .. }))),
+                "confirmation first"
+            );
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none() && app.dircmp.is_some());
+            assert!(!r.path().join("only left.txt").exists(), "nothing yet");
+            press(&mut app, KeyCode::Enter); // Enter applies too
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::DirApply { .. }))
+            ));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dircmp.is_none(), "the page closes while it copies");
+            assert!(app.job.is_some());
+            // newer.txt exists on the right: the normal overwrite question
+            wait_dialog(&mut app);
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Choice { message, .. } => {
+                    assert!(message[0].contains("newer.txt"), "{message:?}");
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+            assert_eq!(read(r.path().join("only left.txt")), "L1");
+            assert_eq!(read(r.path().join("newdir/deep 한글.txt")), "deep");
+            assert_eq!(read(r.path().join("newer.txt")), "NEW", "overwritten");
+            assert_eq!(read(l.path().join("only-right.txt")), "R1", "right to left");
+            // no deletes: every original is still there, differs.txt untouched
+            for (root, name, text) in [
+                (l.path(), "only left.txt", "L1"),
+                (r.path(), "only-right.txt", "R1"),
+                (l.path(), "same.txt", "S"),
+                (r.path(), "same.txt", "S"),
+                (l.path(), "differs.txt", "a"),
+                (r.path(), "differs.txt", "bb"),
+                (l.path(), "newer.txt", "NEW"),
+            ] {
+                assert_eq!(read(root.join(name)), text, "{name}");
+            }
+            // both panels show the new files
+            wait_entry(&mut app, 1, "only left.txt");
+            wait_entry(&mut app, 0, "only-right.txt");
+            // copies keep the times: compared again, what was copied is the same
+            open(&mut app);
+            for name in [
+                "only left.txt",
+                "only-right.txt",
+                "newer.txt",
+                "newdir/deep 한글.txt",
+            ] {
+                assert_eq!(state_of(&app, name), St::Same, "{name}");
+            }
+            assert_eq!(state_of(&app, "differs.txt"), St::Differs, "left alone");
+        }
+
+        #[test]
+        fn the_footer_fits_80_columns_with_a_message_in_both_languages() {
+            use crate::i18n::{Lang, with_lang};
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    let (_l, _r, mut app) = dc_app();
+                    open(&mut app);
+                    at(&mut app, "only left.txt");
+                    press(&mut app, KeyCode::Left); // refused: a message shows
+                    assert!(app.status.is_some());
+                    let text = draw_text(&mut app, 80, 14);
+                    let last = text.lines().last().unwrap();
+                    assert!(
+                        last.contains("F5") && last.contains("Esc"),
+                        "{lang:?}: {last}"
+                    );
+                });
+            }
+        }
+
+        #[test]
+        fn a_skipped_row_is_not_copied_and_the_overwrite_can_be_refused() {
+            let (_l, r, mut app) = dc_app();
+            open(&mut app);
+            at(&mut app, "newdir");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('s')); // skip the overwrite
+            wait_job(&mut app);
+            assert!(!r.path().join("newdir").exists(), "skipped by the user");
+            assert_eq!(
+                fs::read_to_string(r.path().join("newer.txt")).unwrap(),
+                "OLD",
+                "the refusal holds"
+            );
+            assert!(r.path().join("only left.txt").exists());
+        }
+
+        #[test]
+        fn nothing_planned_says_so_instead_of_asking() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            let n = app.dircmp.as_ref().unwrap().rows.len();
+            for i in 0..n {
+                app.dircmp.as_mut().unwrap().cursor = i;
+                press(&mut app, KeyCode::Char('='));
+            }
+            press(&mut app, KeyCode::F(5));
+            assert!(app.dialog.is_none());
+            assert!(app.dircmp.is_some());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Nothing")));
+        }
+
+        #[test]
+        fn a_running_job_blocks_the_apply() {
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            let (_t, h) = {
+                let t = tempfile::tempdir().unwrap();
+                let h = JobHandle::spawn(JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![],
+                    dest_dir: t.path().to_path_buf(),
+                });
+                (t, h)
+            };
+            app.job = Some(RunningJob {
+                handle: h,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+            });
+            press(&mut app, KeyCode::F(5));
+            assert!(app.dialog.is_none());
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn esc_stops_a_running_compare_then_closes() {
+            let (_l, _r, mut app) = dc_app();
+            ctrl_y(&mut app);
+            app.dircmp.as_mut().unwrap().state = crate::dircmp_view::State::Running;
+            let flag = app.dircmp.as_ref().unwrap().cancel_flag();
+            press(&mut app, KeyCode::Esc);
+            let v = app.dircmp.as_ref().expect("stays for a second Esc");
+            assert_eq!(v.state, crate::dircmp_view::State::Cancelled);
+            assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dircmp.is_none());
+            // q closes a finished one at once, F10 does not quit the app
+            open(&mut app);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dircmp.is_none() && app.running);
+            open(&mut app);
+            press(&mut app, KeyCode::F(10));
+            assert!(app.dircmp.is_none() && app.running);
+        }
+
+        #[test]
+        fn the_option_keys_compare_again() {
+            let (l, r, mut app) = dc_app();
+            put(l.path(), "same-size.txt", "aaaa", 5_000_000);
+            put(r.path(), "same-size.txt", "aaab", 5_000_000);
+            put(l.path(), ".dot", "x", 5_000_000);
+            open(&mut app);
+            assert_eq!(state_of(&app, "same-size.txt"), St::Same);
+            assert!(!app.dircmp.as_ref().unwrap().opts.hidden);
+            press(&mut app, KeyCode::Char('c'));
+            assert!(app.dircmp.as_ref().unwrap().running(), "compares again");
+            settle(&mut app);
+            assert_eq!(state_of(&app, "same-size.txt"), St::Differs);
+            press(&mut app, KeyCode::Char('.'));
+            settle(&mut app);
+            assert_eq!(state_of(&app, ".dot"), St::OnlyLeft);
+            press(&mut app, KeyCode::Char('s'));
+            settle(&mut app);
+            let v = app.dircmp.as_ref().unwrap();
+            assert!(!v.opts.subdirs);
+            assert!(
+                v.rows.iter().all(|r| r.rel() != Path::new("newdir")),
+                "folders are left out"
+            );
+        }
+
+        #[test]
+        fn it_follows_the_panels_hidden_setting_at_the_start() {
+            let (_l, _r, mut app) = dc_app();
+            app.panels[app.active].show_hidden = true;
+            open(&mut app);
+            assert!(app.dircmp.as_ref().unwrap().opts.hidden);
+        }
+
+        #[test]
+        fn it_draws_full_screen_with_the_hint_and_other_keys_stay_inside() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = dc_app();
+            open(&mut app);
+            let text = draw_text(&mut app, 120, 16);
+            assert!(text.contains("Compare folders"), "{text}");
+            assert!(
+                text.contains("only left.txt") && text.contains("only-right.txt"),
+                "{text}"
+            );
+            assert!(text.contains("never deletes"), "{text}");
+            assert!(text.contains("F5"), "the hint names the apply key: {text}");
+            press(&mut app, KeyCode::Char('z'));
+            press(&mut app, KeyCode::Tab);
+            assert!(app.dircmp.is_some());
+            assert_eq!(app.active, 0, "the panels behind get no keys");
+        }
+
+        #[test]
+        fn page_keys_and_home_end_move_the_cursor() {
+            let (l, _r, mut app) = dc_app();
+            for i in 0..40 {
+                put(l.path(), &format!("f{i:02}.txt"), "x", 5_000_000);
+            }
+            open(&mut app);
+            let _ = draw_text(&mut app, 100, 14);
+            press(&mut app, KeyCode::PageDown);
+            assert!(app.dircmp.as_ref().unwrap().cursor > 1);
+            press(&mut app, KeyCode::End);
+            let last = app.dircmp.as_ref().unwrap().visible().len() - 1;
+            assert_eq!(app.dircmp.as_ref().unwrap().cursor, last);
+            press(&mut app, KeyCode::Home);
+            assert_eq!(app.dircmp.as_ref().unwrap().cursor, 0);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Up);
+            assert_eq!(app.dircmp.as_ref().unwrap().cursor, 0);
+        }
+
+        fn confirm_text(app: &App) -> String {
+            match &app.dialog.as_ref().expect("a dialog").0 {
+                Dialog::Confirm { message, .. } => message.join("\n"),
+                d => panic!("{d:?}"),
+            }
+        }
+
+        #[test]
+        fn a_hidden_group_is_not_copied_and_the_dialog_says_so() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, r, mut app) = dc_app();
+            open(&mut app);
+            press(&mut app, KeyCode::Char('1')); // hide "left only"
+            press(&mut app, KeyCode::F(5));
+            let text = confirm_text(&app);
+            assert!(text.contains("hidden") && text.contains("2"), "{text}");
+            assert!(text.contains("grow"), "the size may be more: {text}");
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert!(
+                !r.path().join("only left.txt").exists(),
+                "hidden: not copied"
+            );
+            assert!(!r.path().join("newdir").exists());
+            assert_eq!(
+                fs::read_to_string(r.path().join("newer.txt")).unwrap(),
+                "NEW",
+                "what shows is copied"
+            );
+        }
+
+        #[test]
+        fn a_file_changed_after_the_compare_is_skipped_and_the_result_says_so() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (l, r, mut app) = dc_app();
+            open(&mut app);
+            put(l.path(), "newer.txt", "NEWER STILL", 5_000_300);
+            fs::remove_file(l.path().join("only left.txt")).unwrap();
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(
+                app.dialog.is_none(),
+                "no overwrite question for a skipped row"
+            );
+            let st = app.status.clone().unwrap();
+            assert!(
+                st.contains("2") && st.contains("changed since the compare"),
+                "{st}"
+            );
+            assert_eq!(
+                fs::read_to_string(r.path().join("newer.txt")).unwrap(),
+                "OLD"
+            );
+            assert_eq!(
+                fs::read_to_string(r.path().join("newdir/deep 한글.txt")).unwrap(),
+                "deep",
+                "the other rows went on"
+            );
+        }
+
+        #[test]
+        fn apply_leaves_the_users_selection_alone() {
+            let (_l, _r, mut app) = dc_app();
+            app.panels[0].selected.insert("only left.txt".into());
+            open(&mut app);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("only left.txt")));
+        }
+
+        #[test]
+        fn the_same_folder_on_both_panels_is_a_message_not_a_compare() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            ctrl_y(&mut app);
+            settle(&mut app);
+            let v = app.dircmp.as_ref().unwrap();
+            assert!(
+                matches!(v.state, crate::dircmp_view::State::Failed(_)),
+                "{:?}",
+                v.state
+            );
+            assert!(v.rows.is_empty());
+            press(&mut app, KeyCode::F(5));
+            assert!(app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_failed_job_never_shows_an_empty_error() {
+            let r = OpReport::failed("");
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                let s = crate::i18n::with_lang(lang, || job_summary(JobKind::Copy, &r));
+                assert!(!s.contains(":  ") && !s.contains(": ("), "{s}");
+            }
+            let mut ok = OpReport::failed("");
+            ok.outcome = OpOutcome::Done;
+            ok.changed = 3;
+            let s =
+                crate::i18n::with_lang(crate::i18n::Lang::En, || job_summary(JobKind::Copy, &ok));
+            assert!(s.contains("3 changed since the compare"), "{s}");
+        }
+
+        #[test]
+        fn closing_stops_the_worker() {
+            let (_l, _r, mut app) = dc_app();
+            ctrl_y(&mut app);
+            let flag = app.dircmp.as_ref().unwrap().cancel_flag();
+            app.dircmp = None;
+            assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+            app.tick();
         }
     }
 
@@ -11905,6 +12749,29 @@ mod tests {
             assert!(!app.active_panel().location.is_remote());
             press_mods(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
             assert!(app.compare.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 아직 지원하지 않음")
+            );
+        }
+
+        #[test]
+        fn ctrl_y_with_a_remote_panel_says_it_is_not_supported_yet() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            assert!(app.dircmp.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 아직 지원하지 않음")
+            );
+            // the other panel remote
+            app.status = None;
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            assert!(app.dircmp.is_none());
             assert_eq!(
                 app.status.as_deref(),
                 Some("원격 패널에서는 아직 지원하지 않음")

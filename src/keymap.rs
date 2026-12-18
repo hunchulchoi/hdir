@@ -76,6 +76,24 @@ pub enum Action {
     MultiRename,
     /// Compare two files side by side.
     CompareFiles,
+    /// Compare two folders and copy what differs.
+    CompareDirs,
+    /// Folder compare: plan a copy to the right / to the left, skip a row,
+    /// clear its plan, run the plan.
+    DirToRight,
+    DirToLeft,
+    DirSkip,
+    DirClear,
+    DirApply,
+    /// Folder compare: show / hide a group of rows.
+    DirShowOnlyLeft,
+    DirShowOnlyRight,
+    DirShowSame,
+    DirShowNewer,
+    DirShowDiffer,
+    /// Folder compare: look into subfolders / compare the bytes of files.
+    DirSubdirs,
+    DirContent,
     /// Compare view: jump to the next / previous changed block.
     NextHunk,
     PrevHunk,
@@ -121,6 +139,8 @@ pub enum Context {
     Search,
     /// The side-by-side file compare.
     Compare,
+    /// The folder compare.
+    DirCompare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -315,6 +335,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
+    (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -434,6 +455,32 @@ const MDIR_COMPARE: &[(Action, &[&str])] = &[
     (A::Quit, &["q", "F10"]),
 ];
 
+const MDIR_DIRCOMPARE: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::DirToRight, &["Right"]),
+    (A::DirToLeft, &["Left"]),
+    (A::DirSkip, &["Space"]),
+    (A::DirClear, &["=", "Delete"]),
+    (A::DirApply, &["F5", "Enter"]),
+    (A::DirShowOnlyLeft, &["1"]),
+    (A::DirShowOnlyRight, &["2"]),
+    (A::DirShowSame, &["3"]),
+    (A::DirShowNewer, &["4"]),
+    (A::DirShowDiffer, &["5"]),
+    (A::DirSubdirs, &["s"]),
+    (A::DirContent, &["c"]),
+    (A::ToggleHidden, &["."]),
+    (A::Cancel, &["Esc"]),
+    (A::Quit, &["q", "F10"]),
+];
+
+const VIM_DIRCOMPARE: &[(Action, &[&str])] = &[(A::DirToLeft, &["h"]), (A::DirToRight, &["l"])];
+
 const VIM_TREE: &[(Action, &[&str])] = &[(A::Collapse, &["h"]), (A::Expand, &["l"])];
 
 const VIM_LIST: &[(Action, &[&str])] = &[
@@ -471,6 +518,7 @@ impl Keymap {
         km.add_table(Context::Tree, MDIR_TREE);
         km.add_table(Context::Search, MDIR_SEARCH);
         km.add_table(Context::Compare, MDIR_COMPARE);
+        km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -481,6 +529,8 @@ impl Keymap {
                 km.add_table(Context::Tree, VIM_LIST);
                 km.add_table(Context::Search, VIM_LIST);
                 km.add_table(Context::Compare, VIM_LIST);
+                km.add_table(Context::DirCompare, VIM_LIST);
+                km.add_table(Context::DirCompare, VIM_DIRCOMPARE);
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
             }
@@ -553,6 +603,7 @@ pub struct KeysConfig {
     pub tree: HashMap<String, StringOrVec>,
     pub search: HashMap<String, StringOrVec>,
     pub compare: HashMap<String, StringOrVec>,
+    pub dircompare: HashMap<String, StringOrVec>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).
@@ -659,6 +710,7 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         (Context::Tree, "keys.tree", &cfg.tree),
         (Context::Search, "keys.search", &cfg.search),
         (Context::Compare, "keys.compare", &cfg.compare),
+        (Context::DirCompare, "keys.dircompare", &cfg.dircompare),
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
@@ -1115,6 +1167,52 @@ mod tests {
         assert_eq!(
             look(&km, Context::Compare, KeyCode::Tab, NONE),
             Some(Action::NextHunk)
+        );
+    }
+
+    #[test]
+    fn dir_compare_has_keys_in_every_preset_and_its_own_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('y', CTRL), Some(Action::CompareDirs), "{name}");
+            assert_eq!(p('y', ALT), Some(Action::CompareDirs), "{name}");
+            // no other panel key was taken over
+            assert_ne!(p('k', CTRL), Some(Action::CompareDirs), "{name}");
+            let c = |code, m| look(&km, Context::DirCompare, code, m);
+            let ch = KeyCode::Char;
+            assert_eq!(c(KeyCode::Right, NONE), Some(Action::DirToRight), "{name}");
+            assert_eq!(c(KeyCode::Left, NONE), Some(Action::DirToLeft), "{name}");
+            assert_eq!(c(ch(' '), NONE), Some(Action::DirSkip), "{name}");
+            assert_eq!(c(ch('='), NONE), Some(Action::DirClear), "{name}");
+            assert_eq!(c(KeyCode::Delete, NONE), Some(Action::DirClear), "{name}");
+            assert_eq!(c(KeyCode::F(5), NONE), Some(Action::DirApply), "{name}");
+            assert_eq!(c(KeyCode::Enter, NONE), Some(Action::DirApply), "{name}");
+            assert_eq!(c(ch('1'), NONE), Some(Action::DirShowOnlyLeft), "{name}");
+            assert_eq!(c(ch('2'), NONE), Some(Action::DirShowOnlyRight), "{name}");
+            assert_eq!(c(ch('3'), NONE), Some(Action::DirShowSame), "{name}");
+            assert_eq!(c(ch('4'), NONE), Some(Action::DirShowNewer), "{name}");
+            assert_eq!(c(ch('5'), NONE), Some(Action::DirShowDiffer), "{name}");
+            assert_eq!(c(ch('s'), NONE), Some(Action::DirSubdirs), "{name}");
+            assert_eq!(c(ch('c'), NONE), Some(Action::DirContent), "{name}");
+            assert_eq!(c(ch('.'), NONE), Some(Action::ToggleHidden), "{name}");
+            assert_eq!(c(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(c(ch('q'), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::F(10), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let v = |code| look(&vim, Context::DirCompare, code, NONE);
+        assert_eq!(v(KeyCode::Char('j')), Some(Action::CursorDown));
+        assert_eq!(v(KeyCode::Char('h')), Some(Action::DirToLeft));
+        assert_eq!(v(KeyCode::Char('l')), Some(Action::DirToRight));
+        assert_eq!(Action::from_name("compare_dirs"), Some(Action::CompareDirs));
+        assert_eq!(Action::from_name("dir_apply"), Some(Action::DirApply));
+        let (km, warns) = build(&cfg("[keys.dircompare]\ndir_apply = [\"F6\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::DirCompare, KeyCode::F(6), NONE),
+            Some(Action::DirApply)
         );
     }
 

@@ -401,7 +401,7 @@ fn clear_nonblock(f: &std::fs::File) -> std::io::Result<()> {
 
 /// Open `p` once and check the opened handle: a regular file, not a cloud
 /// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
-fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
+pub(crate) fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
     // reading a placeholder downloads it, and so may opening it
     #[cfg(windows)]
