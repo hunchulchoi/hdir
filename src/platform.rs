@@ -1575,7 +1575,8 @@ pub use private_win::test_lets_everyone_in;
 /// Access rules that shut other users out of what a server kept private.
 #[cfg(windows)]
 pub use private_win::{
-    ItemId, PrivateDir, emptied_rules, inherit_from_folder, is_emptied_rules, make_private,
+    ItemId, PrivateDir, emptied_rules, has_own_rules, inherit_from_folder, is_emptied_rules,
+    make_private,
 };
 
 /// Whether Windows' tar.exe gets `arg` as it is. It reads its arguments in
@@ -1786,6 +1787,22 @@ mod private_win {
     /// A path with `.`/`..` is refused; one with no drive (`dir\x`) is taken
     /// from the current folder first, as Win32 would.
     fn open_for_dacl(path: &Path) -> io::Result<fs::File> {
+        open_item(
+            path,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        )
+    }
+
+    /// Whether the item at `path` (a link is not followed) has rules of its
+    /// own, cut off from those of its folder: someone shut it off on
+    /// purpose. Opened only to read them, so it works on items whose rules
+    /// this user may not change.
+    pub fn has_own_rules(path: &Path) -> io::Result<bool> {
+        is_protected(&open_item(path, FILE_READ_ATTRIBUTES | READ_CONTROL)?)
+    }
+
+    /// `path` opened as [`open_for_dacl`] says, with the rights `access`.
+    fn open_item(path: &Path, access: u32) -> io::Result<fs::File> {
         if path.as_os_str().is_empty() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -1817,7 +1834,7 @@ mod private_win {
             )
         })?;
         fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+            .access_mode(access)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
