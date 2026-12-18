@@ -188,12 +188,18 @@ enum Scan {
 /// The first line of `path` holding `needle` (already folded).
 fn scan(path: &Path, needle: &str, cancel: &AtomicBool) -> Scan {
     use std::io::{BufRead, BufReader, Read};
-    let Ok(file) = std::fs::File::open(path) else {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // a file swapped for a FIFO since it was listed must not hold the open
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let Ok(file) = open.open(path) else {
         return Scan::Skipped;
     };
     match file.metadata() {
         Ok(m) if m.len() > MAX_FILE_BYTES => return Scan::Skipped,
-        Ok(m) if !m.is_file() => return Scan::Miss, // a FIFO would block
+        // not a regular file after all: never read it
+        Ok(m) if !m.is_file() => return Scan::Miss,
         Err(_) => return Scan::Skipped,
         _ => {}
     }

@@ -4691,7 +4691,7 @@ impl App {
             );
             // a message set here (an editor that cannot start) shows too
             let hint = match &self.status {
-                Some(msg) => format!("{msg} · {hint}"),
+                Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
                 None => hint.to_string(),
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
@@ -6726,8 +6726,9 @@ mod tests {
             assert_eq!(v.hits[0].line, Some((2, "the Needle is here".to_string())));
             assert!(v.status().contains('1'), "{}", v.status());
             let text = draw_text(&mut app, 80, 12);
+            let at = format!("adir{}inner.txt", std::path::MAIN_SEPARATOR);
             assert!(
-                text.contains("adir/inner.txt:2  the Needle is here"),
+                text.contains(&format!("{at}:2  the Needle is here")),
                 "{text}"
             );
             assert!(
@@ -6751,7 +6752,8 @@ mod tests {
             let (_t, mut app) = find_app();
             find(&mut app, "*", "needle");
             let text = draw_text(&mut app, 80, 12);
-            assert!(text.contains("adir/inner.txt:2"), "{text}");
+            let at = format!("adir{}inner.txt:2", std::path::MAIN_SEPARATOR);
+            assert!(text.contains(&at), "{text}");
             assert!(text.contains("needle()"), "{text}");
             app.search = None;
             find(&mut app, "bdir", "");

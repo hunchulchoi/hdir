@@ -175,7 +175,7 @@ impl SearchView {
 }
 
 /// Control characters (a newline in a name) must not reach the screen.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
