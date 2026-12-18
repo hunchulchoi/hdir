@@ -5603,6 +5603,56 @@ mod tests {
         );
     }
 
+    /// Linux: with no python3 on the PATH the scan falls back to getfattr,
+    /// which finds an attribute, finds none, and counts a walk that fails;
+    /// with neither the server cannot tell. Needs getfattr (package `attr`)
+    /// for all but the last case.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_user_xattr_scan_through_getfattr() {
+        use std::os::unix::fs::symlink;
+        let which = |tool: &str| {
+            let out = sh(format!("command -v {tool}").as_bytes());
+            out.status
+                .success()
+                .then(|| PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()))
+        };
+        let t = tempfile::tempdir().unwrap();
+        let src = private_dir(t.path(), "src");
+        fs::create_dir(src.join("d")).unwrap();
+        fs::write(src.join("d/f"), "x").unwrap();
+        // a PATH with only the tools the getfattr branch needs: no python3
+        let bin = private_dir(t.path(), "bin");
+        let bare = private_dir(t.path(), "bare");
+        symlink(which("grep").unwrap(), bin.join("grep")).unwrap();
+        symlink(which("grep").unwrap(), bare.join("grep")).unwrap();
+        let count = |path: &Path, name: &[u8]| {
+            use std::os::unix::ffi::OsStrExt;
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&user_xattr_scan_cmd(
+                    &b(&src),
+                    name,
+                )))
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            parse_user_xattr_scan(out.status.code(), &out.stdout)
+        };
+        assert_eq!(count(&bare, b"d"), None, "neither python3 nor getfattr");
+        let Some(getfattr) = which("getfattr") else {
+            eprintln!("getfattr is not installed (package attr): its branch was not run");
+            return;
+        };
+        symlink(getfattr, bin.join("getfattr")).unwrap();
+        assert_eq!(count(&bin, b"d"), Some(false), "no attribute");
+        assert_eq!(count(&bin, b"missing"), Some(true), "a walk that fails");
+        if crate::platform::xattr_set_path(&src.join("d/f"), "user.hdir", b"v").is_err() {
+            return; // this file system has no user.* attributes
+        }
+        assert_eq!(count(&bin, b"d"), Some(true), "an attribute");
+    }
+
     #[test]
     fn the_first_item_shut_off_from_others_is_found() {
         let t = tempfile::tempdir().unwrap();
