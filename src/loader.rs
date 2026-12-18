@@ -26,6 +26,8 @@ pub struct LoadResult {
     pub id: u64,
     pub dir: PathBuf,
     pub result: Listing,
+    /// The order the listing was put in (on the worker, not the UI thread).
+    pub sorted: crate::panel::Sort,
 }
 
 /// The disk space of a local folder that was listed (load `id` of panel
@@ -47,6 +49,7 @@ struct Req {
     vfs: Option<Arc<dyn Vfs>>,
     /// [`Vfs::source_key`] of `vfs` (0 = local).
     source: usize,
+    sort: crate::panel::Sort,
 }
 
 #[derive(Default)]
@@ -59,6 +62,8 @@ struct Slot {
     epoch: u64,
     /// Latest request waiting for the in-flight read; older ones are dropped.
     pending: Option<Req>,
+    /// How this panel's listings are ordered.
+    sort: crate::panel::Sort,
 }
 
 #[derive(Default)]
@@ -162,15 +167,24 @@ impl Loader {
     ) {
         if let Ok(mut st) = self.inner.state.lock() {
             let source = vfs.as_ref().map_or(0, |v| v.source_key());
-            st.slots.entry(key).or_default().pending = Some(Req {
+            let slot = st.slots.entry(key).or_default();
+            slot.pending = Some(Req {
                 id,
                 dir,
                 hidden: show_hidden,
                 vfs,
                 source,
+                sort: slot.sort,
             });
         }
         pump(&self.inner);
+    }
+
+    /// Order panel `key`'s listings by `sort` from its next request on.
+    pub fn set_sort(&self, key: usize, sort: crate::panel::Sort) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.slots.entry(key).or_default().sort = sort;
+        }
     }
 
     /// Collect all finished results without blocking.
@@ -218,10 +232,17 @@ fn pump(inner: &Arc<Inner>) {
         let inner = Arc::clone(inner);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match &req.vfs {
+                let mut listing = match &req.vfs {
                     Some(vfs) => vfs.list(&req.dir, req.hidden),
                     None => (inner.reader)(&req.dir, req.hidden),
+                };
+                // listings come by name already
+                if let Ok((entries, _)) = listing.as_mut()
+                    && req.sort != crate::panel::Sort::default()
+                {
+                    crate::panel::sort_entries(entries, req.sort);
                 }
+                listing
             }))
             .unwrap_or_else(|_| {
                 Err(crate::i18n::t("디렉터리 읽기 실패", "Failed to read directory").to_string())
@@ -241,6 +262,7 @@ fn pump(inner: &Arc<Inner>) {
                     id: req.id,
                     dir: req.dir,
                     result,
+                    sorted: req.sort,
                 });
                 if local_ok {
                     let _ = inner.space_tx.send((key, req.id, dir));
@@ -393,6 +415,40 @@ mod tests {
         let got = wait_for(&loader, 1);
         assert_eq!(got[0].id, 7);
         assert_eq!(got[0].result.as_ref().unwrap_err(), "fake:/x:true");
+    }
+
+    #[test]
+    fn a_panels_listing_arrives_in_its_order() {
+        use crate::panel::{Sort, SortKey};
+        let t = tempfile::tempdir().unwrap();
+        for (n, len) in [("a", 1), ("b", 3), ("c", 2)] {
+            std::fs::write(t.path().join(n), "x".repeat(len)).unwrap();
+        }
+        let loader = Loader::default();
+        let size = Sort {
+            key: SortKey::Size,
+            reverse: false,
+        };
+        loader.set_sort(4, size);
+        loader.request(4, 1, t.path().to_path_buf(), false);
+        loader.request(5, 2, t.path().to_path_buf(), false);
+        let mut got = wait_for(&loader, 2);
+        got.sort_by_key(|r| r.id);
+        let names = |r: &LoadResult| -> Vec<String> {
+            let (v, _) = r.result.as_ref().unwrap();
+            v.iter()
+                .filter(|e| e.name != "..")
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            (names(&got[0]), got[0].sorted),
+            (vec!["b".into(), "c".into(), "a".into()], size)
+        );
+        assert_eq!(
+            (names(&got[1]), got[1].sorted),
+            (vec!["a".into(), "b".into(), "c".into()], Sort::default())
+        );
     }
 
     #[test]

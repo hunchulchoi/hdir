@@ -62,6 +62,8 @@ pub enum Action {
     History,
     /// The directory tree view (Alt+F10).
     Tree,
+    /// Choose how the panel is sorted.
+    Sort,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
     /// Tree: open / close the folder under the cursor.
@@ -287,6 +289,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Favorites, &["F11", "Alt+D"]),
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
+    (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::CancelJob, &["Esc"]),
 ];
 
