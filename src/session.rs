@@ -433,8 +433,29 @@ pub fn run_pipe_through_file(
     let Some(file) = file.filter(|_| a.code == Some(0)) else {
         return (a, CmdOutput::default());
     };
+    if let [prog, dst] = to
+        && prog == crate::untar::UNTAR
+    {
+        return (a, untar_file(file, Path::new(dst), cancel));
+    }
     let (b, _) = run_through_files(to, Some(file), limit, Some(cancel), false);
     (a, b)
+}
+
+/// [`crate::untar::unpack`] of `file` into `dst`, told as a command's run.
+fn untar_file(file: std::fs::File, dst: &Path, cancel: &AtomicBool) -> CmdOutput {
+    match crate::untar::unpack(std::io::BufReader::new(file), dst, cancel) {
+        Ok(()) => CmdOutput {
+            code: Some(0),
+            ..CmdOutput::default()
+        },
+        Err(_) if is_set(cancel) => spawn_failed(cancelled_msg()),
+        Err(msg) => CmdOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: msg.into_bytes(),
+        },
+    }
 }
 
 fn is_set(flag: &AtomicBool) -> bool {
@@ -1075,6 +1096,51 @@ mod tests {
             ScpMode::Sftp,
             fake,
         ))
+    }
+
+    /// A pipe read by [`crate::untar::UNTAR`] is unpacked in this process,
+    /// names kept as sent; a failure and Esc are told as a command's.
+    #[test]
+    fn a_pipe_into_untar_unpacks_here() {
+        use std::fs;
+        let t = tempfile::tempdir().unwrap();
+        let nfd = "\u{1112}\u{1161}\u{11ab}e\u{301}.txt";
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_mode(0o644);
+        b.append_data(&mut h, nfd, &b"hi"[..]).unwrap();
+        let tarball = t.path().join("a.tar");
+        fs::write(&tarball, b.into_inner().unwrap()).unwrap();
+        fs::write(t.path().join("junk"), "not a tar at all").unwrap();
+        let cat = |f: &str| -> Vec<OsString> {
+            let f = t.path().join(f);
+            if cfg!(windows) {
+                vec!["cmd".into(), "/c".into(), {
+                    let mut c = OsString::from("type ");
+                    c.push(&f);
+                    c
+                }]
+            } else {
+                vec!["cat".into(), f.into()]
+            }
+        };
+        let into = |d: &str| -> Vec<OsString> {
+            let d = t.path().join(d);
+            fs::create_dir(&d).unwrap();
+            vec![crate::untar::UNTAR.into(), d.into()]
+        };
+        let no = AtomicBool::new(false);
+        let limit = Duration::from_secs(10);
+        let (a, b) = run_pipe_through_file(&cat("a.tar"), &into("ok"), limit, &no);
+        assert_eq!((a.code, b.code), (Some(0), Some(0)), "{b:?}");
+        assert_eq!(fs::read(t.path().join("ok").join(nfd)).unwrap(), b"hi");
+        let (_, b) = run_pipe_through_file(&cat("junk"), &into("bad"), limit, &no);
+        assert_eq!(b.code, Some(1), "{b:?}");
+        assert!(!b.stderr.is_empty());
+        let (_, b) =
+            run_pipe_through_file(&cat("a.tar"), &into("esc"), limit, &AtomicBool::new(true));
+        assert_ne!(b.code, Some(0), "{b:?}");
     }
 
     // ---- control path ----

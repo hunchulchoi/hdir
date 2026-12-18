@@ -511,8 +511,8 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
             let mut path = PathBuf::new();
             for part in rec.strip_prefix(b"./")?.split(|&c| c == b'/') {
                 let part = crate::platform::os_from_bytes(part.to_vec());
-                // tar.exe writes `a:b` as `a_b`; opening `a:b` would reach
-                // into another file, `a`
+                // Windows does not receive such names ([`crate::untar`]);
+                // opening `a:b` would reach into another file, `a`
                 let renamed = cfg!(windows)
                     && part
                         .to_string_lossy()
@@ -1013,7 +1013,13 @@ fn send_up_packaged(
 }
 
 /// Local `tar` unpacking stdin into `stage`.
+/// On Windows the stream is unpacked in this process instead
+/// ([`crate::untar`]): tar.exe composes decomposed names and reads them in
+/// the code page, and NTFS keeps no POSIX ACLs or xattrs anyway.
 pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
+    if cfg!(windows) {
+        return vec![crate::untar::UNTAR.into(), stage.as_os_str().to_os_string()];
+    }
     let mut v: Vec<OsString> = ["tar"].map(OsString::from).to_vec();
     if meta.acls {
         v.push("--acls".into());
@@ -1022,12 +1028,6 @@ pub fn local_tar_in(stage: &Path, meta: TarMeta) -> Vec<OsString> {
         v.extend(["--xattrs", "--xattrs-include=user.*"].map(OsString::from));
     }
     v.extend(["-xpof", "-"].map(OsString::from));
-    if cfg!(windows) {
-        // Linux' tar does not say its names are UTF-8, and tar.exe would
-        // read them in the code page of the user's language. Names that are
-        // not UTF-8 fail, as they cannot be shown in a panel either.
-        v.extend(["--options", "hdrcharset=UTF-8"].map(OsString::from));
-    }
     v.push("-C".into());
     v.push(stage.as_os_str().to_os_string());
     v
@@ -8476,7 +8476,6 @@ mod windows_stamp_tests {
 #[cfg(all(test, windows))]
 mod windows_tar_name_tests {
     use super::*;
-    use crate::session::run_through_files;
     use crate::testutil::{FakeCmd, ok, session};
     use std::fs;
     use std::io::{Seek, Write};
@@ -8518,15 +8517,14 @@ mod windows_tar_name_tests {
                 crate::platform::canonicalize(&d).unwrap(),
                 fs::canonicalize(&d).unwrap(),
             ] {
-                // not NAME: some versions of tar.exe cannot unpack a name
-                // the code page lacks (HDIR-133); Hangul is known to work on
-                // Korean Windows and with a Western system code page
-                for name in ["a", "한글"] {
+                // unpacked here, not by tar.exe: names the code page lacks
+                // and decomposed ones (HDIR-132) are kept as sent
+                for name in ["a", "한글", NAME, "\u{1112}\u{1161}\u{11ab}e\u{301}"] {
                     let argv = local_tar_in(&d, TarMeta::NONE);
+                    assert_eq!(argv, [crate::untar::UNTAR.as_ref(), d.as_os_str()]);
                     let f = archive(&format!("./{name}"));
-                    let (o, _) =
-                        run_through_files(&argv, Some(f), Duration::from_secs(30), None, false);
-                    assert_eq!(o.code, Some(0), "{d:?} {name} {o:?}");
+                    let r = crate::untar::unpack(f, &d, &AtomicBool::new(false));
+                    assert_eq!(r, Ok(()), "{d:?} {name}");
                     let got: Vec<_> = fs::read_dir(&d)
                         .unwrap()
                         .map(|e| e.unwrap().file_name())

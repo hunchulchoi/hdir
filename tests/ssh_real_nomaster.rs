@@ -127,6 +127,32 @@ fn every_command_logs_in_on_its_own() {
         std::fs::read(back.path().join("down.txt")).unwrap(),
         b"from there"
     );
+    // a decomposed (NFD) name, as macOS makes them, received alone keeps
+    // its name (Windows' tar.exe would compose it, HDIR-132)
+    let nfd = "\u{1112}\u{1161}\u{11ab}e\u{301}.txt";
+    let mk = format!(
+        "cd -- {} && printf 'nfd' > {}",
+        String::from_utf8(sh_quote(dir.as_bytes())).unwrap(),
+        String::from_utf8(sh_quote(nfd.as_bytes())).unwrap()
+    );
+    assert_eq!(cmd.run(&exec_argv(&target, mk.as_bytes())).code, Some(0));
+    let r = run(
+        &spec(
+            Side::Remote(Arc::clone(&s)),
+            dir.clone().into(),
+            nfd,
+            Side::Local,
+            back.path().into(),
+        ),
+        &mut ctl(),
+    );
+    assert_eq!(
+        (r.outcome, r.copied),
+        (OpOutcome::Done, 1),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(std::fs::read(back.path().join(nfd)).unwrap(), b"nfd");
     let up = s
         .exec(
             format!(
