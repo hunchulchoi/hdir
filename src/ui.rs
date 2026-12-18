@@ -217,7 +217,7 @@ pub(crate) fn tail_width(s: &str, width: usize) -> String {
 }
 
 pub(crate) fn human_size(size: u64) -> String {
-    const UNITS: [&str; 3] = ["K", "M", "G"];
+    const UNITS: [&str; 4] = ["K", "M", "G", "T"];
     if size < 1024 {
         return format!("{size}B");
     }
@@ -1280,6 +1280,7 @@ mod tests {
         assert_eq!(human_size(10), "10B");
         assert_eq!(human_size(1536), "1.5K");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0M");
+        assert_eq!(human_size(2_000_000_000_000), "1.8T");
     }
 
     fn render(a: &Panel, b: &Panel, active: usize, status: Option<&str>, w: u16, h: u16) -> Buffer {
