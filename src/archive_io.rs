@@ -279,17 +279,23 @@ struct Pax {
 fn parse_pax(path: &Path, buf: &[u8]) -> Result<Pax, String> {
     let mut out = Pax { path: None };
     let mut rest = buf;
+    let malformed = || {
+        read_err(
+            path,
+            crate::i18n::t("PAX 헤더가 잘못됨", "A malformed PAX header"),
+        )
+    };
     while !rest.is_empty() {
-        let Some(sp) = rest.iter().position(|b| *b == b' ') else {
-            break;
-        };
-        let Some(len) = std::str::from_utf8(&rest[..sp])
+        if rest.iter().all(|b| *b == 0) {
+            break; // padding
+        }
+        // a record we cannot read could hide a size or sparse key after it
+        let sp = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
+        let len = std::str::from_utf8(&rest[..sp])
             .ok()
             .and_then(|n| n.parse::<usize>().ok())
             .filter(|n| *n > sp + 1 && *n <= rest.len())
-        else {
-            break; // not a record: nothing more to take from it
-        };
+            .ok_or_else(malformed)?;
         let rec = &rest[sp + 1..len];
         rest = &rest[len..];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
@@ -516,10 +522,16 @@ static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 pub fn init_umask() {
     #[cfg(unix)]
     {
+        // only once: a later call from a threaded context would briefly
+        // leave the process with no umask at all
+        if UMASK.get().is_some() {
+            return;
+        }
         // SAFETY: umask only swaps the process-wide mask and cannot fail.
         let old = unsafe { libc::umask(0) };
         // SAFETY: as above, putting the old mask back.
         unsafe { libc::umask(old) };
+        #[allow(clippy::useless_conversion)] // mode_t is u16 on macOS, u32 on Linux
         let _ = UMASK.set(u32::from(old));
     }
 }
@@ -2329,6 +2341,20 @@ mod tests {
         );
         let e = read_index(&p, Kind::TarGz, false, 100).unwrap_err();
         assert!(e.contains("확장 헤더"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_pax_record_refuses_the_header() {
+        // a bad record must not hide a size or sparse key behind it
+        let p = Path::new("a.tar");
+        assert!(parse_pax(p, b"zz bogus\n10 size=0\n").is_err());
+        assert!(parse_pax(p, b"99 short\n").is_err());
+        // trailing NUL padding is fine, and so is a clean record
+        assert!(parse_pax(p, b"11 path=ab\n\0\0").is_ok());
+        assert_eq!(
+            parse_pax(p, b"11 path=ab\n").unwrap().path.as_deref(),
+            Some(&b"ab"[..])
+        );
     }
 
     #[test]
