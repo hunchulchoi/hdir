@@ -88,6 +88,15 @@ pub fn fit_tilde(s: &str, width: usize) -> String {
     out
 }
 
+/// [`fit_tilde`] of `lead` + `s`; no copy when there is no lead.
+fn fit_lead(lead: &str, s: &str, width: usize) -> String {
+    if lead.is_empty() {
+        fit_tilde(s, width)
+    } else {
+        fit_tilde(&format!("{lead}{s}"), width)
+    }
+}
+
 pub fn is_dirlike(e: &Entry) -> bool {
     matches!(
         e.kind,
@@ -125,21 +134,37 @@ pub fn size_text(e: &Entry) -> String {
 /// One list row, exactly `width` cells. `local` turns the modification time
 /// into local time (injected so tests do not depend on the time zone).
 pub fn row(e: &Entry, width: usize, local: impl Fn(SystemTime) -> Option<LocalTime>) -> String {
+    row_icons(e, width, false, local)
+}
+
+/// [`row`] with an optional icon (plus a space) at the start of the name
+/// column; it takes 2 of the name cells, so every other column stays put.
+pub fn row_icons(
+    e: &Entry,
+    width: usize,
+    icons: bool,
+    local: impl Fn(SystemTime) -> Option<LocalTime>,
+) -> String {
     let c = cols(width);
+    let lead = if icons {
+        crate::icons::icon_for(&e.kind, &e.name, e.mode)
+    } else {
+        ""
+    };
     let mut out = String::new();
     match c.ext {
         Some(ext_w) => {
             let (stem, ext) = split_name(e);
             if ext.is_empty() {
                 // a folder or a name without extension may use both columns
-                out.push_str(&fit_tilde(stem, c.name + 1 + ext_w));
+                out.push_str(&fit_lead(lead, stem, c.name + 1 + ext_w));
             } else {
-                out.push_str(&fit_tilde(stem, c.name));
+                out.push_str(&fit_lead(lead, stem, c.name));
                 out.push(' ');
                 out.push_str(&fit_tilde(ext, ext_w));
             }
         }
-        None => out.push_str(&fit_tilde(&e.name, c.name)),
+        None => out.push_str(&fit_lead(lead, &e.name, c.name)),
     }
     if c.size {
         out.push_str(&format!(" {:>SIZE_W$}", size_text(e)));
@@ -160,8 +185,8 @@ pub fn row(e: &Entry, width: usize, local: impl Fn(SystemTime) -> Option<LocalTi
 }
 
 /// [`row`] in the real local time zone.
-pub fn row_local(e: &Entry, width: usize) -> String {
-    row(e, width, |t| {
+pub fn row_local(e: &Entry, width: usize, icons: bool) -> String {
+    row_icons(e, width, icons, |t| {
         crate::clock::local(crate::clock::unix_secs(t))
     })
 }

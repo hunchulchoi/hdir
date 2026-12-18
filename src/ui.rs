@@ -56,6 +56,8 @@ pub struct View<'a> {
     pub cmdline: Option<(&'a str, usize)>,
     /// Now, for the Classic info bar's date and clock.
     pub now: Option<crate::clock::LocalTime>,
+    /// Show file-type icons before the names (`icons = "nerd"`).
+    pub icons: bool,
 }
 
 /// F-key bar slots: the action each slot stands for and its label.
@@ -309,7 +311,7 @@ fn entry_style(e: &Entry, selected: bool, has_rule: bool, theme: &Theme) -> Styl
     base.fg(theme.color_for_ext(&e.name).unwrap_or(plain))
 }
 
-fn row_text(e: &Entry, selected: bool, width: usize) -> String {
+fn row_text(e: &Entry, selected: bool, width: usize, icons: bool) -> String {
     let right = if e.kind == EntryKind::Parent {
         "<UP-DIR>".to_string()
     } else if is_dirlike(e) {
@@ -317,7 +319,12 @@ fn row_text(e: &Entry, selected: bool, width: usize) -> String {
     } else {
         human_size(e.size)
     };
-    let name = format!("{}{}", if selected { "*" } else { " " }, e.name);
+    let lead = if icons {
+        crate::icons::icon_for(&e.kind, &e.name, e.mode)
+    } else {
+        ""
+    };
+    let name = format!("{}{lead}{}", if selected { "*" } else { " " }, e.name);
     if width < 10 {
         return fit_width(&name, width);
     }
@@ -331,6 +338,7 @@ fn draw_panel(
     active: bool,
     assoc: &AssocTable,
     theme: &Theme,
+    icons: bool,
 ) {
     let border = if active {
         theme.border_active
@@ -345,7 +353,7 @@ fn draw_panel(
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = panel_lines(panel, active, assoc, theme, inner, false);
+    let lines = panel_lines(panel, active, assoc, theme, inner, false, icons);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -358,6 +366,7 @@ fn panel_lines(
     theme: &Theme,
     area: Rect,
     classic: bool,
+    icons: bool,
 ) -> Vec<Line<'static>> {
     let w = area.width as usize;
     let mut rows = area.height as usize;
@@ -383,9 +392,9 @@ fn panel_lines(
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
             let text = if classic {
-                crate::classic::row_local(e, w)
+                crate::classic::row_local(e, w, icons)
             } else {
-                row_text(e, sel, w)
+                row_text(e, sel, w, icons)
             };
             Line::from(Span::styled(text, style))
         })
@@ -405,18 +414,27 @@ fn panel_lines(
 const TIME_W: usize = 16;
 const SIZE_W: usize = 7;
 
-fn trash_row_text(e: &TrashEntry, selected: bool, width: usize) -> String {
+fn trash_row_text(e: &TrashEntry, selected: bool, width: usize, icons: bool) -> String {
     let mark = if selected { "*" } else { " " };
     let size = if e.is_dir {
         "<DIR>".to_string()
     } else {
         e.size.map_or_else(|| "-".to_string(), human_size)
     };
+    let mut name = e.name();
+    if icons {
+        let kind = if e.is_dir {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        name.insert_str(0, crate::icons::icon_for(&kind, &name, 0));
+    }
     let time = e.deleted_at().map_or_else(|| "-".to_string(), format_local);
     // mark + name + ' ' + time + ' ' + size
     let fixed = 1 + 1 + TIME_W + 1 + SIZE_W;
     if width < fixed + 4 {
-        return fit_width(&format!("{mark}{}", e.name()), width);
+        return fit_width(&format!("{mark}{name}"), width);
     }
     let time = fit_width(&time, TIME_W);
     // Room for a parent column only when both columns stay readable.
@@ -426,17 +444,24 @@ fn trash_row_text(e: &TrashEntry, selected: bool, width: usize) -> String {
         let parent = e.original_parent().map_or_else(|| "-".to_string(), tilde);
         return format!(
             "{mark}{} {} {time} {size:>SIZE_W$}",
-            fit_width(&e.name(), name_w),
+            fit_width(&name, name_w),
             fit_width(&tail_width(&parent, rest - name_w), rest - name_w),
         );
     }
     format!(
         "{mark}{} {time} {size:>SIZE_W$}",
-        fit_width(&e.name(), width - fixed)
+        fit_width(&name, width - fixed)
     )
 }
 
-fn draw_trash_panel(frame: &mut Frame, area: Rect, tv: &TrashView, active: bool, theme: &Theme) {
+fn draw_trash_panel(
+    frame: &mut Frame,
+    area: Rect,
+    tv: &TrashView,
+    active: bool,
+    theme: &Theme,
+    icons: bool,
+) {
     let border = if active {
         theme.border_active
     } else {
@@ -453,11 +478,20 @@ fn draw_trash_panel(frame: &mut Frame, area: Rect, tv: &TrashView, active: bool,
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    frame.render_widget(Paragraph::new(trash_lines(tv, active, theme, inner)), inner);
+    frame.render_widget(
+        Paragraph::new(trash_lines(tv, active, theme, inner, icons)),
+        inner,
+    );
 }
 
 /// The visible rows of a trash view in `area`, plus its error.
-fn trash_lines(tv: &TrashView, active: bool, theme: &Theme, area: Rect) -> Vec<Line<'static>> {
+fn trash_lines(
+    tv: &TrashView,
+    active: bool,
+    theme: &Theme,
+    area: Rect,
+    icons: bool,
+) -> Vec<Line<'static>> {
     let w = area.width as usize;
     let mut rows = area.height as usize;
     let err_row = tv.error.is_some() && rows > 0;
@@ -486,7 +520,7 @@ fn trash_lines(tv: &TrashView, active: bool, theme: &Theme, area: Rect) -> Vec<L
             if active && i == tv.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
-            Line::from(Span::styled(trash_row_text(e, sel, w), style))
+            Line::from(Span::styled(trash_row_text(e, sel, w, icons), style))
         })
         .collect();
     if let (true, Some(err)) = (err_row, &tv.error) {
@@ -666,9 +700,14 @@ pub fn draw(frame: &mut Frame, view: &View) {
         .split(areas.panels);
     for i in 0..2 {
         match view.trash[i] {
-            Some(tv) => {
-                draw_trash_panel(frame, cols[i], tv, view.active == i, view.panel_themes[i])
-            }
+            Some(tv) => draw_trash_panel(
+                frame,
+                cols[i],
+                tv,
+                view.active == i,
+                view.panel_themes[i],
+                view.icons,
+            ),
             None => draw_panel(
                 frame,
                 cols[i],
@@ -676,6 +715,7 @@ pub fn draw(frame: &mut Frame, view: &View) {
                 view.active == i,
                 view.assoc,
                 view.panel_themes[i],
+                view.icons,
             ),
         }
     }
@@ -1128,7 +1168,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
         let active = view.active == i;
         let (lines, total, cursor, scroll) = match view.trash[i] {
             Some(tv) => (
-                trash_lines(tv, active, pt, list),
+                trash_lines(tv, active, pt, list, view.icons),
                 tv.entries.len(),
                 tv.cursor,
                 tv.scroll,
@@ -1136,7 +1176,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             None => {
                 let p = view.panels[i];
                 (
-                    panel_lines(p, active, view.assoc, pt, list, true),
+                    panel_lines(p, active, view.assoc, pt, list, true, view.icons),
                     p.entries.len(),
                     p.cursor,
                     p.scroll,
@@ -1296,6 +1336,20 @@ mod tests {
         w: u16,
         h: u16,
     ) -> Buffer {
+        render_icons(mode, false, a, b, active, status, w, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_icons(
+        mode: Mode,
+        icons: bool,
+        a: &Panel,
+        b: &Panel,
+        active: usize,
+        status: Option<&str>,
+        w: u16,
+        h: u16,
+    ) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             panels: [a, b],
@@ -1312,6 +1366,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            icons,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()
@@ -1336,6 +1391,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: Some((text, cursor)),
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         let pos = t.get_cursor_position().unwrap();
@@ -1550,6 +1606,217 @@ mod tests {
         assert_eq!(buf[(5, 2)].fg, th().border, "cyan line");
     }
 
+    // ---- HDIR-143: file-type icons ----
+
+    fn icon_panels() -> (Panel, Panel) {
+        let pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("src", EntryKind::Dir, 0),
+                ("main.rs", EntryKind::File, 5),
+                ("a.zip", EntryKind::File, 1536),
+                ("very_long_file_name.rs", EntryKind::File, 1),
+                ("한글 파일.pdf", EntryKind::File, 1),
+            ],
+        );
+        (pa, fixed_panel("/tmp/b", &[]))
+    }
+
+    fn row_with(buf: &Buffer, needle: &str) -> u16 {
+        (0..buf.area.height)
+            .find(|&y| row(buf, y).contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle}"))
+    }
+
+    #[test]
+    fn dev_rows_show_icon_and_one_space_before_the_name() {
+        let (pa, pb) = icon_panels();
+        let buf = render_icons(BOXED, true, &pa, &pb, 0, None, 60, 20);
+        let rows: Vec<String> = ["<UP-DIR>", "<DIR>", "5B", "1.5K"]
+            .iter()
+            .map(|n| cells(&buf, row_with(&buf, n), 1, 29))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                " \u{e5fe} ..               <UP-DIR>",
+                " \u{f07b} src                 <DIR>",
+                " \u{e7a8} main.rs                5B",
+                " \u{f410} a.zip                1.5K",
+            ]
+        );
+        // a long name still truncates with an ellipsis and keeps the size column
+        let y = row_with(&buf, "very_long");
+        assert_eq!(cells(&buf, y, 1, 29), " \u{e7a8} very_long_file_…       1B");
+        // Korean name: icon + wide chars stay inside the 19-cell name column
+        let y = row_with(&buf, "pdf");
+        assert_eq!(cells(&buf, y, 1, 29), " \u{f1c1} 한글 파일.pdf          1B");
+        // the border is intact on every row
+        for y in 0..14 {
+            assert_eq!(buf[(29, y)].symbol().width(), 1, "row {y}");
+        }
+    }
+
+    #[test]
+    fn dev_icons_keep_the_entry_colors() {
+        let (pa, pb) = icon_panels();
+        let buf = render_icons(BOXED, true, &pa, &pb, 1, None, 60, 14);
+        let y = row_with(&buf, "src");
+        // glyph cell uses the folder color like the name does
+        assert_eq!(buf[(2, y)].fg, th().dir);
+        assert_eq!(buf[(4, y)].fg, th().dir);
+    }
+
+    #[test]
+    fn classic_rows_show_icons_inside_the_name_column() {
+        let (pa, pb) = icon_panels();
+        let buf = render_icons(Mode::Classic, true, &pa, &pb, 0, None, 80, 20);
+        let rows: Vec<String> = ["UpDir", "SubDir", "main", "1.5K", "very", "pdf"]
+            .iter()
+            .map(|n| (row_with(&buf, n), n))
+            .map(|(y, _)| cells(&buf, y, 0, 24))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "\u{e5fe} ..          [ UpDir ] ",
+                "\u{f07b} src        [ SubDir ] ",
+                "\u{e7a8} main   rs          5B ",
+                "\u{f410} a      zip       1.5K ",
+                "\u{e7a8} very_~ rs          1B ",
+                "\u{f1c1} 한글 ~ pdf         1B ",
+            ]
+        );
+    }
+
+    /// Text of the left panel's list rows `y0..y0 + n`, cells `0..w`.
+    fn left_rows(buf: &Buffer, y0: u16, n: u16, w: u16) -> Vec<String> {
+        (y0..y0 + n).map(|y| cells(buf, y, 0, w)).collect()
+    }
+
+    #[test]
+    fn icons_off_renders_exactly_as_before() {
+        // Literals captured from origin/main (5628b43) with the same panels.
+        let (pa, pb) = icon_panels();
+        let dev = render_icons(BOXED, false, &pa, &pb, 0, None, 60, 14);
+        assert_eq!(
+            left_rows(&dev, 2, 4, 30),
+            [
+                "│ ..                 <UP-DIR>│",
+                "│ src                   <DIR>│",
+                "│ main.rs                  5B│",
+                "│ a.zip                  1.5K│",
+            ]
+        );
+        let classic = render_icons(Mode::Classic, false, &pa, &pb, 0, None, 80, 14);
+        assert_eq!(
+            left_rows(&classic, 3, 4, 40),
+            [
+                "..            [ UpDir ]                ▲",
+                "src          [ SubDir ]                 ",
+                "main     rs          5B                 ",
+                "a        zip       1.5K                 ",
+            ]
+        );
+        for (mode, buf) in [(BOXED, &dev), (Mode::Classic, &classic)] {
+            for y in 0..14 {
+                assert!(
+                    !row(buf, y)
+                        .chars()
+                        .any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)),
+                    "{mode:?} row {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dev_selected_row_puts_the_mark_before_the_icon_and_cjk_truncates() {
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("한글로만이루어진아주긴파일이름.pdf", EntryKind::File, 1),
+                ("short.rs", EntryKind::File, 1),
+            ],
+        );
+        pa.selected.insert("short.rs".into());
+        pa.selected
+            .insert("한글로만이루어진아주긴파일이름.pdf".into());
+        let pb = fixed_panel("/tmp/b", &[]);
+        let buf = render_icons(BOXED, true, &pa, &pb, 1, None, 60, 14);
+        let y = row_with(&buf, "short");
+        assert_eq!(cells(&buf, y, 1, 29), "*\u{e7a8} short.rs               1B");
+        // 19-cell name column: mark + icon + space + 7 wide chars + "…" (+1 pad)
+        let y = row_with(&buf, "…");
+        assert_eq!(cells(&buf, y, 1, 29), "*\u{f1c1} 한글로만이루어…        1B");
+        // the right border and the size column are where they always are
+        for y in [row_with(&buf, "short"), y] {
+            assert_eq!(buf[(29, y)].symbol(), "│", "row {y}");
+            assert_eq!(buf[(28, y)].symbol(), "B", "row {y}");
+        }
+    }
+
+    #[test]
+    fn classic_icons_in_a_narrow_list() {
+        let (pa, pb) = icon_panels();
+        // 56 wide: each list is 27 cells, so Classic drops the date column
+        let buf = render_icons(Mode::Classic, true, &pa, &pb, 0, None, 56, 14);
+        let rows = left_rows(&buf, 3, 4, 28);
+        assert_eq!(rows.len(), 4);
+        for (r, want) in
+            rows.iter()
+                .zip(["\u{e5fe} ..", "\u{f07b} src", "\u{e7a8} main", "\u{f410} a"])
+        {
+            assert!(r.starts_with(want), "{r:?} vs {want:?}");
+        }
+        // the size column keeps its place with and without icons
+        let off = render_icons(Mode::Classic, false, &pa, &pb, 0, None, 56, 14);
+        for y in 3..7 {
+            let tail = |b: &Buffer| cells(b, y, 12, 27);
+            assert_eq!(tail(&buf), tail(&off), "row {y}");
+        }
+    }
+
+    #[test]
+    fn trash_rows_show_icons_when_on() {
+        let tv = trash_view();
+        let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let (pa, pb) = icon_panels();
+        let tvs = [Some(&tv), None];
+        t.draw(|f| {
+            draw(
+                f,
+                &View {
+                    panels: [&pa, &pb],
+                    active: 0,
+                    status: None,
+                    shell: "zsh",
+                    assoc: &AssocTable::default(),
+                    os: "macos",
+                    mode: BOXED,
+                    preview: None,
+                    trash: tvs,
+                    theme: &th(),
+                    panel_themes: [&th(), &th()],
+                    fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+                    cmdline: None,
+                    now: None,
+                    icons: true,
+                },
+            )
+        })
+        .unwrap();
+        let buf = t.backend().buffer().clone();
+        let glyphs = (0..12)
+            .flat_map(|y| (1..29).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                ('\u{e000}'..='\u{f8ff}')
+                    .contains(&buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+            })
+            .count();
+        assert_eq!(glyphs, tv.entries.len());
+    }
+
     // ---- HDIR-21/22/23: theme-driven colors ----
 
     fn remote_panel(name: &str, cwd: &str) -> Panel {
@@ -1587,6 +1854,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()
@@ -1646,6 +1914,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()
@@ -1913,6 +2182,7 @@ mod tests {
             fkeys: &fkeys,
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         let row11 = row(t.backend().buffer(), 11);
@@ -2017,6 +2287,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Trash),
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()
@@ -2158,6 +2429,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         rows_of(t.backend().buffer())
@@ -2334,6 +2606,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: Some(now()),
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()
@@ -2538,6 +2811,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         t.backend().buffer().clone()

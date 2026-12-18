@@ -491,7 +491,7 @@ enum BgResult {
     Trash(TrackedDelete),
     TrashList(TrashListing),
     OpenOsTrash(Result<(), String>),
-    Settings(Box<Settings>),
+    Settings(Box<Settings>, bool),
     ThemeSaved(Result<(), String>),
     /// Restore result, how many selected items had no known original
     /// location, plus the refreshed listing.
@@ -605,6 +605,10 @@ pub struct App {
     pub config_dir: Option<PathBuf>,
     /// Config-derived state (keymap, themes, assoc, warnings).
     pub settings: Settings,
+    /// Whether the lists show file icons: the `icons` setting resolved.
+    icons_on: bool,
+    /// Resolves the setting; the real terminal check, a stub in tests.
+    icons_resolve: fn(crate::icons::IconMode) -> bool,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
     truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
@@ -778,6 +782,13 @@ impl App {
             mode: Mode::Classic,
             config_dir: None,
             settings: config::load_settings(None),
+            icons_on: false,
+            // Tests never look at the real terminal: only a forced `nerd` is on.
+            icons_resolve: if cfg!(test) {
+                |m| m == crate::icons::IconMode::Nerd
+            } else {
+                crate::nerdfont::system_resolve
+            },
             truecolor: true,
             screen: None,
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
@@ -884,6 +895,7 @@ impl App {
         self.settings = config::load_settings(self.config_dir.as_deref());
         self.apply_theme();
         self.apply_lang();
+        self.apply_icons();
     }
 
     /// Re-read config, themes, keymap and assoc on the background runner; the
@@ -894,8 +906,12 @@ impl App {
             return;
         }
         let dir = self.config_dir.clone();
+        let resolve_icons = self.icons_resolve;
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
-            BgResult::Settings(Box::new(config::load_settings(dir.as_deref())))
+            let settings = config::load_settings(dir.as_deref());
+            // `auto` reads a file, so it is decided here, off the UI thread
+            let icons_on = resolve_icons(settings.icons);
+            BgResult::Settings(Box::new(settings), icons_on)
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
     }
@@ -1551,6 +1567,14 @@ impl App {
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.apply_theme();
+    }
+
+    /// Decide whether the lists show icons for the current `icons` setting.
+    /// `auto` reads Windows Terminal's settings file, so this is only for
+    /// startup (before the first draw); a reload resolves it on the
+    /// background runner and carries the result.
+    fn apply_icons(&mut self) {
+        self.icons_on = (self.icons_resolve)(self.settings.icons);
     }
 
     /// The config's `lang`, or the startup language when it has none.
@@ -3555,10 +3579,11 @@ impl App {
                     ),
                 });
             }
-            (BgKind::ConfigReload, Some(BgResult::Settings(settings))) => {
+            (BgKind::ConfigReload, Some(BgResult::Settings(settings, icons_on))) => {
                 self.settings = *settings;
                 self.apply_theme();
                 self.apply_lang();
+                self.icons_on = icons_on;
                 self.status = Some(
                     config::warning_summary(&self.settings.warnings).unwrap_or_else(|| {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
@@ -4307,6 +4332,7 @@ impl App {
             fkeys: &fkeys,
             cmdline: self.cmdline.as_ref().map(|c| (c.value.as_str(), c.cursor)),
             now: crate::clock::local(now_secs),
+            icons: self.icons_on,
         };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
@@ -5032,6 +5058,44 @@ mod tests {
         open_theme_menu(&mut app);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.theme, theme::builtin("mdir-red").unwrap().to_256());
+    }
+
+    #[test]
+    fn icons_follow_the_setting_at_startup_and_on_reload() {
+        let cfg = config_with("icons = \"nerd\"\n");
+        let (_t, mut app) = fixture();
+        assert!(!app.icons_on);
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(app.icons_on);
+        fs::write(cfg.path().join("config.toml"), "icons = \"none\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+        // the resolver gets the parsed setting, so `auto` can say yes
+        app.icons_resolve = |m| m == crate::icons::IconMode::Auto;
+        fs::write(cfg.path().join("config.toml"), "").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
+    }
+
+    #[test]
+    fn the_reload_result_carries_icons_resolved_off_the_ui_thread() {
+        static RESOLVED_ON: std::sync::Mutex<Option<std::thread::ThreadId>> =
+            std::sync::Mutex::new(None);
+        let cfg = config_with("");
+        let (_t, mut app) = fixture();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        app.icons_resolve = |_| {
+            *RESOLVED_ON.lock().unwrap() = Some(std::thread::current().id());
+            true
+        };
+        assert!(!app.icons_on);
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
+        let on = RESOLVED_ON.lock().unwrap().expect("resolver ran");
+        assert_ne!(on, std::thread::current().id());
     }
 
     #[test]
