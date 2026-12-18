@@ -928,6 +928,9 @@ pub struct App {
     fav_saver: Option<Sender<(PathBuf, crate::places::Hotlist)>>,
     /// Favorites saves sent but not written yet.
     fav_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// `favorites.toml` was unreadable at start: keep a copy before the
+    /// first save replaces it.
+    fav_backup: Arc<std::sync::atomic::AtomicBool>,
     /// Answers about local folders chosen for a remote panel: listable?
     place_tx: Sender<(PathBuf, bool)>,
     place_rx: Receiver<(PathBuf, bool)>,
@@ -1096,6 +1099,7 @@ impl App {
             tree_running: 0,
             fav_saver: None,
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fav_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             place_tx,
             place_rx,
             place_asked: Vec::new(),
@@ -1125,9 +1129,10 @@ impl App {
             self.ssh_hosts = hosts;
             self.settings.warnings.extend(warnings);
         }
-        let (favorites, warnings) = crate::places::load_favorites(self.config_dir.as_deref());
-        self.favorites = favorites;
-        self.settings.warnings.extend(warnings);
+        let loaded = crate::places::load_favorites_checked(self.config_dir.as_deref());
+        self.favorites = loaded.list;
+        self.fav_backup.store(loaded.broken, Ordering::SeqCst);
+        self.settings.warnings.extend(loaded.warnings);
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
@@ -1396,24 +1401,26 @@ impl App {
 
     fn add_favorite(&mut self) {
         if let Some(cwd) = self.favorite_candidate() {
-            self.add_favorite_path(&cwd, None);
+            let _ = self.add_favorite_path(&cwd, None);
         }
     }
 
-    fn add_favorite_path(&mut self, path: &Path, label: Option<&str>) {
+    /// Add `path`; `false` when it was already there.
+    fn add_favorite_path(&mut self, path: &Path, label: Option<&str>) -> bool {
         let shown = ui::tilde_path(path);
         if !self.favorites.add(path, label) {
             self.status = Some(crate::tr!(
                 "이미 즐겨찾기에 있음: {shown}",
                 "Already in favorites: {shown}"
             ));
-            return;
+            return false;
         }
         self.status = Some(crate::tr!(
             "즐겨찾기에 추가: {shown}",
             "Added to favorites: {shown}"
         ));
         self.save_favorites();
+        true
     }
 
     /// Shift+Enter / `a`: ask for a label, then add the current folder.
@@ -1524,12 +1531,38 @@ impl App {
             let (tx, rx) = mpsc::channel::<(PathBuf, crate::places::Hotlist)>();
             let report = self.spawn_tx.clone();
             let pending = Arc::clone(&self.fav_pending);
+            let backup = Arc::clone(&self.fav_backup);
             let started = std::thread::Builder::new()
                 .name("hdir-favorites".into())
                 .spawn(move || {
                     // one write at a time, always the newest list
                     while let Ok(mut job) = rx.recv() {
                         let mut taken = 1;
+                        // an unreadable file is copied aside before the
+                        // first save replaces it; no copy, no save
+                        if backup.swap(false, Ordering::SeqCst) {
+                            match crate::places::backup_broken(&job.0) {
+                                Ok(to) => {
+                                    let name = to
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let _ = report.send(crate::tr!(
+                                        "즐겨찾기 파일을 읽지 못해 {name}으로 보관함",
+                                        "favorites.toml could not be read; kept as {name}"
+                                    ));
+                                }
+                                Err(e) => {
+                                    backup.store(true, Ordering::SeqCst);
+                                    let _ = report.send(crate::tr!(
+                                        "즐겨찾기를 저장하지 않음: 읽지 못한 파일을 보관할 수 없음 ({e})",
+                                        "Favorites not saved: the unreadable file could not be kept ({e})"
+                                    ));
+                                    pending.fetch_sub(taken, Ordering::SeqCst);
+                                    continue;
+                                }
+                            }
+                        }
                         // a few tries: on Windows a reader (an antivirus, a
                         // viewer) can briefly block replacing the file
                         let mut last: Result<usize, String> = Ok(0);
@@ -5902,7 +5935,18 @@ impl App {
                 }
             }
             (PendingAction::FavoriteAdd { path, .. }, DialogResult::Submitted(label)) => {
-                self.add_favorite_path(&path, Some(&label));
+                if self.add_favorite_path(&path, Some(&label)) {
+                    // back to the list, on the new entry
+                    let said = self.status.take();
+                    let row = self
+                        .favorites
+                        .entries()
+                        .iter()
+                        .position(|e| e.path() == Some(path.as_path()))
+                        .map_or(0, |i| i + 1);
+                    self.open_favorites(row);
+                    self.status = said;
+                }
             }
             (
                 PendingAction::FavoriteAdd { row, .. } | PendingAction::FavoriteLabel { row, .. },
@@ -8594,6 +8638,65 @@ mod tests {
             "{:?}",
             app.status
         );
+    }
+
+    #[test]
+    fn a_broken_favorites_file_is_kept_aside_before_it_is_overwritten() {
+        let (_t, mut app) = fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        let broken = "paths = [\"/srv/내 폴더\",\n# hand edit gone wrong\n";
+        fs::write(crate::places::favorites_file(cfg.path()), broken).unwrap();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        assert!(app.favorites.is_empty());
+        let root = app.panels[0].cwd.clone();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.flush_favorites(Duration::from_secs(5)));
+        let bak = cfg.path().join("favorites.toml.bak");
+        assert_eq!(
+            fs::read_to_string(&bak).unwrap(),
+            broken,
+            "the bytes survive"
+        );
+        assert_eq!(
+            crate::places::load_favorites(Some(cfg.path())).0.places(),
+            [(root, None)],
+            "the new file holds the new list"
+        );
+        app.tick();
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("favorites.toml.bak")),
+            "{:?}",
+            app.status
+        );
+        // only the first save keeps a copy
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('-'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('r'));
+        type_str(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(!cfg.path().join("favorites.toml.bak.1").exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), broken);
+    }
+
+    #[test]
+    fn adding_with_a_label_returns_to_the_list_on_the_new_entry() {
+        let (_t, _cfg, mut app, _d) = hot_app(&["a", "b"]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "새");
+        press(&mut app, KeyCode::Enter);
+        let m = &app.menu.as_ref().expect("the list is open again").menu;
+        assert_eq!(m.cursor, 3, "on the new entry");
+        assert!(m.items[3].contains('새'));
+        assert!(app.status.as_deref().unwrap().contains("즐겨찾기에 추가"));
+        // "already there" leaves nothing to show: the list stays closed
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.dialog.is_none());
     }
 
     #[test]

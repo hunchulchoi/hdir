@@ -262,8 +262,27 @@ struct EntryFile {
     separator: bool,
 }
 
+/// `~` and `~/x` (or `~\\x`) mean the home folder; anything else is as written.
+fn expand_tilde(p: &str) -> PathBuf {
+    let rest = if p == "~" {
+        Some("")
+    } else {
+        p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\"))
+    };
+    match (rest, dirs::home_dir()) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
 fn plain(paths: Vec<String>) -> Hotlist {
-    Hotlist::from_entries(paths.into_iter().map(|p| HotEntry::dir(p, None)).collect())
+    Hotlist::from_entries(
+        paths
+            .into_iter()
+            .map(|p| HotEntry::dir(expand_tilde(&p), None))
+            .collect(),
+    )
 }
 
 fn folders(l: &Hotlist) -> Vec<&Path> {
@@ -291,6 +310,73 @@ fn duplicate_label_warnings(items: &[HotEntry], warnings: &mut Vec<String>) {
     }
 }
 
+/// What reading `favorites.toml` gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub list: Hotlist,
+    pub warnings: Vec<String>,
+    /// The file exists but could not be read or parsed: the list is empty
+    /// and the next save would replace what the person wrote.
+    pub broken: bool,
+}
+
+/// `paths` was edited by hand: its folders and order win, the labels come
+/// from `full` by path. The separators keep their place (below the same
+/// folder) when `paths` only added or removed folders; when it reordered
+/// them they go.
+fn merge_by_paths(full: &Hotlist, by_paths: &Hotlist, warnings: &mut Vec<String>) -> Hotlist {
+    let (f, b) = (folders(full), folders(by_paths));
+    let common = |a: &[&Path], other: &[&Path]| -> Vec<PathBuf> {
+        a.iter()
+            .filter(|p| other.contains(p))
+            .map(|p| p.to_path_buf())
+            .collect()
+    };
+    let same_order = common(&f, &b) == common(&b, &f);
+    warnings.push(if same_order {
+        crate::i18n::t(
+            "favorites.toml: paths가 entries와 달라 paths를 따름",
+            "favorites.toml: paths differs from entries, so paths is used",
+        )
+        .into()
+    } else {
+        crate::i18n::t(
+            "favorites.toml: paths가 entries와 달라 paths를 따름 (구분선은 없어짐)",
+            "favorites.toml: paths differs from entries, so paths is used (separators are dropped)",
+        )
+        .into()
+    });
+    // each separator hangs below the nearest earlier folder that is still listed
+    let mut after: Vec<PathBuf> = Vec::new();
+    if same_order {
+        let mut anchor: Option<&Path> = None;
+        for e in full.entries() {
+            match e.path() {
+                Some(p) if b.contains(&p) => anchor = Some(p),
+                Some(_) => {}
+                None => {
+                    if let Some(a) = anchor {
+                        after.push(a.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    let labels = full.places();
+    let mut out = Vec::new();
+    for p in b {
+        let label = labels
+            .iter()
+            .find(|(lp, _)| lp == p)
+            .and_then(|(_, l)| l.as_deref());
+        out.push(HotEntry::dir(p, label));
+        if after.iter().any(|a| a == p) {
+            out.push(HotEntry::Separator);
+        }
+    }
+    Hotlist::from_entries(out)
+}
+
 /// The favorites in `text`; problems become warnings (an unreadable file
 /// gives an empty list, never an error).
 ///
@@ -299,18 +385,25 @@ fn duplicate_label_warnings(items: &[HotEntry], warnings: &mut Vec<String>) {
 /// labels, by path. Separators survive only when `paths` lists the same
 /// folders in the same order as `entries`.
 pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
+    let l = parse_favorites_checked(text);
+    (l.list, l.warnings)
+}
+
+/// [`parse_favorites`], also saying whether the text was unreadable.
+pub fn parse_favorites_checked(text: &str) -> Loaded {
     let f = match toml::from_str::<FavoritesFile>(text) {
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
             let first = msg.lines().next().unwrap_or("parse error").to_string();
-            return (
-                Hotlist::default(),
-                vec![crate::tr!(
+            return Loaded {
+                list: Hotlist::default(),
+                warnings: vec![crate::tr!(
                     "favorites.toml 해석 실패: {first}",
                     "favorites.toml could not be read: {first}"
                 )],
-            );
+                broken: true,
+            };
         }
     };
     let mut warnings = Vec::new();
@@ -319,7 +412,7 @@ pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
             .into_iter()
             .filter_map(|e| match (e.separator, e.path) {
                 (true, _) => Some(HotEntry::Separator),
-                (false, Some(p)) => Some(HotEntry::dir(p, e.label.as_deref())),
+                (false, Some(p)) => Some(HotEntry::dir(expand_tilde(&p), e.label.as_deref())),
                 (false, None) => {
                     warnings.push(crate::tr!(
                         "favorites.toml: 경로 없는 항목은 건너뜀",
@@ -344,30 +437,15 @@ pub fn parse_favorites(text: &str) -> (Hotlist, Vec<String>) {
             if folders(&full) == folders(&by_paths) {
                 full
             } else {
-                warnings.push(
-                    crate::i18n::t(
-                        "favorites.toml: paths가 entries와 달라 paths를 따름 (구분선은 없어짐)",
-                        "favorites.toml: paths differs from entries, so paths is used (separators are dropped)",
-                    )
-                    .into(),
-                );
-                let labels = full.places();
-                Hotlist::from_entries(
-                    folders(&by_paths)
-                        .into_iter()
-                        .map(|p| {
-                            let label = labels
-                                .iter()
-                                .find(|(lp, _)| lp == p)
-                                .and_then(|(_, l)| l.as_deref());
-                            HotEntry::dir(p, label)
-                        })
-                        .collect(),
-                )
+                merge_by_paths(&full, &by_paths, &mut warnings)
             }
         }
     };
-    (list, warnings)
+    Loaded {
+        list,
+        warnings,
+        broken: false,
+    }
 }
 
 fn toml_str(s: &str) -> String {
@@ -410,20 +488,59 @@ pub fn favorites_toml(list: &Hotlist) -> (String, usize) {
 
 /// Read `<dir>/favorites.toml`. No file: an empty list, no warning.
 pub fn load_favorites(dir: Option<&Path>) -> (Hotlist, Vec<String>) {
+    let l = load_favorites_checked(dir);
+    (l.list, l.warnings)
+}
+
+/// [`load_favorites`], also saying whether an existing file was unreadable.
+pub fn load_favorites_checked(dir: Option<&Path>) -> Loaded {
     let Some(dir) = dir else {
-        return (Hotlist::default(), Vec::new());
+        return Loaded::default();
     };
     match std::fs::read_to_string(favorites_file(dir)) {
-        Ok(t) => parse_favorites(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Hotlist::default(), Vec::new()),
-        Err(e) => (
-            Hotlist::default(),
-            vec![crate::tr!(
+        Ok(t) => parse_favorites_checked(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
+        Err(e) => Loaded {
+            list: Hotlist::default(),
+            warnings: vec![crate::tr!(
                 "favorites.toml 읽기 실패: {e}",
                 "favorites.toml could not be read: {e}"
             )],
-        ),
+            broken: true,
+        },
     }
+}
+
+/// Copy the (unreadable) `favorites.toml` to `favorites.toml.bak`, or
+/// `.bak.1`, `.bak.2`... when that name is taken; never replaces a file.
+/// Returns the copy's path. Blocking: run off the UI thread.
+pub fn backup_broken(dir: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let src = favorites_file(dir);
+    let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
+    for n in 0..1000 {
+        let name = if n == 0 {
+            "favorites.toml.bak".to_string()
+        } else {
+            format!("favorites.toml.bak.{n}")
+        };
+        let to = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&to)
+        {
+            Ok(mut f) => {
+                f.write_all(&bytes)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| e.to_string())?;
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(crate::i18n::t("백업 이름이 모두 사용 중", "All backup names are taken").into())
 }
 
 /// Write the list to `<dir>/favorites.toml` (creating `dir`), replacing the
@@ -681,12 +798,14 @@ mod tests {
             "path = \"/b\"\nlabel = \"B\"",
             "path = \"/c\"",
         ];
-        // an extra folder: kept, labels by path, separators dropped, a notice
+        // an extra folder: kept, labels by path, the separator stays where
+        // it was between the same folders, a notice
         let (l, w) = parse_favorites(&file(&["/a", "/b", "/c", "/new"], &entries));
         assert_eq!(
             l.entries(),
             [
                 labeled("/a", "A"),
+                HotEntry::Separator,
                 labeled("/b", "B"),
                 dir("/c"),
                 dir("/new")
@@ -696,9 +815,19 @@ mod tests {
         assert!(w[0].contains("paths"), "{w:?}");
         // a removed folder: gone for good
         let (l, w) = parse_favorites(&file(&["/a", "/c"], &entries));
-        assert_eq!(l.entries(), [labeled("/a", "A"), dir("/c")]);
+        assert_eq!(
+            l.entries(),
+            [labeled("/a", "A"), HotEntry::Separator, dir("/c")]
+        );
         assert_eq!(w.len(), 1);
-        // reordered by hand
+        // the folder before the separator removed: it moves to the next
+        let (l, _) = parse_favorites(&file(&["/b", "/c"], &entries));
+        assert_eq!(
+            l.entries(),
+            [labeled("/b", "B"), dir("/c")],
+            "leading one goes"
+        );
+        // reordered by hand: the separators go
         let (l, w) = parse_favorites(&file(&["/c", "/b", "/a"], &entries));
         assert_eq!(
             l.entries(),
@@ -772,5 +901,62 @@ mod tests {
             (Hotlist::default(), Vec::new())
         );
         assert_eq!(load_favorites(None), (Hotlist::default(), Vec::new()));
+    }
+
+    #[test]
+    fn a_leading_tilde_in_hand_edited_paths_means_home() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let text = file(
+            &["~", "~/문서 a", "/abs"],
+            &["path = \"~/문서 a\"\nlabel = \"L\""],
+        );
+        let (l, _) = parse_favorites(&text);
+        assert_eq!(
+            paths(&l),
+            [
+                home.display().to_string(),
+                home.join("문서 a").display().to_string(),
+                "/abs".to_string()
+            ]
+        );
+        assert_eq!(
+            l.entries()[1].label(),
+            Some("L"),
+            "entries match after expanding"
+        );
+        let (l, _) = parse_favorites("[[entries]]\npath = \"~/x\"\n");
+        assert_eq!(l.entries()[0].path(), Some(home.join("x").as_path()));
+        // `~name` is not home
+        let (l, _) = parse_favorites("paths = [\"~other/x\"]\n");
+        assert_eq!(paths(&l), ["~other/x"]);
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside_under_a_name_that_is_free() {
+        let t = tempfile::tempdir().unwrap();
+        let f = favorites_file(t.path());
+        assert!(backup_broken(t.path()).is_err(), "nothing to keep");
+        std::fs::write(&f, "paths = [ not toml").unwrap();
+        let b1 = backup_broken(t.path()).unwrap();
+        assert_eq!(b1.file_name().unwrap(), "favorites.toml.bak");
+        std::fs::write(&f, "second \u{ff}\n").unwrap();
+        let b2 = backup_broken(t.path()).unwrap();
+        assert_eq!(b2.file_name().unwrap(), "favorites.toml.bak.1");
+        assert_eq!(std::fs::read(&b1).unwrap(), b"paths = [ not toml");
+        assert_eq!(std::fs::read_to_string(&b2).unwrap(), "second \u{ff}\n");
+        assert!(f.exists(), "a copy: the file itself stays");
+    }
+
+    #[test]
+    fn loading_says_whether_the_file_was_unreadable() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(!load_favorites_checked(Some(t.path())).broken, "no file");
+        std::fs::write(favorites_file(t.path()), "paths = [\"/a\"]\n").unwrap();
+        assert!(!load_favorites_checked(Some(t.path())).broken);
+        std::fs::write(favorites_file(t.path()), "paths = [").unwrap();
+        let l = load_favorites_checked(Some(t.path()));
+        assert!(l.broken && l.list.is_empty() && l.warnings.len() == 1);
     }
 }
