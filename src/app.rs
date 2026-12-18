@@ -1104,6 +1104,10 @@ impl App {
         self.config_dir = config_dir;
         self.truecolor = theme::supports_truecolor(colorterm);
         self.reload_settings();
+        // the panels were listed before the loader knew owners are wanted
+        if self.loader.wants_owner() {
+            self.reload_both();
+        }
         if let Some(path) = self.ssh_config_path.clone() {
             let (hosts, warnings) = servers::load_ssh_config(&path);
             self.ssh_hosts = hosts;
@@ -8256,6 +8260,21 @@ mod tests {
             app.reload_config();
             settle_task(&mut app);
             assert!(app.loader.wants_owner());
+        }
+
+        #[test]
+        fn owner_names_are_there_right_after_startup() {
+            let cfg = config_with("[columns]\nsets = [[\"name\", \"owner\"]]\n");
+            let (_t, mut app) = fixture();
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            settle(&mut app);
+            for p in &app.panels {
+                let e = p.entries.iter().find(|e| e.name == "f.txt").unwrap();
+                #[cfg(unix)]
+                assert!(e.extra.owner.is_some(), "{:?}", e.extra);
+                #[cfg(not(unix))]
+                let _ = e;
+            }
         }
 
         #[test]

@@ -45,6 +45,9 @@ pub struct Extra {
     /// Owner name (the number when it has none), filled by the loader worker
     /// only while some column set shows `owner`.
     pub owner: Option<std::sync::Arc<str>>,
+    /// No permission bits are known (an archive entry without a mode), as
+    /// opposed to a real mode 000.
+    pub no_mode: bool,
     /// Windows file attribute bits of a local listing; 0 elsewhere.
     pub attrs: u32,
 }
@@ -841,6 +844,7 @@ fn extra_of(path: &Path, meta: &fs::Metadata) -> Extra {
         link,
         uid: uid_of(meta),
         owner: None,
+        no_mode: false,
         attrs: attrs_of(meta),
     }
 }
@@ -914,6 +918,16 @@ pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
     uid.to_string().into()
 }
 
+/// A non-zero `getpwuid_r` result: some systems and NSS backends report an
+/// unknown user this way instead of a null result.
+#[cfg(unix)]
+fn failed_lookup(rc: i32) -> Lookup {
+    match rc {
+        libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => Lookup::NotFound,
+        _ => Lookup::Failed,
+    }
+}
+
 #[cfg(unix)]
 fn user_lookup(uid: u32) -> Lookup {
     use std::ffi::CStr;
@@ -942,7 +956,7 @@ fn user_lookup(uid: u32) -> Lookup {
             continue;
         }
         if rc != 0 {
-            return Lookup::Failed;
+            return failed_lookup(rc);
         }
         if found.is_null() || pwd.pw_name.is_null() {
             return Lookup::NotFound;
@@ -1232,6 +1246,17 @@ mod tests {
         assert_eq!(&*owner_cached(&cache, 3, &f), "3");
         assert_eq!(&*owner_cached(&cache, 3, &f), "3");
         assert_eq!(n.get(), 2, "an error is retried next time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn some_errno_values_mean_no_such_user() {
+        for rc in [libc::ENOENT, libc::ESRCH, libc::EBADF, libc::EPERM] {
+            assert!(matches!(failed_lookup(rc), Lookup::NotFound), "{rc}");
+        }
+        for rc in [libc::EIO, libc::EMFILE, libc::ENOMEM] {
+            assert!(matches!(failed_lookup(rc), Lookup::Failed), "{rc}");
+        }
     }
 
     #[cfg(unix)]

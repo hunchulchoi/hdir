@@ -70,8 +70,8 @@ pub fn cols(width: usize) -> Cols {
 /// exactly `width`.
 pub fn fit_tilde(s: &str, width: usize) -> String {
     let clean;
-    let s = if s.chars().any(crate::search_view::is_unsafe) {
-        clean = crate::search_view::clean(s);
+    let s = if s.chars().any(cell_unsafe) {
+        clean = clean_cell(s);
         &clean
     } else {
         s
@@ -93,16 +93,30 @@ pub fn fit_tilde(s: &str, width: usize) -> String {
         used += w;
     }
     out.push('~');
-    used += 1;
-    out.push_str(&" ".repeat(width - used));
+    let pad = width.saturating_sub(out.width());
+    out.push_str(&" ".repeat(pad));
     out
+}
+
+/// Characters a list cell must not carry: terminals and ratatui handle
+/// controls and bidi overrides / isolates in ways the width count misses.
+/// Joiners (ZWJ, ZWNJ, ZWSP) are part of real names and stay.
+fn cell_unsafe(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `s` with [`cell_unsafe`] characters turned into `?`.
+fn clean_cell(s: &str) -> String {
+    s.chars()
+        .map(|c| if cell_unsafe(c) { '?' } else { c })
+        .collect()
 }
 
 /// `s` cut from the left (`…` first) to `width` cells, padded to `width`:
 /// the end of a path stays visible. Unsafe characters become `?`.
 fn fit_tail(s: &str, width: usize) -> String {
-    let t = crate::ui::tail_width(&crate::search_view::clean(s), width);
-    format!("{t}{}", " ".repeat(width - t.width()))
+    let t = crate::ui::tail_width(&clean_cell(s), width);
+    format!("{t}{}", " ".repeat(width.saturating_sub(t.width())))
 }
 
 /// [`fit_tilde`] of `lead` + `s`; no copy when there is no lead.
@@ -388,7 +402,7 @@ pub fn perm_text(e: &Entry) -> String {
         String::new()
     } else if e.extra.attrs != 0 {
         win_attrs(e.extra.attrs)
-    } else if e.mode == 0 {
+    } else if e.extra.no_mode {
         // no mode known (an archive entry without one)
         String::new()
     } else {
@@ -848,6 +862,7 @@ mod tests {
     fn an_unknown_mode_shows_a_blank_perm() {
         let mut e = entry("a.zip", EntryKind::File, 1);
         e.mode = 0;
+        e.extra.no_mode = true;
         assert_eq!(perm_text(&e), "");
         let s = set(&["name", "perm"]);
         assert_eq!(
@@ -855,9 +870,80 @@ mod tests {
             format!("{:<30}", "a.zip")
         );
         e.mode = 0o600;
+        e.extra.no_mode = false;
         assert_eq!(perm_text(&e), "rw-------");
         e.mode = 0;
         e.extra.attrs = 0x1;
         assert_eq!(perm_text(&e), "R---");
+    }
+
+    #[test]
+    fn the_default_set_matches_hard_coded_legacy_rows_with_icons() {
+        let d = Columns::default_set();
+        let f =
+            |n: &str, k: EntryKind, s: u64, w: usize| row_cols(&entry(n, k, s), w, true, &d, fixed);
+        let doc = "2026 여행 계획.docx";
+        let (g, fl, up) = (EntryKind::Dir, EntryKind::File, EntryKind::Parent);
+        assert_eq!(f("GAMES", g.clone(), 0, 16), "\u{f07b} GA~ [ SubDir ]");
+        assert_eq!(f(doc, fl.clone(), 28_734, 16), "\u{f1c2} 20~      28.1K");
+        assert_eq!(f("..", up.clone(), 0, 16), "\u{e5fe} ..   [ UpDir ]");
+        assert_eq!(
+            f("GAMES", g.clone(), 0, 33),
+            "\u{f07b} GAMES       [ SubDir ] 25-11-17"
+        );
+        assert_eq!(
+            f(doc, fl.clone(), 28_734, 33),
+            "\u{f1c2} 2026 ~  do~      28.1K 25-11-17"
+        );
+        assert_eq!(
+            f("..", up.clone(), 0, 33),
+            "\u{e5fe} ..           [ UpDir ]         "
+        );
+        assert_eq!(
+            f("GAMES", g, 0, 60),
+            "\u{f07b} GAMES                           [ SubDir ] 25-11-17 10:20p"
+        );
+        assert_eq!(
+            f(doc, fl, 28_734, 60),
+            "\u{f1c2} 2026 여행 계획             docx      28.1K 25-11-17 10:20p"
+        );
+        assert_eq!(
+            f("..", up, 0, 60),
+            "\u{e5fe} ..                               [ UpDir ]                "
+        );
+    }
+
+    #[test]
+    fn joiners_stay_and_only_controls_and_bidi_overrides_become_question_marks() {
+        let zwj = "👩\u{200d}💻.txt";
+        let zwnj = "می\u{200c}خواهم";
+        let s = set(&["name", "size"]);
+        for name in [zwj, zwnj] {
+            let e = entry(name, EntryKind::File, 1);
+            let r = row_cols(&e, 60, false, &s, fixed);
+            assert!(r.starts_with(name), "{r:?}");
+            assert!(!r.contains('?'), "{r:?}");
+        }
+        assert_eq!(fit_tilde("a\u{200b}b", 5), "a\u{200b}b   ");
+        assert_eq!(fit_tilde("a\u{202e}b\u{2066}c\u{7}", 8), "a?b?c?  ");
+        let mut e = entry(
+            "l",
+            EntryKind::Symlink {
+                target_is_dir: false,
+            },
+            1,
+        );
+        e.extra.link = Some("x\u{200d}y\u{202a}z".into());
+        let r = row_cols(&e, 40, false, &set(&["name", "link"]), fixed);
+        assert!(r.contains("x\u{200d}y?z"), "{r:?}");
+    }
+
+    #[test]
+    fn mode_000_is_shown_but_an_absent_mode_is_blank() {
+        let mut e = entry("secret", EntryKind::File, 1);
+        e.mode = 0;
+        assert_eq!(perm_text(&e), "---------");
+        e.extra.no_mode = true;
+        assert_eq!(perm_text(&e), "");
     }
 }

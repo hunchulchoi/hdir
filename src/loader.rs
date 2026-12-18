@@ -153,7 +153,9 @@ impl Loader {
 
     /// Replace the uid-to-name lookup (before any request).
     pub fn with_owner_resolver(mut self, f: OwnerFn) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+        let inner = Arc::get_mut(&mut self.inner);
+        debug_assert!(inner.is_some(), "set the resolver before any request");
+        if let Some(inner) = inner {
             inner.owner_of = f;
         }
         self
