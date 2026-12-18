@@ -1755,15 +1755,46 @@ mod private_win {
         }
     }
 
-    /// Whether the rules of `f` let in someone besides this user, the owner,
-    /// SYSTEM and Administrators (who could take it anyway).
-    fn lets_others_in(f: &fs::File) -> io::Result<bool> {
-        use windows_sys::Win32::Security::ACCESS_ALLOWED_ACE;
-        let me = user_sid()?;
+    /// This user's SID as text, looked up once.
+    fn me() -> io::Result<&'static str> {
+        static USER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+        USER.get_or_init(|| user_sid().map_err(|e| e.to_string()))
+            .as_deref()
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    /// Whether the rules of `f` let in someone besides this user, the item's
+    /// owner, SYSTEM and Administrators (who could take it anyway): into the
+    /// item, and for a folder (`dir`) also into what is in it.
+    fn lets_others_in(f: &fs::File, dir: bool) -> io::Result<bool> {
+        use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, OWNER_SECURITY_INFORMATION};
+        let me = me()?;
         let (_sd, acl) = dacl_of(f)?;
         if acl.is_null() {
             return Ok(true);
         }
+        let mut owner: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut osd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: a live handle and valid out pointers; `owner` points into
+        // `osd`, freed when `_osd` drops.
+        let owner = unsafe {
+            let ok = GetSecurityInfo(
+                f.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut osd,
+            );
+            let _osd = Sd(osd);
+            if ok == ERROR_SUCCESS && !owner.is_null() {
+                sid_text(owner).ok()
+            } else {
+                None
+            }
+        };
         // SAFETY: as in `lets_someone_in`; an allowed entry is an
         // ACCESS_ALLOWED_ACE whose SID starts at SidStart.
         unsafe {
@@ -1773,14 +1804,17 @@ mod private_win {
                     return Err(io::Error::last_os_error());
                 }
                 let h = &*ace.cast::<ACE_HEADER>();
-                if u32::from(h.AceType) != ACCESS_ALLOWED_ACE_TYPE
-                    || u32::from(h.AceFlags) & INHERIT_ONLY_ACE != 0
-                {
+                let flags = u32::from(h.AceFlags);
+                // an inherit-only rule reaches only what is in a folder
+                let reaches = flags & INHERIT_ONLY_ACE == 0
+                    || (dir && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0);
+                if u32::from(h.AceType) != ACCESS_ALLOWED_ACE_TYPE || !reaches {
                     continue;
                 }
                 let a = ace.cast::<ACCESS_ALLOWED_ACE>();
                 let who = sid_text((&raw mut (*a).SidStart).cast())?;
                 if !(who == me
+                    || owner.as_deref() == Some(who.as_str())
                     || matches!(
                         who.as_str(),
                         "S-1-5-18" | "S-1-5-32-544" | "S-1-3-0" | "S-1-3-4"
@@ -1797,13 +1831,10 @@ mod private_win {
     /// that may be another account), SYSTEM and Administrators (who could take it
     /// anyway); nobody else, nothing inherited.
     fn private_sd(dir: bool) -> io::Result<Sd> {
-        static USER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
         let f = if dir { "OICI" } else { "" };
         let sddl = format!(
             "D:P(A;{f};FA;;;{})(A;{f};FA;;;OW)(A;{f};FA;;;SY)(A;{f};FA;;;BA)",
-            USER.get_or_init(|| user_sid().map_err(|e| e.to_string()))
-                .as_deref()
-                .map_err(|e| io::Error::other(e.clone()))?
+            me()?
         );
         let w: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -2136,7 +2167,8 @@ mod private_win {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         let m = f.metadata()?;
-        let link = m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        // a symlink or junction; other reparse points (cloud files) are items
+        let link = m.file_type().is_symlink();
         let mut acl = ACL::default();
         // SAFETY: an empty ACL is just this header.
         if unsafe { InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, ACL_REVISION) } == 0
@@ -2149,7 +2181,7 @@ mod private_win {
             return Ok(Shared::Followed);
         }
         // told only when others would have been let in by the folder
-        let others = lets_others_in(&f).unwrap_or(true);
+        let others = lets_others_in(&f, m.is_dir() && !link).unwrap_or(true);
         set_private(&f, m.is_dir()).map_err(emptied_rules)?;
         Ok(if others {
             Shared::Yours

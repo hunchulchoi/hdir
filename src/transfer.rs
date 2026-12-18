@@ -8782,7 +8782,11 @@ mod windows_place_tests {
     fn a_folder_that_hands_down_too_little_makes_received_items_yours() {
         let t = tempfile::tempdir().unwrap();
         let me = format!("{}:(F)", std::env::var("USERNAME").unwrap());
-        for (name, everyone_gets) in [("dirs", "*S-1-1-0:(CI)(F)"), ("self", "*S-1-1-0:(F)")] {
+        for (name, everyone_gets) in [
+            ("dirs", "*S-1-1-0:(CI)(F)"),
+            ("files", "*S-1-1-0:(OI)(F)"),
+            ("self", "*S-1-1-0:(F)"),
+        ] {
             let d = t.path().join(name);
             fs::create_dir(&d).unwrap();
             icacls(&[
@@ -8802,11 +8806,36 @@ mod windows_place_tests {
             assert!(r.is_ok(), "{name}: {r:?}");
             // told only where others lose what the folder gave them
             let w = w.unwrap_or_default();
-            let told = w.contains("Only you") || w.contains("현재 사용자만");
-            assert_eq!(told, name == "dirs", "{name}: {w}");
+            let told = w.contains("물려주는") || w.contains("hands down");
+            assert_eq!(told, name != "self", "{name}: {w}");
             assert_eq!(fs::read(to.join("f")).unwrap(), b"x", "{name}");
             assert!(!everyone(&to), "{name}");
-            // a link received there
+            // a folder link (a junction without the symlink right) received
+            // there: rules on the link itself, none through it
+            let outside = t.path().join(format!("outside-{name}"));
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("mine"), "x").unwrap();
+            let before = (
+                crate::platform::test_sddl(&outside),
+                crate::platform::test_sddl(&outside.join("mine")),
+            );
+            let j = st.path().join("j");
+            link_dir(&outside, &j);
+            let to = d.join("j");
+            let (r, _) = rename_and_share(&j, &to, &|| fs::rename(&j, &to));
+            assert!(r.is_ok(), "{name}: {r:?}");
+            let sddl = crate::platform::test_sddl(&to);
+            assert!(
+                sddl.contains("(A;"),
+                "{name}: the folder link keeps rules: {sddl}"
+            );
+            let after = (
+                crate::platform::test_sddl(&outside),
+                crate::platform::test_sddl(&outside.join("mine")),
+            );
+            assert_eq!(after, before, "{name}: nothing changed through it");
+            fs::remove_dir(&to).unwrap();
+            // a file link received there
             let ln = st.path().join("ln");
             if let Err(e) = std::os::windows::fs::symlink_file("f-target", &ln) {
                 assert_eq!(e.raw_os_error(), Some(1314), "{e}");
