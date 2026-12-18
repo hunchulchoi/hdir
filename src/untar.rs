@@ -43,32 +43,87 @@ pub fn windows_part_ok(part: &str) -> bool {
         || numbered("LPT"))
 }
 
-/// The entry name `raw` as a path under the stage: `None` for the stage
-/// itself (`./`), an error for a name that is not UTF-8, leaves the stage
-/// (`..`) or is no plain Windows name ([`windows_part_ok`]).
-pub fn stage_path(raw: &[u8]) -> Result<Option<PathBuf>, String> {
-    let name = std::str::from_utf8(raw).map_err(|_| {
+fn utf8(raw: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(raw).map_err(|_| {
         crate::tr!(
             "이름이 UTF-8이 아니라 Windows에서 받을 수 없음: {}",
             "Cannot receive on Windows, the name is not UTF-8: {}",
             String::from_utf8_lossy(raw)
         )
-    })?;
+    })
+}
+
+fn bad_name(name: &str) -> String {
+    crate::tr!(
+        "Windows에서 그대로 만들 수 없는 이름이라 받지 않음: {}",
+        "Not received, Windows cannot make this name as it is: {}",
+        name
+    )
+}
+
+/// The entry name `raw` as a path under the stage: `None` for the stage
+/// itself (`./`), an error for a name that is not UTF-8, starts with `/`
+/// (`//host/share` would reach another computer), leaves the stage (`..`)
+/// or is no plain Windows name ([`windows_part_ok`]).
+pub fn stage_path(raw: &[u8]) -> Result<Option<PathBuf>, String> {
+    let name = utf8(raw)?;
+    if name.starts_with('/') {
+        return Err(bad_name(name));
+    }
     let mut p = PathBuf::new();
     for part in name.split('/') {
         match part {
             "" | "." => {}
-            _ if part == ".." || !windows_part_ok(part) => {
-                return Err(crate::tr!(
-                    "Windows에서 그대로 만들 수 없는 이름이라 받지 않음: {}",
-                    "Not received, Windows cannot make this name as it is: {}",
-                    name
-                ));
-            }
+            _ if part == ".." || !windows_part_ok(part) => return Err(bad_name(name)),
             _ => p.push(part),
         }
     }
     Ok((!p.as_os_str().is_empty()).then_some(p))
+}
+
+/// What a symbolic link `raw` points to, as a relative Windows path (`\`
+/// between parts; `..` allowed): an error when it is empty, absolute, has a
+/// drive, stream or `\`, or a part Windows would read as another item.
+pub fn link_target(raw: &[u8]) -> Result<PathBuf, String> {
+    let to = utf8(raw)?;
+    let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
+    let fine = |p: &&str| matches!(*p, "." | "..") || windows_part_ok(p);
+    if to.starts_with('/') || parts.is_empty() || !parts.iter().all(fine) {
+        return Err(bad_name(to));
+    }
+    Ok(PathBuf::from(parts.join(std::path::MAIN_SEPARATOR_STR)))
+}
+
+/// Whether `p` is `link` or lies under it, case ignored as Windows does.
+fn under(p: &Path, link: &Path) -> bool {
+    let low = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    low(p).starts_with(&low(link))
+}
+
+/// The symbolic link `rel` under `dst` to `target`: a folder link when that
+/// is a folder.
+fn make_link(dst: &Path, rel: &Path, target: &Path) -> io::Result<()> {
+    let at = dst.join(rel);
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        let base = at.parent().unwrap_or(dst);
+        if base.join(target).is_dir() {
+            std::os::windows::fs::symlink_dir(target, &at)
+        } else {
+            std::os::windows::fs::symlink_file(target, &at)
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &at)
+    }
 }
 
 /// Stops reading once `cancel` is set.
@@ -87,9 +142,10 @@ impl<R: Read> Read for Cancellable<'_, R> {
 }
 
 /// Unpack the tar stream `src` into the folder `dst`, entry by entry: every
-/// name checked first ([`stage_path`]), links kept as links, times kept,
-/// a file without write permission made read-only. Nothing is written
-/// outside `dst`, also not through a link unpacked before.
+/// name checked first ([`stage_path`], [`link_target`]), times kept, a file
+/// without write permission made read-only. Symbolic links are made last,
+/// and nothing may lie under one, so no write goes through a link; no name
+/// or link reaches another computer.
 pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let cancelled = || crate::i18n::t("취소됨", "Cancelled").to_string();
     let failed = |e: io::Error| {
@@ -102,6 +158,15 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), Str
     ar.set_preserve_mtime(true);
     ar.set_unpack_xattrs(false);
     let entries = ar.entries().map_err(failed)?;
+    let refused = |rel: &Path| {
+        crate::tr!(
+            "링크 아래에 있는 항목이라 받지 않음: {}",
+            "Not received, it lies under a link: {}",
+            rel.display()
+        )
+    };
+    let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs: Vec<(PathBuf, u64)> = Vec::new();
     for e in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
@@ -111,18 +176,38 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), Str
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(cancelled()),
             Err(e) => return Err(failed(e)),
         };
+        use tar::EntryType as T;
         let kind = e.header().entry_type();
+        if kind == T::XGlobalHeader {
+            continue; // pax settings for the whole stream
+        }
         let Some(rel) = stage_path(&e.path_bytes())? else {
             continue;
         };
-        use tar::EntryType as T;
+        if links.iter().any(|(l, _)| under(&rel, l)) {
+            return Err(refused(&rel));
+        }
         match kind {
-            T::Regular | T::Continuous | T::Directory | T::Symlink => {}
+            T::Regular | T::Continuous => {}
+            T::Directory => {
+                if let Ok(t) = e.header().mtime() {
+                    dirs.push((rel.clone(), t));
+                }
+            }
+            T::Symlink => {
+                let to = link_target(&e.link_name_bytes().unwrap_or_default())?;
+                links.push((rel, to));
+                continue;
+            }
             T::Link => {
                 // a hard link names an item of this same stream
                 let to = e.link_name_bytes().unwrap_or_default();
-                if stage_path(&to)?.is_none() {
-                    return Err(failed(io::Error::other("a hard link to nothing")));
+                match stage_path(&to)? {
+                    None => return Err(failed(io::Error::other("a hard link to nothing"))),
+                    Some(to) if links.iter().any(|(l, _)| under(&to, l)) => {
+                        return Err(refused(&to));
+                    }
+                    Some(_) => {}
                 }
             }
             _ => {
@@ -145,7 +230,34 @@ pub fn unpack(src: impl Read, dst: &Path, cancel: &AtomicBool) -> Result<(), Str
             Err(e) => return Err(failed(e)),
         }
     }
+    for (rel, to) in &links {
+        make_link(dst, rel, to)
+            .map_err(|e| failed(io::Error::new(e.kind(), format!("{}: {e}", rel.display()))))?;
+    }
+    // a folder's time, once nothing more is put in it
+    dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (rel, t) in dirs {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t);
+        let _ = open_dir_for_times(&dst.join(rel)).and_then(|f| f.set_modified(t));
+    }
     Ok(())
+}
+
+/// The folder at `path`, opened to set its times.
+fn open_dir_for_times(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS opens a folder
+        std::fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)
+    }
 }
 
 #[cfg(test)]
@@ -256,10 +368,6 @@ mod tests {
         assert_eq!(stage_path(b"."), Ok(None));
         let p = stage_path(b"./a//b/./c").unwrap().unwrap();
         assert_eq!(p, Path::new("a").join("b").join("c"));
-        assert_eq!(
-            stage_path(b"/abs/x").unwrap().unwrap(),
-            Path::new("abs").join("x")
-        );
         for bad in [
             &b"../x"[..],
             b"a/../../x",
@@ -267,8 +375,29 @@ mod tests {
             b"C:/x",
             b"a\\b",
             b"\xff",
+            b"/abs/x",
+            b"//host/share/x",
+            b"//./x/y",
+            b"//?/C:/x",
         ] {
             assert!(stage_path(bad).is_err(), "{bad:?}");
+        }
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        assert_eq!(link_target(b"f").unwrap(), Path::new("f"));
+        let up = format!("..{sep}lib{sep}x");
+        assert_eq!(link_target(b"../lib//x").unwrap(), Path::new(&up));
+        for bad in [
+            &b""[..],
+            b"/etc/passwd",
+            b"//host/share",
+            b"\\\\host\\share",
+            b"C:/x",
+            b"C:x",
+            b"a:b",
+            b"CON",
+            b"\xff",
+        ] {
+            assert!(link_target(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -316,6 +445,22 @@ mod tests {
             archive(&[(b"ln", T::Symlink, b".."), (b"ln/evil", T::Regular, b"x")]),
             // a hard link to something outside
             archive(&[(b"hl", T::Link, b"../outside/x")]),
+            // another computer: nothing is even looked up there
+            archive(&[(b"hl", T::Link, b"//host/share/x")]),
+            archive(&[(b"//host/share/x", T::Regular, b"x")]),
+            archive(&[(b"ln", T::Symlink, b"//host/share/d")]),
+            archive(&[(b"ln", T::Symlink, b"\\\\host\\share\\d")]),
+            // under a link, whatever its case
+            archive(&[
+                (b"ln2", T::Symlink, b"d"),
+                (b"d/", T::Directory, b""),
+                (b"LN2/x", T::Regular, b"x"),
+            ]),
+            archive(&[
+                (b"ln3", T::Symlink, b"f"),
+                (b"f", T::Regular, b"x"),
+                (b"hl", T::Link, b"ln3"),
+            ]),
         ];
         for (i, a) in cases.iter().enumerate() {
             let r = unpack(&a[..], &dst, &AtomicBool::new(false));
@@ -329,9 +474,12 @@ mod tests {
     fn links_inside_and_hard_links_are_kept() {
         let t = tempfile::tempdir().unwrap();
         let a = archive(&[
+            (b"s", T::Symlink, b"f"),
+            (b"sd", T::Symlink, b"d"),
+            (b"d/up", T::Symlink, b"../f"),
             (b"f", T::Regular, b"data"),
             (b"h", T::Link, b"f"),
-            (b"s", T::Symlink, b"f"),
+            (b"d/", T::Directory, b""),
         ]);
         match unpack(&a[..], t.path(), &AtomicBool::new(false)) {
             Ok(()) => {}
@@ -340,8 +488,61 @@ mod tests {
             Err(e) => panic!("{e}"),
         }
         assert_eq!(fs::read(t.path().join("h")).unwrap(), b"data");
-        let l = fs::read_link(t.path().join("s")).unwrap();
-        assert_eq!(l, Path::new("f"));
+        assert_eq!(fs::read_link(t.path().join("s")).unwrap(), Path::new("f"));
+        assert_eq!(fs::read(t.path().join("s")).unwrap(), b"data");
+        assert!(t.path().join("sd").is_dir(), "a folder link opens as one");
+        assert_eq!(fs::read(t.path().join("d").join("up")).unwrap(), b"data");
+    }
+
+    /// Names from pax headers are checked as well, a pax header for the
+    /// whole stream is passed over, and folders keep their times.
+    #[test]
+    fn pax_names_and_folder_times() {
+        fn pax(kind: tar::EntryType, recs: &[(&str, &str)]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for (k, v) in recs {
+                let rest = format!(" {k}={v}\n");
+                let mut n = rest.len() + 1;
+                while format!("{n}{rest}").len() != n {
+                    n += 1;
+                }
+                body.extend_from_slice(format!("{n}{rest}").as_bytes());
+            }
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_path("pax").unwrap();
+            h.set_size(body.len() as u64);
+            h.set_cksum();
+            let mut out = h.as_bytes().to_vec();
+            body.resize(body.len().div_ceil(512) * 512, 0);
+            out.extend_from_slice(&body);
+            out
+        }
+        // one entry without the end of the stream
+        let one = |name: &[u8], kind, data: &[u8]| {
+            let mut a = archive(&[(name, kind, data)]);
+            a.truncate(a.len() - 1024);
+            a
+        };
+        let t = tempfile::tempdir().unwrap();
+        let mut a = pax(T::XGlobalHeader, &[("comment", "made on a server")]);
+        a.extend(pax(T::XHeader, &[("path", "d/pax-é")]));
+        a.extend(one(b"short", T::Regular, b"p"));
+        a.extend(archive(&[(b"d/", T::Directory, b"")]));
+        unpack(&a[..], t.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(t.path()), ["d"]);
+        assert_eq!(fs::read(t.path().join("d").join("pax-é")).unwrap(), b"p");
+        let m = fs::metadata(t.path().join("d"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let secs = m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs, 1_600_000_000, "the folder's time, after its files");
+        let t = tempfile::tempdir().unwrap();
+        let mut a = pax(T::XHeader, &[("path", "../evil")]);
+        a.extend(archive(&[(b"short", T::Regular, b"p")]));
+        assert!(unpack(&a[..], t.path(), &AtomicBool::new(false)).is_err());
+        assert!(names(t.path()).is_empty());
     }
 
     #[test]

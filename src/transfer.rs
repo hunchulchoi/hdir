@@ -511,8 +511,8 @@ pub fn parse_private(out: &[u8], name: &OsString) -> Option<Vec<PathBuf>> {
             let mut path = PathBuf::new();
             for part in rec.strip_prefix(b"./")?.split(|&c| c == b'/') {
                 let part = crate::platform::os_from_bytes(part.to_vec());
-                // tar.exe writes `a:b` as `a_b`; opening `a:b` would reach
-                // into another file, `a`
+                // Windows does not receive such names ([`crate::untar`]);
+                // opening `a:b` would reach into another file, `a`
                 let renamed = cfg!(windows)
                     && part
                         .to_string_lossy()

@@ -1098,9 +1098,6 @@ mod tests {
         ))
     }
 
-    // ---- control path ----
-
-    #[cfg(unix)]
     /// A pipe read by [`crate::untar::UNTAR`] is unpacked in this process,
     /// names kept as sent; a failure and Esc are told as a command's.
     #[test]
@@ -1146,6 +1143,9 @@ mod tests {
         assert_ne!(b.code, Some(0), "{b:?}");
     }
 
+    // ---- control path ----
+
+    #[cfg(unix)]
     #[test]
     fn control_path_uses_cache_dir_when_short() {
         let p = control_path(Some(Path::new("/home/u/.cache")), 501);
