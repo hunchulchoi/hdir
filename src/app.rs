@@ -223,6 +223,7 @@ const MENU_TREE: usize = 8;
 const MENU_SORT: usize = 9;
 const MENU_FIND: usize = 10;
 const MENU_RENAME: usize = 11;
+const MENU_COMPARE: usize = 12;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -756,6 +757,8 @@ pub struct App {
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
+    /// The side-by-side file compare (Ctrl+K), full screen.
+    pub compare: Option<crate::compare_view::CompareView>,
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -926,6 +929,7 @@ impl App {
             seen: [None, None],
             tree: None,
             search: None,
+            compare: None,
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -1065,6 +1069,7 @@ impl App {
         items.push(crate::i18n::t("정렬 (Ctrl+S)", "Sort (Ctrl+S)").to_string());
         items.push(crate::i18n::t("파일 찾기 (Alt+F7)", "Find files (Alt+F7)").to_string());
         items.push(crate::i18n::t("이름 일괄 변경 (Ctrl+R)", "Rename many (Ctrl+R)").to_string());
+        items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -1495,6 +1500,126 @@ impl App {
         }
     }
 
+    /// Ctrl+K: the two files to compare (see [`App::compare_targets`]) open in
+    /// the compare view; the diff itself runs on a worker.
+    fn open_compare(&mut self) {
+        match self.compare_targets() {
+            Ok((left, right)) => {
+                self.status = None;
+                self.compare = Some(crate::compare_view::CompareView::spawn(left, right));
+            }
+            Err(msg) => self.status = Some(msg),
+        }
+    }
+
+    /// Exactly two files selected in the active panel, else the cursor files
+    /// of both panels. Returned in panel order (left panel's file first).
+    /// Only entry kinds are looked at here; the worker checks the files.
+    fn compare_targets(&self) -> Result<(PathBuf, PathBuf), String> {
+        let not_file = || {
+            crate::i18n::t(
+                "비교는 일반 파일끼리만 가능함",
+                "Only regular files can be compared",
+            )
+            .to_string()
+        };
+        let remote = || {
+            crate::i18n::t(
+                "원격 패널에서는 아직 지원하지 않음",
+                "Not supported on remote panels yet",
+            )
+            .to_string()
+        };
+        let regular = |e: &crate::panel::Entry| {
+            matches!(
+                e.kind,
+                EntryKind::File
+                    | EntryKind::Symlink {
+                        target_is_dir: false
+                    }
+            )
+        };
+        let active = self.active_panel();
+        if active.location.is_remote() {
+            return Err(remote());
+        }
+        if self.trash_views[self.active].is_some() {
+            return Err(not_file());
+        }
+        if active.selected.len() == 2 {
+            // listing order, not the set's: the left/right order is stable
+            let listing = if active.all.is_empty() {
+                &active.entries
+            } else {
+                &active.all
+            };
+            let picked: Vec<&crate::panel::Entry> = listing
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent && active.selected.contains(&e.os_name))
+                .collect();
+            if picked.len() == 2 {
+                if !picked.iter().all(|e| regular(e)) {
+                    return Err(not_file());
+                }
+                return Ok((
+                    active.cwd.join(&picked[0].os_name),
+                    active.cwd.join(&picked[1].os_name),
+                ));
+            }
+        }
+        let other_idx = 1 - self.active;
+        let other = &self.panels[other_idx];
+        if other.location.is_remote() {
+            return Err(remote());
+        }
+        if self.trash_views[other_idx].is_some() {
+            return Err(not_file());
+        }
+        let (Some(mine), Some(theirs)) = (active.current(), other.current()) else {
+            return Err(not_file());
+        };
+        if !regular(mine) || !regular(theirs) {
+            return Err(not_file());
+        }
+        let (a, b) = (
+            active.cwd.join(&mine.os_name),
+            other.cwd.join(&theirs.os_name),
+        );
+        Ok(if self.active == 0 { (a, b) } else { (b, a) })
+    }
+
+    fn tick_compare(&mut self) -> bool {
+        self.compare.as_mut().is_some_and(|c| c.poll())
+    }
+
+    fn handle_compare_key(&mut self, key: KeyEvent) {
+        let Some(action) = self.settings.keymap.lookup(Context::Compare, &key) else {
+            return;
+        };
+        let page = self.page_height.max(1) as isize;
+        let Some(view) = self.compare.as_mut() else {
+            return;
+        };
+        match action {
+            Action::CursorUp => view.scroll_by(-1),
+            Action::CursorDown => view.scroll_by(1),
+            Action::PageUp => view.scroll_by(-page),
+            Action::PageDown => view.scroll_by(page),
+            Action::Home => view.home(),
+            Action::End => view.end(),
+            Action::NextHunk => {
+                view.next_hunk();
+            }
+            Action::PrevHunk => {
+                view.prev_hunk();
+            }
+            Action::ToggleEqual => view.toggle_equal(),
+            // closing drops the receiver: a running compare's result is ignored
+            Action::Cancel | Action::Quit => self.compare = None,
+            _ => {}
+        }
+    }
+
     fn tick_search(&mut self) -> bool {
         self.search.as_mut().is_some_and(|s| s.poll())
     }
@@ -1873,6 +1998,7 @@ impl App {
                     MENU_SORT => self.open_sort(),
                     MENU_FIND => self.open_find_files(),
                     MENU_RENAME => self.open_multi_rename(),
+                    MENU_COMPARE => self.open_compare(),
                     _ => {}
                 }
             }
@@ -1967,6 +2093,7 @@ impl App {
             || self.viewer.is_some()
             || self.menu.is_some()
             || self.search.is_some()
+            || self.compare.is_some()
             || self.rename.is_some()
         {
             self.invalidate_probe();
@@ -2003,6 +2130,10 @@ impl App {
         }
         if self.search.is_some() {
             self.handle_search_key(key);
+            return;
+        }
+        if self.compare.is_some() {
+            self.handle_compare_key(key);
             return;
         }
         if self.rename.is_some() {
@@ -2108,6 +2239,7 @@ impl App {
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
+            || self.compare.is_some()
             || self.rename.is_some()
             || self.cmdline.is_some();
         // its panel went to another folder: the filter was dropped with the
@@ -2747,6 +2879,7 @@ impl App {
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
+            Action::CompareFiles => self.open_compare(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::InvertSelect => {
@@ -2760,6 +2893,9 @@ impl App {
             | Action::Expand
             | Action::Collapse
             | Action::ToggleMarkdown
+            | Action::NextHunk
+            | Action::PrevHunk
+            | Action::ToggleEqual
             | Action::Search
             | Action::SearchNext => {}
         }
@@ -3805,7 +3941,11 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
-        let spawned = self.tick_spawn() | self.tick_place() | self.tick_tree() | self.tick_search();
+        let spawned = self.tick_spawn()
+            | self.tick_place()
+            | self.tick_tree()
+            | self.tick_search()
+            | self.tick_compare();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
         self.sync_filter();
@@ -4931,6 +5071,12 @@ impl App {
                 None => hint.to_string(),
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
+        } else if let Some(cv) = self.compare.as_mut() {
+            let hint = crate::i18n::t(
+                "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 닫기",
+                "↑↓ scroll · n/p next·prev diff · e hide equal · Esc close",
+            );
+            crate::compare_view::render(frame, cv, &self.theme, hint);
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
         } else {
@@ -5472,7 +5618,8 @@ mod tests {
                 "디렉터리 트리 (Alt+F10)",
                 "정렬 (Ctrl+S)",
                 "파일 찾기 (Alt+F7)",
-                "이름 일괄 변경 (Ctrl+R)"
+                "이름 일괄 변경 (Ctrl+R)",
+                "파일 내용 비교 (Ctrl+K)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -7726,7 +7873,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_RENAME + 1);
+            assert_eq!(items.len(), MENU_COMPARE + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -7755,6 +7902,233 @@ mod tests {
             let f = app.rename.as_ref().unwrap();
             assert_eq!(f.plan.changes(), 0);
             assert!(f.plan.rows.iter().all(|r| r.problem.is_none()));
+        }
+    }
+
+    mod compare {
+        use super::*;
+
+        /// Left folder: `.., adir, a b.txt, 한글 파일.txt, it's.txt`; right folder:
+        /// `.., sub, other.txt`.
+        fn cmp_app() -> (TempDir, TempDir, App) {
+            let (l, r) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            fs::create_dir(l.path().join("adir")).unwrap();
+            fs::write(l.path().join("a b.txt"), "one\ntwo\nthree\n").unwrap();
+            fs::write(l.path().join("한글 파일.txt"), "하나\n둘\n").unwrap();
+            fs::write(l.path().join("it's.txt"), "x\n").unwrap();
+            fs::create_dir(r.path().join("sub")).unwrap();
+            fs::write(r.path().join("other.txt"), "one\n2\nthree\n").unwrap();
+            let app = App::new(l.path().to_path_buf(), r.path().to_path_buf());
+            (l, r, app)
+        }
+
+        fn ctrl_k(app: &mut App) {
+            press_mods(app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        }
+
+        fn select(app: &mut App, names: &[&str]) {
+            for n in names {
+                cursor_to(app, n);
+                press(app, KeyCode::Char(' '));
+            }
+        }
+
+        fn settle(app: &mut App) {
+            let start = Instant::now();
+            while app.compare.as_ref().is_some_and(|c| c.running()) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "compare timed out"
+                );
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn exactly_two_selected_files_are_compared_in_listing_order() {
+            let (_l, _r, mut app) = cmp_app();
+            // selected in reverse order: the listing decides left and right
+            select(&mut app, &["한글 파일.txt", "a b.txt"]);
+            ctrl_k(&mut app);
+            settle(&mut app);
+            let c = app.compare.as_ref().expect("opened");
+            assert_eq!(c.left, app.panels[0].cwd.join("a b.txt"));
+            assert_eq!(c.right, app.panels[0].cwd.join("한글 파일.txt"));
+            assert!(matches!(
+                c.state,
+                crate::compare_view::State::Done(crate::diff::Outcome::Lines(_))
+            ));
+        }
+
+        #[test]
+        fn without_two_selected_the_cursor_files_of_both_panels_are_compared() {
+            let (_l, _r, mut app) = cmp_app();
+            pick_pair(&mut app);
+            ctrl_k(&mut app);
+            settle(&mut app);
+            let c = app.compare.as_ref().expect("opened");
+            assert_eq!(c.left, app.panels[0].cwd.join("a b.txt"));
+            assert_eq!(c.right, app.panels[1].cwd.join("other.txt"));
+            let crate::compare_view::State::Done(crate::diff::Outcome::Lines(d)) = &c.state else {
+                panic!("{:?}", c.state);
+            };
+            assert_eq!(d.hunks, [1]);
+        }
+
+        #[test]
+        fn the_left_panels_file_stays_on_the_left_when_the_right_panel_is_active() {
+            let (_l, _r, mut app) = cmp_app();
+            cursor_to(&mut app, "a b.txt");
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "other.txt");
+            alt_k(&mut app);
+            let c = app.compare.as_ref().expect("Alt+K opens it too");
+            assert_eq!(c.left, app.panels[0].cwd.join("a b.txt"));
+            assert_eq!(c.right, app.panels[1].cwd.join("other.txt"));
+        }
+
+        /// Cursor on `a b.txt` (left) and `other.txt` (right); left active.
+        fn pick_pair(app: &mut App) {
+            cursor_to(app, "a b.txt");
+            press(app, KeyCode::Tab);
+            cursor_to(app, "other.txt");
+            press(app, KeyCode::Tab);
+        }
+
+        fn alt_k(app: &mut App) {
+            press_mods(app, KeyCode::Char('k'), KeyModifiers::ALT);
+        }
+
+        #[test]
+        fn one_or_three_selected_files_fall_back_to_the_cursor_files() {
+            let (_l, _r, mut app) = cmp_app();
+            select(&mut app, &["it's.txt"]);
+            cursor_to(&mut app, "a b.txt");
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "other.txt");
+            press(&mut app, KeyCode::Tab);
+            ctrl_k(&mut app);
+            let c = app.compare.as_ref().expect("opened");
+            assert_eq!(c.left, app.panels[0].cwd.join("a b.txt"));
+            assert_eq!(c.right, app.panels[1].cwd.join("other.txt"));
+        }
+
+        #[test]
+        fn a_folder_or_the_parent_entry_is_a_message_not_a_view() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = cmp_app();
+            cursor_to(&mut app, "adir");
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("Only regular files can be compared")
+            );
+            app.status = None;
+            cursor_to(&mut app, "..");
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none() && app.status.is_some());
+            // the other panel's cursor on a folder
+            app.status = None;
+            cursor_to(&mut app, "a b.txt");
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "sub");
+            press(&mut app, KeyCode::Tab);
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none() && app.status.is_some());
+            // two selected, one a folder
+            app.status = None;
+            select(&mut app, &["adir", "a b.txt"]);
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none() && app.status.is_some());
+        }
+
+        #[test]
+        fn esc_and_q_close_it_even_while_the_diff_runs() {
+            let (_l, _r, mut app) = cmp_app();
+            pick_pair(&mut app);
+            ctrl_k(&mut app);
+            assert!(app.compare.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.compare.is_none());
+            ctrl_k(&mut app);
+            settle(&mut app);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.compare.is_none());
+            ctrl_k(&mut app);
+            press(&mut app, KeyCode::F(10));
+            assert!(app.compare.is_none(), "F10 closes the view, not the app");
+            assert!(app.running);
+            app.tick(); // the late result is ignored
+        }
+
+        #[test]
+        fn n_p_e_and_the_scroll_keys_drive_the_view() {
+            let (l, r, mut app) = cmp_app();
+            let old: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+            let new = old.replace("l5\n", "X\n").replace("l25\n", "Y\n");
+            fs::write(l.path().join("a b.txt"), old).unwrap();
+            fs::write(r.path().join("other.txt"), new).unwrap();
+            cursor_to(&mut app, "a b.txt");
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "other.txt");
+            press(&mut app, KeyCode::Tab);
+            ctrl_k(&mut app);
+            settle(&mut app);
+            press(&mut app, KeyCode::Char('n'));
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 4);
+            press(&mut app, KeyCode::F(7));
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 24);
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::SHIFT);
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 4);
+            press(&mut app, KeyCode::Char('p'));
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 4, "no block before");
+            press(&mut app, KeyCode::Home);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 1);
+            press(&mut app, KeyCode::End);
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 29);
+            press(&mut app, KeyCode::PageUp);
+            assert!(app.compare.as_ref().unwrap().scroll < 29);
+            press(&mut app, KeyCode::Char('e'));
+            assert!(app.compare.as_ref().unwrap().hide_equal);
+            // other keys do not reach the panels behind
+            press(&mut app, KeyCode::Char('z'));
+            assert!(app.compare.is_some());
+            assert_eq!(app.panels[0].selected.len(), 0);
+        }
+
+        #[test]
+        fn it_draws_full_screen_and_the_menu_and_help_list_it() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = cmp_app();
+            pick_pair(&mut app);
+            ctrl_k(&mut app);
+            settle(&mut app);
+            let text = draw_text(&mut app, 100, 12);
+            assert!(text.contains("1 diffs"), "{text}");
+            assert!(
+                text.contains("a b.txt") && text.contains("other.txt"),
+                "{text}"
+            );
+            assert!(text.contains("two") && text.contains("│1 one"), "{text}");
+            press(&mut app, KeyCode::Esc);
+            app.open_main_menu();
+            assert_eq!(menu_items(&app).len(), MENU_COMPARE + 1);
+            assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
+            for _ in 0..MENU_COMPARE {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.compare.is_some(), "the F9 menu item opens it");
+            press(&mut app, KeyCode::Esc);
+            let help = crate::screen::help_lines(&app.settings.keymap).join("\n");
+            assert!(
+                help.contains("Ctrl+K") && help.contains("Compare files"),
+                "{help}"
+            );
+            assert!(help.contains("Next difference"), "{help}");
         }
     }
 
@@ -11433,6 +11807,29 @@ mod tests {
             assert!(app.active_panel().location.is_remote());
             press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
             assert!(app.rename.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 아직 지원하지 않음")
+            );
+        }
+
+        #[test]
+        fn ctrl_k_with_a_remote_panel_says_it_is_not_supported_yet() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert!(app.compare.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 아직 지원하지 않음")
+            );
+            // the other panel remote while a local file is under the cursor
+            app.status = None;
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert!(app.compare.is_none());
             assert_eq!(
                 app.status.as_deref(),
                 Some("원격 패널에서는 아직 지원하지 않음")
