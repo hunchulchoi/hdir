@@ -922,8 +922,8 @@ fn is_reparse(m: &std::fs::Metadata) -> bool {
 /// here: the server unpacks with its own default permissions.
 pub fn closed_off_warning(item: &Path) -> String {
     crate::tr!(
-        "서버에서는 기본 권한으로 풀림: 이 PC에서 다른 사용자를 막아 둔 항목({})도 서버의 다른 사용자가 읽을 수 있음. 필요하면 서버에서 chmod로 막으세요",
-        "Unpacked with the server's default permissions: an item closed to other users here ({}) may be readable by other users there. Use chmod on the server if needed",
+        "서버에서는 기본 권한으로 풀림: 이 PC에서 권한을 따로 정해 둔 항목({} 등)도 서버에서는 다른 사용자가 읽을 수 있음. 필요하면 서버에서 chmod로 막으세요",
+        "Unpacked with the server's default permissions: items with their own access rules here ({} and maybe more) may be readable by other users there. Use chmod on the server if needed",
         item.display()
     )
 }
@@ -932,7 +932,7 @@ pub fn closed_off_warning(item: &Path) -> String {
 /// set apart (Windows): it was shut off from other users on purpose.
 #[cfg(windows)]
 fn closed_here(p: &Path) -> bool {
-    crate::platform::ItemId::of_path(p).is_ok_and(|id| id.is_private())
+    crate::platform::has_own_rules(p).unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -942,15 +942,13 @@ fn closed_here(_: &Path) -> bool {
 
 /// Windows upload (its ssh.exe hangs when fed data on stdin): tar the item
 /// into a local package, scp the package into the stage, unpack it there.
-/// A warning when something in it was shut off from other users here
-/// ([`closed_off_warning`]).
 fn send_up_packaged(
     d: &RemoteSession,
     src_dir: &Path,
     name: &OsString,
     stage: &[u8],
     cancel: &AtomicBool,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     if !crate::platform::tar_reads(name) {
         return Err(crate::tr!(
             "이 Windows의 코드 페이지에 없는 글자가 이름에 있어 보내지 않음 (다른 파일이 갈 수 있음). 이름을 바꿔서 올리세요",
@@ -974,8 +972,6 @@ fn send_up_packaged(
             pkg.path().display()
         ));
     }
-    // looked at before it is sent: a move takes it away after
-    let closed = first_closed_off(src_dir, name, &closed_here, cancel);
     let mut item = OsString::from("./");
     item.push(name);
     let mut tar: Vec<OsString> = ["tar", "-cf"].map(OsString::from).to_vec();
@@ -1013,8 +1009,7 @@ fn send_up_packaged(
         return Err(e);
     }
     let cmd = unpack_cmd(stage, pkg_name(&os_bytes(name)));
-    ran(d.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?)?;
-    Ok(closed.map(|p| closed_off_warning(&p)))
+    ran(d.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?).map(drop)
 }
 
 /// Local `tar` unpacking stdin into `stage`.
@@ -2428,7 +2423,7 @@ fn send(
     if cfg!(windows) {
         match (route, stage) {
             (Route::Up(d), Stage::Remote(_, _, p)) => {
-                return send_up_packaged(d, src_dir, name, p, cancel);
+                return send_up_packaged(d, src_dir, name, p, cancel).map(|()| None);
             }
             (Route::Between(..), _) => {
                 return Err(crate::tr!(
@@ -2863,6 +2858,14 @@ fn item(
             ctl.cancel_flag(),
         )
     };
+    // Windows upload: the server unpacks with its own permissions; told
+    // when something was shut off from other users here
+    let closed = match (&sent, route) {
+        (Ok(_), Route::Up(_)) if cfg!(windows) => {
+            first_closed_off(&spec.src_dir, name, &closed_here, ctl.cancel_flag())
+        }
+        _ => None,
+    };
     // ACLs that could not travel (the copy was made private instead)
     let acls_lost = matches!(sent, Ok(Some(_)));
     #[cfg(windows)]
@@ -2943,6 +2946,7 @@ fn item(
             ));
         }
     }
+    r.warnings.extend(closed.map(|p| closed_off_warning(&p)));
     r.overwritten += usize::from(overwrite);
     if acls_lost && before.is_some() {
         return Step::Partial(crate::tr!(
@@ -8226,7 +8230,7 @@ mod packaged_upload_tests {
             .collect()
     }
 
-    fn send(f: &Arc<FakeCmd>, cancel: &AtomicBool) -> Result<Option<String>, String> {
+    fn send(f: &Arc<FakeCmd>, cancel: &AtomicBool) -> Result<(), String> {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("a"), "x").unwrap();
         let s = session(Arc::clone(f));
@@ -8240,7 +8244,7 @@ mod packaged_upload_tests {
     fn a_packaged_upload_tars_locally_then_scps_then_unpacks() {
         let cancel = Arc::new(AtomicBool::new(false));
         let f = fake(0, 0, 0, None, Arc::clone(&cancel));
-        assert_eq!(send(&f, &cancel), Ok(None), "nothing shut off");
+        send(&f, &cancel).unwrap();
         assert_eq!(steps(&f), ["tar", "scp", "unpack"]);
         let log = f.log.lock().unwrap().clone();
         assert_eq!(log[0][..2], ["tar", "-cf"]);
@@ -8257,28 +8261,6 @@ mod packaged_upload_tests {
             !std::path::Path::new(&log[0][2]).exists(),
             "the local package is gone"
         );
-    }
-
-    /// Something shut off from other users here: the upload still goes
-    /// with the server's default permissions, and says so.
-    #[cfg(windows)]
-    #[test]
-    fn an_upload_of_an_item_shut_off_here_warns() {
-        let no = Arc::new(AtomicBool::new(false));
-        let t = tempfile::tempdir().unwrap();
-        fs::create_dir_all(t.path().join("a/d")).unwrap();
-        fs::write(t.path().join("a/d/f"), "x").unwrap();
-        crate::platform::make_private(&t.path().join("a/d/f")).unwrap();
-        let f = fake(0, 0, 0, None, Arc::clone(&no));
-        let s = session(Arc::clone(&f));
-        let r = send_up_packaged(&s, t.path(), &"a".into(), STAGE.as_bytes(), &no);
-        let w = r.unwrap().expect("a warning");
-        assert!(w.contains("chmod") && w.contains(r"a\d\f"), "{w}");
-        assert_eq!(steps(&f), ["tar", "scp", "unpack"], "sent all the same");
-        // a failed upload tells only its error
-        let f = fake(0, 0, 3, None, Arc::clone(&no));
-        let r = send_up_packaged(&session(f), t.path(), &"a".into(), STAGE.as_bytes(), &no);
-        assert!(r.is_err());
     }
 
     #[test]
@@ -8350,6 +8332,8 @@ mod packaged_upload_tests {
         // (step, whether it fails, whether Esc is pressed during it)
         for (bad, fails, esc) in [
             (None, false, false),
+            // something shut off from other users here: moved all the same
+            (Some("shut"), false, false),
             (Some("tar"), true, false),
             (Some("scp"), true, false),
             (Some("unpack"), true, false),
@@ -8369,6 +8353,10 @@ mod packaged_upload_tests {
             let t = tempfile::tempdir().unwrap();
             let file = t.path().join("a");
             fs::write(&file, "x").unwrap();
+            let shut = bad == Some("shut");
+            if shut {
+                crate::platform::make_private(&file).unwrap();
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let (flag, placed) = (Arc::clone(&cancel), AtomicBool::new(false));
             let sent = file.clone();
@@ -8432,9 +8420,15 @@ mod packaged_upload_tests {
             );
             let unstage = String::from_utf8(unstage_cmd(STAGE.as_bytes())).unwrap();
             let cleaned = f.remote_cmds().contains(&unstage);
-            if bad.is_none() {
+            if bad.is_none() || shut {
                 assert_eq!((&r.outcome, r.copied), (&OpOutcome::Done, 1), "{case}");
                 assert_eq!(*trash.trashed.lock().unwrap(), vec![file], "{case}");
+                let told = r
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("(a ") && w.contains("chmod"));
+                assert_eq!(told, shut, "{case}");
+                assert_eq!(r.warnings.len(), usize::from(shut), "only that: {case}");
                 continue;
             }
             assert_eq!(r.copied, 0, "{case}");
@@ -8663,6 +8657,34 @@ mod windows_place_tests {
             }
             Err(e) => panic!("{e}"),
         }
+    }
+
+    /// Only items with rules of their own are found, and a junction to a
+    /// private folder is not looked into (tar does not send what is behind
+    /// it).
+    #[test]
+    fn items_with_their_own_rules_are_found_but_not_behind_a_junction() {
+        let t = tempfile::tempdir().unwrap();
+        let no = AtomicBool::new(false);
+        let find = |name: &str| first_closed_off(t.path(), name.as_ref(), &closed_here, &no);
+        fs::create_dir_all(t.path().join("top/d")).unwrap();
+        fs::write(t.path().join("top/d/f"), "x").unwrap();
+        assert_eq!(find("top"), None, "rules from the folder");
+        let shut = t.path().join("shut");
+        fs::create_dir(&shut).unwrap();
+        crate::platform::make_private(&shut).unwrap();
+        let o = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(t.path().join("top").join("j"))
+            .arg(&shut)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(find("top"), None, "behind a junction");
+        let f = t.path().join("top").join("d").join("f");
+        crate::platform::make_private(&f).unwrap();
+        assert_eq!(find("top"), Some(Path::new("top").join("d").join("f")));
+        assert_eq!(find("shut"), Some(PathBuf::from("shut")));
     }
 
     #[test]
