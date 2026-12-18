@@ -16,6 +16,11 @@ fn fold(s: &str) -> Vec<char> {
     s.nfc().collect::<String>().to_lowercase().chars().collect()
 }
 
+/// [`fold`] as a string, for a case-blind text search.
+pub fn fold_text(s: &str) -> String {
+    fold(s).into_iter().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pat {
     /// Lowercased, without the trailing `/`.

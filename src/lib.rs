@@ -27,6 +27,8 @@ pub mod preview;
 pub mod remote;
 pub mod remote_ops;
 pub mod screen;
+pub mod search;
+pub mod search_view;
 pub mod servers;
 pub mod session;
 pub mod term;
