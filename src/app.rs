@@ -1838,8 +1838,13 @@ impl App {
             || self.menu.is_some()
             || self.tree.is_some()
             || self.cmdline.is_some();
+        // its panel went to another folder: the filter was dropped with the
+        // old listing, and the typed text is not about the new one
+        let dropped = |f: &FilterInput, panels: &[Panel; 2]| {
+            !f.value.trim().is_empty() && panels[f.panel].filter().is_none()
+        };
         if let Some(f) = &self.filter_input
-            && (other_window || f.panel != self.active)
+            && (other_window || f.panel != self.active || dropped(f, &self.panels))
         {
             self.filter_input = None;
         }
@@ -6823,6 +6828,27 @@ mod tests {
         }
 
         #[test]
+        fn the_input_closes_when_its_panel_lands_in_another_folder() {
+            let (t, mut app) = files_app();
+            ctrl_f(&mut app);
+            type_text(&mut app, "md");
+            // a load started before Ctrl+F lands on the same panel
+            let sub = t.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let to = app.panels[0].cwd.join("sub");
+            app.panels[0].set_location(crate::vfs::Location::Local, to);
+            app.panels[0].reload();
+            app.tick();
+            assert!(
+                app.filter_input.is_none(),
+                "no stale text over the new folder"
+            );
+            assert_eq!(app.panels[0].filter(), None);
+            press(&mut app, KeyCode::Char('x'));
+            assert_eq!(app.panels[0].filter(), None, "keys are panel keys again");
+        }
+
+        #[test]
         fn a_blank_filter_does_not_wipe_the_selection_on_reload() {
             let (_t, mut app) = files_app();
             cursor_to(&mut app, "a.rs");
@@ -6939,7 +6965,8 @@ mod tests {
             let Some((_, PendingAction::Trash { paths })) = &app.dialog else {
                 panic!("no trash dialog: {:?}", app.dialog);
             };
-            assert_eq!(paths, &[t.path().canonicalize().unwrap().join("c.md")]);
+            assert_eq!(paths, &[app.panels[0].cwd.join("c.md")]);
+            drop(t);
         }
 
         #[test]

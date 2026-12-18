@@ -9,6 +9,10 @@
 /// matches typed Hangul, and `?` is one syllable, not one jamo.
 fn fold(s: &str) -> Vec<char> {
     use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() {
+        // nothing to compose
+        return s.to_ascii_lowercase().chars().collect();
+    }
     s.nfc().collect::<String>().to_lowercase().chars().collect()
 }
 
