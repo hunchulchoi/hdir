@@ -209,10 +209,11 @@ pub fn render(
     if let Some(t) = &view.text {
         title.push_str(&format!(" · \"{}\"", clean(t)));
     }
+    title.push_str(&format!(" @ {}", crate::ui::tilde_path(&view.root)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))
-        .title(format!(" {} · {} ", clean(&title), view.status()))
+        .title(format!(" {} · {} ", view.status(), clean(&title)))
         .title_bottom(format!(" {hint} "))
         .style(base);
     let inner = block.inner(area);
@@ -372,6 +373,7 @@ mod tests {
         assert!(rows[0].contains("Find files: *.rs"), "{rows:?}");
         assert!(rows[0].contains("\"needle\""), "{rows:?}");
         assert!(rows[0].contains("3 found"), "{rows:?}");
+        assert!(rows[0].contains("/r"), "the folder searched: {rows:?}");
         assert_eq!(
             rows[1].trim_end_matches('│').trim_start_matches('│').trim(),
             "src/한글 파일.rs"

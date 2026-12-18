@@ -4689,7 +4689,12 @@ impl App {
                 "Enter 이동 · F3 보기 · F4 편집 · Esc 중단/닫기",
                 "Enter go · F3 view · F4 edit · Esc stop/close",
             );
-            crate::search_view::render(frame, sv, &self.theme, hint);
+            // a message set here (an editor that cannot start) shows too
+            let hint = match &self.status {
+                Some(msg) => format!("{msg} · {hint}"),
+                None => hint.to_string(),
+            };
+            crate::search_view::render(frame, sv, &self.theme, &hint);
         } else {
             ui::draw(frame, &view);
         }
@@ -6604,7 +6609,7 @@ mod tests {
             fs::write(r.join("adir/inner.txt"), "first\nthe Needle is here\n").unwrap();
             fs::create_dir(r.join("bdir/한글 폴더")).unwrap();
             fs::write(r.join("bdir/한글 폴더/내 파일.md"), "찾을 글자\n").unwrap();
-            fs::write(r.join("bdir/it's \"q\".rs"), "fn needle() {}\n").unwrap();
+            fs::write(r.join("bdir/it's q.rs"), "fn needle() {}\n").unwrap();
             fs::write(r.join(".h"), "needle").unwrap();
             app.panels[0].reload();
             (t, app)
@@ -6703,13 +6708,13 @@ mod tests {
             find(&mut app, "", "needle");
             assert_eq!(
                 rels(&app),
-                ["adir/inner.txt", "bdir/it's \"q\".rs"],
+                ["adir/inner.txt", "bdir/it's q.rs"],
                 "the hidden .h is left out"
             );
             app.search = None;
             press(&mut app, KeyCode::Char('.')); // show hidden
             find(&mut app, "", "needle");
-            assert_eq!(rels(&app), [".h", "adir/inner.txt", "bdir/it's \"q\".rs"]);
+            assert_eq!(rels(&app), [".h", "adir/inner.txt", "bdir/it's q.rs"]);
         }
 
         #[test]
@@ -6759,7 +6764,7 @@ mod tests {
         fn enter_goes_to_the_folder_with_the_cursor_on_the_file() {
             let (_t, mut app) = find_app();
             find(&mut app, "*.rs", "");
-            assert_eq!(rels(&app), ["bdir/it's \"q\".rs"]);
+            assert_eq!(rels(&app), ["bdir/it's q.rs"]);
             press(&mut app, KeyCode::Enter);
             assert!(app.search.is_none());
             settle(&mut app);
@@ -6768,7 +6773,7 @@ mod tests {
                 "{:?}",
                 app.panels[0].cwd
             );
-            assert_eq!(name_at(&app, 0), "it's \"q\".rs");
+            assert_eq!(name_at(&app, 0), "it's q.rs");
         }
 
         #[test]
@@ -6832,8 +6837,29 @@ mod tests {
             find(&mut app, "*.rs", "");
             press(&mut app, KeyCode::F(4));
             let job = app.pending_edit.as_ref().expect("edit queued");
-            let want = root.join("bdir").join("it's \"q\".rs");
+            let want = root.join("bdir").join("it's q.rs");
             assert_eq!(job.argv.last(), Some(&want.into_os_string()));
+        }
+
+        #[test]
+        fn a_message_set_on_the_results_page_is_shown_there() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.rs", "");
+            app.editor_vars = (None, Some("ed \"unclosed".into()));
+            press(&mut app, KeyCode::F(4));
+            assert!(app.pending_edit.is_none());
+            let msg = app.status.clone().expect("the editor error is set");
+            let text = draw_text(&mut app, 120, 12);
+            assert!(text.contains(&msg), "{msg} not in {text}");
+        }
+
+        #[test]
+        fn the_title_names_the_folder_searched() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.rs", "");
+            let want = ui::tilde_path(&app.panels[0].cwd);
+            let text = draw_text(&mut app, 160, 12);
+            assert!(text.contains(&want), "{want} not in {text}");
         }
 
         #[test]

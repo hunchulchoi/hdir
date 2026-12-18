@@ -58,10 +58,14 @@ enum Kind {
 
 fn kind_of(ft: &std::fs::FileType, path: &Path) -> Kind {
     if !ft.is_symlink() {
+        // only a regular file is ever opened: a FIFO would block, a device
+        // may act on open
         return if ft.is_dir() {
             Kind::Dir { descend: true }
         } else {
-            Kind::File { readable: true }
+            Kind::File {
+                readable: ft.is_file(),
+            }
         };
     }
     match std::fs::metadata(path) {
@@ -73,12 +77,105 @@ fn kind_of(ft: &std::fs::FileType, path: &Path) -> Kind {
     }
 }
 
+/// A file's attributes say its content is not on this machine (a cloud
+/// placeholder): reading it would download it. Windows attribute bits
+/// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows reads the attributes
+fn is_offline(attrs: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x40000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+    attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+#[cfg(windows)]
+fn offline_entry(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    entry
+        .metadata()
+        .is_ok_and(|m| is_offline(m.file_attributes()))
+}
+
+#[cfg(not(windows))]
+fn offline_entry(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+/// The device a folder lives on (None where there is no such thing).
+#[cfg(unix)]
+fn device_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+#[cfg(not(unix))]
+fn device_of(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// What the walk needs of a directory entry; the `DirEntry` (which keeps
+/// the folder's handle open on unix) is dropped as soon as it is read.
+struct Item {
+    name: String,
+    path: PathBuf,
+    ft: std::fs::FileType,
+    offline: bool,
+}
+
 fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
     name.starts_with('.')
         || (cfg!(windows)
             && entry
                 .metadata()
                 .is_ok_and(|m| crate::panel::is_hidden(name, &m)))
+}
+
+/// The entries of `dir`, sorted by name; None when it cannot be read.
+fn list_dir(dir: &Path, show_hidden: bool, sum: &mut Summary) -> Option<Vec<Item>> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        sum.skipped += 1;
+        return None;
+    };
+    let mut list = Vec::new();
+    for e in rd {
+        let Ok(e) = e else {
+            sum.skipped += 1;
+            continue;
+        };
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !show_hidden && is_hidden(&e, &name) {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else {
+            sum.skipped += 1;
+            continue;
+        };
+        list.push(Item {
+            offline: offline_entry(&e),
+            path: e.path(),
+            name,
+            ft,
+        });
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(list)
+}
+
+/// A one-line excerpt of `text` (tabs as spaces) around char column `col`.
+fn snippet(text: &str, col: usize) -> String {
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .collect();
+    let start = col.min(chars.len()).saturating_sub(SNIPPET / 5);
+    let end = (start + SNIPPET).min(chars.len());
+    let body: String = chars[start..end].iter().collect();
+    let body = body.trim();
+    if start > 0 {
+        format!("…{body}")
+    } else {
+        body.to_string()
+    }
 }
 
 enum Scan {
@@ -126,67 +223,63 @@ fn scan(path: &Path, needle: &str, cancel: &AtomicBool) -> Scan {
         }
         continued = !chunk.ends_with(b"\n");
         let text = String::from_utf8_lossy(&chunk);
-        if crate::pattern::fold_text(&text).contains(needle) {
-            let snippet: String = text.trim().chars().take(SNIPPET).collect();
-            return Scan::Hit(line, snippet);
+        let folded = crate::pattern::fold_text(&text);
+        if let Some(at) = folded.find(needle) {
+            let col = folded[..at].chars().count();
+            return Scan::Hit(line, snippet(&text, col));
         }
     }
 }
 
 /// Walk `root` depth first (names sorted in each folder), sending every hit
 /// to `sink`. Without text a name match is a hit (files and folders); with
-/// text, a file whose name matches and that holds the text.
+/// text, a file whose name matches and that holds the text. Folders on
+/// another device than the root are listed but not entered.
 pub fn run(root: &Path, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut(Hit)) -> Summary {
+    run_with(root, query, cancel, sink, &device_of)
+}
+
+/// [`run`] with the device lookup replaceable (tests).
+pub fn run_with(
+    root: &Path,
+    query: &Query,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(Hit),
+    device: &dyn Fn(&Path) -> Option<u64>,
+) -> Summary {
     let needle = query
         .text
         .as_deref()
         .filter(|t| !t.is_empty())
         .map(crate::pattern::fold_text);
     let mut sum = Summary::default();
-    // each open folder: its path below the root and its entries still to do
-    let mut stack: Vec<(PathBuf, std::vec::IntoIter<(String, std::fs::DirEntry)>)> = Vec::new();
-    let open = |rel: PathBuf, sum: &mut Summary| {
-        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else {
-            sum.skipped += 1;
-            return None;
-        };
-        let mut list: Vec<(String, std::fs::DirEntry)> = Vec::new();
-        for e in rd {
-            match e {
-                Ok(e) => list.push((e.file_name().to_string_lossy().into_owned(), e)),
-                Err(_) => sum.skipped += 1,
-            }
-        }
-        list.sort_by(|a, b| a.0.cmp(&b.0));
-        Some((rel, list.into_iter()))
-    };
-    stack.extend(open(PathBuf::new(), &mut sum));
+    let root_dev = device(root);
+    // each open folder: its path below the root and the entries still to do
+    let mut stack: Vec<(PathBuf, std::vec::IntoIter<Item>)> = Vec::new();
+    if let Some(list) = list_dir(root, query.show_hidden, &mut sum) {
+        stack.push((PathBuf::new(), list.into_iter()));
+    }
     while let Some((rel, entries)) = stack.last_mut() {
         if cancel.load(Ordering::Relaxed) {
             sum.cancelled = true;
             return sum;
         }
-        let Some((name, entry)) = entries.next() else {
+        let Some(item) = entries.next() else {
             stack.pop();
             continue;
         };
-        if !query.show_hidden && is_hidden(&entry, &name) {
-            continue;
-        }
-        let rel_path = rel.join(entry.file_name());
-        let Ok(ft) = entry.file_type() else {
-            sum.skipped += 1;
-            continue;
-        };
-        let kind = kind_of(&ft, &entry.path());
-        let (is_dir, descend, readable) = match kind {
+        let rel_path = rel.join(&item.name);
+        let (is_dir, mut descend, readable) = match kind_of(&item.ft, &item.path) {
             Kind::Dir { descend } => (true, descend, false),
             Kind::File { readable } => (false, false, readable),
         };
+        if descend && root_dev.is_some() && device(&item.path) != root_dev {
+            descend = false; // another filesystem (a mount, /proc, a share)
+        }
         let mut hit = None;
         match &needle {
             None => {
-                if query.name.filters(&name, is_dir) {
+                if query.name.filters(&item.name, is_dir) {
                     hit = Some(Hit {
                         rel: rel_path.clone(),
                         is_dir,
@@ -194,8 +287,11 @@ pub fn run(root: &Path, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut
                     });
                 }
             }
-            Some(n) if !is_dir && readable && query.name.filters(&name, false) => {
-                match scan(&entry.path(), n, cancel) {
+            Some(_) if !is_dir && item.offline && query.name.filters(&item.name, false) => {
+                sum.skipped += 1; // reading would download it
+            }
+            Some(n) if !is_dir && readable && query.name.filters(&item.name, false) => {
+                match scan(&item.path, n, cancel) {
                     Scan::Hit(line, snippet) => {
                         hit = Some(Hit {
                             rel: rel_path.clone(),
@@ -221,8 +317,8 @@ pub fn run(root: &Path, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut
             sum.found += 1;
             sink(h);
         }
-        if descend {
-            stack.extend(open(rel_path, &mut sum));
+        if descend && let Some(list) = list_dir(&item.path, query.show_hidden, &mut sum) {
+            stack.push((rel_path, list.into_iter()));
         }
     }
     sum
@@ -267,7 +363,7 @@ mod tests {
             "첫 줄\n  찾을 글자 있음  \n",
         )
         .unwrap();
-        fs::write(r.join("it's \"q\".txt"), "needle\n").unwrap();
+        fs::write(r.join("it's q.txt"), "needle\n").unwrap();
         t
     }
 
@@ -290,8 +386,8 @@ mod tests {
         let t = tree();
         let (hits, _) = search(t.path(), &q("내 파일", None));
         assert_eq!(rels(&hits), ["한글 폴더/내 파일.txt"]);
-        let (hits, _) = search(t.path(), &q("it's \"q\"*", None));
-        assert_eq!(rels(&hits), ["it's \"q\".txt"]);
+        let (hits, _) = search(t.path(), &q("it's q*", None));
+        assert_eq!(rels(&hits), ["it's q.txt"]);
     }
 
     #[test]
@@ -305,7 +401,7 @@ mod tests {
     fn content_search_reports_first_line_case_blind_with_trimmed_snippet() {
         let t = tree();
         let (hits, _) = search(t.path(), &q("*", Some("NEEDLE")));
-        assert_eq!(rels(&hits), ["it's \"q\".txt", "src/b.rs"]);
+        assert_eq!(rels(&hits), ["it's q.txt", "src/b.rs"]);
         assert_eq!(hits[1].line, Some((2, "// Needle here".to_string())));
         assert_eq!(hits[0].line, Some((1, "needle".to_string())));
         let (hits, _) = search(t.path(), &q("*", Some("찾을 글자")));
@@ -426,6 +522,99 @@ mod tests {
         let mut n = 0;
         let s = run(t.path(), &q("*", None), &cancel, &mut |_| n += 1);
         assert_eq!((n, s.cancelled), (0, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_never_opened() {
+        let t = tempfile::tempdir().unwrap();
+        let fifo = t.path().join("pipe.txt");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        fs::write(t.path().join("z.txt"), "needle").unwrap();
+        let root = t.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(search(&root, &q("*", Some("needle"))));
+        });
+        let (hits, s) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the search must not block on a FIFO");
+        assert_eq!(rels(&hits), ["z.txt"]);
+        assert_eq!(s.skipped, 0);
+        // by name the FIFO is still listed
+        let (hits, _) = search(t.path(), &q("pipe*", None));
+        assert_eq!(rels(&hits), ["pipe.txt"]);
+    }
+
+    #[test]
+    fn deep_trees_do_not_hold_a_directory_handle_per_level() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = t.path().to_path_buf();
+        let mut made = 0;
+        for _ in 0..400 {
+            p.push("d");
+            if fs::create_dir(&p).is_err() {
+                break;
+            }
+            made += 1;
+        }
+        assert!(made > 300, "only {made} levels could be made");
+        fs::write(p.join("deep.txt"), "needle").unwrap();
+        // more levels than the default open-file limit of some systems
+        let (hits, s) = search(t.path(), &q("*.txt", Some("needle")));
+        assert_eq!(hits.len(), 1, "skipped {}", s.skipped);
+        assert_eq!(s.skipped, 0);
+    }
+
+    #[test]
+    fn offline_attribute_bits() {
+        assert!(is_offline(0x400000), "recall on data access");
+        assert!(is_offline(0x40000), "recall on open");
+        assert!(is_offline(0x1000), "offline");
+        assert!(is_offline(0x20 | 0x1000));
+        assert!(!is_offline(0x20), "archive");
+        assert!(!is_offline(0));
+    }
+
+    #[test]
+    fn other_filesystems_are_listed_but_not_entered() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("mnt")).unwrap();
+        fs::create_dir(t.path().join("home")).unwrap();
+        fs::write(t.path().join("mnt/in.txt"), "needle").unwrap();
+        fs::write(t.path().join("home/in.txt"), "needle").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut hits = Vec::new();
+        let dev = |p: &Path| Some(if p.ends_with("mnt") { 2 } else { 1 });
+        let s = run_with(
+            t.path(),
+            &q("*", None),
+            &cancel,
+            &mut |h| hits.push(h),
+            &dev,
+        );
+        assert_eq!(
+            rels(&hits),
+            ["home", "home/in.txt", "mnt"],
+            "mnt shows but is not searched"
+        );
+        assert_eq!(s.skipped, 0);
+    }
+
+    #[test]
+    fn snippets_turn_tabs_to_spaces_and_center_on_the_match() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a.txt"), "\tindented\tneedle\n").unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        assert_eq!(hits[0].line.as_ref().unwrap().1, "indented needle");
+        let line = format!("{}needle{}", "x".repeat(1000), "y".repeat(1000));
+        fs::write(t.path().join("a.txt"), line).unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        let snip = &hits[0].line.as_ref().unwrap().1;
+        assert!(snip.contains("needle"), "{snip}");
+        assert!(snip.starts_with('…'), "cut at the front: {snip}");
+        assert!(snip.chars().count() <= SNIPPET + 1);
     }
 
     #[test]
