@@ -291,7 +291,7 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
     report
 }
 
-fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
+fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>) -> OpReport {
     let cancelled = |w: &Worker| w.cancel.load(Ordering::Relaxed);
     let stopped = |changed| OpReport {
         outcome: OpOutcome::Cancelled,
@@ -327,28 +327,40 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
             live.push(keep);
         }
     }
-    let all: Vec<PathBuf> = live.iter().flat_map(|b| b.sources.clone()).collect();
+    // measured source by source: one that cannot be (unreadable, gone) is
+    // left out and reported, the rest go on
     let cancel = Arc::clone(&w.cancel);
     let stop = move || cancel.load(Ordering::Relaxed);
-    let totals = match fs_ops::measure_cancellable(&all, &stop) {
-        Ok(Some(t)) => t,
-        Ok(None) => return stopped(changed),
-        Err(e) => {
-            let mut r = OpReport::failed(e.to_string());
-            r.changed = changed;
-            return r;
+    let mut totals = fs_ops::Totals { files: 0, bytes: 0 };
+    let mut unmeasured: Vec<String> = Vec::new();
+    for b in &mut live {
+        let mut keep: Vec<(PathBuf, Option<Check>)> = Vec::new();
+        for (k, src) in b.sources.iter().enumerate() {
+            match fs_ops::measure_cancellable(std::slice::from_ref(src), &stop) {
+                Ok(Some(t)) => {
+                    totals.files += t.files;
+                    totals.bytes += t.bytes;
+                    keep.push((src.clone(), b.checks.get(k).cloned()));
+                }
+                Ok(None) => return stopped(changed),
+                Err(e) => unmeasured.push(format!("{}: {e}", src.display())),
+            }
         }
-    };
+        b.sources = keep.iter().map(|(p, _)| p.clone()).collect();
+        b.checks = keep.into_iter().filter_map(|(_, c)| c).collect();
+    }
     let _ = w.events.send(JobEvent::Started { totals });
     let mut total = OpReport {
         outcome: OpOutcome::Done,
         changed,
+        skipped: unmeasured.len(),
+        warnings: unmeasured,
         ..OpReport::failed("")
     };
     // a batch that fails does not stop the others; the first failure is
     // reported at the end, a cancel stops everything
     let mut failures: Vec<String> = Vec::new();
-    for b in &live {
+    'batches: for b in &live {
         // checked here (not on the UI thread): a path may sit on a slow mount
         if !b.dest_dir.is_dir() {
             failures.push(crate::tr!(
@@ -358,22 +370,39 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
             ));
             continue;
         }
-        let r = fs_ops::copy_items(&b.sources, &b.dest_dir, w);
-        total.moved.extend(r.moved);
-        total.overwritten += r.overwritten;
-        total.skipped += r.skipped;
-        total.copied += r.copied;
-        total.partial += r.partial;
-        total.removed_dirs.extend(r.removed_dirs);
-        total.warnings.extend(r.warnings);
-        total.done_sources.extend(r.done_sources);
-        match r.outcome {
-            OpOutcome::Done => {}
-            OpOutcome::Cancelled => {
-                total.outcome = OpOutcome::Cancelled;
-                break;
+        for (k, src) in b.sources.iter().enumerate() {
+            if let Some(hook) = before {
+                hook(src);
             }
-            OpOutcome::Failed(msg) => failures.push(msg),
+            if cancelled(w) {
+                total.outcome = OpOutcome::Cancelled;
+                break 'batches;
+            }
+            // again right before this copy: "overwrite all" must not carry
+            // over to what changed meanwhile
+            if let Some(check) = b.checks.get(k)
+                && !check.holds(src)
+            {
+                total.changed += 1;
+                continue;
+            }
+            let r = fs_ops::copy_items(std::slice::from_ref(src), &b.dest_dir, w);
+            total.moved.extend(r.moved);
+            total.overwritten += r.overwritten;
+            total.skipped += r.skipped;
+            total.copied += r.copied;
+            total.partial += r.partial;
+            total.removed_dirs.extend(r.removed_dirs);
+            total.warnings.extend(r.warnings);
+            total.done_sources.extend(r.done_sources);
+            match r.outcome {
+                OpOutcome::Done => {}
+                OpOutcome::Cancelled => {
+                    total.outcome = OpOutcome::Cancelled;
+                    break 'batches;
+                }
+                OpOutcome::Failed(msg) => failures.push(msg),
+            }
         }
     }
     if total.outcome == OpOutcome::Done && !failures.is_empty() {
@@ -415,7 +444,13 @@ impl JobHandle {
     /// Copy every batch into its own folder as one job. Stops at the first
     /// batch that fails or is cancelled; the report adds up what was done.
     pub fn spawn_batches(batches: Vec<CopyBatch>) -> JobHandle {
-        Self::spawn_worker(false, None, move |w| run_batches(&batches, w))
+        Self::spawn_worker(false, None, move |w| run_batches(&batches, w, None))
+    }
+
+    /// [`spawn_batches`](Self::spawn_batches) with a hook called with each
+    /// source just before it is checked (for deterministic tests).
+    pub fn spawn_batches_hooked(batches: Vec<CopyBatch>, hook: ChunkHook) -> JobHandle {
+        Self::spawn_worker(false, None, move |w| run_batches(&batches, w, Some(&hook)))
     }
 
     /// Copy / move with a remote side ([`transfer::run`]); progress is per item.
@@ -868,6 +903,93 @@ mod tests {
         assert_eq!(outcome(&ev), JobOutcome::Done);
         assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "new");
         assert_eq!(fs::read_to_string(d2.join("y")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_destination_that_changed_after_the_start_is_skipped_even_after_overwrite_all() {
+        let (t, s, d) = dirs();
+        let d2 = t.path().join("d2");
+        fs::create_dir(&d2).unwrap();
+        fs::write(s.join("x"), "new x").unwrap();
+        fs::write(d.join("x"), "old x").unwrap();
+        fs::write(s.join("y"), "new y").unwrap();
+        fs::write(s.join("z"), "new z").unwrap();
+        fs::write(d2.join("z"), "old z").unwrap();
+        let batches = vec![
+            checked(&[s.join("x")], &d),
+            checked(&[s.join("y"), s.join("z")], &d2),
+        ];
+        // while the job waits on the first answer, the others change
+        let (d2c, hook_s) = (d2.clone(), s.clone());
+        let hook: ChunkHook = Arc::new(move |src: &Path| {
+            if src == hook_s.join("y") {
+                fs::write(d2c.join("y"), "someone's").unwrap(); // appeared
+            }
+            if src == hook_s.join("z") {
+                fs::write(d2c.join("z"), "someone's newer").unwrap(); // changed
+            }
+        });
+        let h = JobHandle::spawn_batches_hooked(batches, hook);
+        let mut ev = Vec::new();
+        let start = Instant::now();
+        while !finished(&ev) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{ev:?}");
+            for e in h.try_events() {
+                if matches!(e, JobEvent::Conflict { .. }) {
+                    h.answer(ConflictAnswer::OverwriteAll);
+                }
+                ev.push(e);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let r = report(&ev);
+        assert_eq!(r.outcome, JobOutcome::Done);
+        assert_eq!(r.changed, 2);
+        assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "new x");
+        assert_eq!(fs::read_to_string(d2.join("y")).unwrap(), "someone's");
+        assert_eq!(fs::read_to_string(d2.join("z")).unwrap(), "someone's newer");
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_measured_is_skipped_and_the_rest_go_on() {
+        let (_t, s, d) = dirs();
+        fs::write(s.join("good"), "g").unwrap();
+        let ev = run_batches_answering(
+            vec![batch(&[s.join("vanished"), s.join("good")], &d)],
+            ConflictAnswer::Skip,
+        );
+        let r = report(&ev);
+        assert_eq!(fs::read_to_string(d.join("good")).unwrap(), "g");
+        assert_eq!(r.outcome, JobOutcome::Done);
+        assert_eq!(r.skipped, 1);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("vanished")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_among_the_sources_does_not_abort_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_t, s, d) = dirs();
+        fs::create_dir(s.join("locked")).unwrap();
+        fs::write(s.join("locked/f"), "x").unwrap();
+        fs::write(s.join("good"), "g").unwrap();
+        fs::set_permissions(s.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let ev = run_batches_answering(
+            vec![batch(&[s.join("locked"), s.join("good")], &d)],
+            ConflictAnswer::Skip,
+        );
+        fs::set_permissions(s.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read_to_string(d.join("good")).unwrap(), "g");
+        assert_eq!(outcome(&ev), JobOutcome::Done);
+        assert!(report(&ev).skipped >= 1);
     }
 
     #[test]

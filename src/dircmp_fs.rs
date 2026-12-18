@@ -251,9 +251,16 @@ pub fn run_with(
     progress: &Progress,
     device: DeviceFn,
 ) -> Option<Outcome> {
-    // resolved here, on the worker: it may touch a slow mount
-    let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if dircmp::overlap(&resolved(left), &resolved(right)) {
+    // resolved here, on the worker (it may touch a slow mount); a root that
+    // cannot be resolved is refused rather than compared by its raw spelling
+    let mut resolved = Vec::new();
+    for p in [left, right] {
+        match std::fs::canonicalize(p) {
+            Ok(r) => resolved.push(r),
+            Err(e) => return Some(Outcome::failed(format!("{}: {e}", p.display()))),
+        }
+    }
+    if dircmp::overlap(&resolved[0], &resolved[1]) {
         return Some(Outcome::failed(
             crate::i18n::t(
                 "같은 폴더이거나 한쪽이 다른 쪽 안에 있어 비교할 수 없음",
@@ -775,5 +782,17 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, text).unwrap();
         set_mtime(&p, secs);
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_resolved_is_refused_naming_it() {
+        let t = tempfile::tempdir().unwrap();
+        let gone = t.path().join("no such 한글 root");
+        for (l, r) in [(gone.as_path(), t.path()), (t.path(), gone.as_path())] {
+            let out = go(l, r, Options::default());
+            let msg = out.error.expect("refused");
+            assert!(msg.contains("no such 한글 root"), "{msg}");
+            assert!(out.rows.is_empty());
+        }
     }
 }

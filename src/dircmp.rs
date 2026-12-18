@@ -305,80 +305,150 @@ fn last_name(e: &Entry) -> &OsStr {
     e.rel.file_name().unwrap_or_default()
 }
 
-/// Key both listings. Entries pair by the folded path; where one side has
-/// several names that fold alike, spelled-alike names pair first, and what is
-/// left pairs only when it is one against one. Anything else gets a key of its
-/// own (nothing is lost), flagged ambiguous when the other side has a
-/// candidate it cannot be told from.
+/// `token` below the parent's key.
+fn below(parent: &str, token: &str) -> String {
+    if parent.is_empty() {
+        token.to_string()
+    } else {
+        format!("{parent}{SEP}{token}")
+    }
+}
+
+/// What the entries of one level share: the parent's key and the folded name.
+type GroupKey = (String, String);
+/// The entries of a group on each side, and whether the parent is ambiguous.
+type Group = (Vec<usize>, Vec<usize>, bool);
+
+/// Key both listings, one folder level at a time, so that an entry is only
+/// ever paired inside the folder its parent was paired with. Within a folder
+/// the folded name pairs one against one. Where one side has several names
+/// that fold alike, spelled-alike names pair first; any other name that
+/// shares its folded name with something on the other side, or with another
+/// name on its own side, is flagged ambiguous (it could land on, or be taken
+/// for, the other); a name alone stays an ordinary one-sided entry. Keys
+/// grow from the parent's key, so what is below an unpaired or ambiguous
+/// folder is below that folder's own key.
 fn pair_keys<'a>(
     left: &'a [Entry],
     right: &'a [Entry],
     rule: NameRule,
 ) -> (Vec<Keyed<'a>>, Vec<Keyed<'a>>) {
-    let fl: Vec<String> = left.iter().map(|e| rule.key(&e.rel)).collect();
-    let fr: Vec<String> = right.iter().map(|e| rule.key(&e.rel)).collect();
-    fn group(f: &[String]) -> HashMap<&str, Vec<usize>> {
-        let mut g: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, k) in f.iter().enumerate() {
-            g.entry(k.as_str()).or_default().push(i);
-        }
-        g
+    type Slot = Option<(String, bool)>;
+    let by_rel = |list: &'a [Entry]| -> HashMap<&'a Path, usize> {
+        list.iter()
+            .enumerate()
+            .map(|(i, e)| (e.rel.as_path(), i))
+            .collect()
+    };
+    let (ml, mr) = (by_rel(left), by_rel(right));
+    let mut kl: Vec<Slot> = vec![None; left.len()];
+    let mut kr: Vec<Slot> = vec![None; right.len()];
+    // by depth: parents are keyed before their children
+    let mut levels: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (i, e) in left.iter().enumerate() {
+        levels
+            .entry(e.rel.components().count())
+            .or_default()
+            .0
+            .push(i);
     }
-    let (gl, gr) = (group(&fl), group(&fr));
-    // (key, ambiguous) for each entry
-    let mut kl: Vec<Option<(String, bool)>> = vec![None; left.len()];
-    let mut kr: Vec<Option<(String, bool)>> = vec![None; right.len()];
-    let folded: BTreeSet<&str> = gl.keys().chain(gr.keys()).copied().collect();
-    let none: Vec<usize> = Vec::new();
-    for fk in folded {
-        let ls = gl.get(fk).unwrap_or(&none);
-        let rs = gr.get(fk).unwrap_or(&none);
-        if ls.len() <= 1 && rs.len() <= 1 {
-            for &i in ls {
-                kl[i] = Some((fk.to_string(), false));
-            }
-            for &j in rs {
-                kr[j] = Some((fk.to_string(), false));
-            }
-            continue;
-        }
-        let mut free_r: Vec<usize> = rs.clone();
-        let mut left_over: Vec<usize> = Vec::new();
-        let mut pairs = 0;
-        for &i in ls {
-            let at = free_r
-                .iter()
-                .position(|&j| last_name(&right[j]) == last_name(&left[i]));
-            match at {
-                Some(p) => {
-                    let j = free_r.remove(p);
-                    let key = if pairs == 0 {
-                        fk.to_string()
-                    } else {
-                        format!("{fk}\u{1}p{pairs}")
-                    };
-                    pairs += 1;
-                    kl[i] = Some((key.clone(), false));
-                    kr[j] = Some((key, false));
+    for (i, e) in right.iter().enumerate() {
+        levels
+            .entry(e.rel.components().count())
+            .or_default()
+            .1
+            .push(i);
+    }
+    for (_, (li, ri)) in levels {
+        let parent_of = |list: &[Entry], map: &HashMap<&Path, usize>, keys: &[Slot], i: usize| {
+            match list[i].rel.parent() {
+                Some(p) if !p.as_os_str().is_empty() => {
+                    match map.get(p).and_then(|&j| keys[j].as_ref()) {
+                        Some((k, a)) => (k.clone(), *a),
+                        // a parent that is not listed: its folded path
+                        None => (format!("{}\u{3}", rule.key(p)), false),
+                    }
                 }
-                None => left_over.push(i),
+                _ => (String::new(), false),
+            }
+        };
+        let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
+        for &i in &li {
+            let (pk, pa) = parent_of(left, &ml, &kl, i);
+            let g = groups
+                .entry((pk, rule.part(last_name(&left[i]))))
+                .or_default();
+            g.0.push(i);
+            g.2 |= pa;
+        }
+        for &j in &ri {
+            let (pk, pa) = parent_of(right, &mr, &kr, j);
+            let g = groups
+                .entry((pk, rule.part(last_name(&right[j]))))
+                .or_default();
+            g.1.push(j);
+            g.2 |= pa;
+        }
+        for ((pk, fk), (mut ls, mut rs, pa)) in groups {
+            // spelled names in a fixed order: the result does not depend on
+            // the order the folders were listed in
+            ls.sort_by(|&a, &b| last_name(&left[a]).cmp(last_name(&left[b])));
+            rs.sort_by(|&a, &b| last_name(&right[a]).cmp(last_name(&right[b])));
+            if ls.len() <= 1 && rs.len() <= 1 {
+                let key = below(&pk, &fk);
+                for &i in &ls {
+                    kl[i] = Some((key.clone(), pa));
+                }
+                for &j in &rs {
+                    kr[j] = Some((key.clone(), pa));
+                }
+                continue;
+            }
+            let mut free_r = rs.clone();
+            let mut left_over: Vec<usize> = Vec::new();
+            let mut pairs = 0;
+            for &i in &ls {
+                let at = free_r
+                    .iter()
+                    .position(|&j| last_name(&right[j]) == last_name(&left[i]));
+                match at {
+                    Some(p) => {
+                        let j = free_r.remove(p);
+                        let token = if pairs == 0 {
+                            fk.clone()
+                        } else {
+                            format!("{fk}\u{1}p{pairs}")
+                        };
+                        pairs += 1;
+                        let key = below(&pk, &token);
+                        kl[i] = Some((key.clone(), pa));
+                        kr[j] = Some((key, pa));
+                    }
+                    None => left_over.push(i),
+                }
+            }
+            if left_over.len() == 1 && free_r.len() == 1 {
+                let key = below(&pk, &format!("{fk}\u{1}p{pairs}"));
+                kl[left_over[0]] = Some((key.clone(), pa));
+                kr[free_r[0]] = Some((key, pa));
+                continue;
+            }
+            let ambiguous = pa
+                || left_over.len() > 1
+                || free_r.len() > 1
+                || (!left_over.is_empty() && !rs.is_empty())
+                || (!free_r.is_empty() && !ls.is_empty());
+            for &i in &left_over {
+                let token = format!("{fk}\u{1}L{:?}", last_name(&left[i]));
+                kl[i] = Some((below(&pk, &token), ambiguous));
+            }
+            for &j in &free_r {
+                let token = format!("{fk}\u{1}R{:?}", last_name(&right[j]));
+                kr[j] = Some((below(&pk, &token), ambiguous));
             }
         }
-        if left_over.len() == 1 && free_r.len() == 1 {
-            let key = format!("{fk}\u{1}p{pairs}");
-            kl[left_over[0]] = Some((key.clone(), false));
-            kr[free_r[0]] = Some((key, false));
-            continue;
-        }
-        let ambiguous = !left_over.is_empty() && !free_r.is_empty();
-        for &i in &left_over {
-            kl[i] = Some((format!("{fk}\u{1}L{i}"), ambiguous));
-        }
-        for &j in &free_r {
-            kr[j] = Some((format!("{fk}\u{1}R{j}"), ambiguous));
-        }
     }
-    let build = |list: &'a [Entry], keys: Vec<Option<(String, bool)>>| -> Vec<Keyed<'a>> {
+    let build = |list: &'a [Entry], keys: Vec<Slot>| -> Vec<Keyed<'a>> {
         list.iter()
             .zip(keys)
             .map(|(e, k)| {
@@ -388,6 +458,19 @@ fn pair_keys<'a>(
             .collect()
     };
     (build(left, kl), build(right, kr))
+}
+
+/// The key a blocked folder has: its own entry's, or (a hidden folder has
+/// none) its parent's key and its folded name.
+fn blocked_key(list: &[Keyed], rule: NameRule, rel: &Path) -> Option<String> {
+    if let Some(k) = list.iter().find(|k| k.e.rel == rel) {
+        return Some(k.key.clone());
+    }
+    let parent = match rel.parent() {
+        Some(p) if !p.as_os_str().is_empty() => list.iter().find(|k| k.e.rel == p)?.key.clone(),
+        _ => String::new(),
+    };
+    Some(below(&parent, &rule.part(rel.file_name()?)))
 }
 
 /// One side after the folders shown as one row are folded down.
@@ -491,12 +574,12 @@ pub fn compare_with(
     let (lk, rk) = pair_keys(left, right, opts.rule);
     let (lkinds, rkinds) = (kinds_of(&lk), kinds_of(&rk));
     // folders one side could not show while the other has them
-    let blocked_keys = |list: &[Blocked]| -> HashMap<String, Why> {
+    let blocked_keys = |list: &[Blocked], keyed: &[Keyed]| -> HashMap<String, Why> {
         list.iter()
-            .map(|b| (opts.rule.key(&b.rel), b.why))
+            .filter_map(|b| Some((blocked_key(keyed, opts.rule, &b.rel)?, b.why)))
             .collect()
     };
-    let (bl, br) = (blocked_keys(blocked.0), blocked_keys(blocked.1));
+    let (bl, br) = (blocked_keys(blocked.0, &lk), blocked_keys(blocked.1, &rk));
     let mut unknown: HashSet<String> = HashSet::new();
     let mut why: HashMap<String, Why> = HashMap::new();
     for (k, w) in &bl {
@@ -1394,7 +1477,8 @@ mod tests {
         let rows = compare(&l, &r, &opts(blind), &mut |_, _| None);
         let by: Vec<(String, State)> = states(&rows);
         assert!(by.contains(&("A.txt".into(), State::Same)), "{by:?}");
-        assert!(by.contains(&("a.txt".into(), State::OnlyLeft)), "{by:?}");
+        // a.txt would land on the name A.txt has on the right: not planned
+        assert!(by.contains(&("a.txt".into(), State::Ambiguous)), "{by:?}");
         assert_eq!(rows.len(), 2);
         // the same either way round
         let rows = compare(&r, &l, &opts(blind), &mut |_, _| None);
@@ -1482,5 +1566,124 @@ mod tests {
         assert_eq!(batches[0].src_parent, Path::new("dir00000"));
         assert_eq!(batches[49_999].src_parent, Path::new("dir49999"));
         assert!(took < Duration::from_secs(20), "took {took:?}");
+    }
+
+    // ---- pairing under folders that fold together ----
+
+    fn fold() -> Opts {
+        opts(NameRule {
+            fold_case: true,
+            nfc: false,
+        })
+    }
+
+    /// Left A/x is newer; the right has both `a/x` and `A/x`, listed in either
+    /// order. Only the exact pair A/x may be copied to.
+    #[test]
+    fn a_folder_that_folds_with_another_never_takes_its_children_in_either_listing_order() {
+        let left = [dir("A"), file("A/x", 1, 1000)];
+        let r1 = [dir("a"), file("a/x", 1, 10), dir("A"), file("A/x", 1, 10)];
+        let r2 = [dir("A"), file("A/x", 1, 10), dir("a"), file("a/x", 1, 10)];
+        let mut shapes = Vec::new();
+        for right in [&r1[..], &r2[..]] {
+            let rows = compare(&left, right, &fold(), &mut |_, _| None);
+            let b = plan_copies(&rows);
+            assert_eq!(b.len(), 1, "{b:?}");
+            assert_eq!(b[0].dest_parent, Path::new("A"));
+            assert_eq!(b[0].names, [OsString::from("x")]);
+            let dst = b[0].seen[0].1.as_ref().unwrap();
+            assert_eq!(dst.rel, Path::new("A/x"), "the exact partner");
+            // nothing may touch a/x
+            for r in &rows {
+                if r.plan != Plan::Skip {
+                    assert_ne!(
+                        r.right.as_ref().map(|e| e.rel.as_path()),
+                        Some(Path::new("a/x"))
+                    );
+                }
+            }
+            shapes.push(
+                rows.iter()
+                    .map(|r| (r.rel().to_path_buf(), r.state, r.plan))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(shapes[0], shapes[1], "the listing order changes nothing");
+        // the stray a (and what is in it) is one Ambiguous row
+        assert!(
+            shapes[0]
+                .iter()
+                .any(|(p, s, _)| p == Path::new("a") && *s == State::Ambiguous)
+        );
+        assert!(shapes[0].iter().all(|(p, _, _)| p != Path::new("a/x")));
+    }
+
+    #[test]
+    fn children_pair_inside_the_paired_folder_even_when_the_spelling_differs() {
+        let l = [
+            dir("Docs"),
+            file("Docs/New.txt", 1, 500),
+            file("Docs/b", 1, 0),
+        ];
+        let r = [
+            dir("docs"),
+            file("docs/new.TXT", 1, 0),
+            file("docs/b", 1, 0),
+        ];
+        let rows = compare(&l, &r, &fold(), &mut |_, _| None);
+        let by: Vec<_> = states(&rows);
+        assert_eq!(
+            by,
+            [
+                ("Docs/b".into(), State::Same),
+                ("Docs/New.txt".into(), State::LeftNewer),
+            ]
+        );
+        let b = plan_copies(&rows);
+        assert_eq!(b[0].dest_parent, Path::new("docs"));
+    }
+
+    #[test]
+    fn two_one_sided_names_that_would_land_on_one_name_are_ambiguous() {
+        let l = [file("X", 1, 0), file("x", 2, 0)];
+        let rows = compare(&l, &[], &fold(), &mut |_, _| None);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.state == State::Ambiguous && r.plan == Plan::Skip)
+        );
+        assert!(plan_copies(&rows).is_empty());
+        // one name alone is an ordinary one-sided file
+        let rows = compare(&l[..1], &[], &fold(), &mut |_, _| None);
+        assert_eq!(rows[0].state, State::OnlyLeft);
+    }
+
+    #[test]
+    fn a_blocked_folder_is_found_by_its_paired_key_below_folding_parents() {
+        let l = [dir("Data"), dir("Data/Sub"), file("Data/Sub/n", 1, 900)];
+        let r = [dir("data"), dir("data/sub"), file("data/sub/n", 1, 0)];
+        let rows = compare_with(
+            &l,
+            &r,
+            (&[], &[blocked("data/sub", Why::Unreadable)]),
+            &fold(),
+            &mut |_, _| None,
+            &mut |_| {},
+        );
+        assert_eq!(states(&rows), [("Data/Sub".into(), State::Unknown)]);
+        // a hidden folder that has no entry on its side is found the same way
+        let rows = compare_with(
+            &[dir("Data")],
+            &r,
+            (&[blocked("Data/Sub", Why::Hidden)], &[]),
+            &fold(),
+            &mut |_, _| None,
+            &mut |_| {},
+        );
+        assert!(
+            rows.iter().any(|r| r.state == State::Unknown),
+            "{:?}",
+            states(&rows)
+        );
     }
 }
