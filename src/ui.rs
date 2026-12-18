@@ -263,6 +263,9 @@ fn title_for(panel: &Panel, width: usize) -> String {
             t
         }
     };
+    if panel.sort != crate::panel::Sort::default() {
+        s.push_str(&format!(" [{}]", panel.sort.label()));
+    }
     if panel.loading.is_some() {
         s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
     }
@@ -1551,6 +1554,7 @@ mod tests {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            sort: Default::default(),
         }
     }
 
