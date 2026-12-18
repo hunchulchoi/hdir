@@ -1557,15 +1557,21 @@ impl App {
                 .iter()
                 .filter(|e| e.kind != EntryKind::Parent && active.selected.contains(&e.os_name))
                 .collect();
-            if picked.len() == 2 {
-                if !picked.iter().all(|e| regular(e)) {
-                    return Err(not_file());
-                }
-                return Ok((
-                    active.cwd.join(&picked[0].os_name),
-                    active.cwd.join(&picked[1].os_name),
-                ));
+            if picked.len() != 2 {
+                // the selection names files that are no longer listed
+                return Err(crate::i18n::t(
+                    "선택한 항목이 목록에 없음. 목록을 다시 읽으세요",
+                    "A selected item is no longer listed; reload the panel",
+                )
+                .to_string());
             }
+            if !picked.iter().all(|e| regular(e)) {
+                return Err(not_file());
+            }
+            return Ok((
+                active.cwd.join(&picked[0].os_name),
+                active.cwd.join(&picked[1].os_name),
+            ));
         }
         let other_idx = 1 - self.active;
         let other = &self.panels[other_idx];
@@ -1596,15 +1602,14 @@ impl App {
         let Some(action) = self.settings.keymap.lookup(Context::Compare, &key) else {
             return;
         };
-        let page = self.page_height.max(1) as isize;
         let Some(view) = self.compare.as_mut() else {
             return;
         };
         match action {
             Action::CursorUp => view.scroll_by(-1),
             Action::CursorDown => view.scroll_by(1),
-            Action::PageUp => view.scroll_by(-page),
-            Action::PageDown => view.scroll_by(page),
+            Action::PageUp => view.scroll_by(-view.page()),
+            Action::PageDown => view.scroll_by(view.page()),
             Action::Home => view.home(),
             Action::End => view.end(),
             Action::NextHunk => {
@@ -8045,6 +8050,55 @@ mod tests {
         }
 
         #[test]
+        fn a_stale_selection_is_a_message_not_a_silent_fallback() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_l, _r, mut app) = cmp_app();
+            pick_pair(&mut app);
+            select(&mut app, &["a b.txt"]);
+            app.panels[0].selected.insert("gone.txt".into());
+            ctrl_k(&mut app);
+            assert!(app.compare.is_none());
+            assert!(
+                app.status
+                    .as_deref()
+                    .is_some_and(|m| m.contains("no longer listed")),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn closing_stops_the_worker_and_a_new_compare_stops_the_old_one() {
+            let (_l, _r, mut app) = cmp_app();
+            pick_pair(&mut app);
+            ctrl_k(&mut app);
+            let first = app.compare.as_ref().unwrap().cancel_flag();
+            press(&mut app, KeyCode::Esc);
+            assert!(first.load(std::sync::atomic::Ordering::Relaxed));
+            ctrl_k(&mut app);
+            let second = app.compare.as_ref().unwrap().cancel_flag();
+            assert!(!second.load(std::sync::atomic::Ordering::Relaxed));
+            app.compare = None;
+            assert!(second.load(std::sync::atomic::Ordering::Relaxed));
+        }
+
+        #[test]
+        fn page_keys_move_by_the_drawn_body_height() {
+            let (l, r, mut app) = cmp_app();
+            let old: String = (1..=60).map(|i| format!("l{i}\n")).collect();
+            fs::write(l.path().join("a b.txt"), &old).unwrap();
+            fs::write(r.path().join("other.txt"), old.replace("l30\n", "X\n")).unwrap();
+            pick_pair(&mut app);
+            ctrl_k(&mut app);
+            settle(&mut app);
+            let _ = draw_text(&mut app, 100, 12); // 9 body rows
+            press(&mut app, KeyCode::PageDown);
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 8);
+            press(&mut app, KeyCode::PageUp);
+            assert_eq!(app.compare.as_ref().unwrap().scroll, 0);
+        }
+
+        #[test]
         fn esc_and_q_close_it_even_while_the_diff_runs() {
             let (_l, _r, mut app) = cmp_app();
             pick_pair(&mut app);
@@ -8107,12 +8161,12 @@ mod tests {
             ctrl_k(&mut app);
             settle(&mut app);
             let text = draw_text(&mut app, 100, 12);
-            assert!(text.contains("1 diffs"), "{text}");
+            assert!(text.contains("1 difference"), "{text}");
             assert!(
                 text.contains("a b.txt") && text.contains("other.txt"),
                 "{text}"
             );
-            assert!(text.contains("two") && text.contains("│1 one"), "{text}");
+            assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
             assert_eq!(menu_items(&app).len(), MENU_COMPARE + 1);

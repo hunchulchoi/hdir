@@ -1,9 +1,15 @@
-//! The full-screen file compare (Ctrl+K): the diff runs on a worker thread
-//! ([`crate::diff`]); this holds the result, the scroll position and the
-//! drawing. Wide windows show the two files side by side, narrow ones one
-//! column with `-` / `+` prefixes.
+//! The full-screen file compare (Ctrl+K): the diff and both screen layouts
+//! are built on a worker thread ([`compute`]); this holds the result, the
+//! scroll position and the drawing. Wide windows show the two files side by
+//! side, narrow ones one column with `-` / `+` prefixes.
+//!
+//! The UI thread only swaps the finished result in and indexes into it:
+//! switching layout or hiding equal lines picks another precomputed
+//! [`Layout`] and finds the top row by binary search.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use unicode_width::UnicodeWidthChar;
@@ -15,6 +21,9 @@ pub const NARROW: usize = 60;
 /// Lines of context kept around a changed block when equal lines are hidden.
 pub const CONTEXT: usize = 3;
 const TAB: usize = 4;
+/// Colours closer than this (sum of channel differences) to the background
+/// are not trusted: the row is drawn reversed instead.
+const MIN_CONTRAST: u32 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
@@ -33,13 +42,13 @@ pub enum Part {
     /// Unified only: the right half, drawn as `+`.
     Right,
     /// This many equal rows are hidden.
-    Gap(usize),
+    Gap(u32),
 }
 
 /// One screen line: a diff row (or part of one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Disp {
-    pub row: usize,
+    pub row: u32,
     pub part: Part,
 }
 
@@ -57,7 +66,7 @@ pub fn build_disps(diff: &LineDiff, unified: bool, hide_equal: bool) -> Vec<Disp
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         if !keep[i] {
@@ -66,35 +75,21 @@ pub fn build_disps(diff: &LineDiff, unified: bool, hide_equal: bool) -> Vec<Disp
                 i += 1;
             }
             out.push(Disp {
-                row: start,
-                part: Part::Gap(i - start),
+                row: start as u32,
+                part: Part::Gap((i - start) as u32),
             });
             continue;
         }
-        let row = i;
+        let row = i as u32;
+        let mut push = |part| out.push(Disp { row, part });
         match (unified, diff.rows[i].kind) {
             (true, Kind::Replace) => {
-                out.push(Disp {
-                    row,
-                    part: Part::Left,
-                });
-                out.push(Disp {
-                    row,
-                    part: Part::Right,
-                });
+                push(Part::Left);
+                push(Part::Right);
             }
-            (true, Kind::Delete) => out.push(Disp {
-                row,
-                part: Part::Left,
-            }),
-            (true, Kind::Insert) => out.push(Disp {
-                row,
-                part: Part::Right,
-            }),
-            _ => out.push(Disp {
-                row,
-                part: Part::Both,
-            }),
+            (true, Kind::Delete) => push(Part::Left),
+            (true, Kind::Insert) => push(Part::Right),
+            _ => push(Part::Both),
         }
         i += 1;
     }
@@ -102,34 +97,108 @@ pub fn build_disps(diff: &LineDiff, unified: bool, hide_equal: bool) -> Vec<Disp
 }
 
 /// Positions in `disps` where a changed block starts.
-pub fn hunk_positions(diff: &LineDiff, disps: &[Disp]) -> Vec<usize> {
+pub fn hunk_positions(diff: &LineDiff, disps: &[Disp]) -> Vec<u32> {
     let changed =
-        |d: &Disp| !matches!(d.part, Part::Gap(_)) && diff.rows[d.row].kind != Kind::Equal;
+        |d: &Disp| !matches!(d.part, Part::Gap(_)) && diff.rows[d.row as usize].kind != Kind::Equal;
     let mut out = Vec::new();
     let mut prev = false;
     for (i, d) in disps.iter().enumerate() {
         let c = changed(d);
         if c && !prev {
-            out.push(i);
+            out.push(i as u32);
         }
         prev = c;
     }
     out
 }
 
+/// The screen lines of one layout and where its changed blocks start.
+#[derive(Debug, Default)]
+pub struct Layout {
+    pub disps: Vec<Disp>,
+    pub hunk_pos: Vec<u32>,
+}
+
+impl Layout {
+    fn build(d: &LineDiff, unified: bool, hide_equal: bool) -> Layout {
+        let disps = build_disps(d, unified, hide_equal);
+        let hunk_pos = hunk_positions(d, &disps);
+        Layout { disps, hunk_pos }
+    }
+}
+
+/// All four layouts (side by side / unified, each with and without the equal
+/// lines), so the UI thread never builds one.
+#[derive(Debug, Default)]
+pub struct Layouts([Layout; 4]);
+
+impl Layouts {
+    fn build(d: &LineDiff) -> Layouts {
+        let l = |u, h| Layout::build(d, u, h);
+        Layouts([
+            l(false, false),
+            l(false, true),
+            l(true, false),
+            l(true, true),
+        ])
+    }
+
+    fn get(&self, unified: bool, hide_equal: bool) -> &Layout {
+        &self.0[usize::from(unified) * 2 + usize::from(hide_equal)]
+    }
+}
+
+/// What the worker hands over.
+#[derive(Debug)]
+pub struct Computed {
+    pub outcome: Outcome,
+    layouts: Option<Box<Layouts>>,
+}
+
+impl Computed {
+    pub fn new(outcome: Outcome) -> Computed {
+        let layouts = match &outcome {
+            Outcome::Lines(d) => Some(Box::new(Layouts::build(d))),
+            _ => None,
+        };
+        Computed { outcome, layouts }
+    }
+}
+
+/// The whole job of the worker: compare, then build the layouts.
+pub fn compute(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Result<Computed, String> {
+    let outcome = diff::compare_files(a, b, cap, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Computed {
+            outcome: Outcome::Cancelled,
+            layouts: None,
+        });
+    }
+    Ok(Computed::new(outcome))
+}
+
 pub struct CompareView {
     pub left: PathBuf,
     pub right: PathBuf,
     pub state: State,
-    rx: Receiver<Result<Outcome, String>>,
+    rx: Receiver<Result<Computed, String>>,
+    cancel: Arc<AtomicBool>,
     /// Index of the first screen line shown.
     pub scroll: usize,
     /// The changed block last jumped to (an index into the hunks).
     pub cur: Option<usize>,
     pub hide_equal: bool,
     unified: bool,
-    disps: Vec<Disp>,
-    hunk_pos: Vec<usize>,
+    layouts: Option<Box<Layouts>>,
+    /// Rows of the body at the last draw (for the page step).
+    body_h: usize,
+}
+
+impl Drop for CompareView {
+    /// Closing stops the worker; its result is never read.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl CompareView {
@@ -140,60 +209,77 @@ impl CompareView {
 
     pub fn spawn_capped(left: PathBuf, right: PathBuf, cap: u64) -> CompareView {
         let (tx, rx) = mpsc::channel();
-        let (a, b) = (left.clone(), right.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (a, b, flag) = (left.clone(), right.clone(), Arc::clone(&cancel));
         let started = std::thread::Builder::new()
             .name("hdir-compare".into())
             .spawn(move || {
                 // the view may be gone (Esc): then nobody reads the result
-                let _ = tx.send(diff::compare_files(&a, &b, cap));
+                let _ = tx.send(compute(&a, &b, cap, &flag));
             });
-        let mut v = CompareView::new(left, right, rx);
+        let mut v = CompareView::new(left, right, rx, cancel);
         if let Err(e) = started {
             v.state = State::Failed(e.to_string());
         }
         v
     }
 
-    fn new(left: PathBuf, right: PathBuf, rx: Receiver<Result<Outcome, String>>) -> CompareView {
+    fn new(
+        left: PathBuf,
+        right: PathBuf,
+        rx: Receiver<Result<Computed, String>>,
+        cancel: Arc<AtomicBool>,
+    ) -> CompareView {
         CompareView {
             left,
             right,
             state: State::Running,
             rx,
+            cancel,
             scroll: 0,
             cur: None,
             hide_equal: false,
             unified: false,
-            disps: Vec::new(),
-            hunk_pos: Vec::new(),
+            layouts: None,
+            body_h: 0,
         }
     }
 
     /// A finished view (no worker).
     pub fn with_outcome(left: PathBuf, right: PathBuf, outcome: Outcome) -> CompareView {
         let (_tx, rx) = mpsc::channel();
-        let mut v = CompareView::new(left, right, rx);
-        v.finish(Ok(outcome));
+        let mut v = CompareView::new(left, right, rx, Arc::new(AtomicBool::new(false)));
+        v.finish(Ok(Computed::new(outcome)));
         v
+    }
+
+    /// The flag the worker watches (set when the view closes).
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     pub fn running(&self) -> bool {
         self.state == State::Running
     }
 
-    fn lines(&self) -> Option<&LineDiff> {
-        match &self.state {
-            State::Done(Outcome::Lines(d)) => Some(d),
-            _ => None,
-        }
+    /// The screen lines of the current layout (none until a line diff is in).
+    pub fn layout(&self) -> Option<&Layout> {
+        self.layouts
+            .as_ref()
+            .map(|l| l.get(self.unified, self.hide_equal))
     }
 
-    fn finish(&mut self, res: Result<Outcome, String>) {
+    /// Swap the worker's result in: no work proportional to its size.
+    fn finish(&mut self, res: Result<Computed, String>) {
         match res {
-            Ok(o) => {
-                self.state = State::Done(o);
-                self.relayout();
-                self.cur = (self.hunk_pos.first() == Some(&0)).then_some(0);
+            Ok(c) => {
+                self.state = State::Done(c.outcome);
+                self.layouts = c.layouts;
+                self.scroll = 0;
+                self.cur = self
+                    .layout()
+                    .filter(|l| l.hunk_pos.first() == Some(&0))
+                    .map(|_| 0);
             }
             Err(e) => self.state = State::Failed(e),
         }
@@ -212,43 +298,31 @@ impl CompareView {
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
                 self.state = State::Failed(
-                    crate::i18n::t(
-                        "비교 작업이 끝나지 않고 중단됨",
-                        "The compare worker stopped",
-                    )
-                    .into(),
+                    crate::i18n::t("비교 작업이 중단됨", "The compare worker stopped").into(),
                 );
                 true
             }
         }
     }
 
-    /// Rebuild the screen lines, keeping the same diff row at the top.
-    fn relayout(&mut self) {
-        let top = self.disps.get(self.scroll).map(|d| d.row);
-        let Some(d) = self.lines() else {
-            self.disps.clear();
-            self.hunk_pos.clear();
-            return;
-        };
-        let disps = build_disps(d, self.unified, self.hide_equal);
-        let pos = hunk_positions(d, &disps);
-        self.scroll = match top {
-            Some(t) => disps
-                .iter()
-                .position(|x| x.row >= t)
-                .unwrap_or(disps.len().saturating_sub(1)),
-            None => 0,
-        };
-        self.disps = disps;
-        self.hunk_pos = pos;
+    /// Change the layout flags keeping the same diff row on top. The layouts
+    /// are ready; only the top row is looked up (binary search).
+    fn switch(&mut self, change: impl FnOnce(&mut Self)) {
+        let top = self
+            .layout()
+            .and_then(|l| l.disps.get(self.scroll))
+            .map(|d| d.row);
+        change(self);
+        if let (Some(t), Some(l)) = (top, self.layout()) {
+            let pos = l.disps.partition_point(|d| d.row < t);
+            self.scroll = pos.min(l.disps.len().saturating_sub(1));
+        }
     }
 
     /// Switch between the side-by-side and the unified layout.
     pub fn set_unified(&mut self, unified: bool) {
         if self.unified != unified {
-            self.unified = unified;
-            self.relayout();
+            self.switch(|v| v.unified = unified);
         }
     }
 
@@ -257,23 +331,27 @@ impl CompareView {
     }
 
     pub fn toggle_equal(&mut self) {
-        if self.lines().is_some() {
-            self.hide_equal = !self.hide_equal;
-            self.relayout();
+        if self.layouts.is_some() {
+            self.switch(|v| v.hide_equal = !v.hide_equal);
         }
     }
 
     /// Number of screen lines.
     pub fn len(&self) -> usize {
-        self.disps.len()
+        self.layout().map_or(0, |l| l.disps.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.disps.is_empty()
+        self.len() == 0
+    }
+
+    /// How far PageUp / PageDown move: the body of the last draw, less one.
+    pub fn page(&self) -> isize {
+        self.body_h.saturating_sub(1).max(1) as isize
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        let last = self.disps.len().saturating_sub(1);
+        let last = self.len().saturating_sub(1);
         self.scroll = self.scroll.saturating_add_signed(delta).min(last);
         self.cur = None;
     }
@@ -285,22 +363,33 @@ impl CompareView {
 
     /// Down to the last page (the drawing clamps to what fits).
     pub fn end(&mut self) {
-        self.scroll = self.disps.len().saturating_sub(1);
+        self.scroll = self.len().saturating_sub(1);
         self.cur = None;
     }
 
     pub fn hunk_count(&self) -> usize {
-        self.hunk_pos.len()
+        self.layout().map_or(0, |l| l.hunk_pos.len())
+    }
+
+    fn hunk_at(&self, i: usize) -> Option<usize> {
+        self.layout()
+            .and_then(|l| l.hunk_pos.get(i))
+            .map(|&p| p as usize)
     }
 
     /// Jump to the next changed block; false at the last one.
     pub fn next_hunk(&mut self) -> bool {
         let next = match self.cur {
             Some(c) => c + 1,
-            None => match self.hunk_pos.iter().position(|&p| p > self.scroll) {
-                Some(i) => i,
-                None => return false,
-            },
+            None => {
+                let Some(l) = self.layout() else {
+                    return false;
+                };
+                match l.hunk_pos.iter().position(|&p| p as usize > self.scroll) {
+                    Some(i) => i,
+                    None => return false,
+                }
+            }
         };
         self.goto_hunk(next)
     }
@@ -312,16 +401,21 @@ impl CompareView {
                 Some(p) => p,
                 None => return false,
             },
-            None => match self.hunk_pos.iter().rposition(|&p| p < self.scroll) {
-                Some(i) => i,
-                None => return false,
-            },
+            None => {
+                let Some(l) = self.layout() else {
+                    return false;
+                };
+                match l.hunk_pos.iter().rposition(|&p| (p as usize) < self.scroll) {
+                    Some(i) => i,
+                    None => return false,
+                }
+            }
         };
         self.goto_hunk(prev)
     }
 
     fn goto_hunk(&mut self, i: usize) -> bool {
-        let Some(&pos) = self.hunk_pos.get(i) else {
+        let Some(pos) = self.hunk_at(i) else {
             return false;
         };
         self.scroll = pos;
@@ -335,13 +429,17 @@ impl CompareView {
             State::Running => crate::tr!("비교 중…", "Comparing…"),
             State::Failed(e) => crate::search_view::clean(e),
             State::Done(Outcome::Same) => crate::tr!("같음", "Identical"),
-            State::Done(Outcome::EolOnly) => crate::tr!("줄 끝만 다름", "Only line endings differ"),
+            State::Done(Outcome::EolOnly) => {
+                crate::tr!("줄 끝만 다름", "Only line endings differ")
+            }
+            State::Done(Outcome::Cancelled) => crate::tr!("취소됨", "Cancelled"),
             State::Done(Outcome::Lines(d)) => {
                 let n = d.hunks.len();
-                let at = self.cur.map(|c| c + 1);
-                let mut s = match at {
-                    Some(c) => crate::tr!("{c}/{n}곳 다름", "{c}/{n} diffs"),
-                    None => crate::tr!("{n}곳 다름", "{n} diffs"),
+                let mut s = match self.cur.map(|c| c + 1) {
+                    Some(c) if n == 1 => crate::tr!("{c}/{n}곳 다름", "{c}/{n} difference"),
+                    Some(c) => crate::tr!("{c}/{n}곳 다름", "{c}/{n} differences"),
+                    None if n == 1 => crate::tr!("{n}곳 다름", "{n} difference"),
+                    None => crate::tr!("{n}곳 다름", "{n} differences"),
                 };
                 s.push_str(&format!(" · +{} −{}", d.added, d.removed));
                 if d.eol_differs {
@@ -353,7 +451,7 @@ impl CompareView {
                 let what = match why {
                     Why::Binary => crate::tr!("이진 파일", "Binary"),
                     Why::Large => crate::tr!("큰 파일", "Large file"),
-                    Why::Encoding => crate::tr!("글자 해석 후 같음", "Same after decoding"),
+                    Why::Encoding => crate::tr!("UTF-8이 아닌 바이트", "Not valid UTF-8"),
                 };
                 match cmp {
                     ByteCmp::Same => crate::tr!("{what}: 같음", "{what}: identical"),
@@ -367,17 +465,27 @@ impl CompareView {
     }
 }
 
-/// Make a line safe to draw: tabs become spaces up to the next tab stop,
-/// other control characters become `?`.
-pub fn sanitize(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Characters drawn as `?`: control characters and the invisible format
+/// characters that reorder or hide text.
+pub fn is_unsafe_char(c: char) -> bool {
+    crate::search_view::is_unsafe(c)
+}
+
+/// Make the start of a line safe to draw, walking it only until `limit`
+/// columns are filled (plus the character that crosses it): tabs become
+/// spaces up to the next tab stop, unsafe characters become `?`.
+pub fn sanitize_upto(s: &str, limit: usize) -> String {
+    let mut out = String::new();
     let mut col = 0;
     for c in s.chars() {
+        if col > limit {
+            break;
+        }
         if c == '\t' {
             let n = TAB - col % TAB;
             out.extend(std::iter::repeat_n(' ', n));
             col += n;
-        } else if c.is_control() {
+        } else if is_unsafe_char(c) {
             out.push('?');
             col += 1;
         } else {
@@ -388,6 +496,17 @@ pub fn sanitize(s: &str) -> String {
     out
 }
 
+/// A whole line made safe (see [`sanitize_upto`]).
+pub fn sanitize(s: &str) -> String {
+    sanitize_upto(s, usize::MAX)
+}
+
+/// `s` made safe and fitted to exactly `width` columns; a very long line is
+/// only walked as far as it shows.
+pub fn sanitize_fit(s: &str, width: usize) -> String {
+    crate::ui::fit_width(&sanitize_upto(s, width), width)
+}
+
 fn digits(mut n: usize) -> usize {
     let mut d = 1;
     while n >= 10 {
@@ -395,6 +514,34 @@ fn digits(mut n: usize) -> usize {
         d += 1;
     }
     d
+}
+
+/// Colours that are the background's own family cannot carry a change.
+fn low_contrast(c: ratatui::style::Color, bg: ratatui::style::Color) -> bool {
+    use ratatui::style::Color::Rgb;
+    match (c, bg) {
+        (Rgb(a, b, c2), Rgb(x, y, z)) => {
+            u32::from(a.abs_diff(x)) + u32::from(b.abs_diff(y)) + u32::from(c2.abs_diff(z))
+                < MIN_CONTRAST
+        }
+        _ => c == bg,
+    }
+}
+
+/// Style of a changed line: the theme colour in bold, or the theme's own
+/// foreground / background swapped when that colour would not stand out.
+/// The `-` / `+` / `~` gutter marks carry the meaning either way.
+fn change_style(
+    base: ratatui::style::Style,
+    color: ratatui::style::Color,
+    bg: ratatui::style::Color,
+) -> ratatui::style::Style {
+    use ratatui::style::Modifier;
+    if low_contrast(color, bg) {
+        base.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        base.fg(color).add_modifier(Modifier::BOLD)
+    }
 }
 
 pub fn render(
@@ -424,114 +571,93 @@ pub fn render(
         crate::search_view::clean(&crate::ui::tilde_path(&view.right)),
     );
     let dim = base.fg(theme.hidden);
+    let title = base.fg(theme.title);
     let mut lines: Vec<Line> = Vec::new();
-    // header rows: the paths
+    let (lw, rw) = {
+        let l = w.saturating_sub(1) / 2;
+        (l, w.saturating_sub(1) - l)
+    };
+    // header rows: the paths (the tail, which holds the file name)
+    let path_cell =
+        |p: &str, width: usize| crate::ui::fit_width(&crate::ui::tail_width(p, width), width);
     if unified {
+        let room = w.saturating_sub(4);
         lines.push(Line::styled(
-            crate::ui::fit_width(
-                &format!("--- {}", crate::ui::tail_width(&lp, w.saturating_sub(4))),
-                w,
-            ),
-            base.fg(theme.title),
+            crate::ui::fit_width(&format!("--- {}", crate::ui::tail_width(&lp, room)), w),
+            title,
         ));
         lines.push(Line::styled(
-            crate::ui::fit_width(
-                &format!("+++ {}", crate::ui::tail_width(&rp, w.saturating_sub(4))),
-                w,
-            ),
-            base.fg(theme.title),
+            crate::ui::fit_width(&format!("+++ {}", crate::ui::tail_width(&rp, room)), w),
+            title,
         ));
     } else {
-        let lw = w.saturating_sub(1) / 2;
-        let rw = w.saturating_sub(1) - lw;
         lines.push(Line::from(vec![
-            Span::styled(
-                crate::ui::fit_width(&crate::ui::tail_width(&lp, lw), lw),
-                base.fg(theme.title),
-            ),
+            Span::styled(path_cell(&lp, lw), title),
             Span::styled("│", dim),
-            Span::styled(
-                crate::ui::fit_width(&crate::ui::tail_width(&rp, rw), rw),
-                base.fg(theme.title),
-            ),
+            Span::styled(path_cell(&rp, rw), title),
         ]));
     }
-    let head = lines.len();
-    let h = (inner.height as usize).saturating_sub(head);
-    view.scroll = view.scroll.min(view.disps.len().saturating_sub(h));
-    let State::Done(Outcome::Lines(diff)) = &view.state else {
+    let h = (inner.height as usize).saturating_sub(lines.len());
+    view.body_h = h;
+    let len = view.len();
+    view.scroll = view.scroll.min(len.saturating_sub(h));
+    let (State::Done(Outcome::Lines(diff)), Some(layout)) = (&view.state, view.layout()) else {
         lines.push(Line::styled(crate::ui::fit_width(&view.summary(), w), base));
         frame.render_widget(Paragraph::new(lines).style(base), inner);
         return;
     };
-    let num_w = digits(
-        diff.rows
-            .last()
-            .map(|r| {
-                r.left
-                    .iter()
-                    .chain(r.right.iter())
-                    .map(|c| c.no)
-                    .max()
-                    .unwrap_or(1)
-            })
-            .unwrap_or(1),
-    );
-    let del = base.fg(theme.error);
-    let ins = base.fg(theme.exec);
-    let cell = |c: &Option<crate::diff::Cell>, width: usize, style: Style| -> Vec<Span<'static>> {
-        let Some(c) = c else {
+    // wide enough for the longer file, so both columns line up
+    let num_w = digits(diff.left_len().max(diff.right_len()));
+    let del = change_style(base, theme.error, theme.bg);
+    let ins = change_style(base, theme.exec, theme.bg);
+    let cell = |c: Option<(usize, &str)>, mark: char, width: usize, style: Style, pre: Style| {
+        let Some((no, text)) = c else {
             return vec![Span::styled(" ".repeat(width), base)];
         };
-        let text_w = width.saturating_sub(num_w + 1);
+        let prefix: String = format!("{mark}{no:>num_w$} ").chars().take(width).collect();
+        let text_w = width.saturating_sub(num_w + 2);
         vec![
-            Span::styled(
-                format!("{:>num_w$} ", c.no)
-                    .chars()
-                    .take(width)
-                    .collect::<String>(),
-                dim,
-            ),
-            Span::styled(crate::ui::fit_width(&sanitize(&c.text), text_w), style),
+            Span::styled(prefix, pre),
+            Span::styled(sanitize_fit(text, text_w), style),
         ]
     };
-    let lw = w.saturating_sub(1) / 2;
-    let rw = w.saturating_sub(1) - lw;
-    for d in view.disps.iter().skip(view.scroll).take(h) {
-        let row = &diff.rows[d.row];
+    for d in layout.disps.iter().skip(view.scroll).take(h) {
+        let row = &diff.rows[d.row as usize];
         if let Part::Gap(n) = d.part {
             let msg = crate::tr!("⋯ 같은 {n}줄 ⋯", "⋯ {n} equal lines ⋯");
             lines.push(Line::styled(crate::ui::fit_width(&msg, w), dim));
             continue;
         }
         if unified {
-            let (c, sign, style) = match d.part {
-                Part::Left => (&row.left, '-', del),
-                Part::Right => (&row.right, '+', ins),
-                _ => (&row.right, ' ', base),
+            let (l, r) = (diff.left(row), diff.right(row));
+            let (sign, style, l, r) = match d.part {
+                Part::Left => ('-', del, l, None),
+                Part::Right => ('+', ins, None, r),
+                // an equal line has both numbers
+                _ => (' ', base, l, r),
             };
-            let (no, text) = c
-                .as_ref()
-                .map(|c| (c.no.to_string(), sanitize(&c.text)))
-                .unwrap_or_default();
+            let no = |c: Option<(usize, &str)>| c.map_or(String::new(), |(n, _)| n.to_string());
+            let text = l.or(r).map_or("", |(_, t)| t);
+            let prefix = format!("{:>num_w$} {:>num_w$} {sign} ", no(l), no(r));
+            let text_w = w.saturating_sub(prefix.chars().count());
             lines.push(Line::from(vec![
-                Span::styled(format!("{no:>num_w$} "), dim),
-                Span::styled(format!("{sign} "), style),
-                Span::styled(
-                    crate::ui::fit_width(&text, w.saturating_sub(num_w + 3)),
-                    style,
-                ),
+                Span::styled(prefix, if sign == ' ' { dim } else { style }),
+                Span::styled(sanitize_fit(text, text_w), style),
             ]));
         } else {
-            let (ls, rs) = match row.kind {
-                Kind::Equal => (base, base),
-                Kind::Delete => (del, base),
-                Kind::Insert => (base, ins),
-                Kind::Replace => (del, ins),
+            let (ls, rs, lm, rm) = match row.kind {
+                Kind::Equal => (base, base, ' ', ' '),
+                Kind::Delete => (del, base, '-', ' '),
+                Kind::Insert => (base, ins, ' ', '+'),
+                Kind::Replace => (del, ins, '~', '~'),
             };
-            let mut spans = cell(&row.left, lw, ls);
+            let (lpre, rpre) = (
+                if lm == ' ' { dim } else { ls },
+                if rm == ' ' { dim } else { rs },
+            );
+            let mut spans = cell(diff.left(row), lm, lw, ls, lpre);
             spans.push(Span::styled("│", dim));
-            spans.extend(cell(&row.right, rw, rs));
+            spans.extend(cell(diff.right(row), rm, rw, rs, rpre));
             lines.push(Line::from(spans));
         }
     }
@@ -714,7 +840,7 @@ mod tests {
         v.toggle_equal();
         assert!(v.hide_equal);
         assert_eq!(v.hunk_count(), 3);
-        let top = v.disps[v.scroll].row;
+        let top = v.layout().unwrap().disps[v.scroll].row;
         assert!(top >= 9, "{top}");
         v.toggle_equal();
         assert_eq!(v.len(), 20);
@@ -762,9 +888,10 @@ mod tests {
         let body: Vec<&str> = rows.iter().map(|r| r.trim_matches('│').trim()).collect();
         assert!(body.contains(&"--- /l/a.txt"), "{rows:?}");
         assert!(body.contains(&"+++ /r/b.txt"), "{rows:?}");
-        assert!(body.contains(&"2 - b"), "{rows:?}");
+        // both numbers on an equal line, one on a changed half
+        assert!(body.contains(&"2   - b"), "{rows:?}");
         assert!(body.contains(&"2 + X"), "{rows:?}");
-        assert!(body.contains(&"3   c"), "{rows:?}");
+        assert!(body.contains(&"3 3   c"), "{rows:?}");
         // widening flips back
         let _ = drawn(&mut v, 100, 10);
         assert!(!v.is_unified());
@@ -775,19 +902,19 @@ mod tests {
         let mut v = three_hunks();
         v.scroll_by(12);
         let _ = drawn(&mut v, 100, 9);
-        let top = v.disps[v.scroll].row;
+        let top = v.layout().unwrap().disps[v.scroll].row;
         let _ = drawn(&mut v, 40, 9);
         assert!(v.is_unified());
-        assert_eq!(v.disps[v.scroll].row, top);
+        assert_eq!(v.layout().unwrap().disps[v.scroll].row, top);
     }
 
     const SNAPSHOT: [&str; 8] = [
-        "┌ 2 diffs · +2 −1 ─────────────────────────────────────────────┐",
+        "┌ 2 differences · +2 −1 ───────────────────────────────────────┐",
         "│/l/a.txt                      │/r/b.txt                       │",
-        "│1 one                         │1 one                          │",
-        "│2 two                         │2 2                            │",
-        "│3 three                       │3 three                        │",
-        "│                              │4 four                         │",
+        "│ 1 one                        │ 1 one                         │",
+        "│~2 two                        │~2 2                           │",
+        "│ 3 three                      │ 3 three                       │",
+        "│                              │+4 four                        │",
         "│                                                              │",
         "└ Esc ─────────────────────────────────────────────────────────┘",
     ];
@@ -859,7 +986,7 @@ mod tests {
             s(Outcome::Bytes(Why::Large, ByteCmp::DiffersAt(255))),
             "Large file: differs at byte 255 (from 0, 0xFF)"
         );
-        assert_eq!(s(diff_text("a\nb\n", "a\nc\nd\n")), "1 diffs · +2 −1");
+        assert_eq!(s(diff_text("a\nb\n", "a\nc\nd\n")), "1 difference · +2 −1");
         let crlf = s(diff_text("a\r\nb\r\n", "a\nc\n"));
         assert!(crlf.ends_with("line endings differ too"), "{crlf}");
         crate::i18n::set_lang(crate::i18n::Lang::Ko);
@@ -928,5 +1055,193 @@ mod tests {
         std::fs::write(&a, "x\n").unwrap();
         let v = CompareView::spawn(a.clone(), a);
         drop(v);
+    }
+
+    #[test]
+    fn the_line_number_column_fits_the_longer_file() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let new: String = (1..=10).map(|i| format!("n{i}\n")).collect::<String>() + "p\n";
+        let mut v = view("p\nq\n", &new);
+        let rows = drawn(&mut v, 70, 20);
+        // display column of `needle` in the right-hand half of its row
+        let col = |needle: &str| {
+            rows.iter()
+                .find_map(|r| {
+                    let (_, right) = r.split_once('│').and_then(|(_, t)| t.split_once('│'))?;
+                    right.find(needle).map(|_| {
+                        let left = r.split('│').nth(1).unwrap();
+                        unicode_width::UnicodeWidthStr::width(left)
+                            + unicode_width::UnicodeWidthStr::width(
+                                &right[..right.find(needle).unwrap()],
+                            )
+                    })
+                })
+                .unwrap_or_else(|| panic!("{needle} not drawn: {rows:?}"))
+        };
+        // text of line 1 (one digit) and line 11 (two digits) starts in the same column
+        assert_eq!(col("n1 "), col("p"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(" 1 p") && r.contains("11 p")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn changed_halves_carry_a_gutter_mark_besides_the_colour() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = view("keep\ngone\nold\n", "keep\nnew\nadded\n");
+        let rows = drawn(&mut v, 70, 8);
+        assert!(rows[2].starts_with("│ 1 keep"), "{rows:?}");
+        assert!(rows[3].starts_with("│~2 gone"), "{rows:?}");
+        assert!(rows[3].contains("│~2 new"), "{rows:?}");
+        let mut v = view("a\nb\n", "a\n");
+        assert!(drawn(&mut v, 70, 8)[3].starts_with("│-2 b"));
+        let mut v = view("a\n", "a\nb\n");
+        assert!(drawn(&mut v, 70, 8)[3].contains("│+2 b"));
+    }
+
+    #[test]
+    fn a_colour_close_to_the_background_falls_back_to_reversed() {
+        use ratatui::style::{Color, Modifier};
+        let theme = |n: &str| crate::theme::resolve(n, &[]).0;
+        let styled = |name: &str| {
+            let th = theme(name);
+            let base = ratatui::style::Style::default().fg(th.fg).bg(th.bg);
+            (
+                change_style(base, th.error, th.bg),
+                change_style(base, th.exec, th.bg),
+            )
+        };
+        let (del, ins) = styled("mdir");
+        assert_eq!(del.fg, Some(theme("mdir").error), "plain colour on mdir");
+        assert!(!del.add_modifier.contains(Modifier::REVERSED));
+        assert!(ins.add_modifier.contains(Modifier::BOLD));
+        // red on red and green on green are not told apart: reversed
+        let (del, _) = styled("mdir-red");
+        assert!(del.add_modifier.contains(Modifier::REVERSED), "{del:?}");
+        let (_, ins) = styled("mdir-green");
+        assert!(ins.add_modifier.contains(Modifier::REVERSED), "{ins:?}");
+        assert!(low_contrast(Color::Red, Color::Red));
+        assert!(!low_contrast(Color::Red, Color::Blue));
+        // whatever the theme, a changed row is bold or reversed, never plain
+        for n in ["mdir", "mdir-red", "mdir-green", "dark", "light"] {
+            let (d, i) = styled(n);
+            for st in [d, i] {
+                assert!(st.add_modifier.contains(Modifier::BOLD), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_characters_never_reach_the_screen() {
+        for c in [
+            '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+            '\u{1b}',
+        ] {
+            assert_eq!(sanitize(&format!("a{c}b")), "a?b", "{c:?}");
+            assert_eq!(crate::search_view::clean(&format!("a{c}b")), "a?b", "{c:?}");
+        }
+        assert_eq!(sanitize("a한b"), "a한b");
+        assert_eq!(crate::search_view::clean("한글 a's"), "한글 a's");
+    }
+
+    #[test]
+    fn a_huge_line_is_only_walked_as_far_as_it_shows() {
+        let long = "가".repeat(10_000_000);
+        let t = Instant::now();
+        let cell = sanitize_fit(&long, 20);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(unicode_width::UnicodeWidthStr::width(cell.as_str()), 20);
+        assert!(cell.trim_end().ends_with('…'), "{cell:?}");
+        assert_eq!(sanitize_fit("ab", 5), "ab   ");
+        assert_eq!(sanitize_fit("\tx", 10), "    x     ");
+        // and in the drawing
+        let mut v = CompareView::with_outcome(
+            "/l".into(),
+            "/r".into(),
+            diff_text(&format!("{long}\n"), "short\n"),
+        );
+        let t = Instant::now();
+        let rows = drawn(&mut v, 80, 6);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(rows[2].contains("short"), "{rows:?}");
+    }
+
+    #[test]
+    fn dropping_the_view_stops_the_worker() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::write(&a, "x\n").unwrap();
+        let v = CompareView::spawn(a.clone(), a);
+        let flag = v.cancel_flag();
+        assert!(!flag.load(Ordering::Relaxed));
+        drop(v);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn page_steps_follow_the_drawn_body() {
+        let mut v = three_hunks();
+        assert_eq!(v.page(), 1, "before any draw");
+        let _ = drawn(&mut v, 80, 12);
+        // 12 rows - 2 border - 1 header = 9 body rows, step 8
+        assert_eq!(v.page(), 8);
+    }
+
+    #[test]
+    fn plural_forms_in_english() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        assert_eq!(view("a\nb\n", "a\nc\n").summary(), "1 difference · +1 −1");
+        assert_eq!(
+            view("a\nb\nc\n", "x\nb\ny\n").summary(),
+            "1/2 differences · +2 −2"
+        );
+        let c = CompareView::with_outcome("a".into(), "b".into(), Outcome::Cancelled);
+        assert_eq!(c.summary(), "Cancelled");
+    }
+
+    #[test]
+    fn a_million_line_compare_finishes_and_the_ui_side_stays_cheap() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a b.txt"), t.path().join("한글.txt"));
+        let n = 990_000;
+        let old: String = (0..n).map(|i| format!("{i}\n")).collect();
+        let new = old.replacen("\n500000\n", "\nCHANGED\n", 1);
+        assert!(old.len() < crate::diff::MAX_BYTES as usize);
+        std::fs::write(&a, &old).unwrap();
+        std::fs::write(&b, &new).unwrap();
+        let mut v = CompareView::spawn(a, b);
+        let start = Instant::now();
+        while v.running() {
+            assert!(start.elapsed() < Duration::from_secs(60), "timed out");
+            // the worker builds everything; polling only swaps it in
+            let t0 = Instant::now();
+            v.poll();
+            assert!(t0.elapsed() < Duration::from_secs(2), "poll is not O(rows)");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(&v.state, State::Done(Outcome::Lines(d)) if d.hunks.len() == 1));
+        assert_eq!(v.len(), n);
+        v.scroll_by(500_000);
+        let t0 = Instant::now();
+        v.toggle_equal();
+        v.set_unified(true);
+        v.set_unified(false);
+        v.toggle_equal();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "layout switches are lookups"
+        );
+        let top = v.layout().unwrap().disps[v.scroll].row;
+        assert_eq!(top, 500_000);
+        assert!(v.next_hunk() || v.cur.is_some() || v.hunk_count() == 1);
+        let t0 = Instant::now();
+        drop(v);
+        assert!(t0.elapsed() < Duration::from_secs(2), "dropping is cheap");
     }
 }

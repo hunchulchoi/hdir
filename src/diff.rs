@@ -8,23 +8,24 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Files bigger than this (each) are compared by bytes, not by lines.
-pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// More lines than this (either file) also go to the byte compare: every row
+/// costs memory in the view.
+pub const MAX_LINES: usize = 1_000_000;
 /// A NUL in this many leading bytes marks a file as binary.
 pub const SNIFF: usize = 8 * 1024;
+/// A byte compare reads at most the size seen at open plus this much (a file
+/// that grows, or one that turns out endless, must not loop forever).
+pub const STREAM_SLACK: u64 = 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
 /// A line diff gives up refining after this long (similar returns a coarser,
 /// still correct, result).
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// One numbered line of one side.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cell {
-    /// 1-based line number.
-    pub no: usize,
-    /// The line without its ending.
-    pub text: String,
-}
+/// "No line on this side" in a [`Row`].
+pub const NONE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -37,23 +38,60 @@ pub enum Kind {
     Replace,
 }
 
-/// One aligned row of the side-by-side view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One aligned row of the side-by-side view: indices of the lines of each
+/// side ([`NONE`] when that side has none). The text stays in the
+/// [`LineDiff`]'s two buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
     pub kind: Kind,
-    pub left: Option<Cell>,
-    pub right: Option<Cell>,
+    pub left: u32,
+    pub right: u32,
 }
 
+/// The two decoded files and how they line up. Texts are held once; rows and
+/// line tables are 4 / 8 byte indices into them. Text over 4 GiB is not
+/// supported (the callers cap it far lower).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineDiff {
     pub rows: Vec<Row>,
     /// Index of the first row of every changed block.
-    pub hunks: Vec<usize>,
+    pub hunks: Vec<u32>,
     pub added: usize,
     pub removed: usize,
     /// The files also differ in how their lines end (LF / CRLF / final newline).
     pub eol_differs: bool,
+    old: String,
+    new: String,
+    old_lines: Vec<(u32, u32)>,
+    new_lines: Vec<(u32, u32)>,
+}
+
+impl LineDiff {
+    /// `(1-based line number, text)` of the left side of `row`.
+    pub fn left(&self, row: &Row) -> Option<(usize, &str)> {
+        line_at(&self.old, &self.old_lines, row.left)
+    }
+
+    pub fn right(&self, row: &Row) -> Option<(usize, &str)> {
+        line_at(&self.new, &self.new_lines, row.right)
+    }
+
+    /// Number of lines of the left / right file.
+    pub fn left_len(&self) -> usize {
+        self.old_lines.len()
+    }
+
+    pub fn right_len(&self) -> usize {
+        self.new_lines.len()
+    }
+}
+
+fn line_at<'a>(text: &'a str, table: &[(u32, u32)], i: u32) -> Option<(usize, &'a str)> {
+    if i == NONE {
+        return None;
+    }
+    let (s, e) = *table.get(i as usize)?;
+    Some((i as usize + 1, &text[s as usize..e as usize]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,17 +119,37 @@ pub enum Outcome {
     Lines(LineDiff),
     /// Not shown as lines.
     Bytes(Why, ByteCmp),
+    /// Stopped by the user; nobody reads this.
+    Cancelled,
 }
 
-/// Split text into lines without their endings (`\n` or `\r\n`). `""` has no
-/// lines and `"a\n"` has one.
-fn split_lines(text: &str) -> Vec<&str> {
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    if text.is_empty() {
-        return Vec::new();
+/// `(start, end)` of every line, without its ending (`\n` or `\r\n`). `""`
+/// has no lines and `"a\n"` has one.
+fn line_table(text: &str) -> Vec<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let nl = bytes[start..].iter().position(|&b| b == b'\n');
+        let (mut end, next) = match nl {
+            Some(i) => (start + i, start + i + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        if end > start && bytes[end - 1] == b'\r' && nl.is_some() {
+            end -= 1;
+        }
+        out.push((start as u32, end as u32));
+        start = next;
     }
-    body.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    out
+}
+
+/// Split text into lines without their endings.
+#[cfg(test)]
+fn split_lines(text: &str) -> Vec<&str> {
+    line_table(text)
+        .into_iter()
+        .map(|(s, e)| &text[s as usize..e as usize])
         .collect()
 }
 
@@ -114,16 +172,28 @@ fn eol_signature(text: &str) -> (bool, bool, bool) {
 
 /// Line diff of two texts.
 pub fn diff_text(old: &str, new: &str) -> Outcome {
+    diff_strings(old.to_string(), new.to_string(), &AtomicBool::new(false))
+}
+
+/// Line diff taking the texts over (they stay in the result).
+pub fn diff_strings(old: String, new: String, cancel: &AtomicBool) -> Outcome {
     use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
-    let (a, b) = (split_lines(old), split_lines(new));
-    let deadline = std::time::Instant::now().checked_add(DEADLINE);
-    let ops = capture_diff_slices_deadline(Algorithm::Myers, &a, &b, deadline);
-    let mut rows: Vec<Row> = Vec::new();
-    let (mut added, mut removed) = (0, 0);
-    let cell = |side: &[&str], i: usize| Cell {
-        no: i + 1,
-        text: side[i].to_string(),
+    let (old_lines, new_lines) = (line_table(&old), line_table(&new));
+    let ops = {
+        fn slice<'a>(text: &'a str, t: &[(u32, u32)]) -> Vec<&'a str> {
+            t.iter()
+                .map(|&(s, e)| &text[s as usize..e as usize])
+                .collect()
+        }
+        let (a, b) = (slice(&old, &old_lines), slice(&new, &new_lines));
+        let deadline = std::time::Instant::now().checked_add(DEADLINE);
+        capture_diff_slices_deadline(Algorithm::Myers, &a, &b, deadline)
     };
+    if cancel.load(Ordering::Relaxed) {
+        return Outcome::Cancelled;
+    }
+    let mut rows: Vec<Row> = Vec::with_capacity(old_lines.len().max(new_lines.len()));
+    let (mut added, mut removed) = (0, 0);
     for op in ops {
         let (tag, old_r, new_r) = op.as_tag_tuple();
         match tag {
@@ -131,24 +201,30 @@ pub fn diff_text(old: &str, new: &str) -> Outcome {
                 for (i, j) in old_r.zip(new_r) {
                     rows.push(Row {
                         kind: Kind::Equal,
-                        left: Some(cell(&a, i)),
-                        right: Some(cell(&b, j)),
+                        left: i as u32,
+                        right: j as u32,
                     });
                 }
             }
             DiffTag::Delete | DiffTag::Insert | DiffTag::Replace => {
                 removed += old_r.len();
                 added += new_r.len();
-                let paired = old_r.len().min(new_r.len());
                 for k in 0..old_r.len().max(new_r.len()) {
-                    let l = (k < old_r.len()).then(|| cell(&a, old_r.start + k));
-                    let r = (k < new_r.len()).then(|| cell(&b, new_r.start + k));
-                    let kind = match (&l, &r) {
-                        (Some(_), Some(_)) => Kind::Replace,
-                        (Some(_), None) => Kind::Delete,
+                    let l = if k < old_r.len() {
+                        (old_r.start + k) as u32
+                    } else {
+                        NONE
+                    };
+                    let r = if k < new_r.len() {
+                        (new_r.start + k) as u32
+                    } else {
+                        NONE
+                    };
+                    let kind = match (l == NONE, r == NONE) {
+                        (false, false) => Kind::Replace,
+                        (false, true) => Kind::Delete,
                         _ => Kind::Insert,
                     };
-                    debug_assert!(k >= paired || kind == Kind::Replace);
                     rows.push(Row {
                         kind,
                         left: l,
@@ -163,11 +239,10 @@ pub fn diff_text(old: &str, new: &str) -> Outcome {
     for (i, r) in rows.iter().enumerate() {
         let changed = r.kind != Kind::Equal;
         if changed && !in_hunk {
-            hunks.push(i);
+            hunks.push(i as u32);
         }
         in_hunk = changed;
     }
-    let eol_differs = eol_signature(old) != eol_signature(new);
     if hunks.is_empty() {
         return if old == new {
             Outcome::Same
@@ -175,12 +250,17 @@ pub fn diff_text(old: &str, new: &str) -> Outcome {
             Outcome::EolOnly
         };
     }
+    let eol_differs = eol_signature(&old) != eol_signature(&new);
     Outcome::Lines(LineDiff {
         rows,
         hunks,
         added,
         removed,
         eol_differs,
+        old,
+        new,
+        old_lines,
+        new_lines,
     })
 }
 
@@ -198,92 +278,230 @@ fn fill<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// Compare two byte streams; see [`ByteCmp`].
-pub fn compare_bytes<A: Read, B: Read>(mut a: A, mut b: B) -> std::io::Result<ByteCmp> {
-    const CHUNK: usize = 64 * 1024;
+/// Compare two byte streams; see [`ByteCmp`]. `None` when `cancel` was set
+/// (checked every chunk).
+pub fn compare_bytes<A: Read, B: Read>(
+    mut a: A,
+    mut b: B,
+    cancel: &AtomicBool,
+) -> std::io::Result<Option<ByteCmp>> {
     let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
     let mut offset = 0u64;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let (na, nb) = (fill(&mut a, &mut ba)?, fill(&mut b, &mut bb)?);
         let common = na.min(nb);
         if let Some(i) = (0..common).find(|&i| ba[i] != bb[i]) {
-            return Ok(ByteCmp::DiffersAt(offset + i as u64));
+            return Ok(Some(ByteCmp::DiffersAt(offset + i as u64)));
         }
         if na != nb {
-            return Ok(ByteCmp::DiffersAt(offset + common as u64));
+            return Ok(Some(ByteCmp::DiffersAt(offset + common as u64)));
         }
         if na == 0 {
-            return Ok(ByteCmp::Same);
+            return Ok(Some(ByteCmp::Same));
         }
         offset += na as u64;
     }
 }
 
-fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
-    let meta = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "{}: {}",
-            p.display(),
-            crate::i18n::t("일반 파일이 아님", "not a regular file")
-        ));
+/// Why a path cannot be compared, if it cannot.
+fn reject(is_file: bool, offline: bool) -> Option<&'static str> {
+    if !is_file {
+        Some(crate::i18n::t("일반 파일이 아님", "not a regular file"))
+    } else if offline {
+        Some(crate::i18n::t(
+            "클라우드에만 있는 파일은 내려받지 않음",
+            "cloud-only file is not downloaded",
+        ))
+    } else {
+        None
     }
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+}
+
+#[cfg(windows)]
+fn offline(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    crate::search::is_offline(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn offline(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Open `p` once and check the opened handle: a regular file, not a cloud
+/// placeholder. Opening never blocks (a FIFO swapped in meanwhile).
+fn open_regular(p: &Path) -> Result<(std::fs::File, u64), String> {
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
+    // reading a placeholder downloads it, and so may opening it
+    #[cfg(windows)]
+    if std::fs::metadata(p).is_ok_and(|m| offline(&m)) {
+        return Err(err(&reject(true, true).unwrap_or_default()));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let f = open.open(p).map_err(|e| err(&e))?;
+    let meta = f.metadata().map_err(|e| err(&e))?;
+    if let Some(why) = reject(meta.is_file(), offline(&meta)) {
+        return Err(err(&why));
+    }
     Ok((f, meta.len()))
 }
 
-fn stream(a: &Path, b: &Path, why: Why) -> Result<Outcome, String> {
-    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let (fa, fb) = (
-        std::fs::File::open(a).map_err(|e| io(a, e))?,
-        std::fs::File::open(b).map_err(|e| io(b, e))?,
-    );
-    let cmp = compare_bytes(fa, fb).map_err(|e| io(a, e))?;
-    Ok(Outcome::Bytes(why, cmp))
+/// Remembers that a reader failed, so the error can name its file.
+struct Track<'a, R> {
+    inner: R,
+    failed: &'a std::cell::Cell<bool>,
 }
 
-/// Compare two regular files. Files over `cap` bytes or with a NUL near the
-/// start are compared by bytes.
-pub fn compare_files(a: &Path, b: &Path, cap: u64) -> Result<Outcome, String> {
-    let ((fa, la), (fb, lb)) = (open_regular(a)?, open_regular(b)?);
-    if la > cap || lb > cap {
-        return stream(a, b, Why::Large);
+impl<R: Read> Read for Track<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|_| self.failed.set(true))
     }
-    // `take` guards against a file that grew since `metadata`
-    let read = |f: std::fs::File, p: &Path| -> Result<Vec<u8>, String> {
-        let mut v = Vec::new();
-        f.take(cap + 1)
+}
+
+/// Byte compare of two opened files from their start, reading at most their
+/// size at open plus [`STREAM_SLACK`] each.
+fn stream(
+    (mut fa, la, pa): (std::fs::File, u64, &Path),
+    (mut fb, lb, pb): (std::fs::File, u64, &Path),
+    why: Why,
+    cancel: &AtomicBool,
+) -> Result<Outcome, String> {
+    use std::io::{Seek, SeekFrom};
+    let seek = |f: &mut std::fs::File, p: &Path| {
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    seek(&mut fa, pa)?;
+    seek(&mut fb, pb)?;
+    let (xa, xb) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let ra = Track {
+        inner: fa.take(la + STREAM_SLACK),
+        failed: &xa,
+    };
+    let rb = Track {
+        inner: fb.take(lb + STREAM_SLACK),
+        failed: &xb,
+    };
+    match compare_bytes(ra, rb, cancel) {
+        Ok(Some(cmp)) => Ok(Outcome::Bytes(why, cmp)),
+        Ok(None) => Ok(Outcome::Cancelled),
+        Err(e) => {
+            let p = if xb.get() && !xa.get() { pb } else { pa };
+            Err(format!("{}: {e}", p.display()))
+        }
+    }
+}
+
+/// Read at most `cap + 1` bytes of an opened file; `None` when cancelled.
+fn read_capped(
+    f: &std::fs::File,
+    p: &Path,
+    cap: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut r = Read::take(f, cap.saturating_add(1));
+    let mut v = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = Read::by_ref(&mut r)
+            .take(1 << 20)
             .read_to_end(&mut v)
             .map_err(|e| format!("{}: {e}", p.display()))?;
-        Ok(v)
+        if n == 0 {
+            return Ok(Some(v));
+        }
+    }
+}
+
+/// Compare two regular files. Files over `cap` bytes (or [`MAX_LINES`]
+/// lines), or with a NUL near the start, are compared by bytes. `cancel` is
+/// checked between steps and while reading; a cancelled compare returns
+/// [`Outcome::Cancelled`].
+pub fn compare_files(a: &Path, b: &Path, cap: u64, cancel: &AtomicBool) -> Result<Outcome, String> {
+    let ((fa, la), (fb, lb)) = (open_regular(a)?, open_regular(b)?);
+    if la > cap || lb > cap {
+        return stream((fa, la, a), (fb, lb, b), Why::Large, cancel);
+    }
+    // `take` guards against a file that grew since it was opened
+    let Some(da) = read_capped(&fa, a, cap, cancel)? else {
+        return Ok(Outcome::Cancelled);
     };
-    let (da, db) = (read(fa, a)?, read(fb, b)?);
+    let Some(db) = read_capped(&fb, b, cap, cancel)? else {
+        return Ok(Outcome::Cancelled);
+    };
     if da.len() as u64 > cap || db.len() as u64 > cap {
-        return stream(a, b, Why::Large);
+        return stream((fa, la, a), (fb, lb, b), Why::Large, cancel);
     }
     let binary = |d: &[u8]| d[..d.len().min(SNIFF)].contains(&0);
+    let lines = |d: &[u8]| d.iter().filter(|&&c| c == b'\n').count();
     if binary(&da) || binary(&db) {
-        let cmp = compare_bytes(&da[..], &db[..]).map_err(|e| e.to_string())?;
-        return Ok(Outcome::Bytes(Why::Binary, cmp));
+        return match compare_bytes(&da[..], &db[..], cancel).map_err(|e| e.to_string())? {
+            Some(cmp) => Ok(Outcome::Bytes(Why::Binary, cmp)),
+            None => Ok(Outcome::Cancelled),
+        };
     }
     if da == db {
         return Ok(Outcome::Same);
     }
-    let (ta, tb) = (String::from_utf8_lossy(&da), String::from_utf8_lossy(&db));
-    Ok(match diff_text(&ta, &tb) {
-        // lossy decoding can make different bytes look equal
-        Outcome::Same => {
-            let cmp = compare_bytes(&da[..], &db[..]).map_err(|e| e.to_string())?;
-            Outcome::Bytes(Why::Encoding, cmp)
+    if lines(&da) > MAX_LINES || lines(&db) > MAX_LINES {
+        return stream((fa, la, a), (fb, lb, b), Why::Large, cancel);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled);
+    }
+    // invalid UTF-8 decodes lossily; then the raw bytes are kept to report
+    // differences the decoded text hides
+    let lossy = std::str::from_utf8(&da).is_err() || std::str::from_utf8(&db).is_err();
+    let raw = lossy.then(|| (da.clone(), db.clone()));
+    let decode = |d: Vec<u8>| match String::from_utf8(d) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let out = diff_strings(decode(da), decode(db), cancel);
+    Ok(match (out, raw) {
+        // different bytes, same decoded lines: not just line endings
+        (Outcome::Same | Outcome::EolOnly, Some((ra, rb))) => {
+            match compare_bytes(&ra[..], &rb[..], cancel).map_err(|e| e.to_string())? {
+                Some(cmp) => Outcome::Bytes(Why::Encoding, cmp),
+                None => Outcome::Cancelled,
+            }
         }
-        other => other,
+        (out, _) => out,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn nc() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn cb<A: Read, B: Read>(a: A, b: B) -> ByteCmp {
+        compare_bytes(a, b, &nc()).unwrap().unwrap()
+    }
+
+    fn cf(a: &Path, b: &Path, cap: u64) -> Result<Outcome, String> {
+        compare_files(a, b, cap, &nc())
+    }
+
+    /// `(line no, text)` of the left / right side of row `i`.
+    fn l(d: &LineDiff, i: usize) -> Option<(usize, &str)> {
+        d.left(&d.rows[i])
+    }
+
+    fn r(d: &LineDiff, i: usize) -> Option<(usize, &str)> {
+        d.right(&d.rows[i])
+    }
 
     fn lines(o: &Outcome) -> &LineDiff {
         match o {
@@ -294,10 +512,6 @@ mod tests {
 
     fn kinds(d: &LineDiff) -> Vec<Kind> {
         d.rows.iter().map(|r| r.kind).collect()
-    }
-
-    fn text(c: &Option<Cell>) -> Option<(usize, &str)> {
-        c.as_ref().map(|c| (c.no, c.text.as_str()))
     }
 
     #[test]
@@ -321,8 +535,8 @@ mod tests {
         let o = diff_text("a\nb\nc\n", "a\nX\nc\n");
         let d = lines(&o);
         assert_eq!(kinds(d), [Kind::Equal, Kind::Replace, Kind::Equal]);
-        assert_eq!(text(&d.rows[1].left), Some((2, "b")));
-        assert_eq!(text(&d.rows[1].right), Some((2, "X")));
+        assert_eq!(l(d, 1), Some((2, "b")));
+        assert_eq!(r(d, 1), Some((2, "X")));
         assert_eq!(d.hunks, [1]);
         assert_eq!((d.added, d.removed), (1, 1));
         assert!(!d.eol_differs);
@@ -333,10 +547,10 @@ mod tests {
         let o = diff_text("a\nc\n", "a\nb\nc\n");
         let d = lines(&o);
         assert_eq!(kinds(d), [Kind::Equal, Kind::Insert, Kind::Equal]);
-        assert_eq!(d.rows[1].left, None);
-        assert_eq!(text(&d.rows[1].right), Some((2, "b")));
-        assert_eq!(text(&d.rows[2].left), Some((2, "c")));
-        assert_eq!(text(&d.rows[2].right), Some((3, "c")));
+        assert_eq!(l(d, 1), None);
+        assert_eq!(r(d, 1), Some((2, "b")));
+        assert_eq!(l(d, 2), Some((2, "c")));
+        assert_eq!(r(d, 2), Some((3, "c")));
         assert_eq!((d.added, d.removed), (1, 0));
     }
 
@@ -345,8 +559,8 @@ mod tests {
         let o = diff_text("a\nb\nc\n", "a\nc\n");
         let d = lines(&o);
         assert_eq!(kinds(d), [Kind::Equal, Kind::Delete, Kind::Equal]);
-        assert_eq!(text(&d.rows[1].left), Some((2, "b")));
-        assert_eq!(d.rows[1].right, None);
+        assert_eq!(l(d, 1), Some((2, "b")));
+        assert_eq!(r(d, 1), None);
         assert_eq!((d.added, d.removed), (0, 1));
     }
 
@@ -410,29 +624,29 @@ mod tests {
         let o = diff_text("안녕\n세계\n", "안녕\n세상\n");
         let d = lines(&o);
         assert_eq!(kinds(d), [Kind::Equal, Kind::Replace]);
-        assert_eq!(text(&d.rows[1].left), Some((2, "세계")));
-        assert_eq!(text(&d.rows[1].right), Some((2, "세상")));
+        assert_eq!(l(d, 1), Some((2, "세계")));
+        assert_eq!(r(d, 1), Some((2, "세상")));
     }
 
     #[test]
     fn byte_compare_reports_the_first_differing_offset_from_zero() {
-        let same = compare_bytes(Cursor::new(b"abc"), Cursor::new(b"abc")).unwrap();
+        let same = cb(Cursor::new(b"abc"), Cursor::new(b"abc"));
         assert_eq!(same, ByteCmp::Same);
-        let at = compare_bytes(Cursor::new(b"abcd"), Cursor::new(b"abXd")).unwrap();
+        let at = cb(Cursor::new(b"abcd"), Cursor::new(b"abXd"));
         assert_eq!(at, ByteCmp::DiffersAt(2));
-        let first = compare_bytes(Cursor::new(b"a"), Cursor::new(b"b")).unwrap();
+        let first = cb(Cursor::new(b"a"), Cursor::new(b"b"));
         assert_eq!(first, ByteCmp::DiffersAt(0));
     }
 
     #[test]
     fn byte_compare_handles_a_prefix_and_empty_files() {
-        let p = compare_bytes(Cursor::new(b"abc"), Cursor::new(b"abcde")).unwrap();
+        let p = cb(Cursor::new(b"abc"), Cursor::new(b"abcde"));
         assert_eq!(p, ByteCmp::DiffersAt(3));
-        let p = compare_bytes(Cursor::new(b"abcde"), Cursor::new(b"abc")).unwrap();
+        let p = cb(Cursor::new(b"abcde"), Cursor::new(b"abc"));
         assert_eq!(p, ByteCmp::DiffersAt(3));
-        let e = compare_bytes(Cursor::new(b""), Cursor::new(b"")).unwrap();
+        let e = cb(Cursor::new(b""), Cursor::new(b""));
         assert_eq!(e, ByteCmp::Same);
-        let e = compare_bytes(Cursor::new(b""), Cursor::new(b"x")).unwrap();
+        let e = cb(Cursor::new(b""), Cursor::new(b"x"));
         assert_eq!(e, ByteCmp::DiffersAt(0));
     }
 
@@ -457,11 +671,11 @@ mod tests {
         let a = vec![7u8; 100_000];
         let mut b = a.clone();
         b[70_001] = 8;
-        let r = compare_bytes(Cursor::new(&a), Trickle(&b)).unwrap();
+        let r = cb(Cursor::new(&a), Trickle(&b));
         assert_eq!(r, ByteCmp::DiffersAt(70_001));
-        let r = compare_bytes(Trickle(b"ab"), Cursor::new(b"abc")).unwrap();
+        let r = cb(Trickle(b"ab"), Cursor::new(b"abc"));
         assert_eq!(r, ByteCmp::DiffersAt(2));
-        let r = compare_bytes(Trickle(b"same"), Cursor::new(b"same")).unwrap();
+        let r = cb(Trickle(b"same"), Cursor::new(b"same"));
         assert_eq!(r, ByteCmp::Same);
     }
 
@@ -476,14 +690,14 @@ mod tests {
     #[test]
     fn files_with_a_nul_are_compared_by_bytes() {
         let (_t, a, b) = two(b"ab\0cd", b"ab\0cX");
-        let o = compare_files(&a, &b, MAX_BYTES).unwrap();
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Binary, ByteCmp::DiffersAt(4)));
         let (_t, a, b) = two(b"ab\0cd", b"ab\0cd");
-        let o = compare_files(&a, &b, MAX_BYTES).unwrap();
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Binary, ByteCmp::Same));
         // one binary side is enough
         let (_t, a, b) = two(b"text\n", b"te\0xt\n");
-        let o = compare_files(&a, &b, MAX_BYTES).unwrap();
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Binary, ByteCmp::DiffersAt(2)));
     }
 
@@ -492,12 +706,12 @@ mod tests {
         let mut a = vec![b'x'; SNIFF];
         a.extend_from_slice(b"\0\n");
         let (_t, pa, pb) = two(&a, &a);
-        assert_eq!(compare_files(&pa, &pb, MAX_BYTES).unwrap(), Outcome::Same);
+        assert_eq!(cf(&pa, &pb, MAX_BYTES).unwrap(), Outcome::Same);
         let mut b = a.clone();
         b[0] = b'y';
         let (_t, pa, pb) = two(&a, &b);
         assert!(matches!(
-            compare_files(&pa, &pb, MAX_BYTES).unwrap(),
+            cf(&pa, &pb, MAX_BYTES).unwrap(),
             Outcome::Lines(_)
         ));
     }
@@ -505,35 +719,32 @@ mod tests {
     #[test]
     fn files_over_the_cap_are_compared_by_bytes() {
         let (_t, a, b) = two(b"line1\nline2\n", b"line1\nlineX\n");
-        let o = compare_files(&a, &b, 8).unwrap();
+        let o = cf(&a, &b, 8).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Large, ByteCmp::DiffersAt(10)));
         // one file over the cap is enough
         let (_t, a, b) = two(b"x\n", b"x\nmore text\n");
-        let o = compare_files(&a, &b, 5).unwrap();
+        let o = cf(&a, &b, 5).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Large, ByteCmp::DiffersAt(2)));
         // at the cap it is still a line diff
         let (_t, a, b) = two(b"a\n", b"b\n");
-        assert!(matches!(
-            compare_files(&a, &b, 2).unwrap(),
-            Outcome::Lines(_)
-        ));
+        assert!(matches!(cf(&a, &b, 2).unwrap(), Outcome::Lines(_)));
     }
 
     #[test]
     fn text_files_diff_by_lines_and_equal_ones_are_the_same() {
         let (_t, a, b) = two("가\n나\n".as_bytes(), "가\n다\n".as_bytes());
-        let o = compare_files(&a, &b, MAX_BYTES).unwrap();
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
         assert_eq!(lines(&o).hunks, [1]);
         let (_t, a, b) = two("가\n".as_bytes(), "가\n".as_bytes());
-        assert_eq!(compare_files(&a, &b, MAX_BYTES).unwrap(), Outcome::Same);
+        assert_eq!(cf(&a, &b, MAX_BYTES).unwrap(), Outcome::Same);
         let (_t, a, b) = two(b"a\r\n", b"a\n");
-        assert_eq!(compare_files(&a, &b, MAX_BYTES).unwrap(), Outcome::EolOnly);
+        assert_eq!(cf(&a, &b, MAX_BYTES).unwrap(), Outcome::EolOnly);
     }
 
     #[test]
     fn invalid_utf8_that_decodes_alike_is_still_not_reported_as_the_same() {
         let (_t, a, b) = two(b"ok\n\xff\n", b"ok\n\xfe\n");
-        let o = compare_files(&a, &b, MAX_BYTES).unwrap();
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
         assert_eq!(o, Outcome::Bytes(Why::Encoding, ByteCmp::DiffersAt(3)));
     }
 
@@ -542,7 +753,120 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let f = t.path().join("f");
         std::fs::write(&f, "x").unwrap();
-        assert!(compare_files(t.path(), &f, MAX_BYTES).is_err());
-        assert!(compare_files(&f, &t.path().join("nope"), MAX_BYTES).is_err());
+        assert!(cf(t.path(), &f, MAX_BYTES).is_err());
+        let e = cf(&f, &t.path().join("nope"), MAX_BYTES).unwrap_err();
+        assert!(e.contains("nope"), "the error names the file: {e}");
+        let e = cf(t.path(), &f, MAX_BYTES).unwrap_err();
+        assert!(e.contains(&t.path().display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn a_stopped_byte_compare_returns_none_even_on_endless_streams() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancel);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            flag.store(true, Ordering::Relaxed);
+        });
+        // two endless equal streams: only the flag can end this
+        let r = compare_bytes(std::io::repeat(0), std::io::repeat(0), &cancel).unwrap();
+        assert_eq!(r, None);
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_compare_of_files_is_reported_as_cancelled() {
+        let (_t, a, b) = two(b"a\n", b"b\n");
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            compare_files(&a, &b, MAX_BYTES, &stop).unwrap(),
+            Outcome::Cancelled
+        );
+        let (_t, a, b) = two(b"x\0", b"y\0");
+        assert_eq!(
+            compare_files(&a, &b, MAX_BYTES, &stop).unwrap(),
+            Outcome::Cancelled
+        );
+        assert_eq!(compare_files(&a, &b, 1, &stop).unwrap(), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn a_bounded_stream_ends_even_when_the_file_never_does() {
+        // what `stream` wraps each file in: size at open plus the slack
+        let a = Read::take(std::io::repeat(0), 10 + STREAM_SLACK);
+        let b = Read::take(std::io::repeat(0), 10 + STREAM_SLACK);
+        assert_eq!(cb(a, b), ByteCmp::Same);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_not_a_regular_file_and_is_never_read() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        let e = cf(Path::new("/dev/zero"), &f, MAX_BYTES).unwrap_err();
+        assert!(e.contains("/dev/zero"), "{e}");
+    }
+
+    #[test]
+    fn rejects_non_files_and_cloud_placeholders_with_a_reason() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        assert_eq!(reject(false, false), Some("not a regular file"));
+        assert_eq!(
+            reject(true, true),
+            Some("cloud-only file is not downloaded")
+        );
+        assert_eq!(reject(true, false), None);
+    }
+
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("boom"))
+        }
+    }
+
+    #[test]
+    fn a_read_error_remembers_which_side_failed() {
+        let (xa, xb) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let a = Track {
+            inner: Cursor::new(b"abc"),
+            failed: &xa,
+        };
+        let b = Track {
+            inner: Failing,
+            failed: &xb,
+        };
+        assert!(compare_bytes(a, b, &nc()).is_err());
+        assert!(xb.get() && !xa.get());
+    }
+
+    #[test]
+    fn differing_invalid_bytes_with_other_line_endings_are_an_encoding_difference() {
+        let (_t, a, b) = two(b"ok\xff\r\n", b"ok\xfe\n");
+        let o = cf(&a, &b, MAX_BYTES).unwrap();
+        assert_eq!(o, Outcome::Bytes(Why::Encoding, ByteCmp::DiffersAt(2)));
+    }
+
+    #[test]
+    fn too_many_lines_go_to_the_byte_compare() {
+        let n = MAX_LINES + 1;
+        let (a, mut b) = (vec![b'\n'; n], vec![b'\n'; n]);
+        b[n - 1] = b'x';
+        let (_t, pa, pb) = two(&a, &b);
+        let o = cf(&pa, &pb, MAX_BYTES).unwrap();
+        assert_eq!(
+            o,
+            Outcome::Bytes(Why::Large, ByteCmp::DiffersAt(n as u64 - 1))
+        );
+    }
+
+    #[test]
+    fn rows_are_indices_into_one_copy_of_each_text() {
+        let o = diff_text("a\nb\n", "a\nX\n");
+        let d = lines(&o);
+        assert!(std::mem::size_of::<Row>() <= 12, "rows own no strings");
+        assert_eq!((d.left_len(), d.right_len()), (2, 2));
+        assert_eq!(d.left(&d.rows[0]), Some((1, "a")));
     }
 }
