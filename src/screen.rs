@@ -125,6 +125,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::InvertSelect => t("선택 반전", "Invert selection"),
         Action::CompareFiles => t("파일 내용 비교", "Compare files"),
         Action::CompareDirs => t("폴더 비교·동기화", "Compare folders"),
+        Action::QuickView => t(
+            "빠른 보기 (반대편 패널에 미리보기)",
+            "Quick view (preview in the other panel)",
+        ),
         Action::DirToRight => t("오른쪽으로 복사로 계획", "Plan copy to the right"),
         Action::DirToLeft => t("왼쪽으로 복사로 계획", "Plan copy to the left"),
         Action::DirSkip => t("건너뛰기 전환", "Toggle skip"),

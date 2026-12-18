@@ -78,6 +78,9 @@ pub enum Action {
     CompareFiles,
     /// Compare two folders and copy what differs.
     CompareDirs,
+    /// Preview the cursor entry in the other panel's place (Total Commander's
+    /// Quick View).
+    QuickView,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -336,6 +339,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
@@ -386,6 +390,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::SwitchPanel, &["Tab"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -714,6 +719,18 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
+    }
+    // The trash view follows the panel's Quick View key unless it has its own.
+    if cfg.bind.contains_key("quick_view") && !cfg.trash.contains_key("quick_view") {
+        let keys = km.keys_for(Context::Panel, Action::QuickView);
+        let list = km.maps.entry(Context::Trash).or_default();
+        list.retain(|(_, a)| *a != Action::QuickView);
+        for k in keys {
+            // a key the trash view uses for something else stays with that
+            if !list.iter().any(|(o, _)| *o == k) {
+                list.push((k, Action::QuickView));
+            }
+        }
     }
     (km, warns)
 }
@@ -1171,6 +1188,74 @@ mod tests {
     }
 
     #[test]
+    fn quick_view_has_keys_in_every_preset_and_takes_no_other_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('q', CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(p('q', ALT), Some(Action::QuickView), "{name}");
+            // plain q still quits
+            assert_eq!(p('q', NONE), Some(Action::Quit), "{name}");
+            // the key is only bound in the panel context
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('q'), CTRL),
+                None,
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::QuickView).len(), 2);
+        }
+        assert_eq!(Action::from_name("quick_view"), Some(Action::QuickView));
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('g'), CTRL),
+            Some(Action::QuickView)
+        );
+    }
+
+    #[test]
+    fn a_user_quit_on_ctrl_q_warns_and_keeps_quit_while_alt_q_stays_quick_view() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquit = [\"F10\", \"Ctrl+Q\"]\n"));
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("Ctrl+Q"), "{warns:?}");
+        let p = |m| look(&km, Context::Panel, KeyCode::Char('q'), m);
+        assert_eq!(p(CTRL), Some(Action::Quit));
+        assert_eq!(p(ALT), Some(Action::QuickView));
+    }
+
+    #[test]
+    fn quick_view_can_be_turned_off_from_the_trash_context_too() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let t = |m| look(&km, Context::Trash, KeyCode::Char('q'), m);
+            assert_eq!(t(CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(t(ALT), Some(Action::QuickView), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_user_quick_view_key_reaches_the_trash_context_unless_it_has_its_own() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('g', CTRL), Some(Action::QuickView));
+        assert_eq!(t('q', CTRL), None, "the preset key is gone there too");
+        assert_eq!(t('q', ALT), None);
+        // a trash section of its own wins
+        let (km, warns) = build(&cfg(
+            "[keys.bind]\nquick_view = [\"Ctrl+G\"]\n[keys.trash]\nquick_view = [\"Ctrl+B\"]\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('b', CTRL), Some(Action::QuickView));
+        assert_eq!(t('g', CTRL), None);
+        // nothing set: the presets stay as they are
+        let (km, _) = build(&cfg("[keys]\npreset = \"vim\"\n"));
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('q', CTRL), Some(Action::QuickView));
+    }
+
+    #[test]
     fn dir_compare_has_keys_in_every_preset_and_its_own_context() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -1496,7 +1581,7 @@ preset = "mdir"
 [keys.bind]
 copy        = ["F5", "c"]
 delete      = ["F8", "Delete"]
-quit        = ["F10", "Ctrl+Q"]
+quit        = ["F10", "Ctrl+W"]
 toggle_mode = "Ctrl+T"
 view        = []
 "#;
@@ -1506,7 +1591,7 @@ view        = []
         assert_eq!(p(KeyCode::Char('c'), NONE), Some(Action::Copy));
         assert_eq!(p(KeyCode::Delete, NONE), Some(Action::Delete));
         assert_eq!(p(KeyCode::F(8), NONE), Some(Action::Delete));
-        assert_eq!(p(KeyCode::Char('q'), CTRL), Some(Action::Quit));
+        assert_eq!(p(KeyCode::Char('w'), CTRL), Some(Action::Quit));
         assert_eq!(p(KeyCode::F(10), NONE), Some(Action::Quit));
         assert_eq!(p(KeyCode::Char('q'), NONE), None); // quit replaced
         assert_eq!(p(KeyCode::Char('t'), CTRL), Some(Action::ToggleMode));

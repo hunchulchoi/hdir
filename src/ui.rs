@@ -36,6 +36,9 @@ pub struct PreviewView<'a> {
 
 pub struct View<'a> {
     pub preview: Option<PreviewView<'a>>,
+    /// Classic: Quick View is on and fits the screen, so the preview takes
+    /// the inactive panel's half. Decided once, by the app.
+    pub quick: bool,
     pub mode: Mode,
     pub panels: [&'a Panel; 2],
     pub active: usize,
@@ -624,6 +627,9 @@ fn fixed_rows(mode: Mode) -> u16 {
     }
 }
 
+/// Narrowest screen that still has room for Quick View's two halves.
+pub const QUICK_VIEW_MIN_WIDTH: u16 = 60;
+
 /// Smallest body (panels + preview) that still gets a preview area.
 const MIN_BODY_FOR_PREVIEW: u16 = 12;
 
@@ -1143,9 +1149,25 @@ fn draw_classic(frame: &mut Frame, view: &View) {
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     for (i, r) in halves(a.path).into_iter().enumerate() {
-        let label = crate::i18n::t("경로 ", "Path ");
+        // the half a preview covers has no path of its own to label
+        let covered = view.quick && i != view.active;
+        let label = if covered {
+            ""
+        } else {
+            crate::i18n::t("경로 ", "Path ")
+        };
         let room = (r.width as usize).saturating_sub(label.width() + 1);
         let place = match view.trash[i] {
+            // the half the preview covers has no path to show
+            _ if covered => {
+                let title = view.preview.as_ref().map_or("", |p| p.title.as_str());
+                let label = crate::i18n::t("빠른 보기", "Quick view");
+                if title.is_empty() {
+                    label.to_string()
+                } else {
+                    tail_width(&format!("{label}: {title}"), room)
+                }
+            }
             Some(_) => crate::i18n::t("휴지통", "Trash").to_string(),
             None => title_for(view.panels[i], room),
         };
@@ -1174,6 +1196,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             ..r
         };
         let active = view.active == i;
+        // Quick View: the preview takes the inactive half's place.
+        if !active && view.quick {
+            draw_preview(frame, r, view.preview.as_ref(), theme);
+            continue;
+        }
         let (lines, total, cursor, scroll) = match view.trash[i] {
             Some(tv) => (
                 trash_lines(tv, active, pt, list, view.icons),
@@ -1379,6 +1406,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -1412,6 +1440,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -1856,6 +1885,7 @@ mod tests {
                     os: "macos",
                     mode: BOXED,
                     preview: None,
+                    quick: false,
                     trash: tvs,
                     theme: &th(),
                     panel_themes: [&th(), &th()],
@@ -1909,6 +1939,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: if active == 0 { ta } else { tb },
             panel_themes: [ta, tb],
@@ -1969,6 +2000,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme,
             panel_themes: [theme, theme],
@@ -2237,6 +2269,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2387,6 +2420,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [Some(tv), None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2529,6 +2563,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2539,6 +2574,95 @@ mod tests {
         };
         t.draw(|f| draw(f, &view)).unwrap();
         rows_of(t.backend().buffer())
+    }
+
+    fn render_quick(active: usize, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        render_quick_with(active, true, p, w, h)
+    }
+
+    fn render_quick_flag(quick: bool, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        render_quick_with(0, quick, p, w, h)
+    }
+
+    fn render_quick_with(active: usize, quick: bool, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        let (a, b) = setup();
+        let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let view = View {
+            quick,
+            panels: [&pa, &pb],
+            active,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode: Mode::Classic,
+            preview: Some(PreviewView {
+                title: "my file.txt".into(),
+                body: PreviewBody::Ready(p),
+            }),
+            trash: [None, None],
+            theme: &th(),
+            panel_themes: [&th(), &th()],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            cmdline: None,
+            now: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        rows_of(t.backend().buffer())
+    }
+
+    #[test]
+    fn quick_view_replaces_the_inactive_half_with_the_preview() {
+        let p = Preview::Text {
+            lines: vec!["첫 줄".into(), "second".into()],
+            truncated: false,
+        };
+        let packed = |s: &str| s.replace(' ', "");
+        // active left: the box is the right half
+        let rows = render_quick(0, &p, 100, 30);
+        let all = packed(&rows.join("\n"));
+        assert!(all.contains("미리보기:myfile.txt"), "{rows:?}");
+        assert!(all.contains("첫줄") && all.contains("second"), "{rows:?}");
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(
+            !rows[y].starts_with('┌'),
+            "the left half is the list: {:?}",
+            rows[y]
+        );
+        assert!(rows[y].trim_end().ends_with('┐'), "{:?}", rows[y]);
+        assert!(rows[y + 1].trim_end().ends_with('│'), "{:?}", rows[y + 1]);
+        // the active (left) list still shows its entries; the covered one does not
+        let left: String = rows
+            .iter()
+            .map(|r| r.chars().take(48).collect::<String>())
+            .collect();
+        assert!(left.contains("SubDir"), "{left}");
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+        // active right: the box is the left half
+        let rows = render_quick(1, &p, 100, 30);
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(rows[y].starts_with('┌'), "{:?}", rows[y]);
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+    }
+
+    #[test]
+    fn a_preview_without_the_quick_flag_does_not_cover_a_classic_panel() {
+        // the app decides (it knows the width); the screen just obeys
+        let p = Preview::Text {
+            lines: vec!["secret preview".into()],
+            truncated: false,
+        };
+        let rows = render_quick_flag(false, &p, 50, 20);
+        assert!(!rows.join("").contains("secret"), "{rows:?}");
+        assert!(!rows.join("").replace(' ', "").contains("미리보기"));
     }
 
     #[test]
@@ -2706,6 +2830,7 @@ mod tests {
             os: "macos",
             mode: Mode::Classic,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2903,6 +3028,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            quick: false,
             preview: Some(pv),
             panels: [&pa, &pb],
             active: 0,

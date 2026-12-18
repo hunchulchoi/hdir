@@ -235,6 +235,7 @@ const MENU_FIND: usize = 10;
 const MENU_RENAME: usize = 11;
 const MENU_COMPARE: usize = 12;
 const MENU_DIRCMP: usize = 13;
+const MENU_QUICK: usize = 14;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -370,12 +371,24 @@ pub type PreviewRunner = Arc<dyn Fn(&std::path::Path) -> Preview + Send + Sync>;
 /// Reads the F3 viewer's file off the UI thread; tests may swap in a gated fake.
 pub type ViewerLoader = Arc<dyn Fn(&std::path::Path) -> Preview + Send + Sync>;
 
-/// What the Dev preview shows: a path and, for remote panels, the session
+/// An entry inside an archive, read by a worker (Quick View only).
+#[derive(Debug, Clone)]
+pub struct ArchiveItem {
+    sess: Arc<crate::archive_io::ArchiveSession>,
+    /// The folders of the archive that hold the entry.
+    inner: Vec<String>,
+    name: String,
+    /// A file (a folder or link only gets a one-line note).
+    file: bool,
+}
+
+/// What the preview shows: a path and, for remote panels, the session
 /// that can read it (the same path on another host is a different target).
 #[derive(Debug, Clone)]
 pub struct PreviewTarget {
     pub path: PathBuf,
     pub session: Option<Arc<RemoteSession>>,
+    archive: Option<ArchiveItem>,
 }
 
 impl PartialEq for PreviewTarget {
@@ -384,6 +397,11 @@ impl PartialEq for PreviewTarget {
             && match (&self.session, &other.session) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && match (&self.archive, &other.archive) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.sess, &b.sess),
                 _ => false,
             }
     }
@@ -404,6 +422,9 @@ pub struct PreviewState {
     shown: Option<(PreviewTarget, Preview)>,
     tx: Sender<(u64, PreviewTarget, Preview)>,
     rx: Receiver<(u64, PreviewTarget, Preview)>,
+    /// Set when the worker's result is no longer wanted (an archive
+    /// extraction gives up on it); each request gets a fresh one.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PreviewState {
@@ -425,7 +446,14 @@ impl PreviewState {
             shown: None,
             tx,
             rx,
+            cancel: Arc::default(),
         }
+    }
+
+    /// Tell the running worker to stop; the next one starts clean.
+    fn cancel_in_flight(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel = Arc::default();
     }
 }
 
@@ -631,30 +659,39 @@ fn archive_unsupported() -> String {
     .into()
 }
 
-/// The start of archive entry `name` of folder `inner`, taken out to a temp
-/// copy and read by `loader` (blocking: run it on a worker).
+/// The first `max` bytes of archive entry `name` of folder `inner`, taken
+/// out to a temp copy and read by `loader` (blocking: run it on a worker).
+/// Setting `cancel` makes the extraction give up early.
 fn archive_entry_preview(
     sess: &crate::archive_io::ArchiveSession,
     inner: &[String],
     name: &str,
     loader: &ViewerLoader,
+    max: u64,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Preview {
     let run = || -> Result<Preview, String> {
         let index = sess.index()?;
-        let ordinal = index
-            .node(inner, name)
-            .and_then(|n| n.ordinal)
-            .ok_or_else(|| {
-                crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
-            })?;
+        let node = index.node(inner, name);
+        let ordinal = node.and_then(|n| n.ordinal).ok_or_else(|| {
+            crate::i18n::t("압축 파일에 없는 항목", "No such entry in the archive").to_string()
+        })?;
+        let real_size = node.map_or(0, |n| n.size);
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let file = tmp
             .path()
             .join(crate::archive::view_name(name, cfg!(windows)));
-        // one byte more than the viewer shows: it marks the cut
-        let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
-        crate::archive_io::extract_head(&sess.path, sess.kind, ordinal, max, &file)?;
-        Ok(loader(&file))
+        crate::archive_io::extract_head_cancellable(
+            &sess.path, sess.kind, ordinal, max, &file, cancel,
+        )?;
+        Ok(match loader(&file) {
+            // the temp copy is cut: the entry's own size is the real one
+            Preview::Binary { kind, .. } => Preview::Binary {
+                size: real_size,
+                kind,
+            },
+            other => other,
+        })
     };
     run().unwrap_or_else(Preview::Error)
 }
@@ -747,6 +784,11 @@ pub struct App {
     pub loader: Loader,
     next_load_id: u64,
     page_height: usize,
+    /// Quick View: the other panel's area shows the cursor entry's preview
+    /// (Classic layout, this run only).
+    pub quick_view: bool,
+    /// Width of the last drawn screen; Quick View needs room for two halves.
+    term_width: u16,
     /// Effective theme for the current mode (after any color-depth fallback).
     pub theme: Theme,
     pub mode: Mode,
@@ -953,6 +995,8 @@ impl App {
             loader: Loader::default(),
             next_load_id: 0,
             page_height: 1,
+            quick_view: false,
+            term_width: 80,
             theme: theme::builtin("mdir").expect("mdir is built in"),
             mode: Mode::Classic,
             config_dir: None,
@@ -1172,6 +1216,7 @@ impl App {
         items.push(crate::i18n::t("이름 일괄 변경 (Ctrl+R)", "Rename many (Ctrl+R)").to_string());
         items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
         items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
+        items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -2352,6 +2397,7 @@ impl App {
                     MENU_RENAME => self.panel_action(Action::MultiRename),
                     MENU_COMPARE => self.panel_action(Action::CompareFiles),
                     MENU_DIRCMP => self.panel_action(Action::CompareDirs),
+                    MENU_QUICK => self.panel_action(Action::QuickView),
                     _ => {}
                 }
             }
@@ -2371,6 +2417,8 @@ impl App {
     /// Switch layout mode; the theme follows the per-mode setting.
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        // Dev always previews; coming back to Classic starts without it.
+        self.quick_view = false;
         self.apply_theme();
     }
 
@@ -3267,6 +3315,7 @@ impl App {
             Action::MultiRename => self.open_multi_rename(),
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
+            Action::QuickView => self.toggle_quick_view(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::InvertSelect => {
@@ -3398,40 +3447,68 @@ impl App {
         self.preview.shown_for_wanted()
     }
 
-    /// Dev mode wants a preview that has not arrived yet.
-    pub fn preview_pending(&self) -> bool {
-        self.mode == Mode::Dev && self.preview.wanted.is_some() && self.preview_shown().is_none()
+    /// The flag the running preview worker watches (tests).
+    #[cfg(test)]
+    fn preview_cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.preview.cancel)
     }
 
-    /// Path the Dev preview should show: the active panel's cursor entry.
+    /// Quick View is on and the window is wide enough to show it.
+    fn quick_live(&self) -> bool {
+        self.quick_view && self.mode == Mode::Classic && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
+    }
+
+    /// A preview is on screen (Dev's area or Quick View's half), so it is
+    /// worth computing. Otherwise nothing is read.
+    fn preview_enabled(&self) -> bool {
+        self.mode == Mode::Dev || self.quick_live()
+    }
+
+    /// A preview is wanted and has not arrived yet.
+    pub fn preview_pending(&self) -> bool {
+        self.preview_enabled() && self.preview.wanted.is_some() && self.preview_shown().is_none()
+    }
+
+    /// Path the preview should show: the active panel's cursor entry.
     fn preview_target(&self) -> Option<PreviewTarget> {
-        if self.mode != Mode::Dev
-            || self.viewer.is_some()
-            || self.trash_views[self.active].is_some()
-        {
+        if !self.preview_enabled() || self.trash_views[self.active].is_some() {
             return None;
         }
+        if self.viewer.is_some() {
+            // Keep the answer while the viewer covers the screen: closing it
+            // on the same file needs no second read.
+            return self.preview.wanted.clone();
+        }
         let panel = self.active_panel();
-        if panel.location.is_archive() {
+        if panel.location.is_archive() && self.mode == Mode::Dev {
             return None;
         }
         if panel.loading.is_some() {
             // Navigating: keep what we had instead of flickering.
             return self.preview.wanted.clone();
         }
-        match panel.current() {
-            Some(e) if e.kind != EntryKind::Parent => Some(PreviewTarget {
-                path: panel.cwd.join(&e.os_name),
-                session: panel.location.session().cloned(),
+        let e = panel.current().filter(|e| e.kind != EntryKind::Parent)?;
+        let archive = match panel.location.archive() {
+            Some(sess) => Some(ArchiveItem {
+                sess: Arc::clone(sess),
+                inner: crate::archive::inner_of(&panel.cwd, &sess.path)?,
+                name: e.name.clone(),
+                file: e.kind == EntryKind::File,
             }),
-            _ => None,
-        }
+            None => None,
+        };
+        Some(PreviewTarget {
+            path: panel.cwd.join(&e.os_name),
+            session: panel.location.session().cloned(),
+            archive,
+        })
     }
 
     /// Drop in-flight results and recompute for the current target (the old
     /// result stays on screen until the new one lands).
     fn preview_refresh(&mut self) {
         self.preview.latest_id += 1;
+        self.preview.cancel_in_flight();
         self.preview.requested = false;
         self.preview.wanted_at = Instant::now();
     }
@@ -3446,6 +3523,7 @@ impl App {
             st.wanted_at = Instant::now();
             st.requested = false;
             st.latest_id += 1; // anything in flight is now stale
+            st.cancel_in_flight();
             if st.wanted.is_none() {
                 st.shown = None;
             }
@@ -3459,6 +3537,7 @@ impl App {
             }
         }
         if let Some(target) = st.wanted.clone()
+            && self.viewer.is_none()
             && !st.requested
             && !st.in_flight
             && st.wanted_at.elapsed() >= self.preview_debounce
@@ -3467,21 +3546,29 @@ impl App {
             st.in_flight = true;
             let (id, tx) = (st.latest_id, st.tx.clone());
             let runner = Arc::clone(&self.preview_runner);
+            let cancel = Arc::clone(&st.cancel);
             std::thread::spawn(move || {
                 // A panicking runner must still report back or the single
                 // slot would stay occupied forever.
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        match &target.session {
-                            Some(sess) => {
-                                remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
-                            }
-                            None => runner(&target.path),
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match (&target.archive, &target.session) {
+                        (Some(a), _) if !a.file => Preview::Info(
+                            crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive").into(),
+                        ),
+                        (Some(a), _) => {
+                            // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
+                            let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
+                            archive_entry_preview(&a.sess, &a.inner, &a.name, &runner, max, &cancel)
                         }
-                    }))
-                    .unwrap_or_else(|_| {
-                        Preview::Error(crate::i18n::t("미리보기 실패", "Preview failed").into())
-                    });
+                        (None, Some(sess)) => {
+                            remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
+                        }
+                        (None, None) => runner(&target.path),
+                    }
+                }))
+                .unwrap_or_else(|_| {
+                    Preview::Error(crate::i18n::t("미리보기 실패", "Preview failed").into())
+                });
                 let _ = tx.send((id, target, result));
             });
         }
@@ -3490,6 +3577,33 @@ impl App {
 
     pub fn has_pending_edit(&self) -> bool {
         self.pending_edit.is_some()
+    }
+
+    /// Ctrl+Q: show / hide the preview in the other panel's place.
+    fn toggle_quick_view(&mut self) {
+        if self.mode == Mode::Dev {
+            self.status = Some(
+                crate::i18n::t(
+                    "개발 모드는 이미 미리보기를 보여 줌",
+                    "Dev mode already shows a preview",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.quick_view = !self.quick_view;
+        self.status = Some(if !self.quick_view {
+            crate::i18n::t("빠른 보기 꺼짐", "Quick view off").into()
+        } else if self.term_width < ui::QUICK_VIEW_MIN_WIDTH {
+            crate::i18n::t(
+                "빠른 보기 켜짐 (창이 좁아 넓힐 때까지 보이지 않음)",
+                "Quick view on (hidden until the window is wider)",
+            )
+            .into()
+        } else {
+            crate::i18n::t("빠른 보기 켜짐", "Quick view on").into()
+        });
+        self.preview_refresh();
     }
 
     /// Run the queued edit: `suspend` leaves the TUI, calls the closure (which
@@ -3770,7 +3884,12 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let loader = Arc::clone(&self.viewer_loader);
         std::thread::spawn(move || {
-            let _ = tx.send(archive_entry_preview(&sess, &inner, &name, &loader));
+            // one byte more than the viewer shows: it marks the cut
+            let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let _ = tx.send(archive_entry_preview(
+                &sess, &inner, &name, &loader, max, &never,
+            ));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -5171,6 +5290,7 @@ impl App {
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
+            Action::QuickView => self.toggle_quick_view(),
             Action::Delete => self.open_trash_purge(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
@@ -5582,6 +5702,7 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
+        self.term_width = frame.area().width;
         let now_secs = crate::clock::unix_secs((self.clock)());
         self.drawn_minute = Some(now_secs.div_euclid(60));
         let rows = panel_rows(self.mode, frame.area().height);
@@ -5598,18 +5719,38 @@ impl App {
             Context::Panel
         };
         let fkeys = ui::fkey_bar(&self.settings.keymap, bar_ctx);
-        let preview_view = (self.mode == Mode::Dev).then(|| {
+        let quick = self.quick_live();
+        let trash_note = Preview::Info(
+            crate::i18n::t(
+                "휴지통에서는 미리보기가 없음",
+                "No preview in the trash view",
+            )
+            .into(),
+        );
+        let in_trash = self.trash_views[self.active].is_some();
+        // Quick View says so; Dev keeps what it had instead of flickering.
+        let loading = quick && self.active_panel().loading.is_some();
+        let preview_view = self.preview_enabled().then(|| {
+            // Nothing to name while the answer is a note or "loading".
+            let now = in_trash || loading;
             let title = self
                 .preview
                 .wanted
                 .as_ref()
+                .filter(|_| !now)
                 .and_then(|t| t.path.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let body = match (&self.preview.wanted, self.preview.shown_for_wanted()) {
-                (None, _) => PreviewBody::Idle,
-                (Some(_), Some(p)) => PreviewBody::Ready(p),
-                (Some(_), None) => PreviewBody::Loading,
+            let body = if in_trash {
+                PreviewBody::Ready(&trash_note)
+            } else if loading {
+                PreviewBody::Loading
+            } else {
+                match (&self.preview.wanted, self.preview.shown_for_wanted()) {
+                    (None, _) => PreviewBody::Idle,
+                    (Some(_), Some(p)) => PreviewBody::Ready(p),
+                    (Some(_), None) => PreviewBody::Loading,
+                }
             };
             PreviewView { title, body }
         });
@@ -5623,6 +5764,7 @@ impl App {
             os: std::env::consts::OS,
             mode: self.mode,
             preview: preview_view,
+            quick,
             trash: [self.trash_views[0].as_ref(), self.trash_views[1].as_ref()],
             theme: &themes[self.active],
             panel_themes: [&themes[0], &themes[1]],
@@ -6240,7 +6382,8 @@ mod tests {
                 "파일 찾기 (Alt+F7)",
                 "이름 일괄 변경 (Ctrl+R)",
                 "파일 내용 비교 (Ctrl+K)",
-                "폴더 비교 (Ctrl+Y)"
+                "폴더 비교 (Ctrl+Y)",
+                "빠른 보기 (Ctrl+Q)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -7603,6 +7746,345 @@ mod tests {
         assert!(help.contains("F12") && help.contains("최근 경로"), "{help}");
     }
 
+    // ---- HDIR-153: quick view ----
+
+    mod quick_view {
+        use super::*;
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+        fn quick_app() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            app.preview_debounce = Duration::ZERO;
+            (t, app)
+        }
+
+        fn toggle(app: &mut App) {
+            press_mods(app, KeyCode::Char('q'), CTRL);
+        }
+
+        /// The text of columns `from..to` of every row.
+        fn cols(app: &mut App, w: u16, h: u16, from: u16, to: u16) -> Vec<String> {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..h)
+                .map(|y| (from..to).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect()
+        }
+
+        fn left(app: &mut App) -> String {
+            cols(app, 100, 20, 0, 50).join("\n")
+        }
+
+        fn right(app: &mut App) -> String {
+            cols(app, 100, 20, 50, 100).join("\n")
+        }
+
+        #[test]
+        fn toggle_on_previews_the_cursor_file_in_the_inactive_panel_area() {
+            let (t, mut app) = quick_app();
+            fs::write(t.path().join("my 'q' 파일.txt"), "hello quick\n둘째 줄\n").unwrap();
+            app.active_panel_mut().reload();
+            cursor_to(&mut app, "my 'q' 파일.txt");
+            assert_eq!(draw_text(&mut app, 100, 20).matches("bdir").count(), 2);
+            toggle(&mut app);
+            app.tick();
+            assert!(app.preview_pending(), "computed on a worker, not inline");
+            settle_preview(&mut app);
+            let r = right(&mut app).replace(' ', "");
+            assert!(r.contains("미리보기:my'q'파일.txt"), "{r}");
+            assert!(r.contains("helloquick"), "{r}");
+            assert!(r.contains("둘째줄"), "{r}");
+            // the active panel keeps its listing, the other one is covered
+            let l = left(&mut app);
+            assert!(l.contains("bdir") && l.contains("adir"), "{l}");
+            assert!(!right(&mut app).contains("bdir"));
+            assert_eq!(app.active, 0);
+        }
+
+        #[test]
+        fn moving_the_cursor_updates_the_preview() {
+            let (_t, mut app) = quick_app();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            toggle(&mut app);
+            settle_preview(&mut app);
+            assert!(right(&mut app).contains("content of f.txt"));
+            cursor_to(&mut app, "bdir");
+            press(&mut app, KeyCode::Up); // adir
+            press(&mut app, KeyCode::Down); // bdir
+            press(&mut app, KeyCode::Down); // f.txt
+            press(&mut app, KeyCode::Up); // bdir
+            settle_preview(&mut app);
+            let r = right(&mut app);
+            assert!(r.contains("content of bdir"), "{r}");
+            assert!(!r.contains("content of f.txt"), "{r}");
+            assert!(log.lock().unwrap().contains(&"bdir".to_string()));
+        }
+
+        #[test]
+        fn a_folder_shows_the_summary() {
+            let (_t, mut app) = quick_app();
+            cursor_to(&mut app, "adir");
+            toggle(&mut app);
+            settle_preview(&mut app);
+            let r = right(&mut app).replace(' ', "");
+            assert!(r.contains("폴더0개,파일1개"), "{r}");
+            assert!(r.contains("총크기"), "{r}");
+        }
+
+        #[test]
+        fn toggle_off_restores_the_panel_exactly() {
+            let (_t, mut app) = quick_app();
+            let log = counting_runner(&mut app);
+            // the other panel has its own cursor and selection
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Char(' '));
+            cursor_to(&mut app, "bdir");
+            let want = (
+                app.panels[1].cwd.clone(),
+                app.panels[1].cursor,
+                app.panels[1].selected.clone(),
+            );
+            assert!(!want.2.is_empty());
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "adir");
+            toggle(&mut app);
+            settle_preview(&mut app);
+            assert!(!right(&mut app).contains("bdir"));
+            toggle(&mut app);
+            app.tick();
+            assert!(!app.quick_view);
+            assert_eq!(
+                (
+                    app.panels[1].cwd.clone(),
+                    app.panels[1].cursor,
+                    app.panels[1].selected.clone()
+                ),
+                want
+            );
+            assert!(right(&mut app).contains("bdir"), "listing is back");
+            assert!(app.preview_shown().is_none());
+            let seen = log.lock().unwrap().len();
+            for _ in 0..5 {
+                cursor_to(&mut app, "f.txt");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert_eq!(log.lock().unwrap().len(), seen, "no work once off");
+        }
+
+        #[test]
+        fn tab_keeps_quick_view_and_previews_for_the_new_active_panel() {
+            let (_t, mut app) = quick_app();
+            let _log = counting_runner(&mut app);
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "adir");
+            toggle(&mut app);
+            settle_preview(&mut app);
+            assert!(right(&mut app).contains("content of adir"));
+            press(&mut app, KeyCode::Tab);
+            assert!(app.quick_view);
+            settle_preview(&mut app);
+            // now the left half is the preview of the right panel's cursor
+            let l = left(&mut app);
+            assert!(l.contains("content of f.txt"), "{l}");
+            let r = right(&mut app);
+            assert!(r.contains("bdir") && !r.contains("content of"), "{r}");
+        }
+
+        #[test]
+        fn it_is_a_no_op_with_a_message_in_dev_mode() {
+            let (_t, mut app) = quick_app();
+            app.set_mode(Mode::Dev);
+            toggle(&mut app);
+            assert!(!app.quick_view);
+            assert!(app.status.is_some());
+            app.set_mode(Mode::Classic);
+            toggle(&mut app);
+            assert!(app.quick_view);
+            // switching the layout drops it so Classic comes back as it was
+            app.set_mode(Mode::Dev);
+            app.set_mode(Mode::Classic);
+            assert!(!app.quick_view);
+        }
+
+        #[test]
+        fn narrow_windows_fall_back_and_do_no_preview_work() {
+            let (_t, mut app) = quick_app();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            toggle(&mut app);
+            let rows = draw_text(&mut app, 50, 20);
+            assert_eq!(rows.matches("bdir").count(), 2, "both lists: {rows}");
+            for _ in 0..5 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(log.lock().unwrap().is_empty());
+            // wide again: it works
+            draw_text(&mut app, 100, 20);
+            settle_preview(&mut app);
+            assert!(right(&mut app).contains("content of f.txt"));
+        }
+
+        #[test]
+        fn esc_does_not_close_it_and_f3_still_opens_the_viewer() {
+            let (_t, mut app) = quick_app();
+            cursor_to(&mut app, "f.txt");
+            toggle(&mut app);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.quick_view);
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_some());
+        }
+
+        fn ctrl_q(app: &mut App) {
+            press_mods(app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        }
+
+        #[test]
+        fn the_path_bar_of_the_preview_half_names_the_preview() {
+            let (_t, mut app) = quick_app();
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            let rows = cols(&mut app, 100, 20, 0, 100);
+            let packed = rows[1].replace(' ', "");
+            assert_eq!(packed.matches("경로").count(), 1, "{packed}");
+            assert!(packed.contains("빠른보기:f.txt"), "{packed}");
+            // it is on the preview's half (the right one while the left is active)
+            let right_half: String = cols(&mut app, 100, 20, 50, 100)[1].replace(' ', "");
+            assert!(right_half.contains("빠른보기:f.txt"), "{right_half}");
+            ctrl_q(&mut app);
+            let rows = cols(&mut app, 100, 20, 0, 100);
+            assert_eq!(rows[1].replace(' ', "").matches("경로").count(), 2);
+        }
+
+        #[test]
+        fn the_trash_view_shows_a_note_and_toggles_off_there() {
+            let (_t, mut app, _f) = fixture_trash();
+            app.preview_debounce = Duration::ZERO;
+            app.panel_action(Action::TrashView);
+            settle(&mut app);
+            assert!(app.trash_views[0].is_some());
+            ctrl_q(&mut app);
+            assert!(app.quick_view, "toggled from the trash view");
+            app.tick();
+            let r = right(&mut app).replace(' ', "");
+            assert!(r.contains("휴지통에서는미리보기가없음"), "{r}");
+            assert!(!app.preview_pending());
+            ctrl_q(&mut app);
+            assert!(!app.quick_view);
+        }
+
+        #[test]
+        fn a_loading_panel_shows_loading_not_the_old_preview() {
+            let (_t, mut app) = quick_app();
+            let _log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            assert!(right(&mut app).contains("content of f.txt"));
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.active_panel().loading.is_some());
+            let r = right(&mut app);
+            assert!(r.replace(' ', "").contains("읽는중…"), "{r}");
+            assert!(!r.contains("content of"), "{r}");
+        }
+
+        #[test]
+        fn closing_the_viewer_on_the_same_file_does_not_read_it_again() {
+            let (_t, mut app) = quick_app();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            let reads = log.lock().unwrap().len();
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_some());
+            for _ in 0..3 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.viewer.is_none());
+            app.tick();
+            settle_preview(&mut app);
+            std::thread::sleep(Duration::from_millis(20));
+            app.tick();
+            assert!(right(&mut app).contains("content of f.txt"));
+            assert_eq!(log.lock().unwrap().len(), reads, "no second read");
+        }
+
+        #[test]
+        fn dev_mode_keeps_the_old_preview_while_the_panel_loads() {
+            let (_t, mut app) = quick_app();
+            let _log = counting_runner(&mut app);
+            app.set_mode(Mode::Dev);
+            cursor_to(&mut app, "f.txt");
+            app.tick();
+            settle_preview(&mut app);
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.active_panel().loading.is_some());
+            let rows = draw_text(&mut app, 100, 30);
+            // the panel's own title says it is loading; the preview keeps its text
+            assert!(rows.contains("content of f.txt"), "{rows}");
+            assert!(rows.contains("미리보기: f.txt"), "{rows}");
+        }
+
+        #[test]
+        fn no_preview_request_goes_out_while_the_viewer_is_open() {
+            let (t, mut app) = quick_app();
+            fs::write(t.path().join("g.txt"), "g").unwrap();
+            app.active_panel_mut().reload();
+            let log = counting_runner(&mut app);
+            cursor_to(&mut app, "f.txt");
+            ctrl_q(&mut app);
+            settle_preview(&mut app);
+            app.preview_debounce = Duration::from_millis(120);
+            cursor_to(&mut app, "g.txt");
+            app.tick(); // g.txt is wanted now, but waits out the debounce
+            press(&mut app, KeyCode::F(3));
+            assert!(app.viewer.is_some());
+            std::thread::sleep(Duration::from_millis(200));
+            for _ in 0..3 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(!log.lock().unwrap().contains(&"g.txt".to_string()));
+            press(&mut app, KeyCode::Char('q'));
+            settle_preview(&mut app);
+            assert!(log.lock().unwrap().contains(&"g.txt".to_string()));
+        }
+
+        #[test]
+        fn help_and_the_menu_list_quick_view() {
+            let (_t, mut app) = quick_app();
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("빠른 보기") && help.contains("Ctrl+Q"),
+                "{help}"
+            );
+            app.screen = None;
+            app.open_main_menu();
+            let items = menu_items(&app);
+            assert!(items[MENU_QUICK].contains("Ctrl+Q"), "{items:?}");
+            for _ in 0..MENU_QUICK {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.quick_view);
+        }
+    }
+
     // ---- HDIR-148: find files ----
 
     mod find_files {
@@ -8494,7 +8976,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_DIRCMP + 1);
+            assert_eq!(items.len(), MENU_QUICK + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -8799,7 +9281,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_DIRCMP + 1);
+            assert_eq!(menu_items(&app).len(), MENU_QUICK + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -8940,7 +9422,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_DIRCMP + 1);
+            assert_eq!(menu_items(&app).len(), MENU_QUICK + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -13650,6 +14132,33 @@ mod tests {
         }
 
         #[test]
+        fn quick_view_of_a_remote_panel_reads_the_head_over_ssh() {
+            let (_t, mut app, f) = env();
+            serve_files(&f, "remote quick 한글\n");
+            app.preview_debounce = Duration::ZERO;
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            let before = cmds(&f).len();
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            wait_preview(&mut app);
+            assert_eq!(
+                app.preview_shown(),
+                Some(&Preview::Text {
+                    lines: vec!["remote quick 한글".into()],
+                    truncated: false
+                })
+            );
+            assert!(cmds(&f).len() > before);
+            let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
+            assert!(rows.contains("미리보기:a.txt"), "{rows}");
+            assert!(rows.contains("remotequick한글"), "{rows}");
+            // the remote panel is still the remote listing, one half only
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+        }
+
+        #[test]
         fn remote_preview_is_not_confused_with_a_local_file_of_the_same_path() {
             let (_t, mut app, f) = env();
             serve_files(&f, "remote text\n");
@@ -15968,6 +16477,161 @@ mod tests {
             assert!(rows.contains("docs"), "{rows}");
             assert!(rows.contains("readme"), "{rows}");
             assert!(rows.contains("12B"), "{rows}");
+        }
+
+        #[test]
+        fn quick_view_extracts_only_what_the_preview_shows() {
+            let (_t, mut app) = env();
+            let big = app.panels[0].cwd.join("big.zip");
+            {
+                let mut w = zip::ZipWriter::new(fs::File::create(&big).unwrap());
+                let o = zip::write::SimpleFileOptions::default();
+                w.start_file("big.txt", o).unwrap();
+                w.write_all(&vec![b'x'; 300_000]).unwrap();
+                w.finish().unwrap();
+            }
+            app.active_panel_mut().reload();
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&sizes);
+            app.preview_runner = Arc::new(move |p: &Path| {
+                log.lock().unwrap().push(fs::metadata(p).unwrap().len());
+                Preview::Empty
+            });
+            app.preview_debounce = Duration::ZERO;
+            cursor_to(&mut app, "big.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "big.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            let limit = preview::Limits::PREVIEW.max_bytes as u64;
+            assert_eq!(*sizes.lock().unwrap(), vec![limit + 4]);
+        }
+
+        /// A zip next to `a.zip` with one entry; the panel is reloaded.
+        fn add_zip(app: &mut App, zip_name: &str, entry: &str, body: &[u8]) {
+            let path = app.panels[0].cwd.join(zip_name);
+            let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file(entry, o).unwrap();
+            w.write_all(body).unwrap();
+            w.finish().unwrap();
+            app.active_panel_mut().reload();
+        }
+
+        #[test]
+        fn a_big_binary_entry_shows_its_real_size_not_the_cut_copy() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let mut body = vec![0u8; 200_000];
+            body[0] = 0x7f;
+            add_zip(&mut app, "bin.zip", "data.bin", &body);
+            cursor_to(&mut app, "bin.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "data.bin");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            match app.preview_shown() {
+                Some(Preview::Binary { size, .. }) => assert_eq!(*size, 200_000),
+                other => panic!("{other:?}"),
+            }
+            // the viewer's loader (cut at its own limit) is fixed up the same way
+            let sess = app.panels[0].location.archive().cloned().unwrap();
+            let loader: ViewerLoader = Arc::new(preview::preview_path);
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let p = archive_entry_preview(&sess, &[], "data.bin", &loader, 1000, &never);
+            assert!(matches!(p, Preview::Binary { size: 200_000, .. }), "{p:?}");
+        }
+
+        #[test]
+        fn the_cut_marker_survives_a_four_byte_char_at_the_limit() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let limit = preview::Limits::PREVIEW.max_bytes;
+            let mut body = "a".repeat(limit - 1).into_bytes();
+            body.extend("😀".as_bytes()); // bytes limit-1 .. limit+3
+            body.extend(b"more");
+            add_zip(&mut app, "emoji.zip", "t.txt", &body);
+            cursor_to(&mut app, "emoji.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "t.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            match app.preview_shown() {
+                Some(Preview::Text { truncated, .. }) => assert!(*truncated),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn moving_on_cancels_the_archive_preview_in_flight() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            let gate = Arc::new(Mutex::new(()));
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (g, st) = (Arc::clone(&gate), Arc::clone(&started));
+            app.preview_runner = Arc::new(move |_p: &Path| {
+                st.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _wait = g.lock().unwrap();
+                Preview::Info("first".into())
+            });
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            let held = gate.lock().unwrap();
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            let start = Instant::now();
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "never started");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let flag = app.preview_cancel_flag();
+            assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+            cursor_to(&mut app, "docs");
+            app.tick();
+            assert!(
+                flag.load(std::sync::atomic::Ordering::SeqCst),
+                "told to stop"
+            );
+            drop(held);
+            settle_preview(&mut app);
+            assert_eq!(
+                app.preview_shown(),
+                Some(&Preview::Info("압축 파일 안의 폴더".into())),
+                "the new target is not stuck behind the old one"
+            );
+        }
+
+        #[test]
+        fn quick_view_previews_archive_entries() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            open_zip(&mut app);
+            cursor_to(&mut app, "readme.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            app.tick();
+            assert!(app.preview_pending(), "extracted on a worker");
+            settle_preview(&mut app);
+            let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
+            assert!(rows.contains("미리보기:readme.txt"), "{rows}");
+            assert!(rows.contains("hello안녕"), "{rows}");
+            // a folder in the archive is only named, nothing is extracted
+            cursor_to(&mut app, "docs");
+            settle_preview(&mut app);
+            let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
+            assert!(rows.contains("압축파일안의폴더"), "{rows}");
+            // the archive panel is untouched
+            assert!(app.panels[0].location.is_archive());
+            assert_eq!(names(&app), vec!["..", "docs", "readme.txt"]);
+            // an entry whose name has spaces and a quote
+            enter_folder(&mut app, "docs");
+            enter_folder(&mut app, "sub dir");
+            cursor_to(&mut app, "it's.txt");
+            settle_preview(&mut app);
+            let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
+            assert!(rows.contains("quote"), "{rows}");
         }
     }
 }
