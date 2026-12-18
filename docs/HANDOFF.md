@@ -58,12 +58,12 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 
 | 이슈 | 내용 | 상태 |
 |---|---|---|
-| HDIR-131 | Windows DACL 변경이 이름이 비슷한 항목에 닿지 않게 함 | PR #57 |
-| HDIR-129 | Windows 다운로드 권한: 안내 문구·속도·테스트 | #57 머지 뒤 Windows 세션 담당 예정 |
-| HDIR-128 | Windows 업로드: 비공개 로컬 항목이 서버에서 기본 권한이 됨 | 정책 결정 필요 |
-| HDIR-132 | Windows: 자모가 분리된(NFD) 이름을 하나만 받으면 실패 | tar.exe를 Rust `tar` 크레이트로 바꿀지 결정 필요 |
-| HDIR-115 | user.* 스캔의 getfattr 경로 실제 테스트 | 서버에 `attr` 패키지 설치 필요 |
-| HDIR-126 | FreeBSD 등 기타 서버 원본의 확장 속성 | 확인할 서버 없음 |
+| HDIR-129 | Windows 다운로드 권한: 안내 문구·속도·테스트 | Windows 세션 담당 예정 |
+| HDIR-137 | Windows: 받은 폴더 링크의 규칙을 비운 뒤 물려받을 규칙이 없으면 열거나 지울 수 없음 (#57 리뷰 Medium) | Windows 세션 담당 제안 |
+| HDIR-138 | Windows 업로드: 권한을 따로 정한 항목 찾기가 큰 폴더에서 느림 (#62 리뷰 Medium) | Backlog |
+| HDIR-115 | user.* 스캔의 getfattr 경로 실제 테스트 | 테스트는 브랜치 `m10-getfattr-test`, 서버에 `attr` 설치 필요 |
+
+결정된 것(2026-12-18): #57(HDIR-131) 머지, HDIR-126 취소, HDIR-128은 서버 기본 권한 유지 + 따로 막아 둔 항목이 있으면 안내(#62), HDIR-132는 받기만 `tar` 크레이트로.
 
 ## 5. 구조 지도
 
@@ -81,6 +81,7 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 | `config.rs`, `theme.rs`, `keymap.rs` | config.toml(toml_edit 저장), 테마(기본 mdir), 키맵(mdir/vim 프리셋) |
 | `preview.rs`, `assoc.rs`, `launcher.rs`, `editor.rs`, `cmdline.rs` | 미리보기, 확장자 연결, 프로세스 실행, $EDITOR, `:` 명령줄 |
 | `servers.rs`, `session.rs`, `remote.rs`, `remote_ops.rs`, `transfer.rs` | ssh config·서버 목록, ControlMaster 세션(취소 가능한 실행), 원격 명령·scp argv·파서, 원격 파일 작업, 원격이 낀 F5/F6 |
+| `untar.rs` | Windows 받기: tar 스트림을 프로세스 안에서 풀기(이름 그대로, Windows 이름 검사). `session::run_pipe_through_file`이 `[UNTAR, stage]`를 보고 부름 |
 | `shell/hdir.{zsh,bash,fish,ps1}` | `h` 함수 (종료 시 cd) |
 | `themes/*.toml` | 내장 테마 |
 | `tests/` | smoke, shell·shell_pwsh(셸 함수 E2E), linux_trash(XDG 격리 실제 휴지통), windows_trash, i18n_global, ssh_real·ssh_real_nomaster(`HDIR_SSH_HOST`, 또는 `scripts/ssh-docker-test.sh`), readme(README 설정 예시가 경고 없이 읽히는지) |
@@ -89,7 +90,7 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 
 - **휴지통은 OS 기능만 사용** (사용자 결정). 자체 인덱스·freedesktop 직접 구현 금지. trash crate `restore_all`은 디렉터리 symlink를 복원 못 함(IsADirectory, Linux 실측) → symlink 항목 복원 거부 가드.
 - **Windows**: 휴지통·PowerShell 셸 통합·확장자 연결·드라이브·SSH 패널까지 구현됨(HDIR-66~72 완료). ssh 연결 유지가 없어 명령마다 로그인하고, 서버 간 직접 복사는 지원하지 않는다. 제한은 README 참고.
-- **Windows의 tar.exe**: 이름을 시스템 코드 페이지로 다룬다. 업로드할 이름에 그 코드 페이지에 없는 글자가 있으면 거부하고, 한국어 Windows에서는 CP949에 없는 글자가 든 이름을 풀지 못하거나 tar.exe가 죽는다(README에 안내).
+- **Windows의 tar.exe**: 이름을 시스템 코드 페이지로 다룬다. 업로드(묶기)에만 쓰며, 업로드할 이름에 그 코드 페이지에 없는 글자가 있으면 거부한다. 받기(풀기)는 `src/untar.rs`가 `tar` 크레이트로 프로세스 안에서 한다(HDIR-132): 이름을 보낸 그대로 만들고(NFD 유지), `..`·`:`·`\\`·장치 이름·끝 점/공백은 거부.
 - **Windows 확장자 연결**: cmd.exe는 배치 파일의 인자를 다시 해석한다. `assoc::PS_GUARD`가 특수 문자가 든 이름에서 안전한 인자만 허용한다. 규칙 스크립트를 고치면 `names_that_would_not_stay_names_are_not_run` 테스트에 사례를 더할 것.
 - **Windows 실제 휴지통 테스트**는 `#[ignore]`라 게이트에서 빠진다. `trash.rs`를 바꾸면 Windows에서 `cargo test --test windows_trash -- --ignored`를 돌릴 것(자기가 만든 항목만 지움).
 - **scp (OpenSSH 9+ SFTP 모드)**: 원격 경로는 따옴표 없이 raw, 다운로드 원본의 `* ? [ ] \`는 backslash escape. legacy 모드(-O)는 stage 서버에서 실패 → 미검증. `remote::ScpMode`, `scp_mode_from_version`.

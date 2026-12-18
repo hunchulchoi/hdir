@@ -35,6 +35,7 @@ pub mod trash;
 pub mod tree;
 pub mod ui;
 pub mod undo;
+pub mod untar;
 pub mod vfs;
 pub mod viewer;
 
