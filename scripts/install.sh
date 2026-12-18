@@ -20,7 +20,8 @@
 #
 # 테스트 전용 환경 변수 (for tests only; the real pinned hashes are never weakened by default):
 #   HDIR_INSTALL_TEST_SHA256     기대 해시를 이 값으로 바꿈 (가짜 아카이브 검증용)
-#   HDIR_INSTALL_TEST_NO_SYSTEM  1이면 fc-cache를 실행하지 않음
+#   HDIR_INSTALL_TEST_NO_SYSTEM  1이면 fc-cache를 실행하지 않고, --skip-build(또는 TEST_CARGO)를 요구함
+#   HDIR_INSTALL_TEST_CARGO      NO_SYSTEM과 함께일 때 cargo 대신 실행할 가짜 cargo 경로
 #   HDIR_INSTALL_SOURCE_ONLY     1이면 함수만 읽고 실행하지 않음
 
 FONT_VERSION=v3.5.1
@@ -83,14 +84,24 @@ repo_root() {
   dirname -- "$dir"
 }
 
+# 테스트 전용: HDIR_INSTALL_TEST_NO_SYSTEM=1일 때만 HDIR_INSTALL_TEST_CARGO(가짜 cargo 경로)를 쓴다
+cargo_cmd() {
+  if [ "${HDIR_INSTALL_TEST_NO_SYSTEM:-}" = 1 ] && [ -n "${HDIR_INSTALL_TEST_CARGO:-}" ]; then
+    printf '%s\n' "$HDIR_INSTALL_TEST_CARGO"
+  else
+    printf '%s\n' cargo
+  fi
+}
+
 install_hdir() {
-  if ! command -v cargo >/dev/null 2>&1; then
+  ih_cargo=$(cargo_cmd)
+  if ! command -v "$ih_cargo" >/dev/null 2>&1; then
     say 'cargo를 찾을 수 없습니다. Rust를 먼저 설치하세요: https://rustup.rs'
     exit 1
   fi
   root=$(repo_root) || exit 1
   say "hdir 설치: cargo install --path $root --locked"
-  if ! cargo install --path "$root" --locked; then
+  if ! "$ih_cargo" install --path "$root" --locked; then
     say 'cargo install이 실패했습니다.'
     exit 1
   fi
@@ -121,11 +132,15 @@ sha256_of() {
 # expected_sha256 zip|tar
 expected_sha256() {
   # 테스트 전용 환경 변수는 로컬 아카이브(--font-archive)와 함께일 때만 따른다
-  if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ] && [ -n "$FONT_ARCHIVE" ]; then
-    say '경고: HDIR_INSTALL_TEST_SHA256 때문에 기대 해시를 바꿨습니다 (테스트 전용).' >&2
-    printf '%s\n' "$HDIR_INSTALL_TEST_SHA256"
-  elif [ "$1" = zip ]; then
-    if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ]; then say '경고: HDIR_INSTALL_TEST_SHA256은 --font-archive와 함께일 때만 쓰므로 무시합니다.' >&2; fi
+  if [ -n "${HDIR_INSTALL_TEST_SHA256:-}" ]; then
+    if [ -n "$FONT_ARCHIVE" ]; then
+      say '경고: HDIR_INSTALL_TEST_SHA256 때문에 기대 해시를 바꿨습니다 (테스트 전용).' >&2
+      printf '%s\n' "$HDIR_INSTALL_TEST_SHA256"
+      return 0
+    fi
+    say '경고: HDIR_INSTALL_TEST_SHA256은 --font-archive와 함께일 때만 쓰므로 무시합니다.' >&2
+  fi
+  if [ "$1" = zip ]; then
     printf '%s\n' "$FONT_SHA256_ZIP"
   else
     printf '%s\n' "$FONT_SHA256_TARXZ"
@@ -136,9 +151,9 @@ file_size() { wc -c <"$1" | tr -d ' '; }
 
 download() {
   if command -v curl >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -fsSL -o "$2" -- "$1"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$2" -- "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only -q -O "$2" -- "$1"
+    wget -q -O "$2" -- "$1"
   else
     say 'curl 또는 wget이 필요합니다.'
     return 1
@@ -240,9 +255,24 @@ terminal_font_help() {
 
 config_path() { printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/hdir/config.toml"; }
 
+# resolve_link PATH: 심볼릭 링크를 끝까지 따라간 경로 (링크가 아니면 그대로)
+resolve_link() {
+  rl_path=$1
+  rl_n=0
+  while [ -L "$rl_path" ] && [ "$rl_n" -lt 20 ]; do
+    rl_t=$(readlink "$rl_path") || return 1
+    case $rl_t in
+      /*) rl_path=$rl_t ;;
+      *) rl_path=$(dirname -- "$rl_path")/$rl_t ;;
+    esac
+    rl_n=$((rl_n + 1))
+  done
+  printf '%s\n' "$rl_path"
+}
+
 # config.toml 최상위에 icons = "nerd"를 넣음. 기존 내용은 그대로, 중복 없음.
 set_icons_nerd() {
-  si_cfg=$1
+  si_cfg=$(resolve_link "$1") || return 1
   si_line='icons = "nerd"'
   if [ ! -f "$si_cfg" ]; then
     mkdir -p -- "$(dirname -- "$si_cfg")" || return 1
@@ -293,7 +323,16 @@ rc_for() {
   case $1 in
     bash)
       # macOS 터미널은 로그인 셸이라 .bash_profile을 읽는다
-      if [ "$(uname -s)" = Darwin ]; then printf '%s\n' "$HOME/.bash_profile"; else printf '%s\n' "$HOME/.bashrc"; fi
+      # 로그인 bash는 .bash_profile, .bash_login, .profile 중 처음 있는 것만 읽으므로,
+      # 이미 있는 것을 가리지 않게 그 순서로 고른다. 하나도 없으면 .bash_profile을 만든다.
+      if [ "$(uname -s)" = Darwin ]; then
+        for rf_name in .bash_profile .bash_login .profile; do
+          if [ -f "$HOME/$rf_name" ]; then printf '%s\n' "$HOME/$rf_name"; return 0; fi
+        done
+        printf '%s\n' "$HOME/.bash_profile"
+      else
+        printf '%s\n' "$HOME/.bashrc"
+      fi
       ;;
     zsh) printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
     fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
@@ -361,6 +400,10 @@ main() {
     shift
   done
 
+  if [ "${HDIR_INSTALL_TEST_NO_SYSTEM:-}" = 1 ] && [ "$SKIP_BUILD" = 0 ] && [ -z "${HDIR_INSTALL_TEST_CARGO:-}" ]; then
+    say 'HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 cargo install을 하지 않습니다. --skip-build를 주세요.'
+    exit 2
+  fi
   if [ "$SKIP_BUILD" = 0 ]; then install_hdir; else say '[1] hdir 설치: 건너뜀 (--skip-build)'; fi
 
   font_ready=0

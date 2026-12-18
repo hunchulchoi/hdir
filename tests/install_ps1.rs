@@ -426,14 +426,13 @@ fn the_build_step_runs_cargo_install_on_the_repo_root_locked() {
     fs::create_dir(&bin).unwrap();
     let log = e.base.join("cargo.log");
     fs::write(bin.join("cargo.cmd"), "@echo %*> \"%CARGO_LOG%\"\r\n").unwrap();
-    let path = format!(
-        "{};{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let fake = bin.join("cargo.cmd");
     let (ok, out) = e.run(
         &["-Yes", "-NoFont", "-NoShell"],
-        &[("PATH", &path), ("CARGO_LOG", &log.to_string_lossy())],
+        &[
+            ("HDIR_INSTALL_TEST_CARGO", &fake.to_string_lossy()),
+            ("CARGO_LOG", &log.to_string_lossy()),
+        ],
     );
     assert!(ok, "{out}");
     // the repo path is Korean and cmd writes the OEM code page: read lossily
@@ -634,9 +633,10 @@ fn profiles_with_their_own_font_are_warned_about_and_icons_are_not_assumed() {
     assert!(ok, "{out}");
     assert!(out.contains("PS7") && out.contains("Consolas"), "{out}");
     assert!(out.contains("Old") && !out.contains("Fine"), "{out}");
-    // the terminal font counts as not changed: icons = "nerd" is suggested
-    assert!(out.contains("icons = \"nerd\""), "{out}");
-    assert!(!out.contains("(auto)"), "{out}");
+    // auto resolves the font per profile, so icons = "nerd" is not recommended
+    assert!(!out.contains("icons = \"nerd\""), "{out}");
+    assert!(out.contains("auto"), "{out}");
+    assert!(!e.config().exists());
     // defaults still got the font
     let new = fs::read_to_string(e.wt()).unwrap();
     assert!(new.contains(FAMILY), "{new}");
@@ -691,4 +691,84 @@ fn a_failing_step_sets_the_exit_code_but_later_steps_still_run() {
         fs::read_to_string(&profile).unwrap().contains("hdir.ps1"),
         "{out}"
     );
+}
+
+#[test]
+fn icons_nerd_flag_is_honoured_but_names_the_overriding_profiles() {
+    need_pwsh!();
+    let e = env();
+    e.write_wt(
+        "{ \"profiles\": { \"defaults\": {}, \"list\": [ { \"name\": \"PS7\", \"font\": { \"face\": \"Consolas\" } } ] } }",
+    );
+    let (ok, out) = e.run_yes(&["-NoShell", "-IconsNerd"]);
+    assert!(ok, "{out}");
+    assert_eq!(
+        fs::read_to_string(e.config()).unwrap(),
+        "icons = \"nerd\"\n"
+    );
+    assert!(out.contains("-IconsNerd") && out.contains("PS7"), "{out}");
+}
+
+#[test]
+fn a_cp949_looking_profile_is_not_rewritten() {
+    need_pwsh!();
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    // "# \u{c9d5}\u{c9d6}" in CP949 happens to be valid UTF-8 ("# \u{a1}\u{a2}")
+    let original = b"# \xC2\xA1\xC2\xA2\r\n".to_vec();
+    fs::write(&profile, &original).unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(!ok, "{out}");
+    assert_eq!(fs::read(&profile).unwrap(), original);
+    assert!(
+        out.contains("hdir.ps1"),
+        "the manual line is printed: {out}"
+    );
+}
+
+#[test]
+fn the_appended_lines_follow_the_files_newline_style() {
+    need_pwsh!();
+    let e = env();
+    let profile = e.profile();
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    fs::write(
+        &profile,
+        "Set-Alias ll Get-ChildItem\nSet-Alias la Get-ChildItem",
+    )
+    .unwrap();
+    let (ok, out) = e.run_yes(&["-NoFont", "-ProfilePath", &profile.to_string_lossy()]);
+    assert!(ok, "{out}");
+    let bytes = fs::read(&profile).unwrap();
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    assert!(!text.contains('\r'), "LF only: {text:?}");
+    assert!(
+        text.starts_with(
+            "Set-Alias ll Get-ChildItem\nSet-Alias la Get-ChildItem\n# hdir shell integration\n. '"
+        ),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn under_the_test_switch_the_build_step_needs_skip_build_or_a_test_cargo() {
+    need_pwsh!();
+    let e = env();
+    // a fake cargo on PATH, so a broken guard cannot run the real one
+    let bin = e.base.join("fakebin");
+    fs::create_dir(&bin).unwrap();
+    let log = e.base.join("cargo.log");
+    fs::write(bin.join("cargo.cmd"), "@echo %*> \"%CARGO_LOG%\"\r\n").unwrap();
+    let path = format!(
+        "{};{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (ok, out) = e.run(
+        &["-NoShell", "-NoFont"],
+        &[("PATH", &path), ("CARGO_LOG", &log.to_string_lossy())],
+    );
+    assert!(!ok && out.contains("-SkipBuild"), "{out}");
+    assert!(!log.exists(), "cargo must not run");
 }

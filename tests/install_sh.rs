@@ -353,10 +353,12 @@ fn the_build_step_runs_cargo_install_on_the_repo_root_locked() {
     )
     .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let (ok, out) = e.run(
         &["--yes", "--no-font", "--no-shell"],
-        &[("PATH", &path), ("CARGO_LOG", &log.to_string_lossy())],
+        &[
+            ("HDIR_INSTALL_TEST_CARGO", &cargo.to_string_lossy()),
+            ("CARGO_LOG", &log.to_string_lossy()),
+        ],
     );
     assert!(ok, "{out}");
     assert_eq!(
@@ -433,6 +435,10 @@ fn the_test_hash_override_needs_a_local_archive_and_warns() {
         without.contains(pinned) && !without.contains("abcdef"),
         "{without}"
     );
+    assert!(
+        without.contains("HDIR_INSTALL_TEST_SHA256"),
+        "ignored with a warning: {without}"
+    );
     let with = sourced(&e, "FONT_ARCHIVE=/x.tar; expected_sha256 tar", &over);
     assert!(with.contains("abcdef"), "{with}");
     assert!(
@@ -446,4 +452,74 @@ fn source_only_mode_says_that_it_does_nothing() {
     let e = env();
     let out = sourced(&e, "true", &[]);
     assert!(out.contains("HDIR_INSTALL_SOURCE_ONLY"), "{out}");
+}
+
+#[test]
+fn macos_bash_uses_the_first_existing_login_file_else_bash_profile() {
+    let e = env();
+    // pretend to be macOS
+    let pick = |e: &Env| {
+        sourced(
+            e,
+            "uname() { echo Darwin; }; rc_for bash",
+            &[("HOME", &e.home.to_string_lossy())],
+        )
+        .lines()
+        .find(|l| l.starts_with('/'))
+        .unwrap_or_default()
+        .to_string()
+    };
+    let home = e.home.to_string_lossy().into_owned();
+    assert_eq!(pick(&e), format!("{home}/.bash_profile"), "nothing exists");
+    fs::write(e.home.join(".profile"), "# p\n").unwrap();
+    assert_eq!(pick(&e), format!("{home}/.profile"));
+    fs::write(e.home.join(".bash_login"), "# l\n").unwrap();
+    assert_eq!(
+        pick(&e),
+        format!("{home}/.bash_login"),
+        "login before profile"
+    );
+    fs::write(e.home.join(".bash_profile"), "# b\n").unwrap();
+    assert_eq!(pick(&e), format!("{home}/.bash_profile"));
+}
+
+#[test]
+fn a_symlinked_config_stays_a_link_and_the_target_is_edited() {
+    let e = env();
+    let target_dir = e.base.join("dotfiles");
+    fs::create_dir(&target_dir).unwrap();
+    let target = target_dir.join("config.toml");
+    fs::write(&target, "theme = \"mdir\"\n").unwrap();
+    fs::create_dir_all(e.config().parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, e.config()).unwrap();
+    let (ok, out) = e.run_yes(&["--no-shell", "--no-terminal-font", "--icons-nerd"]);
+    assert!(ok, "{out}");
+    assert!(
+        fs::symlink_metadata(e.config())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "theme = \"mdir\"\nicons = \"nerd\"\n"
+    );
+}
+
+#[test]
+fn under_the_test_switch_the_build_step_needs_skip_build_or_a_test_cargo() {
+    let e = env();
+    let bin = e.base.join("fakebin");
+    fs::create_dir(&bin).unwrap();
+    let log = e.base.join("cargo.log");
+    let cargo = bin.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\necho ran > \"$CARGO_LOG\"\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let (ok, out) = e.run(
+        &["--yes", "--no-font", "--no-shell"],
+        &[("PATH", &path), ("CARGO_LOG", &log.to_string_lossy())],
+    );
+    assert!(!ok && out.contains("--skip-build"), "{out}");
+    assert!(!log.exists(), "cargo must not run");
 }

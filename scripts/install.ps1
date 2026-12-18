@@ -24,7 +24,8 @@ param(
 
 # 테스트 전용 환경 변수 (for tests only; the real pinned hash is never weakened by default):
 #   HDIR_INSTALL_TEST_SHA256    기대 해시를 이 값으로 바꿈 (가짜 아카이브 검증용)
-#   HDIR_INSTALL_TEST_NO_SYSTEM 1이면 레지스트리·AddFontResource·WM_FONTCHANGE를 건드리지 않음
+#   HDIR_INSTALL_TEST_NO_SYSTEM 1이면 레지스트리·AddFontResource·WM_FONTCHANGE를 건드리지 않음 (실제 LOCALAPPDATA/APPDATA/$PROFILE과 cargo install은 거부)
+#   HDIR_INSTALL_TEST_CARGO     NO_SYSTEM과 함께일 때 cargo 대신 실행할 가짜 cargo 경로
 
 $ErrorActionPreference = 'Stop'
 
@@ -71,8 +72,15 @@ function Get-RepoRoot { Split-Path -Parent $PSScriptRoot }
 
 function Get-CargoInstallArgs([string]$Root) { @('install', '--path', $Root, '--locked') }
 
+# 테스트 전용: HDIR_INSTALL_TEST_NO_SYSTEM=1일 때만 HDIR_INSTALL_TEST_CARGO(가짜 cargo 경로)를 쓴다
+function Get-CargoCommand {
+    if ($env:HDIR_INSTALL_TEST_NO_SYSTEM -eq '1' -and $env:HDIR_INSTALL_TEST_CARGO) { return $env:HDIR_INSTALL_TEST_CARGO }
+    return 'cargo'
+}
+
 function Install-Hdir {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $cargo = Get-CargoCommand
+    if (-not (Get-Command $cargo -ErrorAction SilentlyContinue)) {
         Say 'cargo를 찾을 수 없습니다. Rust를 먼저 설치하세요: https://rustup.rs'
         exit 1
     }
@@ -80,7 +88,7 @@ function Install-Hdir {
     Say "hdir 설치: cargo $($cargoArgs -join ' ')"
     # 5.1은 stderr를 그대로 두면 오류로 바꾸지 않지만, 어느 쪽이든 진행 표시가 중단되지 않게 한다
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { & cargo @cargoArgs } finally { $ErrorActionPreference = $old }
+    try { & $cargo @cargoArgs } finally { $ErrorActionPreference = $old }
     if ($LASTEXITCODE -ne 0) {
         Say "cargo install이 실패했습니다 (코드 $LASTEXITCODE)."
         exit 1
@@ -388,15 +396,14 @@ function Get-WtProfileFonts([string]$Text) {
     return $result
 }
 
-# 자체 글꼴을 가진 프로필을 알리고, 모두 Nerd Font(또는 없음)이면 $true
+# 자체 글꼴을 가진 프로필을 알리고, Nerd Font가 아닌 것은 $script:WtOverrides에 모은다
 function Show-WtOverrides([string]$Text) {
-    $safe = $true
+    $script:WtOverrides = @()
     foreach ($p in @(Get-WtProfileFonts $Text)) {
         Say "  경고: 프로필 '$($p.Name)'은(는) 자체 글꼴 '$($p.Face)'을(를) 써서 기본 글꼴이 적용되지 않습니다."
-        if (-not (Test-NerdFace $p.Face)) { $safe = $false }
+        if (-not (Test-NerdFace $p.Face)) { $script:WtOverrides += $p }
     }
-    if (-not $safe) { Say '  그 프로필의 글꼴을 직접 바꾸거나 icons = "nerd"를 쓰세요.' }
-    return $safe
+    return $true
 }
 
 # 터미널 글꼴이 아이콘에 쓸 수 있게 되었으면 $true
@@ -498,9 +505,18 @@ function ConvertTo-PsQuoted([string]$Text) {
 
 function Get-ProfileLine([string]$ScriptPath) { ". " + (ConvertTo-PsQuoted $ScriptPath) }
 
+# 5.1이 BOM 없는 파일을 읽는 방식(시스템 ANSI 코드 페이지). 알 수 없으면 $null
+function Get-AnsiEncoding {
+    try {
+        try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }
+        $cp = (Get-Culture).TextInfo.ANSICodePage
+        if ($cp -le 0) { return $null }
+        return [System.Text.Encoding]::GetEncoding($cp)
+    } catch { return $null }
+}
+
 function Add-ProfileLine([string]$Profile, [string]$ScriptPath) {
     $line = Get-ProfileLine $ScriptPath
-    $add = "# hdir shell integration`r`n$line`r`n"
     if (Test-Path -LiteralPath $Profile -PathType Leaf) {
         $bytes = [System.IO.File]::ReadAllBytes($Profile)
         if ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) {
@@ -519,6 +535,17 @@ function Add-ProfileLine([string]$Profile, [string]$ScriptPath) {
             $script:Failed = $true
             return
         }
+        # BOM 없는 파일에 비ASCII가 있으면, 5.1이 읽는 방식(ANSI 코드 페이지)과 UTF-8 해석이 같아야만 고친다.
+        # 다르면 원래 ANSI 파일일 수 있어(CP949가 우연히 유효한 UTF-8일 때) 다시 쓰면 글자가 바뀐다.
+        if (-not $bom -and $content -match '[^\x00-\x7F]') {
+            $ansi = Get-AnsiEncoding
+            if ($ansi -and $ansi.GetString($bytes) -cne $content) {
+                Say "  프로필이 BOM 없는 비ASCII 파일이라 인코딩을 확신할 수 없어 고치지 않습니다: $Profile"
+                Say "  직접 추가하세요: $line"
+                $script:Failed = $true
+                return
+            }
+        }
         $quoted = ConvertTo-PsQuoted $ScriptPath
         if ($content.IndexOf($ScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
             $content.IndexOf($quoted.Substring(1, $quoted.Length - 2), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
@@ -526,13 +553,17 @@ function Add-ProfileLine([string]$Profile, [string]$ScriptPath) {
             return
         }
         Backup-File $Profile
-        $head = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { "`r`n" } else { '' }
+        # 파일의 줄바꿈 방식을 따른다 (LF만 있으면 LF)
+        $nl = if ($content.Contains("`r`n")) { "`r`n" } elseif ($content.Contains("`n")) { "`n" } else { "`r`n" }
+        $add = "# hdir shell integration$nl$line$nl"
+        $head = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { $nl } else { '' }
         $new = $content + $head + $add
         # 5.1은 BOM 없는 파일을 ANSI 코드 페이지로 읽으므로, 비ASCII가 생기면 BOM을 붙여 다시 쓴다
         $needBom = $bom -or ($new -match '[^\x00-\x7F]')
         Write-Utf8 $Profile $new $needBom
     } else {
         New-Item -ItemType Directory -Path (Split-Path -Parent $Profile) -Force | Out-Null
+        $add = "# hdir shell integration`r`n$line`r`n"
         Write-Utf8 $Profile $add ($add -match '[^\x00-\x7F]')
     }
     Say "  프로필에 추가했습니다: $Profile"
@@ -551,6 +582,10 @@ function Assert-InjectedPaths {
             Say "HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 $($p[0])을(를) 쓰지 않습니다. 임시 폴더로 바꿔 지정하세요."
             exit 2
         }
+    }
+    if (-not $SkipBuild -and -not $env:HDIR_INSTALL_TEST_CARGO) {
+        Say 'HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 cargo install을 하지 않습니다. -SkipBuild를 주세요.'
+        exit 2
     }
     if (-not $ProfilePath -and -not $NoShell) {
         Say 'HDIR_INSTALL_TEST_NO_SYSTEM에서는 실제 $PROFILE을 쓰지 않습니다. -ProfilePath를 주세요.'
@@ -584,14 +619,23 @@ function Main {
     }
 
     $script:TerminalChanged = $false
+    $script:WtOverrides = @()
     if ($script:FontReady -and -not $NoTerminalFont) {
         Invoke-Step '터미널 글꼴' { $script:TerminalChanged = [bool](Set-WtFont) }
     } elseif ($NoTerminalFont) { Say '[3] 터미널 글꼴: 건너뜀 (-NoTerminalFont)' }
 
     if ($script:FontReady) {
-        if ($IconsNerd) { Invoke-Step 'icons 설정' { Set-IconsNerd (Get-ConfigPath) } }
+        if ($IconsNerd) {
+            foreach ($p in @($script:WtOverrides)) {
+                Say "  경고: -IconsNerd를 지정해 icons = `"nerd`"를 쓰지만, 프로필 '$($p.Name)'은(는) 자체 글꼴 '$($p.Face)'을(를) 써서 아이콘이 깨질 수 있습니다."
+            }
+            Invoke-Step 'icons 설정' { Set-IconsNerd (Get-ConfigPath) }
+        }
         elseif (-not $script:TerminalChanged) {
             Say '[4] 터미널 글꼴이 아이콘에 쓸 수 있는 상태가 아닙니다. 아이콘이 필요하면 config.toml에 icons = "nerd"를 직접 넣으세요 (기본 auto는 Windows Terminal의 글꼴이 Nerd Font일 때만 켭니다).'
+        } elseif (@($script:WtOverrides).Count -gt 0) {
+            $names = (@($script:WtOverrides) | ForEach-Object { "'$($_.Name)'" }) -join ', '
+            Say "[4] icons = auto는 프로필마다 글꼴을 보고 아이콘을 켭니다. 자체 글꼴을 쓰는 프로필($names)은 아이콘이 꺼진 채로 남습니다. 아이콘을 보려면 그 프로필의 글꼴을 '$($script:FontFamily)'로 바꾸세요."
         } else {
             Say '[4] icons는 기본값(auto)으로 둡니다: Windows Terminal 글꼴로 자동 감지합니다.'
         }
