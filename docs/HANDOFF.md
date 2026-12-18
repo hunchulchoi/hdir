@@ -58,8 +58,6 @@ ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.d
 
 | 이슈 | 내용 | 상태 |
 |---|---|---|
-| HDIR-129 | Windows 다운로드 권한: 안내 문구·속도·테스트 | Windows 세션 담당 예정 |
-| HDIR-137 | Windows: 받은 폴더 링크의 규칙을 비운 뒤 물려받을 규칙이 없으면 열거나 지울 수 없음 (#57 리뷰 Medium) | Windows 세션 담당 제안 |
 | HDIR-138 | Windows 업로드: 권한을 따로 정한 항목 찾기가 큰 폴더에서 느림 (#62 리뷰 Medium) | Backlog |
 | HDIR-139 | Windows 받기: 쓸 수 없는 이름이 하나라도 있으면 폴더 전체를 받지 않음 (#63 리뷰 Medium) | Backlog |
 | HDIR-115 | user.* 스캔의 getfattr 경로 실제 테스트 | 테스트는 브랜치 `m10-getfattr-test`, 서버에 `attr` 설치 필요 |

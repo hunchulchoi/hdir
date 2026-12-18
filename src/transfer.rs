@@ -1886,7 +1886,7 @@ fn rename_and_share(
     to: &Path,
     rename: &dyn Fn() -> std::io::Result<()>,
 ) -> (std::io::Result<()>, Option<String>) {
-    use crate::platform::{ItemId, inherit_from_folder};
+    use crate::platform::{ItemId, Shared, inherit_from_folder};
     let was = ItemId::of_path(src);
     if let Err(e) = rename() {
         return (Err(e), None);
@@ -1894,11 +1894,19 @@ fn rename_and_share(
     // Opened anew: on a network share a handle from before still goes by the
     // old place, and would inherit from the stage again.
     let shared = match was {
-        Ok(id) if id.is_private() => Ok(()),
+        Ok(id) if id.is_private() => Ok(Shared::Followed),
         Ok(id) => inherit_from_folder(to, id),
         Err(e) => Err(e),
     };
-    let w = shared.err().map(|e| share_warning(&e));
+    let w = match shared {
+        Ok(Shared::Followed) => None,
+        Ok(Shared::Yours) => Some(crate::tr!(
+            "대상 폴더가 물려주는 권한이 부족해 현재 사용자만 쓸 수 있게 받음: {}",
+            "Received for you only: the destination folder hands down too few permissions: {}",
+            to.display()
+        )),
+        Err(e) => Some(share_warning(&e)),
+    };
     (Ok(()), w)
 }
 
@@ -8766,6 +8774,82 @@ mod windows_place_tests {
         assert!(!everyone(&item), "the whole item is private");
     }
 
+    /// A folder that hands its rules down too little (to subfolders only, or
+    /// to nothing): what is received there is made this user's, said so when
+    /// others lose access the folder gave them, and a link received there
+    /// keeps rules too (HDIR-129, HDIR-137).
+    #[test]
+    fn a_folder_that_hands_down_too_little_makes_received_items_yours() {
+        let t = tempfile::tempdir().unwrap();
+        let me = format!("{}:(F)", std::env::var("USERNAME").unwrap());
+        for (name, everyone_gets) in [
+            ("dirs", "*S-1-1-0:(CI)(F)"),
+            ("files", "*S-1-1-0:(OI)(F)"),
+            ("self", "*S-1-1-0:(F)"),
+        ] {
+            let d = t.path().join(name);
+            fs::create_dir(&d).unwrap();
+            icacls(&[
+                d.as_os_str(),
+                "/inheritance:r".as_ref(),
+                "/grant".as_ref(),
+                me.as_ref(),
+                "/grant".as_ref(),
+                everyone_gets.as_ref(),
+            ]);
+            let st = local_stage(&d).unwrap();
+            let item = st.path().join("item");
+            fs::create_dir(&item).unwrap();
+            fs::write(item.join("f"), "x").unwrap();
+            let to = d.join("item");
+            let (r, w) = rename_and_share(&item, &to, &|| fs::rename(&item, &to));
+            assert!(r.is_ok(), "{name}: {r:?}");
+            // told only where others lose what the folder gave them
+            let w = w.unwrap_or_default();
+            let told = w.contains("물려주는") || w.contains("hands down");
+            assert_eq!(told, name != "self", "{name}: {w}");
+            assert_eq!(fs::read(to.join("f")).unwrap(), b"x", "{name}");
+            assert!(!everyone(&to), "{name}");
+            // a folder link (a junction without the symlink right) received
+            // there: rules on the link itself, none through it
+            let outside = t.path().join(format!("outside-{name}"));
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("mine"), "x").unwrap();
+            let before = (
+                crate::platform::test_sddl(&outside),
+                crate::platform::test_sddl(&outside.join("mine")),
+            );
+            let j = st.path().join("j");
+            link_dir(&outside, &j);
+            let to = d.join("j");
+            let (r, _) = rename_and_share(&j, &to, &|| fs::rename(&j, &to));
+            assert!(r.is_ok(), "{name}: {r:?}");
+            let sddl = crate::platform::test_sddl(&to);
+            assert!(
+                sddl.contains("(A;"),
+                "{name}: the folder link keeps rules: {sddl}"
+            );
+            let after = (
+                crate::platform::test_sddl(&outside),
+                crate::platform::test_sddl(&outside.join("mine")),
+            );
+            assert_eq!(after, before, "{name}: nothing changed through it");
+            fs::remove_dir(&to).unwrap();
+            // a file link received there
+            let ln = st.path().join("ln");
+            if let Err(e) = std::os::windows::fs::symlink_file("f-target", &ln) {
+                assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+                continue;
+            }
+            let to = d.join("ln");
+            let (r, _) = rename_and_share(&ln, &to, &|| fs::rename(&ln, &to));
+            assert!(r.is_ok(), "{name}: {r:?}");
+            let sddl = crate::platform::test_sddl(&to);
+            assert!(sddl.contains("(A;"), "{name}: the link keeps rules: {sddl}");
+            fs::remove_file(&to).unwrap();
+        }
+    }
+
     /// A folder with rules for itself only (or only for subfolders) hands
     /// nothing down: what is received there is still this user's to use.
     #[test]
@@ -8873,10 +8957,7 @@ mod windows_place_tests {
         ));
         let (a, b) = (share_warning(&plain), share_warning(&emptied));
         assert_ne!(a, b);
-        assert!(
-            a.contains("current user") || a.contains("현재 사용자"),
-            "{a}"
-        );
+        assert!(a.contains("Only you") || a.contains("현재 사용자만"), "{a}");
         assert!(b.contains("empty") || b.contains("비어"), "{b}");
     }
 
