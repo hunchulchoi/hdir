@@ -74,6 +74,17 @@ impl Sort {
     }
 }
 
+/// A folder, or a link to one.
+fn is_dirlike(e: &Entry) -> bool {
+    matches!(
+        e.kind,
+        EntryKind::Dir
+            | EntryKind::Symlink {
+                target_is_dir: true
+            }
+    )
+}
+
 /// Order `entries` by `sort`: `..` first, then folders, then files.
 pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
     let dirlike = |e: &Entry| {
@@ -175,7 +186,17 @@ pub struct Panel {
     /// (unix); never hand them to local filesystem calls.
     pub location: Location,
     pub cwd: PathBuf,
+    /// What is shown: the listing, narrowed by the filter when one is set.
     pub entries: Vec<Entry>,
+    /// The whole listing while a filter is set (empty otherwise: `entries`
+    /// is the whole listing then). Only [`Panel::set_listing`] and the
+    /// filter methods write it.
+    pub(crate) all: Vec<Entry>,
+    /// The quick filter text (never empty).
+    pub(crate) filter: Option<String>,
+    /// The filter text is being typed: entries it hides stay selected until
+    /// it is committed ([`Panel::commit_filter`]).
+    pub(crate) editing: bool,
     pub cursor: usize,
     pub scroll: usize,
     pub show_hidden: bool,
@@ -202,6 +223,9 @@ impl Panel {
             location: Location::Local,
             cwd,
             entries: Vec::new(),
+            all: Vec::new(),
+            filter: None,
+            editing: false,
             cursor: 0,
             scroll: 0,
             show_hidden: false,
@@ -229,8 +253,8 @@ impl Panel {
             }
             Err(msg) => {
                 // Keep the last good listing and selection; only report the error.
-                if self.entries.is_empty() {
-                    self.entries = parent_only(&self.cwd);
+                if self.listing_is_empty() {
+                    self.set_listing(parent_only(&self.cwd));
                 }
                 self.error = Some(msg);
                 return;
@@ -240,8 +264,7 @@ impl Panel {
         self.cursor = found.unwrap_or(self.cursor);
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
         self.scroll = self.scroll.min(self.cursor);
-        let present: HashSet<&OsStr> = self.entries.iter().map(|e| e.os_name.as_os_str()).collect();
-        self.selected.retain(|n| present.contains(n.as_os_str()));
+        self.prune_selection();
     }
 
     fn apply_listing(&mut self, listing: (Vec<Entry>, usize)) {
@@ -254,7 +277,7 @@ impl Panel {
         if sorted != self.sort {
             sort_entries(&mut entries, self.sort);
         }
-        self.entries = entries;
+        self.set_listing(entries);
         self.error = (skipped > 0).then(|| {
             crate::tr!(
                 "{skipped}개 항목을 읽지 못함",
@@ -269,6 +292,9 @@ impl Panel {
         self.location = location;
         self.cwd = cwd;
         self.entries.clear();
+        self.all.clear();
+        self.filter = None;
+        self.editing = false;
         self.cursor = 0;
         self.scroll = 0;
         self.selected.clear();
@@ -284,9 +310,166 @@ impl Panel {
     pub fn set_sort(&mut self, sort: Sort) {
         self.sort = sort;
         let keep = self.current().map(|e| e.os_name.clone());
-        sort_entries(&mut self.entries, sort);
+        sort_entries(self.listing_mut(), sort);
+        if self.filter.is_some() {
+            self.refilter();
+        }
         if let Some(i) = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n)) {
             self.cursor = i;
+        }
+    }
+
+    /// Show `listing` (narrowed by the filter, if any): the one place that
+    /// replaces the listing.
+    fn set_listing(&mut self, listing: Vec<Entry>) {
+        if self.filter.is_some() {
+            self.all = listing;
+            self.refilter();
+        } else {
+            self.entries = listing;
+        }
+    }
+
+    /// The whole listing, sorted in place by the caller.
+    fn listing_mut(&mut self) -> &mut Vec<Entry> {
+        if self.filter.is_some() {
+            &mut self.all
+        } else {
+            &mut self.entries
+        }
+    }
+
+    fn listing_is_empty(&self) -> bool {
+        if self.filter.is_some() {
+            self.all.is_empty()
+        } else {
+            self.entries.is_empty()
+        }
+    }
+
+    /// Derive `entries` from `all` and the filter; the cursor stays on its
+    /// entry (or clamps) and entries no longer shown leave the selection.
+    fn refilter(&mut self) {
+        let Some(text) = self.filter.as_deref() else {
+            return;
+        };
+        let keep = self.current().map(|e| e.os_name.clone());
+        let m = crate::pattern::Matcher::new(text);
+        self.entries = self
+            .all
+            .iter()
+            .filter(|e| e.kind == EntryKind::Parent || m.filters(&e.name, is_dirlike(e)))
+            .cloned()
+            .collect();
+        self.settle_after_narrowing(keep);
+    }
+
+    fn settle_after_narrowing(&mut self, keep: Option<OsString>) {
+        let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
+        self.cursor = found.unwrap_or(self.cursor);
+        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        self.scroll = self.scroll.min(self.cursor);
+        self.prune_selection();
+    }
+
+    /// Drop selected names that are not in the listing: not shown, or (while
+    /// the filter is typed) not there at all.
+    fn prune_selection(&mut self) {
+        let list = if self.editing {
+            &self.all
+        } else {
+            &self.entries
+        };
+        let present: HashSet<&OsStr> = list.iter().map(|e| e.os_name.as_os_str()).collect();
+        self.selected.retain(|n| present.contains(n.as_os_str()));
+    }
+
+    /// The quick filter text, if one is set.
+    pub fn filter(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// Narrow the list to the entries matching `text` (see
+    /// [`crate::pattern`]); empty text clears the filter.
+    pub fn set_filter(&mut self, text: &str) {
+        self.editing = false;
+        self.apply_filter(text);
+    }
+
+    /// Like [`Panel::set_filter`] for text still being typed: hidden entries
+    /// keep their selection until [`Panel::commit_filter`].
+    pub fn preview_filter(&mut self, text: &str) {
+        self.editing = true;
+        self.apply_filter(text);
+    }
+
+    /// The typed filter is final: what it hides leaves the selection.
+    pub fn commit_filter(&mut self) {
+        self.editing = false;
+        self.prune_selection();
+    }
+
+    fn apply_filter(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            self.clear_filter();
+            return;
+        }
+        if self.filter.is_none() {
+            self.all = std::mem::take(&mut self.entries);
+        }
+        self.filter = Some(text.to_string());
+        self.refilter();
+    }
+
+    /// Show the whole list again.
+    pub fn clear_filter(&mut self) {
+        if self.filter.is_none() {
+            return;
+        }
+        let keep = self.current().map(|e| e.os_name.clone());
+        self.filter = None;
+        self.editing = false;
+        self.entries = std::mem::take(&mut self.all);
+        let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
+        self.cursor = found.unwrap_or(self.cursor);
+        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+    }
+
+    /// Forget the filter along with the listing it narrowed (a new folder).
+    fn drop_filter(&mut self) {
+        self.filter = None;
+        self.editing = false;
+        self.all.clear();
+    }
+
+    /// Select (or unselect) the shown entries matching `text`; how many
+    /// matched. Folders match only a pattern ending in `/`.
+    pub fn select_matching(&mut self, text: &str, select: bool) -> usize {
+        let m = crate::pattern::Matcher::new(text);
+        let mut n = 0;
+        for e in &self.entries {
+            if e.kind == EntryKind::Parent || !m.selects(&e.name, is_dirlike(e)) {
+                continue;
+            }
+            n += 1;
+            if select {
+                self.selected.insert(e.os_name.clone());
+            } else {
+                self.selected.remove(&e.os_name);
+            }
+        }
+        n
+    }
+
+    /// Swap selected and unselected among the shown files (not folders).
+    pub fn invert_selection(&mut self) {
+        for e in &self.entries {
+            if e.kind == EntryKind::Parent || is_dirlike(e) {
+                continue;
+            }
+            if !self.selected.remove(&e.os_name) {
+                self.selected.insert(e.os_name.clone());
+            }
         }
     }
 
@@ -355,6 +538,7 @@ impl Panel {
         self.cursor = 0;
         self.scroll = 0;
         self.selected.clear();
+        self.drop_filter();
         self.apply_listing(listing);
         self.space = crate::platform::disk_space(&self.cwd);
         if let Some(i) = focus.and_then(|n| self.entries.iter().position(|e| e.os_name == n)) {
@@ -457,8 +641,8 @@ impl Panel {
                 l
             }
             Err(msg) => {
-                if self.entries.is_empty() {
-                    self.entries = parent_only(&self.cwd);
+                if self.listing_is_empty() {
+                    self.set_listing(parent_only(&self.cwd));
                 }
                 self.error = Some(msg);
                 return true;
@@ -470,6 +654,7 @@ impl Panel {
                 self.cursor = 0;
                 self.scroll = 0;
                 self.selected.clear();
+                self.drop_filter();
                 self.apply_listing_sorted(listing, sorted);
                 if let Some(i) = req
                     .focus
@@ -487,9 +672,7 @@ impl Panel {
                 self.cursor = found.unwrap_or(self.cursor);
                 self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
                 self.scroll = self.scroll.min(self.cursor);
-                let present: HashSet<&OsStr> =
-                    self.entries.iter().map(|e| e.os_name.as_os_str()).collect();
-                self.selected.retain(|n| present.contains(n.as_os_str()));
+                self.prune_selection();
             }
         }
         true
@@ -1519,6 +1702,231 @@ mod tests {
                     reverse: false
                 }
             );
+        }
+    }
+
+    mod filter {
+        use super::*;
+
+        fn dir_with(files: &[&str]) -> tempfile::TempDir {
+            let t = tempfile::tempdir().unwrap();
+            for f in files {
+                fs::write(t.path().join(f), "x").unwrap();
+            }
+            fs::create_dir(t.path().join("dirs")).unwrap();
+            t
+        }
+
+        fn at(p: &Panel) -> String {
+            p.current().unwrap().name.clone()
+        }
+
+        #[test]
+        fn a_filter_narrows_the_list_and_keeps_the_parent() {
+            let t = dir_with(&["a.rs", "B.RS", "c.md", "공백 파일.rs"]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            assert_eq!(
+                names(&p),
+                vec!["..", "dirs", "a.rs", "B.RS", "공백 파일.rs"]
+            );
+            p.set_filter("*.md");
+            assert_eq!(names(&p), vec!["..", "c.md"]);
+            p.set_filter("zzz");
+            assert_eq!(names(&p), vec![".."]);
+            assert_eq!(p.filter(), Some("zzz"));
+        }
+
+        #[test]
+        fn an_empty_text_or_clear_restores_the_full_list() {
+            let t = dir_with(&["a.rs", "c.md"]);
+            let mut p = Panel::new(t.path());
+            let full = names(&p).join(" ");
+            p.set_filter("rs");
+            p.set_filter("");
+            assert_eq!(names(&p).join(" "), full);
+            assert_eq!(p.filter(), None);
+            p.set_filter("rs");
+            p.clear_filter();
+            assert_eq!(names(&p).join(" "), full);
+            assert_eq!(p.filter(), None);
+        }
+
+        #[test]
+        fn a_previewed_filter_keeps_the_selection_until_it_is_committed() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            let mut p = Panel::new(t.path());
+            p.selected.insert("a.rs".into());
+            p.preview_filter("md");
+            assert_eq!(names(&p), vec!["..", "b.md"]);
+            assert_eq!(p.selected.len(), 1, "hidden but still selected");
+            p.preview_filter("*");
+            p.commit_filter();
+            assert_eq!(p.selected.len(), 1, "it is shown again: kept");
+            p.preview_filter("md");
+            p.commit_filter();
+            assert!(p.selected.is_empty());
+        }
+
+        #[test]
+        fn the_cursor_stays_on_its_entry_or_clamps() {
+            let t = dir_with(&["a.rs", "b.md", "c.rs"]);
+            let mut p = Panel::new(t.path());
+            p.cursor = p.entries.iter().position(|e| e.name == "c.rs").unwrap();
+            p.set_filter("rs");
+            assert_eq!(at(&p), "c.rs");
+            p.clear_filter();
+            assert_eq!(at(&p), "c.rs", "back in the full list");
+            p.cursor = p.entries.iter().position(|e| e.name == "b.md").unwrap();
+            p.set_filter("rs");
+            assert!(p.cursor < p.entries.len(), "clamped, not left outside");
+        }
+
+        #[test]
+        fn hidden_entries_leave_the_selection() {
+            let t = dir_with(&["a.rs", "b.md", "c.rs"]);
+            let mut p = Panel::new(t.path());
+            for n in ["a.rs", "b.md", "c.rs"] {
+                p.selected.insert(n.into());
+            }
+            p.set_filter("rs");
+            let mut sel: Vec<_> = p.selected.iter().cloned().collect();
+            sel.sort();
+            assert_eq!(sel, ["a.rs", "c.rs"], "b.md is not shown, so not selected");
+            p.clear_filter();
+            assert_eq!(p.selected.len(), 2, "it does not come back");
+        }
+
+        #[test]
+        fn a_reload_keeps_the_filter_and_applies_it_to_the_new_listing() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            fs::write(t.path().join("new.rs"), "x").unwrap();
+            fs::write(t.path().join("new.txt"), "x").unwrap();
+            p.reload();
+            assert_eq!(names(&p), vec!["..", "dirs", "a.rs", "new.rs"]);
+            assert_eq!(p.filter(), Some("rs"));
+            p.clear_filter();
+            assert!(names(&p).contains(&"new.txt") && names(&p).contains(&"b.md"));
+        }
+
+        #[test]
+        fn a_background_reload_keeps_it_and_a_folder_load_clears_it() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            let req = p.begin_reload(1, None);
+            let res = LoadResult {
+                id: 1,
+                dir: req.dir.clone(),
+                result: read_listing(&req.dir, false),
+                sorted: Sort::default(),
+            };
+            assert!(p.finish_load(res));
+            assert_eq!(names(&p), vec!["..", "dirs", "a.rs"]);
+            let req = p.begin_change_dir(2, t.path().join("dirs"), None, LoadKind::Enter);
+            let res = LoadResult {
+                id: 2,
+                dir: req.dir.clone(),
+                result: read_listing(&req.dir, false),
+                sorted: Sort::default(),
+            };
+            assert!(p.finish_load(res));
+            assert_eq!(p.filter(), None, "another folder, no filter");
+            assert_eq!(names(&p), vec![".."]);
+        }
+
+        #[test]
+        fn going_to_another_folder_or_location_clears_it() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            fs::write(t.path().join("dirs").join("z.md"), "x").unwrap();
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            p.cursor = p.entries.iter().position(|e| e.name == "dirs").unwrap();
+            assert_eq!(p.enter(), EnterResult::Entered);
+            assert_eq!(p.filter(), None);
+            assert!(names(&p).contains(&"z.md"));
+            p.set_filter("zzz");
+            assert!(p.go_parent());
+            assert_eq!(p.filter(), None);
+            assert!(names(&p).contains(&"b.md"));
+            p.set_filter("rs");
+            p.set_location(Location::Local, t.path().to_path_buf());
+            assert_eq!(p.filter(), None);
+            assert!(p.entries.is_empty());
+        }
+
+        #[test]
+        fn sorting_applies_to_the_filtered_view_and_survives_clearing() {
+            let t = tempfile::tempdir().unwrap();
+            for (n, len) in [("a.rs", 3), ("b.rs", 1), ("c.rs", 2), ("d.md", 9)] {
+                fs::write(t.path().join(n), "x".repeat(len)).unwrap();
+            }
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            p.cursor = p.entries.iter().position(|e| e.name == "b.rs").unwrap();
+            p.set_sort(Sort {
+                key: SortKey::Size,
+                reverse: false,
+            });
+            assert_eq!(names(&p), vec!["..", "a.rs", "c.rs", "b.rs"]);
+            assert_eq!(at(&p), "b.rs");
+            p.clear_filter();
+            assert_eq!(names(&p), vec!["..", "d.md", "a.rs", "c.rs", "b.rs"]);
+        }
+
+        #[test]
+        fn a_failed_reload_does_not_drop_the_full_listing() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("zzz");
+            let req = p.begin_reload(1, None);
+            let res = LoadResult {
+                id: 1,
+                dir: req.dir,
+                result: Err("boom".into()),
+                sorted: Sort::default(),
+            };
+            assert!(p.finish_load(res));
+            assert_eq!(names(&p), vec![".."]);
+            p.clear_filter();
+            assert!(names(&p).contains(&"a.rs"), "the listing was not replaced");
+        }
+
+        #[test]
+        fn select_matching_and_invert_touch_only_visible_files() {
+            let t = dir_with(&["a.rs", "b.md", "c.rs"]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("rs");
+            assert_eq!(
+                p.select_matching("*", true),
+                2,
+                "folders are not taken by *"
+            );
+            assert_eq!(p.selected.len(), 2);
+            assert_eq!(p.select_matching("a*", false), 1);
+            assert_eq!(p.selected.len(), 1);
+            p.invert_selection();
+            assert_eq!(p.selected.len(), 1, "c.rs was selected, a.rs was not");
+            assert!(p.selected.contains(std::ffi::OsStr::new("a.rs")));
+            p.clear_filter();
+            assert!(!p.selected.contains(std::ffi::OsStr::new("b.md")));
+        }
+
+        #[test]
+        fn a_trailing_slash_selects_folders() {
+            let t = dir_with(&["a.rs"]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.select_matching("d*/", true), 1);
+            assert!(p.selected.contains(std::ffi::OsStr::new("dirs")));
+            p.select_matching("*", false);
+            assert!(
+                p.selected.contains(std::ffi::OsStr::new("dirs")),
+                "* leaves folders"
+            );
+            p.select_matching("d*/", false);
+            assert!(p.selected.is_empty());
         }
     }
 }

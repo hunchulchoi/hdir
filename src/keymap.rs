@@ -64,6 +64,12 @@ pub enum Action {
     Tree,
     /// Choose how the panel is sorted.
     Sort,
+    /// Narrow the panel to the names matching a typed pattern.
+    Filter,
+    /// Select / unselect the files matching a pattern; invert the selection.
+    SelectPattern,
+    UnselectPattern,
+    InvertSelect,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
     /// Tree: open / close the folder under the cursor.
@@ -290,6 +296,10 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
+    (A::Filter, &["Ctrl+F", "Alt+F"]),
+    (A::SelectPattern, &["+"]),
+    (A::UnselectPattern, &["-"]),
+    (A::InvertSelect, &["*"]),
     (A::CancelJob, &["Esc"]),
 ];
 
@@ -940,6 +950,22 @@ mod tests {
         assert_eq!(t(KeyCode::Char('q'), NONE), Some(Action::Quit));
         assert_eq!(t(KeyCode::F(8), ALT), Some(Action::TrashView));
         assert_eq!(t(KeyCode::F(5), NONE), Some(Action::Copy));
+    }
+
+    #[test]
+    fn filter_and_pattern_selection_keys_exist_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('f', CTRL), Some(Action::Filter), "{name}");
+            assert_eq!(p('f', ALT), Some(Action::Filter), "{name}");
+            assert_eq!(p('+', NONE), Some(Action::SelectPattern), "{name}");
+            assert_eq!(p('-', NONE), Some(Action::UnselectPattern), "{name}");
+            assert_eq!(p('*', NONE), Some(Action::InvertSelect), "{name}");
+            // a shifted `+` / `*` event is the same key
+            assert_eq!(p('+', SHIFT), Some(Action::SelectPattern), "{name}");
+            assert_eq!(p('*', SHIFT), Some(Action::InvertSelect), "{name}");
+        }
     }
 
     #[test]

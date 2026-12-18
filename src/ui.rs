@@ -52,8 +52,9 @@ pub struct View<'a> {
     pub panel_themes: [&'a Theme; 2],
     /// F-key bar `(key, label)` slots, see [`fkey_bar`].
     pub fkeys: &'a [(String, String)],
-    /// The open `:` line as (text, cursor char index).
-    pub cmdline: Option<(&'a str, usize)>,
+    /// The open input line as (text, cursor char index, label): the `:`
+    /// command line has no label, the quick filter is labeled.
+    pub cmdline: Option<(&'a str, usize, Option<&'a str>)>,
     /// Now, for the Classic info bar's date and clock.
     pub now: Option<crate::clock::LocalTime>,
     /// Show file-type icons before the names (`icons = "nerd"`).
@@ -265,6 +266,9 @@ fn title_for(panel: &Panel, width: usize) -> String {
     };
     if panel.sort != crate::panel::Sort::default() {
         s.push_str(&format!(" [{}]", panel.sort.label()));
+    }
+    if let Some(f) = panel.filter() {
+        s.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
     }
     if panel.loading.is_some() {
         s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
@@ -728,12 +732,13 @@ pub fn draw(frame: &mut Frame, view: &View) {
     }
     // Dev mode edits in its `>` row, Classic borrows the status row.
     let input_row = areas.command.unwrap_or(areas.status);
-    let prompt = if areas.command.is_some() { "> " } else { ": " };
+    let prompt = input_prompt(view, areas.command.is_some());
+    let prompt = prompt.as_str();
     // Scroll the input horizontally so the cursor cell stays on screen.
     // The status row is drawn with one leading space.
     let lead = if areas.command.is_some() { 0 } else { 1 };
     let avail = (input_row.width as usize).saturating_sub(lead + UnicodeWidthStr::width(prompt));
-    let (line, cursor_col) = view.cmdline.map_or((String::new(), 0), |(v, c)| {
+    let (line, cursor_col) = view.cmdline.map_or((String::new(), 0), |(v, c, _)| {
         let start = crate::dialog::input_window_start(v, c, avail);
         let before: usize = v
             .chars()
@@ -1201,10 +1206,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
     }
 
     let active = view.active.min(1);
-    let (avail, line, cursor_col) = cmdline_window(view, a.status.width as usize, 1, ": ");
+    let prompt = input_prompt(view, false);
+    let (avail, line, cursor_col) = cmdline_window(view, a.status.width as usize, 1, &prompt);
     let _ = avail;
     let status = match (view.status, view.trash[active]) {
-        _ if view.cmdline.is_some() => format!(": {line}"),
+        _ if view.cmdline.is_some() => format!("{prompt}{line}"),
         (Some(s), _) => s.to_string(),
         (None, Some(tv)) => trash_status(tv),
         (None, None) => classic_status(view.panels[active]),
@@ -1220,9 +1226,19 @@ fn draw_classic(frame: &mut Frame, view: &View) {
     };
     frame.render_widget(Paragraph::new(info_line(view, current, w, theme)), a.info);
     if view.cmdline.is_some() {
-        let x = 1 + UnicodeWidthStr::width(": ") + cursor_col;
+        let x = 1 + UnicodeWidthStr::width(prompt.as_str()) + cursor_col;
         let x = a.status.x + (x as u16).min(a.status.width.saturating_sub(1));
         frame.set_cursor_position((x, a.status.y));
+    }
+}
+
+/// What leads the input line: `: ` (`> ` in the boxed layout) for the
+/// command line, `필터: ` for the quick filter.
+fn input_prompt(view: &View, boxed: bool) -> String {
+    match view.cmdline {
+        Some((_, _, Some(label))) => format!("{label}: "),
+        _ if boxed => "> ".into(),
+        _ => ": ".into(),
     }
 }
 
@@ -1230,7 +1246,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
 /// `lead` cells and `prompt`: (room, text, cursor column within the text).
 fn cmdline_window(view: &View, width: usize, lead: usize, prompt: &str) -> (usize, String, usize) {
     let avail = width.saturating_sub(lead + UnicodeWidthStr::width(prompt));
-    let (line, col) = view.cmdline.map_or((String::new(), 0), |(v, c)| {
+    let (line, col) = view.cmdline.map_or((String::new(), 0), |(v, c, _)| {
         let start = crate::dialog::input_window_start(v, c, avail);
         let before: usize = v
             .chars()
@@ -1376,6 +1392,14 @@ mod tests {
     }
 
     fn render_cmdline(mode: Mode, text: &str, cursor: usize, w: u16) -> (Buffer, (u16, u16)) {
+        render_input(mode, (text, cursor, None), w)
+    }
+
+    fn render_input(
+        mode: Mode,
+        input: (&str, usize, Option<&str>),
+        w: u16,
+    ) -> (Buffer, (u16, u16)) {
         let (a, b) = setup();
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
@@ -1392,13 +1416,43 @@ mod tests {
             theme: &th(),
             panel_themes: [&th(), &th()],
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
-            cmdline: Some((text, cursor)),
+            cmdline: Some(input),
             now: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
         let pos = t.get_cursor_position().unwrap();
         (t.backend().buffer().clone(), (pos.x, pos.y))
+    }
+
+    #[test]
+    fn the_filter_input_line_is_labeled_and_the_cursor_follows_the_text() {
+        for mode in [Mode::Classic, Mode::Dev] {
+            let (buf, (cx, cy)) = render_input(mode, ("한글.rs", 5, Some("필터")), 60);
+            let r = row(&buf, cy);
+            let packed: String = r.chars().filter(|c| *c != ' ').collect();
+            assert!(packed.contains("필터:한글.rs"), "{mode:?}: {r:?}");
+            // after `한글.rs`: label 4 cells + ": " 2 + 7, plus the lead
+            let lead = if mode == Mode::Dev { 0 } else { 1 };
+            assert_eq!((cx, cy), (4 + 2 + 7 + lead, cy), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_panel_title_shows_the_filter_after_the_sort() {
+        let (a, _) = setup();
+        let mut pa = Panel::new(a.path());
+        pa.set_sort(crate::panel::Sort {
+            key: crate::panel::SortKey::Size,
+            reverse: false,
+        });
+        pa.set_filter("rs;*.md");
+        let t = title_for(&pa, 200);
+        let f = crate::i18n::t("필터", "filter");
+        assert!(t.ends_with(&format!(" [{f}: rs;*.md]")), "{t}");
+        assert!(t.contains("[크기↓]") || t.contains("[Size↓]"), "{t}");
+        pa.clear_filter();
+        assert!(!title_for(&pa, 200).contains(f));
     }
 
     #[test]
@@ -1545,6 +1599,9 @@ mod tests {
             location: Default::default(),
             cwd: cwd.into(),
             entries,
+            all: Vec::new(),
+            filter: None,
+            editing: false,
             cursor: 0,
             scroll: 0,
             show_hidden: false,
