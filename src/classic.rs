@@ -69,6 +69,13 @@ pub fn cols(width: usize) -> Cols {
 /// `s` cut to `width` cells, ending in `~` when cut, padded with spaces to
 /// exactly `width`.
 pub fn fit_tilde(s: &str, width: usize) -> String {
+    let clean;
+    let s = if s.chars().any(crate::search_view::is_unsafe) {
+        clean = crate::search_view::clean(s);
+        &clean
+    } else {
+        s
+    };
     if s.width() <= width {
         return format!("{s}{}", " ".repeat(width - s.width()));
     }
@@ -89,6 +96,13 @@ pub fn fit_tilde(s: &str, width: usize) -> String {
     used += 1;
     out.push_str(&" ".repeat(width - used));
     out
+}
+
+/// `s` cut from the left (`…` first) to `width` cells, padded to `width`:
+/// the end of a path stays visible. Unsafe characters become `?`.
+fn fit_tail(s: &str, width: usize) -> String {
+    let t = crate::ui::tail_width(&crate::search_view::clean(s), width);
+    format!("{t}{}", " ".repeat(width - t.width()))
 }
 
 /// [`fit_tilde`] of `lead` + `s`; no copy when there is no lead.
@@ -374,6 +388,9 @@ pub fn perm_text(e: &Entry) -> String {
         String::new()
     } else if e.extra.attrs != 0 {
         win_attrs(e.extra.attrs)
+    } else if e.mode == 0 {
+        // no mode known (an archive entry without one)
+        String::new()
     } else {
         unix_perm(e.mode)
     }
@@ -436,17 +453,10 @@ pub fn row_cols(
             }
             Column::Perm => out.push_str(&fit_tilde(&perm_text(e), w)),
             Column::Owner => out.push_str(&fit_tilde(e.extra.owner.as_deref().unwrap_or(""), w)),
-            Column::Link => out.push_str(&fit_tilde(e.extra.link.as_deref().unwrap_or(""), w)),
+            Column::Link => out.push_str(&fit_tail(e.extra.link.as_deref().unwrap_or(""), w)),
         }
     }
     out
-}
-
-/// [`row`] in the real local time zone.
-pub fn row_local(e: &Entry, width: usize, icons: bool) -> String {
-    row_icons(e, width, icons, |t| {
-        crate::clock::local(crate::clock::unix_secs(t))
-    })
 }
 
 #[cfg(test)]
@@ -724,7 +734,7 @@ mod tests {
         let mut long = l.clone();
         long.extra.link = Some("a/very/long/target/path/that/does/not/fit.txt".into());
         let r = row_cols(&long, 60, false, &s, fixed);
-        assert!(r.contains('~') && r.width() == 60, "{r:?}");
+        assert!(r.contains('…') && r.width() == 60, "{r:?}");
     }
 
     #[test]
@@ -753,5 +763,101 @@ mod tests {
         e.extra.attrs = 0x21;
         assert_eq!(perm_text(&e), "R--A");
         assert_eq!(perm_text(&entry("..", EntryKind::Parent, 0)), "");
+    }
+
+    #[test]
+    fn the_default_set_matches_hard_coded_legacy_rows() {
+        let d = Columns::default_set();
+        let f = |n: &str, k: EntryKind, s: u64, w: usize| {
+            let mut e = entry(n, k, s);
+            e.mode = 0o644;
+            row_cols(&e, w, false, &d, fixed)
+        };
+        let doc = "2026 여행 계획.docx";
+        let g = EntryKind::Dir;
+        let (fl, up) = (EntryKind::File, EntryKind::Parent);
+        assert_eq!(f("GAMES", g.clone(), 0, 16), "GAMES [ SubDir ]");
+        assert_eq!(f(doc, fl.clone(), 28_734, 16), "2026~      28.1K");
+        assert_eq!(f("..", up.clone(), 0, 16), "..     [ UpDir ]");
+        assert_eq!(f("GAMES", g.clone(), 0, 22), "GAMES       [ SubDir ]");
+        assert_eq!(f(doc, fl.clone(), 28_734, 22), "2026 ~  do~      28.1K");
+        assert_eq!(
+            f("GAMES", g.clone(), 0, 33),
+            "GAMES         [ SubDir ] 25-11-17"
+        );
+        assert_eq!(
+            f(doc, fl.clone(), 28_734, 33),
+            "2026 여~  do~      28.1K 25-11-17"
+        );
+        assert_eq!(
+            f(doc, fl.clone(), 28_734, 60),
+            "2026 여행 계획               docx      28.1K 25-11-17 10:20p"
+        );
+        assert_eq!(
+            f("..", up, 0, 60),
+            "..                                 [ UpDir ]                "
+        );
+        assert_eq!(
+            f("GAMES", g, 0, 100),
+            format!("GAMES{:>79} 25-11-17 10:20p", "[ SubDir ]")
+        );
+    }
+
+    #[test]
+    fn control_characters_in_cells_become_question_marks_and_keep_the_width() {
+        let mut e = entry("a\nb\u{1b}[31m.txt", EntryKind::File, 5);
+        e.extra.link = Some("a\nb\u{1b}c\td\u{202e}e".into());
+        e.extra.owner = Some("ow\nner".into());
+        for names in [&["name", "owner", "link"][..], &["link", "name", "ext"][..]] {
+            let s = set(names);
+            for w in 1..100 {
+                let r = row_cols(&e, w, false, &s, fixed);
+                assert_eq!(r.width(), w, "{names:?} {w}");
+                assert!(!r.chars().any(|c| c.is_control()), "{r:?}");
+            }
+        }
+        let s = set(&["name", "link"]);
+        let r = row_cols(&e, 60, false, &s, fixed);
+        assert!(r.contains("a?b?c?d?e"), "{r:?}");
+        assert!(r.starts_with("a?b?[31m"), "{r:?}");
+        // the default layout too
+        let r = row_icons(&e, 40, false, fixed);
+        assert!(
+            !r.chars().any(|c| c.is_control()) && r.width() == 40,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_link_target_keeps_its_end_visible() {
+        let mut l = entry(
+            "l",
+            EntryKind::Symlink {
+                target_is_dir: false,
+            },
+            1,
+        );
+        l.extra.link = Some("/very/long/directory/chain/to/real-file.txt".into());
+        let s = set(&["name", "link"]);
+        let r = row_cols(&l, 40, false, &s, fixed);
+        assert!(r.trim_end().ends_with("real-file.txt"), "{r:?}");
+        assert!(r.contains('…') && r.width() == 40, "{r:?}");
+    }
+
+    #[test]
+    fn an_unknown_mode_shows_a_blank_perm() {
+        let mut e = entry("a.zip", EntryKind::File, 1);
+        e.mode = 0;
+        assert_eq!(perm_text(&e), "");
+        let s = set(&["name", "perm"]);
+        assert_eq!(
+            row_cols(&e, 30, false, &s, fixed),
+            format!("{:<30}", "a.zip")
+        );
+        e.mode = 0o600;
+        assert_eq!(perm_text(&e), "rw-------");
+        e.mode = 0;
+        e.extra.attrs = 0x1;
+        assert_eq!(perm_text(&e), "R---");
     }
 }

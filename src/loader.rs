@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,9 @@ pub type Listing = Result<(Vec<Entry>, usize), String>;
 
 /// Reads one directory; replaceable so tests can slow it down deterministically.
 pub type Reader = Arc<dyn Fn(&Path, bool) -> Listing + Send + Sync>;
+
+/// User name of a uid; replaceable so tests can count lookups.
+pub type OwnerFn = Arc<dyn Fn(u32) -> Arc<str> + Send + Sync>;
 
 /// `(available, total)` bytes of the filesystem holding a folder;
 /// replaceable so tests can make it hang.
@@ -74,6 +78,9 @@ struct State {
 
 struct Inner {
     reader: Reader,
+    /// Resolve owner names in local listings (some column set shows them).
+    want_owner: AtomicBool,
+    owner_of: OwnerFn,
     tx: Sender<LoadResult>,
     state: Mutex<State>,
     /// Space queries for the one space worker.
@@ -133,6 +140,8 @@ impl Loader {
         Self {
             inner: Arc::new(Inner {
                 reader,
+                want_owner: AtomicBool::new(false),
+                owner_of: Arc::new(crate::panel::owner_for),
                 tx,
                 state: Mutex::new(State::default()),
                 space_tx,
@@ -140,6 +149,24 @@ impl Loader {
             rx: Mutex::new(rx),
             space_rx: Mutex::new(space_rx),
         }
+    }
+
+    /// Replace the uid-to-name lookup (before any request).
+    pub fn with_owner_resolver(mut self, f: OwnerFn) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.owner_of = f;
+        }
+        self
+    }
+
+    /// Resolve owner names in later local listings (off by default: the
+    /// lookup can be slow with a directory service).
+    pub fn set_want_owner(&self, on: bool) {
+        self.inner.want_owner.store(on, Ordering::Relaxed);
+    }
+
+    pub fn wants_owner(&self) -> bool {
+        self.inner.want_owner.load(Ordering::Relaxed)
     }
 
     /// Disk space answers that arrived (see [`SpaceResult`]).
@@ -236,6 +263,19 @@ fn pump(inner: &Arc<Inner>) {
                     Some(vfs) => vfs.list(&req.dir, req.hidden),
                     None => (inner.reader)(&req.dir, req.hidden),
                 };
+                if req.source == 0
+                    && inner.want_owner.load(Ordering::Relaxed)
+                    && let Ok((entries, _)) = listing.as_mut()
+                {
+                    let mut seen: HashMap<u32, Arc<str>> = HashMap::new();
+                    for e in entries.iter_mut() {
+                        if let Some(uid) = e.extra.uid {
+                            e.extra.owner = Some(Arc::clone(
+                                seen.entry(uid).or_insert_with(|| (inner.owner_of)(uid)),
+                            ));
+                        }
+                    }
+                }
                 // listings come by name already
                 if let Ok((entries, _)) = listing.as_mut()
                     && req.sort != crate::panel::Sort::default()
@@ -298,6 +338,7 @@ mod tests {
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
         symlink("대상 파일/x y", t.path().join("link")).unwrap();
         let loader = Loader::default();
+        loader.set_want_owner(true);
         loader.request(0, 1, t.path().to_path_buf(), false);
         let got = wait_for(&loader, 1);
         let (entries, _) = got[0].result.as_ref().unwrap();
@@ -311,6 +352,38 @@ mod tests {
         assert_eq!(l.extra.link.as_deref(), Some("대상 파일/x y"));
         assert!(l.extra.owner.is_some());
         assert_eq!(by("..").extra, crate::panel::Extra::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_names_are_resolved_only_when_asked_and_once_per_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let t = tempfile::tempdir().unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(t.path().join(n), "x").unwrap();
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let loader = Loader::default().with_owner_resolver(Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            "bob".into()
+        }));
+        loader.request(0, 1, t.path().to_path_buf(), false);
+        let got = wait_for(&loader, 1);
+        let (entries, _) = got[0].result.as_ref().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no set shows owner");
+        assert!(entries.iter().all(|e| e.extra.owner.is_none()));
+        assert!(entries.iter().any(|e| e.extra.uid.is_some()));
+        loader.set_want_owner(true);
+        loader.request(0, 2, t.path().to_path_buf(), false);
+        let got = wait_for(&loader, 1);
+        let (entries, _) = got[0].result.as_ref().unwrap();
+        // one id owns every file: one lookup
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let a = entries.iter().find(|e| e.name == "a").unwrap();
+        assert_eq!(a.extra.owner.as_deref(), Some("bob"));
+        let up = entries.iter().find(|e| e.name == "..");
+        assert!(up.is_none_or(|e| e.extra.uid.is_none() || e.extra.owner.is_some()));
     }
 
     #[test]

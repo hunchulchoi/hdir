@@ -282,6 +282,13 @@ fn title_for(panel: &Panel, width: usize) -> String {
     tail_width(&s, width)
 }
 
+/// The Classic path line of a panel: its title and column-set marker, cut
+/// from the left to `room` cells (the marker stays).
+fn classic_title(panel: &Panel, room: usize) -> String {
+    let full = format!("{}{}", title_for(panel, room), columns_marker(panel));
+    tail_width(&full, room)
+}
+
 /// ` [열 2]` after the Classic title of a panel on a non-default column set.
 fn columns_marker(panel: &Panel) -> String {
     match panel.col_set {
@@ -1181,11 +1188,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
                 }
             }
             Some(_) => crate::i18n::t("휴지통", "Trash").to_string(),
-            None => {
-                let marker = columns_marker(view.panels[i]);
-                let title = title_for(view.panels[i], room.saturating_sub(marker.width()));
-                format!("{title}{marker}")
-            }
+            None => classic_title(view.panels[i], room),
         };
         let mut style = path_style;
         if i == view.active {
@@ -2979,6 +2982,21 @@ mod tests {
         assert_eq!(
             cells(&buf, 4, 0, 40),
             "문서         [ SubDir ]                 "
+        );
+    }
+
+    #[test]
+    fn a_marked_title_never_exceeds_its_room() {
+        let (a, _) = setup();
+        let mut pa = Panel::new(a.path());
+        pa.col_set = 1;
+        for room in 0..40 {
+            let t = classic_title(&pa, room);
+            assert!(t.width() <= room, "{room}: {t:?}");
+        }
+        assert!(
+            classic_title(&pa, 30).ends_with("[열 2]")
+                || classic_title(&pa, 30).ends_with("[cols 2]")
         );
     }
 

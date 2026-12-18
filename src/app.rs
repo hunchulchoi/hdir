@@ -1124,6 +1124,16 @@ impl App {
         self.apply_theme();
         self.apply_lang();
         self.apply_icons();
+        self.apply_owner_lookup();
+    }
+
+    /// Tell the loader whether any column set shows owners. Returns true when
+    /// it was just switched on (listings already shown have no owner names).
+    fn apply_owner_lookup(&mut self) -> bool {
+        let want = self.settings.columns.uses(crate::classic::Column::Owner);
+        let was = self.loader.wants_owner();
+        self.loader.set_want_owner(want);
+        want && !was
     }
 
     /// Re-read config, themes, keymap and assoc on the background runner; the
@@ -4963,6 +4973,9 @@ impl App {
                 self.apply_theme();
                 self.apply_lang();
                 self.icons_on = icons_on;
+                if self.apply_owner_lookup() {
+                    self.reload_both();
+                }
                 self.status = Some(
                     config::warning_summary(&self.settings.warnings).unwrap_or_else(|| {
                         crate::i18n::t("설정을 다시 읽었음", "Config reloaded").to_string()
@@ -8220,6 +8233,27 @@ mod tests {
             app.reload_config();
             settle_task(&mut app);
             assert!(sets(0, 0, &app));
+        }
+
+        #[test]
+        fn the_loader_resolves_owner_names_only_while_a_set_shows_them() {
+            let cfg = config_with("[columns]\nsets = [[\"name\", \"owner\"]]\n");
+            let (_t, mut app) = fixture();
+            assert!(!app.loader.wants_owner());
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(app.loader.wants_owner());
+            fs::write(cfg.path().join("config.toml"), "").unwrap();
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(!app.loader.wants_owner());
+            fs::write(
+                cfg.path().join("config.toml"),
+                SETS.replace("perm", "owner"),
+            )
+            .unwrap();
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(app.loader.wants_owner());
         }
 
         #[test]

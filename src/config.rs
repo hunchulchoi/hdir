@@ -179,6 +179,11 @@ impl ColumnSets {
         false
     }
 
+    /// Whether any set shows `col`.
+    pub fn uses(&self, col: Column) -> bool {
+        self.sets.iter().any(|s| s.list().contains(&col))
+    }
+
     /// Set `i`; the default for an index that is out of range (a reload may
     /// have removed sets).
     pub fn get(&self, i: usize) -> &Columns {
@@ -1090,5 +1095,16 @@ cmd = "x {}"
             assert!(s.columns.get(0).is_default(), "{text}");
             assert!(!s.warnings.is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn column_sets_know_whether_a_column_is_used() {
+        let (c, _) = columns_of("");
+        assert!(!c.uses(Column::Owner));
+        assert!(c.uses(Column::Size));
+        let (c, _) = columns_of("[columns]\nsets = [[\"name\", \"owner\"]]\n");
+        assert!(c.uses(Column::Owner));
+        let (c, _) = columns_of("[columns]\nclassic = [\"name\", \"owner\"]\n");
+        assert!(c.uses(Column::Owner));
     }
 }
