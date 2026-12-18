@@ -272,14 +272,14 @@ fn bashrc_line_is_added_once_and_quoted_for_odd_paths() {
     let out = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            ". '{}'; type h",
+            ". '{}'; declare -F h",
             rc.to_string_lossy().replace('\'', "'\\''")
         ))
         .output()
         .unwrap();
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(
-        so.contains("h is a function"),
+        so.trim() == "h", // declare -F prints the name whatever the locale
         "{so} {}",
         String::from_utf8_lossy(&out.stderr)
     );
