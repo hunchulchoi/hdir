@@ -1160,6 +1160,31 @@ Symbolic Link\t4\t1\t755\t\tbroken\0Symbolic Link\t4\t1\t755\tRegular File\tlf\0
     }
 
     #[test]
+    fn a_remote_entry_without_a_time_matches_no_time_rule_but_a_size_rule() {
+        let (e, bad) = parse_listing(
+            &RemoteOs::Linux,
+            b"f\t5\t\t644\tf\tno time\0f\t5\t9.5\t644\tf\ttimed\0",
+        );
+        assert_eq!(bad, 0);
+        assert_eq!(
+            e[0].mtime, None,
+            "an unreadable time is unknown, not the epoch"
+        );
+        let entry = e[0].to_entry();
+        let now = SystemTime::now();
+        let hit = |t: &str| {
+            crate::pattern::Rule::parse(t)
+                .unwrap()
+                .selects(&crate::panel::subject(&entry), now)
+        };
+        assert!(!hit("newer:1d") && !hit("older:1d"));
+        assert!(hit(">1") && hit("=5"), "the size is a real listing value");
+        let timed = e[1].to_entry();
+        let old = crate::pattern::Rule::parse("older:1d").unwrap();
+        assert!(old.selects(&crate::panel::subject(&timed), now));
+    }
+
+    #[test]
     fn parse_malformed_counted() {
         let out =
             b"f\t1\t1.0\t644\tf\tok\0garbage\0f\tNaN\t1.0\t644\tf\tx\0f\t1\t1.0\t999\tf\tbadmode\0\

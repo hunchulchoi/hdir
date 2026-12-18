@@ -406,6 +406,7 @@ pub fn list_entries(index: &Index, inner: &[String], show_hidden: bool) -> Optio
             hidden,
             extra: crate::panel::Extra {
                 no_mode: n.mode == 0,
+                no_size: n.kind == NodeKind::Link,
                 ..Default::default()
             },
         });
@@ -666,6 +667,23 @@ mod tests {
         assert_eq!(names(&i, &["empty"]), vec![".."]);
         assert_eq!(i.node(&[], "empty").unwrap().ordinal, Some(0));
         assert_eq!(i.node(&["x".to_string()], "f").unwrap().ordinal, Some(2));
+    }
+
+    #[test]
+    fn archive_links_have_no_known_size_and_files_do() {
+        let mut i = Index::new(false);
+        i.add(0, &file("f", 0));
+        i.add(1, &raw("l", NodeKind::Link, 0));
+        i.add(2, &raw("d/", NodeKind::Dir, 0));
+        let all = list_entries(&i, &[], true).unwrap();
+        let by = |n: &str| all.iter().find(|e| e.name == n).unwrap().clone();
+        assert!(!by("f").extra.no_size, "an empty file really is 0 bytes");
+        assert!(by("l").extra.no_size);
+        let rule = crate::pattern::Rule::parse("=0").unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(rule.selects(&crate::panel::subject(&by("f")), now));
+        assert!(!rule.selects(&crate::panel::subject(&by("l")), now));
+        assert!(!rule.selects(&crate::panel::subject(&by("d")), now));
     }
 
     #[test]
