@@ -918,10 +918,9 @@ pub fn kind_text(e: &Entry, theme: &Theme) -> &'static str {
     }
 }
 
-/// Status row: `16 File  5 Dir  19,973,961 Byte.` and, for a local panel,
-/// the free space; with a selection, its count and size instead.
+/// Status row: `16 File  5 Dir  19.0M` and, for a local panel, the free
+/// space (`188.7G(19%) free`); with a selection, its count and size instead.
 pub fn classic_status(panel: &Panel) -> String {
-    use crate::clock::group_digits;
     if panel.loading.is_some() {
         return crate::i18n::t("읽는 중…", "Loading…").to_string();
     }
@@ -930,25 +929,17 @@ pub fn classic_status(panel: &Panel) -> String {
         let dirs = real().filter(|e| is_dirlike(e)).count();
         let files: Vec<&Entry> = real().filter(|e| !is_dirlike(e)).collect();
         let bytes: u64 = files.iter().map(|e| e.size).sum();
-        format!(
-            "{} File  {dirs} Dir  {} Byte.",
-            files.len(),
-            group_digits(bytes)
-        )
+        format!("{} File  {dirs} Dir  {}", files.len(), human_size(bytes))
     } else {
         let sel: Vec<&Entry> = real()
             .filter(|e| panel.selected.contains(&e.os_name))
             .collect();
         let bytes: u64 = sel.iter().filter(|e| !is_dirlike(e)).map(|e| e.size).sum();
-        format!("{} Selected  {} Byte.", sel.len(), group_digits(bytes))
+        format!("{} Selected  {}", sel.len(), human_size(bytes))
     };
     if let (Location::Local, Some((free, total))) = (&panel.location, panel.space) {
         let pct = (free as u128 * 100).checked_div(total as u128).unwrap_or(0);
-        s.push_str(&format!(
-            "  {}({pct}%)byte free. ({})",
-            group_digits(free),
-            human_size(free)
-        ));
+        s.push_str(&format!("  {}({pct}%) free", human_size(free)));
     }
     s
 }
@@ -1421,11 +1412,11 @@ mod tests {
         assert!(all.contains("[ UpDir ]"));
         assert!(row(&buf, 21).starts_with("──"));
         assert!(
-            row(&buf, 22).starts_with(" 2 File  1 Dir  10 Byte."),
+            row(&buf, 22).starts_with(" 2 File  1 Dir  10B  "),
             "{}",
             row(&buf, 22)
         );
-        assert!(row(&buf, 22).contains("byte free."), "{}", row(&buf, 22));
+        assert!(row(&buf, 22).contains(") free"), "{}", row(&buf, 22));
         assert!(row(&buf, 23).contains("F1=Help"), "{}", row(&buf, 23));
         assert!(row(&buf, 23).ends_with("F10=Quit"), "{}", row(&buf, 23));
     }
@@ -1533,7 +1524,7 @@ mod tests {
             "",
             "                             ▼                             ▼",
             &"─".repeat(60),
-            " 1 Selected  1,536 Byte.",
+            " 1 Selected  1.5K",
             " Parent │                                  │F1=Help│F10=Quit",
         ]
         .map(|l| fit_width(l, 60));
@@ -2269,15 +2260,12 @@ mod tests {
                 ("b", EntryKind::File, 234),
             ],
         );
-        assert_eq!(classic_status(&p), "2 File  1 Dir  1,234 Byte.");
+        assert_eq!(classic_status(&p), "2 File  1 Dir  1.2K");
         p.space = Some((202_584_666_112, 1_066_235_084_800));
-        assert_eq!(
-            classic_status(&p),
-            "2 File  1 Dir  1,234 Byte.  202,584,666,112(19%)byte free. (188.7G)"
-        );
+        assert_eq!(classic_status(&p), "2 File  1 Dir  1.2K  188.7G(19%) free");
         p.selected.insert("a.zip".into());
         p.selected.insert("d".into());
-        assert!(classic_status(&p).starts_with("2 Selected  1,000 Byte."));
+        assert!(classic_status(&p).starts_with("2 Selected  1000B  "));
         p.location =
             crate::vfs::Location::Remote(std::sync::Arc::new(crate::session::RemoteSession::new(
                 "srv".into(),
