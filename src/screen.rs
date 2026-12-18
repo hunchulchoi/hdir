@@ -124,6 +124,19 @@ pub fn action_label(a: Action) -> &'static str {
         Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
         Action::InvertSelect => t("선택 반전", "Invert selection"),
         Action::CompareFiles => t("파일 내용 비교", "Compare files"),
+        Action::CompareDirs => t("폴더 비교·동기화", "Compare folders"),
+        Action::DirToRight => t("오른쪽으로 복사로 계획", "Plan copy to the right"),
+        Action::DirToLeft => t("왼쪽으로 복사로 계획", "Plan copy to the left"),
+        Action::DirSkip => t("건너뛰기 전환", "Toggle skip"),
+        Action::DirClear => t("계획 지우기", "Clear plan"),
+        Action::DirApply => t("계획대로 복사", "Copy as planned"),
+        Action::DirShowOnlyLeft => t("왼쪽에만 있는 항목 보기 전환", "Show / hide left only"),
+        Action::DirShowOnlyRight => t("오른쪽에만 있는 항목 보기 전환", "Show / hide right only"),
+        Action::DirShowSame => t("같은 항목 보기 전환", "Show / hide same"),
+        Action::DirShowNewer => t("더 새로운 항목 보기 전환", "Show / hide newer"),
+        Action::DirShowDiffer => t("다른 항목 보기 전환", "Show / hide different"),
+        Action::DirSubdirs => t("하위 폴더 포함 전환", "Include subfolders"),
+        Action::DirContent => t("내용 비교 전환", "Compare content"),
         Action::NextHunk => t("다음 차이", "Next difference"),
         Action::PrevHunk => t("이전 차이", "Previous difference"),
         Action::ToggleEqual => t("같은 줄 숨김 전환", "Hide / show equal lines"),
@@ -154,6 +167,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Tree => t("디렉터리 트리", "Directory tree"),
         Context::Search => t("파일 찾기 결과", "Find results"),
         Context::Compare => t("파일 비교", "File compare"),
+        Context::DirCompare => t("폴더 비교", "Folder compare"),
     }
 }
 
@@ -172,6 +186,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Tree,
             Context::Search,
             Context::Compare,
+            Context::DirCompare,
         ],
     )
 }

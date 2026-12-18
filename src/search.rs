@@ -89,7 +89,7 @@ pub(crate) fn is_offline(attrs: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn offline_entry(entry: &std::fs::DirEntry) -> bool {
+pub(crate) fn offline_entry(entry: &std::fs::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;
     entry
         .metadata()
@@ -97,19 +97,19 @@ fn offline_entry(entry: &std::fs::DirEntry) -> bool {
 }
 
 #[cfg(not(windows))]
-fn offline_entry(_entry: &std::fs::DirEntry) -> bool {
+pub(crate) fn offline_entry(_entry: &std::fs::DirEntry) -> bool {
     false
 }
 
 /// The device a folder lives on (None where there is no such thing).
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+pub(crate) fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| m.dev())
 }
 
 #[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
+pub(crate) fn device_of(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -122,7 +122,7 @@ struct Item {
     offline: bool,
 }
 
-fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
+pub(crate) fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
     name.starts_with('.')
         || (cfg!(windows)
             && entry

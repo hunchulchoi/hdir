@@ -26,6 +26,14 @@ pub struct JobSpec {
     pub dest_dir: PathBuf,
 }
 
+/// Sources that go into one folder; a batch job runs several of them as ONE
+/// job (one progress, one conflict policy: "overwrite all" lasts to the end).
+#[derive(Debug, Clone)]
+pub struct CopyBatch {
+    pub sources: Vec<PathBuf>,
+    pub dest_dir: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub enum JobEvent {
     Started {
@@ -234,6 +242,52 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
     report
 }
 
+fn run_batches(batches: &[CopyBatch], w: &mut Worker) -> OpReport {
+    // Checked here (not on the UI thread): a path may sit on a slow mount.
+    if let Some(b) = batches.iter().find(|b| !b.dest_dir.is_dir()) {
+        return OpReport::failed(crate::tr!(
+            "대상 폴더 없음: {}",
+            "Destination folder missing: {}",
+            b.dest_dir.display()
+        ));
+    }
+    let all: Vec<PathBuf> = batches.iter().flat_map(|b| b.sources.clone()).collect();
+    let cancel = Arc::clone(&w.cancel);
+    let stop = move || cancel.load(Ordering::Relaxed);
+    let totals = match fs_ops::measure_cancellable(&all, &stop) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return OpReport {
+                outcome: OpOutcome::Cancelled,
+                ..OpReport::failed("")
+            };
+        }
+        Err(e) => return OpReport::failed(e.to_string()),
+    };
+    let _ = w.events.send(JobEvent::Started { totals });
+    let mut total = OpReport {
+        outcome: OpOutcome::Done,
+        ..OpReport::failed("")
+    };
+    for b in batches {
+        let r = fs_ops::copy_items(&b.sources, &b.dest_dir, w);
+        total.moved.extend(r.moved);
+        total.overwritten += r.overwritten;
+        total.skipped += r.skipped;
+        total.copied += r.copied;
+        total.partial += r.partial;
+        total.removed_dirs.extend(r.removed_dirs);
+        total.warnings.extend(r.warnings);
+        total.done_sources.extend(r.done_sources);
+        if r.outcome != OpOutcome::Done {
+            total.outcome = r.outcome;
+            break;
+        }
+    }
+    w.send_progress();
+    total
+}
+
 pub struct JobHandle {
     events: Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
@@ -250,6 +304,12 @@ impl JobHandle {
     pub fn spawn_with(spec: JobSpec, on_chunk: Option<ChunkHook>) -> JobHandle {
         let by_items = spec.kind == JobKind::Move;
         Self::spawn_worker(by_items, on_chunk, move |w| run(&spec, w))
+    }
+
+    /// Copy every batch into its own folder as one job. Stops at the first
+    /// batch that fails or is cancelled; the report adds up what was done.
+    pub fn spawn_batches(batches: Vec<CopyBatch>) -> JobHandle {
+        Self::spawn_worker(false, None, move |w| run_batches(&batches, w))
     }
 
     /// Copy / move with a remote side ([`transfer::run`]); progress is per item.
@@ -505,6 +565,124 @@ mod tests {
         assert_eq!(outcome(&ev), JobOutcome::Done);
         assert!(!s.join("a.txt").exists());
         assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "aaa");
+    }
+
+    fn batch(sources: &[PathBuf], dest: &Path) -> CopyBatch {
+        CopyBatch {
+            sources: sources.to_vec(),
+            dest_dir: dest.to_path_buf(),
+        }
+    }
+
+    /// Run a batch job answering every conflict with `ans`.
+    fn run_batches_answering(batches: Vec<CopyBatch>, ans: ConflictAnswer) -> Vec<JobEvent> {
+        let h = JobHandle::spawn_batches(batches);
+        let mut all = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            for e in h.try_events() {
+                if matches!(e, JobEvent::Conflict { .. }) {
+                    h.answer(ans);
+                }
+                all.push(e);
+            }
+            if finished(&all) {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timeout: {all:?}");
+    }
+
+    #[test]
+    fn a_batch_job_copies_into_each_folder_with_one_started_and_one_report() {
+        let (t, s, d) = dirs();
+        let d2 = t.path().join("d2");
+        fs::create_dir(&d2).unwrap();
+        fs::write(s.join("a b.txt"), "aaa").unwrap();
+        fs::write(s.join("한글 it's.txt"), "bb").unwrap();
+        fs::write(s.join("c.txt"), "c").unwrap();
+        let ev = run_batches_answering(
+            vec![
+                batch(&[s.join("a b.txt"), s.join("한글 it's.txt")], &d),
+                batch(&[s.join("c.txt")], &d2),
+            ],
+            ConflictAnswer::Skip,
+        );
+        let started: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                JobEvent::Started { totals } => Some(*totals),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 1);
+        assert_eq!((started[0].files, started[0].bytes), (3, 6));
+        assert_eq!(outcome(&ev), JobOutcome::Done);
+        let report = ev
+            .iter()
+            .find_map(|e| match e {
+                JobEvent::Finished { report } => Some(report.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(report.copied, 3);
+        assert_eq!(fs::read_to_string(d.join("a b.txt")).unwrap(), "aaa");
+        assert_eq!(fs::read_to_string(d.join("한글 it's.txt")).unwrap(), "bb");
+        assert_eq!(fs::read_to_string(d2.join("c.txt")).unwrap(), "c");
+        assert!(s.join("c.txt").exists(), "sources stay");
+    }
+
+    #[test]
+    fn overwrite_all_lasts_across_the_batches() {
+        let (t, s, d) = dirs();
+        let d2 = t.path().join("d2");
+        fs::create_dir(&d2).unwrap();
+        for (n, dest) in [("x", &d), ("y", &d2)] {
+            fs::write(s.join(n), "new").unwrap();
+            fs::write(dest.join(n), "old").unwrap();
+        }
+        let ev = run_batches_answering(
+            vec![batch(&[s.join("x")], &d), batch(&[s.join("y")], &d2)],
+            ConflictAnswer::OverwriteAll,
+        );
+        assert_eq!(count_conflicts(&ev), 1, "asked once for both folders");
+        assert_eq!(outcome(&ev), JobOutcome::Done);
+        assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(d2.join("y")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_missing_destination_fails_the_job_before_anything_is_copied() {
+        let (t, s, d) = dirs();
+        fs::write(s.join("a"), "a").unwrap();
+        fs::write(s.join("b"), "b").unwrap();
+        let ev = run_batches_answering(
+            vec![
+                batch(&[s.join("a")], &d),
+                batch(&[s.join("b")], &t.path().join("nope")),
+            ],
+            ConflictAnswer::Skip,
+        );
+        assert!(matches!(outcome(&ev), JobOutcome::Failed(_)));
+        assert!(!d.join("a").exists(), "checked up front");
+    }
+
+    #[test]
+    fn a_cancel_stops_the_batches_and_keeps_the_report() {
+        let (t, s, d) = dirs();
+        let d2 = t.path().join("d2");
+        fs::create_dir(&d2).unwrap();
+        fs::write(s.join("x"), "new").unwrap();
+        fs::write(d.join("x"), "old").unwrap();
+        fs::write(s.join("y"), "y").unwrap();
+        let ev = run_batches_answering(
+            vec![batch(&[s.join("x")], &d), batch(&[s.join("y")], &d2)],
+            ConflictAnswer::Cancel,
+        );
+        assert_eq!(outcome(&ev), JobOutcome::Cancelled);
+        assert!(!d2.join("y").exists(), "later batches do not run");
+        assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "old");
     }
 
     fn conflict_setup(n: usize) -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
