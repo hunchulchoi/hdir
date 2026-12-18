@@ -105,11 +105,25 @@ fn under(p: &Path, link: &Path) -> bool {
 }
 
 /// The symbolic link `rel` under `dst` to `target`: a folder link when that
-/// is a folder.
+/// is a folder. Every folder on the way must be a real one, made here when
+/// missing: a link made before may go by another name (an 8.3 alias such as
+/// `LONGLI~1`, or case folding that differs from Rust's) and would lead out.
 fn make_link(dst: &Path, rel: &Path, target: &Path) -> io::Result<()> {
     let at = dst.join(rel);
-    if let Some(parent) = at.parent() {
-        std::fs::create_dir_all(parent)?;
+    let mut cur = dst.to_path_buf();
+    for part in rel.parent().into_iter().flat_map(Path::components) {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() && !is_reparse(&m) => {}
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "not a real folder: {}",
+                    cur.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+            Err(e) => return Err(e),
+        }
     }
     #[cfg(windows)]
     {
@@ -123,6 +137,20 @@ fn make_link(dst: &Path, rel: &Path, target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, &at)
+    }
+}
+
+/// Windows: a junction or other reparse point.
+fn is_reparse(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = m;
+        false
     }
 }
 
@@ -248,10 +276,11 @@ fn open_dir_for_times(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS opens a folder
+        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS opens a folder,
+        // FILE_FLAG_OPEN_REPARSE_POINT a link itself, not what it leads to
         std::fs::OpenOptions::new()
             .access_mode(0x100)
-            .custom_flags(0x0200_0000)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
             .open(path)
     }
     #[cfg(unix)]
@@ -492,6 +521,35 @@ mod tests {
         assert_eq!(fs::read(t.path().join("s")).unwrap(), b"data");
         assert!(t.path().join("sd").is_dir(), "a folder link opens as one");
         assert_eq!(fs::read(t.path().join("d").join("up")).unwrap(), b"data");
+    }
+
+    /// A link is never made through one made before, whatever name leads
+    /// to it.
+    #[test]
+    fn a_link_is_not_made_through_another_link() {
+        let base = tempfile::tempdir().unwrap();
+        let dst = base.path().join("stage");
+        fs::create_dir(&dst).unwrap();
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dst.join("alias")).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, dst.join("alias")) {
+            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+            return;
+        }
+        let r = make_link(&dst, &Path::new("alias").join("evil"), Path::new("x"));
+        assert!(r.is_err(), "{r:?}");
+        let r = make_link(
+            &dst,
+            &Path::new("alias").join("d").join("evil"),
+            Path::new("x"),
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert!(names(&outside).is_empty());
+        make_link(&dst, &Path::new("new").join("ok"), Path::new("x")).unwrap();
+        assert!(fs::symlink_metadata(dst.join("new").join("ok")).is_ok());
     }
 
     /// Names from pax headers are checked as well, a pax header for the
