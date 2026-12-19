@@ -108,6 +108,10 @@ pub enum Action {
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
     CopyPath,
+    /// Open the active panel's folder in the configured (or default) IDE.
+    OpenIde,
+    /// Open a new terminal window at the active panel's folder.
+    OpenTerminal,
     /// Open a menu to copy paths in another format (absolute, relative, name, remote host:/path) and separator.
     CopyPathMenu,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
@@ -431,6 +435,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
+    (A::OpenIde, &["Alt+E"]),
+    (A::OpenTerminal, &["Alt+N"]),
     (A::CopyPathMenu, &["Alt+W"]),
     // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
     // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit

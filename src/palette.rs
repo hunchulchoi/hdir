@@ -44,9 +44,9 @@ pub fn offer(action: Action) -> Offer {
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
         | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
-        | CopyPathMenu | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-        | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder | GoHome
-        | DeletePermanent => Offer::Yes,
+        | OpenIde | OpenTerminal | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
+        | GoHome | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -76,6 +76,8 @@ pub const ORDER: &[Action] = &{
         TrashView,
         OpenWith,
         CopyPath,
+        OpenIde,
+        OpenTerminal,
         CopyPathMenu,
         MultiRename,
         // selecting
@@ -498,6 +500,8 @@ mod tests {
             QuickView,
             CycleColumns,
             CopyPath,
+            OpenIde,
+            OpenTerminal,
             CopyPathMenu,
             DirToRight,
             DirToLeft,
