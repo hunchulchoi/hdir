@@ -44,7 +44,7 @@ pub enum Mode {
     /// `"gui"` (default): only `hdir-gui`.
     #[default]
     Gui,
-    /// `true`: both programs.
+    /// `true`: both programs (a terminal run only its right panel).
     All,
     /// `false`: neither.
     Off,
@@ -246,11 +246,11 @@ pub struct Plan {
     pub places: [Option<Place>; 2],
 }
 
-/// A folder given on the command line is the left panel and the active one,
-/// so the left panel keeps it; the right panel still goes back to where it
+/// `keep_start` ([`Run::keeps_start`]): the left panel stays on the start
+/// folder and is the active one; the right panel still goes back to where it
 /// was.
-pub fn plan(saved: &Saved, arg_given: bool) -> Plan {
-    if arg_given {
+pub fn plan(saved: &Saved, keep_start: bool) -> Plan {
+    if keep_start {
         return Plan {
             active: 0,
             places: [None, saved.panels[1].clone()],
@@ -477,6 +477,14 @@ pub struct Run {
     pub program: Program,
     /// A folder was given on the command line.
     pub arg_given: bool,
+}
+
+impl Run {
+    /// Whether the left panel stays on the start folder: one given on the
+    /// command line, or the shell's current folder in a terminal.
+    pub fn keeps_start(&self) -> bool {
+        self.arg_given || self.program == Program::Terminal
+    }
 }
 
 /// A saved place that was not reached and is kept in the file while the
@@ -972,7 +980,6 @@ mod tests {
                 ("", Program::Gui, true),
                 ("", Program::Terminal, false),
                 ("restore = \"gui\"\n", Program::Terminal, false),
-                ("restore = true\n", Program::Terminal, true),
                 ("restore = true\n", Program::Gui, true),
                 ("restore = false\n", Program::Gui, false),
                 ("restore = false\n", Program::Terminal, false),
@@ -990,6 +997,20 @@ mod tests {
                     "saves exactly when it restores: {setting:?} {program:?}"
                 );
             }
+        }
+
+        /// A terminal run starts where the shell is, like any command; only
+        /// the right panel goes back (the user's decision).
+        #[test]
+        fn a_terminal_run_keeps_the_shells_folder_on_the_left() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 1));
+            let mut app = app_on(&t, Program::Terminal, false, "restore = true\n");
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start), "the shell's folder");
+            assert_eq!(app.active, 0);
+            assert!(here(&app, 1, &t.b));
+            assert!(app.place_to_save().is_some());
         }
 
         #[test]

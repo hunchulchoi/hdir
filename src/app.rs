@@ -2825,7 +2825,7 @@ impl App {
         let Some(saved) = crate::restore::load(&dir) else {
             return;
         };
-        let plan = crate::restore::plan(&saved, run.arg_given);
+        let plan = crate::restore::plan(&saved, run.keeps_start());
         if plan.places.iter().all(Option::is_none) {
             return;
         }
