@@ -237,6 +237,8 @@ struct TreeFind {
     generation: u64,
     cancel: Arc<AtomicBool>,
     rx: Receiver<FindEvent>,
+    /// What the worker counts as it goes; read each tick.
+    counts: Arc<crate::tree::FindCounts>,
     scanned: usize,
     errors: usize,
     done: bool,
@@ -357,8 +359,10 @@ const TREE_WALKERS: usize = 2;
 /// Folders of an expand-all applied per tick (the UI never gets a flood).
 /// Counted in folders: a walker may send one folder per batch.
 const TREE_WALK_FOLDERS: usize = 512;
-/// Listings of an expand-all waiting for the UI; the worker blocks when
-/// they pile up (and is freed when the receiver is dropped).
+/// Messages of an expand-all waiting for the UI: each is a batch of one to
+/// `WALK_BATCH` listings. The worker blocks when they pile up (and is freed
+/// when the receiver is dropped); what they hold stays bounded by the cap on
+/// listed subfolders.
 const TREE_WALK_QUEUE: usize = 1024;
 /// Batches of a whole-disk search applied per tick.
 const TREE_FIND_BATCHES: usize = 32;
@@ -2805,8 +2809,6 @@ impl App {
                 Ok((generation, id, _)) if generation != f.generation || id != f.id => {}
                 Ok((_, _, FindMsg::Batch(b))) => {
                     tree.search_found_push(b.hits);
-                    f.scanned = b.scanned;
-                    f.errors = b.errors;
                     changed = true;
                 }
                 Ok((_, _, FindMsg::Done(sum))) => {
@@ -2825,6 +2827,17 @@ impl App {
                     changed = true;
                     break;
                 }
+            }
+        }
+        if !f.done {
+            // the totals the walkers keep: no message per step
+            let seen = (
+                f.counts.scanned.load(Ordering::Relaxed),
+                f.counts.errors.load(Ordering::Relaxed),
+            );
+            if seen != (f.scanned, f.errors) {
+                (f.scanned, f.errors) = seen;
+                changed = true;
             }
         }
         let reads = tree.take_reads();
@@ -2865,6 +2878,8 @@ impl App {
             self.tree_find_cap,
             tree.start.clone(),
         );
+        let counts = Arc::new(crate::tree::FindCounts::default());
+        let env_counts = Arc::clone(&counts);
         let started = std::thread::Builder::new()
             .name("hdir-tree-find".into())
             .spawn(move || {
@@ -2872,17 +2887,22 @@ impl App {
                 let (device, cancel, hidden, cap, home) = env;
                 let env = crate::tree::FindEnv {
                     hidden,
-                    device: &*device,
-                    cancel: &cancel,
-                    folded: &folded,
-                    home: &home,
+                    device,
+                    cancel,
+                    folded,
+                    home,
                     cap,
-                    alias: &crate::tree::volume_alias,
+                    alias: Arc::new(crate::tree::volume_alias),
                     threads: crate::pwalk::MAX_THREADS,
+                    counts: env_counts,
                 };
-                let sum = crate::tree::find(&env, &|batch| {
-                    tx.send((generation, id, FindMsg::Batch(batch))).is_ok()
-                });
+                let sender = tx.clone();
+                let sum = crate::tree::find(
+                    &env,
+                    Arc::new(move |batch| {
+                        sender.send((generation, id, FindMsg::Batch(batch))).is_ok()
+                    }),
+                );
                 let _ = tx.send((generation, id, FindMsg::Done(sum)));
             });
         if let Err(e) = started {
@@ -2895,6 +2915,7 @@ impl App {
             generation,
             cancel,
             rx,
+            counts,
             scanned: 0,
             errors: 0,
             done: false,
@@ -12073,7 +12094,7 @@ mod tests {
         let (_t, mut app, root, gate) = find_tree("");
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Tab);
-        gate.hold(&root.join("beta"));
+        gate.hold(&root.join("beta/x"));
         type_keys(&mut app, "d-");
         advance(300);
         app.tick();
@@ -12112,7 +12133,7 @@ mod tests {
         assert_eq!(tree.is_expanded(&root), open_before);
         // Enter: the match stays and nothing keeps walking
         press(&mut app, KeyCode::Char('/'));
-        gate.hold(&root.join("beta")); // the search is held there
+        gate.hold(&root.join("beta/x")); // the search is held there
         type_keys(&mut app, "d-ee");
         advance(300);
         app.tick();
@@ -12142,7 +12163,7 @@ mod tests {
     #[test]
     fn a_search_stuck_on_a_dead_mount_blocks_nothing_and_shares_the_walker_limit() {
         let (_t, mut app, root, gate) = find_tree("");
-        gate.hold(&root.join("beta")); // a dead mount: both stick on it
+        gate.hold(&root.join("beta/x")); // a dead mount: both stick on it
         press(&mut app, KeyCode::Char('*'));
         gate.wait_stuck(1);
         press(&mut app, KeyCode::Char('/'));
@@ -12176,34 +12197,64 @@ mod tests {
         app.clock = fake_now;
         let root = app.panels[0].cwd.clone();
         for i in 0..1500 {
-            fs::create_dir(root.join(format!("zqm{i:04}"))).unwrap();
+            fs::create_dir(root.join(format!("zq-m{i:04}"))).unwrap();
         }
         let gate = real_disk(&mut app, &root);
         alt_f10(&mut app);
         settle_tree(&mut app);
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Tab);
-        type_keys(&mut app, "zqm");
+        type_keys(&mut app, "zq-m");
         advance(300);
-        // the walkers fill the bounded channel and wait for the UI
+        // the walkers fill the bounded channel and wait for the UI: their
+        // work stops growing (it never reaches the end of the 1500 folders)
         app.tick();
-        wait_until("walkers busy", || gate.stats() >= 60);
-        std::thread::sleep(Duration::from_millis(100));
-        let seen = gate.stats();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(gate.stats(), seen, "they wait for the UI");
-        assert!(seen < 600, "after {seen} folders of 1500");
+        let mut seen = 0;
+        wait_until("the walkers wait for the UI", || {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = gate.stats();
+            let same = now == seen;
+            seen = now;
+            same && now > 0
+        });
+        assert!(seen < 1000, "after {seen} folders of 1500: not held up");
+        assert!(!app.tree_find.as_ref().unwrap().done);
         app.tick();
         let (_, total) = app.tree.as_ref().unwrap().search_status();
-        assert!(
-            total <= TREE_FIND_BATCHES * 4,
-            "{total} applied in one tick"
-        );
+        assert!(total > 0 && total < 1000, "{total} applied by two ticks");
         settle_find(&mut app);
         assert_eq!(app.tree.as_ref().unwrap().search_status().1, 1000);
         let text = crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
         assert!(text.contains("1000") && text.contains("limit"), "{text}");
         wait_until("the walkers are gone", || live(&app) == 0);
+    }
+
+    #[test]
+    fn a_search_without_hits_is_never_held_up_by_the_ui() {
+        let (_t, mut app) = configured("", None);
+        app.clock = fake_now;
+        let root = app.panels[0].cwd.clone();
+        for i in 0..3000 {
+            fs::create_dir(root.join(format!("q{i:04}"))).unwrap();
+        }
+        real_disk(&mut app, &root);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        type_keys(&mut app, "zzqq-none");
+        advance(300);
+        app.tick();
+        // the UI does not tick: the walkers go through all of it all the same
+        let counts = Arc::clone(&app.tree_find.as_ref().unwrap().counts);
+        wait_until("every folder was read", || {
+            counts.scanned.load(Ordering::Relaxed) >= 3000
+        });
+        settle_find(&mut app);
+        let scanned = app.tree_find.as_ref().unwrap().scanned;
+        assert!(scanned >= 3000, "the counts reach the UI: {scanned}");
+        let text = crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
+        assert!(text.contains(&scanned.to_string()), "{text}");
     }
 
     #[test]
@@ -12458,7 +12509,7 @@ mod tests {
     #[test]
     fn a_search_waiting_for_a_worker_reports_a_change_once() {
         let (_t, mut app, root, gate) = find_tree("");
-        gate.hold(&root.join("beta"));
+        gate.hold(&root.join("beta/x"));
         press(&mut app, KeyCode::Char('*'));
         gate.wait_stuck(1);
         press(&mut app, KeyCode::Char('/'));

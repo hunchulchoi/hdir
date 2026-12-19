@@ -7,6 +7,7 @@
 use crate::pwalk::{allowed_devices, may_enter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One subfolder in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1140,28 +1141,37 @@ pub enum Scope {
 /// Most matches a whole-disk search keeps.
 pub const FIND_CAP: usize = 1_000;
 
-/// What a whole-disk search needs from the world.
-pub struct FindEnv<'a> {
-    pub hidden: bool,
-    pub device: &'a (dyn Fn(&Path) -> Option<u64> + Sync),
-    pub cancel: &'a std::sync::atomic::AtomicBool,
-    /// The query as compared ([`crate::pattern::fold_text`]); never empty.
-    pub folded: &'a str,
-    /// The folder the tree started on: searched first, then its ancestors.
-    pub home: &'a Path,
-    pub cap: usize,
-    /// See [`WalkEnv::alias`].
-    pub alias: &'a (dyn Fn(&Path) -> bool + Sync),
-    /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
-    pub threads: usize,
+/// The totals of a running search, read by the UI at its own pace (no
+/// message per step: a slow UI never slows the walk).
+#[derive(Debug, Default)]
+pub struct FindCounts {
+    /// Folders read.
+    pub scanned: std::sync::atomic::AtomicUsize,
+    /// Folders and entries that could not be read.
+    pub errors: std::sync::atomic::AtomicUsize,
 }
 
-/// Matches found since the last batch, and the totals so far.
+/// What a whole-disk search needs from the world.
+pub struct FindEnv {
+    pub hidden: bool,
+    pub device: crate::pwalk::DeviceFn,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The query as compared ([`crate::pattern::fold_text`]); never empty.
+    pub folded: String,
+    /// The folder the tree started on: searched first, then its ancestors.
+    pub home: PathBuf,
+    pub cap: usize,
+    /// See [`WalkEnv::alias`].
+    pub alias: crate::pwalk::AliasFn,
+    /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
+    pub threads: usize,
+    pub counts: Arc<FindCounts>,
+}
+
+/// Matches found since the last batch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindBatch {
     pub hits: Vec<PathBuf>,
-    pub scanned: usize,
-    pub errors: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1179,63 +1189,58 @@ pub fn name_matches(name: &str, folded: &str) -> bool {
     !folded.is_empty() && crate::pattern::fold_text(name).contains(folded)
 }
 
-/// What the threads of a search share: the hits not yet sent and the totals.
-/// The lock around the hits also keeps the batches in order.
+type FindSend = Arc<dyn Fn(FindBatch) -> bool + Send + Sync>;
+
+/// What the threads of a search share. The lock around the hits also keeps
+/// the batches in order.
 struct FindShared {
+    folded: String,
+    cap: usize,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    counts: Arc<FindCounts>,
+    send: FindSend,
     hits: std::sync::Mutex<Vec<PathBuf>>,
     pending: std::sync::atomic::AtomicUsize,
     found: std::sync::atomic::AtomicUsize,
-    scanned: std::sync::atomic::AtomicUsize,
-    errors: std::sync::atomic::AtomicUsize,
     /// A batch could not go out: nobody listens (or it was cancelled).
     stopped: std::sync::atomic::AtomicBool,
 }
 
 impl FindShared {
-    /// Send the hits gathered (and the totals); false ends the search.
-    fn flush(
-        &self,
-        env: &FindEnv,
-        send: &(dyn Fn(FindBatch) -> bool + Sync),
-        mut hits: std::sync::MutexGuard<'_, Vec<PathBuf>>,
-    ) -> bool {
+    /// Send the hits gathered; false ends the search.
+    fn flush(&self, mut hits: std::sync::MutexGuard<'_, Vec<PathBuf>>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        if hits.is_empty() {
+            return true;
+        }
         let batch = FindBatch {
             hits: std::mem::take(&mut *hits),
-            scanned: self.scanned.load(Relaxed),
-            errors: self.errors.load(Relaxed),
         };
         self.pending.store(0, Relaxed);
-        if env.cancel.load(Relaxed) || !send(batch) {
+        if self.cancel.load(Relaxed) || !(self.send)(batch) {
             self.stopped.store(true, Relaxed);
             return false;
         }
         true
     }
 
-    fn flush_now(&self, env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> bool {
-        let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        self.flush(env, send, hits)
+    fn flush_now(&self) -> bool {
+        self.flush(self.hits.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// A match: kept (in the order found), and the search ends at the cap.
-    fn hit(
-        &self,
-        env: &FindEnv,
-        send: &(dyn Fn(FindBatch) -> bool + Sync),
-        path: &Path,
-    ) -> crate::pwalk::Flow {
+    fn hit(&self, path: &Path) -> crate::pwalk::Flow {
         use crate::pwalk::Flow;
         use std::sync::atomic::Ordering::Relaxed;
         let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if self.found.load(Relaxed) >= env.cap {
+        if self.found.load(Relaxed) >= self.cap {
             return Flow::Quit;
         }
         hits.push(path.to_path_buf());
         self.pending.store(hits.len(), Relaxed);
         let found = self.found.fetch_add(1, Relaxed) + 1;
-        if found >= env.cap {
-            self.flush(env, send, hits);
+        if found >= self.cap {
+            self.flush(hits);
             return Flow::Quit;
         }
         Flow::Continue
@@ -1243,47 +1248,40 @@ impl FindShared {
 }
 
 /// One folder tree of the search (the start folder's, or an ancestor's).
-struct FindPhase<'a> {
-    env: &'a FindEnv<'a>,
-    send: &'a (dyn Fn(FindBatch) -> bool + Sync),
-    shared: &'a FindShared,
+struct FindPhase {
+    shared: Arc<FindShared>,
     /// The child walked before: done, and matched.
-    prev: Option<&'a Path>,
+    prev: Option<PathBuf>,
 }
 
-impl crate::pwalk::Visit for FindPhase<'_> {
+impl crate::pwalk::Visit for FindPhase {
     fn folder(&self, f: &crate::pwalk::Folder) -> crate::pwalk::Flow {
         use crate::pwalk::Flow;
-        if f.depth == 0 {
-            return Flow::Continue;
-        }
-        if self.prev == Some(f.path) {
+        if self.prev.as_deref() == Some(f.path) {
             return Flow::Skip;
         }
-        if name_matches(f.name, self.env.folded) {
-            return self.shared.hit(self.env, self.send, f.path);
+        if name_matches(f.name, &self.shared.folded) {
+            return self.shared.hit(f.path);
         }
         Flow::Continue
     }
 
-    fn before_stat(&self) -> bool {
+    fn before_blocking(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         // what was found goes out before a look at the disk that may block
-        self.shared.pending.load(Relaxed) == 0 || self.shared.flush_now(self.env, self.send)
+        self.shared.pending.load(Relaxed) == 0 || self.shared.flush_now()
     }
 
-    fn entered(&self, _path: &Path) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        let n = self.shared.scanned.fetch_add(1, Relaxed) + 1;
-        // ... and before a read, which may block as well
-        if n.is_multiple_of(FIND_PROGRESS) || self.shared.pending.load(Relaxed) > 0 {
-            return self.shared.flush_now(self.env, self.send);
-        }
-        true
+    fn entered(&self, _path: &Path) {
+        self.shared
+            .counts
+            .scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn failed(&self) {
         self.shared
+            .counts
             .errors
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1294,30 +1292,34 @@ impl crate::pwalk::Visit for FindPhase<'_> {
 /// Only matches are sent, in batches; within one subtree they come in no
 /// fixed order (several threads walk it). Blocking: run it on a worker, and
 /// never join that worker from the UI.
-pub fn find(env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> FindSummary {
+pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
     use crate::pwalk::Flow;
     use std::sync::atomic::Ordering::Relaxed;
     if env.folded.is_empty() {
         return FindSummary::default();
     }
-    let shared = FindShared {
+    let shared = Arc::new(FindShared {
+        folded: env.folded.clone(),
+        cap: env.cap,
+        cancel: Arc::clone(&env.cancel),
+        counts: Arc::clone(&env.counts),
+        send,
         hits: Default::default(),
         pending: Default::default(),
         found: Default::default(),
-        scanned: Default::default(),
-        errors: Default::default(),
         stopped: Default::default(),
-    };
+    });
     // the allowed devices: the home folder's and its ancestors'
-    let allowed = allowed_devices(env.home, env.home, env.device);
+    let allowed = allowed_devices(&env.home, &env.home, env.device.as_ref());
     let rules = crate::pwalk::Rules {
         hidden: env.hidden,
-        allowed: &allowed,
-        device: env.device,
-        alias: env.alias,
-        keep: env.home,
-        cancel: env.cancel,
+        allowed,
+        device: Arc::clone(&env.device),
+        alias: Arc::clone(&env.alias),
+        keep: env.home.clone(),
+        cancel: Arc::clone(&env.cancel),
         threads: env.threads,
+        files: false,
     };
     let mut prev: Option<PathBuf> = None;
     for root in env.home.ancestors() {
@@ -1325,15 +1327,13 @@ pub fn find(env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> FindSum
         let own = root
             .file_name()
             .map_or_else(|| root.to_string_lossy(), |n| n.to_string_lossy());
-        if name_matches(&own, env.folded) && matches!(shared.hit(env, send, root), Flow::Quit) {
+        if name_matches(&own, &env.folded) && matches!(shared.hit(root), Flow::Quit) {
             break;
         }
-        let phase = FindPhase {
-            env,
-            send,
-            shared: &shared,
-            prev: prev.as_deref(),
-        };
+        let phase: Arc<dyn crate::pwalk::Visit> = Arc::new(FindPhase {
+            shared: Arc::clone(&shared),
+            prev: prev.clone(),
+        });
         if !crate::pwalk::walk(root, &rules, &phase) {
             break;
         }
@@ -1341,21 +1341,19 @@ pub fn find(env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> FindSum
     }
     let found = shared.found.load(Relaxed);
     let capped = found >= env.cap;
-    let cancelled = !capped && (shared.stopped.load(Relaxed) || env.cancel.load(Relaxed));
-    if !cancelled && !shared.stopped.load(Relaxed) {
-        shared.flush_now(env, send);
+    let stopped = shared.stopped.load(Relaxed);
+    let cancelled = !capped && (stopped || env.cancel.load(Relaxed));
+    if !cancelled && !stopped {
+        shared.flush_now();
     }
     FindSummary {
-        scanned: shared.scanned.load(Relaxed),
-        errors: shared.errors.load(Relaxed),
+        scanned: env.counts.scanned.load(Relaxed),
+        errors: env.counts.errors.load(Relaxed),
         found,
         capped,
-        cancelled: cancelled || shared.stopped.load(Relaxed) && !capped,
+        cancelled: cancelled || (stopped && !capped),
     }
 }
-
-/// A whole-disk search reports its progress at least every this many folders.
-const FIND_PROGRESS: usize = 32;
 
 /// Columns of a row's mark and the space after it.
 pub const MARK_W: usize = 4;
@@ -2790,22 +2788,27 @@ mod tests {
         t
     }
 
+    type Device = crate::pwalk::DeviceFn;
+
     /// Devices that keep a search inside the tree and the folders above it
     /// (it walks outward to the root: not through the rest of the disk). A
     /// folder in `apart` (relative to `root`) is another device.
-    fn fence<'a>(
-        root: &'a Path,
-        apart: &'a [&'a str],
-    ) -> impl Fn(&Path) -> Option<u64> + Sync + 'a {
-        move |p: &Path| {
-            if apart.iter().any(|a| p.starts_with(root.join(a))) {
+    fn fence(root: &Path, apart: &[&str]) -> Device {
+        let root = root.to_path_buf();
+        let apart: Vec<PathBuf> = apart.iter().map(|a| root.join(a)).collect();
+        Arc::new(move |p: &Path| {
+            if apart.iter().any(|a| p.starts_with(a)) {
                 Some(9)
-            } else if p.starts_with(root) || root.starts_with(p) {
+            } else if p.starts_with(&root) || root.starts_with(p) {
                 Some(1)
             } else {
                 Some(8)
             }
-        }
+        })
+    }
+
+    fn alias_none() -> crate::pwalk::AliasFn {
+        Arc::new(no_alias)
     }
 
     struct Found {
@@ -2834,40 +2837,40 @@ mod tests {
         }
     }
 
-    fn run_find(
-        q: &Query,
-        device: &(dyn Fn(&Path) -> Option<u64> + Sync),
-        alias: &(dyn Fn(&Path) -> bool + Sync),
-    ) -> Found {
-        let cancel = AtomicBool::new(false);
-        let hits = std::sync::Mutex::new(Vec::new());
-        let sum = run_find_with(q, device, alias, &cancel, &|b| {
-            hits.lock().unwrap().extend(b.hits);
-            true
-        });
-        Found {
-            hits: hits.into_inner().unwrap(),
-            sum,
-        }
+    fn run_find(q: &Query, device: &Device, alias: crate::pwalk::AliasFn) -> Found {
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = Arc::clone(&hits);
+        let sum = run_find_with(
+            q,
+            device,
+            alias,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |b: FindBatch| {
+                h.lock().unwrap().extend(b.hits);
+                true
+            }),
+        );
+        let hits = hits.lock().unwrap().clone();
+        Found { hits, sum }
     }
 
     fn run_find_with(
         q: &Query,
-        device: &(dyn Fn(&Path) -> Option<u64> + Sync),
-        alias: &(dyn Fn(&Path) -> bool + Sync),
-        cancel: &AtomicBool,
-        send: &(dyn Fn(FindBatch) -> bool + Sync),
+        device: &Device,
+        alias: crate::pwalk::AliasFn,
+        cancel: Arc<AtomicBool>,
+        send: Arc<dyn Fn(FindBatch) -> bool + Send + Sync>,
     ) -> FindSummary {
-        let folded = crate::pattern::fold_text(q.text);
         let env = FindEnv {
             hidden: q.hidden,
-            device,
+            device: Arc::clone(device),
             cancel,
-            folded: &folded,
-            home: &q.home,
+            folded: crate::pattern::fold_text(q.text),
+            home: q.home.clone(),
             cap: q.cap,
             alias,
             threads: q.threads,
+            counts: Arc::default(),
         };
         find(&env, send)
     }
@@ -2900,23 +2903,23 @@ mod tests {
     #[test]
     fn find_searches_the_start_folder_first_then_outward_without_repeating() {
         let t = real_tree(&[
-            "h/p/x-zqf",
-            "h/p/y/zqf-deep",
-            "h/zqf-sib",
-            "h/q/z-zqf",
-            "zqf-top",
-            "other/zqf-o",
+            "h/p/x-zq-f",
+            "h/p/y/zq-f-deep",
+            "h/zq-f-sib",
+            "h/q/z-zq-f",
+            "zq-f-top",
+            "other/zq-f-o",
         ]);
         let root = t.path();
         let dev = fence(root, &[]);
-        let q = Query::new(&root.join("h/p"), "ZQF");
-        let f = run_find(&q, &dev, &no_alias);
+        let q = Query::new(&root.join("h/p"), "ZQ-F");
+        let f = run_find(&q, &dev, alias_none());
         assert_eq!(
             phases(&f, root, &[2, 2, 2]),
             [
-                vec!["h/p/x-zqf", "h/p/y/zqf-deep"],
-                vec!["h/q/z-zqf", "h/zqf-sib"],
-                vec!["other/zqf-o", "zqf-top"],
+                vec!["h/p/x-zq-f", "h/p/y/zq-f-deep"],
+                vec!["h/q/z-zq-f", "h/zq-f-sib"],
+                vec!["other/zq-f-o", "zq-f-top"],
             ],
             "the start folder, its parent, then the next one up"
         );
@@ -2928,7 +2931,7 @@ mod tests {
         assert!(!f.sum.capped && !f.sum.cancelled && f.sum.errors == 0);
         // the start folder and the ancestors are themselves candidates
         let q = Query::new(&root.join("h/p"), "h");
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         let rel: Vec<_> = f
             .hits
             .iter()
@@ -2937,7 +2940,7 @@ mod tests {
             .collect();
         assert!(rel.contains(&"h".to_string()), "the parent: {rel:?}");
         let q = Query::new(&root.join("h/p"), "p");
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         assert!(
             f.hits.contains(&root.join("h/p")),
             "the start itself: {:?}",
@@ -2954,22 +2957,22 @@ mod tests {
     #[test]
     fn find_enters_only_the_devices_of_home_and_its_ancestors() {
         let t = real_tree(&[
-            "h/p/ok/zqf-ok",
-            "h/p/zqf-mnt/zqf-in",
-            "vol/zqf-vol",
-            "zqf-net/zqf-inside",
+            "h/p/ok/zq-f-ok",
+            "h/p/zq-f-mnt/zq-f-in",
+            "vol/zq-f-vol",
+            "zq-f-net/zq-f-inside",
         ]);
         let root = t.path();
-        let dev = fence(root, &["h/p/zqf-mnt", "zqf-net"]);
-        let q = Query::new(&root.join("h/p"), "zqf");
-        let f = run_find(&q, &dev, &no_alias);
+        let dev = fence(root, &["h/p/zq-f-mnt", "zq-f-net"]);
+        let q = Query::new(&root.join("h/p"), "zq-f");
+        let f = run_find(&q, &dev, alias_none());
         // the other devices' folders are named, not entered
         assert_eq!(
             phases(&f, root, &[2, 0, 2]),
             [
-                vec!["h/p/ok/zqf-ok", "h/p/zqf-mnt"],
+                vec!["h/p/ok/zq-f-ok", "h/p/zq-f-mnt"],
                 vec![],
-                vec!["vol/zqf-vol", "zqf-net"],
+                vec!["vol/zq-f-vol", "zq-f-net"],
             ]
         );
     }
@@ -2977,37 +2980,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn find_names_a_link_to_a_folder_but_does_not_follow_it() {
-        let t = real_tree(&["h/ok/zqf-ok", "h/plain"]);
+        let t = real_tree(&["h/ok/zq-f-ok", "h/plain"]);
         let root = t.path();
-        std::os::unix::fs::symlink(root.join("h/ok"), root.join("h/zqf-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("h/ok"), root.join("h/zq-f-link")).unwrap();
         std::os::unix::fs::symlink(root.join("h/plain"), root.join("h/loop")).unwrap();
         // a link to a file is not a folder
         std::fs::write(root.join("file"), "x").unwrap();
-        std::os::unix::fs::symlink(root.join("file"), root.join("h/zqf-file")).unwrap();
+        std::os::unix::fs::symlink(root.join("file"), root.join("h/zq-f-file")).unwrap();
         let dev = fence(root, &[]);
-        let f = run_find(&Query::new(&root.join("h"), "zqf"), &dev, &no_alias);
+        let f = run_find(&Query::new(&root.join("h"), "zq-f"), &dev, alias_none());
         assert_eq!(
             phases(&f, root, &[2]),
-            [vec!["h/ok/zqf-ok", "h/zqf-link"]],
+            [vec!["h/ok/zq-f-ok", "h/zq-f-link"]],
             "the link is named once, and what is behind it is not seen twice"
         );
     }
 
     #[test]
     fn find_stops_at_the_cap_and_says_so_even_when_nothing_more_was_left() {
-        let t = real_tree(&["h/zqf-1", "h/zqf-2", "h/zqf-3"]);
+        let t = real_tree(&["h/zq-f-1", "h/zq-f-2", "h/zq-f-3"]);
         let root = t.path();
         let dev = fence(root, &[]);
-        let mut q = Query::new(&root.join("h"), "zqf");
+        let mut q = Query::new(&root.join("h"), "zq-f");
         q.cap = 2;
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         assert_eq!(f.hits.len(), 2);
         assert!(f.sum.capped && f.sum.found == 2 && !f.sum.cancelled);
         q.cap = 3;
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         assert!(f.sum.capped && f.sum.found == 3, "{:?}", f.sum);
         q.cap = 4;
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         assert!(!f.sum.capped && f.sum.found == 3, "{:?}", f.sum);
     }
 
@@ -3015,17 +3018,17 @@ mod tests {
     #[test]
     fn find_counts_unreadable_folders_and_goes_on() {
         use std::os::unix::fs::PermissionsExt;
-        let t = real_tree(&["h/p/zqf-a", "h/dead/zqf-hidden-below", "h/zqf-b"]);
+        let t = real_tree(&["h/p/zq-f-a", "h/dead/zq-f-hidden-below", "h/zq-f-b"]);
         let root = t.path();
         let dead = root.join("h/dead");
         std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(&dead).is_ok(); // root ignores modes
         let dev = fence(root, &[]);
-        let f = run_find(&Query::new(&root.join("h"), "zqf"), &dev, &no_alias);
+        let f = run_find(&Query::new(&root.join("h"), "zq-f"), &dev, alias_none());
         std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
             assert_eq!(f.sum.errors, 1, "{:?}", f.sum);
-            assert_eq!(phases(&f, root, &[2]), [vec!["h/p/zqf-a", "h/zqf-b"]]);
+            assert_eq!(phases(&f, root, &[2]), [vec!["h/p/zq-f-a", "h/zq-f-b"]]);
         }
     }
 
@@ -3038,105 +3041,147 @@ mod tests {
         let root = t.path();
         let home = root.join("h");
         // cancel is set while the fifth child is looked at: no more follow
-        let cancel = AtomicBool::new(false);
-        let stats = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fenced = fence(root, &[]);
-        let device = |p: &Path| {
-            if p.parent() == Some(home.as_path()) && stats.fetch_add(1, Ordering::SeqCst) == 4 {
-                cancel.store(true, Ordering::Relaxed);
+        let (c, n, h) = (Arc::clone(&cancel), Arc::clone(&stats), home.clone());
+        let device: Device = Arc::new(move |p: &Path| {
+            if p.parent() == Some(h.as_path()) && n.fetch_add(1, Ordering::SeqCst) == 4 {
+                c.store(true, Ordering::Relaxed);
             }
             fenced(p)
-        };
+        });
         let mut q = Query::new(&home, "zzz-never");
         q.threads = 1;
-        let sum = run_find_with(&q, &device, &no_alias, &cancel, &|_| true);
+        let sum = run_find_with(&q, &device, alias_none(), cancel, Arc::new(|_| true));
         assert!(sum.cancelled, "{sum:?}");
         assert_eq!(stats.load(Ordering::SeqCst), 5, "stopped between children");
         // nobody listens: the first batch with news ends it
-        let t = real_tree(&["h/zqf-1", "h/zqf-2", "h/zqf-3"]);
+        let t = real_tree(&["h/zq-f-1", "h/zq-f-2", "h/zq-f-3"]);
         let root = t.path();
         let dev = fence(root, &[]);
-        let cancel = AtomicBool::new(false);
-        let q = Query::new(&root.join("h"), "zqf");
-        let sum = run_find_with(&q, &dev, &no_alias, &cancel, &|_| false);
+        let q = Query::new(&root.join("h"), "zq-f");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sum = run_find_with(
+            &q,
+            &dev,
+            alias_none(),
+            Arc::clone(&cancel),
+            Arc::new(|_| false),
+        );
         assert!(sum.cancelled && !sum.capped, "{sum:?}");
         // nothing to look for: nothing looked at
         let q = Query::new(&root.join("h"), "");
-        let sum = run_find_with(&q, &dev, &no_alias, &cancel, &|_| true);
+        let sum = run_find_with(&q, &dev, alias_none(), cancel, Arc::new(|_| true));
         assert_eq!((sum.scanned, sum.found), (0, 0));
     }
 
     #[test]
+    fn find_sends_nothing_but_hits_and_keeps_exact_totals_in_the_shared_counts() {
+        let dirs: Vec<String> = (0..70).map(|i| format!("h/d{i:02}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let t = real_tree(&refs);
+        let root = t.path();
+        let dev = fence(root, &[]);
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = Arc::clone(&sends);
+        let q = Query::new(&root.join("h"), "zzz-none");
+        let sum = run_find_with(
+            &q,
+            &dev,
+            alias_none(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |_: FindBatch| {
+                s.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "no progress messages");
+        // h and its 70, the folder around them, and each one above that
+        let above = root.ancestors().count() - 1;
+        assert_eq!(sum.scanned, 70 + 1 + 1 + above);
+        assert_eq!((sum.found, sum.errors), (0, 0));
+    }
+
+    #[test]
     fn find_sends_a_hit_before_the_stat_that_may_block() {
-        let t = real_tree(&["h/zqf-1"]);
+        let t = real_tree(&["h/zq-f-1"]);
         let root = t.path();
         let home = root.join("h");
-        let sent = std::sync::atomic::AtomicUsize::new(0);
-        let at_stat = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let at_stat = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         let fenced = fence(root, &[]);
-        let device = |p: &Path| {
+        let (s, a, target) = (Arc::clone(&sent), Arc::clone(&at_stat), home.join("zq-f-1"));
+        let device: Device = Arc::new(move |p: &Path| {
             // the stat of the folder that matched: nothing else could have
             // sent the hit yet (one thread)
-            if p == home.join("zqf-1") {
-                at_stat.store(sent.load(Ordering::SeqCst), Ordering::SeqCst);
+            if p == target {
+                a.store(s.load(Ordering::SeqCst), Ordering::SeqCst);
             }
             fenced(p)
-        };
-        let mut q = Query::new(&home, "zqf");
-        q.threads = 1;
-        let cancel = AtomicBool::new(false);
-        run_find_with(&q, &device, &no_alias, &cancel, &|b| {
-            sent.fetch_add(b.hits.len(), Ordering::SeqCst);
-            true
         });
+        let mut q = Query::new(&home, "zq-f");
+        q.threads = 1;
+        let s = Arc::clone(&sent);
+        run_find_with(
+            &q,
+            &device,
+            alias_none(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |b: FindBatch| {
+                s.fetch_add(b.hits.len(), Ordering::SeqCst);
+                true
+            }),
+        );
         assert_eq!(at_stat.load(Ordering::SeqCst), 1, "hit held back");
     }
 
     #[test]
     fn find_skips_hidden_folders_unless_asked_and_ignore_files_hide_nothing() {
-        let t = real_tree(&["h/.zqf-hid/zqf-in", "h/zqf-vis/zqf-ign", "h/zqf-ign"]);
+        let t = real_tree(&["h/.zq-f-hid/zq-f-in", "h/zq-f-vis/zq-f-ign", "h/zq-f-ign"]);
         let root = t.path();
         std::fs::write(
             root.join("h/.gitignore"),
-            "zqf-ign
+            "zq-f-ign
 ",
         )
         .unwrap();
         std::fs::write(
             root.join("h/.ignore"),
-            "zqf-vis
+            "zq-f-vis
 ",
         )
         .unwrap();
         let dev = fence(root, &[]);
-        let mut q = Query::new(&root.join("h"), "zqf");
-        let f = run_find(&q, &dev, &no_alias);
+        let mut q = Query::new(&root.join("h"), "zq-f");
+        let f = run_find(&q, &dev, alias_none());
         assert_eq!(
             phases(&f, root, &[3]),
-            [vec!["h/zqf-ign", "h/zqf-vis", "h/zqf-vis/zqf-ign"]],
+            [vec!["h/zq-f-ign", "h/zq-f-vis", "h/zq-f-vis/zq-f-ign"]],
             "ignore files hide nothing, hidden folders are not entered"
         );
         q.hidden = true;
-        let f = run_find(&q, &dev, &no_alias);
+        let f = run_find(&q, &dev, alias_none());
         assert_eq!(f.sum.found, 5, "{:?}", f.hits);
     }
 
     #[test]
-    fn a_panic_in_a_thread_stops_them_all_and_comes_out_of_find() {
-        let dirs: Vec<String> = (0..60).map(|i| format!("h/d{i:02}/zqf")).collect();
+    fn a_panic_in_a_thread_comes_out_of_find() {
+        let dirs: Vec<String> = (0..60).map(|i| format!("h/d{i:02}/zq-f")).collect();
         let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
         let t = real_tree(&refs);
         let root = t.path();
         let fenced = fence(root, &[]);
-        let device = |p: &Path| {
-            if p == root.join("h/d17") {
+        let broken = root.join("h/d17");
+        let device: Device = Arc::new(move |p: &Path| {
+            if p == broken {
                 panic!("the stat broke");
             }
             fenced(p)
-        };
-        let q = Query::new(&root.join("h"), "zqf");
+        });
+        let q = Query::new(&root.join("h"), "zq-f");
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_find(&q, &device, &no_alias)
+            run_find(&q, &device, alias_none())
         }));
         assert!(got.is_err(), "the panic is not swallowed");
     }
@@ -3350,33 +3395,37 @@ mod tests {
             got.contains(&"/System/Volumes/Data/Users/joe".to_string()),
             "{got:?}"
         );
-        // the search outward from Users/zqf-joe: no second copy of what it saw
-        let t = real_tree(&["Users/zqf-joe", "Data/Users/zqf-joe"]);
+        // the search outward from Users/zq-f-joe: no second copy of what it saw
+        let t = real_tree(&["Users/zq-f-joe", "Data/Users/zq-f-joe"]);
         let root = t.path();
-        let alias = |p: &Path| p == root.join("Data");
+        let data = root.join("Data");
+        let alias = move || -> crate::pwalk::AliasFn {
+            let data = data.clone();
+            Arc::new(move |p: &Path| p == data)
+        };
         let dev = fence(root, &[]);
         let f = run_find(
-            &Query::new(&root.join("Users/zqf-joe"), "zqf"),
+            &Query::new(&root.join("Users/zq-f-joe"), "zq-f"),
             &dev,
-            &alias,
+            alias(),
         );
-        assert_eq!(phases(&f, root, &[1]), [vec!["Users/zqf-joe"]], "once");
+        assert_eq!(phases(&f, root, &[1]), [vec!["Users/zq-f-joe"]], "once");
         let f = run_find(
-            &Query::new(&root.join("Users/zqf-joe"), "zqf"),
+            &Query::new(&root.join("Users/zq-f-joe"), "zq-f"),
             &dev,
-            &no_alias,
+            alias_none(),
         );
         assert_eq!(f.hits.len(), 2, "without the rule it is found twice");
         // a search that starts inside the data volume works
-        let q = Query::new(&root.join("Data/Users/zqf-joe"), "zqf");
-        let f = run_find(&q, &dev, &alias);
+        let q = Query::new(&root.join("Data/Users/zq-f-joe"), "zq-f");
+        let f = run_find(&q, &dev, alias());
         assert_eq!(
             phases(&f, root, &[1, 0, 0, 1]),
             [
-                vec!["Data/Users/zqf-joe"],
+                vec!["Data/Users/zq-f-joe"],
                 vec![],
                 vec![],
-                vec!["Users/zqf-joe"]
+                vec!["Users/zq-f-joe"]
             ]
         );
     }
