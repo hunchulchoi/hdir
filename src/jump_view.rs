@@ -83,14 +83,14 @@ pub struct JumpView {
 /// Where "now" comes from (tests set their own).
 pub type Clock = std::sync::Arc<dyn Fn() -> Instant + Send + Sync>;
 
-/// How long a wait for a slot is plain "waiting" before it says a search
-/// may be stuck.
 /// Arrows pressed before the results of a new query came wait for an answer
 /// that covers the whole walk, but not longer than this after the last
 /// change of the query (a walk can take seconds; the keys must not stay dead
 /// that long, and 300 ms is past the first, weakest answers of a typing burst).
 const MOVE_WAIT: Duration = Duration::from_millis(300);
 
+/// How long a wait for a slot is plain "waiting" before it says a search
+/// may be stuck.
 const WAIT_NOTE: Duration = Duration::from_secs(1);
 
 impl JumpView {
@@ -303,6 +303,12 @@ impl JumpView {
         if !ended && !waited {
             return false;
         }
+        self.replay_moves()
+    }
+
+    /// Make the queued moves on the rows now shown (there are some). True
+    /// when the cursor moved.
+    fn replay_moves(&mut self) -> bool {
         let last = self.hits.len() - 1;
         let before = self.cursor;
         for delta in std::mem::take(&mut self.pending) {
@@ -310,6 +316,15 @@ impl JumpView {
         }
         self.moved = true;
         self.cursor != before
+    }
+
+    /// A key that acts on the row: the arrows pressed before it come first,
+    /// on the answer the screen shows, so the row acted on is the one the
+    /// user pressed Enter on. With no usable answer yet they stay queued.
+    fn settle_moves(&mut self) {
+        if self.fresh && !self.hits.is_empty() && !self.pending.is_empty() {
+            self.replay_moves();
+        }
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -365,11 +380,13 @@ impl JumpView {
         match key.code {
             KeyCode::Esc => return Event::Close,
             KeyCode::Enter => {
+                self.settle_moves();
                 if let Some(hit) = self.current().filter(|_| self.fresh) {
                     return Event::Go(self.path_of(hit));
                 }
             }
             KeyCode::F(3) => {
+                self.settle_moves();
                 if let Some(hit) = self.current().filter(|h| self.fresh && !h.is_dir) {
                     return Event::View(self.path_of(hit));
                 }
@@ -449,6 +466,42 @@ impl JumpView {
 /// invisible format characters become `?`.
 fn clean(s: &str) -> String {
     crate::search_view::clean(s)
+}
+
+/// The bottom line: a message (an editor that did not start), a note (a job
+/// waits for an answer) and the keys. Enter and Esc always stay: the other
+/// keys are dropped first, then the message is cut; the note stays whole.
+pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let full = crate::i18n::t(
+        "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
+        "Enter go · F3 view · Tab .gitignore · Esc close",
+    );
+    let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
+    let msg = msg.map(clean).filter(|m| !m.is_empty());
+    let note = note.map(clean).filter(|m| !m.is_empty());
+    // the title is drawn between the borders with a space on each side
+    let avail = width.saturating_sub(4);
+    let join = |parts: &[&str]| parts.join(" · ");
+    for keys in [full, short] {
+        let mut parts: Vec<&str> = msg.iter().chain(note.iter()).map(String::as_str).collect();
+        parts.push(keys);
+        let line = join(&parts);
+        if line.width() <= avail {
+            return line;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let fixed = note.as_ref().map_or(0, |n| n.width() + 3) + short.width();
+    if let Some(m) = &msg {
+        let room = avail.saturating_sub(fixed + 3);
+        if room >= 8 {
+            parts.push(crate::ui::fit_width(m, room).trim_end().to_string());
+        }
+    }
+    parts.extend(note);
+    parts.push(short.to_string());
+    parts.join(" · ")
 }
 
 pub fn render(
@@ -992,6 +1045,67 @@ mod tests {
         v.offer(snap_walk(v.rev(), &["best", "b2", "b3"], DONE));
         v.poll();
         assert_eq!(v.cursor, 1);
+    }
+
+    #[test]
+    fn the_hint_keeps_enter_and_esc_beside_a_long_message_in_both_languages() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let note = crate::tr!(
+                    "작업 #12 답 대기: Esc 후 Alt+J",
+                    "Job #12 needs an answer: Esc, then Alt+J"
+                );
+                let line = hint_line(Some("Copying 0/1 · 0%"), Some(&note), 80);
+                assert!(line.contains("Enter") && line.contains("Esc"), "{line}");
+                assert!(line.contains(&note), "{line}");
+                assert!(line.width() <= 76, "{line}");
+                let long = "x".repeat(80);
+                let line = hint_line(Some(&long), Some(&note), 80);
+                assert!(line.contains("Enter") && line.contains("Esc"), "{line}");
+                assert!(line.contains(&note), "{line}");
+                assert!(line.width() <= 76, "{line}");
+                assert!(hint_line(None, None, 80).contains("F3"));
+            });
+        }
+    }
+
+    #[test]
+    fn enter_and_f3_act_on_the_row_the_queued_arrows_lead_to() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let go = |code| {
+            let mut v = answered("a", &["o1"]);
+            let ms = fake_clock(&mut v);
+            type_text(&mut v, "b");
+            v.key(key(KeyCode::Down), 10);
+            v.key(key(KeyCode::Down), 10);
+            // an early answer inside the 300 ms hold, then the key at once
+            ms.store(50, SeqCst);
+            v.offer(snap_walk(v.rev(), &["w1", "w2", "w3"], Walk::Reading));
+            v.poll();
+            assert_eq!(v.cursor, 0, "held until now");
+            let e = v.key(key(code), 10);
+            assert_eq!(v.cursor, 2, "the highlight is the row acted on");
+            e
+        };
+        assert_eq!(go(KeyCode::Enter), Event::Go(PathBuf::from("/r/w3")));
+        assert_eq!(go(KeyCode::F(3)), Event::View(PathBuf::from("/r/w3")));
+    }
+
+    #[test]
+    fn enter_before_any_answer_does_nothing_and_the_arrows_keep_their_order() {
+        let mut v = answered("a", &["o1"]);
+        type_text(&mut v, "b");
+        v.key(key(KeyCode::Down), 10);
+        assert_eq!(v.key(key(KeyCode::Enter), 10), Event::None);
+        v.key(key(KeyCode::Down), 10);
+        v.offer(snap_walk(v.rev(), &["x1", "x2", "x3"], DONE));
+        v.poll();
+        assert_eq!(v.cursor, 2);
+        assert_eq!(
+            v.key(key(KeyCode::Enter), 10),
+            Event::Go(PathBuf::from("/r/x3"))
+        );
     }
 
     #[test]

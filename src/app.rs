@@ -4968,7 +4968,6 @@ impl App {
         self.go_local_dir_focus(idx, dir, None);
     }
 
-    /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     /// Go to a file a search found: its folder, the cursor on it (and a
     /// note when the listing does not have it).
     fn go_to_found(&mut self, path: &Path) {
@@ -4979,6 +4978,7 @@ impl App {
         }
     }
 
+    /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.report_missing = None;
         self.connecting[idx] = None;
@@ -6844,6 +6844,15 @@ impl App {
         let job = self.job.as_ref()?;
         if self.pending_conflict.is_none() && self.pending_large.is_none() {
             return None;
+        }
+        if self.jump.is_some() {
+            // the popup takes every key: the list opens after it is closed
+            return Some(crate::tr!(
+                "작업 #{} 답 대기: Esc 후 {}",
+                "Job #{} needs an answer: Esc, then {}",
+                job.id,
+                self.job_list_keys()
+            ));
         }
         Some(crate::tr!(
             "작업 #{} 답 대기: {} · F9 메뉴",
@@ -8747,14 +8756,11 @@ impl App {
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
         } else if let Some(jv) = self.jump.as_mut() {
-            let hint = crate::i18n::t(
-                "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
-                "Enter go · F3 view · Tab .gitignore · Esc close",
+            let hint = crate::jump_view::hint_line(
+                self.status.as_deref(),
+                notice.as_deref(),
+                frame.area().width.into(),
             );
-            let hint = match status_text.as_ref() {
-                Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
-                None => hint.to_string(),
-            };
             crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
         } else if let Some(cv) = self.compare.as_mut() {
             let hint = crate::i18n::t(
@@ -12948,6 +12954,24 @@ mod tests {
                 // the popup says a job waits for an answer
                 let text = draw_text(&mut app, 80, 24);
                 assert!(text.contains("needs an answer"), "{text}");
+                // the keys that work here, and Enter and Esc still shown
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(!text.contains("F9 menu"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = bottom.unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                    let text = draw_text(&mut app, 80, 24);
+                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
+                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                    assert!(
+                        bottom.contains("Enter") && bottom.contains("Esc 닫기"),
+                        "{bottom}"
+                    );
+                });
                 press(&mut app, KeyCode::Esc);
                 assert!(app.jump.is_none());
                 press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
