@@ -1131,6 +1131,220 @@ fn tar_head(
     })
 }
 
+/// One item collected for packing: its real path on disk and its POSIX archive name.
+struct PackItem {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+fn collect_pack_items(
+    path: &Path,
+    rel: &str,
+    cancel: &AtomicBool,
+    out: &mut Vec<PackItem>,
+) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        // Never follow symlinks when creating archives.
+        return Ok(true);
+    }
+    if ft.is_dir() {
+        out.push(PackItem {
+            path: path.to_path_buf(),
+            name: rel.to_string(),
+            is_dir: true,
+            size: 0,
+        });
+        let mut children: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                return Err(crate::i18n::t(
+                    "UTF-8이 아닌 파일 이름은 압축할 수 없음",
+                    "Cannot archive a non-UTF-8 file name",
+                )
+                .to_string());
+            };
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if !collect_pack_items(&child, &child_rel, cancel, out)? {
+                return Ok(false);
+            }
+        }
+    } else if ft.is_file() {
+        out.push(PackItem {
+            path: path.to_path_buf(),
+            name: rel.to_string(),
+            is_dir: false,
+            size: meta.len(),
+        });
+    }
+    Ok(true)
+}
+
+fn copy_with_cancel<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: &AtomicBool,
+    total: &mut u64,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<bool, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(true);
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        *total += n as u64;
+        on_progress(*total);
+    }
+}
+
+/// Create a `.zip` or `.tar.gz` archive at `dest` containing `sources`.
+///
+/// Writes into a temporary file beside `dest` and atomically renames it into
+/// place on completion. Returns `Ok(None)` if `cancel` is set before finishing,
+/// leaving no partial archive behind. Symlinks are skipped.
+pub fn create_archive(
+    dest: &Path,
+    sources: &[PathBuf],
+    kind: Kind,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&str, u64),
+) -> Result<Option<u64>, String> {
+    if !matches!(kind, Kind::Zip | Kind::TarGz) {
+        return Err(crate::i18n::t(
+            "지원하지 않는 압축 형식 (.zip 또는 .tar.gz만 가능)",
+            "Unsupported archive format (only .zip or .tar.gz)",
+        )
+        .to_string());
+    }
+    if sources.is_empty() {
+        return Err(crate::i18n::t("압축할 항목이 없음", "No items to archive").to_string());
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            crate::i18n::t("대상 폴더를 알 수 없음", "Destination folder is missing").to_string()
+        })?;
+    if let Ok(dest_parent_canon) = fs::canonicalize(parent) {
+        for src in sources {
+            if let Ok(src_canon) = fs::canonicalize(src)
+                && src_canon.is_dir()
+                && dest_parent_canon.starts_with(&src_canon)
+            {
+                return Err(crate::i18n::t(
+                    "압축할 폴더 안에는 압축 파일을 만들 수 없음",
+                    "Cannot create an archive inside a folder being archived",
+                )
+                .to_string());
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for src in sources {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            return Err(crate::i18n::t(
+                "UTF-8이 아닌 파일 이름은 압축할 수 없음",
+                "Cannot archive a non-UTF-8 file name",
+            )
+            .to_string());
+        };
+        if !collect_pack_items(src, name, cancel, &mut items)? {
+            return Ok(None);
+        }
+    }
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut written = 0u64;
+    match kind {
+        Kind::Zip => {
+            let mut zw = zip::ZipWriter::new(tmp.as_file_mut());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for item in &items {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if item.is_dir {
+                    let dir_name = if item.name.ends_with('/') {
+                        item.name.clone()
+                    } else {
+                        format!("{}/", item.name)
+                    };
+                    zw.add_directory(dir_name, opts)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    zw.start_file(&item.name, opts).map_err(|e| e.to_string())?;
+                    let mut f = File::open(&item.path).map_err(|e| e.to_string())?;
+                    let mut prog = |n| on_progress(&item.name, n);
+                    if !copy_with_cancel(&mut f, &mut zw, cancel, &mut written, &mut prog)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            zw.finish().map_err(|e| e.to_string())?;
+        }
+        Kind::TarGz => {
+            let enc =
+                flate2::write::GzEncoder::new(tmp.as_file_mut(), flate2::Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            for item in &items {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if item.is_dir {
+                    tb.append_dir(&item.name, &item.path)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(item.size);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    let f = File::open(&item.path).map_err(|e| e.to_string())?;
+                    tb.append_data(&mut header, &item.name, f)
+                        .map_err(|e| e.to_string())?;
+                    written += item.size;
+                    on_progress(&item.name, written);
+                }
+            }
+            let enc = tb.into_inner().map_err(|e| e.to_string())?;
+            enc.finish().map_err(|e| e.to_string())?;
+        }
+        Kind::Tar => unreachable!(),
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if overwrite {
+        tmp.persist(dest).map_err(|e| e.error.to_string())?;
+    } else {
+        tmp.persist_noclobber(dest)
+            .map_err(|e| e.error.to_string())?;
+    }
+    Ok(Some(written))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2611,5 +2825,81 @@ mod tests {
                 assert_eq!(read("sub/a.txt.").as_deref(), Some("A-dot"), "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn create_archive_round_trips_zip_and_tar_gz() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let nested = src.join("dir").join("inner");
+        let empty = src.join("empty");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let f1 = src.join("one.txt");
+        let f2 = nested.join("two.bin");
+        std::fs::write(&f1, b"hello zip").unwrap();
+        std::fs::write(&f2, b"nested payload").unwrap();
+
+        let out_dir = t.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        for (ext, kind) in [("zip", Kind::Zip), ("tar.gz", Kind::TarGz)] {
+            let dest = out_dir.join(format!("bundle.{ext}"));
+            let total = create_archive(
+                &dest,
+                &[f1.clone(), src.join("dir"), empty.clone()],
+                kind,
+                false,
+                &cancel,
+                |_, _| {},
+            )
+            .unwrap()
+            .expect("not cancelled");
+            assert_eq!(total, (b"hello zip".len() + b"nested payload".len()) as u64);
+
+            // Re-open with read_index and verify entries exist
+            let idx = read_index(&dest, kind, false, MAX_ENTRIES).unwrap();
+            let top = list_entries(&idx, &[], false).unwrap();
+            let names: Vec<_> = top.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"one.txt"), "{kind:?}: {names:?}");
+            assert!(names.contains(&"dir"), "{kind:?}: {names:?}");
+            assert!(names.contains(&"empty"), "{kind:?}: {names:?}");
+
+            // overwrite = false refuses existing file
+            assert!(
+                create_archive(
+                    &dest,
+                    std::slice::from_ref(&f1),
+                    kind,
+                    false,
+                    &cancel,
+                    |_, _| {}
+                )
+                .is_err()
+            );
+        }
+
+        // Creating inside a source folder is refused
+        assert!(
+            create_archive(
+                &nested.join("self.zip"),
+                std::slice::from_ref(&src),
+                Kind::Zip,
+                false,
+                &cancel,
+                |_, _| {}
+            )
+            .is_err()
+        );
+
+        // Cancellation leaves no destination file behind
+        let cancelled = AtomicBool::new(true);
+        let cdest = out_dir.join("cancelled.zip");
+        assert_eq!(
+            create_archive(&cdest, &[f1], Kind::Zip, false, &cancelled, |_, _| {}),
+            Ok(None)
+        );
+        assert!(!cdest.exists());
     }
 }
