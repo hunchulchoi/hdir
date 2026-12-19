@@ -374,7 +374,14 @@ pub fn tree_search_help_lines() -> Vec<String> {
         "[{}]",
         t("트리 검색줄 (/)", "Tree search line (/)")
     )];
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
+        (
+            "PageUp / PageDown",
+            t(
+                "일치 목록을 한 쪽씩 (트리 오른쪽 목록)",
+                "matches by a page (list beside the tree)",
+            ),
+        ),
         (
             "Tab",
             t(
