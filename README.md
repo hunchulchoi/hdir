@@ -103,6 +103,7 @@ source /path/to/hdir/shell/hdir.fish
 | Alt+F8 | 휴지통 보기 | F9 | 메뉴 |
 | F10 / `q` | 종료 (cd) | Shift+F10 / Ctrl+X | 종료 (cd 없음) |
 | Tab | 패널 전환 | Space / Insert | 선택 |
+| ← | 왼쪽 패널로 | → | 오른쪽 패널로 |
 | Enter / Backspace | 들어가기 / 상위 | `.` | 숨김 파일 표시 |
 | Ctrl+Z | 되돌리기 | Ctrl+T | 클래식/개발자 모드 |
 | Shift+Enter / Ctrl+O | 연결 프로그램 선택 | `:` | 명령줄 |

@@ -4410,6 +4410,8 @@ impl App {
                 self.invalidate_probe();
                 self.active = 1 - self.active;
             }
+            Action::FocusLeft => self.focus_panel(0),
+            Action::FocusRight => self.focus_panel(1),
             Action::CursorUp => self.navigate(Panel::move_up),
             Action::CursorDown => self.navigate(Panel::move_down),
             Action::PageUp => self.navigate(|p| p.page_up(page)),
@@ -6469,6 +6471,14 @@ impl App {
 
     // ---- trash view ----
 
+    /// Make panel `i` (0 left, 1 right) the active one, as Tab would.
+    fn focus_panel(&mut self, i: usize) {
+        if self.active != i {
+            self.invalidate_probe();
+            self.active = i;
+        }
+    }
+
     fn open_trash_view(&mut self) {
         if self.task.is_some() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
@@ -6523,6 +6533,8 @@ impl App {
         match action {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
             Action::SwitchPanel => self.active = 1 - self.active,
+            Action::FocusLeft => self.focus_panel(0),
+            Action::FocusRight => self.focus_panel(1),
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
@@ -15603,6 +15615,50 @@ mod tests {
     }
 
     #[test]
+    fn left_and_right_go_to_the_panel_on_that_side() {
+        let (_t, mut app) = fixture();
+        for (code, want) in [
+            (KeyCode::Left, 0), // already there: nothing happens
+            (KeyCode::Right, 1),
+            (KeyCode::Right, 1),
+            (KeyCode::Left, 0),
+        ] {
+            press(&mut app, code);
+            assert_eq!(app.active, want, "{code:?}");
+        }
+        // the cursor and the selection of neither panel move
+        assert_eq!((app.panels[0].cursor, app.panels[1].cursor), (0, 0));
+        // Tab still goes to the other one
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn left_and_right_leave_and_reach_the_trash_view() {
+        let (_t, mut app, _f) = fixture_trash();
+        enter_trash(&mut app);
+        assert!(app.trash_views[0].is_some());
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.active, 0);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.active, 1);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.active, 0);
+        assert!(app.trash_views[0].is_some(), "the view stays open");
+    }
+
+    #[test]
+    fn left_and_right_still_choose_a_button_in_a_dialog() {
+        let (_t, mut app, _f) = fixture_trash();
+        cursor_to(&mut app, "f.txt");
+        press(&mut app, KeyCode::F(8));
+        assert!(app.dialog.is_some());
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.active, 0, "the dialog has the keys");
+        assert!(app.dialog.is_some());
+    }
+
+    #[test]
     fn f10_quits_from_trash_view_and_tab_switches_panels() {
         let (_t, mut app, _fake) = fixture_trash();
         enter_trash(&mut app);
@@ -20799,6 +20855,8 @@ mod tests {
                 Filter,
                 ToggleSelect,
                 SwitchPanel,
+                FocusLeft,
+                FocusRight,
                 Quit,
             ] {
                 assert_eq!(b(ok, true, false), None, "{ok:?}");

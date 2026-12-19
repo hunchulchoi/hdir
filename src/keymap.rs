@@ -36,6 +36,10 @@ pub enum Action {
     Enter,
     Parent,
     SwitchPanel,
+    /// The left panel becomes the active one.
+    FocusLeft,
+    /// The right panel becomes the active one.
+    FocusRight,
     ToggleSelect,
     ToggleHidden,
     View,
@@ -350,6 +354,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::Parent, &["Backspace"]),
     (A::SwitchPanel, &["Tab"]),
+    (A::FocusLeft, &["Left"]),
+    (A::FocusRight, &["Right"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::ToggleHidden, &["."]),
     (A::View, &["F3", "Alt+3"]),
@@ -442,6 +448,8 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Parent, &["Backspace"]),
     (A::Cancel, &["Esc"]),
     (A::SwitchPanel, &["Tab"]),
+    (A::FocusLeft, &["Left"]),
+    (A::FocusRight, &["Right"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
