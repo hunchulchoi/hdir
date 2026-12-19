@@ -48,17 +48,21 @@ case "${1:-}" in
   state)   retry plane issues update -p "$PLANE_PROJECT" --state "$(state_id "$3")" "$(issue_id "$2")" | head -1 ;;
   comment) retry plane comments add -p "$PLANE_PROJECT" -i "$(issue_id "$2")" "$3" | head -1 ;;
   status)
-    mods=$(retry plane --format json modules list -p "$PLANE_PROJECT")
-    issues=$(issues_json)
+    # The answers go through files: the whole issue list as one argument is
+    # past Linux's limit for a single argument (128 KiB).
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    retry plane --format json modules list -p "$PLANE_PROJECT" > "$tmp/mods"
+    issues_json > "$tmp/issues"
     for mid in $(python3 -I -c '
 import json, sys
-o = sys.argv[1]; o = o[min(i for i in (o.find("{"), o.find("[")) if i >= 0):]
+o = open(sys.argv[1], encoding="utf-8").read(); o = o[min(i for i in (o.find("{"), o.find("[")) if i >= 0):]
 j = json.loads(o); rows = j.get("results", j) if isinstance(j, dict) else j
-for m in sorted(rows, key=lambda m: int(m["name"].split()[0][1:])): print(m["id"])' "$mods"); do
-      members=$(retry plane --format json modules issues -p "$PLANE_PROJECT" -m "$mid" --all-pages)
-      python3 -I - "$mods" "$issues" "$members" "$mid" <<'EOF'
+for m in sorted(rows, key=lambda m: int(m["name"].split()[0][1:])): print(m["id"])' "$tmp/mods"); do
+      retry plane --format json modules issues -p "$PLANE_PROJECT" -m "$mid" --all-pages > "$tmp/members"
+      python3 -I - "$tmp/mods" "$tmp/issues" "$tmp/members" "$mid" <<'EOF'
 import json, sys
-def rows(o):
+def rows(path):
+    o = open(path, encoding="utf-8").read()
     o = o[min(i for i in (o.find("{"), o.find("[")) if i >= 0):]
     j = json.loads(o); return j.get("results", j) if isinstance(j, dict) else j
 names = {
