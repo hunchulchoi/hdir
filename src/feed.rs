@@ -240,7 +240,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
     match action {
         // there is no folder to make something in, to read the trash into
         // or to compare
-        Mkdir | TrashView | CompareDirs => Some(ListBlock::NotAFolder),
+        Mkdir | TrashView | CompareDirs | Pack => Some(ListBlock::NotAFolder),
         // the files are from the search, not from a listing of hidden ones;
         // renaming a whole selection is not done yet (it takes one folder);
         // a permanent delete checks against the folder's listing on screen
@@ -283,7 +283,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
         | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
         | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-        | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
+        | Hotlist7 | Hotlist8 | Hotlist9 | Pack | Confirm | Cancel => None,
     }
 }
 

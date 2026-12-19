@@ -108,6 +108,8 @@ pub enum Action {
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
     CopyPath,
+    /// Pack the selection (or cursor entry) into a .zip or .tar.gz archive (Alt+F5).
+    Pack,
     /// Compute SHA-256 and MD5 checksums for the cursor file on a background worker.
     Checksum,
     /// Compare SHA-256 and MD5 checksums of the left and right cursor files.
@@ -439,6 +441,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
+    (A::Pack, &["Alt+F5"]),
     (A::OpenIde, &["Alt+E"]),
     (A::OpenTerminal, &["Alt+N"]),
     (A::CopyPathMenu, &["Alt+W"]),

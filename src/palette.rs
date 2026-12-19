@@ -43,7 +43,7 @@ pub fn offer(action: Action) -> Offer {
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
+        | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath | Pack
         | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
         | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
         | GoHome | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
@@ -76,6 +76,7 @@ pub const ORDER: &[Action] = &{
         TrashView,
         OpenWith,
         CopyPath,
+        Pack,
         Checksum,
         CompareChecksum,
         OpenIde,
@@ -502,6 +503,7 @@ mod tests {
             QuickView,
             CycleColumns,
             CopyPath,
+            Pack,
             Checksum,
             CompareChecksum,
             OpenIde,

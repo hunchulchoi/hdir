@@ -29,6 +29,35 @@ pub enum Kind {
     TarGz,
 }
 
+/// The archive format to create for `name`, or `None` when unsupported.
+/// Supports `.zip`, `.tar.gz`, and `.tgz`.
+pub fn pack_kind_of(name: &str) -> Option<Kind> {
+    match kind_of(name) {
+        Some(Kind::Zip) => Some(Kind::Zip),
+        Some(Kind::TarGz) => Some(Kind::TarGz),
+        Some(Kind::Tar) | None => None,
+    }
+}
+
+/// Suggest an archive filename (always ending in `.zip`) for `sources` in `cwd`.
+pub fn default_archive_name(sources: &[PathBuf], cwd: &Path) -> String {
+    let base = if sources.len() == 1 {
+        sources[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive")
+            .to_string()
+    } else {
+        cwd.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive")
+            .to_string()
+    };
+    format!("{base}.zip")
+}
+
 /// What a file name says it is, or `None` when it is not an archive.
 pub fn kind_of(name: &str) -> Option<Kind> {
     let n = name.to_lowercase();
