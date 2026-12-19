@@ -50,6 +50,14 @@ pub enum UndoOp {
         /// The exact entries F8 created (id + original path + time).
         items: Vec<TrashedItem>,
     },
+    /// Items deleted for good (Shift+F8). Nothing to reverse: undoing it only
+    /// says so, which also keeps the press from undoing an older operation the
+    /// user did not mean.
+    PermanentDelete {
+        count: usize,
+        /// Folders whose removal began and failed: part of them is gone.
+        partial: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -151,6 +159,16 @@ fn apply_with(
                 .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         ),
         UndoOp::BatchRename { dir, pairs } => undo_batch_rename(dir, pairs),
+        // Nothing to reverse. This press is spent on saying so; the next one
+        // reaches whatever was done before.
+        UndoOp::PermanentDelete { count, partial } if partial > 0 => done(Err(crate::tr!(
+            "영구 삭제 {count}개와 일부만 지워진 폴더 {partial}개는 되돌릴 수 없음 (한 번 더 누르면 그 앞의 작업을 되돌림)",
+            "{count} permanently deleted items and {partial} partly deleted folders cannot be undone (press again to undo the operation before)"
+        ))),
+        UndoOp::PermanentDelete { count, .. } => done(Err(crate::tr!(
+            "영구 삭제 {count}개는 되돌릴 수 없음 (한 번 더 누르면 그 앞의 작업을 되돌림)",
+            "{count} permanently deleted items cannot be undone (press again to undo the operation before)"
+        ))),
         UndoOp::RemoteMkdir { session, path } => {
             let res = remote_ops::rmdir(&session, &path);
             remote_undo(
@@ -1252,5 +1270,78 @@ mod tests {
                 "{e}"
             );
         });
+    }
+
+    // ---- HDIR-166: permanent delete is not undoable ----
+
+    #[test]
+    fn a_permanent_delete_says_it_cannot_be_undone_and_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("still-here");
+        fs::write(&f, "x").unwrap();
+        let r = UndoStack::apply(UndoOp::PermanentDelete {
+            count: 3,
+            partial: 0,
+        });
+        let msg = r.message.unwrap_err();
+        assert!(
+            msg.contains("영구 삭제 3개") && msg.contains("되돌릴 수 없음"),
+            "{msg}"
+        );
+        assert!(r.retry.is_none() && r.stranded.is_empty());
+        assert!(f.exists());
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            UndoStack::apply(UndoOp::PermanentDelete {
+                count: 1,
+                partial: 0,
+            })
+            .message
+            .unwrap_err()
+        });
+        assert!(en.contains("1") && en.contains("cannot be undone"), "{en}");
+    }
+
+    #[test]
+    fn undo_after_a_permanent_delete_stops_there_and_the_older_op_waits() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("made");
+        fs::create_dir(&d).unwrap();
+        let mut u = UndoStack::default();
+        u.push(UndoOp::Mkdir { path: d.clone() });
+        u.push(UndoOp::PermanentDelete {
+            count: 2,
+            partial: 0,
+        });
+        assert!(u.undo().is_err(), "the first press only says it cannot");
+        assert!(d.exists(), "the older operation was not undone by surprise");
+        assert_eq!(u.len(), 1);
+        assert!(u.undo().is_ok(), "the next press undoes it");
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn a_partly_deleted_folder_is_named_in_the_message() {
+        let msg = UndoStack::apply(UndoOp::PermanentDelete {
+            count: 0,
+            partial: 2,
+        })
+        .message
+        .unwrap_err();
+        assert!(
+            msg.contains("일부만 지워진 폴더 2개") && msg.contains("되돌릴 수 없음"),
+            "{msg}"
+        );
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            UndoStack::apply(UndoOp::PermanentDelete {
+                count: 1,
+                partial: 1,
+            })
+            .message
+            .unwrap_err()
+        });
+        assert!(
+            en.contains("partly") && en.contains("cannot be undone"),
+            "{en}"
+        );
     }
 }

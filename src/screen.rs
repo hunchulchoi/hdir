@@ -107,6 +107,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::Mkdir => t("새 폴더", "New folder"),
         Action::Rename => t("이름 변경", "Rename"),
         Action::Delete => t("삭제 (휴지통)", "Delete (to trash)"),
+        Action::DeletePermanent => t(
+            "영구 삭제 (휴지통 안 거침)",
+            "Delete permanently (skips the trash)",
+        ),
         Action::TrashView => t("휴지통 보기", "View trash"),
         Action::Menu => t("메뉴", "Menu"),
         Action::Help => t("도움말", "Help"),

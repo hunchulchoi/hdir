@@ -29,6 +29,7 @@ pub mod menu;
 pub mod nerdfont;
 pub mod panel;
 pub mod pattern;
+pub mod permdel;
 pub mod places;
 pub mod platform;
 pub mod preview;
