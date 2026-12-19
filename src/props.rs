@@ -29,6 +29,9 @@ pub const MAX_VALUE_COLS: usize = 512;
 pub const DEFAULT_MAX_WORKERS: usize = 2;
 /// Bytes of a file read to tell what it is.
 const SNIFF_BYTES: usize = 4096;
+/// Largest file hashed automatically in the properties popup (64 MiB).
+/// Larger files can still be hashed on demand via the checksum action.
+const PROPS_HASH_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
@@ -90,6 +93,10 @@ pub struct Facts {
     /// Windows attribute bits.
     pub attrs: Option<u32>,
     pub link: Option<LinkInfo>,
+    /// Lowercase hex SHA-256 digest (computed for local files up to [`PROPS_HASH_LIMIT`]).
+    pub sha256: Option<String>,
+    /// Lowercase hex MD5 digest (computed for local files up to [`PROPS_HASH_LIMIT`]).
+    pub md5: Option<String>,
 }
 
 // ------------------------------------------------------------ pure: rows
@@ -258,6 +265,12 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
         if let Some(n) = l.target_size {
             put(t("대상 크기", "Target size"), size_text(n));
         }
+    }
+    if let Some(h) = &f.sha256 {
+        put("SHA-256", h.clone());
+    }
+    if let Some(h) = &f.md5 {
+        put("MD5", h.clone());
     }
     out
 }
@@ -528,7 +541,16 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
     }
     match kind {
         Kind::Symlink => f.link = Some(link_info(&p)),
-        Kind::File => f.content = content_kind(&p, meta.len()),
+        Kind::File => {
+            f.content = content_kind(&p, meta.len());
+            if meta.len() <= PROPS_HASH_LIMIT {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                if let Ok(Some(d)) = crate::checksum::hash_file(&p, &cancel, |_| {}) {
+                    f.sha256 = Some(d.sha256);
+                    f.md5 = Some(d.md5);
+                }
+            }
+        }
         _ => {}
     }
     Ok(f)
