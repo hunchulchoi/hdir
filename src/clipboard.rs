@@ -400,14 +400,27 @@ pub fn format_path(
 /// Plain safe paths stay unquoted so `a.rs src/b.rs` stays readable.
 pub fn quote_for_shell(s: &str, windows: bool) -> String {
     let safe = !s.is_empty()
+        && !s.starts_with('-')
         && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '+')
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | ':' | '+')
+                || (windows && c == '\\')
         });
     if safe {
         return s.to_owned();
     }
     if windows {
-        format!("'{}'", s.replace('\'', "''"))
+        // PowerShell treats U+2018, U+2019, U+201A, and U+201B as single quotes too.
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for c in s.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
     } else {
         String::from_utf8(crate::remote::sh_quote(s.as_bytes()))
             .expect("sh_quote preserves valid UTF-8")
@@ -995,8 +1008,21 @@ mod tests {
     #[test]
     fn quote_for_shell_unix_and_windows() {
         assert_eq!(quote_for_shell("src/main.rs", false), "src/main.rs");
+        assert_eq!(quote_for_shell("a\\b", false), "'a\\b'");
+        assert_eq!(quote_for_shell("a\\b", true), "a\\b");
         assert_eq!(quote_for_shell("a b'c.txt", false), "'a b'\\''c.txt'");
         assert_eq!(quote_for_shell("a b'c.txt", true), "'a b''c.txt'");
+        assert_eq!(quote_for_shell("", false), "''");
+        assert_eq!(quote_for_shell("", true), "''");
+        assert_eq!(quote_for_shell("-rf", false), "'-rf'");
+        assert_eq!(quote_for_shell("$HOME", false), "'$HOME'");
+        assert_eq!(quote_for_shell("`id`", false), "'`id`'");
+        // PowerShell smart/curly single quotes must be doubled too
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let input = format!("x{q};calc;{q}z");
+            let want = format!("'x{q}{q};calc;{q}{q}z'");
+            assert_eq!(quote_for_shell(&input, true), want, "U+{:04X}", q as u32);
+        }
     }
 
     #[test]

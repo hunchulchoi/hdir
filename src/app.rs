@@ -1421,8 +1421,8 @@ pub struct App {
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
     clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
-    /// An OSC 52 sequence waiting for the main loop to write it between frames.
-    osc_out: Option<Vec<u8>>,
+    /// OSC 52 sequences waiting for the main loop to write between frames.
+    osc_out: std::collections::VecDeque<Vec<u8>>,
     /// An OS clipboard command is running: one at a time, so a held key
     /// cannot pile up processes and the newest copy is never overtaken.
     clip_busy: Arc<AtomicBool>,
@@ -1810,7 +1810,7 @@ impl App {
             clip_runner: Arc::new(crate::clipboard::RealRunner {
                 timeout: crate::clipboard::OS_TIMEOUT,
             }),
-            osc_out: None,
+            osc_out: std::collections::VecDeque::new(),
             clip_busy: Arc::new(AtomicBool::new(false)),
             clip_osc_rx,
             clip_osc_tx,
@@ -4828,7 +4828,8 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
-        any |= self.osc_out.take().is_some(); // meant for a terminal
+        any |= !self.osc_out.is_empty(); // meant for a terminal
+        self.osc_out.clear();
         self.pending_remote_edit = None;
         any |= self.pending_shell.take().is_some();
         any |= self.pending_run.take().is_some();
@@ -6745,7 +6746,7 @@ impl App {
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
-        self.osc_out.take()
+        self.osc_out.pop_front()
     }
 
     /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
@@ -6841,7 +6842,7 @@ impl App {
                 );
                 return;
             }
-            if matches!(method, Method::Os(_)) && self.clip_busy.swap(true, Ordering::SeqCst) {
+            if self.clip_busy.swap(true, Ordering::SeqCst) {
                 self.status = Some(
                     crate::i18n::t(
                         "이전 클립보드 복사가 아직 진행 중",
@@ -6855,20 +6856,17 @@ impl App {
             let tx = self.spawn_tx.clone();
             let osc_tx = self.clip_osc_tx.clone();
             let busy_flag = Arc::clone(&self.clip_busy);
-            let is_os = matches!(method, Method::Os(_));
             let n = names.len();
             let started = std::thread::Builder::new()
                 .name("hdir-clipboard".into())
                 .spawn(move || {
-                    struct Busy(Arc<AtomicBool>, bool);
+                    struct Busy(Arc<AtomicBool>);
                     impl Drop for Busy {
                         fn drop(&mut self) {
-                            if self.1 {
-                                self.0.store(false, Ordering::SeqCst);
-                            }
+                            self.0.store(false, Ordering::SeqCst);
                         }
                     }
-                    let _busy = Busy(busy_flag, is_os);
+                    let _busy = Busy(busy_flag);
                     let base = clip::project_root(&cwd).unwrap_or_else(|| cwd.clone());
                     let mut formatted = Vec::with_capacity(names.len());
                     for name in &names {
@@ -6936,9 +6934,7 @@ impl App {
             self.status = Some(match started {
                 Ok(_) => crate::tr!("{n}개 경로 복사 중…", "Copying {n} path(s)…"),
                 Err(e) => {
-                    if is_os {
-                        self.clip_busy.store(false, Ordering::SeqCst);
-                    }
+                    self.clip_busy.store(false, Ordering::SeqCst);
                     crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}")
                 }
             });
@@ -6997,7 +6993,7 @@ impl App {
             }
             Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
                 Ok(bytes) => {
-                    self.osc_out = Some(bytes);
+                    self.osc_out.push_back(bytes);
                     self.status = Some(crate::tr!(
                         "{n}개 경로를 터미널로 보냄 (OSC 52)",
                         "Sent {n} path(s) to the terminal (OSC 52)"
@@ -8940,7 +8936,7 @@ impl App {
     fn tick_spawn(&mut self) -> bool {
         let mut changed = false;
         while let Ok((bytes, n)) = self.clip_osc_rx.try_recv() {
-            self.osc_out = Some(bytes);
+            self.osc_out.push_back(bytes);
             self.status = Some(crate::tr!(
                 "{n}개 경로를 터미널로 보냄 (OSC 52)",
                 "Sent {n} path(s) to the terminal (OSC 52)"
@@ -12337,7 +12333,7 @@ mod tests {
         #[test]
         fn what_only_a_terminal_can_do_is_dropped_with_the_reason() {
             let (_t, mut app) = fixture();
-            app.osc_out = Some(b"x".to_vec());
+            app.osc_out.push_back(b"x".to_vec());
             assert!(app.cancel_pending_actions("no terminal"));
             assert!(app.take_osc52().is_none());
             assert_eq!(app.status.as_deref(), Some("no terminal"));
@@ -21011,10 +21007,7 @@ mod tests {
         #[cfg(windows)]
         #[test]
         fn windows_alias_name_is_refused_for_copy_path_and_menu() {
-            let (t, _c, mut app, _f) = env(true, false, "");
-            let bad = Path::new(r"\\?\")
-                .join(t.path().to_string_lossy().as_ref())
-                .join("foo.");
+            let (_t, _c, mut app, _f) = env(true, false, "");
             app.panels[0].entries = vec![crate::panel::Entry {
                 name: "foo.".into(),
                 os_name: "foo.".into(),
@@ -21026,7 +21019,6 @@ mod tests {
                 extra: Default::default(),
             }];
             app.panels[0].cursor = 0;
-            let _ = bad;
             alt_c(&mut app);
             assert!(app.take_osc52().is_none());
             assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
