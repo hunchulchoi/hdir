@@ -27,7 +27,8 @@ pub struct Step {
 /// Reads and handles the events that are ready, starting with the one the
 /// caller already knows is there. `first_queued`: that one was waiting before
 /// the last draw. `handle(event, burst)` gets `burst = true` for every event
-/// after the first one, and for the first one when `first_queued`.
+/// after the first one, and for the first one when `first_queued` or when
+/// others are waiting behind it (a paste into an idle screen).
 /// Returns whether any event asked for a redraw.
 pub fn drain<E>(
     first_queued: bool,
@@ -37,13 +38,16 @@ pub fn drain<E>(
     handle: &mut dyn FnMut(E, bool) -> Step,
 ) -> io::Result<bool> {
     let started = now();
-    let mut burst = first_queued;
+    let mut first = true;
     let mut dirty = false;
     let mut count = 0usize;
     loop {
-        let step = handle(read()?, burst);
+        let event = read()?;
+        // looked at after the read: before it, the event itself is waiting
+        let burst = !first || first_queued || poll()?;
+        let step = handle(event, burst);
         dirty |= step.dirty;
-        burst = true;
+        first = false;
         count += 1;
         if step.stop
             || count >= MAX_EVENTS
@@ -101,10 +105,18 @@ mod tests {
     }
 
     #[test]
-    fn the_first_event_is_not_a_burst_event_but_the_later_ones_are() {
+    fn an_event_that_comes_alone_is_no_burst() {
+        let f = Fake::new(&[1], Duration::ZERO);
+        f.run(false, |_| false);
+        assert_eq!(*f.seen.borrow(), vec![(1, false)]);
+    }
+
+    /// A paste into an idle screen: its first key is no decision either.
+    #[test]
+    fn the_first_event_is_a_burst_event_when_others_came_with_it() {
         let f = Fake::new(&[1, 2, 3], Duration::ZERO);
         f.run(false, |_| false);
-        assert_eq!(*f.seen.borrow(), vec![(1, false), (2, true), (3, true)]);
+        assert_eq!(*f.seen.borrow(), vec![(1, true), (2, true), (3, true)]);
         assert!(f.queue.borrow().is_empty());
     }
 
@@ -119,7 +131,7 @@ mod tests {
     fn it_stops_at_queued_terminal_work_and_leaves_the_next_event_unread() {
         let f = Fake::new(&[1, 2, 3], Duration::ZERO);
         f.run(false, |e| e == 2);
-        assert_eq!(*f.seen.borrow(), vec![(1, false), (2, true)]);
+        assert_eq!(*f.seen.borrow(), vec![(1, true), (2, true)]);
         assert_eq!(f.queue.borrow().len(), 1, "the 3 stays for the editor");
     }
 
@@ -127,7 +139,7 @@ mod tests {
     fn it_stops_at_quit_even_when_it_is_the_first_event() {
         let f = Fake::new(&[1, 2], Duration::ZERO);
         f.run(false, |_| true);
-        assert_eq!(*f.seen.borrow(), vec![(1, false)]);
+        assert_eq!(*f.seen.borrow(), vec![(1, true)]);
         assert_eq!(f.queue.borrow().len(), 1);
     }
 

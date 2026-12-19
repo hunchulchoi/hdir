@@ -150,6 +150,8 @@ pub enum Refusal {
     Home,
     /// A folder the home folder is inside of.
     AboveHome,
+    /// A folder of the operating system (see [`system_folders`]).
+    System,
 }
 
 impl Refusal {
@@ -166,6 +168,10 @@ impl Refusal {
             Refusal::AboveHome => crate::tr!(
                 "삭제 거부: 홈 폴더가 들어 있는 폴더",
                 "Refused: a folder that holds the home folder"
+            ),
+            Refusal::System => crate::tr!(
+                "시스템 폴더는 영구 삭제할 수 없음",
+                "System folders cannot be deleted permanently"
             ),
         }
     }
@@ -199,6 +205,115 @@ pub fn protected(path: &Path, homes: &[PathBuf]) -> Option<Refusal> {
         }
     }
     None
+}
+
+/// The folders of the operating system that are never deleted themselves.
+/// What is inside them is not covered (an app in `/Applications`).
+#[cfg(unix)]
+pub fn system_folders() -> Vec<PathBuf> {
+    [
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/etc",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var",
+        "/opt",
+        "/srv",
+        "/snap",
+        "/root",
+        "/usr/local",
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/share",
+        "/usr/sbin",
+        "/var/lib",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/cores",
+        "/Volumes",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+/// The folders of the operating system that are never deleted themselves:
+/// the usual ones on the system drive, and where this system says they are.
+#[cfg(windows)]
+pub fn system_folders() -> Vec<PathBuf> {
+    windows_folders(&|k| std::env::var_os(k))
+}
+
+#[cfg(windows)]
+fn windows_folders(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let drive = env("SystemDrive")
+        .filter(|d| d.len() == 2)
+        .unwrap_or_else(|| "C:".into());
+    let mut out: Vec<PathBuf> = [
+        "Windows",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "Users",
+    ]
+    .iter()
+    .map(|n| {
+        let mut p = drive.clone();
+        p.push("\\");
+        p.push(n);
+        PathBuf::from(p)
+    })
+    .collect();
+    for k in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Some(p) = env(k).map(PathBuf::from).filter(|p| p.is_absolute())
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Whether `path` is itself one of the `system` folders, or (Windows) a
+/// drive's own `System Volume Information` or `$Recycle.Bin`. Pure. Ignores
+/// case on Windows and macOS.
+pub fn is_system(path: &Path, system: &[PathBuf]) -> bool {
+    let name = |c: Component<'_>| -> OsString {
+        if cfg!(target_os = "macos") {
+            key(c).to_string_lossy().to_lowercase().into()
+        } else {
+            key(c)
+        }
+    };
+    let mine: Vec<OsString> = path.components().map(name).collect();
+    if cfg!(windows)
+        && let [_drive, _root, last] = &mine[..]
+        && (last == "system volume information" || last == "$recycle.bin")
+    {
+        return true;
+    }
+    system
+        .iter()
+        .any(|s| s.components().map(name).eq(mine.iter().cloned()))
 }
 
 /// What a path component is compared by: exact on Unix; on Windows ignoring
@@ -260,7 +375,7 @@ fn physical(path: &Path) -> io::Result<PathBuf> {
 /// drops a trailing space or dot from a name in a plain path, which would
 /// name a different folder (`foo ` -> `foo`); the `\\?\` form keeps them.
 #[cfg(windows)]
-fn exact(path: &Path) -> io::Result<PathBuf> {
+pub fn exact(path: &Path) -> io::Result<PathBuf> {
     crate::platform::verbatim_form(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -270,7 +385,7 @@ fn exact(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn exact(path: &Path) -> io::Result<PathBuf> {
+pub fn exact(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
@@ -297,10 +412,11 @@ pub struct Report {
 pub fn delete_all(
     targets: &[Target],
     home: Option<&Path>,
+    system: &[PathBuf],
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
-    delete_all_with(targets, home, &Probe::real(), cancel, progress)
+    delete_all_with(targets, home, system, &Probe::real(), cancel, progress)
 }
 
 /// Which file object a path is: a volume and a number on it (Unix: device
@@ -392,6 +508,7 @@ pub fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
 pub fn delete_all_with(
     targets: &[Target],
     home: Option<&Path>,
+    system: &[PathBuf],
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
@@ -428,6 +545,13 @@ pub fn delete_all_with(
     let homes = (exists && broken.is_none()).then_some(known);
     // who is home and what is above it, by identity, once for the batch
     let danger = homes.as_deref().map(|hs| home_identities(hs, probe));
+    // the system's folders too; one that is not there or cannot be looked at
+    // is still known by its path
+    let system_ids: Vec<FileId> = system
+        .iter()
+        .filter_map(|p| (probe.id_of)(p, true).ok())
+        .collect();
+    let system = (system, &system_ids[..]);
     let mut report = Report::default();
     for (i, t) in targets.iter().enumerate() {
         if cancel() {
@@ -440,6 +564,7 @@ pub fn delete_all_with(
             t,
             homes.as_deref(),
             danger.as_ref(),
+            system,
             broken.as_deref(),
             probe,
             cancel,
@@ -518,6 +643,7 @@ fn delete_one(
     t: &Target,
     homes: Option<&[PathBuf]>,
     danger: Option<&HomeIds>,
+    (system, system_ids): (&[PathBuf], &[FileId]),
     broken: Option<&str>,
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
@@ -531,8 +657,18 @@ fn delete_one(
             "Refused: the home folder is unknown"
         ));
     };
+    let system_folder = || {
+        failed(format!(
+            "{}: {}",
+            Refusal::System.message(),
+            t.path.display()
+        ))
+    };
     if let Some(r) = protected(&t.path, homes) {
         return failed(r.message());
+    }
+    if is_system(&t.path, system) {
+        return system_folder();
     }
     if misread(&t.path) {
         return failed(crate::tr!(
@@ -558,6 +694,9 @@ fn delete_one(
     let at = physical(&t.path).map_err(io_failed)?;
     if let Some(r) = protected(&at, homes) {
         return failed(r.message());
+    }
+    if is_system(&at, system) {
+        return system_folder();
     }
     // the folder it is in now is the folder it was in at the dialog (a link
     // such as `current` may have been pointed elsewhere since)
@@ -617,6 +756,9 @@ fn delete_one(
     let danger = danger.as_ref().map_err(|why| Stop::Failed(why.clone()))?;
     if let Some((_, why, _)) = danger.iter().find(|(id, _, _)| *id == me) {
         return failed(why.message());
+    }
+    if system_ids.contains(&me) {
+        return system_folder();
     }
     if t.kind == Kind::Dir {
         let ids: Vec<FileId> = danger.iter().map(|(id, _, _)| *id).collect();
@@ -1051,7 +1193,7 @@ mod tests {
     /// Delete with a home folder elsewhere and no cancelling.
     fn run(targets: &[Target]) -> (Report, TempDir) {
         let home = tempdir().unwrap();
-        let r = delete_all(targets, Some(home.path()), &|| false, &mut |_, _| {});
+        let r = delete_all(targets, Some(home.path()), &[], &|| false, &mut |_, _| {});
         (r, home)
     }
 
@@ -1082,6 +1224,123 @@ mod tests {
         fs::create_dir_all(d.join("sub")).unwrap();
         fs::write(d.join("a.txt"), "a").unwrap();
         fs::write(d.join("sub").join("b.txt"), "b").unwrap();
+    }
+
+    // ---- is_system(): pure, paths only ----
+
+    #[cfg(unix)]
+    #[test]
+    fn the_systems_folders_are_named_but_not_what_is_in_them() {
+        let sys = system_folders();
+        for yes in [
+            "/bin",
+            "/usr",
+            "/usr/",
+            "/etc",
+            "/usr/local",
+            "/var/lib",
+            "/Applications",
+            "/private/etc",
+            "/Volumes",
+            "/root",
+            "/opt",
+        ] {
+            assert!(is_system(Path::new(yes), &sys), "{yes}");
+        }
+        for no in [
+            "/opt/foo",
+            "/usr/local/bin/x",
+            "/Applications/Some.app",
+            "/etc/hosts",
+            "/Volumes/USB",
+            "/home/u/usr",
+            "/usrx",
+            "/tmp",
+        ] {
+            assert!(!is_system(Path::new(no), &sys), "{no}");
+        }
+        let odd = is_system(Path::new("/applications"), &sys);
+        assert_eq!(odd, cfg!(target_os = "macos"), "case counts elsewhere");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_systems_folders_are_named_but_not_what_is_in_them() {
+        // Windows on D:, and the old names on it too
+        let env = |k: &str| -> Option<OsString> {
+            match k {
+                "SystemDrive" => Some("D:".into()),
+                "SystemRoot" => Some(r"D:\WinNT".into()),
+                "ProgramFiles" => Some(r"E:\Programs".into()),
+                _ => None,
+            }
+        };
+        let sys = windows_folders(&env);
+        for yes in [
+            r"D:\Windows",
+            r"d:\winnt",
+            r"\\?\D:\WINDOWS",
+            r"D:\Program Files",
+            r"D:\Program Files (x86)",
+            r"D:\ProgramData",
+            r"D:\Users",
+            r"e:\programs",
+            r"C:\System Volume Information",
+            r"F:\$RECYCLE.BIN",
+        ] {
+            assert!(is_system(Path::new(yes), &sys), "{yes}");
+        }
+        for no in [
+            r"D:\Windows\Temp",
+            r"D:\Program Files\App",
+            r"C:\Windows",
+            r"D:\Users\Public",
+            r"D:\x\$Recycle.Bin",
+            r"D:\Windows.old",
+            r"D:\",
+        ] {
+            assert!(!is_system(Path::new(no), &sys), "{no}");
+        }
+        // nothing is known: the usual places on C:
+        let sys = windows_folders(&|_| None);
+        assert!(is_system(Path::new(r"C:\Windows"), &sys));
+        assert!(is_system(Path::new(r"C:\Users"), &sys));
+    }
+
+    /// Under another name it is still the same folder (a junction in the path,
+    /// a short name, a bind mount).
+    #[test]
+    fn a_system_folder_is_known_by_identity_too() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let sys = t.path().join("sys");
+        tree(&sys);
+        let probe = Probe {
+            // the list names it by a path that looks different
+            id_of: &|p, follow| {
+                if p == Path::new("/elsewhere/sys") || p == Path::new(r"Q:\sys") {
+                    file_id(&t.path().join("sys"), follow)
+                } else {
+                    file_id(p, follow)
+                }
+            },
+            ..Probe::real()
+        };
+        let named = PathBuf::from(if cfg!(windows) {
+            r"Q:\sys"
+        } else {
+            "/elsewhere/sys"
+        });
+        let r = delete_all_with(
+            &[dir(&sys)],
+            Some(home.path()),
+            &[named],
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && sys.join("a.txt").exists());
+        assert!(r.failed[0].1.contains("시스템 폴더"), "{:?}", r.failed);
     }
 
     // ---- protected(): pure, paths only ----
@@ -1443,6 +1702,7 @@ mod tests {
         let r = delete_all(
             &[dir(&home), dir(t.path())],
             Some(&home),
+            &[],
             &|| false,
             &mut |_, _| {},
         );
@@ -1452,7 +1712,7 @@ mod tests {
         // a folder inside the home folder is fine
         let sub = home.join("sub");
         fs::create_dir(&sub).unwrap();
-        let r = delete_all(&[dir(&sub)], Some(&home), &|| false, &mut |_, _| {});
+        let r = delete_all(&[dir(&sub)], Some(&home), &[], &|| false, &mut |_, _| {});
         assert_eq!(r.deleted, vec![sub]);
     }
 
@@ -1465,7 +1725,7 @@ mod tests {
         fs::write(home.join("keep.txt"), "x").unwrap();
         let l = t.path().join("to-home");
         make_dir_link(&l, &home);
-        let r = delete_all(&[link(&l)], Some(&home), &|| false, &mut |_, _| {});
+        let r = delete_all(&[link(&l)], Some(&home), &[], &|| false, &mut |_, _| {});
         assert_eq!(r.deleted, vec![l], "{:?}", r.failed);
         assert!(home.join("keep.txt").exists());
     }
@@ -1481,7 +1741,13 @@ mod tests {
         make_dir_link(&via, t.path());
         // `via/h` is the home folder spelled through a link
         let spelled = via.join("h");
-        let r = delete_all(&[dir(&spelled)], Some(&home), &|| false, &mut |_, _| {});
+        let r = delete_all(
+            &[dir(&spelled)],
+            Some(&home),
+            &[],
+            &|| false,
+            &mut |_, _| {},
+        );
         assert!(r.deleted.is_empty(), "{:?}", r.deleted);
         assert!(home.join("keep.txt").exists());
     }
@@ -1495,7 +1761,7 @@ mod tests {
             account_home: &|| None,
             ..Probe::real()
         };
-        let r = delete_all_with(&[file(&f)], None, &probe, &|| false, &mut |_, _| {});
+        let r = delete_all_with(&[file(&f)], None, &[], &probe, &|| false, &mut |_, _| {});
         assert!(r.deleted.is_empty());
         assert_eq!(r.failed.len(), 1);
         assert!(f.exists());
@@ -1516,6 +1782,7 @@ mod tests {
         let r = delete_all(
             &targets,
             Some(home.path()),
+            &[],
             &|| stop.get(),
             &mut |done, _| {
                 if done == 1 {
@@ -1539,9 +1806,15 @@ mod tests {
         let targets: Vec<Target> = paths.iter().map(|p| file(p)).collect();
         let seen = RefCell::new(Vec::new());
         let home = tempdir().unwrap();
-        let r = delete_all(&targets, Some(home.path()), &|| false, &mut |done, path| {
-            seen.borrow_mut().push((done, path.to_path_buf()));
-        });
+        let r = delete_all(
+            &targets,
+            Some(home.path()),
+            &[],
+            &|| false,
+            &mut |done, path| {
+                seen.borrow_mut().push((done, path.to_path_buf()));
+            },
+        );
         assert_eq!(r.deleted.len(), 3);
         let want: Vec<(usize, PathBuf)> = paths.iter().cloned().enumerate().collect();
         assert_eq!(*seen.borrow(), want);
@@ -1580,6 +1853,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&d)],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
@@ -1609,6 +1883,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&m)],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
@@ -1902,6 +2177,7 @@ mod tests {
                 dir(home.path()),
             ],
             Some(home.path()),
+            &[],
             &|| false,
             &mut |_, _| {},
         );
@@ -1914,6 +2190,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&m)],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
@@ -2026,6 +2303,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
@@ -2059,6 +2337,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&alias)],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
@@ -2091,6 +2370,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&other)],
             Some(&home),
+            &[],
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
@@ -2111,7 +2391,7 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         // home cannot be opened, yet other things are still deleted ...
-        let r = delete_all(&[file(&f)], Some(&home), &|| false, &mut |_, _| {});
+        let r = delete_all(&[file(&f)], Some(&home), &[], &|| false, &mut |_, _| {});
         assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
         // ... and by the text rule the folder above it is still protected
         let ids_fail = |_: &Path, _: bool| -> io::Result<FileId> {
@@ -2124,6 +2404,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&above)],
             Some(&home),
+            &[],
             &Probe {
                 stat: &stat_of,
                 id_of: &ids_fail,
@@ -2202,7 +2483,14 @@ mod tests {
             record: record_of(&bind, &probe).ok(),
             ..dir(&bind)
         };
-        let r = delete_all_with(&[target], Some(&home), &probe, &|| false, &mut |_, _| {});
+        let r = delete_all_with(
+            &[target],
+            Some(&home),
+            &[],
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
         assert!(r.deleted.is_empty(), "{:?}", r.deleted);
         assert_eq!(r.failed.len(), 1);
         assert!(bind.join("keep.txt").exists());
@@ -2236,7 +2524,14 @@ mod tests {
                 ..dir(&d)
             };
             assert!(target.record.is_some());
-            let r = delete_all_with(&[target], Some(&home), &probe, &|| false, &mut |_, _| {});
+            let r = delete_all_with(
+                &[target],
+                Some(&home),
+                &[],
+                &probe,
+                &|| false,
+                &mut |_, _| {},
+            );
             assert!(r.deleted.is_empty(), "{same_as:?}");
             assert_eq!(r.failed.len(), 1, "{same_as:?}");
             // refused for the bind mount, not for some other reason
@@ -2317,6 +2612,7 @@ mod tests {
         let r = delete_all_with(
             &[tg],
             Some(home.path()),
+            &[],
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
@@ -2391,6 +2687,7 @@ mod tests {
         delete_all_with(
             &[dir(d)],
             Some(home.path()),
+            &[],
             &Probe {
                 mounts: &m,
                 account_home: &|| None,
@@ -2443,6 +2740,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(home.path()),
+            &[],
             &Probe {
                 mounts: &bad,
                 account_home: &|| None,
@@ -2554,6 +2852,7 @@ mod tests {
         delete_all_with(
             &[dir(d)],
             Some(home.path()),
+            &[],
             probe,
             &|| false,
             &mut |_, _| {},
@@ -2647,6 +2946,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(home.path()),
+            &[],
             &Probe {
                 id_of: &ids,
                 account_home: &|| None,
@@ -2676,6 +2976,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&real_home)],
             Some(wrong.path()),
+            &[],
             &probe,
             &|| false,
             &mut |_, _| {},
@@ -2684,6 +2985,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(t.path())],
             Some(wrong.path()),
+            &[],
             &probe,
             &|| false,
             &mut |_, _| {},
@@ -2704,6 +3006,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(&missing),
+            &[],
             &probe,
             &|| false,
             &mut |_, _| {},
@@ -2720,6 +3023,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(&missing),
+            &[],
             &probe,
             &|| false,
             &mut |_, _| {},
@@ -2782,6 +3086,7 @@ mod tests {
         delete_all_with(
             targets,
             Some(home.path()),
+            &[],
             &Probe {
                 created,
                 account_home: &|| None,
@@ -2885,6 +3190,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&d)],
             Some(home.path()),
+            &[],
             &Probe {
                 mounts: &mounts,
                 account_home: &|| None,
@@ -2905,6 +3211,7 @@ mod tests {
         let r = delete_all_with(
             &[dir(&d)],
             Some(home.path()),
+            &[],
             &Probe {
                 mounts: &quiet,
                 account_home: &|| None,
@@ -2934,7 +3241,14 @@ mod tests {
             account_home: &acct,
             ..Probe::real()
         };
-        let r = delete_all_with(&[dir(&x)], Some(&gone), &probe, &|| false, &mut |_, _| {});
+        let r = delete_all_with(
+            &[dir(&x)],
+            Some(&gone),
+            &[],
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
         assert!(r.deleted.is_empty() && x.join("y").join("keep.txt").exists());
         assert!(r.failed[0].1.contains("홈"), "{:?}", r.failed);
     }
@@ -2951,6 +3265,7 @@ mod tests {
         let r = delete_all_with(
             &[file(&f)],
             Some(home.path()),
+            &[],
             &Probe {
                 canonical: &denied,
                 account_home: &|| None,
@@ -2983,6 +3298,7 @@ mod tests {
         let r = delete_all_with(
             &targets,
             Some(home.path()),
+            &[],
             &Probe {
                 id_of: &ids,
                 account_home: &|| None,

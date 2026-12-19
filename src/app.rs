@@ -1436,6 +1436,8 @@ pub struct App {
     pub shell_path: OsString,
     /// Target of a bare `cd` / `cd ~`.
     pub home_dir: Option<PathBuf>,
+    /// Folders a permanent delete refuses (tests put their own here).
+    pub system_dirs: Vec<PathBuf>,
     /// Per panel: where it was before its last directory change (`cd -`).
     prev_dirs: [Option<PathBuf>; 2],
     /// Whether leaving now should sync the shell's cwd (false: quit without cd).
@@ -1833,6 +1835,7 @@ impl App {
                 cfg!(windows),
             ),
             home_dir: dirs::home_dir(),
+            system_dirs: crate::permdel::system_folders(),
             prev_dirs: [None, None],
             cd_on_exit: true,
             probe: None,
@@ -5175,6 +5178,17 @@ impl App {
         let start = Instant::now();
         while !job.handle.is_finished() {
             if start.elapsed() >= timeout {
+                if job.kind == JobKind::Delete {
+                    let _ = writeln!(
+                        err,
+                        "hdir: {}",
+                        crate::i18n::t(
+                            "영구 삭제가 아직 진행 중: 일부는 이미 지워졌고 나머지는 남아 있을 수 있음",
+                            "the permanent delete is still running: some items are already gone and the rest may be left"
+                        )
+                    );
+                    return false;
+                }
                 let _ = writeln!(
                     err,
                     "hdir: {}",
@@ -9750,6 +9764,7 @@ impl App {
         let what = What::Purge(DeleteSpec {
             targets,
             home: self.home_dir.clone(),
+            system: self.system_dirs.clone(),
         });
         self.enqueue(Plan::new(
             tasks::Kind::Purge,
@@ -11084,7 +11099,8 @@ struct Listed {
 impl Listed {
     /// What the disk says about `path` now, without following a link.
     fn of_disk(path: &Path) -> Option<Listed> {
-        let m = std::fs::symlink_metadata(path).ok()?;
+        // spelled exactly: a plain `foo.` would be read as `foo`
+        let m = std::fs::symlink_metadata(crate::permdel::exact(path).ok()?).ok()?;
         Some(Listed {
             kind: PermKind::of_meta(&m),
             size: m.len(),
@@ -36002,6 +36018,36 @@ mod tests {
             assert!(!app.panels[0].selected.contains(OsStr::new("f.txt")));
         }
 
+        /// The test names its own folder as the system's: nothing here ever
+        /// tries to delete a real one.
+        #[test]
+        fn a_system_folder_is_refused_and_what_is_in_it_is_not() {
+            let (_t, _h, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.system_dirs = vec![root.join("adir")];
+            select_names(&mut app, &["adir", "f.txt"]);
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            wait_job(&mut app);
+            assert!(root.join("adir").join("inner.txt").exists());
+            assert!(!root.join("f.txt").exists(), "the rest goes on");
+            let st = app.status.clone().unwrap();
+            assert!(
+                st.contains("시스템 폴더는 영구 삭제할 수 없음: ") && st.contains("adir"),
+                "{st}"
+            );
+            // inside it is allowed
+            settle(&mut app);
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "inner.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            wait_job(&mut app);
+            assert!(!root.join("adir").join("inner.txt").exists());
+        }
+
         #[test]
         fn the_home_folder_and_what_holds_it_are_refused() {
             let (t, _h, mut app, _f) = env();
@@ -36080,6 +36126,8 @@ mod tests {
             release: &Arc<AtomicBool>,
             block_on: &str,
         ) {
+            // spelled as the panel does: the temp folder may be behind a link
+            let root = crate::platform::canonicalize(root).unwrap();
             let targets = names
                 .iter()
                 .map(|n| crate::permdel::Target {
@@ -37253,6 +37301,77 @@ mod tests {
         }
 
         #[test]
+        fn quitting_before_it_stops_says_that_part_may_be_gone() {
+            let (t, _h, mut app, _f) = env();
+            let root = t.path().to_path_buf();
+            let (_e, release) = held(&mut app, &root, &["f.txt", "g.txt"], "g.txt");
+            let mut err = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_millis(50), &mut err));
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("영구 삭제가 아직 진행 중"), "{text}");
+            assert!(text.contains("일부는 이미 지워졌"), "{text}");
+            assert!(!text.contains(".hdir-"), "it makes no such files: {text}");
+            release.store(true, Ordering::SeqCst);
+            wait_job(&mut app);
+        }
+
+        /// The check against the listing looks at `foo.` itself, not at the
+        /// `foo` a plain path would read.
+        #[cfg(windows)]
+        #[test]
+        fn an_item_named_with_a_trailing_dot_is_compared_with_itself() {
+            for with_sibling in [false, true] {
+                let (t, _h, mut app, _f) = env();
+                let exact = |n: &str| crate::platform::verbatim_form(&t.path().join(n)).unwrap();
+                fs::write(exact("odd."), "odd one").unwrap();
+                if with_sibling {
+                    fs::create_dir(exact("odd")).unwrap();
+                }
+                app.panels[0].reload();
+                settle(&mut app);
+                cursor_to(&mut app, "odd.");
+                shift(&mut app, KeyCode::F(8));
+                calm(&mut app);
+                assert!(
+                    targets(&app).iter().all(|t| !t.listing_stale),
+                    "sibling: {with_sibling}"
+                );
+                // it changes after it was listed: noticed, sibling or not
+                press(&mut app, KeyCode::Esc);
+                fs::write(exact("odd."), "odd one, longer").unwrap();
+                shift(&mut app, KeyCode::F(8));
+                calm(&mut app);
+                assert!(
+                    targets(&app).iter().all(|t| t.listing_stale),
+                    "sibling: {with_sibling}"
+                );
+                press(&mut app, KeyCode::Esc);
+                // listed again, it is deleted and the sibling stays
+                app.panels[0].reload();
+                settle(&mut app);
+                cursor_to(&mut app, "odd.");
+                shift(&mut app, KeyCode::F(8));
+                yes(&mut app);
+                wait_job(&mut app);
+                assert!(!exact("odd.").exists(), "sibling: {with_sibling}");
+                assert_eq!(exact("odd").exists(), with_sibling);
+            }
+        }
+
+        #[test]
+        fn the_row_that_goes_up_is_never_deleted() {
+            let (t, _h, mut app, _f) = env();
+            press(&mut app, KeyCode::Home);
+            assert!(matches!(
+                app.panels[0].current().map(|e| &e.kind),
+                Some(EntryKind::Parent)
+            ));
+            shift(&mut app, KeyCode::F(8));
+            assert!(app.dialog.is_none() && app.job.is_none());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[test]
         fn quitting_waits_for_it_and_says_how_it_ended() {
             let (t, _h, mut app, _f) = env();
             let root = t.path().to_path_buf();
@@ -37297,14 +37416,14 @@ mod tests {
 
         #[test]
         fn a_cancelled_one_gives_the_selection_of_the_rest_back() {
-            let (t, _h, mut app, _f) = env();
-            let root = t.path().to_path_buf();
+            let (_t, _h, mut app, _f) = env();
             let (entered, release) = (
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
             );
             let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
-            let wait_at = root.join("g.txt");
+            // the panel's spelling: the temp folder is behind a link on macOS
+            let wait_at = app.panels[0].cwd.join("g.txt");
             app.perm_delete_hook = Some(Arc::new(move |p| {
                 if p == wait_at {
                     e.store(true, Ordering::SeqCst);

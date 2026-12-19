@@ -28,6 +28,8 @@ pub struct DeleteSpec {
     pub targets: Vec<crate::permdel::Target>,
     /// The home folder, which (and what holds it) is never deleted.
     pub home: Option<PathBuf>,
+    /// The system's folders ([`crate::permdel::system_folders`]), never deleted.
+    pub system: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +336,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     let done = crate::permdel::delete_all(
         &spec.targets,
         spec.home.as_deref(),
+        &spec.system,
         &stop,
         &mut |i, path| {
             if let Some(hook) = before {
@@ -1676,6 +1679,7 @@ mod tests {
         DeleteSpec {
             targets,
             home: Some(home.to_path_buf()),
+            system: Vec::new(),
         }
     }
 
