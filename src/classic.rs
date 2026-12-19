@@ -11,8 +11,8 @@ use crate::panel::{Entry, EntryKind};
 
 /// Width of the size column: fits `[ SubDir ]` and `1023.9K`.
 pub const SIZE_W: usize = 10;
-const DATE_W: usize = 8;
-const TIME_W: usize = 6;
+pub const DATE_W: usize = 8;
+pub const TIME_W: usize = 6;
 const PERM_W: usize = 9;
 const OWNER_W: usize = 8;
 const LINK_W: usize = 16;
@@ -156,10 +156,16 @@ pub fn size_text(e: &Entry) -> String {
     if e.kind == EntryKind::Parent {
         return "[ UpDir ]".to_string();
     }
-    if is_dirlike(e) {
-        return "[ SubDir ]".to_string();
+    size_label(is_dirlike(e), e.size)
+}
+
+/// The size cell of a folder (`[ SubDir ]`) or a file (`1.5K`).
+pub fn size_label(dir: bool, size: u64) -> String {
+    if dir {
+        "[ SubDir ]".to_string()
+    } else {
+        crate::ui::human_size(size)
     }
-    crate::ui::human_size(e.size)
 }
 
 /// One list row, exactly `width` cells. `local` turns the modification time

@@ -2866,6 +2866,7 @@ mod tests {
                 rel: rel.to_path_buf(),
                 is_dir: false,
                 line: None,
+                ..Default::default()
             }
         }
 

@@ -39,13 +39,13 @@ pub fn offer(action: Action) -> Offer {
     use Action::*;
     match action {
         Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden
-        | View | Edit | Copy | Move | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit
-        | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | Properties | JobList | ShowFolder | GoHome => Offer::Yes,
+        | View | Edit | Copy | Move | Mkdir | Rename | Delete | DeletePermanent | TrashView
+        | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft
+        | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
+        | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt
+        | UnselectSameExt | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns
+        | CopyPath | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
+        | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder | GoHome => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -65,6 +65,7 @@ pub const ORDER: &[Action] = &{
         Copy,
         Move,
         Delete,
+        DeletePermanent,
         Rename,
         Mkdir,
         View,
@@ -461,6 +462,7 @@ mod tests {
             Mkdir,
             Rename,
             Delete,
+            DeletePermanent,
             TrashView,
             Menu,
             Help,
