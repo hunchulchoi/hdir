@@ -3302,6 +3302,8 @@ impl App {
                 if waiting {
                     start_now = self.find_due.is_some();
                 } else {
+                    // still gathering: the best hit so far is where it stays
+                    tree.search_fuzzy_land();
                     tree.search_accept();
                     self.stop_find();
                 }
@@ -4572,6 +4574,8 @@ impl App {
                 self.invalidate_probe();
                 self.active = 1 - self.active;
             }
+            Action::FocusLeft => self.focus_panel(0),
+            Action::FocusRight => self.focus_panel(1),
             Action::CursorUp => self.navigate(Panel::move_up),
             Action::CursorDown => self.navigate(Panel::move_down),
             Action::PageUp => self.navigate(|p| p.page_up(page)),
@@ -6761,6 +6765,14 @@ impl App {
 
     // ---- trash view ----
 
+    /// Make panel `i` (0 left, 1 right) the active one, as Tab would.
+    fn focus_panel(&mut self, i: usize) {
+        if self.active != i {
+            self.invalidate_probe();
+            self.active = i;
+        }
+    }
+
     fn open_trash_view(&mut self) {
         if self.task.is_some() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
@@ -6815,6 +6827,8 @@ impl App {
         match action {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
             Action::SwitchPanel => self.active = 1 - self.active,
+            Action::FocusLeft => self.focus_panel(0),
+            Action::FocusRight => self.focus_panel(1),
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
@@ -13464,6 +13478,30 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_enter_during_the_gathering_keeps_the_best_hit_so_far_not_the_start() {
+        let (_t, mut app, root, gate) = fuzzy_find_tree();
+        fs::create_dir_all(root.join("fz-h/x")).unwrap();
+        gate.hold(&root.join("fz-h/x"));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        start_find_now(&mut app);
+        gate.wait_stuck(1);
+        wait_until("the hits arrive", || {
+            app.tick();
+            app.tree.as_ref().unwrap().search_status().1 == 2
+        });
+        assert!(!app.tree.as_ref().unwrap().search_landed());
+        press(&mut app, KeyCode::Enter);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(!tree.search_active(), "Enter ends the search");
+        assert!(tree.cursor().ends_with("문서함"), "{:?}", tree.cursor());
+        gate.release();
+        wait_until("the walkers are gone", || live(&app) == 0);
+    }
+
+    #[test]
     fn fuzzy_a_walk_that_ends_before_the_gathering_does_lands_at_once() {
         let (_t, mut app, _root, _g) = fuzzy_find_tree();
         press(&mut app, KeyCode::Char('/'));
@@ -17021,6 +17059,62 @@ mod tests {
         assert!(app.job.is_none() && app.task.is_none());
         alt_f8(&mut app); // already there: no reload, no change
         assert!(app.task.is_none());
+    }
+
+    #[test]
+    fn left_and_right_go_to_the_panel_on_that_side() {
+        let (_t, mut app) = fixture();
+        for (code, want) in [
+            (KeyCode::Left, 0), // already there: nothing happens
+            (KeyCode::Right, 1),
+            (KeyCode::Right, 1),
+            (KeyCode::Left, 0),
+        ] {
+            press(&mut app, code);
+            assert_eq!(app.active, want, "{code:?}");
+        }
+        // the cursor and the selection of neither panel move
+        assert_eq!((app.panels[0].cursor, app.panels[1].cursor), (0, 0));
+        // Tab still goes to the other one
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.active, 1);
+    }
+
+    #[test]
+    fn left_and_right_leave_and_reach_the_trash_view() {
+        let (_t, mut app, _f) = fixture_trash();
+        enter_trash(&mut app);
+        assert!(app.trash_views[0].is_some());
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.active, 0);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.active, 1);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.active, 0);
+        assert!(app.trash_views[0].is_some(), "the view stays open");
+    }
+
+    #[test]
+    fn left_and_right_choose_a_button_in_a_dialog_and_leave_the_panel() {
+        let (tmp, mut app) = fixture_job();
+        fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+        app.panels[1].reload();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(5));
+        press(&mut app, KeyCode::Enter);
+        wait_dialog(&mut app);
+        let chosen = |app: &App| match &app.dialog {
+            Some((Dialog::Choice { selected, .. }, _)) => *selected,
+            _ => panic!("not the conflict question"),
+        };
+        let first = chosen(&app);
+        press(&mut app, KeyCode::Right);
+        assert_ne!(chosen(&app), first);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(chosen(&app), first);
+        assert_eq!(app.active, 0);
+        press(&mut app, KeyCode::Esc);
+        wait_job(&mut app);
     }
 
     #[test]
@@ -22233,6 +22327,8 @@ mod tests {
                 Filter,
                 ToggleSelect,
                 SwitchPanel,
+                FocusLeft,
+                FocusRight,
                 Quit,
             ] {
                 assert_eq!(b(ok, true, false), None, "{ok:?}");

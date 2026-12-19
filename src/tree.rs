@@ -657,8 +657,9 @@ impl TreeView {
                 Some(s) => *s,
                 None => {
                     counts.folds.set(counts.folds.get() + 1);
-                    let s =
-                        crate::fuzzy::with_thread_scorer(|sc| sc.score_tail(query, &head, &tail));
+                    let s = crate::fuzzy::with_thread_scorer(|sc| {
+                        sc.score_tail_ranked(query, &head, &tail)
+                    });
                     cache.insert(key.clone(), s);
                     s
                 }
@@ -1593,9 +1594,13 @@ struct Top {
     pending: HashMap<PathBuf, u32>,
 }
 
-/// How long a fuzzy search gathers hits before it hands them over, and how
-/// many it holds at most before it does so at once.
-const GATHER: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a fuzzy search gathers hits before it hands them over (ms), and
+/// how many it holds at most before it does so at once.
+static GATHER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(50);
+
+fn gather_period() -> std::time::Duration {
+    std::time::Duration::from_millis(GATHER_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
 const GATHER_HITS: usize = 256;
 
 /// What the last try to hand over hits came to.
@@ -1619,6 +1624,10 @@ struct FuzzyShared {
     /// without the lock.
     full: std::sync::atomic::AtomicBool,
     floor: std::sync::atomic::AtomicU32,
+    /// The receiver had no room at the last try: the count trigger waits
+    /// for the gatherer's next try instead of taking the hits out and
+    /// putting them back for each new one.
+    blocked: std::sync::atomic::AtomicBool,
 }
 
 impl FuzzyShared {
@@ -1636,6 +1645,7 @@ impl FuzzyShared {
             top: Default::default(),
             full: Default::default(),
             floor: Default::default(),
+            blocked: Default::default(),
         }
     }
 
@@ -1672,6 +1682,7 @@ impl FuzzyShared {
                         top.pending.insert(path, score);
                     }
                 }
+                self.blocked.store(true, Relaxed);
                 Handed::Full
             }
             Delivery::Closed => {
@@ -1714,7 +1725,7 @@ impl FuzzyShared {
             panic!("scoring broke");
         }
         let Some(score) =
-            crate::fuzzy::with_thread_scorer(|s| s.score_tail(&self.query, &head, &tail))
+            crate::fuzzy::with_thread_scorer(|s| s.score_tail_ranked(&self.query, &head, &tail))
         else {
             return Flow::Continue;
         };
@@ -1752,19 +1763,19 @@ impl FuzzyShared {
             }
             top.pending.len()
         };
-        if gathered >= GATHER_HITS {
+        if gathered >= GATHER_HITS && !self.blocked.load(Relaxed) {
             self.try_flush();
         }
         Flow::Continue
     }
 }
 
-/// Hands over what a fuzzy search has gathered, every [`GATHER`], whatever
+/// Hands over what a fuzzy search has gathered, every gathering period, whatever
 /// the walkers are doing (one stuck in a dead mount holds nothing back).
 /// Ends with the search, or when it is dropped.
 struct Gatherer {
     done: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::Thread>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Gatherer {
@@ -1776,25 +1787,37 @@ impl Gatherer {
             .name("hdir-tree-gather".into())
             .spawn(move || {
                 while !flag.load(Relaxed) {
-                    std::thread::park_timeout(GATHER);
-                    if flag.load(Relaxed) || matches!(shared.try_flush(), Handed::Closed) {
+                    std::thread::park_timeout(gather_period());
+                    if flag.load(Relaxed) {
                         break;
                     }
+                    if matches!(shared.try_flush(), Handed::Closed) {
+                        break;
+                    }
+                    // the queue took it: the count trigger may try again
+                    shared.blocked.store(false, Relaxed);
                 }
             });
         Gatherer {
             done,
-            thread: spawned.ok().map(|h| h.thread().clone()),
+            thread: spawned.ok(),
+        }
+    }
+
+    /// Stop it and wait for it: what it took is handed over (or given back
+    /// to the pending hits) when this returns, so the last flush sees all.
+    fn stop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
         }
     }
 }
 
 impl Drop for Gatherer {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = &self.thread {
-            t.unpark();
-        }
+        self.stop();
     }
 }
 
@@ -1961,7 +1984,7 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
         ))
     });
     // the gatherer hands over a fuzzy search's hits while it walks
-    let _gatherer = fz.as_ref().map(|f| Gatherer::start(Arc::clone(f)));
+    let mut gatherer = fz.as_ref().map(|f| Gatherer::start(Arc::clone(f)));
     let flush = || match &fz {
         Some(f) => !matches!(f.try_flush(), Handed::Closed),
         None => shared.flush_now(),
@@ -2010,7 +2033,11 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
         }
         prev = Some(root.to_path_buf());
     }
-    // a fuzzy search ends by handing over what is left (waiting for room)
+    // a fuzzy search ends by handing over what is left (waiting for room),
+    // once its gatherer is done with what it took
+    if let Some(g) = gatherer.as_mut() {
+        g.stop();
+    }
     if let Some(f) = &fz
         && !shared.stopped.load(Relaxed)
     {
@@ -5437,7 +5464,7 @@ mod tests {
             } else {
                 format!("{head}/")
             };
-            let again = crate::fuzzy::Scorer::new().score_tail(&q, &head, tail);
+            let again = crate::fuzzy::Scorer::new().score_tail_ranked(&q, &head, tail);
             assert_eq!(Some(*score), again, "{rel}");
         }
         let best = r.hits.iter().max_by_key(|(s, _)| *s).unwrap();
@@ -5710,6 +5737,135 @@ mod tests {
         assert!(!phase.link_path(Path::new("/r/x/nas"), "nas"));
         // the folders above do not carry a link in: its own name must take part
         assert!(!phase.link_path(Path::new("/r/h/zq/other"), "other"));
+    }
+
+    /// A tree for the ranking of folders only the split rule admits.
+    fn split_tree() -> TreeView {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "x")]));
+        for (dir, subs) in [
+            ("/x", vec!["mytest", "test"]),
+            ("/x/test", vec!["a"]),
+            ("/x/test/a", vec!["b"]),
+            ("/x/test/a/b", vec!["static"]),
+        ] {
+            t.cursor = PathBuf::from(dir);
+            assert_eq!(t.expand(), [PathBuf::from(dir)]);
+            t.loaded(
+                Path::new(dir),
+                Ok(subs.into_iter().map(|n| sub(dir, n)).collect()),
+            );
+        }
+        t.home();
+        t
+    }
+
+    #[test]
+    fn fuzzy_a_folder_only_the_split_rule_admits_ranks_below_every_direct_match() {
+        let mut t = fuzzable_split("test");
+        let hits = fuzzy_hits(&mut t);
+        assert_eq!(
+            hits,
+            ["/x/test", "/x/mytest", "/x/test/a/b/static"],
+            "the split-only one is last, whatever its score"
+        );
+    }
+
+    fn fuzzable_split(text: &str) -> TreeView {
+        let mut t = split_tree();
+        t.search_open();
+        t.search_toggle_fuzzy();
+        type_into(&mut t, text);
+        t
+    }
+
+    #[test]
+    fn fuzzy_find_keeps_direct_matches_before_split_only_ones_when_it_has_to_choose() {
+        let t = real_tree(&["x/test/a/b/static", "x/mytest"]);
+        let root = t.path();
+        let r = run_fuzzy(root, root, "test", 2, 2);
+        let mut names = rel_names(root, &r.hits);
+        names.sort();
+        assert_eq!(names, ["x/mytest", "x/test"]);
+        assert_eq!(r.sum.found, 3, "the split-only one still counts as a match");
+        let r = run_fuzzy(root, root, "test", 3, 2);
+        assert_eq!(r.hits.len(), 3);
+        let best_split = r
+            .hits
+            .iter()
+            .find(|(_, p)| p.ends_with("static"))
+            .unwrap()
+            .0;
+        assert!(
+            r.hits
+                .iter()
+                .filter(|(_, p)| !p.ends_with("static"))
+                .all(|(s, _)| *s > best_split)
+        );
+    }
+
+    #[test]
+    fn fuzzy_find_delivers_every_hit_before_it_returns_even_when_the_gatherer_is_mid_send() {
+        for full in [false, true] {
+            GATHER_MS.store(1, Ordering::SeqCst);
+            let t = many_matches(100);
+            let root = t.path();
+            let (mut env, _) = fuzzy_env(root, &root.join("h"), 1000);
+            let inside = Arc::new(AtomicBool::new(false));
+            let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            // the walk waits at one folder until the gatherer is in its send
+            let (inner, ins) = (Arc::clone(&env.device), Arc::clone(&inside));
+            env.device = Arc::new(move |p: &Path| {
+                if p.ends_with("zq-m050") {
+                    until("the gatherer sent", || ins.load(Ordering::SeqCst));
+                }
+                inner(p)
+            });
+            let (ins, ev) = (Arc::clone(&inside), Arc::clone(&events));
+            let first = Arc::new(AtomicBool::new(true));
+            let send: FuzzySend = Arc::new(move |b: FindBatch| {
+                let gatherer = std::thread::current().name() == Some("hdir-tree-gather");
+                if gatherer && first.swap(false, Ordering::SeqCst) {
+                    ins.store(true, Ordering::SeqCst);
+                    // the search is over, or 300 ms (it must not be)
+                    let start = std::time::Instant::now();
+                    while !ev.lock().unwrap().iter().any(|e| e == "done")
+                        && start.elapsed() < std::time::Duration::from_millis(300)
+                    {
+                        std::thread::yield_now();
+                    }
+                    if full {
+                        return Delivery::Full(b);
+                    }
+                }
+                ev.lock().unwrap().push(format!("batch {}", b.hits.len()));
+                Delivery::Sent
+            });
+            let spec = fuzzy_spec(root, "zqm");
+            let ev = Arc::clone(&events);
+            let sum = std::thread::spawn(move || {
+                let sum = find_fuzzy(&env, &spec, send);
+                ev.lock().unwrap().push("done".to_string());
+                sum
+            })
+            .join()
+            .unwrap();
+            GATHER_MS.store(50, Ordering::SeqCst);
+            assert_eq!(sum.found, 100);
+            let events = events.lock().unwrap().clone();
+            assert_eq!(
+                events.last().map(String::as_str),
+                Some("done"),
+                "{events:?}"
+            );
+            let got: usize = events
+                .iter()
+                .filter_map(|e| e.strip_prefix("batch "))
+                .map(|n| n.parse::<usize>().unwrap())
+                .sum();
+            assert_eq!(got, 100, "full={full}: {events:?}");
+        }
     }
 
     // ---- fuzzy: the search line and the hint ----

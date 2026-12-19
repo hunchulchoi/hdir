@@ -30,6 +30,11 @@ fn compose(s: &str) -> Cow<'_, str> {
 /// of thousands of letters would overflow nucleo's 16-bit scores).
 pub const MAX_QUERY_CHARS: usize = 256;
 
+/// What [`Scorer::score_tail_ranked`] adds to a direct match: above every
+/// score a match only the split rule admits can have (scores are below 2^24:
+/// 256 characters of words, each atom a 16-bit score).
+pub const DIRECT_BAND: u32 = 1 << 24;
+
 /// A parsed query.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -141,7 +146,22 @@ impl Scorer {
     /// start letters in the path before that run. A `'word` counts when it
     /// occurs anywhere with its end in `tail`. (So `src` finds `src/arc`:
     /// `s` above, `rc` in the name.)
+    /// [`Scorer::score_tail`] as a rank to sort by: a match nucleo aligned
+    /// into the name (or that the name alone holds) gets [`DIRECT_BAND`]
+    /// added, one only the other alignments admit does not, so it ranks
+    /// below every direct match of the same query, whatever the parents'
+    /// letters scored.
+    pub fn score_tail_ranked(&mut self, q: &Query, head: &str, tail: &str) -> Option<u32> {
+        let (score, direct) = self.tail_match(q, head, tail)?;
+        Some(score + if direct { DIRECT_BAND } else { 0 })
+    }
+
     pub fn score_tail(&mut self, q: &Query, head: &str, tail: &str) -> Option<u32> {
+        self.tail_match(q, head, tail).map(|(score, _)| score)
+    }
+
+    /// The score, and whether the match is a direct one.
+    fn tail_match(&mut self, q: &Query, head: &str, tail: &str) -> Option<(u32, bool)> {
         if q.is_empty() {
             return None;
         }
@@ -155,11 +175,11 @@ impl Scorer {
             self.hits.clear();
             atom.indices(hay, &mut self.matcher, &mut self.hits)?;
             if self.hits.iter().any(|i| *i as usize >= from) {
-                return Some(score);
+                return Some((score, true));
             }
             let free = matches!(atom.kind, AtomKind::Fuzzy | AtomKind::Substring);
             if free && atom.score(tail_hay, &mut self.matcher).is_some() {
-                return Some(score);
+                return Some((score, true));
             }
         }
         // the other alignments, for the words nucleo placed above `tail`
@@ -168,7 +188,7 @@ impl Scorer {
             if matches!(atom.kind, AtomKind::Fuzzy | AtomKind::Substring)
                 && reaches_elsewhere(atom, head_text, tail_text)
             {
-                return Some(score);
+                return Some((score, false));
             }
         }
         None
@@ -537,6 +557,33 @@ mod tests {
         let korean = "가".repeat(1_000);
         assert!(score(&korean, &"가".repeat(256)).is_some());
         assert!(score(&korean, &"가".repeat(255)).is_none());
+    }
+
+    #[test]
+    fn fuzzy_a_match_only_the_split_rule_admits_ranks_below_every_direct_match() {
+        let ranked = |q: &str, path: &str| {
+            let (head, tail) = path.rsplit_once('/').map_or(("", path), |(h, t)| (h, t));
+            let head = if head.is_empty() {
+                String::new()
+            } else {
+                format!("{head}/")
+            };
+            Scorer::new().score_tail_ranked(&Query::parse(q), &head, tail)
+        };
+        // the parent's whole score would put the first above the second
+        let split = ranked("test", "x/test/a/b/static").unwrap();
+        let direct = ranked("test", "x/mytest").unwrap();
+        let weak = ranked("test", "x/t-e-s-t").unwrap();
+        assert!(
+            split < weak && weak < direct + DIRECT_BAND,
+            "{split} {weak} {direct}"
+        );
+        assert!(split < DIRECT_BAND && direct >= DIRECT_BAND && weak >= DIRECT_BAND);
+        // what score_tail says is as it was
+        let plain = Scorer::new()
+            .score_tail(&Query::parse("test"), "x/", "mytest")
+            .unwrap();
+        assert_eq!(plain + DIRECT_BAND, direct);
     }
 
     #[test]
