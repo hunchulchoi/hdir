@@ -68,18 +68,30 @@ pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) ->
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
+    // the real zoxide (found on PATH when asked); tests keep the disabled one
+    app.zoxide = std::sync::Arc::new(crate::zoxide::System);
     Prepared::Run(Box::new(Launch {
         app,
         cwd_file: opts.cwd_file,
     }))
 }
 
-/// After the loop: wait for favorites to be saved, stopped jobs to clean up and
+/// After the loop: wait for the folder history and favorites to be saved, stopped jobs to clean up and
 /// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
 pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
     if result.is_err() {
         // an error ends the run too: stop the jobs before waiting for them
         app.abort_jobs();
+    }
+    app.finish_visits();
+    if !app.flush_visits(Duration::from_secs(2)) {
+        eprintln!(
+            "hdir: {}",
+            crate::tr!(
+                "폴더 기록이 저장되지 않았을 수 있음",
+                "folder history may not have been saved"
+            )
+        );
     }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(

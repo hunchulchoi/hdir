@@ -3,13 +3,14 @@
 //! code copies the damaged rectangles to the screen.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::rc::Rc;
 
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, WindowSize};
-use ratatui::buffer::{Buffer, Cell, CellWidth};
+use ratatui::buffer::{Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 use ratatui::style::Modifier;
 
@@ -61,16 +62,25 @@ pub fn draw_frame(terminal: &mut Terminal<Raster>, render: impl FnOnce(&mut Fram
     if orphans.borrow().is_empty() {
         return;
     }
-    // a wide glyph went away (scrolling Hangul names does that): a copy of
-    // the frame is small next to drawing it
-    let shown = frame.buffer.clone();
-    // repairing can clear more glyphs (a repaired wide cell): a few rounds
-    for _ in 0..4 {
-        let todo = std::mem::take(&mut *orphans.borrow_mut());
-        if todo.is_empty() {
-            break;
-        }
-        terminal.backend_mut().repair(&shown, &todo);
+    // a wide glyph went away (scrolling Hangul names does that). Repairing a
+    // cell can clear the next glyph, and so on along the row, never to the
+    // left: one pass over the whole row reaches the end of any such chain.
+    let rows: BTreeSet<u16> = orphans.borrow().iter().map(|&(_, y)| y).collect();
+    let area = frame.buffer.area;
+    let rows: Vec<(u16, Vec<Cell>)> = rows
+        .into_iter()
+        .filter(|&y| y < area.height)
+        .map(|y| {
+            (
+                y,
+                (0..area.width)
+                    .map(|x| frame.buffer[(x, y)].clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    for (y, cells) in &rows {
+        terminal.backend_mut().repair_row(*y, cells);
     }
     orphans.borrow_mut().clear();
 }
@@ -247,16 +257,14 @@ impl Raster {
         }
     }
 
-    /// Show what `shown` holds at the `cells`, where it differs from the picture.
-    fn repair(&mut self, shown: &Buffer, cells: &[(u16, u16)]) {
-        for &(x, y) in cells {
-            let i = usize::from(y) * usize::from(self.cols) + usize::from(x);
-            // under the right half of a wide glyph drawn since: ratatui counts
-            // that cell as hidden, whatever its buffer holds (a box border)
-            if x < shown.area.width && y < shown.area.height && self.parts[i] != Part::Tail {
-                let cell = shown[(x, y)].clone();
-                self.put(x, y, &cell);
-            }
+    /// Show `shown` in row `y`, where it differs from the picture.
+    fn repair_row(&mut self, y: u16, shown: &[Cell]) {
+        let mut x = 0;
+        while let Some(cell) = shown.get(usize::from(x)).filter(|_| x < self.cols) {
+            self.put(x, y, cell);
+            // what lies under the right half of a wide glyph is hidden to
+            // ratatui, whatever its buffer holds (a box border)
+            x += cell.cell_width().max(1);
         }
     }
 
@@ -1080,6 +1088,28 @@ mod tests {
                 f.render_widget(Paragraph::new(line.as_str()).style(style), area);
             }
         });
+    }
+
+    /// One missing cell can uncover the next, all along the row.
+    #[test]
+    fn a_long_chain_of_cleared_wide_glyphs_is_repaired_to_the_end() {
+        let style = Style::new().fg(FG).bg(BG);
+        let text = format!(" {}", "한".repeat(9));
+        let line = vec![(0, 0, text, style)];
+        let mut clean = term(10, 20, 20, 1);
+        draw(&mut clean, &line);
+        let mut t = term(10, 20, 20, 1);
+        draw(&mut t, &line);
+        // the picture is one cell off from what ratatui believes it sent
+        let mut cell = Cell::new("한");
+        cell.set_style(style);
+        for x in (0..20).step_by(2) {
+            t.backend_mut().put(x, 0, &cell);
+        }
+        *t.backend().orphans.borrow_mut() = vec![(0, 0)];
+        draw(&mut t, &line);
+        assert!(t.backend().pixels() == clean.backend().pixels());
+        assert!(t.backend().orphans.borrow().is_empty());
     }
 
     #[test]
