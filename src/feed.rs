@@ -25,6 +25,8 @@ use crate::vfs::Vfs;
 /// What a list says about itself; shared by the panel's location.
 #[derive(Debug)]
 pub struct ListSession {
+    /// Told apart from every other list ever shown (an address could be reused).
+    pub id: u64,
     /// The folder that was searched (the panel's `cwd` while it is shown).
     pub root: PathBuf,
     /// The search as typed: name pattern and text, for the title.
@@ -33,6 +35,20 @@ pub struct ListSession {
     pub capped: bool,
     /// The entry the cursor was on in the folder before, to go back to.
     pub back_focus: Option<OsString>,
+}
+
+static NEXT_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl ListSession {
+    pub fn new(root: PathBuf, query: String, capped: bool, back_focus: Option<OsString>) -> Self {
+        ListSession {
+            id: NEXT_LIST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            root,
+            query,
+            capped,
+            back_focus,
+        }
+    }
 }
 
 /// Re-reads the files of a list: each known path below `root` is looked at
@@ -242,7 +258,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
         | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
         | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel => None,
     }
 }
 
@@ -251,21 +267,38 @@ fn when_other(action: Action) -> Option<ListBlock> {
     use Action::*;
     match action {
         Copy | Move | CompareDirs => Some(ListBlock::NotAFolder),
-        CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
-        | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit | Mkdir | Rename
-        | Delete | TrashView | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode
-        | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles
-        | FileJump | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
-        | MultiRename | CompareFiles | QuickView | CycleColumns | CopyPath | DirToRight
-        | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
-        | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
-        | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll
-        | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
-        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2
-        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Confirm
-        | Cancel => None,
+        GoHome | CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent
+        | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
+        | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit | QuitNoCd | Undo
+        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
+        | History | Tree | FindFiles | FileJump | CommandPalette | FeedPanel | ShowFolder
+        | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt
+        | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | CycleColumns
+        | CopyPath | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
+        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
+        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse
+        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
+        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | Confirm | Cancel => None,
     }
+}
+
+/// The keys of `selected` whose path lies at or below one of `paths`
+/// (all below `cwd`).
+pub fn selected_inside(
+    selected: &std::collections::HashSet<OsString>,
+    cwd: &Path,
+    paths: &[PathBuf],
+) -> Vec<OsString> {
+    // each key looks up its own ancestors: depth lookups, not a pass over
+    // every path
+    let sent: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    selected
+        .iter()
+        .filter(|k| cwd.join(k).ancestors().any(|a| sent.contains(a)))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -312,6 +345,33 @@ mod tests {
     fn hits_are_not_read_yet_so_no_size_is_there_to_check_against() {
         let got = entries_from_hits(&[hit("a.txt", false)]);
         assert!(got[0].extra.no_size);
+    }
+
+    #[test]
+    fn every_list_gets_a_number_of_its_own() {
+        let a = ListSession::new(PathBuf::from("/r"), String::new(), false, None);
+        let b = ListSession::new(PathBuf::from("/r"), String::new(), false, None);
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn what_is_inside_a_sent_folder_is_found_among_5000_in_no_time() {
+        let cwd = p("/r");
+        let selected: std::collections::HashSet<OsString> = (0..5000)
+            .map(|i| Path::new(&format!("d{i}")).join("f.txt").into_os_string())
+            .collect();
+        let paths: Vec<PathBuf> = (0..5000)
+            .step_by(2)
+            .map(|i| cwd.join(format!("d{i}")))
+            .collect();
+        let t = std::time::Instant::now();
+        let got = selected_inside(&selected, &cwd, &paths);
+        assert_eq!(got.len(), 2500);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
@@ -370,12 +430,7 @@ mod tests {
 
     #[test]
     fn the_title_says_what_where_and_how_many() {
-        let s = ListSession {
-            root: PathBuf::from("/r"),
-            query: "*.rs \"needle\"".into(),
-            capped: false,
-            back_focus: None,
-        };
+        let s = ListSession::new(PathBuf::from("/r"), "*.rs \"needle\"".into(), false, None);
         let t = title(&s, 3, 60);
         assert!(
             t.contains("*.rs \"needle\"") && t.contains('3') && t.contains("/r"),
@@ -389,12 +444,12 @@ mod tests {
 
     #[test]
     fn a_narrow_title_keeps_what_was_searched_and_gives_up_the_folder_first() {
-        let s = ListSession {
-            root: PathBuf::from("/a/very/long/folder/that/was/searched"),
-            query: "*.rs".into(),
-            capped: true,
-            back_focus: None,
-        };
+        let s = ListSession::new(
+            PathBuf::from("/a/very/long/folder/that/was/searched"),
+            "*.rs".into(),
+            true,
+            None,
+        );
         let w = |t: &str| unicode_width::UnicodeWidthStr::width(t);
         for width in [60, 34, 26, 20, 12, 6] {
             let t = title(&s, 12, width);
@@ -506,6 +561,7 @@ mod tests {
             Action::Enter,
             Action::Parent,
             Action::ShowFolder,
+            Action::GoHome,
             Action::CompareFiles,
             Action::Sort,
             Action::Filter,

@@ -231,6 +231,9 @@ pub struct LoadRequest {
     /// (into or out of an archive); taken over once the load lands, so a
     /// failed load leaves the panel as it was.
     pub location: Option<Location>,
+    /// Started by the folder watcher, not by the user: nothing shows that
+    /// it is loading.
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +692,11 @@ impl Panel {
         true
     }
 
+    /// The filter text is being typed (the rows it hides stay selected).
+    pub(crate) fn is_editing_filter(&self) -> bool {
+        self.editing
+    }
+
     /// Whether the panel shows a list of found files, not a folder.
     pub fn is_list(&self) -> bool {
         self.location.is_list()
@@ -805,6 +813,7 @@ impl Panel {
             focus,
             kind,
             location,
+            quiet: false,
         };
         self.loading = Some(req.clone());
         req
@@ -859,6 +868,20 @@ impl Panel {
         let dir = self.cwd.clone();
         self.reload_after_load = false;
         self.begin_change_dir(id, dir, focus, LoadKind::Reload)
+    }
+
+    /// A reload the folder watcher asks for: like [`Panel::begin_reload`],
+    /// but it shows no "loading" and leaves the preview alone.
+    pub fn begin_auto_reload(&mut self, id: u64) -> LoadRequest {
+        let mut req = self.begin_reload(id, None);
+        req.quiet = true;
+        self.loading = Some(req.clone());
+        req
+    }
+
+    /// A load the user should see (the title and status say "Loading…").
+    pub fn loading_visible(&self) -> bool {
+        self.loading.as_ref().is_some_and(|r| !r.quiet)
     }
 
     pub fn begin_toggle_hidden(&mut self, id: u64) -> LoadRequest {
@@ -1994,6 +2017,7 @@ mod tests {
             focus: None,
             kind: LoadKind::Enter,
             location: None,
+            quiet: false,
         };
         let old = p.cwd.clone();
         assert!(!p.finish_load(load_of(&req, false)));
@@ -2819,12 +2843,12 @@ mod tests {
                 hit(&Path::new("y").join("a.txt")),
                 hit(Path::new("top.txt")),
             ];
-            let session = Arc::new(ListSession {
-                root: p.cwd.clone(),
-                query: "*.txt".into(),
-                capped: false,
-                back_focus: Some("top.txt".into()),
-            });
+            let session = Arc::new(ListSession::new(
+                p.cwd.clone(),
+                "*.txt".into(),
+                false,
+                Some("top.txt".into()),
+            ));
             p.feed_list(session, entries_from_hits(&hits));
             (t, p)
         }

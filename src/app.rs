@@ -466,6 +466,9 @@ struct RunJob {
     mode: RunMode,
     panel: usize,
     name: OsString,
+    /// The row to put the cursor on afterwards: the name in a folder, the
+    /// path below the searched folder in a list.
+    key: OsString,
     /// What the user configured, for error messages.
     label: String,
     /// Downloaded copy of a remote file; removed when the run is over.
@@ -1457,6 +1460,9 @@ pub struct App {
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
     drawn_minute: Option<i64>,
+    /// Watches the local folders the panels show (`auto_refresh`). Off until
+    /// [`App::enable_auto_refresh`]; tests inject a fake.
+    pub watch: crate::watch::WatchState,
 }
 
 /// A prompt answered after its panels moved (a connect or a load landed).
@@ -1477,7 +1483,7 @@ pub struct FilterInput {
 /// The identity of the list of found files a panel shows, if it shows one.
 fn list_id(p: &Panel) -> Option<usize> {
     match &p.location {
-        Location::List(s) => Some(Arc::as_ptr(s) as usize),
+        Location::List(s) => Some(s.id as usize),
         _ => None,
     }
 }
@@ -1491,21 +1497,24 @@ fn restore_selection(panel: &mut Panel, sel: tasks::SelectionBack, done: &[PathB
     }
     let finished: std::collections::HashSet<&OsStr> =
         done.iter().filter_map(|p| p.file_name()).collect();
-    let present: std::collections::HashSet<OsString> = panel
-        .entries
-        .iter()
-        .chain(panel.all.iter())
-        .map(|e| e.os_name.clone())
-        .collect();
+    // the rows shown, as `prune_selection` has it: a filter's hidden ones
+    // are not selected behind its back
+    let shown = if panel.is_editing_filter() {
+        &panel.all
+    } else {
+        &panel.entries
+    };
+    let present: std::collections::HashSet<&OsStr> =
+        shown.iter().map(|e| e.os_name.as_os_str()).collect();
+    let done_set: std::collections::HashSet<&Path> = done.iter().map(PathBuf::as_path).collect();
     for n in sel.names {
         // a list's names are paths: done when it or a folder above it is
         let is_done = if sel.list.is_some() {
-            let full = sel.cwd.join(&n);
-            done.iter().any(|d| full.starts_with(d))
+            sel.cwd.join(&n).ancestors().any(|a| done_set.contains(a))
         } else {
             finished.contains(n.as_os_str())
         };
-        if !is_done && present.contains(&n) {
+        if !is_done && present.contains(n.as_os_str()) {
             panel.selected.insert(n);
         }
     }
@@ -1723,7 +1732,14 @@ impl App {
             place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
+            watch: crate::watch::WatchState::off(),
         }
+    }
+
+    /// Use the OS file watcher for `auto_refresh` (the real program; `new`
+    /// leaves it off so tests never start one).
+    pub fn enable_auto_refresh(&mut self) {
+        self.watch = crate::watch::WatchState::real();
     }
 
     /// Load the config from `config_dir` (synchronous file IO, deliberately:
@@ -3367,12 +3383,12 @@ impl App {
             None => view.pattern.clone(),
         };
         let capped = !matches!(view.state, State::Done(s) if !s.capped);
-        let session = Arc::new(crate::feed::ListSession {
-            root: view.root.clone(),
+        let session = Arc::new(crate::feed::ListSession::new(
+            view.root.clone(),
             query,
             capped,
             back_focus,
-        });
+        ));
         let entries = crate::feed::entries_from_hits(&view.hits);
         self.search = None;
         self.invalidate_probe();
@@ -4977,6 +4993,24 @@ impl App {
         }
     }
 
+    /// `~`: the active panel goes to the home folder, like `:cd ~`. On a
+    /// server that is the server's own home; an archive is left for the
+    /// local one.
+    fn go_home(&mut self) {
+        self.status = None;
+        let cwd = self.active_panel().cwd.clone();
+        if let Some(session) = self.active_panel().location.session().cloned() {
+            self.run_remote_command_line(session, cwd, "cd ~");
+        } else if self.active_panel().location.is_archive()
+            && let Some(home) = self.home_dir.clone()
+        {
+            self.go_local_dir(self.active, home);
+        } else if self.home_dir.as_deref() != Some(cwd.as_path()) {
+            // (already there: the selection and the cursor stay)
+            self.change_dir_to(&cwd, &CdTarget::Home);
+        }
+    }
+
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
         let prev = self.prev_dirs[self.active].as_deref();
         match cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev) {
@@ -5451,6 +5485,7 @@ impl App {
                 }
             }
             Action::JobList => self.open_job_list(),
+            Action::GoHome => self.go_home(),
             Action::Properties => {
                 if self.props.open_entry(&self.panels[self.active]) {
                     self.invalidate_probe();
@@ -6643,6 +6678,10 @@ impl App {
             cwd,
             mode,
             panel: self.active,
+            key: self
+                .active_panel()
+                .key_of(path)
+                .unwrap_or_else(|| name.clone()),
             name,
             label,
             temp: None,
@@ -6744,7 +6783,7 @@ impl App {
             // a list holds files of many folders: the program may have
             // changed any of them
             if self.panels[i].cwd == job.cwd || self.panels[i].is_list() {
-                let focus = (i == job.panel).then(|| job.name.clone());
+                let focus = (i == job.panel).then(|| job.key.clone());
                 self.reload_after_op(i, focus);
             }
         }
@@ -6799,7 +6838,7 @@ impl App {
 
     fn open_transfer(&mut self, kind: JobKind) {
         let names = self.selected_or_current();
-        if names.is_empty() {
+        if names.is_empty() || self.refuse_unread(&names) {
             return;
         }
         if self.active_panel().location.is_archive() && self.other_panel().location.is_remote() {
@@ -6992,10 +7031,28 @@ impl App {
             .collect()
     }
 
-    /// An entry of a list that was made from a search hit and not read yet:
-    /// its kind, size and time are a guess, nothing to check a job against.
-    fn unread(&self, e: &crate::panel::Entry) -> bool {
-        self.active_panel().is_list() && e.extra.no_size
+    /// Whether a list's rows among `names` are not read yet: then there is
+    /// no kind, size or time to check a job against when it starts, so the
+    /// job is not made now; says so.
+    fn refuse_unread(&mut self, names: &[OsString]) -> bool {
+        let panel = self.active_panel();
+        let wanted: std::collections::HashSet<&OsStr> =
+            names.iter().map(OsString::as_os_str).collect();
+        let unread = panel.is_list()
+            && panel
+                .entries
+                .iter()
+                .any(|e| e.extra.no_size && wanted.contains(e.os_name.as_os_str()));
+        if unread {
+            self.status = Some(
+                crate::i18n::t(
+                    "목록을 읽는 중, 잠시 뒤 다시",
+                    "Still reading the list, try again in a moment",
+                )
+                .into(),
+            );
+        }
+        unread
     }
 
     /// What each of `sources` (paths in the active panel's folder) looked
@@ -7004,7 +7061,6 @@ impl App {
     fn expected_stamps(&self, sources: &[PathBuf]) -> Vec<(PathBuf, tasks::Stamp)> {
         self.listed(sources)
             .into_iter()
-            .filter(|(_, e)| !self.unread(e))
             .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
@@ -7028,7 +7084,6 @@ impl App {
     fn expected_kinds(&self, sources: &[PathBuf]) -> Vec<(PathBuf, SrcKind)> {
         self.listed(sources)
             .into_iter()
-            .filter(|(_, e)| !self.unread(e))
             .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
@@ -7217,12 +7272,7 @@ impl App {
         if list {
             // what lies inside a folder that is sent goes with it: out of the
             // selection too, and back with the rest if the job fails
-            let inside: Vec<OsString> = p
-                .selected
-                .iter()
-                .filter(|k| paths.iter().any(|q| at.1.join(k).starts_with(q)))
-                .cloned()
-                .collect();
+            let inside = crate::feed::selected_inside(&p.selected, &at.1, paths);
             for k in inside {
                 p.selected.remove(&k);
                 names.push(k);
@@ -7573,6 +7623,22 @@ impl App {
         self.dispatch(idx, req);
     }
 
+    /// What identifies the entry under panel `idx`'s cursor for a preview.
+    fn cursor_sig(
+        &self,
+        idx: usize,
+    ) -> Option<(OsString, EntryKind, u64, Option<std::time::SystemTime>)> {
+        let e = self.panels[idx].current()?;
+        Some((e.os_name.clone(), e.kind.clone(), e.size, e.modified))
+    }
+
+    /// Reload panel `idx` because its folder changed on disk.
+    fn reload_panel_quiet(&mut self, idx: usize) {
+        let id = self.next_id();
+        let req = self.panels[idx].begin_auto_reload(id);
+        self.dispatch(idx, req);
+    }
+
     /// Apply finished directory loads; returns true when anything changed.
     fn drain_loads(&mut self) -> bool {
         let mut changed = false;
@@ -7586,6 +7652,9 @@ impl App {
                 continue; // superseded
             };
             let kind = self.panels[idx].loading.as_ref().map(|r| r.kind);
+            let quiet = self.panels[idx].loading.as_ref().is_some_and(|r| r.quiet);
+            let cursor_before = self.cursor_sig(idx);
+            let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
@@ -7595,7 +7664,23 @@ impl App {
                 if self.panels[idx].real_cwd() != before_real {
                     self.prev_dirs[idx] = Some(before_real);
                 }
-                self.preview_refresh();
+                if !quiet {
+                    self.preview_refresh();
+                } else {
+                    // a folder watcher's reload: the preview only moves when
+                    // the file under the cursor is not the one it showed
+                    if idx == self.active && cursor_before != self.cursor_sig(idx) {
+                        self.preview_refresh();
+                    }
+                    let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
+                    // not while hdir's own job runs: those files are its work
+                    if lost > 0 && !self.busy() {
+                        self.status = Some(crate::tr!(
+                            "선택한 항목 {lost}개가 사라짐",
+                            "{lost} selected item(s) disappeared"
+                        ));
+                    }
+                }
                 if idx == self.active
                     && kind != Some(LoadKind::Reload)
                     && let Some(err) = self.panels[idx].error.clone()
@@ -7653,7 +7738,8 @@ impl App {
             | self.tick_jump()
             | self.tick_compare()
             | self.tick_dircmp()
-            | self.props.tick();
+            | self.props.tick()
+            | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         // a question held back by a prompt is asked once the prompt is over;
         // a freed slot (or a dropped connection) is seen to at once
@@ -7675,6 +7761,47 @@ impl App {
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         self.tick_job() || loaded || task || preview || spawned || minute || asked || pumped
+    }
+
+    /// The local folder panel `idx` shows, when it should be watched: not a
+    /// remote or archive location, not the trash view.
+    fn watch_target(&self, idx: usize) -> Option<PathBuf> {
+        let p = &self.panels[idx];
+        (matches!(p.location, Location::Local) && self.trash_views[idx].is_none())
+            .then(|| p.cwd.clone())
+    }
+
+    /// Something is open that a reload under it would confuse: a question
+    /// about files, a form over names, text being typed, a full-screen page.
+    fn watch_deferred(&self) -> bool {
+        // A job's question nobody has opened does not count: it can wait
+        // for hours while the user works in the panels.
+        !self.calm() || self.viewer_load.is_some()
+    }
+
+    /// Keep the folder watches in line with the panels and reload the
+    /// panels whose folders changed on disk (debounced, see [`crate::watch`]).
+    fn tick_watch(&mut self) -> bool {
+        let on = self.settings.config.auto_refresh.unwrap_or(true);
+        let wanted = [self.watch_target(0), self.watch_target(1)];
+        self.watch.sync(on, &wanted);
+        let mut changed = false;
+        if let Some(msg) = self.watch.pump().pop() {
+            self.status = Some(msg);
+            changed = true;
+        }
+        if on && !self.watch_deferred() {
+            let ready = [
+                self.panels[0].loading.is_none(),
+                self.panels[1].loading.is_none(),
+            ];
+            let gap = self.busy().then_some(crate::watch::BUSY_GAP);
+            for idx in self.watch.take_due(ready, gap) {
+                self.reload_panel_quiet(idx);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Show the newest finished background-spawn result.
@@ -8444,7 +8571,7 @@ impl App {
 
     fn open_trash(&mut self) {
         let names = self.selected_or_current();
-        if names.is_empty() {
+        if names.is_empty() || self.refuse_unread(&names) {
             return;
         }
         let cwd = self.active_panel().cwd.clone();
@@ -9197,7 +9324,7 @@ impl App {
         );
         let in_trash = self.trash_views[self.active].is_some();
         // Quick View says so; Dev keeps what it had instead of flickering.
-        let loading = quick && self.active_panel().loading.is_some();
+        let loading = quick && self.active_panel().loading_visible();
         let preview_view = self.preview_enabled().then(|| {
             // Nothing to name while the answer is a note or "loading".
             let now = in_trash || loading;
@@ -21009,6 +21136,71 @@ mod tests {
         }
 
         #[test]
+        fn tilde_goes_to_the_home_folder_and_cd_dash_comes_back() {
+            for preset in ["mdir", "vim"] {
+                let (_t, mut app, _f) = env();
+                app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
+                let root = app.panels[0].cwd.clone();
+                press(&mut app, KeyCode::Char('~'));
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+                assert_eq!(app.panels[1].cwd, root, "{preset}: only this panel");
+                submit(&mut app, "cd -");
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root, "{preset}");
+                // Windows reports the Shift that typed it
+                press_mods(&mut app, KeyCode::Char('~'), KeyModifiers::SHIFT);
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+            }
+        }
+
+        #[test]
+        fn tilde_at_home_keeps_the_selection_and_the_cursor() {
+            let (_t, mut app, _f) = env();
+            let home = app.home_dir.clone().unwrap();
+            fs::write(home.join("a.txt"), "a").unwrap();
+            fs::write(home.join("b.txt"), "b").unwrap();
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char(' '));
+            let (cursor, selected) = (app.panels[0].cursor, app.panels[0].selected.clone());
+            assert_eq!(selected.len(), 1);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, home);
+            assert_eq!(app.panels[0].cursor, cursor);
+            assert_eq!(app.panels[0].selected, selected);
+        }
+
+        #[test]
+        fn tilde_without_a_known_home_says_so_and_stays() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.home_dir = None;
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.status.as_deref(), Some("홈 디렉터리를 알 수 없음"));
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
+        fn tilde_is_a_letter_on_the_command_line_and_in_the_filter() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char(':'));
+            press(&mut app, KeyCode::Char('~'));
+            assert!(app.cmdline.is_some());
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.filter_input.as_ref().unwrap().value, "~");
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
         fn cd_quoted_korean_name_with_space() {
             let (_t, mut app, _f) = env();
             let root = app.panels[0].cwd.clone();
@@ -22904,11 +23096,31 @@ mod tests {
         }
 
         #[test]
-        fn remote_cd_variants_build_the_right_targets() {
+        fn tilde_on_a_remote_panel_goes_to_the_servers_home() {
             let (_t, mut app, f) = env();
             script(&f, |a| {
                 crate::testutil::remote_cmd(a)
-                    .filter(|c| c.contains("&& cd -- "))
+                    .filter(|c| c.starts_with("cd -- \"$HOME\""))
+                    .map(|_| out(0, "/srv/data/sub\0"))
+            });
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            wait_idle(&mut app);
+            wait_remote(&mut app);
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert!(
+                all_cmds(&f).contains(&"cd -- \"$HOME\" && printf '%s\\0' \"$PWD\"".to_string())
+            );
+        }
+
+        #[test]
+        fn remote_cd_variants_build_the_right_targets() {
+            let (_t, mut app, f) = env();
+            let is_cd = |c: &str| c.contains("&& cd -- ") || c.starts_with("cd -- \"$HOME\"");
+            script(&f, move |a| {
+                crate::testutil::remote_cmd(a)
+                    .filter(|c| is_cd(c))
                     .map(|_| out(0, "/srv/data\0"))
             });
             connect_prod(&mut app);
@@ -22917,18 +23129,15 @@ mod tests {
                 wait_idle(&mut app);
                 wait_remote(&mut app);
             }
-            let cds: Vec<String> = all_cmds(&f)
-                .into_iter()
-                .filter(|c| c.contains("&& cd -- "))
-                .collect();
+            let cds: Vec<String> = all_cmds(&f).into_iter().filter(|c| is_cd(c)).collect();
             let tail = " && printf '%s\\0' \"$PWD\"";
             let pre = "cd -- '/srv/data' && cd -- ";
             assert_eq!(
                 cds,
                 vec![
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"'/ab'{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"'/ab'{tail}"),
                     format!("{pre}'/x y'{tail}"),
                     format!("{pre}'..'{tail}"),
                 ]
@@ -24195,6 +24404,18 @@ mod tests {
         }
 
         #[test]
+        fn tilde_leaves_the_archive_for_the_home_folder() {
+            let (_t, mut app) = env();
+            let home = app.panels[1].cwd.clone();
+            app.home_dir = Some(home.clone());
+            open_zip(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert!(!app.panels[0].location.is_archive());
+            assert_eq!(app.panels[0].cwd, home);
+        }
+
+        #[test]
         fn enter_opens_the_archive_and_the_title_shows_the_inner_path() {
             let (_t, mut app) = env();
             let src = app.panels[0].cwd.clone();
@@ -24901,6 +25122,862 @@ mod tests {
             settle_preview(&mut app);
             let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
             assert!(rows.contains("quote"), "{rows}");
+        }
+    }
+
+    // ---- HDIR-181: automatic refresh ----
+
+    mod auto_refresh {
+        use super::*;
+        use crate::watch::{FailKind, WatchMsg, WatchState, fake::FakeWatcher};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct Clock(Mutex<Instant>);
+
+        struct Env {
+            _tmp: TempDir,
+            app: App,
+            fake: FakeWatcher,
+            clock: Arc<Clock>,
+            left: PathBuf,
+            right: PathBuf,
+        }
+
+        /// Left: a.txt b.txt c.txt; right: x.txt. A fake watcher and clock.
+        fn env() -> Env {
+            let tmp = tempfile::tempdir().unwrap();
+            let left = tmp.path().join("left dir '한글'");
+            let right = tmp.path().join("right");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(left.join(n), "x").unwrap();
+            }
+            fs::write(right.join("x.txt"), "x").unwrap();
+            let mut app = App::new(left, right);
+            let left = app.panels[0].cwd.clone();
+            let right = app.panels[1].cwd.clone();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            Env {
+                _tmp: tmp,
+                app,
+                fake,
+                clock,
+                left,
+                right,
+            }
+        }
+
+        impl Env {
+            fn advance(&mut self, ms: u64) {
+                *self.clock.0.lock().unwrap() += Duration::from_millis(ms);
+            }
+            /// Tick, then wait for loads to land (ticking at the same time).
+            fn settle(&mut self) {
+                self.app.tick();
+                settle(&mut self.app);
+                self.app.tick();
+            }
+            /// An outside change in the left folder, then `ms` of quiet.
+            fn change_left(&mut self, ms: u64) {
+                self.app.tick();
+                self.fake.changed_in(&self.left);
+                self.app.tick();
+                self.advance(ms);
+            }
+            fn loads(&self) -> u64 {
+                self.app.next_load_id
+            }
+        }
+
+        #[test]
+        fn watch_app_registers_both_local_panels() {
+            let mut e = env();
+            e.app.tick();
+            let mut paths: Vec<_> = e.fake.active().into_iter().map(|(_, p)| p).collect();
+            paths.sort();
+            let mut want = vec![e.left.clone(), e.right.clone()];
+            want.sort();
+            assert_eq!(paths, want);
+        }
+
+        #[test]
+        fn watch_app_same_folder_in_both_panels_is_one_watch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = App::new(tmp.path().to_path_buf(), tmp.path().to_path_buf());
+            let fake = FakeWatcher::default();
+            app.watch = WatchState::with_watcher(Box::new(fake.clone()), Arc::new(Instant::now));
+            app.tick();
+            assert_eq!(fake.active().len(), 1);
+        }
+
+        #[test]
+        fn watch_app_a_folder_change_moves_the_watch() {
+            let mut e = env();
+            let sub = e.left.join("sub");
+            fs::create_dir(&sub).unwrap();
+            e.app.reload_panel(0, None);
+            e.settle();
+            e.fake.clear_calls();
+            cursor_to(&mut e.app, "sub");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert_eq!(e.app.panels[0].cwd, sub);
+            assert!(e.fake.active().iter().any(|(_, p)| *p == sub));
+            assert!(!e.fake.active().iter().any(|(_, p)| *p == e.left));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_remote_archive_and_trash_panels_are_not_watched() {
+            let mut e = env();
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            e.app.panels[0].location = Location::Remote(sess);
+            e.app.panels[0].cwd = PathBuf::from("/srv");
+            e.app.trash_views[1] = Some(TrashView::new(e.right.clone()));
+            e.app.tick();
+            assert!(e.fake.active().is_empty(), "{:?}", e.fake.active());
+        }
+
+        #[test]
+        fn watch_app_inside_an_archive_is_not_watched() {
+            let mut e = env();
+            archive_app::make_zip(&e.left.join("a.zip"));
+            e.app.reload_panel(0, None);
+            e.settle();
+            cursor_to(&mut e.app, "a.zip");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert!(e.app.panels[0].location.is_archive());
+            assert!(!e.fake.active().iter().any(|(_, p)| p.starts_with(&e.left)));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_auto_refresh_false_registers_nothing() {
+            let cfg = config_with("auto_refresh = false\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+            assert!(e.fake.calls().is_empty());
+        }
+
+        #[test]
+        fn watch_app_turning_it_off_in_the_config_drops_the_watches() {
+            let cfg = config_with("auto_refresh = true\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert_eq!(e.fake.active().len(), 2);
+            fs::write(cfg.path().join("config.toml"), "auto_refresh = false\n").unwrap();
+            e.app.reload_config();
+            let start = Instant::now();
+            while e.app.task.is_some() {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+        }
+
+        #[test]
+        fn watch_app_an_event_reloads_the_panel_once_after_the_quiet_time() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.change_left(100);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "too early");
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.advance(150);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            e.advance(5000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "no more reloads");
+        }
+
+        #[test]
+        fn watch_app_idle_means_no_reloads_at_all() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            for _ in 0..20 {
+                e.advance(1000);
+                e.app.tick();
+            }
+            assert_eq!(e.loads(), before);
+        }
+
+        #[test]
+        fn watch_app_cursor_selection_and_filter_survive_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            cursor_to(&mut e.app, "b.txt");
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("c.txt".into());
+            e.app.panels[0].scroll = 1;
+            // a file appears before the cursor
+            fs::write(e.left.join("0first.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(
+                e.app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "0first.txt")
+            );
+            assert_eq!(name_at(&e.app, 0), "b.txt");
+            assert!(e.app.panels[0].scroll <= e.app.panels[0].cursor);
+            let mut sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            sel.sort();
+            assert_eq!(sel, vec![OsString::from("a.txt"), OsString::from("c.txt")]);
+        }
+
+        #[test]
+        fn watch_app_the_quick_filter_survives_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].set_filter("txt");
+            fs::write(e.left.join("n.txt"), "n").unwrap();
+            fs::write(e.left.join("n.dat"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            let names: Vec<_> = e.app.panels[0]
+                .entries
+                .iter()
+                .map(|x| x.name.clone())
+                .collect();
+            assert!(names.contains(&"n.txt".to_string()), "{names:?}");
+            assert!(!names.contains(&"n.dat".to_string()), "{names:?}");
+            assert_eq!(e.app.panels[0].filter(), Some("txt"));
+        }
+
+        #[test]
+        fn watch_app_a_load_in_progress_is_not_overlapped_and_one_follows() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None); // in flight, held back
+            let before = e.loads();
+            e.change_left(250);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some());
+            assert_eq!(e.loads(), before, "no second load while one runs");
+            drop(held);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "one follows");
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_a_burst_of_events_is_capped() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            // 10 s of events every 20 ms
+            for _ in 0..500 {
+                e.fake.changed_in(&e.left);
+                e.app.tick();
+                e.advance(20);
+                if e.app.panels[0].loading.is_some() {
+                    settle(&mut e.app);
+                }
+            }
+            settle(&mut e.app);
+            let n = e.loads() - before;
+            assert!(n >= 1, "never reloaded");
+            assert!(n <= 10, "{n} reloads in 10 s");
+        }
+
+        /// A copy of a.txt held at its overwrite question, with a fake
+        /// watcher and clock: (app, watcher, clock, the left folder).
+        fn held_job() -> (TempDir, App, FakeWatcher, Arc<Clock>, PathBuf) {
+            let (t, mut app) = fixture_job();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            app.tick();
+            start_conflict(&mut app, &t);
+            app.dialog = None;
+            assert!(app.job.is_some());
+            let src = app.panels[0].cwd.clone();
+            (t, app, fake, clock, src)
+        }
+
+        /// One change in `src`, then enough time for a reload even while busy.
+        fn change_and_wait(app: &mut App, fake: &FakeWatcher, clock: &Clock, src: &Path) {
+            fake.changed_in(src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(2500);
+            app.tick();
+        }
+
+        fn finish_held(app: &mut App) {
+            app.job_list = None;
+            app.dialog = None;
+            if let Some(j) = app.job.as_ref() {
+                j.handle.answer(ConflictAnswer::Skip);
+            }
+            wait_idle(app);
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_job_list_is_open() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            assert!(app.job_list.is_some());
+            let before = app.next_load_id;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert_eq!(app.next_load_id, before, "reloaded under the job list");
+            app.job_list = None;
+            app.tick();
+            assert_eq!(app.next_load_id, before + 1, "caught up once closed");
+            finish_held(&mut app);
+        }
+
+        /// A queued job takes the selection with it and gives it back when
+        /// it is cancelled: an auto reload in between must not lose it.
+        #[test]
+        fn watch_app_an_auto_reload_between_queueing_and_giving_back_keeps_the_selection() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            cursor_to(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "the job has it now");
+            // something outside hdir changes the folder while the job waits
+            fs::write(src.join("outside.txt"), "x").unwrap();
+            let before = app.next_load_id;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert_eq!(app.next_load_id, before + 1, "the auto reload ran");
+            settle(&mut app);
+            assert!(
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "outside.txt")
+            );
+            // cancel the waiting job from the list: its selection comes back
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            // and a later auto reload keeps it, without a "disappeared" notice
+            app.status = None;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            settle(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            finish_held(&mut app);
+            // the job is over: nothing keeps the notice back any more
+            assert!(!app.busy());
+            settle(&mut app);
+            app.status = None;
+            *clock.0.lock().unwrap() += Duration::from_millis(3000);
+            change_and_wait(&mut app, &fake, &clock, &src);
+            settle(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            assert_eq!(app.status, None);
+        }
+
+        /// The selection comes back while an auto reload is still reading:
+        /// the result that lands afterwards must not drop it.
+        #[test]
+        fn watch_app_a_selection_given_back_during_an_auto_reload_survives_it() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            cursor_to(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "the job has it now");
+            let gate = gate_loader(&mut app);
+            let held = gate.lock().unwrap();
+            fs::write(src.join("outside.txt"), "x").unwrap();
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert!(app.panels[0].loading.is_some(), "the reload is running");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            drop(held);
+            settle(&mut app);
+            assert!(
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "outside.txt")
+            );
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            finish_held(&mut app);
+        }
+        #[test]
+        fn watch_app_a_running_job_stretches_the_gap() {
+            let (_t, mut app) = fixture_job();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            app.tick();
+            let src = app.panels[0].cwd.clone();
+            // the first event reloads the panel after the quiet time
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(250);
+            app.tick();
+            settle(&mut app);
+            let after_first = app.next_load_id;
+            // a background task keeps the app busy until it is released
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(700);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first, "busy: wait longer");
+            *clock.0.lock().unwrap() += Duration::from_millis(1500);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first + 1);
+            drop(release); // the worker ends
+            app.task = None;
+        }
+
+        #[test]
+        fn watch_app_a_failure_is_shown_once() {
+            let mut e = env();
+            e.app.tick();
+            e.fake.fail_in(&e.left, FailKind::Limit);
+            e.app.tick();
+            let first = e.app.status.clone().expect("a message");
+            assert!(first.contains("inotify"), "{first}");
+            e.app.status = None;
+            e.fake.fail_in(&e.right, FailKind::Limit);
+            e.app.tick();
+            assert_eq!(e.app.status, None, "same kind: not repeated");
+        }
+
+        #[test]
+        fn watch_app_unknown_watch_ids_are_ignored() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.fake.push(WatchMsg::Changed(9999));
+            e.app.tick();
+            e.advance(2000);
+            e.app.tick();
+            assert_eq!(e.loads(), before);
+        }
+
+        // ---- an automatic reload is quiet
+
+        fn shows_loading(app: &mut App) -> bool {
+            let rows = draw_app(app, 100, 20).join("\n");
+            rows.contains("읽는 중") || rows.contains("Loading")
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_shows_no_loading_text() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "auto reload must be quiet");
+            drop(held);
+            e.settle();
+            // the user's own reload still shows it
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None);
+            assert!(shows_loading(&mut e.app));
+            drop(held);
+            e.settle();
+        }
+
+        fn dev_env() -> Env {
+            let mut e = env();
+            e.app.set_mode(Mode::Dev);
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            settle_preview(&mut e.app);
+            e
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_keeps_the_preview_when_the_cursor_file_is_unchanged() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            settle_preview(&mut e.app);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            assert_eq!(e.app.preview.latest_id, id, "preview was asked again");
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_refreshes_the_preview_when_the_cursor_file_changed() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("a.txt"), "now it is longer").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(e.app.preview.latest_id > id);
+        }
+
+        #[test]
+        fn watch_app_the_other_panels_auto_reload_leaves_the_preview_alone() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.right.join("y.txt"), "y").unwrap();
+            e.app.tick();
+            e.fake.changed_in(&e.right);
+            e.app.tick();
+            e.advance(250);
+            e.settle();
+            assert!(e.app.panels[1].entries.iter().any(|x| x.name == "y.txt"));
+            assert_eq!(e.app.preview.latest_id, id);
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_an_auto_reload_is_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("b.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.change_left(250);
+            e.settle();
+            let st = e.app.status.clone().expect("a message");
+            assert!(
+                st.contains("1") && (st.contains("사라짐") || st.contains("disappeared")),
+                "{st}"
+            );
+            let sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            assert_eq!(sel, vec![OsString::from("b.txt")]);
+            // nothing lost, nothing said
+            e.app.status = None;
+            e.advance(3000);
+            e.change_left(250);
+            e.settle();
+            assert_eq!(e.app.status, None);
+        }
+
+        /// While hdir's own job or task runs, files leaving the selection
+        /// are its own work (a delete, a move), not news.
+        #[test]
+        fn watch_app_a_selection_lost_while_hdir_itself_works_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            e.app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            e.app.status = None;
+            e.change_left(2000);
+            let start = Instant::now();
+            while e.app.panels[0].entries.iter().any(|x| x.name == "a.txt") {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no reload");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
+            release.send(()).unwrap();
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_keeps_quick_view_quiet() {
+            let mut e = env();
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            e.app.toggle_quick_view();
+            settle_preview(&mut e.app);
+            assert!(e.app.quick_view);
+            assert!(!shows_loading(&mut e.app), "settled");
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "quick view must stay as it was");
+            drop(held);
+            e.settle();
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_the_users_reload_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.app.reload_panel(0, None);
+            settle(&mut e.app);
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
+        }
+
+        // ---- deferral while the user is in the middle of something
+
+        /// An event arrives and quiet passes while `open` holds; nothing
+        /// reloads until `close`, then exactly one.
+        fn defers(open: impl Fn(&mut App), close: impl Fn(&mut App)) {
+            let mut e = env();
+            e.app.tick();
+            open(&mut e.app);
+            let before = e.loads();
+            fs::write(e.left.join("late.txt"), "n").unwrap();
+            e.change_left(300);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "reloaded under an open window");
+            close(&mut e.app);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_dialog_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].cursor = 1;
+                    press(app, KeyCode::F(8));
+                    assert!(app.dialog.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.dialog.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_multi_rename_form_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].selected.insert("a.txt".into());
+                    app.panels[0].selected.insert("b.txt".into());
+                    press_mods(app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+                    assert!(app.rename.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.rename.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_quick_filter_is_typed() {
+            defers(
+                |app| {
+                    app.filter_input = Some(FilterInput::default());
+                },
+                |app| {
+                    app.filter_input = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_command_line_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::Char(':'));
+                    assert!(app.cmdline.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.cmdline.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_menu_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(9));
+                    assert!(app.menu.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.menu.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    press(app, KeyCode::F(3));
+                    assert!(app.viewer.is_some() || app.viewer_load.is_some());
+                },
+                |app| {
+                    app.viewer = None;
+                    app.viewer_load = None;
+                },
+            );
+        }
+
+        /// A job's question that nobody has opened can wait for hours while
+        /// the user works in the panels: the panels still follow the disk.
+        #[test]
+        fn watch_app_does_not_wait_for_a_question_nobody_opened() {
+            for large in [false, true] {
+                let mut e = env();
+                e.app.tick();
+                if large {
+                    e.app.pending_large = Some(5 << 30);
+                } else {
+                    e.app.pending_conflict = Some(PathBuf::from("x"));
+                }
+                let before = e.loads();
+                fs::write(e.left.join("late.txt"), "n").unwrap();
+                e.change_left(300);
+                e.settle();
+                assert_eq!(e.loads(), before + 1, "large={large}");
+                assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            }
+        }
+
+        /// The properties popup names one entry: the list under it stays put.
+        #[test]
+        fn watch_app_waits_while_the_properties_popup_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    press_mods(app, KeyCode::Char('i'), KeyModifiers::ALT);
+                    assert!(app.props.open.is_some());
+                },
+                |app| app.props.close(),
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_tree_is_open() {
+            defers(
+                |app| {
+                    app.open_tree();
+                    assert!(app.tree.is_some());
+                },
+                |app| app.tree = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_search_results_are_open() {
+            defers(
+                |app| {
+                    press_mods(app, KeyCode::F(7), KeyModifiers::ALT);
+                    press(app, KeyCode::Enter);
+                    press(app, KeyCode::Enter);
+                    assert!(app.search.is_some(), "{:?}", app.dialog.is_some());
+                },
+                |app| app.search = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_file_compare_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    app.active = 1;
+                    cursor_to(app, "x.txt");
+                    app.active = 0;
+                    app.open_compare();
+                    assert!(app.compare.is_some());
+                },
+                |app| app.compare = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_folder_compare_is_open() {
+            defers(
+                |app| {
+                    app.open_dircmp();
+                    assert!(app.dircmp.is_some());
+                },
+                |app| app.dircmp = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_still_loading() {
+            let held = Arc::new(Mutex::new(None));
+            let held2 = Arc::clone(&held);
+            defers(
+                {
+                    let held = Arc::clone(&held);
+                    move |app: &mut App| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *held.lock().unwrap() = Some(tx); // the load stays "running"
+                        app.viewer_load = Some(ViewerLoad { rx });
+                    }
+                },
+                |app| {
+                    app.viewer_load = None;
+                    *held2.lock().unwrap() = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_full_screen_page_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(1));
+                    assert!(app.screen.is_some());
+                },
+                |app| {
+                    app.screen = None;
+                },
+            );
         }
     }
 
@@ -28629,22 +29706,110 @@ mod tests {
         }
 
         #[test]
-        fn a_delete_right_after_feeding_has_no_placeholder_stamp_to_fail_on() {
+        fn copy_move_and_delete_wait_for_the_first_read_of_the_rows() {
             let mut f = fx();
             find(&mut f.app, "*.txt");
             press(&mut f.app, KeyCode::Tab); // the first read has not landed
-            let path = f.root.join("x").join("a.txt");
-            assert!(
-                f.app
-                    .expected_stamps(std::slice::from_ref(&path))
-                    .is_empty()
-            );
-            assert!(f.app.expected_kinds(std::slice::from_ref(&path)).is_empty());
             cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            for key in [KeyCode::F(5), KeyCode::F(6), KeyCode::F(8)] {
+                f.app.status = None;
+                press(&mut f.app, key);
+                assert!(f.app.dialog.is_none(), "{key:?}");
+                assert!(f.app.status.is_some(), "{key:?} says why");
+            }
+            settle(&mut f.app);
             press(&mut f.app, KeyCode::F(8));
+            assert!(f.app.dialog.is_some(), "after the read it asks");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn after_running_a_program_the_cursor_stays_on_that_row_not_a_same_named_top_file() {
+            let mut f = fx();
+            fs::write(f.root.join("a.txt"), "top").unwrap();
+            let cfg = config_with("[[assoc]]\next = [\"txt\"]\ncmd = \"cat {}\"\n");
+            f.app
+                .configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            f.app.launcher = Arc::new(Launch {
+                log: Mutex::new(Vec::new()),
+            });
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
             press(&mut f.app, KeyCode::Enter);
-            wait_idle(&mut f.app);
-            assert_eq!(*f.fake.trashed.lock().unwrap(), vec![path]);
+            f.app.run_pending(|run| Ok(run()));
+            settle(&mut f.app);
+            assert_eq!(
+                f.app.panels[0].current().unwrap().os_name,
+                rel(&["y y", "a.txt"]).as_os_str()
+            );
+        }
+
+        #[test]
+        fn giving_back_5000_names_is_quick() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let hits: Vec<crate::search::Hit> = (0..5000)
+                .map(|i| crate::search::Hit {
+                    rel: Path::new(&format!("d{i}")).join("f.txt"),
+                    is_dir: false,
+                    line: None,
+                })
+                .collect();
+            let session = Arc::new(crate::feed::ListSession::new(
+                f.root.clone(),
+                "q".into(),
+                false,
+                None,
+            ));
+            let mut p = f.app.panels[0].clone();
+            p.feed_list(session, crate::feed::entries_from_hits(&hits));
+            let names: Vec<OsString> = hits
+                .iter()
+                .map(|h| h.rel.clone().into_os_string())
+                .collect();
+            let done: Vec<PathBuf> = (0..5000)
+                .step_by(2)
+                .map(|i| f.root.join(format!("d{i}")))
+                .collect();
+            let sel = tasks::SelectionBack {
+                panel: 0,
+                server: None,
+                cwd: f.root.clone(),
+                list: list_id(&p),
+                names,
+            };
+            let t = Instant::now();
+            restore_selection(&mut p, sel, &done);
+            assert_eq!(p.selected.len(), 2500);
+            assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        }
+
+        #[test]
+        fn only_names_the_listing_shows_come_back() {
+            let f = fx();
+            // a plain folder: a name that is gone is not selected
+            let mut p = Panel::new(f.root.join("x"));
+            let cwd = p.cwd.clone();
+            let sel = |names: &[&str]| tasks::SelectionBack {
+                panel: 0,
+                server: None,
+                cwd: cwd.clone(),
+                list: None,
+                names: names.iter().map(OsString::from).collect(),
+            };
+            let back = sel(&["a.txt", "gone.txt"]);
+            restore_selection(&mut p, back, &[]);
+            assert_eq!(p.selected.len(), 1);
+            assert!(p.selected.contains(OsStr::new("a.txt")));
+            // rows a filter hides are not selected behind its back
+            p.selected.clear();
+            fs::write(f.root.join("x").join("b.txt"), "b").unwrap();
+            p.reload();
+            p.set_filter("b.txt");
+            let back = sel(&["a.txt", "b.txt"]);
+            restore_selection(&mut p, back, &[]);
+            assert_eq!(p.selected.len(), 1);
+            assert!(p.selected.contains(OsStr::new("b.txt")));
         }
 
         #[test]
@@ -28678,6 +29843,15 @@ mod tests {
                 keys(&f.app, 0)
             );
             assert_eq!(read(&f.root.join("y y").join("b.txt")), "Y");
+        }
+
+        #[test]
+        fn a_list_is_not_watched_as_its_folder() {
+            let mut f = fx();
+            assert!(f.app.watch_target(0).is_some());
+            feed(&mut f, "*.txt");
+            assert_eq!(f.app.watch_target(0), None);
+            assert!(f.app.watch_target(1).is_some(), "the other panel still is");
         }
 
         #[test]
@@ -28808,12 +29982,12 @@ mod tests {
             let mut f = fx();
             feed(&mut f, "*.txt");
             cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
-            f.app.panels[1].location = Location::List(Arc::new(crate::feed::ListSession {
-                root: f.dst.clone(),
-                query: "q".into(),
-                capped: false,
-                back_focus: None,
-            }));
+            f.app.panels[1].location = Location::List(Arc::new(crate::feed::ListSession::new(
+                f.dst.clone(),
+                "q".into(),
+                false,
+                None,
+            )));
             press(&mut f.app, KeyCode::F(5));
             assert!(f.app.dialog.is_none());
             assert!(f.app.status.is_some());

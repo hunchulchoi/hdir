@@ -45,7 +45,7 @@ pub fn offer(action: Action) -> Offer {
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | MultiRename
         | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath | Hotlist1
         | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Properties | JobList | ShowFolder => Offer::Yes,
+        | Properties | JobList | ShowFolder | GoHome => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -90,6 +90,7 @@ pub const ORDER: &[Action] = &{
         Tree,
         Favorites,
         History,
+        GoHome,
         Parent,
         Enter,
         Hotlist1,
@@ -531,6 +532,7 @@ mod tests {
             Hotlist7,
             Hotlist8,
             Hotlist9,
+            GoHome,
             Properties,
             JobList,
             Confirm,
