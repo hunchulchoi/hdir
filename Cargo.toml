@@ -27,6 +27,7 @@ regex = "1.13.2"
 similar = "3.3.0"
 zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.1.11"
+ignore = "0.4.35"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

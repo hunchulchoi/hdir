@@ -259,7 +259,7 @@ pub(crate) fn input_window_start(value: &str, cursor: usize, width: usize) -> us
     start
 }
 
-fn input_line(value: &str, cursor: usize, width: usize, base: Style) -> Line<'static> {
+pub(crate) fn input_line(value: &str, cursor: usize, width: usize, base: Style) -> Line<'static> {
     let start = input_window_start(value, cursor, width);
     let chars: Vec<char> = value.chars().collect();
     let mut used = 0;
