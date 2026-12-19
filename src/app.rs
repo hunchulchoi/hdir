@@ -5933,6 +5933,22 @@ impl App {
         self.dispatch(idx, req);
     }
 
+    /// What identifies the entry under panel `idx`'s cursor for a preview.
+    fn cursor_sig(
+        &self,
+        idx: usize,
+    ) -> Option<(OsString, EntryKind, u64, Option<std::time::SystemTime>)> {
+        let e = self.panels[idx].current()?;
+        Some((e.os_name.clone(), e.kind.clone(), e.size, e.modified))
+    }
+
+    /// Reload panel `idx` because its folder changed on disk.
+    fn reload_panel_quiet(&mut self, idx: usize) {
+        let id = self.next_id();
+        let req = self.panels[idx].begin_auto_reload(id);
+        self.dispatch(idx, req);
+    }
+
     /// Apply finished directory loads; returns true when anything changed.
     fn drain_loads(&mut self) -> bool {
         let mut changed = false;
@@ -5946,6 +5962,9 @@ impl App {
                 continue; // superseded
             };
             let kind = self.panels[idx].loading.as_ref().map(|r| r.kind);
+            let quiet = self.panels[idx].loading.as_ref().is_some_and(|r| r.quiet);
+            let cursor_before = self.cursor_sig(idx);
+            let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
@@ -5955,7 +5974,22 @@ impl App {
                 if self.panels[idx].real_cwd() != before_real {
                     self.prev_dirs[idx] = Some(before_real);
                 }
-                self.preview_refresh();
+                if !quiet {
+                    self.preview_refresh();
+                } else {
+                    // a folder watcher's reload: the preview only moves when
+                    // the file under the cursor is not the one it showed
+                    if idx == self.active && cursor_before != self.cursor_sig(idx) {
+                        self.preview_refresh();
+                    }
+                    let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
+                    if lost > 0 {
+                        self.status = Some(crate::tr!(
+                            "선택한 항목 {lost}개가 사라짐",
+                            "{lost} selected item(s) disappeared"
+                        ));
+                    }
+                }
                 if idx == self.active
                     && kind != Some(LoadKind::Reload)
                     && let Some(err) = self.panels[idx].error.clone()
@@ -6046,10 +6080,9 @@ impl App {
     fn tick_watch(&mut self) -> bool {
         let on = self.settings.config.auto_refresh.unwrap_or(true);
         let wanted = [self.watch_target(0), self.watch_target(1)];
-        let mut msgs = self.watch.sync(on, &wanted);
-        msgs.extend(self.watch.pump());
+        self.watch.sync(on, &wanted);
         let mut changed = false;
-        if let Some(msg) = msgs.pop() {
+        if let Some(msg) = self.watch.pump().pop() {
             self.status = Some(msg);
             changed = true;
         }
@@ -6060,7 +6093,7 @@ impl App {
             ];
             let gap = self.busy().then_some(crate::watch::BUSY_GAP);
             for idx in self.watch.take_due(ready, gap) {
-                self.reload_panel(idx, None);
+                self.reload_panel_quiet(idx);
                 changed = true;
             }
         }
@@ -21907,15 +21940,17 @@ mod tests {
             );
             app.tick();
             let src = app.panels[0].cwd.clone();
-            // a reload just happened; an event 600 ms later
+            // the first event reloads the panel after the quiet time
             fake.changed_in(&src);
             app.tick();
             *clock.0.lock().unwrap() += Duration::from_millis(250);
             app.tick();
             settle(&mut app);
             let after_first = app.next_load_id;
-            app.task = Some(BgTask::spawn(BgKind::ConfigReload, || {
-                std::thread::sleep(Duration::from_secs(3));
+            // a background task keeps the app busy until it is released
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
                 BgResult::Settings(Box::new(config::load_settings(None)), false)
             }));
             fake.changed_in(&src);
@@ -21926,6 +21961,7 @@ mod tests {
             *clock.0.lock().unwrap() += Duration::from_millis(1500);
             app.tick();
             assert_eq!(app.next_load_id, after_first + 1);
+            drop(release); // the worker ends
             app.task = None;
         }
 
@@ -21953,6 +21989,117 @@ mod tests {
             e.advance(2000);
             e.app.tick();
             assert_eq!(e.loads(), before);
+        }
+
+        // ---- an automatic reload is quiet
+
+        fn shows_loading(app: &mut App) -> bool {
+            let rows = draw_app(app, 100, 20).join("\n");
+            rows.contains("읽는 중") || rows.contains("Loading")
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_shows_no_loading_text() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "auto reload must be quiet");
+            drop(held);
+            e.settle();
+            // the user's own reload still shows it
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None);
+            assert!(shows_loading(&mut e.app));
+            drop(held);
+            e.settle();
+        }
+
+        fn dev_env() -> Env {
+            let mut e = env();
+            e.app.set_mode(Mode::Dev);
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            settle_preview(&mut e.app);
+            e
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_keeps_the_preview_when_the_cursor_file_is_unchanged() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            settle_preview(&mut e.app);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            assert_eq!(e.app.preview.latest_id, id, "preview was asked again");
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_refreshes_the_preview_when_the_cursor_file_changed() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("a.txt"), "now it is longer").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(e.app.preview.latest_id > id);
+        }
+
+        #[test]
+        fn watch_app_the_other_panels_auto_reload_leaves_the_preview_alone() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.right.join("y.txt"), "y").unwrap();
+            e.app.tick();
+            e.fake.changed_in(&e.right);
+            e.app.tick();
+            e.advance(250);
+            e.settle();
+            assert!(e.app.panels[1].entries.iter().any(|x| x.name == "y.txt"));
+            assert_eq!(e.app.preview.latest_id, id);
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_an_auto_reload_is_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("b.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.change_left(250);
+            e.settle();
+            let st = e.app.status.clone().expect("a message");
+            assert!(
+                st.contains("1") && (st.contains("사라짐") || st.contains("disappeared")),
+                "{st}"
+            );
+            let sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            assert_eq!(sel, vec![OsString::from("b.txt")]);
+            // nothing lost, nothing said
+            e.app.status = None;
+            e.advance(3000);
+            e.change_left(250);
+            e.settle();
+            assert_eq!(e.app.status, None);
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_the_users_reload_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.app.reload_panel(0, None);
+            settle(&mut e.app);
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
         }
 
         // ---- deferral while the user is in the middle of something
@@ -22125,13 +22272,21 @@ mod tests {
 
         #[test]
         fn watch_app_waits_while_the_viewer_is_still_loading() {
+            let held = Arc::new(Mutex::new(None));
+            let held2 = Arc::clone(&held);
             defers(
-                |app| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    Box::leak(Box::new(tx)); // keeps the load "running"
-                    app.viewer_load = Some(ViewerLoad { rx });
+                {
+                    let held = Arc::clone(&held);
+                    move |app: &mut App| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *held.lock().unwrap() = Some(tx); // the load stays "running"
+                        app.viewer_load = Some(ViewerLoad { rx });
+                    }
                 },
-                |app| app.viewer_load = None,
+                |app| {
+                    app.viewer_load = None;
+                    *held2.lock().unwrap() = None;
+                },
             );
         }
 

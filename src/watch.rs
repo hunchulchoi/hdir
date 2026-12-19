@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,12 @@ pub const MAX_WAIT: Duration = Duration::from_secs(1);
 pub const MIN_GAP: Duration = Duration::from_millis(500);
 /// Shortest time between reloads while a copy/move/delete job runs.
 pub const BUSY_GAP: Duration = Duration::from_millis(1500);
-/// Watch threads alive at once (stuck ones included); more are refused.
+/// Watches running at once; further ones wait for a free slot.
 pub const MAX_THREADS: usize = 6;
+/// Threads still alive (stuck in the OS) after their `unwatch` that are
+/// tolerated; beyond this no new watch is made. They do not count against
+/// [`MAX_THREADS`].
+pub const MAX_ABANDONED: usize = 32;
 
 /// Identifies one OS watch (not a path: a folder can be watched again later).
 pub type WatchId = u64;
@@ -64,7 +68,7 @@ pub trait PanelWatcher: Send {
 }
 
 /// Creates the watcher on first use.
-pub type WatchFactory = fn() -> Result<Box<dyn PanelWatcher>, String>;
+pub type WatchFactory = fn() -> Box<dyn PanelWatcher>;
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 // ---------------------------------------------------------------- debounce
@@ -185,13 +189,18 @@ pub fn in_folder(given: &Path, canon: Option<&Path>, paths: &[PathBuf]) -> bool 
     paths.iter().any(|p| inside(p, given) || inside(p, canon))
 }
 
+/// A start that took longer than this reports a change on its own: what
+/// happened before the watch was in place went unseen.
+const CATCH_UP: Duration = Duration::from_millis(500);
+
 /// Both checks on one event.
 pub fn relevant(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
     is_content_change(&event.kind) && in_folder(given, canon, &event.paths)
 }
 
-/// Whether the event says the watched folder itself was removed or renamed
-/// (the OS ends the watch then, on inotify and Windows).
+/// Whether the event says the watched folder itself was removed or renamed.
+/// Only a hint (some backends send no such event, e.g. Windows); the watch
+/// thread's periodic look at the path is what decides.
 pub fn ends_watch(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
     use notify::EventKind;
     use notify::event::ModifyKind;
@@ -223,8 +232,8 @@ pub fn classify(err: &notify::Error) -> FailKind {
 pub fn failure_message(kind: FailKind, detail: &str) -> String {
     match kind {
         FailKind::Limit => crate::tr!(
-            "자동 새로고침 불가: 감시 한도 초과 (Linux: fs.inotify.max_user_watches)",
-            "Auto-refresh unavailable: watch limit reached (Linux: fs.inotify.max_user_watches)"
+            "자동 새로고침 불가: 감시 한도 초과 (Linux: fs.inotify.max_user_watches·max_user_instances, 열린 파일 한도)",
+            "Auto-refresh unavailable: watch limit reached (Linux: fs.inotify.max_user_watches, max_user_instances, open file limit)"
         ),
         FailKind::Other => crate::tr!(
             "자동 새로고침 불가: {detail}",
@@ -249,7 +258,9 @@ pub struct WatchState {
     next_id: WatchId,
     pub debounce: Debounce,
     warned: Vec<FailKind>,
-    create_failed: bool,
+    /// Watching was switched off and has not been on since: when it comes
+    /// back, panels reload once (changes went unseen).
+    was_off: bool,
     now: Clock,
 }
 
@@ -282,16 +293,14 @@ impl WatchState {
             next_id: 0,
             debounce: Debounce::default(),
             warned: Vec::new(),
-            create_failed: false,
+            was_off: false,
             now,
         }
     }
 
     /// Bring the OS watches in line with `wanted` (per panel: the local
-    /// folder to watch, if any). Returns status messages for failures that
-    /// were not reported before.
-    pub fn sync(&mut self, enabled: bool, wanted: &[Option<PathBuf>; PANELS]) -> Vec<String> {
-        let mut msgs = Vec::new();
+    /// folder to watch, if any).
+    pub fn sync(&mut self, enabled: bool, wanted: &[Option<PathBuf>; PANELS]) {
         if !enabled {
             if let Some(w) = self.watcher.as_mut() {
                 for reg in &self.regs {
@@ -299,11 +308,11 @@ impl WatchState {
                 }
             }
             self.regs.clear();
-            self.create_failed = false;
+            self.was_off = true;
             for k in 0..PANELS {
                 self.debounce.forget(k);
             }
-            return msgs;
+            return;
         }
         // panels that left their folder
         for reg in &mut self.regs {
@@ -337,15 +346,8 @@ impl WatchState {
                 self.debounce.track(k);
                 continue;
             }
-            if self.watcher.is_none() && !self.create_failed {
-                match self.factory.map(|f| f()) {
-                    Some(Ok(w)) => self.watcher = Some(w),
-                    Some(Err(e)) => {
-                        self.create_failed = true;
-                        msgs.extend(self.warn(FailKind::Other, &e));
-                    }
-                    None => {}
-                }
+            if self.watcher.is_none() {
+                self.watcher = self.factory.map(|f| f());
             }
             let Some(w) = self.watcher.as_mut() else {
                 continue;
@@ -360,7 +362,14 @@ impl WatchState {
             });
             self.debounce.track(k);
         }
-        msgs
+        if std::mem::take(&mut self.was_off) {
+            let now = (self.now)();
+            for (k, path) in wanted.iter().enumerate() {
+                if path.is_some() {
+                    self.debounce.event(k, now);
+                }
+            }
+        }
     }
 
     /// Move watcher messages into the debounce state; returns new failure
@@ -426,13 +435,21 @@ impl WatchState {
 /// The OS watcher: each watched folder gets its own thread holding a notify
 /// watcher, so a `watch` call stuck on a dead network mount blocks nothing
 /// else. Threads are detached; dropping the stop sender ends one.
+///
+/// Slots: [`MAX_THREADS`] watches run at once, later ones wait in `waiting`
+/// and start from [`PanelWatcher::try_recv`] when a slot frees up. A thread
+/// stuck in the OS after its `unwatch` ("abandoned") takes no slot, but more
+/// than [`MAX_ABANDONED`] of them stop new watches (one failure per watch).
 pub struct NotifyWatcher {
     tx: Sender<WatchMsg>,
     rx: Receiver<WatchMsg>,
     stops: HashMap<WatchId, Sender<()>>,
-    /// Watches that found no free thread slot; started by `try_recv` when
-    /// one frees up.
-    waiting: Vec<(WatchId, PathBuf)>,
+    /// Watches without a slot yet, and when they were asked for.
+    waiting: Vec<(WatchId, PathBuf, Instant)>,
+    /// Per watch: a `Changed` is on its way (or unread). Events while it is
+    /// set add no message, so a paused app does not pile up a backlog.
+    dirty: HashMap<WatchId, Arc<AtomicBool>>,
+    /// Threads alive: running watches and abandoned ones.
     live: Arc<AtomicUsize>,
 }
 
@@ -444,40 +461,64 @@ impl NotifyWatcher {
             rx,
             stops: HashMap::new(),
             waiting: Vec::new(),
+            dirty: HashMap::new(),
             live: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub fn boxed() -> Result<Box<dyn PanelWatcher>, String> {
-        Ok(Box::new(Self::new()))
+    pub fn boxed() -> Box<dyn PanelWatcher> {
+        Box::new(Self::new())
     }
-}
 
-impl NotifyWatcher {
-    /// Start the waiting watches while thread slots are free.
+    /// Start the waiting watches while slots are free.
     fn start_waiting(&mut self) {
-        while self.live.load(Ordering::SeqCst) < MAX_THREADS && !self.waiting.is_empty() {
-            let (id, path) = self.waiting.remove(0);
-            self.spawn_watch(id, path);
+        while !self.waiting.is_empty() {
+            let abandoned = self
+                .live
+                .load(Ordering::SeqCst)
+                .saturating_sub(self.stops.len());
+            if abandoned > MAX_ABANDONED {
+                for (id, ..) in self.waiting.drain(..) {
+                    let _ = self.tx.send(WatchMsg::Failed {
+                        id,
+                        kind: FailKind::Other,
+                        detail: "too many watch threads are stuck".into(),
+                    });
+                }
+                return;
+            }
+            if self.stops.len() >= MAX_THREADS {
+                return;
+            }
+            let (id, path, asked) = self.waiting.remove(0);
+            self.spawn_watch(id, path, asked);
         }
     }
 
-    fn spawn_watch(&mut self, id: WatchId, path: PathBuf) {
+    fn spawn_watch(&mut self, id: WatchId, path: PathBuf, asked: Instant) {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         self.live.fetch_add(1, Ordering::SeqCst);
         let guard = LiveGuard(Arc::clone(&self.live));
-        let tx = self.tx.clone();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let job = WatchJob {
+            id,
+            path,
+            asked,
+            tx: self.tx.clone(),
+            dirty: Arc::clone(&dirty),
+        };
         let spawned = std::thread::Builder::new()
             .name("hdir-watch".into())
             .spawn(move || {
                 let _guard = guard;
-                run_watch(id, &path, &tx, &stop_rx);
+                run_watch(&job, &stop_rx);
             });
         match spawned {
             // detached on purpose: a thread stuck in the OS must not hold
             // up the app or the other panel
             Ok(_) => {
                 self.stops.insert(id, stop_tx);
+                self.dirty.insert(id, dirty);
             }
             Err(e) => {
                 let _ = self.tx.send(WatchMsg::Failed {
@@ -498,22 +539,30 @@ impl Default for NotifyWatcher {
 
 impl PanelWatcher for NotifyWatcher {
     fn watch(&mut self, id: WatchId, path: &Path) {
-        if self.stops.contains_key(&id) || self.waiting.iter().any(|(i, _)| *i == id) {
+        if self.stops.contains_key(&id) || self.waiting.iter().any(|(i, ..)| *i == id) {
             return;
         }
-        self.waiting.push((id, path.to_path_buf()));
+        self.waiting.push((id, path.to_path_buf(), Instant::now()));
         self.start_waiting();
     }
 
     fn unwatch(&mut self, id: WatchId) {
         // dropping the sender ends the thread
         self.stops.remove(&id);
-        self.waiting.retain(|(i, _)| *i != id);
+        self.dirty.remove(&id);
+        self.waiting.retain(|(i, ..)| *i != id);
     }
 
     fn try_recv(&mut self) -> Option<WatchMsg> {
         self.start_waiting();
-        self.rx.try_recv().ok()
+        let msg = self.rx.try_recv().ok()?;
+        if let WatchMsg::Changed(id) = &msg
+            && let Some(flag) = self.dirty.get(id)
+        {
+            // the reload that follows sees everything up to now
+            flag.store(false, Ordering::SeqCst);
+        }
+        Some(msg)
     }
 }
 
@@ -525,76 +574,140 @@ impl Drop for LiveGuard {
     }
 }
 
-/// How often a thread whose folder vanished looks for it again.
+/// How often a thread looks whether its folder is still the one it watches.
 const RETRY: Duration = Duration::from_secs(2);
 
-fn start_watcher(
+/// What a watch thread works with.
+struct WatchJob {
     id: WatchId,
-    target: &Path,
-    given: &Path,
-    canon: Option<&Path>,
-    tx: &Sender<WatchMsg>,
-    ended: &Arc<std::sync::atomic::AtomicBool>,
-) -> notify::Result<notify::RecommendedWatcher> {
-    use notify::Watcher;
-    let (given, canon) = (given.to_path_buf(), canon.map(Path::to_path_buf));
-    let (handler_tx, ended) = (tx.clone(), Arc::clone(ended));
-    let handler = move |res: notify::Result<notify::Event>| {
-        let msg = match res {
-            Ok(ev) if relevant(&ev, &given, canon.as_deref()) => {
-                if ends_watch(&ev, &given, canon.as_deref()) {
-                    ended.store(true, Ordering::SeqCst);
-                }
-                WatchMsg::Changed(id)
-            }
-            Ok(_) => return,
-            Err(e) => WatchMsg::Failed {
-                id,
-                kind: classify(&e),
-                detail: e.to_string(),
-            },
-        };
-        let _ = handler_tx.send(msg);
-    };
-    // 8.x has no event mask: access events arrive and `relevant` drops them
-    let mut w = notify::RecommendedWatcher::new(handler, notify::Config::default())?;
-    w.watch(target, notify::RecursiveMode::NonRecursive)?;
-    Ok(w)
+    path: PathBuf,
+    asked: Instant,
+    tx: Sender<WatchMsg>,
+    dirty: Arc<AtomicBool>,
 }
 
-/// Body of a watch thread: set the watch up, then wait to be told to stop.
-/// When the folder is removed or renamed the OS ends the watch; this thread
-/// (not the UI) then checks every [`RETRY`] whether the folder is back and
-/// watches it again.
-fn run_watch(id: WatchId, path: &Path, tx: &Sender<WatchMsg>, stop: &Receiver<()>) {
-    let canon = path.canonicalize().ok();
-    let target = canon.clone().unwrap_or_else(|| path.to_path_buf());
-    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let start = || start_watcher(id, &target, path, canon.as_deref(), tx, &ended);
-    let mut watcher = match start() {
-        Ok(w) => Some(w),
+impl WatchJob {
+    /// Report a change unless one is already on its way.
+    fn changed(&self) {
+        notify_changed(self.id, &self.dirty, &self.tx);
+    }
+
+    fn failed(&self, e: &notify::Error) {
+        let _ = self.tx.send(WatchMsg::Failed {
+            id: self.id,
+            kind: classify(e),
+            detail: e.to_string(),
+        });
+    }
+}
+
+fn notify_changed(id: WatchId, dirty: &AtomicBool, tx: &Sender<WatchMsg>) {
+    if !dirty.swap(true, Ordering::SeqCst) {
+        let _ = tx.send(WatchMsg::Changed(id));
+    }
+}
+
+/// Which folder is at a path: (device, inode) on unix, the creation time
+/// elsewhere. `None` when there is no folder.
+type Ident = (u64, u64);
+
+fn ident_of(path: &Path) -> Option<Ident> {
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = md
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Some((0, nanos))
+    }
+}
+
+/// A notify watcher on the folder now at `job.path`, with the folder's
+/// identity at that moment. `ended` is raised when an event says the folder
+/// itself went away.
+fn start_watcher(
+    job: &WatchJob,
+    ended: &Arc<AtomicBool>,
+) -> notify::Result<(notify::RecommendedWatcher, Option<Ident>)> {
+    use notify::Watcher;
+    let ident = ident_of(&job.path);
+    let given = job.path.clone();
+    let canon = given.canonicalize().ok();
+    let target = canon.clone().unwrap_or_else(|| given.clone());
+    let (id, tx, dirty, ended) = (
+        job.id,
+        job.tx.clone(),
+        Arc::clone(&job.dirty),
+        Arc::clone(ended),
+    );
+    let handler = move |res: notify::Result<notify::Event>| match res {
+        Ok(ev) if relevant(&ev, &given, canon.as_deref()) => {
+            if ends_watch(&ev, &given, canon.as_deref()) {
+                ended.store(true, Ordering::SeqCst);
+            }
+            notify_changed(id, &dirty, &tx);
+        }
+        Ok(_) => {}
         Err(e) => {
             let _ = tx.send(WatchMsg::Failed {
                 id,
                 kind: classify(&e),
                 detail: e.to_string(),
             });
+        }
+    };
+    // 8.x has no event mask: access events arrive and `relevant` drops them
+    let mut w = notify::RecommendedWatcher::new(handler, notify::Config::default())?;
+    w.watch(&target, notify::RecursiveMode::NonRecursive)?;
+    Ok((w, ident))
+}
+
+/// Body of a watch thread: set the watch up, then keep it true to the path
+/// until told to stop. Every [`RETRY`] it looks at the path itself (events
+/// cannot be relied on: a watch follows its inode, and some backends end a
+/// watch silently): when the folder is gone the watcher is dropped and a
+/// change reported once; when a folder is there that is not the one watched
+/// (or none was), it is watched anew and a change reported once.
+fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut current = match start_watcher(job, &ended) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            job.failed(&e);
             return;
         }
     };
-    // until the sender is dropped (or sends); `watcher` stays alive meanwhile
+    if job.asked.elapsed() > CATCH_UP {
+        job.changed();
+    }
+    // until the sender is dropped (or sends); the watcher lives meanwhile
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
-        if ended.load(Ordering::SeqCst) && target.is_dir() {
-            ended.store(false, Ordering::SeqCst);
-            drop(watcher.take());
-            match start() {
-                Ok(w) => {
-                    watcher = Some(w);
-                    // what happened meanwhile went unseen
-                    let _ = tx.send(WatchMsg::Changed(id));
+        let was_ended = ended.swap(false, Ordering::SeqCst);
+        match ident_of(&job.path) {
+            None => {
+                if current.take().is_some() {
+                    job.changed();
                 }
-                // gone again meanwhile: look again next time
-                Err(_) => ended.store(true, Ordering::SeqCst),
+            }
+            Some(here) => {
+                let same = current.as_ref().is_some_and(|(_, old)| *old == Some(here));
+                if !same || was_ended {
+                    drop(current.take());
+                    if let Ok(w) = start_watcher(job, &ended) {
+                        current = Some(w);
+                        job.changed();
+                    }
+                }
             }
         }
     }
@@ -903,7 +1016,9 @@ mod tests {
     #[test]
     fn watch_failure_message_names_the_cause() {
         let limit = failure_message(FailKind::Limit, "x");
-        assert!(limit.contains("inotify") || limit.contains("limit") || limit.contains("한도"));
+        // ENOSPC is the watch count, EMFILE the instances / open files
+        assert!(limit.contains("max_user_watches"), "{limit}");
+        assert!(limit.contains("max_user_instances"), "{limit}");
         let other = failure_message(FailKind::Other, "no such thing");
         assert!(other.contains("no such thing"));
     }
@@ -934,7 +1049,7 @@ mod tests {
     #[test]
     fn watch_state_registers_the_wanted_folders_once() {
         let (mut st, fake, _c) = state();
-        assert!(st.sync(true, &two(Some("/a"), Some("/b"))).is_empty());
+        st.sync(true, &two(Some("/a"), Some("/b")));
         assert_eq!(fake.calls().len(), 2);
         fake.clear_calls();
         st.sync(true, &two(Some("/a"), Some("/b")));
@@ -972,18 +1087,18 @@ mod tests {
 
     #[test]
     fn watch_state_no_folder_no_watcher_is_created() {
-        fn boom() -> Result<Box<dyn PanelWatcher>, String> {
+        fn boom() -> Box<dyn PanelWatcher> {
             panic!("created without need")
         }
         let mut st = WatchState::off();
         st.factory = Some(boom);
-        assert!(st.sync(true, &two(None, None)).is_empty());
+        st.sync(true, &two(None, None));
     }
 
     #[test]
     fn watch_state_off_never_watches() {
         let mut st = WatchState::off();
-        assert!(st.sync(true, &two(Some("/a"), None)).is_empty());
+        st.sync(true, &two(Some("/a"), None));
         assert!(st.registered().is_empty());
         assert!(st.pump().is_empty());
         assert!(st.take_due([true, true], None).is_empty());
@@ -1072,16 +1187,18 @@ mod tests {
     }
 
     #[test]
-    fn watch_state_a_watcher_that_cannot_be_made_is_reported_once() {
-        fn broken() -> Result<Box<dyn PanelWatcher>, String> {
-            Err("no inotify".into())
-        }
-        let mut st = WatchState::off();
-        st.factory = Some(broken);
-        let first = st.sync(true, &two(Some("/a"), None));
-        assert_eq!(first.len(), 1);
-        assert!(first[0].contains("no inotify"));
-        assert!(st.sync(true, &two(Some("/b"), None)).is_empty());
+    fn watch_state_re_enabling_catches_up_on_what_happened_meanwhile() {
+        let (mut st, _fake, c) = state();
+        st.sync(false, &two(Some("/a"), Some("/b")));
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        assert!(st.take_due([true, true], None).is_empty(), "not yet");
+        advance(&c, ms(250));
+        assert_eq!(st.take_due([true, true], None), vec![0, 1]);
+        // a first start is not a resume: nothing to catch up
+        let (mut st, _fake, c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        advance(&c, ms(500));
+        assert!(st.take_due([true, true], None).is_empty());
     }
 
     // ---- the real watcher
@@ -1131,41 +1248,142 @@ mod tests {
         }
     }
 
+    /// `n` real watches on fresh folders (ids 100..): all slots in use.
+    fn fill(w: &mut NotifyWatcher, n: usize) -> Vec<tempfile::TempDir> {
+        (0..n)
+            .map(|i| {
+                let d = tempfile::tempdir().unwrap();
+                w.watch(100 + i as u64, d.path());
+                d
+            })
+            .collect()
+    }
+
+    fn drain(w: &mut NotifyWatcher) {
+        while w.try_recv().is_some() {}
+    }
+
     #[test]
-    fn watch_real_watcher_waits_for_a_free_thread_instead_of_failing() {
-        let t = tempfile::tempdir().unwrap();
+    fn watch_real_watcher_waits_for_a_free_slot_then_catches_up() {
         let mut w = NotifyWatcher::new();
-        w.live.store(MAX_THREADS, Ordering::SeqCst);
+        let dirs = fill(&mut w, MAX_THREADS);
+        let t = tempfile::tempdir().unwrap();
         w.watch(1, t.path());
-        assert_eq!(w.try_recv(), None, "waiting is not a failure");
-        std::thread::sleep(ms(100));
-        assert_eq!(w.try_recv(), None);
-        // a slot frees up: the watch starts by itself on a later poll
-        w.live.store(0, Ordering::SeqCst);
+        assert_eq!(w.waiting.len(), 1);
+        std::thread::sleep(ms(700)); // waited longer than a quick start
+        drain(&mut w);
+        assert_eq!(w.waiting.len(), 1, "still waiting, and not a failure");
+        w.unwatch(100);
         let start = Instant::now();
-        let mut n = 0;
+        // nothing happens in the folder: the late start reports on its own
         loop {
-            let _ = w.try_recv(); // polling starts the waiting watch
-            std::fs::write(t.path().join(format!("f{n}")), b"x").unwrap();
-            n += 1;
-            std::thread::sleep(ms(50));
-            if let Some(WatchMsg::Changed(1)) = w.try_recv() {
-                break;
+            match w.try_recv() {
+                Some(WatchMsg::Changed(1)) => break,
+                Some(WatchMsg::Failed { .. }) => panic!("a wait is no failure"),
+                _ => {}
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "never started");
+            assert!(start.elapsed() < Duration::from_secs(5), "no catch-up");
+            std::thread::sleep(ms(20));
         }
+        assert!(w.waiting.is_empty());
+        drop(dirs);
     }
 
     #[test]
     fn watch_real_watcher_unwatch_cancels_a_waiting_watch() {
-        let t = tempfile::tempdir().unwrap();
         let mut w = NotifyWatcher::new();
-        w.live.store(MAX_THREADS, Ordering::SeqCst);
+        let _dirs = fill(&mut w, MAX_THREADS);
+        let t = tempfile::tempdir().unwrap();
         w.watch(1, t.path());
         w.unwatch(1);
-        w.live.store(0, Ordering::SeqCst);
+        assert!(w.waiting.is_empty());
+        w.unwatch(100);
         let _ = w.try_recv();
-        assert_eq!(w.live.load(Ordering::SeqCst), 0, "nothing was started");
+        assert_eq!(
+            w.stops.len(),
+            MAX_THREADS - 1,
+            "the cancelled one never started"
+        );
+    }
+
+    #[test]
+    fn watch_real_watcher_abandoned_threads_do_not_take_slots() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        // threads stuck in the OS after their unwatch
+        w.live.store(MAX_THREADS + 5, Ordering::SeqCst);
+        w.watch(1, t.path());
+        assert!(w.waiting.is_empty(), "not queued behind abandoned threads");
+        assert_eq!(w.stops.len(), 1);
+    }
+
+    #[test]
+    fn watch_real_watcher_too_many_abandoned_threads_fail_once_and_stop_spawning() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.live.store(MAX_ABANDONED + 1, Ordering::SeqCst);
+        w.watch(1, t.path());
+        match w.try_recv() {
+            Some(WatchMsg::Failed { id: 1, kind, .. }) => assert_eq!(kind, FailKind::Other),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(w.stops.is_empty());
+        assert!(w.waiting.is_empty());
+        assert_eq!(
+            w.live.load(Ordering::SeqCst),
+            MAX_ABANDONED + 1,
+            "no thread made"
+        );
+    }
+
+    #[test]
+    fn watch_real_watcher_a_quick_registration_sends_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        std::thread::sleep(ms(300));
+        assert_eq!(w.try_recv(), None);
+    }
+
+    #[test]
+    fn watch_real_watcher_events_pile_up_as_one_message_while_nobody_polls() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        wait_until_watching(&mut w, 1, t.path());
+        drain(&mut w);
+        for n in 0..300 {
+            std::fs::write(t.path().join(format!("p{n}")), b"x").unwrap();
+        }
+        std::thread::sleep(ms(500));
+        let mut got = 0;
+        while let Some(m) = w.try_recv() {
+            assert_eq!(m, WatchMsg::Changed(1));
+            got += 1;
+        }
+        assert_eq!(got, 1, "one message for the whole burst");
+        // and the next burst is reported again
+        std::fs::write(t.path().join("after"), b"x").unwrap();
+        std::thread::sleep(ms(300));
+        assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+    }
+
+    #[test]
+    fn watch_real_watcher_unwatch_ends_the_thread() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        wait_until_watching(&mut w, 1, t.path());
+        assert_eq!(w.live.load(Ordering::SeqCst), 1);
+        w.unwatch(1);
+        let start = Instant::now();
+        while w.live.load(Ordering::SeqCst) != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "thread still alive"
+            );
+            std::thread::sleep(ms(20));
+        }
     }
 
     #[test]
@@ -1199,23 +1417,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         std::thread::sleep(ms(300));
         std::fs::create_dir(&dir).unwrap();
-        // the thread notices within its retry period and watches again
+        // the thread looks again every few seconds; once it has, and
+        // whatever it reported meanwhile is read, a NEW file must be seen
+        // (not only the message the re-registration itself sends)
+        std::thread::sleep(RETRY + ms(1500));
+        drain(&mut w);
+        std::fs::write(dir.join("fresh.txt"), b"x").unwrap();
         let start = Instant::now();
-        let mut n = 0;
         loop {
-            while w.try_recv().is_some() {}
-            std::fs::write(dir.join(format!("g{n}")), b"x").unwrap();
-            n += 1;
-            std::thread::sleep(ms(100));
-            // an event for a file made after the folder came back
-            let got = std::iter::from_fn(|| w.try_recv()).any(|m| m == WatchMsg::Changed(1));
-            if got && start.elapsed() > ms(300) && n > 3 {
+            if w.try_recv() == Some(WatchMsg::Changed(1)) {
                 break;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "no event after the folder came back"
+                start.elapsed() < Duration::from_secs(3),
+                "new file not seen"
             );
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    /// `mv dir dir2; mkdir dir`: the watch must follow the path (the new
+    /// folder), not the inode that moved away.
+    #[cfg(unix)]
+    #[test]
+    fn watch_real_watcher_follows_the_path_not_the_moved_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("dir");
+        let moved = t.path().join("dir2");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::thread::sleep(RETRY + ms(1500));
+        drain(&mut w);
+        std::fs::write(moved.join("old.txt"), b"x").unwrap();
+        std::thread::sleep(ms(400));
+        assert_eq!(
+            w.try_recv(),
+            None,
+            "the moved folder is not watched any more"
+        );
+        std::fs::write(dir.join("new.txt"), b"x").unwrap();
+        std::thread::sleep(ms(400));
+        assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+    }
+
+    /// A folder that is gone is reported once, so its panel reloads.
+    #[test]
+    fn watch_real_watcher_a_vanished_folder_is_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("gone");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        drain(&mut w);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        while w.try_recv() != Some(WatchMsg::Changed(1)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "nothing reported");
+            std::thread::sleep(ms(20));
         }
     }
 
@@ -1229,8 +1492,9 @@ mod tests {
         std::fs::write(t.path().join("f.txt"), "hello").unwrap();
         let mut w = NotifyWatcher::new();
         w.watch(1, t.path());
-        std::thread::sleep(ms(500));
-        while w.try_recv().is_some() {}
+        wait_until_watching(&mut w, 1, t.path());
+        std::thread::sleep(ms(200));
+        drain(&mut w);
         for _ in 0..5 {
             let _ = std::fs::read_dir(t.path()).unwrap().count();
             let _ = std::fs::metadata(t.path().join("f.txt"));
