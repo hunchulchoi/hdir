@@ -48,8 +48,14 @@ fn main() -> ExitCode {
 
     let mut app = App::new(start.clone(), start);
     app.base_lang = lang;
+    // keys already on their way must not answer a question that opens by itself
+    app.ask_guard = Duration::from_millis(400);
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
     let result = run_app(&mut app);
+    if result.is_err() {
+        // an error ends the run too: stop the jobs before waiting for them
+        app.abort_jobs();
+    }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(
             "hdir: {}",
@@ -57,6 +63,14 @@ fn main() -> ExitCode {
                 "즐겨찾기가 저장되지 않았을 수 있음",
                 "favorites may not have been saved"
             )
+        );
+    }
+    // A job stopped by the quit removes its partial file first.
+    if !app.finish_jobs(Duration::from_secs(5)) {
+        eprintln!(
+            "hdir: {}: {}",
+            hdir::tr!("작업이 끝나기 전에 종료함", "quit before a job ended"),
+            app.unfinished_note()
         );
     }
     // An edited remote file may still be uploading.

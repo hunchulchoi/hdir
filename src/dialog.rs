@@ -158,6 +158,11 @@ impl Dialog {
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
                     KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
                     KeyCode::Enter => return DialogResult::Chosen(*selected),
+                    // Ctrl/Alt chords are not answers (a stray Ctrl+O is not "Overwrite")
+                    KeyCode::Char(_)
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
                     KeyCode::Char(c) => {
                         let hit = options.iter().position(|o| {
                             o.chars()

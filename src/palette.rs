@@ -44,9 +44,8 @@ pub fn offer(action: Action) -> Offer {
         | Favorites | History | Tree | FindFiles | FileJump | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | MultiRename
         | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 => {
-            Offer::Yes
-        }
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Properties | JobList => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -70,6 +69,7 @@ pub const ORDER: &[Action] = &{
         Mkdir,
         View,
         Edit,
+        Properties,
         Undo,
         TrashView,
         OpenWith,
@@ -118,6 +118,7 @@ pub const ORDER: &[Action] = &{
         CommandLine,
         Menu,
         Help,
+        JobList,
         CancelJob,
         Quit,
         QuitNoCd,
@@ -229,7 +230,8 @@ impl Palette {
     /// it is the recent ones, then the fixed order. The cursor goes to the
     /// first row.
     fn refilter(&mut self) {
-        let query = Query::parse(&self.query);
+        // the labels and names are matched without regard to case
+        let query = Query::parse(&self.query.to_lowercase());
         let recent = &self.recent;
         let rank = |a: Action| recent.iter().position(|r| *r == a).unwrap_or(usize::MAX);
         let mut scored: Vec<(u32, usize)> = Vec::new();
@@ -526,6 +528,8 @@ mod tests {
             Hotlist7,
             Hotlist8,
             Hotlist9,
+            Properties,
+            JobList,
             Confirm,
             Cancel,
         ]
@@ -814,6 +818,53 @@ mod tests {
         // a modified letter is not text
         mods(&mut p, KeyCode::Char('x'), KeyModifiers::ALT);
         assert_eq!(p.query, "");
+    }
+
+    #[test]
+    fn all_lists_every_variant_of_the_enum() {
+        // read the enum's own source: a variant added without a place in
+        // `ALL` (and so without a decision in `offer`) fails here
+        let src = include_str!("keymap.rs");
+        let body = src.split("pub enum Action {").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let names: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.ends_with(',') && !l.contains(' '))
+            .map(|l| l.trim_end_matches(','))
+            .collect();
+        assert!(names.len() > 80, "{names:?}");
+        for n in &names {
+            assert!(
+                ALL.iter().any(|a| format!("{a:?}") == *n),
+                "{n} is not in ALL"
+            );
+        }
+        assert_eq!(names.len(), ALL.len());
+    }
+
+    #[test]
+    fn a_capital_in_the_query_does_not_matter() {
+        with_lang(Lang::En, || {
+            assert_eq!(actions(&typed("RENAME"))[0], Action::Rename);
+            assert_eq!(actions(&typed("Toggle_Hidden"))[0], Action::ToggleHidden);
+            assert_eq!(actions(&typed("DLT"))[0], Action::Delete);
+        });
+    }
+
+    #[test]
+    fn the_caret_follows_wide_text_by_its_columns() {
+        let mut p = typed("한글");
+        let (rows, cursor) = drawn(&mut p, 80, 24);
+        let (x, y) = cursor.expect("caret");
+        let row = rows.iter().position(|r| r.contains("> 한글")).unwrap();
+        assert_eq!(y as usize, row);
+        let col = rows[row].find("> 한글").unwrap();
+        let col = rows[row][..col].chars().count();
+        assert_eq!(x as usize, col + 2 + 4, "two wide letters are four columns");
+        press(&mut p, KeyCode::Left);
+        let (_, cursor) = drawn(&mut p, 80, 24);
+        assert_eq!(cursor.unwrap().0 as usize, col + 2 + 2);
     }
 
     #[test]

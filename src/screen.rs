@@ -149,6 +149,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
         Action::DirToRight => ("오른쪽으로 복사로 계획", "Plan copy to the right"),
@@ -176,6 +177,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),
         Action::CollapseAll => ("하위 폴더 모두 접기", "Collapse all folders below"),
         Action::CancelJob => ("작업 취소", "Cancel job"),
+        Action::JobList => (
+            "작업 목록 (대기·진행·완료)",
+            "Job list (waiting, running, done)",
+        ),
         Action::ScrollLeft => ("왼쪽으로 스크롤", "Scroll left"),
         Action::ScrollRight => ("오른쪽으로 스크롤", "Scroll right"),
         Action::Search => ("검색", "Search"),

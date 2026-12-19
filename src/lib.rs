@@ -36,6 +36,8 @@ pub mod pattern;
 pub mod places;
 pub mod platform;
 pub mod preview;
+pub mod props;
+pub mod props_view;
 pub mod pwalk;
 pub mod remote;
 pub mod remote_ops;
@@ -46,6 +48,7 @@ pub mod search;
 pub mod search_view;
 pub mod servers;
 pub mod session;
+pub mod tasks;
 pub mod term;
 #[cfg(test)]
 pub mod testutil;

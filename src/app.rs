@@ -1,7 +1,7 @@
 //! Application state and key handling (no terminal IO).
 
-use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,7 @@ use crate::remote_ops::{self, EditCopy};
 use crate::screen::{self, TextScreen};
 use crate::servers::{self, Server, SshHost};
 use crate::session::{self, Cmd, Established, RemoteSession, SystemCmd, disconnected_msg};
+use crate::tasks::{self, JobId, SrcKind};
 use crate::theme::{self, Theme};
 use crate::transfer;
 use crate::trash::{
@@ -73,6 +74,18 @@ pub enum PendingAction {
     Trash {
         paths: Vec<PathBuf>,
     },
+    /// A delete confirmed while a finished job that did not end cleanly on
+    /// the same paths is still listed: asked once more, naming that job.
+    TrashAfterProblem {
+        paths: Vec<PathBuf>,
+    },
+    /// The same for a permanent delete on a server.
+    RemoteDeleteAfterProblem {
+        panel: usize,
+        session: Arc<RemoteSession>,
+        cwd: PathBuf,
+        names: Vec<OsString>,
+    },
     /// Folder compare, Apply: the copies, confirmed once before they start.
     DirApply {
         left: PathBuf,
@@ -93,6 +106,10 @@ pub enum PendingAction {
         /// The panels when it opened: a connect or a load may change them
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
+    },
+    /// Quit while jobs run or wait.
+    QuitJobs {
+        cd: bool,
     },
     /// Answer to a worker's overwrite question.
     Conflict,
@@ -403,9 +420,12 @@ const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
 const MENU_COLUMNS: usize = 15;
 const MENU_JUMP: usize = 16;
-const MENU_PALETTE: usize = 17;
+const MENU_JOBS: usize = 17;
+const MENU_PALETTE: usize = 18;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
+/// The default of `App::palette_paste_gap`.
+const PALETTE_PASTE_GAP: Duration = Duration::from_millis(30);
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -635,24 +655,222 @@ pub struct EditJob {
     pub name: OsString,
 }
 
-/// The single background copy/move job.
+/// The background job that runs now (the queue holds the ones that wait).
 pub struct RunningJob {
     pub handle: JobHandle,
     pub view: ProgressView,
     pub kind: JobKind,
+    /// Its place in the queue ([`App::queue`]).
+    pub id: JobId,
     /// Esc was pressed; keep the "취소 중…" status until the worker finishes.
     pub cancelling: bool,
     /// Panel the job was started from, and its directory at that time.
     pub src_panel: usize,
     pub src_cwd: PathBuf,
+    /// The host that folder was on (`None`: this computer).
+    pub src_server: Option<usize>,
+}
+
+/// A confirmed job. Everything it needs was taken when the user confirmed;
+/// what the panels show later does not matter to it.
+pub struct Queued {
+    what: What,
+    /// Copy or move: how the progress and the summary talk.
+    kind: JobKind,
+    /// The panel the sources were picked in and where it was then (host and
+    /// folder): only there is the selection cleared when it is done.
+    src_panel: usize,
+    src_at: (Option<usize>, PathBuf),
+}
+
+/// What a queued job does. A new kind of job is a new variant here, its
+/// start in [`App::start_queued`], and a [`tasks::Kind`].
+enum What {
+    /// Local copy / move. `expect`: what each source was when confirmed.
+    Local {
+        spec: JobSpec,
+        expect: Vec<(PathBuf, SrcKind)>,
+    },
+    /// Copy / move with a remote side (scp / ssh).
+    Transfer {
+        spec: transfer::TransferSpec,
+        expect: Vec<(PathBuf, SrcKind)>,
+    },
+    Extract(ExtractSpec),
+    /// The copies planned in the folder compare (it checks its own sources).
+    Batches(Vec<crate::job::CopyBatch>),
+    /// Local delete to the trash.
+    Trash {
+        paths: Vec<PathBuf>,
+        expect: Vec<(PathBuf, tasks::Stamp)>,
+        /// Finished jobs that ended badly, by resolved paths: the worker
+        /// stops what turns out to be one of theirs (empty: the user was
+        /// asked about the problem and said yes).
+        blockers: Vec<(JobId, Vec<PathBuf>)>,
+    },
+}
+
+/// Where the job list's cursor is: on a job (it follows the job when rows
+/// move) and, as a fallback, on a row.
+#[derive(Debug, Clone, Copy)]
+struct ListPos {
+    id: Option<JobId>,
+    row: usize,
+}
+
+/// What a key means to the job question on screen.
+enum QuestionKey {
+    /// Taken as part of typing: nothing happens, the guard restarts.
+    Swallow,
+    /// For the question itself.
+    Dialog,
+    /// Not for the question: it waits and the key goes on underneath.
+    Elsewhere,
+}
+
+/// A job's question that is on screen (kept so it can go back to waiting).
+#[derive(Debug, Clone)]
+enum Asked {
+    Conflict(PathBuf),
+    Large(u64),
+}
+
+/// How a finished job ended for the queue.
+struct Ending {
+    state: tasks::State,
+    /// The paths later waiting deletes must not touch.
+    hold: Vec<PathBuf>,
+    /// Items left undone.
+    undone: usize,
+}
+
+/// What the end of a job means for the line behind it. `exact`: the report's
+/// `done_sources` lists every source that was fully handled (copy / move);
+/// otherwise (an extraction, the folder compare) only the counts tell.
+fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
+    let counted = report.skipped + report.partial + report.changed;
+    match &report.outcome {
+        OpOutcome::Cancelled => Ending {
+            state: tasks::State::Cancelled,
+            hold: paths.to_vec(),
+            undone: paths.len(),
+        },
+        OpOutcome::Failed(_) => Ending {
+            state: tasks::State::Failed,
+            hold: paths.to_vec(),
+            undone: paths.len(),
+        },
+        OpOutcome::Done => {
+            let missing: Vec<PathBuf> = if exact {
+                let done: std::collections::HashSet<&PathBuf> =
+                    report.done_sources.iter().collect();
+                paths
+                    .iter()
+                    .filter(|p| !done.contains(p))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if counted > 0 {
+                // something was left behind and we cannot tell which source
+                // it belonged to: every overlap is held
+                Ending {
+                    state: tasks::State::Partial,
+                    hold: paths.to_vec(),
+                    undone: counted,
+                }
+            } else if !missing.is_empty() {
+                Ending {
+                    state: tasks::State::Partial,
+                    undone: missing.len(),
+                    hold: missing,
+                }
+            } else {
+                Ending {
+                    state: tasks::State::Done,
+                    hold: Vec::new(),
+                    undone: 0,
+                }
+            }
+        }
+    }
+}
+
+/// What [`App::enqueue`] needs to put a confirmed job in the line.
+struct Plan {
+    meta: tasks::Meta,
+    what: What,
+    kind: JobKind,
+    /// The job works on the folder the active panel is in: its selection is
+    /// cleared when it is done.
+    own_folder: bool,
+    /// What leaves the selection when it is confirmed, when that is not the
+    /// job's own paths (an extraction: the entries inside the archive).
+    selected: Option<Vec<PathBuf>>,
+}
+
+impl Plan {
+    fn new(
+        kind: tasks::Kind,
+        from: String,
+        to: String,
+        paths: Vec<PathBuf>,
+        what: What,
+        jk: JobKind,
+    ) -> Plan {
+        Plan {
+            meta: tasks::Meta {
+                kind,
+                from,
+                to,
+                paths,
+                destructive: matches!(kind, tasks::Kind::Trash | tasks::Kind::Move),
+                exact: matches!(what, What::Local { .. } | What::Transfer { .. }),
+                selection: None,
+                real: tasks::Real::Spelled,
+                host: match &what {
+                    What::Transfer { spec, .. } => spec.src.session().map(|s| s.name.clone()),
+                    _ => None,
+                },
+                idx: Default::default(),
+            },
+            what,
+            kind: jk,
+            own_folder: true,
+            selected: None,
+        }
+    }
+
+    fn taking(mut self, from: &[PathBuf]) -> Plan {
+        self.selected = Some(from.to_vec());
+        self
+    }
+
+    /// The folder compare's copies own no folder: nothing is deselected.
+    fn without_source_folder(mut self) -> Plan {
+        self.own_folder = false;
+        self
+    }
+}
+
+impl Queued {
+    /// The name of a server this job needs that has dropped its connection.
+    fn dead_server(&self) -> Option<String> {
+        let What::Transfer { spec, .. } = &self.what else {
+            return None;
+        };
+        [spec.src.session(), spec.dst.session()]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.is_alive())
+            .map(|s| s.name.clone())
+    }
 }
 
 /// What a background task is doing (and what to do when it ends).
 enum BgKind {
-    Trash {
-        panel: usize,
-        cwd: PathBuf,
-    },
+    Trash,
     Undo,
     Mkdir {
         panel: usize,
@@ -764,6 +982,19 @@ impl BgTask {
             let _ = tx.send(work());
         });
         Self { rx, kind }
+    }
+}
+
+/// "name" or "name and N more" for the list of what a job works on.
+fn sources_label(paths: &[PathBuf]) -> String {
+    let first = paths
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match paths.len() {
+        0 | 1 => first,
+        n => crate::tr!("{first} 외 {}개", "{first} +{} more", n - 1),
     }
 }
 
@@ -931,15 +1162,21 @@ fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
     lines
 }
 
-fn conflict_dialog(dest: &std::path::Path) -> Dialog {
+/// "Already exists" question; `job` names the job it comes from (empty: no
+/// line), since it may appear while the user does something else.
+fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut message = vec![crate::tr!("이미 존재: {name}", "Already exists: {name}")];
+    if !job.is_empty() {
+        message.push(job.to_string());
+    }
     // Default to Skip so a stray Enter never destroys data.
     Dialog::choice_with_default(
         crate::i18n::t("덮어쓰기 확인", "Confirm overwrite"),
-        vec![crate::tr!("이미 존재: {name}", "Already exists: {name}")],
+        message,
         ["Overwrite", "Skip", "Overwrite all", "Skip all", "Cancel"]
             .map(String::from)
             .to_vec(),
@@ -957,6 +1194,39 @@ pub struct App {
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
+    /// Confirmed copy / move / extract / delete jobs: the one that runs
+    /// (in `job`, or in `task` for a delete) and the ones that wait.
+    pub queue: tasks::Queue<Queued>,
+    /// The queued job that `task` is running (a delete).
+    task_job: Option<JobId>,
+    /// The job list popup: the row the cursor is on.
+    job_list: Option<ListPos>,
+    /// The job the open conflict / big-extraction question is about.
+    ask_job: Option<JobId>,
+    /// Quit was confirmed: no job starts any more.
+    quitting: bool,
+    /// Paths of jobs being resolved on worker threads.
+    resolving: Vec<(JobId, Receiver<tasks::Real>)>,
+    /// A question that opened by itself ignores keys for this long.
+    pub ask_guard: Duration,
+    ask_ignore_until: Option<Instant>,
+    /// How long the guard of the question on screen lasts (it slides by this
+    /// much with every key it swallows).
+    ask_guard_len: Duration,
+    /// The question on screen, to put it back to waiting.
+    ask_open: Option<Asked>,
+    /// Rename failures to show once nothing else has the keyboard.
+    stranded_waiting: Vec<(String, Vec<(String, String)>)>,
+    /// The job whose question was answered last (its next question follows
+    /// at once, so the guard before it is short).
+    ask_answered: Option<(JobId, Instant)>,
+    /// The monotonic clock the guard uses; tests replace it.
+    pub mono: fn() -> Instant,
+    /// The job confirmed just now (no other key since): its questions may
+    /// open at once, as a single copy always did.
+    ask_fresh: Option<JobId>,
+    /// The user asked for this job's question (Alt+J, Enter on its row).
+    ask_wanted: Option<JobId>,
     /// A conflict question that arrived while another dialog was open.
     pending_conflict: Option<PathBuf>,
     trash: Arc<dyn TrashBackend>,
@@ -1099,6 +1369,12 @@ pub struct App {
     pub palette_settle: Duration,
     /// Until then an Enter is dropped; any other key ends it.
     palette_guard_until: Option<Instant>,
+    /// The panels as they were when the palette opened.
+    palette_at: Option<PanelsAt>,
+    /// When the palette last ran a command.
+    palette_ran_at: Option<Instant>,
+    /// A `y` this soon after the run was pasted, not typed.
+    pub palette_paste_gap: Duration,
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
@@ -1123,6 +1399,8 @@ pub struct App {
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
+    /// The properties popup (Alt+I) and its reader.
+    pub props: crate::props::Props,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -1231,6 +1509,21 @@ impl App {
             dialog: None,
             job: None,
             task: None,
+            queue: tasks::Queue::new(),
+            task_job: None,
+            job_list: None,
+            ask_job: None,
+            quitting: false,
+            resolving: Vec::new(),
+            ask_guard: Duration::ZERO,
+            ask_ignore_until: None,
+            ask_guard_len: Duration::ZERO,
+            ask_open: None,
+            stranded_waiting: Vec::new(),
+            ask_answered: None,
+            mono: Instant::now,
+            ask_fresh: None,
+            ask_wanted: None,
             pending_conflict: None,
             trash,
             trash_views: [None, None],
@@ -1336,6 +1629,9 @@ impl App {
             palette_recent: Vec::new(),
             palette_settle: PALETTE_SETTLE,
             palette_guard_until: None,
+            palette_at: None,
+            palette_ran_at: None,
+            palette_paste_gap: PALETTE_PASTE_GAP,
             report_missing: None,
             compare: None,
             dircmp: None,
@@ -1349,6 +1645,7 @@ impl App {
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tree_device: Arc::new(crate::search::device_of),
+            props: crate::props::Props::new(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,
@@ -1517,6 +1814,7 @@ impl App {
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
+        items.push(crate::i18n::t("작업 목록 (Alt+J)", "Job list (Alt+J)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
@@ -2501,10 +2799,6 @@ impl App {
             self.status = Some(crate::i18n::t("비교 중", "Still comparing").to_string());
             return;
         }
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         let batches = view.batches();
         if batches.is_empty() {
             self.status =
@@ -2573,8 +2867,9 @@ impl App {
         right: PathBuf,
         batches: Vec<crate::dircmp::Batch>,
     ) {
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+        // a full line keeps the page and its plan: nothing is thrown away
+        if self.queue.is_full() {
+            self.status = Some(line_full());
             return;
         }
         let at = |root: &Path, rel: &Path| {
@@ -2618,16 +2913,21 @@ impl App {
             .collect();
         self.dircmp = None;
         self.status = None;
-        self.job = Some(RunningJob {
-            handle: JobHandle::spawn_batches(jobs),
-            view: ProgressView::new(JobKind::Copy),
-            kind: JobKind::Copy,
-            cancelling: false,
-            // the user's selection is not this job's to clear: no folder
-            // is "the source folder", so nothing matches
-            src_panel: 0,
-            src_cwd: PathBuf::new(),
-        });
+        let (from, to) = (
+            left.to_string_lossy().into_owned(),
+            right.to_string_lossy().into_owned(),
+        );
+        // the user's selection is not this job's to clear: no folder is "the
+        // source folder", so nothing matches
+        let plan = Plan::new(
+            tasks::Kind::Sync,
+            from,
+            to,
+            vec![left, right],
+            What::Batches(jobs),
+            JobKind::Copy,
+        );
+        self.enqueue(plan.without_source_folder());
     }
 
     fn open_compare(&mut self) {
@@ -2791,6 +3091,7 @@ impl App {
     /// Ctrl+E: the command palette over the panels.
     fn open_command_palette(&mut self) {
         self.status = None;
+        self.palette_at = Some(self.panels_at());
         self.palette = Some(crate::palette::Palette::open(
             &self.settings.keymap,
             self.job.is_some(),
@@ -2820,11 +3121,29 @@ impl App {
         // a window that came up under the palette (a finished load) could
         // not have been reached by the action's own key either
         if self.takes_keys() {
+            self.status = Some(
+                crate::i18n::t(
+                    "다른 창이 열려 있어 명령을 실행하지 않음",
+                    "Another window is open: the command was not run",
+                )
+                .into(),
+            );
+            return;
+        }
+        // it runs where it was opened, not on panels that moved meanwhile
+        if self
+            .palette_at
+            .take()
+            .is_some_and(|at| at != self.panels_at())
+        {
+            self.status = Some(panels_changed_msg().into());
             return;
         }
         crate::palette::remember(&mut self.palette_recent, action);
         self.panel_action(action);
-        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+        let now = Instant::now();
+        self.palette_guard_until = Some(now + self.palette_settle);
+        self.palette_ran_at = Some(now);
     }
 
     /// Whether a window other than the panels is on the screen and would
@@ -2839,6 +3158,8 @@ impl App {
             || self.tree.is_some()
             || self.search.is_some()
             || self.jump.is_some()
+            || self.job_list.is_some()
+            || self.props.open.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -2861,6 +3182,16 @@ impl App {
         }
         if key.code == KeyCode::Enter {
             self.palette_guard_until = Some(now + self.palette_settle);
+            return true;
+        }
+        // "delete⏎y" pasted: a confirmation key within a few ms of the
+        // Enter that ran the command was not typed by a person
+        let pasted = self
+            .palette_ran_at
+            .is_some_and(|at| now.saturating_duration_since(at) < self.palette_paste_gap);
+        let confirm = matches!(self.dialog, Some((Dialog::Confirm { .. }, _)))
+            && matches!(key.code, KeyCode::Char('y' | 'Y'));
+        if pasted && confirm {
             return true;
         }
         self.palette_guard_until = None;
@@ -3806,7 +4137,13 @@ impl App {
                     MENU_QUICK => self.panel_action(Action::QuickView),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     MENU_JUMP => self.panel_action(Action::FileJump),
-                    MENU_PALETTE => self.panel_action(Action::CommandPalette),
+                    MENU_JOBS => self.panel_action(Action::JobList),
+                    MENU_PALETTE => {
+                        self.panel_action(Action::CommandPalette);
+                        // the Enter that chose it may be held: it must not
+                        // run the first row
+                        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+                    }
                     _ => {}
                 }
             }
@@ -3917,6 +4254,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if self.dialog.is_none() {
+            self.ask_fresh = None;
+        }
         if self.palette_guard_drops(&key) {
             return;
         }
@@ -3935,6 +4275,16 @@ impl App {
         // drawn over everything but a dialog, so it takes keys before the rest
         if self.palette.is_some() {
             self.handle_palette_key(key);
+            return;
+        }
+        if self.job_list.is_some() {
+            self.handle_job_list_key(key);
+            return;
+        }
+        if self.props.open.is_some() {
+            let toggle =
+                self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::Properties);
+            self.props.handle_key(&key, toggle);
             return;
         }
         if self.tree.is_some() {
@@ -3985,8 +4335,281 @@ impl App {
 
     /// Stop the app; `cd` = the shell should follow the active panel.
     fn quit(&mut self, cd: bool) {
+        let (running, waiting) = (
+            self.queue.running().is_some() as usize,
+            self.queue.waiting(),
+        );
+        if running + waiting > 0 {
+            // jobs would be lost: ask first, and say what happens to them
+            let mut lines = vec![crate::tr!(
+                "실행 중 {running}개, 대기 {waiting}개 작업이 있음",
+                "{running} job running, {waiting} waiting"
+            )];
+            lines.push(
+                crate::i18n::t(
+                    "종료하면 실행 중인 작업은 취소하고 대기 중인 작업은 버립니다.",
+                    "Quitting cancels the running job and drops the waiting ones.",
+                )
+                .into(),
+            );
+            if self.task_job.is_some() {
+                // a delete has no way to stop part-way
+                lines.push(
+                    crate::i18n::t(
+                        "실행 중인 삭제는 중간에 멈출 수 없어 일부만 끝날 수 있습니다.",
+                        "A running delete cannot be stopped part-way: only some items may be done.",
+                    )
+                    .into(),
+                );
+            }
+            self.dialog = Some((
+                Dialog::danger(
+                    crate::i18n::t("작업이 남아 있음", "Jobs are not finished"),
+                    lines,
+                ),
+                PendingAction::QuitJobs { cd },
+            ));
+            return;
+        }
         self.cd_on_exit = cd;
         self.running = false;
+    }
+
+    /// Quit with jobs: the waiting ones are dropped, the running one is told
+    /// to stop (its worker cleans up a partial file; `main` waits for it in
+    /// [`finish_jobs`](Self::finish_jobs)).
+    fn quit_dropping_jobs(&mut self, cd: bool) {
+        self.quitting = true;
+        self.queue.drop_waiting();
+        if let Some(job) = self.job.as_mut() {
+            job.handle.cancel();
+            job.cancelling = true;
+        }
+        self.cd_on_exit = cd;
+        self.running = false;
+    }
+
+    /// Stop everything now (the app is going down on an error).
+    pub fn abort_jobs(&mut self) {
+        self.quit_dropping_jobs(false);
+    }
+
+    /// What may be left behind when the wait after quitting ran out.
+    pub fn unfinished_note(&self) -> String {
+        let mut parts = Vec::new();
+        if self.job.as_ref().is_some_and(|j| !j.handle.is_finished()) {
+            parts.push(
+                crate::i18n::t(
+                    "복사 중이던 임시 파일(.hdir-…)과, 덮어쓰던 원본이 백업 이름(.hdir-…)으로 남았을 수 있음",
+                    "a partly copied temp file (.hdir-…) may be left, and an overwritten original may remain under a backup name (.hdir-…)",
+                )
+                .to_string(),
+            );
+        }
+        if self.task_job.is_some() && self.task.is_some() {
+            parts.push(
+                crate::i18n::t(
+                    "삭제가 일부만 끝났을 수 있음",
+                    "a delete may be only partly done",
+                )
+                .to_string(),
+            );
+        }
+        parts.join(" · ")
+    }
+
+    /// After quitting: give a stopped job a moment to remove its partial
+    /// file. `false` when it was still going on at the end.
+    pub fn finish_jobs(&mut self, timeout: Duration) -> bool {
+        let end = std::time::Instant::now() + timeout;
+        loop {
+            // a running delete cannot be stopped: it is waited for, within
+            // the same limit, and its end is taken in
+            if self.task_job.is_some() {
+                self.tick_task();
+            }
+            let job_over = self.job.as_ref().is_none_or(|j| j.handle.is_finished());
+            let delete_over = self.task_job.is_none() || self.task.is_none();
+            if job_over && delete_over {
+                return true;
+            }
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // ---- job list ----
+
+    fn open_job_list(&mut self) {
+        self.status = None;
+        self.set_list_row(0);
+        self.show_listed_note();
+    }
+
+    /// The row the list's cursor is on: the job it was put on, wherever that
+    /// job is in the list now (rows move when a job ends).
+    fn list_row(&self) -> usize {
+        let Some(pos) = self.job_list else {
+            return 0;
+        };
+        let rows = self.queue.rows();
+        let last = rows.len().saturating_sub(1);
+        match pos.id.and_then(|id| rows.iter().position(|j| j.id == id)) {
+            Some(i) => i,
+            // its job was dropped from the list: stay near, but never on a
+            // live job (the next Delete would cancel it)
+            None => {
+                let row = pos.row.min(last);
+                match rows.get(row) {
+                    Some(j) if !j.state.finished() => {
+                        rows.iter().rposition(|j| j.state.finished()).unwrap_or(row)
+                    }
+                    _ => row,
+                }
+            }
+        }
+    }
+
+    fn set_list_row(&mut self, row: usize) {
+        let id = self.queue.rows().get(row).map(|j| j.id);
+        self.job_list = Some(ListPos { id, row });
+    }
+
+    /// The row under the list's cursor says why it ended, in the status line.
+    fn show_listed_note(&mut self) {
+        if self.job_list.is_none() {
+            return;
+        }
+        let row = self.list_row();
+        self.status = self
+            .queue
+            .rows()
+            .get(row)
+            .and_then(|j| j.note.clone())
+            .map(|n| n.chars().take(200).collect());
+    }
+
+    fn close_job_list(&mut self) {
+        // what was shown is dismissed; a failure that never was stays
+        self.queue.clear_seen();
+        self.job_list = None;
+        self.status = None;
+    }
+
+    fn handle_job_list_key(&mut self, key: KeyEvent) {
+        if self.job_list.is_none() {
+            return;
+        }
+        let cur = self.list_row();
+        let last = self.queue.rows().len().saturating_sub(1);
+        let page = self.page_height.max(1);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let opener = self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::JobList);
+        let menu_move = self.settings.keymap.lookup(Context::Menu, &key);
+        let mut says_something = false;
+        match key.code {
+            _ if opener => return self.close_job_list(),
+            KeyCode::Enter => {
+                let asking = self
+                    .queue
+                    .rows()
+                    .get(cur)
+                    .filter(|j| j.asking && j.state == tasks::State::Running)
+                    .map(|j| j.id);
+                self.close_job_list();
+                if let Some(id) = asking {
+                    self.ask_wanted = Some(id);
+                    self.open_pending_conflict();
+                }
+                return;
+            }
+            KeyCode::Esc => return self.close_job_list(),
+            // letters the menus move with (the vim preset's j / k)
+            KeyCode::Char(_) if menu_move == Some(Action::CursorUp) => {
+                self.set_list_row(cur.saturating_sub(1))
+            }
+            KeyCode::Char(_) if menu_move == Some(Action::CursorDown) => {
+                self.set_list_row((cur + 1).min(last))
+            }
+            KeyCode::Char('q') if plain => return self.close_job_list(),
+            KeyCode::Up => self.set_list_row(cur.saturating_sub(1)),
+            KeyCode::Down => self.set_list_row((cur + 1).min(last)),
+            KeyCode::PageUp => self.set_list_row(cur.saturating_sub(page)),
+            KeyCode::PageDown => self.set_list_row((cur + page).min(last)),
+            KeyCode::Home => self.set_list_row(0),
+            KeyCode::End => self.set_list_row(last),
+            KeyCode::Delete => {
+                self.cancel_listed(cur);
+                says_something = true;
+            }
+            KeyCode::Char('x') if plain => {
+                self.cancel_listed(cur);
+                says_something = true;
+            }
+            KeyCode::Char('c') if plain => {
+                self.queue.clear_finished();
+                self.set_list_row(cur.min(self.queue.rows().len().saturating_sub(1)));
+            }
+            _ => {}
+        }
+        // a cancel has its own message; moving shows why the row ended
+        if !says_something {
+            self.show_listed_note();
+        }
+    }
+
+    /// Cancel the job on list row `row` (waiting or running) and no other.
+    fn cancel_listed(&mut self, row: usize) {
+        let Some(id) = self.queue.rows().get(row).map(|j| j.id) else {
+            return;
+        };
+        // the user's cursor was on a job that has been dropped from the list
+        // meanwhile: nothing is cancelled in its place
+        if self.job_list.is_some_and(|p| p.id.is_some_and(|i| i != id)) {
+            self.status = Some(crate::i18n::t("이미 끝난 작업", "That job is already over").into());
+            return;
+        }
+        match self.queue.cancel(id) {
+            tasks::Cancel::Removed(held) => {
+                self.give_back_selection(id, &[]);
+                for h in &held {
+                    self.give_back_selection(*h, &[]);
+                }
+                let mut status =
+                    crate::i18n::t("대기 작업을 취소함", "Waiting job cancelled").to_string();
+                if !held.is_empty() {
+                    status.push_str(&held_note(held.len()));
+                }
+                self.status = Some(status);
+            }
+            tasks::Cancel::Running => match self.job.as_mut() {
+                Some(job) if job.id == id => {
+                    job.handle.cancel();
+                    job.cancelling = true;
+                    // its question (if any) is moot
+                    self.pending_conflict = None;
+                    self.pending_large = None;
+                    self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                }
+                _ => {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "삭제는 시작된 뒤에는 취소할 수 없음",
+                            "A delete cannot be cancelled once it has started",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            tasks::Cancel::NotLive => {
+                self.status =
+                    Some(crate::i18n::t("이미 끝난 작업", "That job is already over").into());
+            }
+        }
     }
 
     /// Directory the shell should `cd` to on exit, or `None` (quit without cd).
@@ -4526,7 +5149,6 @@ impl App {
         self.go_local_dir_focus(idx, dir, None);
     }
 
-    /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     /// Go to a file a search found: its folder, the cursor on it (and a
     /// note when the listing does not have it).
     fn go_to_found(&mut self, path: &Path) {
@@ -4537,6 +5159,7 @@ impl App {
         }
     }
 
+    /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
         self.report_missing = None;
         self.connecting[idx] = None;
@@ -4685,6 +5308,13 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                }
+            }
+            Action::JobList => self.open_job_list(),
+            Action::Properties => {
+                if self.props.open_entry(&self.panels[self.active]) {
+                    self.invalidate_probe();
+                    self.status = None;
                 }
             }
             Action::Copy => self.open_transfer(JobKind::Copy),
@@ -5990,15 +6620,13 @@ impl App {
         }
     }
 
+    /// Something runs or waits: what changes files in place (rename, undo,
+    /// restore, remote ops) is refused until it is over.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.task.is_some()
+        self.job.is_some() || self.task.is_some() || self.queue.active() > 0
     }
 
     fn open_transfer(&mut self, kind: JobKind) {
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         let names = self.selected_or_current();
         if names.is_empty() {
             return;
@@ -6027,14 +6655,25 @@ impl App {
             JobKind::Move => crate::i18n::t("이동", "Move"),
         };
         let initial = self.other_panel().cwd.to_string_lossy().into_owned();
+        // the prompt names what it will take: the selection may have been
+        // given back to the panel, away from the cursor
+        // a long name gives way, so "→ target path" always shows
+        let first = ui::fit_width(&names[0].to_string_lossy(), 20)
+            .trim_end()
+            .to_string();
+        let prompt = if names.len() == 1 {
+            crate::tr!("{first} → 대상 경로:", "{first} → target path:")
+        } else {
+            let n = names.len();
+            crate::tr!(
+                "{n}개 ({first} 외) → 대상 경로:",
+                "{n} items ({first} and more) → target path:"
+            )
+        };
         self.status = None;
         let at = self.panels_at();
         self.dialog = Some((
-            Dialog::input(
-                title,
-                crate::i18n::t("대상 경로:", "Target path:"),
-                &initial,
-            ),
+            Dialog::input(title, &prompt, &initial),
             PendingAction::Transfer { kind, sources, at },
         ));
     }
@@ -6051,10 +6690,6 @@ impl App {
     }
 
     fn start_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, input: &str) {
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
         // Only reject empty input; surrounding spaces may be part of a real name.
         // Whether the folder exists is checked by the worker (no IO here).
         if input.is_empty() {
@@ -6068,7 +6703,7 @@ impl App {
         }
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
-        let handle = if src_loc.is_remote() || dst_loc.is_remote() {
+        let (what, to) = if src_loc.is_remote() || dst_loc.is_remote() {
             // With a remote side the destination is on the other panel's
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
@@ -6076,11 +6711,13 @@ impl App {
                 Location::Local | Location::Archive(_) => resolve_dest(input, other),
                 Location::Remote(_) => other.join(input),
             };
+            let local_source = !src_loc.is_remote();
             let side = |l: Location| match l {
                 Location::Local | Location::Archive(_) => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
-            JobHandle::spawn_transfer(transfer::TransferSpec {
+            let to = dest_dir.to_string_lossy().into_owned();
+            let spec = transfer::TransferSpec {
                 kind,
                 src: side(src_loc),
                 src_dir: self.active_panel().cwd.clone(),
@@ -6091,22 +6728,491 @@ impl App {
                 dst: side(dst_loc),
                 dest_dir,
                 trash: Arc::clone(&self.trash),
-            })
+            };
+            // a remote source cannot be looked at without asking the host
+            let expect = if local_source {
+                self.expected_kinds(&sources)
+            } else {
+                Vec::new()
+            };
+            (What::Transfer { spec, expect }, to)
         } else {
-            JobHandle::spawn(JobSpec {
+            let spec = JobSpec {
                 kind,
-                sources,
+                sources: sources.clone(),
                 dest_dir: resolve_dest(input, &self.active_panel().cwd),
-            })
+            };
+            let to = spec.dest_dir.to_string_lossy().into_owned();
+            let expect = self.expected_kinds(&sources);
+            (What::Local { spec, expect }, to)
         };
-        self.job = Some(RunningJob {
+        let tkind = match kind {
+            JobKind::Copy => tasks::Kind::Copy,
+            JobKind::Move => tasks::Kind::Move,
+        };
+        let from = sources_label(&sources);
+        self.enqueue(Plan::new(tkind, from, to, sources, what, kind));
+    }
+
+    /// Which of `sources` (paths in the active panel's folder) the listing
+    /// has, with their entries. One pass over the listing, not one per source.
+    fn listed<'a>(&'a self, sources: &'a [PathBuf]) -> Vec<(&'a PathBuf, &'a crate::panel::Entry)> {
+        let panel = self.active_panel();
+        let listing = if panel.all.is_empty() {
+            &panel.entries
+        } else {
+            &panel.all
+        };
+        let mut by_name: HashMap<&OsStr, &crate::panel::Entry> =
+            HashMap::with_capacity(listing.len());
+        for e in listing {
+            by_name.entry(e.os_name.as_os_str()).or_insert(e);
+        }
+        sources
+            .iter()
+            .filter(|p| p.parent() == Some(panel.cwd.as_path()))
+            .filter_map(|p| Some((p, *by_name.get(p.file_name()?)?)))
+            .collect()
+    }
+
+    /// What each of `sources` (paths in the active panel's folder) looked
+    /// like in the listing: kind, size and time. A delete that waited
+    /// compares it with the disk when it starts. Memory only, no disk access.
+    fn expected_stamps(&self, sources: &[PathBuf]) -> Vec<(PathBuf, tasks::Stamp)> {
+        self.listed(sources)
+            .into_iter()
+            .filter_map(|(p, e)| {
+                let kind = match e.kind {
+                    EntryKind::Dir => SrcKind::Dir,
+                    EntryKind::Symlink { .. } => SrcKind::Link,
+                    EntryKind::File => SrcKind::File,
+                    EntryKind::Parent => return None,
+                };
+                let stamp = tasks::Stamp {
+                    kind,
+                    size: e.size,
+                    mtime: e.modified,
+                };
+                Some((p.clone(), stamp))
+            })
+            .collect()
+    }
+
+    /// What each of `sources` (paths in the active panel's folder) is in the
+    /// listing the user is looking at: the job checks it again when it
+    /// starts after having waited. Memory only, no disk access.
+    fn expected_kinds(&self, sources: &[PathBuf]) -> Vec<(PathBuf, SrcKind)> {
+        self.listed(sources)
+            .into_iter()
+            .filter_map(|(p, e)| {
+                let kind = match e.kind {
+                    EntryKind::Dir => SrcKind::Dir,
+                    EntryKind::Symlink { .. } => SrcKind::Link,
+                    EntryKind::File => SrcKind::File,
+                    EntryKind::Parent => return None,
+                };
+                Some((p.clone(), kind))
+            })
+            .collect()
+    }
+
+    /// Put a confirmed local delete in the line.
+    fn queue_trash(&mut self, paths: Vec<PathBuf>, asked: bool) {
+        let expect = self.expected_stamps(&paths);
+        let from = sources_label(&paths);
+        let to = crate::i18n::t("휴지통", "Trash").to_string();
+        let blockers = if asked {
+            Vec::new()
+        } else {
+            self.queue.problem_reals()
+        };
+        let what = What::Trash {
+            paths: paths.clone(),
+            expect,
+            blockers,
+        };
+        self.enqueue(Plan::new(
+            tasks::Kind::Trash,
+            from,
+            to,
+            paths,
+            what,
+            JobKind::Copy,
+        ));
+    }
+
+    /// The question for a delete of `paths` when a finished job that did not
+    /// end cleanly on them is still listed.
+    fn earlier_problem(&self, paths: &[PathBuf], host: Option<&str>) -> Option<Vec<String>> {
+        let j = self.queue.finished_problem_on(paths, host)?;
+        let why = j.note.clone().unwrap_or_default();
+        Some(vec![
+            crate::tr!(
+                "작업 #{}({} {})이 끝나지 않았음:",
+                "Job #{} ({} {}) did not finish:",
+                j.id,
+                j.meta.kind.label(),
+                ui::tail_width(&j.meta.from, 30)
+            ),
+            why.chars().take(120).collect(),
+            crate::i18n::t(
+                "그래도 지우시겠습니까? (원본이 남아 있어야 할 수 있음)",
+                "Delete anyway? (the original may be all that is left)",
+            )
+            .to_string(),
+        ])
+    }
+
+    /// The second question: Cancel is the default, so a double Enter on F8
+    /// never passes both.
+    fn ask_again_dialog(msg: Vec<String>) -> Dialog {
+        Dialog::choice_with_default(
+            crate::i18n::t("앞 작업이 끝나지 않음", "An earlier job did not finish"),
+            msg,
+            vec![
+                crate::i18n::t("취소", "Cancel").to_string(),
+                crate::i18n::t("지움", "Delete").to_string(),
+            ],
+            0,
+        )
+    }
+
+    fn run_remote_delete(
+        &mut self,
+        panel: usize,
+        session: Arc<RemoteSession>,
+        cwd: PathBuf,
+        names: Vec<OsString>,
+    ) {
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let dir = cwd.clone();
+        self.task = Some(BgTask::spawn(
+            BgKind::RemoteDelete { panel, cwd, paths },
+            move || BgResult::RemoteDelete(remote_ops::delete(&session, &dir, &names)),
+        ));
+        self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
+    }
+
+    /// Put a confirmed job in the line; it starts now when nothing is ahead.
+    fn enqueue(&mut self, mut plan: Plan) {
+        if self.queue.is_full() {
+            self.status = Some(line_full());
+            return;
+        }
+        let at = self.panels_at();
+        let (src_panel, src_at) = if plan.own_folder {
+            (self.active, at.at[self.active].clone())
+        } else {
+            (0, (None, PathBuf::new()))
+        };
+        // the items leave the selection now; they come back if the job fails
+        if plan.own_folder {
+            let from = plan.selected.as_deref().unwrap_or(&plan.meta.paths);
+            plan.meta.selection = self.take_selection(src_panel, &src_at, from);
+        }
+        let queued = Queued {
+            what: plan.what,
+            kind: plan.kind,
+            src_panel,
+            src_at,
+        };
+        let name = plan.meta.kind.label();
+        // links and `..` in the paths are resolved on a worker (a hung mount
+        // must not stop the UI): until then the job counts as overlapping
+        // anything, which only ever holds more
+        let local = queued.src_at.0.is_none();
+        let paths = plan.meta.paths.clone();
+        if local {
+            plan.meta.real = tasks::Real::Pending;
+        }
+        let e = self.queue.enqueue(plan.meta, queued);
+        if local {
+            let (tx, rx) = mpsc::channel();
+            let work = move || {
+                let _ = tx.send(tasks::resolve(&paths));
+            };
+            // tests resolve at once: no timing to wait on
+            #[cfg(test)]
+            work();
+            #[cfg(not(test))]
+            std::thread::spawn(work);
+            self.resolving.push((e.id, rx));
+            self.take_resolved();
+        }
+        self.pump_queue();
+        if self.queue.position(e.id).is_none() && self.job.as_ref().is_some_and(|j| j.id == e.id) {
+            self.ask_fresh = Some(e.id);
+        }
+        if let Some(n) = self.queue.position(e.id) {
+            self.queue.set_waited(e.id);
+            self.status = Some(crate::tr!(
+                "대기열에 넣음: {name} (앞에 {}개, 대기 {n}번째) · 목록 {}",
+                "Queued: {name} ({} ahead, waiting #{n}) · list {}",
+                e.ahead,
+                self.job_list_keys()
+            ));
+        }
+    }
+
+    /// Resolved paths that came back from the workers go to their jobs.
+    fn take_resolved(&mut self) {
+        let queue = &mut self.queue;
+        self.resolving.retain(|(id, rx)| match rx.try_recv() {
+            Ok(real) => {
+                queue.set_real(*id, real);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                queue.set_real(*id, tasks::Real::Unknown);
+                false
+            }
+        });
+    }
+
+    /// Take the selected names among `paths` (in the folder `at`) out of the
+    /// selection; they are given back if the job does not finish them.
+    fn take_selection(
+        &mut self,
+        panel: usize,
+        at: &(Option<usize>, PathBuf),
+        paths: &[PathBuf],
+    ) -> Option<tasks::SelectionBack> {
+        let p = &mut self.panels[panel];
+        let names: Vec<OsString> = paths
+            .iter()
+            .filter(|q| q.parent() == Some(at.1.as_path()))
+            .filter_map(|q| q.file_name())
+            .filter(|n| p.selected.remove(*n))
+            .map(OsString::from)
+            .collect();
+        (!names.is_empty()).then(|| tasks::SelectionBack {
+            panel,
+            server: at.0,
+            cwd: at.1.clone(),
+            names,
+        })
+    }
+
+    /// Select the items of job `id` again, except those in `done`: only when
+    /// the panel is still in that folder on that host and nothing else has
+    /// been selected since.
+    fn give_back_selection(&mut self, id: JobId, done: &[PathBuf]) {
+        let Some(sel) = self.queue.get(id).and_then(|j| j.meta.selection.clone()) else {
+            return;
+        };
+        if self.panels_at().at[sel.panel] != (sel.server, sel.cwd.clone()) {
+            return;
+        }
+        let panel = &mut self.panels[sel.panel];
+        if !panel.selected.is_empty() {
+            return;
+        }
+        let finished: std::collections::HashSet<&OsStr> =
+            done.iter().filter_map(|p| p.file_name()).collect();
+        for n in sel.names {
+            if !finished.contains(n.as_os_str()) {
+                panel.selected.insert(n);
+            }
+        }
+    }
+
+    /// The question of the running job waits for the user: say how to open it.
+    fn ask_notice(&self) -> Option<String> {
+        let job = self.job.as_ref()?;
+        if self.pending_conflict.is_none() && self.pending_large.is_none() {
+            return None;
+        }
+        if self.jump.is_some() || self.palette.is_some() {
+            // the popup takes every key: the list opens after it is closed
+            return Some(crate::tr!(
+                "작업 #{} 답 대기: Esc 후 {}",
+                "Job #{} needs an answer: Esc, then {}",
+                job.id,
+                self.job_list_keys()
+            ));
+        }
+        Some(crate::tr!(
+            "작업 #{} 답 대기: {} · F9 메뉴",
+            "Job #{} needs an answer: {} · F9 menu",
+            job.id,
+            self.job_list_keys()
+        ))
+    }
+
+    /// The status line with the waiting-question notice: a fresh message
+    /// keeps its place and the notice is appended (the message gives way when
+    /// both do not fit); with no message the notice stands alone.
+    fn status_with_notice(&self, status: Option<&str>) -> Option<String> {
+        use unicode_width::UnicodeWidthStr;
+        let Some(notice) = self.ask_notice() else {
+            return status.map(str::to_string);
+        };
+        let Some(msg) = status.filter(|m| !m.is_empty()) else {
+            return Some(notice);
+        };
+        let avail = usize::from(self.term_width).saturating_sub(1);
+        let room = avail.saturating_sub(notice.width() + 3);
+        if room < 8 {
+            return Some(notice);
+        }
+        let cut = ui::fit_width(msg, room);
+        Some(format!("{} · {notice}", cut.trim_end()))
+    }
+
+    /// The keys that open the job list, for messages.
+    fn job_list_keys(&self) -> String {
+        let keys: Vec<String> = self
+            .settings
+            .keymap
+            .keys_for(Context::Panel, Action::JobList)
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        if keys.is_empty() {
+            "(F9)".to_string()
+        } else {
+            keys.join("/")
+        }
+    }
+
+    /// Start the next waiting job when nothing runs. Called wherever a slot
+    /// may have become free: a job ended, a task ended, a job was added.
+    fn pump_queue(&mut self) {
+        self.fail_dead_waiting();
+        while !self.quitting && self.job.is_none() && self.task.is_none() {
+            let Some(start) = self.queue.next_start() else {
+                break;
+            };
+            self.start_queued(start);
+        }
+    }
+
+    /// Waiting jobs that need a server whose connection dropped fail now,
+    /// saying so; they never run against another host.
+    fn fail_dead_waiting(&mut self) {
+        let (failed, held) = self.queue.fail_waiting_where(|q| {
+            q.dead_server().map(|name| {
+                crate::tr!(
+                    "서버 연결이 끊겨 시작하지 않음: {name}",
+                    "Not started, connection lost: {name}"
+                )
+            })
+        });
+        for id in failed.iter().chain(held.iter()) {
+            self.give_back_selection(*id, &[]);
+        }
+        if !failed.is_empty() {
+            let mut status = crate::tr!(
+                "서버 연결이 끊겨 대기 작업 {}개가 실패함 (Alt+J)",
+                "Connection lost: {} waiting jobs failed (Alt+J)",
+                failed.len()
+            );
+            if !held.is_empty() {
+                status.push_str(&held_note(held.len()));
+            }
+            self.status = Some(status);
+        }
+    }
+
+    /// Spawn the worker of a job that just left the line.
+    fn start_queued(&mut self, start: tasks::Start<Queued>) {
+        let tasks::Start {
+            id,
+            spec: q,
+            waited,
+        } = start;
+        if let Some(name) = q.dead_server() {
+            let note = crate::tr!(
+                "서버 연결이 끊겨 시작하지 않음: {name}",
+                "Not started, connection lost: {name}"
+            );
+            self.status = Some(note.clone());
+            let held = self.queue.finish(id, tasks::State::Failed, Some(note));
+            self.give_back_selection(id, &[]);
+            for h in held {
+                self.give_back_selection(h, &[]);
+            }
+            return;
+        }
+        let Queued {
+            what,
+            kind,
+            src_panel,
+            src_at,
+            ..
+        } = q;
+        let running = |handle: JobHandle| RunningJob {
             handle,
             view: ProgressView::new(kind),
             kind,
+            id,
             cancelling: false,
-            src_panel: self.active,
-            src_cwd: self.active_panel().cwd.clone(),
-        });
+            src_panel,
+            src_cwd: src_at.1.clone(),
+            src_server: src_at.0,
+        };
+        // A job that never waited runs on what the user just confirmed; one
+        // that waited first checks the sources are still what was picked.
+        let checked = |expect: Vec<(PathBuf, SrcKind)>| if waited { expect } else { Vec::new() };
+        match what {
+            What::Local { spec, expect } => {
+                let expect = checked(expect);
+                let h = if expect.is_empty() {
+                    JobHandle::spawn(spec)
+                } else {
+                    JobHandle::spawn_checked(spec, expect)
+                };
+                self.job = Some(running(h));
+            }
+            What::Transfer { spec, expect } => {
+                let expect = checked(expect);
+                let h = if expect.is_empty() {
+                    JobHandle::spawn_transfer(spec)
+                } else {
+                    JobHandle::spawn_transfer_checked(spec, expect)
+                };
+                self.job = Some(running(h));
+            }
+            What::Extract(spec) => {
+                self.job = Some(running(JobHandle::spawn_extract(spec)));
+            }
+            What::Batches(batches) => {
+                self.job = Some(running(JobHandle::spawn_batches(batches)));
+            }
+            What::Trash {
+                paths,
+                expect,
+                blockers,
+            } => {
+                // a delete that waited compares size and time too
+                let expect = if waited { expect } else { Vec::new() };
+                let trash = Arc::clone(&self.trash);
+                self.task_job = Some(id);
+                self.task = Some(BgTask::spawn(BgKind::Trash, move || {
+                    // links and `..` are resolved here, off the UI thread
+                    let stopped = tasks::blocked_by(&paths, &blockers);
+                    let stopped_paths: std::collections::HashSet<&PathBuf> =
+                        stopped.iter().map(|(p, _)| p).collect();
+                    let live: Vec<PathBuf> = paths
+                        .iter()
+                        .filter(|p| !stopped_paths.contains(p))
+                        .cloned()
+                        .collect();
+                    let mut done = trash::delete_checked(&*trash, &live, &expect);
+                    for (p, why) in stopped {
+                        done.results.push((p, Err(why)));
+                    }
+                    BgResult::Trash(done)
+                }));
+                self.status =
+                    Some(crate::i18n::t("휴지통으로 이동 중…", "Moving to trash…").into());
+            }
+        }
     }
 
     /// F5 in an archive panel: take `sources` (names in the panel's folder)
@@ -6140,37 +7246,53 @@ impl App {
             ask_bytes: self.archive_ask_bytes,
         };
         // the worker plans it, and asks when it is big, before writing
-        self.begin_extract(spec);
+        self.begin_extract(spec, sources);
     }
 
-    fn large_dialog(bytes: u64) -> (Dialog, PendingAction) {
+    /// "It is big, go on?" The default is to stop: the question may come
+    /// long after it was confirmed, so a stray Enter must not start it.
+    fn large_dialog(bytes: u64, job: &str) -> (Dialog, PendingAction) {
         (
-            Dialog::confirm(
+            Dialog::choice_with_default(
                 crate::i18n::t("큰 압축 풀기", "Large extraction"),
-                vec![crate::tr!(
-                    "풀면 {} 가 됩니다. 계속할까요?",
-                    "This takes {} when extracted. Go on?",
-                    ui::human_size(bytes)
-                )],
+                vec![
+                    crate::tr!(
+                        "풀면 {} 가 됩니다. 계속할까요?",
+                        "This takes {} when extracted. Go on?",
+                        ui::human_size(bytes)
+                    ),
+                    job.to_string(),
+                ],
+                ["Go on", "Cancel"].map(String::from).to_vec(),
+                1,
             ),
             PendingAction::ExtractLarge,
         )
     }
 
-    fn begin_extract(&mut self, spec: ExtractSpec) {
-        if self.busy() {
-            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-            return;
-        }
-        let src_cwd = spec.src_cwd.clone();
-        self.job = Some(RunningJob {
-            handle: JobHandle::spawn_extract(spec),
-            view: ProgressView::new(JobKind::Copy),
-            kind: JobKind::Copy,
-            cancelling: false,
-            src_panel: self.active,
-            src_cwd,
-        });
+    fn begin_extract(&mut self, spec: ExtractSpec, sources: &[PathBuf]) {
+        let from = format!(
+            "{} · {}",
+            spec.session
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            sources_label(sources)
+        );
+        let to = spec.dest_dir.to_string_lossy().into_owned();
+        let paths = vec![spec.session.path.clone()];
+        self.enqueue(
+            Plan::new(
+                tasks::Kind::Extract,
+                from,
+                to,
+                paths,
+                What::Extract(spec),
+                JobKind::Copy,
+            )
+            .taking(sources),
+        );
     }
 
     fn next_id(&mut self) -> u64 {
@@ -6278,8 +7400,21 @@ impl App {
             | self.tick_search()
             | self.tick_jump()
             | self.tick_compare()
-            | self.tick_dircmp();
+            | self.tick_dircmp()
+            | self.props.tick();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
+        // a question held back by a prompt is asked once the prompt is over;
+        // a freed slot (or a dropped connection) is seen to at once
+        let asked = self.dialog.is_none() && self.job.is_some() && {
+            let before = self.dialog.is_some();
+            self.open_pending_conflict();
+            self.dialog.is_some() != before
+        };
+        self.take_resolved();
+        self.open_waiting_stranded();
+        let before = (self.queue.active(), self.job.is_some(), self.task.is_some());
+        self.pump_queue();
+        let pumped = before != (self.queue.active(), self.job.is_some(), self.task.is_some());
         self.track_history();
         self.sync_filter();
         // the Classic clock: redraw once the minute it shows has passed
@@ -6287,7 +7422,7 @@ impl App {
             && self
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
-        self.tick_job() || loaded || task || preview || spawned || minute
+        self.tick_job() || loaded || task || preview || spawned || minute || asked || pumped
     }
 
     /// Show the newest finished background-spawn result.
@@ -6312,8 +7447,9 @@ impl App {
         let Some(task) = self.task.take() else {
             return false;
         };
+        let queued = self.task_job.take();
         match (task.kind, result) {
-            (BgKind::Trash { panel, cwd }, Some(BgResult::Trash(tracked))) => {
+            (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
                 let TrackedDelete {
                     results,
                     undo,
@@ -6346,7 +7482,23 @@ impl App {
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
-                self.clear_selection(panel, &cwd, &done);
+                let state = if failed.is_empty() {
+                    tasks::State::Done
+                } else {
+                    tasks::State::Failed
+                };
+                if let Some(id) = queued {
+                    let held = self.queue.finish(id, state, Some(status.clone()));
+                    if state != tasks::State::Done {
+                        self.give_back_selection(id, &done);
+                    }
+                    for h in &held {
+                        self.give_back_selection(*h, &[]);
+                    }
+                    if !held.is_empty() {
+                        status.push_str(&held_note(held.len()));
+                    }
+                }
                 self.reload_both();
                 self.status = Some(status);
             }
@@ -6604,11 +7756,31 @@ impl App {
                 self.notice_stranded(&msg, &done.stranded);
             }
             _ => {
+                let mut msg =
+                    crate::i18n::t("오류: 작업이 중단됨", "Error: operation aborted").to_string();
+                if let Some(id) = queued {
+                    // a delete's worker died: some items may be gone, some not
+                    msg = crate::i18n::t(
+                        "삭제 작업이 중단됨: 일부만 지워졌을 수 있으니 목록을 확인하세요",
+                        "The delete stopped unexpectedly: some items may be deleted, check the lists",
+                    )
+                    .to_string();
+                    let held = self
+                        .queue
+                        .finish(id, tasks::State::Failed, Some(msg.clone()));
+                    self.give_back_selection(id, &[]);
+                    for h in &held {
+                        self.give_back_selection(*h, &[]);
+                    }
+                    if !held.is_empty() {
+                        msg.push_str(&held_note(held.len()));
+                    }
+                }
                 self.reload_both();
-                self.status =
-                    Some(crate::i18n::t("오류: 작업이 중단됨", "Error: operation aborted").into());
+                self.status = Some(msg);
             }
         }
+        self.pump_queue();
         true
     }
 
@@ -6619,12 +7791,20 @@ impl App {
         if stranded.is_empty() {
             return;
         }
-        if self.dialog.is_some() {
+        if !self.calm() {
+            // something else has the keyboard (or a window is open): the
+            // names go to the status line now and the notice waits its turn
             let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
             let more = self.status.take().unwrap_or_default();
             self.status = Some(format!("{more} · {}", left.join(", ")));
+            self.stranded_waiting
+                .push((cause.to_string(), stranded.to_vec()));
             return;
         }
+        self.open_stranded(cause, stranded);
+    }
+
+    fn open_stranded(&mut self, cause: &str, stranded: &[(String, String)]) {
         self.dialog = Some((
             Dialog::danger(
                 crate::i18n::t("이름 변경 실패", "Rename failed"),
@@ -6632,6 +7812,15 @@ impl App {
             ),
             PendingAction::Notice,
         ));
+    }
+
+    /// Show a rename-failure notice that had to wait.
+    fn open_waiting_stranded(&mut self) {
+        if self.stranded_waiting.is_empty() || !self.calm() {
+            return;
+        }
+        let (cause, stranded) = self.stranded_waiting.remove(0);
+        self.open_stranded(&cause, &stranded);
     }
 
     /// A remote download finished: edit it, or run the program chosen for it.
@@ -6725,34 +7914,62 @@ impl App {
         for ev in &events {
             job.view.apply(ev);
             match ev {
+                // asked once the user is not busy with something else
                 JobEvent::Conflict { dest } => {
-                    if self.dialog.is_some() {
-                        // Never replace an open dialog; ask once it closes.
-                        self.pending_conflict = Some(dest.clone());
-                    } else {
-                        self.dialog = Some((conflict_dialog(dest), PendingAction::Conflict));
-                    }
+                    self.pending_conflict = Some(dest.clone());
+                    self.queue.set_asking(job.id, true);
                 }
                 JobEvent::Large { bytes } => {
-                    if self.dialog.is_some() {
-                        self.pending_large = Some(*bytes);
-                    } else {
-                        self.dialog = Some(Self::large_dialog(*bytes));
-                    }
+                    self.pending_large = Some(*bytes);
+                    self.queue.set_asking(job.id, true);
                 }
                 JobEvent::Finished { report } => finished = Some(report.clone()),
                 _ => {}
             }
         }
+        let (id, cancelling) = (job.id, job.cancelling);
+        let v = &job.view;
+        let progress = tasks::Progress {
+            done: v.files_done,
+            total: v.files_total,
+            percent: v.percent(),
+        };
+        let line = v.status_line();
+        self.queue.set_progress(id, progress);
         match finished {
             Some(report) => self.finish_job(report),
             None => {
-                if !job.cancelling {
-                    self.status = Some(job.view.status_line());
+                self.open_pending_conflict();
+                if !cancelling {
+                    self.status = Some(self.with_queue_note(line));
                 }
             }
         }
         true
+    }
+
+    /// The running job's status line plus how many wait and how many ended
+    /// badly.
+    fn with_queue_note(&self, line: String) -> String {
+        use unicode_width::UnicodeWidthStr;
+        let mut note = String::new();
+        let waiting = self.queue.waiting();
+        if waiting > 0 {
+            note.push_str(&crate::tr!(" · 대기 {waiting}", " · {waiting} waiting"));
+        }
+        let problems = self.queue.problems();
+        if problems > 0 {
+            note.push_str(&crate::tr!(" · 문제 {problems}", " · {problems} failed"));
+        }
+        // the counts are what the user must see: a long name gives way
+        let room = usize::from(self.term_width)
+            .saturating_sub(1)
+            .saturating_sub(note.width());
+        if room > 0 && self.term_width > 0 && line.width() > room {
+            let cut = ui::fit_width(&line, room);
+            return format!("{}{note}", cut.trim_end());
+        }
+        format!("{line}{note}")
     }
 
     fn finish_job(&mut self, report: OpReport) {
@@ -6761,6 +7978,8 @@ impl App {
         };
         self.pending_conflict = None;
         self.pending_large = None;
+        self.ask_job = None;
+        self.ask_open = None;
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
@@ -6770,16 +7989,8 @@ impl App {
                 removed_dirs: report.removed_dirs.clone(),
             });
         }
-        // Only sources fully copied / moved lose their selection; skipped, partial
-        // and unprocessed ones stay selected.
-        let processed: Vec<PathBuf> = report
-            .done_sources
-            .iter()
-            .filter(|p| p.parent() == Some(job.src_cwd.as_path()))
-            .cloned()
-            .collect();
-        self.clear_selection(job.src_panel, &job.src_cwd, &processed);
-        let status = job_summary(job.kind, &report);
+        // (the selection of the sources left it when the job was confirmed)
+        let mut status = job_summary(job.kind, &report);
         // A conflict dialog may still be open for a job that just ended.
         if matches!(
             self.dialog,
@@ -6787,24 +7998,133 @@ impl App {
         ) {
             self.dialog = None;
         }
+        let (paths, exact) = self
+            .queue
+            .get(job.id)
+            .map(|j| (j.meta.paths.clone(), j.meta.exact))
+            .unwrap_or_default();
+        let end = ending(exact, &paths, &report);
+        let held = self.queue.finish_holding(
+            job.id,
+            end.state,
+            Some(status.clone()),
+            &end.hold,
+            end.undone,
+        );
+        if end.state != tasks::State::Done {
+            self.give_back_selection(job.id, &report.done_sources);
+        }
+        for h in &held {
+            self.give_back_selection(*h, &[]);
+        }
+        if !held.is_empty() {
+            status.push_str(&held_note(held.len()));
+        }
         self.reload_both();
         self.status = Some(status);
+        self.pump_queue();
     }
 
-    /// Open the queued conflict question once no other dialog is showing.
+    /// The text that names a job in a question: `#3 Copy a.txt → /dst`.
+    fn job_line(&self, id: JobId) -> String {
+        let Some(j) = self.queue.get(id) else {
+            return String::new();
+        };
+        crate::tr!(
+            "작업 #{id}: {} {} → {}",
+            "Job #{id}: {} {} → {}",
+            j.meta.kind.label(),
+            ui::tail_width(&j.meta.from, 24),
+            ui::tail_width(&j.meta.to, 30)
+        )
+    }
+
+    /// Nothing else has the keyboard: no dialog, prompt, command line, page
+    /// or menu a question could take keys from.
+    fn calm(&self) -> bool {
+        self.dialog.is_none()
+            && self.cmdline.is_none()
+            && self.filter_input.is_none()
+            && self.tree.is_none()
+            && self.screen.is_none()
+            && self.viewer.is_none()
+            && self.search.is_none()
+            && self.jump.is_none()
+            && self.palette.is_none()
+            && self.compare.is_none()
+            && self.dircmp.is_none()
+            && self.rename.is_none()
+            && self.menu.is_none()
+            && self.job_list.is_none()
+            && self.props.open.is_none()
+    }
+
+    /// Ask a job's question once nothing else has the keyboard. Until then
+    /// the worker waits (it can still be cancelled) and the UI goes on.
     fn open_pending_conflict(&mut self) {
-        if self.dialog.is_some() {
+        if !self.calm() {
             return;
         }
-        if let Some(dest) = self.pending_conflict.take()
-            && self.job.is_some()
-        {
-            self.dialog = Some((conflict_dialog(&dest), PendingAction::Conflict));
-        } else if let Some(bytes) = self.pending_large.take()
-            && self.job.is_some()
-        {
-            self.dialog = Some(Self::large_dialog(bytes));
+        let Some(id) = self.job.as_ref().map(|j| j.id) else {
+            return;
+        };
+        // a question never takes over a plain panel by itself: it opens when
+        // the user asks for it, or at once for the job just confirmed
+        let wanted = self.ask_wanted == Some(id);
+        if !wanted && self.ask_fresh != Some(id) {
+            return;
         }
+        if (self.pending_conflict.is_some() || self.pending_large.is_some()) && !wanted {
+            // keys already on their way must not answer it; the question
+            // that follows an answer gets only a very short guard
+            let soon = self.ask_answered.is_some_and(|(j, at)| {
+                j == id && (self.mono)().saturating_duration_since(at) < Duration::from_secs(1)
+            });
+            let guard = if soon {
+                self.ask_guard / 4
+            } else {
+                self.ask_guard
+            };
+            self.ask_guard_len = guard;
+            self.ask_ignore_until = (!guard.is_zero()).then(|| (self.mono)() + guard);
+        } else {
+            // asked for: no guard, but typing signs start one of full length
+            self.ask_guard_len = self.ask_guard;
+            self.ask_ignore_until = None;
+        }
+        if wanted {
+            // asked for: the job's next questions follow at once, as long as
+            // no other key is pressed
+            self.ask_fresh = Some(id);
+        }
+        self.ask_wanted = None;
+        if let Some(dest) = self.pending_conflict.take() {
+            let line = self.job_line(id);
+            self.ask_job = Some(id);
+            self.dialog = Some((conflict_dialog(&dest, &line), PendingAction::Conflict));
+            self.ask_open = Some(Asked::Conflict(dest));
+        } else if let Some(bytes) = self.pending_large.take() {
+            let line = self.job_line(id);
+            self.ask_job = Some(id);
+            self.dialog = Some(Self::large_dialog(bytes, &line));
+            self.ask_open = Some(Asked::Large(bytes));
+        }
+    }
+
+    /// The running job gets the answer to the question on screen, and only
+    /// when the question is its own.
+    fn answer_job(&mut self, answer: ConflictAnswer) {
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        if self.ask_job != Some(job.id) {
+            return;
+        }
+        job.handle.answer(answer);
+        let id = job.id;
+        self.ask_open = None;
+        self.ask_answered = Some((id, (self.mono)()));
+        self.queue.set_asking(id, false);
     }
 
     fn open_mkdir(&mut self) {
@@ -6957,6 +8277,7 @@ impl App {
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
+            Action::JobList => self.open_job_list(),
             // its commands are the panel's; here Copy restores and Delete
             // purges, so the palette's labels would mislead
             Action::CommandPalette => {
@@ -6998,7 +8319,7 @@ impl App {
     }
 
     fn open_trash_restore(&mut self) {
-        if self.task.is_some() {
+        if self.busy() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
         }
@@ -7107,8 +8428,91 @@ impl App {
     }
 
     fn handle_dialog_key(&mut self, key: KeyEvent) {
+        if matches!(
+            self.dialog,
+            Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
+        ) {
+            match self.question_key(&key) {
+                QuestionKey::Swallow => return,
+                QuestionKey::Elsewhere => {
+                    // not for the question: it waits, and the key does what
+                    // it does on whatever is underneath
+                    self.question_back_to_waiting();
+                    self.handle_key_inner(key);
+                    return;
+                }
+                QuestionKey::Dialog => {}
+            }
+        }
         self.dispatch_dialog_key(key);
         self.open_pending_conflict();
+    }
+
+    /// What a key does to the job question on screen.
+    ///
+    /// Only the keys the question has use for count: Esc, Enter, Tab and the
+    /// arrows, and plain letters. Anything else (Ctrl/Alt chords, F-keys,
+    /// Backspace, ...) is no answer and no part of answering: it sends the
+    /// question back to waiting. The guard slides: every key it swallows
+    /// restarts it, so typing (even into a window the key opened) never gets
+    /// to answer. After the guard a plain letter that is not an answer is
+    /// taken for typing as well and restarts it, so "foo" cannot end in the
+    /// `o` of Overwrite; a letter that is an answer, after a pause, answers.
+    fn question_key(&mut self, key: &KeyEvent) -> QuestionKey {
+        let now = (self.mono)();
+        let mapped = self.dialog_key(*key);
+        let chord = mapped
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let for_question = !chord
+            && matches!(
+                mapped.code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char(_)
+            );
+        if !for_question {
+            return QuestionKey::Elsewhere;
+        }
+        let guarded = self.ask_ignore_until.is_some_and(|u| now < u);
+        let answer_letter = matches!(mapped.code, KeyCode::Char(_))
+            && self.dialog.as_mut().is_some_and(|(d, _)| {
+                // a trial on a copy: does this letter pick an option?
+                !matches!(d.clone().handle_key(mapped), DialogResult::Pending)
+            });
+        let typing = matches!(mapped.code, KeyCode::Char(_)) && !answer_letter;
+        if guarded || typing {
+            let len = if self.ask_guard_len.is_zero() {
+                self.ask_guard
+            } else {
+                self.ask_guard_len
+            };
+            self.ask_ignore_until = (!len.is_zero()).then(|| now + len);
+            return QuestionKey::Swallow;
+        }
+        self.ask_ignore_until = None;
+        QuestionKey::Dialog
+    }
+
+    /// Take the job question off the screen without answering it: the job
+    /// stays blocked (and can be cancelled), the question is listed as
+    /// waiting and opens again from the job list.
+    fn question_back_to_waiting(&mut self) {
+        if let Some(asked) = self.ask_open.take() {
+            match asked {
+                Asked::Conflict(dest) => self.pending_conflict = Some(dest),
+                Asked::Large(bytes) => self.pending_large = Some(bytes),
+            }
+        }
+        self.dialog = None;
+        self.ask_job = None;
+        self.ask_fresh = None;
+        self.ask_wanted = None;
+        self.ask_ignore_until = None;
     }
 
     /// Map a key through the dialog context: bound confirm/cancel keys become
@@ -7248,21 +8652,17 @@ impl App {
                 self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
             }
             (PendingAction::Trash { paths }, DialogResult::Confirmed) => {
-                if self.busy() {
-                    self.status =
-                        Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-                    return;
+                if let Some(msg) = self.earlier_problem(&paths, None) {
+                    self.dialog = Some((
+                        Self::ask_again_dialog(msg),
+                        PendingAction::TrashAfterProblem { paths },
+                    ));
+                } else {
+                    self.queue_trash(paths, false);
                 }
-                let trash = Arc::clone(&self.trash);
-                self.task = Some(BgTask::spawn(
-                    BgKind::Trash {
-                        panel: self.active,
-                        cwd: self.active_panel().cwd.clone(),
-                    },
-                    move || BgResult::Trash(trash::delete_tracked(&*trash, &paths)),
-                ));
-                self.status =
-                    Some(crate::i18n::t("휴지통으로 이동 중…", "Moving to trash…").into());
+            }
+            (PendingAction::TrashAfterProblem { paths }, DialogResult::Chosen(1)) => {
+                self.queue_trash(paths, true);
             }
             (
                 PendingAction::RemoteDelete {
@@ -7273,19 +8673,30 @@ impl App {
                 },
                 DialogResult::Confirmed,
             ) => {
-                if self.busy() {
-                    self.status =
-                        Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
-                    return;
-                }
                 let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
-                let dir = cwd.clone();
-                self.task = Some(BgTask::spawn(
-                    BgKind::RemoteDelete { panel, cwd, paths },
-                    move || BgResult::RemoteDelete(remote_ops::delete(&session, &dir, &names)),
-                ));
-                self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
+                if let Some(msg) = self.earlier_problem(&paths, Some(&session.name)) {
+                    self.dialog = Some((
+                        Self::ask_again_dialog(msg),
+                        PendingAction::RemoteDeleteAfterProblem {
+                            panel,
+                            session,
+                            cwd,
+                            names,
+                        },
+                    ));
+                } else {
+                    self.run_remote_delete(panel, session, cwd, names);
+                }
             }
+            (
+                PendingAction::RemoteDeleteAfterProblem {
+                    panel,
+                    session,
+                    cwd,
+                    names,
+                },
+                DialogResult::Chosen(1),
+            ) => self.run_remote_delete(panel, session, cwd, names),
             (PendingAction::TrashPurge { panel, entries }, DialogResult::Confirmed) => {
                 if self.busy() {
                     self.status =
@@ -7310,13 +8721,11 @@ impl App {
                 self.start_job(kind, sources, &input);
             }
             (PendingAction::ExtractLarge, result) => {
-                if let Some(job) = &self.job {
-                    job.handle.answer(if result == DialogResult::Confirmed {
-                        ConflictAnswer::Overwrite
-                    } else {
-                        ConflictAnswer::Cancel
-                    });
-                }
+                self.answer_job(if result == DialogResult::Chosen(0) {
+                    ConflictAnswer::Overwrite
+                } else {
+                    ConflictAnswer::Cancel
+                });
             }
             (PendingAction::FavoriteAdd { path, .. }, DialogResult::Submitted(label)) => {
                 if self.add_favorite_path(&path, Some(&label)) {
@@ -7369,6 +8778,9 @@ impl App {
                     _ => {}
                 }
             }
+            (PendingAction::QuitJobs { cd }, DialogResult::Confirmed) => {
+                self.quit_dropping_jobs(cd);
+            }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Overwrite,
@@ -7377,9 +8789,7 @@ impl App {
                     DialogResult::Chosen(3) => ConflictAnswer::SkipAll,
                     _ => ConflictAnswer::Cancel,
                 };
-                if let Some(job) = &self.job {
-                    job.handle.answer(answer);
-                }
+                self.answer_job(answer);
             }
             _ => {}
         }
@@ -7490,6 +8900,8 @@ impl App {
             };
             PreviewView { title, body }
         });
+        let notice = self.ask_notice();
+        let status_text = self.status_with_notice(self.status.as_deref());
         let jump_preview = if self.jump.is_some() && quick {
             preview_view.clone()
         } else {
@@ -7499,7 +8911,7 @@ impl App {
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
-            status: self.status.as_deref(),
+            status: status_text.as_deref(),
             shell: &self.shell,
             assoc: &self.settings.assoc,
             os: std::env::consts::OS,
@@ -7535,6 +8947,10 @@ impl App {
             "{} · /: search · n: next",
             self.close_hint()
         );
+        let viewer_hint = match &notice {
+            Some(n) => format!("{n} · {viewer_hint}"),
+            None => viewer_hint,
+        };
         if let Some(tree) = self.tree.as_mut() {
             let walking = self.tree_walk.as_ref().map(|w| w.folders);
             let mode = match (tree.search_active(), walking) {
@@ -7547,7 +8963,7 @@ impl App {
             };
             let hint = crate::tree::hint(&self.settings.keymap, mode);
             let mut footer = crate::tree::Footer {
-                note: self.tree_note.clone(),
+                note: notice.clone().or_else(|| self.tree_note.clone()),
                 search: None,
             };
             if tree.search_active() {
@@ -7627,20 +9043,17 @@ impl App {
                 "Enter go · F3 view · F4 edit · Esc stop/close",
             );
             // a message set here (an editor that cannot start) shows too
-            let hint = match &self.status {
+            let hint = match status_text.as_ref() {
                 Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
                 None => hint.to_string(),
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
         } else if let Some(jv) = self.jump.as_mut() {
-            let hint = crate::i18n::t(
-                "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
-                "Enter go · F3 view · Tab .gitignore · Esc close",
+            let hint = crate::jump_view::hint_line(
+                self.status.as_deref(),
+                notice.as_deref(),
+                frame.area().width.into(),
             );
-            let hint = match &self.status {
-                Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
-                None => hint.to_string(),
-            };
             crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
         } else if let Some(cv) = self.compare.as_mut() {
             let hint = crate::i18n::t(
@@ -7654,7 +9067,7 @@ impl App {
                 "F5/Enter copy (no deletes) · Esc close · ←→ way · Space skip · = clear",
             );
             // a message set here (a direction that cannot be) shows too
-            let hint = match &self.status {
+            let hint = match status_text.as_ref() {
                 Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
                 None => hint.to_string(),
             };
@@ -7667,9 +9080,33 @@ impl App {
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
         }
+        if self.job_list.is_some() {
+            let cur = self.list_row();
+            // what the popup has room for was seen
+            let room = usize::from(frame.area().height.saturating_sub(4)).max(cur + 1);
+            self.queue.mark_seen(room);
+            menu::render(
+                frame,
+                frame.area(),
+                &tasks::list_menu(&self.queue, cur),
+                &self.theme,
+            );
+        }
+        if let Some(p) = self.props.open.as_mut() {
+            crate::props_view::render(frame, p, &self.theme);
+        }
         if let Some(p) = self.palette.as_mut() {
-            let hint = crate::i18n::t("Enter 실행 · Esc 닫기", "Enter run · Esc close");
-            crate::palette::render(frame, p, &self.theme, hint);
+            let keys = crate::i18n::t("Enter 실행 · Esc 닫기", "Enter run · Esc close");
+            // the popup is at most 76 wide
+            let width = usize::from(frame.area().width.min(76));
+            let hint = crate::jump_view::hint_line_with(
+                keys,
+                keys,
+                self.status.as_deref(),
+                notice.as_deref(),
+                width,
+            );
+            crate::palette::render(frame, p, &self.theme, &hint);
         }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
@@ -7708,6 +9145,24 @@ fn purge_verified(store: &dyn TrashBackend, wanted: &[TrashEntry]) -> PurgeRepor
             ..Default::default()
         },
     }
+}
+
+/// The status when the line is full.
+fn line_full() -> String {
+    crate::i18n::t(
+        "작업 대기열이 가득 참 (Alt+J로 목록 확인)",
+        "The job line is full (Alt+J lists the jobs)",
+    )
+    .into()
+}
+
+/// What is added to a job's end when the deletes and moves waiting behind it
+/// were held.
+fn held_note(n: usize) -> String {
+    crate::tr!(
+        " · 기다리던 작업 {n}개는 앞 작업이 끝나지 않아 실행하지 않음",
+        " · {n} waiting jobs not run: the job before them did not finish"
+    )
 }
 
 /// Status-bar text for a finished copy/move job.
@@ -8220,6 +9675,7 @@ mod tests {
                 "빠른 보기 (Ctrl+Q)",
                 "열 구성 전환 (Ctrl+L)",
                 "파일 점프 (Ctrl+P)",
+                "작업 목록 (Alt+J)",
                 "명령 팔레트 (Ctrl+E)"
             ]
         );
@@ -9113,7 +10569,13 @@ mod tests {
             app.tick();
             assert!(
                 start.elapsed() < std::time::Duration::from_secs(5),
-                "idle timeout"
+                "idle timeout {:?} {:?}",
+                app.queue
+                    .rows()
+                    .iter()
+                    .map(|j| (j.id, j.state, j.asking))
+                    .collect::<Vec<_>>(),
+                app.pending_conflict.is_some()
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -9129,6 +10591,26 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    /// Wait for a job's question and open it the way a user does for a job
+    /// that was not just confirmed: Alt+J, then Enter on its row.
+    fn wait_question(app: &mut App) {
+        let start = std::time::Instant::now();
+        while app.dialog.is_none() && app.pending_conflict.is_none() && app.pending_large.is_none()
+        {
+            app.tick();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "question timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if app.dialog.is_none() {
+            press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(app, KeyCode::Enter);
+        }
+        assert!(app.dialog.is_some(), "the question did not open");
     }
 
     fn select_down(app: &mut App) {
@@ -9243,7 +10725,13 @@ mod tests {
                 ..
             } => {
                 assert_eq!(title, "덮어쓰기 확인");
-                assert_eq!(message, &vec!["이미 존재: a.txt".to_string()]);
+                // the question names the job it comes from
+                assert_eq!(message.len(), 2, "{message:?}");
+                assert_eq!(message[0], "이미 존재: a.txt");
+                assert!(
+                    message[1].starts_with("작업 #1: 복사 a.txt → "),
+                    "{message:?}"
+                );
                 assert_eq!(options.len(), 5);
             }
             d => panic!("{d:?}"),
@@ -9357,15 +10845,17 @@ mod tests {
     }
 
     #[test]
-    fn second_f5_while_running_reports_busy() {
+    fn second_f5_while_running_opens_the_prompt_and_queues() {
         let (tmp, mut app) = fixture_job();
         start_conflict(&mut app, &tmp);
         app.dialog = None; // job stays blocked on the conflict
         press(&mut app, KeyCode::F(5));
-        assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
-        assert!(app.dialog.is_none());
+        assert!(app.dialog.is_some(), "no longer refused: it asks where to");
+        press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::F(6));
-        assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
+        assert!(app.dialog.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.queue.waiting(), 0, "nothing was confirmed");
         // Esc with no dialog cancels the running job.
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.status.as_deref(), Some("취소 중…"));
@@ -11730,6 +13220,134 @@ mod tests {
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        /// Tick until the running job holds a question (the popup stays open).
+        /// `ask_fresh` is set each time: the case where the job was just
+        /// confirmed and the question would open by itself.
+        fn tick_until_asked(app: &mut App) {
+            let start = Instant::now();
+            while app.pending_conflict.is_none() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+        }
+
+        #[test]
+        fn a_job_question_does_not_open_over_the_popup_and_waits_for_alt_j() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (tmp, mut app) = fixture_job();
+                fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+                app.panels[1].reload();
+                select_down(&mut app);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                ctrl_p(&mut app);
+                assert!(app.jump.is_some());
+                // every answer letter is query text
+                let typed = "oOsSaAkKcC o";
+                type_text(&mut app, typed);
+                tick_until_asked(&mut app);
+                assert!(app.dialog.is_none(), "the question opened over the popup");
+                assert_eq!(app.jump.as_ref().expect("still open").query, typed);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+                // the popup says a job waits for an answer
+                let text = draw_text(&mut app, 80, 24);
+                assert!(text.contains("needs an answer"), "{text}");
+                // the keys that work here, and Enter and Esc still shown
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(!text.contains("F9 menu"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = bottom.unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                    let text = draw_text(&mut app, 80, 24);
+                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
+                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                    assert!(
+                        bottom.contains("Enter") && bottom.contains("Esc 닫기"),
+                        "{bottom}"
+                    );
+                });
+                press(&mut app, KeyCode::Esc);
+                assert!(app.jump.is_none());
+                press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(&mut app, KeyCode::Enter);
+                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                press(&mut app, KeyCode::Enter); // Skip
+                wait_job(&mut app);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+            });
+        }
+
+        #[test]
+        fn going_to_a_file_leaves_a_waiting_job_and_its_selection_restore_alone() {
+            let (tmp, mut app) = fixture_job();
+            let src = tmp.path().join("src");
+            let home = app.panels[0].cwd.clone();
+            fs::create_dir(src.join("sub")).unwrap();
+            fs::write(src.join("sub/deep.txt"), "D").unwrap();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.panels[0].current().unwrap().name, "a.txt");
+            press(&mut app, KeyCode::Char(' '));
+            assert!(app.panels[0].selected.contains(OsStr::new("a.txt")));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "taken by the job");
+            ctrl_p(&mut app);
+            type_text(&mut app, "deep");
+            settle_jump(&mut app);
+            tick_until_asked(&mut app);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_none());
+            let wait = Instant::now();
+            while !app.panels[0].cwd.ends_with("sub") {
+                assert!(wait.elapsed() < Duration::from_secs(10), "no move");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.job.is_some(), "the job goes on");
+            assert!(app.pending_conflict.is_some(), "its question waits");
+            assert!(app.dialog.is_none());
+            assert!(
+                app.panels[0].selected.is_empty(),
+                "not given back elsewhere"
+            );
+            // back in the folder, cancelling the job gives the selection back
+            press(&mut app, KeyCode::Backspace);
+            let start = Instant::now();
+            while app.panels[0].cwd != home {
+                assert!(start.elapsed() < Duration::from_secs(10), "no way back");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            press(&mut app, KeyCode::Esc); // Cancel
+            wait_job(&mut app);
+            assert!(
+                app.panels[0].selected.contains(OsStr::new("a.txt")),
+                "{:?}",
+                app.panels[0].selected
+            );
         }
 
         fn texts(app: &App) -> Vec<String> {
@@ -14966,8 +16584,8 @@ mod tests {
         }
 
         #[test]
-        fn a_running_job_blocks_the_apply() {
-            let (_l, _r, mut app) = dc_app();
+        fn a_running_job_does_not_block_the_apply_it_waits_in_line() {
+            let (_l, r, mut app) = dc_app();
             open(&mut app);
             let (_t, h) = {
                 let t = tempfile::tempdir().unwrap();
@@ -14982,13 +16600,30 @@ mod tests {
                 handle: h,
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
+                id: 0,
                 cancelling: false,
                 src_panel: 0,
                 src_cwd: PathBuf::new(),
+                src_server: None,
             });
             press(&mut app, KeyCode::F(5));
-            assert!(app.dialog.is_none());
-            assert!(app.status.is_some());
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::DirApply { .. }))
+            ));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dircmp.is_none(), "the page closes");
+            assert_eq!(app.queue.waiting(), 1, "it waits for the running job");
+            assert!(!r.path().join("only left.txt").exists(), "not started yet");
+            // when the running job is over the plan runs
+            app.job = None;
+            app.tick();
+            assert!(app.job.is_some());
+            assert_eq!(app.queue.waiting(), 0);
+            wait_question(&mut app); // newer.txt exists on the right
+            press(&mut app, KeyCode::Char('o'));
+            wait_job(&mut app);
+            assert!(r.path().join("only left.txt").exists());
         }
 
         #[test]
@@ -16533,6 +18168,11 @@ mod tests {
             Dialog::Input { .. }
         ));
         press(&mut app, KeyCode::Esc);
+        // no key was pressed for the job since it was confirmed: the question
+        // does not jump out over the panel, it waits for Alt+J
+        assert!(app.dialog.is_none());
+        press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Enter);
         match &app.dialog.as_ref().expect("conflict dialog queued").0 {
             Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
             d => panic!("{d:?}"),
@@ -16630,19 +18270,32 @@ mod tests {
         press(&mut app, KeyCode::Up);
         assert_eq!(app.panels[0].cursor, 1);
         assert_eq!(app.status.as_deref(), Some("휴지통으로 이동 중…"));
+        // a copy prompt opens (it would wait in the line), Esc drops it
         press(&mut app, KeyCode::F(5));
-        assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
-        assert!(app.dialog.is_none());
+        assert!(app.dialog.is_some());
+        press(&mut app, KeyCode::Esc);
+        // a second delete (of g.txt only) is confirmed and waits behind the first
+        // (f.txt left the selection when its delete was confirmed)
+        assert!(app.panels[0].selected.is_empty());
+        press(&mut app, KeyCode::Down); // cursor g.txt
         press(&mut app, KeyCode::F(8));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .starts_with("대기열에 넣음: 삭제"),
+            "{:?}",
+            app.status
+        );
+        assert_eq!(app.queue.waiting(), 1);
         assert!(store.trashed.lock().unwrap().is_empty());
         released.store(true, Ordering::SeqCst);
         wait_idle(&mut app);
         assert_eq!(app.status.as_deref(), Some("휴지통: 1개"));
-        assert_eq!(store.trashed.lock().unwrap().len(), 1);
+        assert_eq!(store.trashed.lock().unwrap().len(), 2);
         assert!(app.panels[0].selected.is_empty());
-        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.undo.len(), 2, "one undo entry per finished job");
     }
 
     #[test]
@@ -20996,6 +22649,11 @@ mod tests {
         /// scan reports one small item without links, and a download writes
         /// `new` into the local target dir.
         fn remote_has(f: &FakeSsh, there: &'static [&'static str]) {
+            remote_has_as(f, there, transfer::IS_OTHER);
+        }
+
+        /// `there` exist on the server as the kind `code` says.
+        fn remote_has_as(f: &FakeSsh, there: &'static [&'static str], code: i32) {
             script(f, move |a| {
                 if a[0] == "pipe" {
                     let (src, dst) = crate::testutil::pipe_ends(a);
@@ -21024,14 +22682,7 @@ mod tests {
                 if let Some(rest) = c.strip_prefix("if [ -L '") {
                     let path = rest.split_once('\'').unwrap().0;
                     let hit = there.contains(&path);
-                    return Some(out(
-                        if hit {
-                            transfer::IS_OTHER
-                        } else {
-                            transfer::NOT_THERE
-                        },
-                        "",
-                    ));
+                    return Some(out(if hit { code } else { transfer::NOT_THERE }, ""));
                 }
                 if let Some(o) = crate::testutil::fake_mktemp(c) {
                     return Some(o);
@@ -21130,6 +22781,233 @@ mod tests {
                     "prod-web:/srv/data/.hdir-xfer.ABC123".to_string()
                 )]
             );
+        }
+
+        fn queue_upload_of_f_txt_behind_a_held_slot(
+            app: &mut App,
+        ) -> std::sync::mpsc::Sender<BgResult> {
+            press(app, KeyCode::Tab);
+            cursor_to(app, "f.txt");
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Undo,
+            });
+            press(app, KeyCode::F(5));
+            press(app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 1, "{:?}", app.status);
+            tx
+        }
+
+        fn a_failed_copy_from_prod(app: &mut App) {
+            let id = app
+                .queue
+                .enqueue(
+                    crate::tasks::Meta {
+                        kind: crate::tasks::Kind::Copy,
+                        from: "a.txt".into(),
+                        to: "/tmp".into(),
+                        paths: vec![PathBuf::from("/srv/data/a.txt")],
+                        host: Some("prod".into()),
+                        ..Default::default()
+                    },
+                    Queued {
+                        what: What::Batches(Vec::new()),
+                        kind: JobKind::Copy,
+                        src_panel: 0,
+                        src_at: (None, PathBuf::new()),
+                    },
+                )
+                .id;
+            app.queue.next_start();
+            app.queue.finish(
+                id,
+                crate::tasks::State::Failed,
+                Some("download failed".into()),
+            );
+        }
+
+        #[test]
+        fn a_permanent_remote_delete_asks_again_after_a_failed_download_of_it() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            a_failed_copy_from_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            match &app.dialog.as_ref().expect("asks again").0 {
+                Dialog::Choice {
+                    message, selected, ..
+                } => {
+                    assert!(message.iter().any(|m| m.contains("#1")), "{message:?}");
+                    assert_eq!(*selected, 0, "Cancel by default");
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(cmds(&f).iter().all(|c| !c.contains("rm -rf")));
+            assert!(app.task.is_none());
+        }
+
+        #[test]
+        fn a_download_that_fails_while_the_delete_dialog_is_open_is_noticed_at_enter() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(8));
+            assert!(app.dialog.is_some());
+            a_failed_copy_from_prod(&mut app); // fails while the dialog is open
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                matches!(app.dialog, Some((Dialog::Choice { .. }, _))),
+                "{:?}",
+                app.dialog
+            );
+            assert!(cmds(&f).iter().all(|c| !c.contains("rm -rf")));
+        }
+
+        #[test]
+        fn a_problem_on_another_host_or_this_computer_does_not_stop_a_remote_delete() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            let id = app
+                .queue
+                .enqueue(
+                    crate::tasks::Meta {
+                        kind: crate::tasks::Kind::Copy,
+                        paths: vec![PathBuf::from("/srv/data/a.txt")],
+                        host: None, // this computer, same spelling
+                        ..Default::default()
+                    },
+                    Queued {
+                        what: What::Batches(Vec::new()),
+                        kind: JobKind::Copy,
+                        src_panel: 0,
+                        src_at: (None, PathBuf::new()),
+                    },
+                )
+                .id;
+            app.queue.next_start();
+            app.queue.finish(id, crate::tasks::State::Failed, None);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn an_upload_skipped_without_asking_holds_the_delete_of_the_folder() {
+            let (t, mut app, f) = env();
+            remote_has_as(&f, &["/srv/data/adir"], transfer::IS_DIR);
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "adir");
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Undo,
+            });
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter); // job 1: upload adir, waits
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter); // job 2: delete adir, waits
+            assert_eq!(app.queue.waiting(), 2, "{:?}", app.status);
+            drop(tx);
+            wait_idle(&mut app);
+            assert_eq!(
+                app.queue.get(1).unwrap().state,
+                crate::tasks::State::Partial,
+                "skipped, not done"
+            );
+            assert_eq!(
+                app.queue.get(2).unwrap().state,
+                crate::tasks::State::Cancelled,
+                "{:?}",
+                app.queue.get(2).unwrap().note
+            );
+            assert!(t.path().join("adir/inner.txt").exists(), "never deleted");
+        }
+
+        #[test]
+        fn a_waiting_upload_fails_when_its_server_drops_and_never_runs_elsewhere() {
+            let (_t, mut app, f) = env();
+            remote_has(&f, &[]);
+            connect_prod(&mut app);
+            let tx = queue_upload_of_f_txt_behind_a_held_slot(&mut app);
+            // the connection drops while the job waits
+            let session = app.panels[1].location.session().unwrap().clone();
+            session.set_alive(false);
+            app.tick();
+            assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
+            let note = app.queue.get(1).unwrap().note.clone().unwrap();
+            assert!(note.contains("서버 연결이 끊겨"), "{note}");
+            assert_eq!(app.queue.waiting(), 0);
+            // even when the connection is back (the same session revived),
+            // the failed job does not run
+            session.set_alive(true);
+            drop(tx);
+            wait_idle(&mut app);
+            assert!(scps(&f).is_empty(), "{:?}", scps(&f));
+        }
+
+        #[test]
+        fn a_delete_waiting_behind_a_dropped_upload_of_the_same_file_is_held() {
+            let (_t, mut app, f) = env();
+            remote_has(&f, &[]);
+            connect_prod(&mut app);
+            let tx = queue_upload_of_f_txt_behind_a_held_slot(&mut app);
+            // delete the same file (the cursor is on it): waits too
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 2);
+            app.panels[1].location.session().unwrap().set_alive(false);
+            app.tick();
+            assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
+            assert_eq!(
+                app.queue.get(2).unwrap().state,
+                crate::tasks::State::Cancelled
+            );
+            drop(tx);
+            wait_idle(&mut app);
+            assert!(app.panels[0].cwd.join("f.txt").exists(), "never deleted");
+        }
+
+        #[test]
+        fn a_waiting_upload_still_goes_to_its_own_host_after_the_panel_moved_on() {
+            let (_t, mut app, f) = env();
+            remote_has(&f, &[]);
+            connect_prod(&mut app);
+            let tx = queue_upload_of_f_txt_behind_a_held_slot(&mut app);
+            // the right panel leaves the server for a local folder
+            let local = app.panels[0].cwd.clone();
+            app.go_local_dir(1, local);
+            wait_remote(&mut app);
+            assert!(!app.panels[1].location.is_remote());
+            drop(tx);
+            wait_idle(&mut app);
+            let sent = scps(&f);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].1.starts_with("prod-web:/srv/data/"), "{sent:?}");
+        }
+
+        #[test]
+        fn a_local_source_that_changed_while_the_upload_waited_is_not_sent() {
+            let (_t, mut app, f) = env();
+            remote_has(&f, &[]);
+            connect_prod(&mut app);
+            let tx = queue_upload_of_f_txt_behind_a_held_slot(&mut app);
+            let f_txt = app.panels[0].cwd.join("f.txt");
+            fs::remove_file(&f_txt).unwrap();
+            fs::create_dir(&f_txt).unwrap();
+            drop(tx);
+            wait_idle(&mut app);
+            assert!(scps(&f).is_empty(), "{:?}", scps(&f));
+            assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
+            assert!(f_txt.is_dir());
         }
 
         #[test]
@@ -21757,7 +23635,7 @@ mod tests {
             assert_eq!(job_summary(JobKind::Copy, &r), "Copied 3 items, 1 skipped");
             r.outcome = OpOutcome::Cancelled;
             assert_eq!(job_summary(JobKind::Move, &r), "Cancelled (3 done)");
-            let d = conflict_dialog(std::path::Path::new("/x/a b.txt"));
+            let d = conflict_dialog(std::path::Path::new("/x/a b.txt"), "");
             let text = format!("{d:?}");
             assert!(text.contains("Confirm overwrite"), "{text}");
             assert!(text.contains("Already exists: a b.txt"), "{text}");
@@ -22173,6 +24051,8 @@ mod tests {
                 d => panic!("{d:?}"),
             }
             press(&mut app, KeyCode::Enter);
+            // the entries leave the selection at confirmation, not at the end
+            assert!(app.panels[0].selected.is_empty(), "cleared when confirmed");
             wait_job(&mut app);
             assert_eq!(
                 fs::read_to_string(dst.join("readme.txt")).unwrap(),
@@ -22358,8 +24238,10 @@ mod tests {
             press(&mut app, KeyCode::F(5));
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app); // the worker planned it and asks
+            // the answer to a question that may come long after the
+            // confirmation defaults to "Cancel"
             assert!(
-                matches!(app.dialog, Some((Dialog::Confirm { .. }, _))),
+                matches!(app.dialog, Some((Dialog::Choice { selected: 1, .. }, _))),
                 "{:?}",
                 app.dialog
             );
@@ -22367,10 +24249,18 @@ mod tests {
             wait_job(&mut app);
             assert!(app.dialog.is_none());
             assert!(!dst.join("readme.txt").exists());
+            // again: a bare Enter says no
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(!dst.join("readme.txt").exists());
             // again, and agree
             press(&mut app, KeyCode::F(5));
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app);
+            press(&mut app, KeyCode::Left);
             press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert_eq!(
@@ -22689,6 +24579,2098 @@ mod tests {
         }
     }
 
+    // ---- HDIR-174: the job queue ----
+
+    mod queue {
+        use super::*;
+        use crate::tasks::State;
+
+        fn focus(app: &mut App, name: &str) {
+            let i = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} not listed"));
+            app.panels[0].cursor = i;
+        }
+
+        /// F5 / F6 on `name`, accept the default target.
+        fn confirm(app: &mut App, key: KeyCode, name: &str) {
+            focus(app, name);
+            press(app, key);
+            press(app, KeyCode::Enter);
+        }
+
+        /// Job 1: a copy of a.txt held at its overwrite question (the
+        /// question is dismissed without an answer, so the worker waits).
+        fn hold_first(app: &mut App, tmp: &TempDir) {
+            start_conflict(app, tmp);
+            app.dialog = None;
+            assert!(app.job.is_some());
+        }
+
+        /// Let job 1 go on: skip the held file.
+        fn release(app: &mut App) {
+            app.job
+                .as_ref()
+                .expect("a running job")
+                .handle
+                .answer(ConflictAnswer::Skip);
+        }
+
+        fn state_of(app: &App, id: JobId) -> State {
+            app.queue.get(id).expect("listed").state
+        }
+
+        fn note_of(app: &App, id: JobId) -> String {
+            app.queue
+                .get(id)
+                .and_then(|j| j.note.clone())
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn a_second_copy_waits_in_line_and_runs_after_the_first() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            let status = app.status.clone().unwrap();
+            assert!(status.starts_with("대기열에 넣음: 복사"), "{status}");
+            assert!(status.contains("대기 1번째"), "{status}");
+            assert_eq!(app.queue.waiting(), 1);
+            assert!(app.dialog.is_none(), "no prompt, no refusal");
+            assert!(!tmp.path().join("dst/b.txt").exists(), "waits its turn");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "B"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "OLD",
+                "skipped as answered"
+            );
+            assert_eq!(state_of(&app, 1), State::Partial, "a.txt was skipped");
+            assert_eq!(state_of(&app, 2), State::Done);
+        }
+
+        #[test]
+        fn three_jobs_run_one_at_a_time_in_the_order_confirmed() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "c.txt");
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            release(&mut app);
+            let start = Instant::now();
+            while app.job.is_some() {
+                app.tick();
+                // the line and the worker agree on who runs: never two at once
+                if let Some(j) = app.job.as_ref() {
+                    assert_eq!(app.queue.running().map(|r| r.id), Some(j.id));
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            // c.txt (job 2) finished before b.txt (job 3)
+            let order: Vec<JobId> = app.queue.rows().iter().map(|j| j.id).collect();
+            assert_eq!(order, vec![3, 2, 1], "finished, newest first");
+        }
+
+        #[test]
+        fn a_queued_job_uses_the_paths_confirmed_not_the_panels_now() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            // the user leaves both folders meanwhile
+            let elsewhere = tmp.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            app.panels[0] = Panel::new(elsewhere.clone());
+            app.panels[1] = Panel::new(elsewhere);
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "B"
+            );
+        }
+
+        #[test]
+        fn a_source_that_became_a_folder_while_waiting_is_left_alone() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            let b = tmp.path().join("src/b.txt");
+            fs::remove_file(&b).unwrap();
+            fs::create_dir(&b).unwrap();
+            fs::write(b.join("inner.txt"), "precious").unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(fs::read_to_string(b.join("inner.txt")).unwrap(), "precious");
+            assert!(!tmp.path().join("dst/b.txt").exists(), "never moved");
+            assert_eq!(state_of(&app, 2), State::Failed);
+            let note = note_of(&app, 2);
+            assert!(
+                note.contains("바뀌어서 건너뜀") && note.contains("파일 → 폴더"),
+                "{note}"
+            );
+            assert_eq!(app.undo.len(), 0, "nothing moved, nothing to undo");
+        }
+
+        #[test]
+        fn a_source_gone_while_waiting_fails_clearly_and_the_line_goes_on() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            confirm(&mut app, KeyCode::F(5), "c.txt");
+            fs::remove_file(tmp.path().join("src/b.txt")).unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Failed);
+            assert!(
+                note_of(&app, 2).contains("없어져서 건너뜀"),
+                "{}",
+                note_of(&app, 2)
+            );
+            assert_eq!(
+                state_of(&app, 3),
+                State::Done,
+                "a failure does not stop the line"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/c.txt")).unwrap(),
+                "C"
+            );
+        }
+
+        #[test]
+        fn a_job_that_never_waited_is_not_second_guessed() {
+            // the listing is stale (b.txt is a folder now) but the user just
+            // confirmed it: today's behaviour, no extra check
+            let (tmp, mut app) = fixture_job();
+            let b = tmp.path().join("src/b.txt");
+            fs::remove_file(&b).unwrap();
+            fs::create_dir(&b).unwrap();
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            wait_idle(&mut app);
+            assert!(tmp.path().join("dst/b.txt").is_dir());
+        }
+
+        fn app_with_dir_and_fake_trash() -> (TempDir, App, Fake) {
+            let tmp = tempfile::tempdir().unwrap();
+            let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+            fs::create_dir_all(src.join("d")).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("d/inner.txt"), "I").unwrap();
+            fs::write(src.join("a.txt"), "A").unwrap();
+            fs::write(dst.join("a.txt"), "OLD").unwrap();
+            let fake: Fake = Arc::new(FakeTrash::new());
+            let app = App::with_trash(src, dst, fake.clone());
+            (tmp, app, fake)
+        }
+
+        /// Job 1: copy a.txt over the one in dst, held at the question.
+        fn hold_a_txt(app: &mut App) {
+            app.panels[1].reload();
+            confirm(app, KeyCode::F(5), "a.txt");
+            wait_dialog(app);
+            app.dialog = None;
+        }
+
+        #[test]
+        fn deleting_a_folder_before_a_queued_copy_of_it_gives_the_same_result_as_by_hand() {
+            let (tmp, mut app, _fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app);
+            // job 2: delete d; job 3: copy d (queued after the delete)
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            confirm(&mut app, KeyCode::F(5), "d");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Done);
+            assert!(!tmp.path().join("src/d").exists(), "deleted first");
+            assert_eq!(state_of(&app, 3), State::Failed);
+            let note = note_of(&app, 3);
+            assert!(
+                note.contains("없어져서 건너뜀") && note.contains("d"),
+                "{note}"
+            );
+            assert!(!tmp.path().join("dst/d").exists());
+        }
+
+        #[test]
+        fn a_queued_delete_leaves_alone_what_changed_and_trashes_the_rest() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let src = tmp.path().join("src");
+            for n in ["b.txt", "c.txt", "e.txt"] {
+                fs::write(src.join(n), n).unwrap();
+            }
+            app.panels[0].reload();
+            hold_a_txt(&mut app);
+            for n in ["b.txt", "c.txt", "e.txt"] {
+                focus(&mut app, n);
+                press(&mut app, KeyCode::Char(' '));
+            }
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 1);
+            // b.txt turns into a folder, c.txt disappears
+            fs::remove_file(src.join("b.txt")).unwrap();
+            fs::create_dir(src.join("b.txt")).unwrap();
+            fs::remove_file(src.join("c.txt")).unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(src.join("b.txt").is_dir(), "the folder is not trashed");
+            assert!(!src.join("e.txt").exists(), "e.txt was trashed");
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+            let status = app.status.clone().unwrap();
+            assert!(status.contains("휴지통: 1개, 실패 2개"), "{status}");
+            assert_eq!(state_of(&app, 2), State::Failed);
+        }
+
+        #[test]
+        fn a_delete_is_held_when_the_copy_before_it_was_cancelled() {
+            let (tmp, mut app, _fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app); // copies a.txt, held at the question
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter); // delete a.txt: waits
+            assert_eq!(app.queue.waiting(), 1);
+            press(&mut app, KeyCode::Esc); // cancel the copy
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Cancelled);
+            assert_eq!(state_of(&app, 2), State::Cancelled, "the delete is held");
+            assert!(
+                note_of(&app, 2).contains("앞 작업(#1)이 온전히 끝나지 않아"),
+                "{}",
+                note_of(&app, 2)
+            );
+            assert!(tmp.path().join("src/a.txt").exists(), "the file is safe");
+            assert!(
+                app.status
+                    .as_deref()
+                    .unwrap()
+                    .contains("기다리던 작업 1개는"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn overwrite_all_does_not_leak_into_the_next_job() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            app.job
+                .as_ref()
+                .unwrap()
+                .handle
+                .answer(ConflictAnswer::OverwriteAll);
+            wait_question(&mut app); // job 2 asks for itself
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Choice { message, .. } => {
+                    assert!(message[0].contains("b.txt"), "{message:?}");
+                    assert!(message[1].starts_with("작업 #2:"), "{message:?}");
+                }
+                d => panic!("{d:?}"),
+            }
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "A"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLDB",
+                "not overwritten without being asked"
+            );
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLDB"
+            );
+        }
+
+        /// Job 1 asks about a.txt while the user is in the command line:
+        /// the question waits and the typed keys stay in the command line.
+        #[test]
+        fn a_question_waits_for_the_command_line_and_does_not_take_its_keys() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char(':'));
+            let start = Instant::now();
+            while app.pending_conflict.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            app.tick();
+            assert!(app.dialog.is_none(), "the prompt is not interrupted");
+            for c in "os".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            assert_eq!(app.cmdline.as_ref().unwrap().value, "os");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "OLD"
+            );
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(app.dialog.is_none(), "not over a plain panel by itself");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            press(&mut app, KeyCode::Enter); // the default is Skip
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn a_question_waits_while_a_menu_or_a_page_is_open() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::F(9));
+            let start = Instant::now();
+            while app.pending_conflict.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            app.tick();
+            assert!(app.dialog.is_none() && app.menu.is_some());
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(app.dialog.is_none(), "not over a plain panel by itself");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            press(&mut app, KeyCode::Esc); // cancels the job
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn undo_is_refused_while_jobs_wait_and_each_job_leaves_one_entry_after() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            confirm(&mut app, KeyCode::F(6), "c.txt");
+            app.undo.push(UndoOp::Mkdir {
+                path: tmp.path().join("nothing"),
+            });
+            ctrl_z(&mut app);
+            assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
+            assert_eq!(app.undo.len(), 1, "nothing popped");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(app.undo.len(), 3, "mkdir + one entry per finished move");
+            ctrl_z(&mut app);
+            wait_idle(&mut app);
+            assert!(
+                tmp.path().join("src/c.txt").exists(),
+                "the last job is undone first"
+            );
+            assert!(!tmp.path().join("src/b.txt").exists());
+        }
+
+        #[test]
+        fn quit_with_jobs_asks_says_how_many_and_drops_the_waiting_ones() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            press(&mut app, KeyCode::F(10));
+            assert!(app.running, "asks first");
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Confirm { message, .. } => {
+                    assert!(message[0].contains("실행 중 1개, 대기 1개"), "{message:?}");
+                    assert!(
+                        message[1].contains("대기 중인 작업은 버립니다"),
+                        "{message:?}"
+                    );
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.running && app.queue.waiting() == 1,
+                "Esc keeps everything"
+            );
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            assert_eq!(app.queue.waiting(), 0);
+            assert!(
+                app.finish_jobs(Duration::from_secs(5)),
+                "the running job stopped"
+            );
+            assert!(
+                !tmp.path().join("dst/b.txt").exists(),
+                "the waiting one never ran"
+            );
+        }
+
+        #[test]
+        fn quit_without_jobs_does_not_ask() {
+            let (_t, mut app) = fixture_job();
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running && app.dialog.is_none());
+        }
+
+        #[test]
+        fn the_list_cancels_one_waiting_job_without_touching_the_others() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            confirm(&mut app, KeyCode::F(5), "c.txt");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            assert!(app.job_list.is_some());
+            press(&mut app, KeyCode::Down); // job 2 (b.txt)
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(state_of(&app, 2), State::Cancelled);
+            assert_eq!(
+                app.queue.running().unwrap().id,
+                1,
+                "the running job goes on"
+            );
+            press(&mut app, KeyCode::Esc);
+            assert!(app.job_list.is_none());
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(!tmp.path().join("dst/b.txt").exists());
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/c.txt")).unwrap(),
+                "C"
+            );
+        }
+
+        #[test]
+        fn the_list_cancels_the_running_job_and_the_next_one_starts() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Delete); // row 0 = the running job
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Cancelled);
+            assert_eq!(state_of(&app, 2), State::Done);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "B"
+            );
+        }
+
+        #[test]
+        fn a_move_queued_behind_a_copy_of_the_same_file_gives_the_by_hand_result() {
+            let (tmp, mut app) = fixture_job();
+            let dst2 = tmp.path().join("dst2");
+            fs::create_dir(&dst2).unwrap();
+            hold_first(&mut app, &tmp); // job 1: copy a.txt over dst/a.txt
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(6));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = dst2.to_string_lossy().into_owned();
+                *cursor = value.chars().count();
+            }
+            press(&mut app, KeyCode::Enter); // job 2: move a.txt to dst2
+            assert_eq!(app.queue.waiting(), 1);
+            app.job
+                .as_ref()
+                .unwrap()
+                .handle
+                .answer(ConflictAnswer::Overwrite);
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "A"
+            );
+            assert_eq!(fs::read_to_string(dst2.join("a.txt")).unwrap(), "A");
+            assert!(
+                !tmp.path().join("src/a.txt").exists(),
+                "moved after the copy"
+            );
+            assert_eq!(
+                (state_of(&app, 1), state_of(&app, 2)),
+                (State::Done, State::Done)
+            );
+            assert_eq!(app.undo.len(), 1, "only the move can be undone");
+        }
+
+        #[test]
+        fn the_list_cursor_stays_on_its_job_when_rows_move() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt"); // job 2 asks too
+            confirm(&mut app, KeyCode::F(5), "c.txt"); // job 3
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // on job 3
+            release(&mut app); // job 1 ends: the rows reorder, job 2 asks
+            let start = Instant::now();
+            while !app.queue.running().is_some_and(|j| j.id == 2 && j.asking) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(app.dialog.is_none(), "the open list is not interrupted");
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("질문 대기"), "{text}");
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(
+                state_of(&app, 3),
+                State::Cancelled,
+                "the job under the cursor"
+            );
+            assert_eq!(state_of(&app, 2), State::Running);
+            let said = app.status.clone().unwrap();
+            assert!(said.contains("대기 작업을 취소함"), "{said}");
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(app.dialog.is_none(), "not asked over the panel by itself");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some(), "asked when the user opens it");
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+            assert!(!tmp.path().join("dst/c.txt").exists());
+        }
+
+        #[test]
+        fn cancelling_a_running_delete_from_the_list_says_it_cannot_be() {
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("f.txt"), "x").unwrap();
+            let fake = Arc::new(FakeTrash::new());
+            *fake.gate.lock().unwrap() = Some(Arc::clone(&released));
+            let mut app = App::with_trash(src.clone(), src, fake);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.task.is_some());
+            // quitting says a running delete is not stopped
+            press(&mut app, KeyCode::F(10));
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Confirm { message, .. } => {
+                    assert!(
+                        message
+                            .iter()
+                            .any(|m| m.contains("삭제는 중간에 멈출 수 없어")),
+                        "{message:?}"
+                    );
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(
+                app.status.as_deref(),
+                Some("삭제는 시작된 뒤에는 취소할 수 없음")
+            );
+            assert_eq!(app.queue.running().unwrap().state, State::Running);
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn failed_jobs_stay_in_the_list_until_it_is_dismissed() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            fs::remove_file(tmp.path().join("src/b.txt")).unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(app.queue.has_problem());
+            assert_eq!(
+                app.with_queue_note("x".into()),
+                "x · 문제 2",
+                "the skip counts too"
+            );
+            // the running line says so while jobs go on; the list shows it
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Char('j')); // not a list key: ignored
+            assert!(app.job_list.is_some());
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("#2") && text.contains("실패"), "{text}");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.queue.has_finished(), "dismissed with the list");
+        }
+
+        #[test]
+        fn the_status_line_shows_progress_how_many_wait_and_problems() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            let line = app.job.as_ref().unwrap().view.status_line();
+            assert_eq!(
+                app.with_queue_note(line.clone()),
+                format!("{line} · 대기 2")
+            );
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                assert_eq!(
+                    app.with_queue_note("Copying 0/1".into()),
+                    "Copying 0/1 · 2 waiting"
+                );
+            });
+            // 80 columns: the whole line fits on the status row
+            app.status =
+                Some(app.with_queue_note("복사 중 3/10 · 45% · 한글 파일 이름.txt".into()));
+            let text = draw_text(&mut app, 80, 24);
+            let row = text
+                .lines()
+                .find(|l| l.contains("복사 중 3/10"))
+                .expect("status row");
+            assert!(row.contains("· 대기 2"), "{row}");
+            assert!(
+                unicode_width::UnicodeWidthStr::width(row.trim_end()) <= 80,
+                "{row}"
+            );
+        }
+
+        #[test]
+        fn selection_is_cleared_for_the_queued_sources_only() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            // select b.txt, queue its copy; then select c.txt (not queued)
+            focus(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            focus(&mut app, "c.txt");
+            press(&mut app, KeyCode::Char(' '));
+            let cursor = app.panels[0].cursor;
+            release(&mut app);
+            wait_idle(&mut app);
+            // b.txt was copied (and unselected); c.txt stays selected
+            let sel = &app.panels[0].selected;
+            assert!(
+                !sel.contains(OsStr::new("b.txt")) && sel.contains(OsStr::new("c.txt")),
+                "{sel:?}"
+            );
+            assert_eq!(app.panels[0].cursor, cursor, "the cursor stays");
+        }
+
+        #[test]
+        fn mkdir_rename_and_config_are_still_refused_while_jobs_wait() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            press(&mut app, KeyCode::F(7));
+            type_str(&mut app, "nope");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.status.as_deref(), Some("작업 진행 중"));
+            assert!(!tmp.path().join("src/nope").exists());
+            press(&mut app, KeyCode::Esc); // cancel the held copy
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn the_line_has_a_limit_and_says_so() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            for _ in 0..tasks::WAITING_CAP {
+                confirm(&mut app, KeyCode::F(5), "b.txt");
+            }
+            assert_eq!(app.queue.waiting(), tasks::WAITING_CAP);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            assert!(
+                app.status.as_deref().unwrap().contains("가득"),
+                "{:?}",
+                app.status
+            );
+            assert_eq!(app.queue.waiting(), tasks::WAITING_CAP);
+            press(&mut app, KeyCode::Esc);
+            app.queue.drop_waiting();
+            wait_idle(&mut app);
+        }
+
+        // ---- review round: data-loss sequences ----
+
+        use std::cell::Cell;
+
+        thread_local! {
+            static NOW_MS: Cell<u64> = const { Cell::new(1_000_000) };
+        }
+
+        pub(super) fn advance(ms: u64) {
+            NOW_MS.with(|n| n.set(n.get() + ms));
+        }
+
+        fn fake_mono() -> Instant {
+            static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            *BASE.get_or_init(Instant::now) + Duration::from_millis(NOW_MS.with(Cell::get))
+        }
+
+        /// Wait until a job's question is waiting, then open it the way a
+        /// user does: Alt+J (a no-op when it opened by itself).
+        fn open_question(app: &mut App) {
+            let start = Instant::now();
+            while app.dialog.is_none()
+                && app.pending_conflict.is_none()
+                && app.pending_large.is_none()
+            {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no question came");
+            }
+            if app.dialog.is_none() {
+                press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(app, KeyCode::Enter); // on the asking job's row
+                app.tick();
+            }
+            assert!(app.dialog.is_some(), "the question did not open");
+        }
+
+        fn wait_pending_question(app: &mut App) {
+            let start = Instant::now();
+            while app.pending_conflict.is_none() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no question came");
+            }
+        }
+
+        fn select_names(app: &mut App, names: &[&str]) {
+            for n in names {
+                focus(app, n);
+                press(app, KeyCode::Char(' '));
+            }
+        }
+
+        fn with_dst_dir_d(app: &mut App, tmp: &TempDir, inner: Option<&str>) {
+            let d = tmp.path().join("dst/d");
+            fs::create_dir(&d).unwrap();
+            if let Some(text) = inner {
+                fs::write(d.join("inner.txt"), text).unwrap();
+            }
+            app.panels[1].reload();
+        }
+
+        // H1: a delete is held behind any job that left a source undone
+
+        #[test]
+        fn one_skip_on_a_newer_file_holds_the_delete_of_the_source_folder() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            with_dst_dir_d(&mut app, &tmp, Some("NEWER"));
+            hold_a_txt(&mut app);
+            confirm(&mut app, KeyCode::F(5), "d"); // job 2 asks about inner.txt
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter); // job 3
+            release(&mut app);
+            open_question(&mut app);
+            press(&mut app, KeyCode::Char('s')); // Skip
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Partial);
+            assert_eq!(state_of(&app, 3), State::Cancelled);
+            assert!(tmp.path().join("src/d/inner.txt").exists());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_clean_copy_does_not_hold_the_delete_that_follows_it() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app);
+            confirm(&mut app, KeyCode::F(5), "d");
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Done);
+            assert_eq!(state_of(&app, 3), State::Done);
+            assert!(tmp.path().join("dst/d/inner.txt").exists());
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        fn report(outcome: OpOutcome) -> OpReport {
+            OpReport {
+                outcome,
+                ..OpReport::failed("")
+            }
+        }
+
+        fn ends(exact: bool, paths: &[&str], r: &OpReport) -> (State, Vec<PathBuf>) {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let e = ending(exact, &paths, r);
+            (e.state, e.hold)
+        }
+
+        #[test]
+        fn how_a_job_ends_decides_what_it_holds() {
+            let all = vec![PathBuf::from("/s/a"), PathBuf::from("/s/b")];
+            // clean: nothing held
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = all.clone();
+            assert_eq!(ends(true, &["/s/a", "/s/b"], &r), (State::Done, vec![]));
+            // a source not in done_sources (a FIFO, a special file)
+            r.done_sources = vec![PathBuf::from("/s/a")];
+            assert_eq!(
+                ends(true, &["/s/a", "/s/b"], &r),
+                (State::Partial, vec![PathBuf::from("/s/b")])
+            );
+            // anything skipped, partial or changed: every overlap is held
+            for set in [
+                |r: &mut OpReport| r.skipped = 1,
+                |r: &mut OpReport| r.partial = 1,
+                |r: &mut OpReport| r.changed = 1,
+            ] {
+                let mut r = report(OpOutcome::Done);
+                r.done_sources = all.clone();
+                set(&mut r);
+                assert_eq!(
+                    ends(true, &["/s/a", "/s/b"], &r),
+                    (State::Partial, all.clone())
+                );
+            }
+            // an extraction names the archive; refused entries are skipped ones
+            let mut r = report(OpOutcome::Done);
+            r.skipped = 2;
+            assert_eq!(
+                ends(false, &["/s/z.zip"], &r),
+                (State::Partial, vec![PathBuf::from("/s/z.zip")])
+            );
+            let clean = report(OpOutcome::Done);
+            assert_eq!(ends(false, &["/s/z.zip"], &clean), (State::Done, vec![]));
+            // failed and cancelled hold everything
+            for o in [OpOutcome::Cancelled, OpOutcome::Failed("x".into())] {
+                let r = report(o);
+                assert_eq!(ends(true, &["/s/a"], &r).1, vec![PathBuf::from("/s/a")]);
+            }
+        }
+
+        // H2: a question never opens by itself over a plain panel
+
+        #[test]
+        fn a_question_waits_while_the_properties_popup_is_open() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            release(&mut app);
+            wait_pending_question(&mut app);
+            press_mods(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+            assert!(app.props.open.is_some());
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+            assert!(app.dialog.is_none(), "opened over the popup");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.props.open.is_none());
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+            assert!(app.dialog.is_some(), "asked once the popup is closed");
+        }
+
+        #[test]
+        fn a_question_that_comes_later_waits_for_alt_j_and_stray_keys_do_nothing() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            release(&mut app);
+            wait_pending_question(&mut app); // job 2 asks about b.txt
+            app.tick();
+            assert!(app.dialog.is_none(), "not opened over the panel");
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("작업 #2") && text.contains("Alt+J"), "{text}");
+            // keys that would answer it do nothing to it
+            for (code, mods) in [
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Right, KeyModifiers::NONE),
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Char('o'), KeyModifiers::NONE),
+                (KeyCode::Char('o'), KeyModifiers::CONTROL),
+                // (Esc is left out: on a plain panel it stops the running job)
+            ] {
+                press_mods(&mut app, code, mods);
+                app.tick();
+            }
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLDB"
+            );
+            // progress messages do not erase the notice
+            app.status = Some("복사 중 1/1".into());
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("작업 #2") && text.contains("Alt+J"), "{text}");
+            // Alt+J lists the jobs; Enter on the asking one opens its question
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            assert!(app.dialog.is_none() && app.job_list.is_some());
+            press(&mut app, KeyCode::Enter);
+            match &app.dialog.as_ref().expect("opened by Alt+J").0 {
+                Dialog::Choice { message, .. } => {
+                    assert!(message[1].starts_with("작업 #2:"), "{message:?}")
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLDB"
+            );
+        }
+
+        #[test]
+        fn a_question_right_after_confirming_opens_at_once_and_ignores_keys_in_flight() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(300);
+            confirm(&mut app, KeyCode::F(5), "a.txt");
+            wait_dialog(&mut app);
+            // the user's next keys were already on their way
+            for code in [KeyCode::Right, KeyCode::Enter, KeyCode::Char('o')] {
+                press(&mut app, code);
+            }
+            assert!(app.dialog.is_some(), "still asking");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "OLD"
+            );
+            advance(301);
+            press(&mut app, KeyCode::Char('o'));
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "A"
+            );
+        }
+
+        #[test]
+        fn a_second_question_of_the_same_job_opens_while_the_user_answers() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[1].reload();
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            press(&mut app, KeyCode::Char('s'));
+            let start = Instant::now();
+            while app.job.is_some() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(app.dialog.is_some(), "the next conflict follows the answer");
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn control_and_alt_letters_do_not_answer_a_choice() {
+            let (tmp, mut app) = fixture_job();
+            start_conflict(&mut app, &tmp);
+            press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+            // not an answer: the question goes back to waiting
+            assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+            assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        // M1: the selection moves with the job
+
+        #[test]
+        fn the_selection_of_queued_items_is_cleared_when_the_job_is_confirmed() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            select_names(&mut app, &["b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.panels[0].selected.is_empty(),
+                "{:?}",
+                app.panels[0].selected
+            );
+            assert_eq!(app.queue.waiting(), 1);
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        fn confirm_to(app: &mut App, key: KeyCode, target: &str) {
+            press(app, key);
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = target.to_string();
+                *cursor = value.chars().count();
+            }
+            press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn items_come_back_selected_when_their_job_fails() {
+            let (_tmp, mut app) = fixture_job();
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder");
+            assert!(app.panels[0].selected.is_empty(), "cleared at confirmation");
+            wait_idle(&mut app);
+            let sel = &app.panels[0].selected;
+            assert!(
+                sel.contains(OsStr::new("a.txt")) && sel.contains(OsStr::new("b.txt")),
+                "{sel:?}"
+            );
+        }
+
+        #[test]
+        fn they_do_not_come_back_over_a_newer_selection() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            app.panels[0].reload();
+            hold_first(&mut app, &tmp);
+            select_names(&mut app, &["b.txt"]);
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder");
+            select_names(&mut app, &["c.txt"]); // something else, meanwhile
+            release(&mut app);
+            wait_idle(&mut app);
+            let sel = &app.panels[0].selected;
+            assert!(
+                sel.contains(OsStr::new("c.txt")) && !sel.contains(OsStr::new("b.txt")),
+                "{sel:?}"
+            );
+        }
+
+        #[test]
+        fn a_cancelled_waiting_job_gives_its_selection_back() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            select_names(&mut app, &["b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        // M2: a delete confirmed after an overlapping job went wrong
+
+        #[test]
+        fn a_delete_confirmed_after_a_failed_copy_of_it_asks_again() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            focus(&mut app, "a.txt");
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder"); // copy a.txt: fails
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Failed);
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            match &app.dialog.as_ref().expect("asks again").0 {
+                Dialog::Choice {
+                    message, selected, ..
+                } => {
+                    assert!(message.iter().any(|m| m.contains("#1")), "{message:?}");
+                    assert_eq!(*selected, 0, "the default is Cancel");
+                }
+                d => panic!("{d:?}"),
+            }
+            // a double Enter on F8 does not pass both questions
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none() && app.queue.active() == 0);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(tmp.path().join("src/a.txt").exists());
+            assert_eq!(app.queue.active(), 0, "nothing was queued");
+            // on a second, deliberate yes it goes on
+            focus(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(!tmp.path().join("src/a.txt").exists());
+        }
+
+        #[test]
+        fn a_delete_of_something_else_does_not_ask() {
+            let (tmp, mut app, _fake) = app_with_dir_and_fake_trash();
+            focus(&mut app, "a.txt");
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder");
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Failed);
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert!(!tmp.path().join("src/d").exists());
+        }
+
+        // M4: overlap is by where the paths really are
+
+        #[cfg(unix)]
+        #[test]
+        fn a_delete_spelled_through_a_link_is_held_behind_a_stopped_copy_of_the_real_folder() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app); // job 1: copy src/a.txt, held at its question
+            let link = tmp.path().join("lnk");
+            std::os::unix::fs::symlink(tmp.path().join("src"), &link).unwrap();
+            let paths = vec![link.join("a.txt")];
+            let what = What::Trash {
+                paths: paths.clone(),
+                expect: Vec::new(),
+                blockers: Vec::new(),
+            };
+            app.enqueue(Plan::new(
+                tasks::Kind::Trash,
+                "a.txt".into(),
+                "휴지통".into(),
+                paths,
+                what,
+                JobKind::Copy,
+            ));
+            assert_eq!(app.queue.waiting(), 1);
+            app.job.as_mut().unwrap().handle.cancel();
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Cancelled);
+            assert_eq!(state_of(&app, 2), State::Cancelled, "held");
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(tmp.path().join("src/a.txt").exists());
+        }
+
+        // ---- second review ----
+
+        #[test]
+        fn a_question_opened_from_the_list_lets_the_next_ones_of_that_job_open_at_once() {
+            let (tmp, mut app) = fixture_job();
+            let more = ["b.txt", "c.txt", "d.txt"];
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            fs::write(tmp.path().join("src/d.txt"), "D").unwrap();
+            for n in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[0].reload();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp); // job 1 holds the slot
+            select_names(&mut app, &["a.txt", "b.txt", "c.txt", "d.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter); // job 2: four conflicts, waits
+            release(&mut app);
+            open_question(&mut app); // Alt+J, Enter: the first one
+            for _ in 0..=more.len() {
+                press(&mut app, KeyCode::Char('s'));
+                let start = Instant::now();
+                while app.job.is_some() && app.dialog.is_none() {
+                    app.tick();
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                }
+                if app.job.is_none() {
+                    break;
+                }
+                assert!(app.dialog.is_some(), "the next one opens at once");
+            }
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_key_pressed_in_between_stops_the_questions_opening_by_themselves() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("src/c.txt"), "C").unwrap();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[0].reload();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            select_names(&mut app, &["a.txt", "b.txt", "c.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            release(&mut app);
+            open_question(&mut app);
+            press(&mut app, KeyCode::Char('s'));
+            // the user does something else instead of waiting
+            app.dialog = None;
+            press(&mut app, KeyCode::Down);
+            let start = Instant::now();
+            while app.pending_conflict.is_none() && app.job.is_some() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            app.tick();
+            assert!(app.dialog.is_none(), "waits for Alt+J again");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Esc); // cancel the job
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn the_guard_between_consecutive_questions_is_much_shorter() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(400);
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            advance(401);
+            press(&mut app, KeyCode::Char('s'));
+            let start = Instant::now();
+            while app.job.is_some() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(app.dialog.is_some());
+            advance(150); // past a quarter of the guard, far short of all of it
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_question_long_after_an_answer_gets_the_full_guard_again() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(400);
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            advance(401);
+            press(&mut app, KeyCode::Char('s'));
+            advance(3000); // the next question comes a long time after the answer
+            let start = Instant::now();
+            while app.job.is_some() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(app.dialog.is_some());
+            advance(150);
+            press(&mut app, KeyCode::Char('s')); // a key in flight: swallowed
+            assert!(app.dialog.is_some(), "still asking");
+            advance(401); // the swallowed key restarted the guard
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_long_name_is_shortened_so_the_target_path_label_always_shows() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let (tmp, mut app) = fixture_job();
+                    let long = "아주아주 긴 한글 파일 이름 ".repeat(5) + ".txt";
+                    fs::write(tmp.path().join("src").join(&long), "L").unwrap();
+                    app.panels[0].reload();
+                    for pick in [vec![long.as_str()], vec![long.as_str(), "a.txt"]] {
+                        select_names(&mut app, &pick);
+                        press(&mut app, KeyCode::F(5));
+                        let text = draw_text(&mut app, 80, 24);
+                        let label = if lang == crate::i18n::Lang::Ko {
+                            "대상 경로"
+                        } else {
+                            "target path"
+                        };
+                        assert!(text.contains(label), "{text}");
+                        press(&mut app, KeyCode::Esc);
+                        app.panels[0].selected.clear();
+                    }
+                });
+            }
+        }
+
+        // ---- the guard slides; keys that are no answer put the question back ----
+
+        const GUARD: u64 = 400;
+
+        /// A copy of a.txt over an existing one: the question opens by itself
+        /// right after the confirmation, with the real guard on the injected
+        /// clock.
+        pub(super) fn question_at_t0() -> (TempDir, App) {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            confirm(&mut app, KeyCode::F(5), "a.txt");
+            wait_dialog(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            (tmp, app)
+        }
+
+        pub(super) fn dst_a(tmp: &TempDir) -> String {
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap()
+        }
+
+        pub(super) fn finish_by_skipping(app: &mut App) {
+            advance(GUARD + 1);
+            if app.dialog.is_none() {
+                press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(app, KeyCode::Enter);
+            }
+            press(app, KeyCode::Char('s'));
+            wait_idle(app);
+        }
+
+        #[test]
+        fn typing_into_a_window_a_key_opened_never_answers_the_question() {
+            // Alt+F7 (find files) is not an answer: wherever in the guard it
+            // is pressed, the question goes back and the find prompt gets "foo"
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                }
+                match &app.dialog.as_ref().expect("the find prompt").0 {
+                    Dialog::Input { value, .. } => assert_eq!(value, "foo", "after {after}"),
+                    d => panic!("after {after} ms: {d:?}"),
+                }
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                assert!(app.pending_conflict.is_some(), "waiting, not lost");
+                assert!(app.job.is_some());
+                press(&mut app, KeyCode::Esc); // closes the find prompt
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn ctrl_p_pressed_as_the_question_opens_gets_the_typing_not_the_question() {
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                    app.tick();
+                }
+                let jump = app.jump.as_ref().expect("the jump popup opened");
+                assert_eq!(jump.query, "foo", "after {after} ms");
+                assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                press(&mut app, KeyCode::Esc);
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn a_function_key_or_ctrl_chord_puts_the_question_back_and_does_its_own_thing() {
+            for (code, mods) in [
+                (KeyCode::F(3), KeyModifiers::NONE),
+                (KeyCode::Char('f'), KeyModifiers::CONTROL),
+                (KeyCode::F(10), KeyModifiers::NONE),
+            ] {
+                let (tmp, mut app) = question_at_t0();
+                assert!(app.ask_fresh.is_some());
+                press_mods(&mut app, code, mods);
+                assert!(
+                    !matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                    "{code:?}"
+                );
+                assert!(app.pending_conflict.is_some(), "{code:?}: still waiting");
+                assert!(app.ask_fresh.is_none() && app.ask_wanted.is_none());
+                assert!(
+                    app.queue.running().is_some_and(|j| j.asking),
+                    "still listed"
+                );
+                assert!(
+                    app.ask_notice().is_some_and(|n| n.contains("Alt+J")),
+                    "notice"
+                );
+                assert_eq!(dst_a(&tmp), "OLD");
+                // whatever the key opened is closed again
+                app.dialog = None;
+                app.viewer = None;
+                app.screen = None;
+                app.menu = None;
+                app.cmdline = None;
+                app.search = None;
+                app.tree = None;
+                app.filter_input = None;
+                app.compare = None;
+                app.dircmp = None;
+                app.rename = None;
+                app.job_list = None;
+                app.running = true;
+                // the job is still blocked and can be answered from the list
+                finish_by_skipping(&mut app);
+            }
+        }
+
+        #[test]
+        fn letters_every_120_ms_for_two_seconds_never_answer() {
+            let (tmp, mut app) = question_at_t0();
+            for i in 0..17 {
+                advance(120);
+                press(&mut app, KeyCode::Char(['o', 's', 'c'][i % 3]));
+                assert!(
+                    matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                    "key {i} answered"
+                );
+            }
+            assert_eq!(dst_a(&tmp), "OLD");
+            // a pause as long as the guard, then an answer letter works
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Char('o'));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "A");
+        }
+
+        #[test]
+        fn a_letter_that_is_no_answer_is_a_sign_of_typing_and_restarts_the_guard() {
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1); // the guard ran out
+            press(&mut app, KeyCode::Char('x')); // no answer: typing
+            advance(150);
+            press(&mut app, KeyCode::Char('o'));
+            assert!(app.dialog.is_some(), "swallowed");
+            assert_eq!(dst_a(&tmp), "OLD");
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Char('o'));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "A");
+        }
+
+        #[test]
+        fn arrows_and_tab_after_the_guard_still_move_the_choice() {
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Left);
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Enter); // the default: Skip
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "OLD");
+        }
+
+        #[test]
+        fn questions_answered_at_a_normal_pace_still_work() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(tmp.path().join("src").join(n), "NEW").unwrap();
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[0].reload();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            select_names(&mut app, &["a.txt", "b.txt", "c.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            for letter in ['o', 'o', 's'] {
+                advance(700); // a person reading the question
+                press(&mut app, KeyCode::Char(letter));
+                let start = Instant::now();
+                while app.job.is_some() && app.dialog.is_none() {
+                    app.tick();
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                }
+            }
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "NEW");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "NEW"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/c.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn mouse_paste_and_resize_events_do_not_answer() {
+            use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.handle_event(Event::Mouse(click));
+            app.handle_event(Event::Paste("o".into()));
+            app.handle_event(Event::Resize(100, 30));
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            assert_eq!(dst_a(&tmp), "OLD");
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_large_extraction_question_goes_back_the_same_way() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            let id = app.job.as_ref().unwrap().id;
+            app.pending_large = Some(5 << 30);
+            app.ask_fresh = Some(id);
+            app.open_pending_conflict();
+            assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+            assert!(!matches!(
+                app.dialog,
+                Some((_, PendingAction::ExtractLarge))
+            ));
+            assert_eq!(app.pending_large, Some(5 << 30), "waiting, not lost");
+            assert!(app.ask_fresh.is_none());
+            app.dialog = None;
+            app.job.as_mut().unwrap().handle.cancel();
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_rename_failure_notice_waits_for_a_calm_screen_and_is_not_lost() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':')); // the command line has the keys
+            assert!(app.cmdline.is_some());
+            app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
+            assert!(app.dialog.is_none(), "not over the command line");
+            assert!(app.status.as_deref().unwrap_or("").contains("a.tmp"));
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(
+                matches!(app.dialog, Some((_, PendingAction::Notice))),
+                "shown once the screen is calm"
+            );
+        }
+
+        // N5: the notice does not hide a fresh message
+
+        #[test]
+        fn the_waiting_question_notice_shares_the_line_with_a_message_in_both_languages() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let (tmp, mut app) = fixture_job();
+                    fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+                    app.panels[1].reload();
+                    hold_first(&mut app, &tmp);
+                    confirm(&mut app, KeyCode::F(5), "b.txt");
+                    release(&mut app);
+                    wait_pending_question(&mut app);
+                    app.tick();
+                    let wide = "새 메시지 ".repeat(30);
+                    for msg in ["새 메시지", wide.as_str()] {
+                        app.status = Some(msg.to_string());
+                        let text = draw_text(&mut app, 80, 24);
+                        let line = text
+                            .lines()
+                            .find(|l| l.contains("Alt+J"))
+                            .unwrap_or_else(|| panic!("no notice: {text}"));
+                        assert!(line.contains("F9"), "{line}");
+                        assert!(
+                            line.contains("메시지") || line.contains("새"),
+                            "the message stays: {line}"
+                        );
+                        assert!(unicode_width::UnicodeWidthStr::width(line) <= 80, "{line}");
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    app.queue.drop_waiting();
+                });
+            }
+        }
+
+        // N4: a folder is held to its kind only
+
+        #[test]
+        fn a_folder_that_lost_an_entry_while_its_delete_waited_is_still_deleted() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app);
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter); // job 2: delete d, waits
+            // something is moved out of it meanwhile: the folder's own time moves
+            fs::rename(
+                tmp.path().join("src/d/inner.txt"),
+                tmp.path().join("moved-out.txt"),
+            )
+            .unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Done, "{}", note_of(&app, 2));
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_folder_that_became_a_file_is_not_deleted() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            hold_a_txt(&mut app);
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            fs::remove_dir_all(tmp.path().join("src/d")).unwrap();
+            fs::write(tmp.path().join("src/d"), "now a file").unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(state_of(&app, 2), State::Failed);
+        }
+
+        // M4 leftover: spelled through a link, caught by the worker
+
+        #[cfg(unix)]
+        #[test]
+        fn a_delete_through_a_link_after_a_problem_job_is_stopped_by_the_worker() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            focus(&mut app, "a.txt");
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder"); // job 1 fails
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Failed);
+            let link = tmp.path().join("lnk");
+            std::os::unix::fs::symlink(tmp.path().join("src"), &link).unwrap();
+            app.queue_trash(vec![link.join("a.txt")], false);
+            wait_idle(&mut app);
+            assert!(tmp.path().join("src/a.txt").exists());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(state_of(&app, 2), State::Failed);
+            assert!(note_of(&app, 2).contains("#1"), "{}", note_of(&app, 2));
+            // trying again asks: the stopped delete is listed
+            assert!(app.earlier_problem(&[link.join("a.txt")], None).is_some());
+        }
+
+        // Lows
+
+        #[test]
+        fn the_note_about_held_jobs_does_not_call_them_all_deletes() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let n = held_note(2);
+                    assert!(
+                        !n.contains("삭제") && !n.to_lowercase().contains("delete"),
+                        "{n}"
+                    );
+                });
+            }
+        }
+
+        #[test]
+        fn the_state_column_shows_how_many_were_left_in_full() {
+            let mut q: tasks::Queue<()> = tasks::Queue::new();
+            let m = tasks::Meta {
+                kind: tasks::Kind::Copy,
+                from: "src".into(),
+                to: "dst".into(),
+                paths: vec![PathBuf::from("/s")],
+                ..Default::default()
+            };
+            let id = q.enqueue(m, ()).id;
+            q.next_start();
+            q.finish_holding(id, State::Partial, None, &[PathBuf::from("/s")], 10);
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let row = tasks::row_text(q.get(id).unwrap());
+                assert!(row.contains("done, 10 left "), "{row}");
+            });
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                let row = tasks::row_text(q.get(id).unwrap());
+                assert!(row.contains("완료·10개 못함 "), "{row}");
+            });
+        }
+
+        #[test]
+        fn what_the_user_selects_again_while_the_job_runs_stays_selected() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp); // job 1 copies a.txt, held
+            select_names(&mut app, &["a.txt"]); // selected again while it runs
+            app.job
+                .as_ref()
+                .unwrap()
+                .handle
+                .answer(ConflictAnswer::Overwrite); // so a.txt is done
+            wait_idle(&mut app);
+            assert!(
+                app.panels[0].selected.contains(OsStr::new("a.txt")),
+                "{:?}",
+                app.panels[0].selected
+            );
+        }
+
+        #[test]
+        fn the_question_line_shows_the_end_of_a_long_destination() {
+            let (tmp, mut app) = fixture_job();
+            let deep = tmp
+                .path()
+                .join("dst")
+                .join("a-very-long-folder-name-".repeat(3));
+            fs::create_dir_all(deep.join("final-end")).unwrap();
+            fs::write(deep.join("final-end/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            focus(&mut app, "a.txt");
+            confirm_to(
+                &mut app,
+                KeyCode::F(5),
+                &deep.join("final-end").to_string_lossy(),
+            );
+            wait_dialog(&mut app);
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("final-end"), "{text}");
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn the_copy_prompt_names_what_it_will_copy() {
+            let (_tmp, mut app) = fixture_job();
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Input { prompt, .. } => {
+                    assert!(prompt.contains("a.txt") && prompt.contains('2'), "{prompt}");
+                }
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Esc);
+            // one item: its name
+            let (_tmp, mut app) = fixture_job();
+            focus(&mut app, "b.txt");
+            press(&mut app, KeyCode::F(6));
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Input { prompt, .. } => assert!(prompt.contains("b.txt"), "{prompt}"),
+                d => panic!("{d:?}"),
+            }
+        }
+
+        // M3: a delete that waited compares size and time too
+
+        #[test]
+        fn a_queued_delete_holds_when_the_file_changed_size_or_time() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let src = tmp.path().join("src");
+            fs::write(src.join("grew.txt"), "1").unwrap();
+            fs::write(src.join("touched.txt"), "same").unwrap();
+            app.panels[0].reload();
+            hold_a_txt(&mut app);
+            select_names(&mut app, &["grew.txt", "touched.txt"]);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            fs::write(src.join("grew.txt"), "12345").unwrap();
+            let f = fs::File::options()
+                .write(true)
+                .open(src.join("touched.txt"))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+                .unwrap();
+            drop(f);
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(src.join("grew.txt").exists() && src.join("touched.txt").exists());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(state_of(&app, 2), State::Failed);
+            assert!(note_of(&app, 2).contains("바뀌어"), "{}", note_of(&app, 2));
+        }
+
+        // M5: quit waits for a delete too
+
+        #[test]
+        fn quit_waits_for_a_running_delete_and_says_when_it_could_not() {
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("f.txt"), "x").unwrap();
+            let fake = Arc::new(FakeTrash::new());
+            *fake.gate.lock().unwrap() = Some(Arc::clone(&released));
+            let mut app = App::with_trash(src.clone(), src.clone(), fake);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            // the delete is stuck: the wait ends at the limit and says so
+            assert!(!app.finish_jobs(Duration::from_millis(50)));
+            assert!(
+                app.unfinished_note().contains("삭제"),
+                "{}",
+                app.unfinished_note()
+            );
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert!(app.task.is_none(), "its end was taken in");
+        }
+
+        #[test]
+        fn a_stopped_copy_that_did_not_end_in_time_names_the_backup_risk() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            let note = app.unfinished_note();
+            assert!(note.contains(".hdir-") && note.contains("백업"), "{note}");
+            app.abort_jobs();
+            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert_eq!(app.unfinished_note(), "", "nothing left to say");
+        }
+
+        // Low
+
+        #[test]
+        fn the_waiting_and_failed_counts_survive_a_long_name_at_80_columns() {
+            let (tmp, mut app) = fixture_job();
+            let long = "아주아주 긴 한글 파일 이름 ".repeat(6) + ".txt";
+            fs::write(tmp.path().join("src").join(&long), "L").unwrap();
+            app.panels[0].reload();
+            app.term_width = 80;
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            let mut view = ProgressView::new(JobKind::Copy);
+            view.files_total = 10;
+            view.files_done = 3;
+            view.bytes_total = 100;
+            view.bytes_done = 45;
+            view.current = Some(PathBuf::from("/x").join(&long));
+            app.queue.set_progress(
+                1,
+                tasks::Progress {
+                    done: 3,
+                    total: 10,
+                    percent: 45,
+                },
+            );
+            let line = app.with_queue_note(view.status_line());
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line.as_str()) <= 80,
+                "{line}"
+            );
+            assert!(line.contains("· 대기 1"), "{line}");
+            assert!(line.contains("복사 중 3/10 · 45%"), "{line}");
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn closing_the_list_keeps_failures_that_were_never_drawn() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(6), "b.txt");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            // the list is open; a job fails behind the user's back
+            fs::remove_file(tmp.path().join("src/b.txt")).unwrap();
+            release(&mut app);
+            wait_idle(&mut app);
+            press(&mut app, KeyCode::Esc); // closed without ever drawing the failure
+            assert!(app.queue.has_problem(), "still there to be seen");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("#2") && text.contains("실패"), "{text}");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.queue.has_problem(), "dismissed once it was shown");
+        }
+
+        #[test]
+        fn the_cursor_never_lands_on_a_live_job_when_finished_ones_go() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            // finished rows below the live ones
+            for i in 0..tasks::HISTORY_CAP + 2 {
+                let m = tasks::Meta {
+                    kind: tasks::Kind::Copy,
+                    from: format!("f{i}"),
+                    to: "t".into(),
+                    paths: vec![],
+                    destructive: false,
+                    ..Default::default()
+                };
+                let id = app.queue.enqueue(m, dummy_queued()).id;
+                app.queue.finish(id, State::Failed, None);
+            }
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::End); // the oldest finished row
+            let on = app.job_list.unwrap().id.unwrap();
+            // a newer failure evicts it
+            let m = tasks::Meta {
+                kind: tasks::Kind::Copy,
+                ..Default::default()
+            };
+            let id = app.queue.enqueue(m, dummy_queued()).id;
+            app.queue.finish(id, State::Failed, None);
+            assert!(
+                app.queue.get(on).is_none(),
+                "the oldest finished row was dropped"
+            );
+            press(&mut app, KeyCode::Delete);
+            assert_eq!(
+                app.queue.running().unwrap().state,
+                State::Running,
+                "the live job is untouched"
+            );
+            assert_eq!(app.queue.waiting(), 1);
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+        }
+
+        fn dummy_queued() -> Queued {
+            Queued {
+                what: What::Batches(Vec::new()),
+                kind: JobKind::Copy,
+                src_panel: 0,
+                src_at: (None, PathBuf::new()),
+            }
+        }
+
+        #[test]
+        fn a_full_line_keeps_the_folder_compare_plan() {
+            let (l, r) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            fs::write(l.path().join("only left.txt"), "L").unwrap();
+            let mut app = App::new(l.path().to_path_buf(), r.path().to_path_buf());
+            press_mods(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            let start = Instant::now();
+            while app.dircmp.as_ref().is_some_and(|v| v.running()) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            for _ in 0..=tasks::WAITING_CAP {
+                let id = app
+                    .queue
+                    .enqueue(
+                        tasks::Meta {
+                            kind: tasks::Kind::Copy,
+                            ..Default::default()
+                        },
+                        dummy_queued(),
+                    )
+                    .id;
+                let _ = id;
+            }
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.dircmp.is_some(),
+                "the page and its plan are still there"
+            );
+            assert!(
+                app.status.as_deref().unwrap().contains("가득"),
+                "{:?}",
+                app.status
+            );
+            app.queue.drop_waiting();
+        }
+
+        #[test]
+        fn a_delete_worker_that_dies_is_reported() {
+            let (_t, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            drop(tx);
+            app.tick();
+            assert!(
+                app.status.as_deref().unwrap().contains("삭제"),
+                "{:?}",
+                app.status
+            );
+            assert_eq!(state_of(&app, id), State::Failed);
+            assert!(note_of(&app, id).contains("중단"), "{}", note_of(&app, id));
+        }
+
+        #[test]
+        fn the_list_follows_the_menu_keys_of_the_preset() {
+            let (_t, mut app) = configured("[keys]\npreset = \"vim\"\n", Some("truecolor"));
+            for i in 0..3 {
+                let id = app
+                    .queue
+                    .enqueue(
+                        tasks::Meta {
+                            kind: tasks::Kind::Copy,
+                            from: format!("f{i}"),
+                            ..Default::default()
+                        },
+                        dummy_queued(),
+                    )
+                    .id;
+                app.queue.next_start();
+                app.queue.finish(id, State::Done, None);
+            }
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            let first = app.list_row();
+            press(&mut app, KeyCode::Char('j'));
+            assert_eq!(app.list_row(), first + 1);
+            press(&mut app, KeyCode::Char('k'));
+            assert_eq!(app.list_row(), first);
+        }
+
+        #[test]
+        fn the_key_is_configurable_and_listed() {
+            assert_eq!(Action::from_name("job_list"), Some(Action::JobList));
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(9));
+            assert!(menu_items(&app)[MENU_JOBS].contains("Alt+J"));
+            for _ in 0..MENU_JOBS {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job_list.is_some(), "the menu entry opens the list");
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::F(1));
+            let lines = app.screen.as_ref().unwrap().lines.join("\n");
+            assert!(
+                lines.contains("작업 목록") && lines.contains("Alt+J"),
+                "{lines}"
+            );
+        }
+    }
+
     mod command_palette {
         use super::*;
         use crate::i18n::{Lang, with_lang};
@@ -22931,9 +26913,11 @@ mod tests {
                 }),
                 view: ProgressView::new(JobKind::Copy),
                 kind: JobKind::Copy,
+                id: 0,
                 cancelling: false,
                 src_panel: 0,
                 src_cwd: PathBuf::new(),
+                src_server: None,
             });
             open(&mut app);
             assert!(listed(&app).contains(&Action::CancelJob));
@@ -22975,9 +26959,204 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.palette.is_none());
             assert!(app.screen.is_some());
+            assert!(app.status.is_some(), "it says why nothing ran");
             settle(&mut app);
             assert!(!app.panels[0].show_hidden, "the key could not have run it");
             assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn windows_the_merge_added_count_as_taking_keys() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down);
+            assert!(!app.takes_keys());
+            app.panel_action(Action::Properties);
+            assert!(app.props.open.is_some() && app.takes_keys(), "properties");
+            app.props.open = None;
+            app.panel_action(Action::JobList);
+            assert!(app.job_list.is_some() && app.takes_keys(), "job list");
+            app.job_list = None;
+            press_mods(&mut app, KeyCode::Char('p'), CTRL);
+            assert!(app.jump.is_some() && app.takes_keys(), "jump popup");
+        }
+
+        #[test]
+        fn properties_and_the_job_list_run_from_it() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "properties");
+            assert!(app.props.open.is_some());
+            app.props.open = None;
+            app.palette_guard_until = None;
+            run(&mut app, "job list");
+            assert!(app.job_list.is_some());
+        }
+
+        #[test]
+        fn a_job_question_does_not_open_over_the_palette_and_waits_for_alt_j() {
+            with_lang(Lang::En, || {
+                let (tmp, mut app) = fixture_job();
+                fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+                app.panels[1].reload();
+                select_down(&mut app);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                open(&mut app);
+                let typed = "oOsSaAkKcC o";
+                type_text(&mut app, typed);
+                let start = Instant::now();
+                while app.pending_conflict.is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                    app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                app.tick();
+                assert!(app.dialog.is_none(), "the question opened over the palette");
+                assert_eq!(app.palette.as_ref().expect("still open").query, typed);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+                let text = draw_text(&mut app, 80, 24);
+                assert!(text.contains("needs an answer"), "{text}");
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = bottom.unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                with_lang(Lang::Ko, || {
+                    let text = draw_text(&mut app, 80, 24);
+                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
+                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                });
+                press(&mut app, KeyCode::Esc);
+                assert!(app.palette.is_none());
+                press_mods(&mut app, KeyCode::Char('j'), ALT);
+                press(&mut app, KeyCode::Enter);
+                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                press(&mut app, KeyCode::Char('s'));
+                wait_job(&mut app);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+            });
+        }
+
+        #[test]
+        fn ctrl_e_pressed_as_the_question_opens_gets_the_typing_not_the_question() {
+            use super::queue::{advance, dst_a, finish_by_skipping, question_at_t0};
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::Char('e'), CTRL);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                    app.tick();
+                }
+                let p = app.palette.as_ref().expect("the palette opened");
+                assert_eq!(p.query, "foo", "after {after} ms");
+                assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                press(&mut app, KeyCode::Esc);
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn a_held_enter_that_chose_it_in_the_f9_menu_does_not_run_the_first_row() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::F(9));
+            for _ in 0..MENU_PALETTE {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_some());
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_some(), "the repeats ran nothing");
+            assert!(app.dialog.is_none() && app.palette_recent.is_empty());
+            // typing starts at once, and then Enter works
+            type_text(&mut app, "hidden");
+            assert_eq!(app.palette.as_ref().unwrap().query, "hidden");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+        }
+
+        #[test]
+        fn opened_with_its_own_key_the_first_enter_is_not_held_back() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            open(&mut app);
+            assert!(app.palette_guard_until.is_none());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none(), "ran the first row");
+        }
+
+        #[test]
+        fn it_runs_nothing_when_the_panels_changed_under_it() {
+            let (t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            app.panels[0].cwd = t.path().join("adir"); // a load landed
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+            assert!(!app.panels[0].show_hidden, "nothing ran");
+            assert_eq!(app.status.as_deref(), Some(panels_changed_msg()));
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn the_settle_default_is_700_ms_and_the_paste_gap_30_ms() {
+            let (_t, app) = fixture();
+            assert_eq!(app.palette_settle, Duration::from_millis(700));
+            assert_eq!(app.palette_paste_gap, Duration::from_millis(30));
+        }
+
+        #[test]
+        fn a_y_pasted_right_after_the_run_does_not_answer_a_confirmation() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            assert!(matches!(&app.dialog, Some((Dialog::Confirm { .. }, _))));
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.dialog.is_some(), "pasted, not typed");
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            // after the gap a typed y answers
+            app.palette_paste_gap = Duration::ZERO;
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_pasted_letter_still_goes_into_a_text_dialog() {
+            let (_t, mut app) = fixture();
+            app.palette_paste_gap = Duration::from_secs(3600);
+            run(&mut app, "mkdir");
+            type_text(&mut app, "ab");
+            match &app.dialog {
+                Some((Dialog::Input { value, .. }, _)) => assert_eq!(value, "ab"),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn opening_it_clears_the_status() {
+            let (_t, mut app) = fixture();
+            app.status = Some("old message".into());
+            open(&mut app);
+            assert_eq!(app.status, None);
         }
 
         #[test]

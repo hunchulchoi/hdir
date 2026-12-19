@@ -83,6 +83,8 @@ pub enum Action {
     /// Select / unselect the files with the cursor file's extension.
     SelectSameExt,
     UnselectSameExt,
+    /// Show the properties of the cursor entry in a popup.
+    Properties,
     /// Rename the selected items by a template, a counter and find / replace.
     MultiRename,
     /// Compare two files side by side.
@@ -126,6 +128,8 @@ pub enum Action {
     ExpandAll,
     CollapseAll,
     CancelJob,
+    /// The list of copy / move / delete jobs: running, waiting, finished.
+    JobList,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -419,7 +423,12 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectSameExt, &["Alt+="]),
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
+    (A::JobList, &["Alt+J"]),
 ];
+
+/// The properties popup, the same in every preset: Alt+I first (Windows
+/// Terminal keeps Alt+Enter for full screen).
+const PROPERTIES_KEYS: &[(Action, &[&str])] = &[(A::Properties, &["Alt+I", "Alt+Enter"])];
 
 const MDIR_VIEWER: &[(Action, &[&str])] = &[
     (A::CursorUp, &["Up"]),
@@ -478,6 +487,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     // the trash view says it cannot open the palette
     (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
+    (A::JobList, &["Alt+J"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -614,6 +624,7 @@ impl Keymap {
         km.add_table(Context::Search, MDIR_SEARCH);
         km.add_table(Context::Compare, MDIR_COMPARE);
         km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
+        km.add_table(Context::Panel, PROPERTIES_KEYS);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -2019,6 +2030,63 @@ view        = []
         assert_eq!(
             Action::from_name("add_pair_labeled"),
             Some(Action::AddPairLabeled)
+        );
+    }
+
+    #[test]
+    fn properties_is_alt_i_first_and_alt_enter_in_both_presets() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('i'), ALT),
+                Some(Action::Properties),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, ALT),
+                Some(Action::Properties),
+                "{name}"
+            );
+            let keys: Vec<String> = km
+                .keys_for(Context::Panel, Action::Properties)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(keys, ["Alt+I", "Alt+Enter"], "{name}");
+            // the plain and Shift variants keep their meaning
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, NONE),
+                Some(Action::Enter),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, SHIFT),
+                Some(Action::OpenWith),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn properties_can_be_rebound_under_keys_bind() {
+        assert_eq!(Action::from_name("properties"), Some(Action::Properties));
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"Alt+U\"\n"));
+        assert_eq!(w, Vec::<String>::new());
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('u'), ALT),
+            Some(Action::Properties)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Char('i'), ALT), None);
+        assert_eq!(look(&km, Context::Panel, KeyCode::Enter, ALT), None);
+        // a key another action has: the new binding wins, with one warning
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"F2\"\n"));
+        assert_eq!(
+            w,
+            ["[keys.bind] key 'F2' bound to both Rename and Properties; using Properties"]
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(2), NONE),
+            Some(Action::Properties)
         );
     }
 }
