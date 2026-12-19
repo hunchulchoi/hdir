@@ -360,9 +360,10 @@ pub fn delete_checked(
         return delete_tracked(store, paths);
     }
     let bad = crate::tasks::stamps_changed_since(expect);
+    let bad_set: std::collections::HashSet<&PathBuf> = bad.iter().map(|(b, _)| b).collect();
     let live: Vec<PathBuf> = paths
         .iter()
-        .filter(|p| !bad.iter().any(|(b, _)| b == *p))
+        .filter(|p| !bad_set.contains(p))
         .cloned()
         .collect();
     let mut done = delete_tracked(store, &live);

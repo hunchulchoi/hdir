@@ -1,7 +1,7 @@
 //! Application state and key handling (no terminal IO).
 
-use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -734,9 +734,11 @@ fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
         },
         OpOutcome::Done => {
             let missing: Vec<PathBuf> = if exact {
+                let done: std::collections::HashSet<&PathBuf> =
+                    report.done_sources.iter().collect();
                 paths
                     .iter()
-                    .filter(|p| !report.done_sources.contains(p))
+                    .filter(|p| !done.contains(p))
                     .cloned()
                     .collect()
             } else {
@@ -803,6 +805,7 @@ impl Plan {
                     What::Transfer { spec, .. } => spec.src.session().map(|s| s.name.clone()),
                     _ => None,
                 },
+                idx: Default::default(),
             },
             what,
             kind: jk,
@@ -1166,7 +1169,7 @@ pub struct App {
     ask_ignore_until: Option<Instant>,
     /// The job whose question was answered last (its next question follows
     /// at once, so the guard before it is short).
-    ask_answered: Option<JobId>,
+    ask_answered: Option<(JobId, Instant)>,
     /// The monotonic clock the guard uses; tests replace it.
     pub mono: fn() -> Instant,
     /// The job confirmed just now (no other key since): its questions may
@@ -6291,7 +6294,10 @@ impl App {
         let initial = self.other_panel().cwd.to_string_lossy().into_owned();
         // the prompt names what it will take: the selection may have been
         // given back to the panel, away from the cursor
-        let first = names[0].to_string_lossy();
+        // a long name gives way, so "→ target path" always shows
+        let first = ui::fit_width(&names[0].to_string_lossy(), 20)
+            .trim_end()
+            .to_string();
         let prompt = if names.len() == 1 {
             crate::tr!("{first} → 대상 경로:", "{first} → target path:")
         } else {
@@ -6385,23 +6391,34 @@ impl App {
         self.enqueue(Plan::new(tkind, from, to, sources, what, kind));
     }
 
-    /// What each of `sources` (paths in the active panel's folder) looked
-    /// like in the listing: kind, size and time. A delete that waited
-    /// compares it with the disk when it starts. Memory only, no disk access.
-    fn expected_stamps(&self, sources: &[PathBuf]) -> Vec<(PathBuf, tasks::Stamp)> {
+    /// Which of `sources` (paths in the active panel's folder) the listing
+    /// has, with their entries. One pass over the listing, not one per source.
+    fn listed<'a>(&'a self, sources: &'a [PathBuf]) -> Vec<(&'a PathBuf, &'a crate::panel::Entry)> {
         let panel = self.active_panel();
         let listing = if panel.all.is_empty() {
             &panel.entries
         } else {
             &panel.all
         };
+        let mut by_name: HashMap<&OsStr, &crate::panel::Entry> =
+            HashMap::with_capacity(listing.len());
+        for e in listing {
+            by_name.entry(e.os_name.as_os_str()).or_insert(e);
+        }
         sources
             .iter()
             .filter(|p| p.parent() == Some(panel.cwd.as_path()))
-            .filter_map(|p| {
-                let e = listing
-                    .iter()
-                    .find(|e| Some(e.os_name.as_os_str()) == p.file_name())?;
+            .filter_map(|p| Some((p, *by_name.get(p.file_name()?)?)))
+            .collect()
+    }
+
+    /// What each of `sources` (paths in the active panel's folder) looked
+    /// like in the listing: kind, size and time. A delete that waited
+    /// compares it with the disk when it starts. Memory only, no disk access.
+    fn expected_stamps(&self, sources: &[PathBuf]) -> Vec<(PathBuf, tasks::Stamp)> {
+        self.listed(sources)
+            .into_iter()
+            .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
                     EntryKind::Symlink { .. } => SrcKind::Link,
@@ -6422,18 +6439,9 @@ impl App {
     /// listing the user is looking at: the job checks it again when it
     /// starts after having waited. Memory only, no disk access.
     fn expected_kinds(&self, sources: &[PathBuf]) -> Vec<(PathBuf, SrcKind)> {
-        let panel = self.active_panel();
-        let listing = if panel.all.is_empty() {
-            &panel.entries
-        } else {
-            &panel.all
-        };
-        sources
-            .iter()
-            .filter(|p| p.parent() == Some(panel.cwd.as_path()))
-            .filter_map(|p| {
-                let name = p.file_name()?;
-                let e = listing.iter().find(|e| e.os_name == name)?;
+        self.listed(sources)
+            .into_iter()
+            .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
                     EntryKind::Symlink { .. } => SrcKind::Link,
@@ -6641,9 +6649,10 @@ impl App {
         if !panel.selected.is_empty() {
             return;
         }
+        let finished: std::collections::HashSet<&OsStr> =
+            done.iter().filter_map(|p| p.file_name()).collect();
         for n in sel.names {
-            let finished = done.iter().any(|p| p.file_name() == Some(n.as_os_str()));
-            if !finished {
+            if !finished.contains(n.as_os_str()) {
                 panel.selected.insert(n);
             }
         }
@@ -6815,9 +6824,11 @@ impl App {
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
                     // links and `..` are resolved here, off the UI thread
                     let stopped = tasks::blocked_by(&paths, &blockers);
+                    let stopped_paths: std::collections::HashSet<&PathBuf> =
+                        stopped.iter().map(|(p, _)| p).collect();
                     let live: Vec<PathBuf> = paths
                         .iter()
-                        .filter(|p| !stopped.iter().any(|(s, _)| s == *p))
+                        .filter(|p| !stopped_paths.contains(p))
                         .cloned()
                         .collect();
                     let mut done = trash::delete_checked(&*trash, &live, &expect);
@@ -7661,7 +7672,10 @@ impl App {
         if (self.pending_conflict.is_some() || self.pending_large.is_some()) && !wanted {
             // keys already on their way must not answer it; the question
             // that follows an answer gets only a very short guard
-            let guard = if self.ask_answered == Some(id) {
+            let soon = self.ask_answered.is_some_and(|(j, at)| {
+                j == id && (self.mono)().saturating_duration_since(at) < Duration::from_secs(1)
+            });
+            let guard = if soon {
                 self.ask_guard / 4
             } else {
                 self.ask_guard
@@ -7696,7 +7710,7 @@ impl App {
         }
         job.handle.answer(answer);
         let id = job.id;
-        self.ask_answered = Some(id);
+        self.ask_answered = Some((id, (self.mono)()));
         self.queue.set_asking(id, false);
     }
 
@@ -22630,6 +22644,8 @@ mod tests {
                 d => panic!("{d:?}"),
             }
             press(&mut app, KeyCode::Enter);
+            // the entries leave the selection at confirmation, not at the end
+            assert!(app.panels[0].selected.is_empty(), "cleared when confirmed");
             wait_job(&mut app);
             assert_eq!(
                 fs::read_to_string(dst.join("readme.txt")).unwrap(),
@@ -24063,7 +24079,7 @@ mod tests {
                 (KeyCode::Enter, KeyModifiers::NONE),
                 (KeyCode::Char('o'), KeyModifiers::NONE),
                 (KeyCode::Char('o'), KeyModifiers::CONTROL),
-                (KeyCode::Esc, KeyModifiers::NONE),
+                // (Esc is left out: on a plain panel it stops the running job)
             ] {
                 press_mods(&mut app, code, mods);
                 app.tick();
@@ -24409,6 +24425,61 @@ mod tests {
             advance(150); // past a quarter of the guard, far short of all of it
             press(&mut app, KeyCode::Char('s'));
             wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_question_long_after_an_answer_gets_the_full_guard_again() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt"] {
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(400);
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            advance(401);
+            press(&mut app, KeyCode::Char('s'));
+            advance(3000); // the next question comes a long time after the answer
+            let start = Instant::now();
+            while app.job.is_some() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(app.dialog.is_some());
+            advance(150);
+            press(&mut app, KeyCode::Char('s')); // a key in flight: swallowed
+            assert!(app.dialog.is_some(), "still asking");
+            advance(300);
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_long_name_is_shortened_so_the_target_path_label_always_shows() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let (tmp, mut app) = fixture_job();
+                    let long = "아주아주 긴 한글 파일 이름 ".repeat(5) + ".txt";
+                    fs::write(tmp.path().join("src").join(&long), "L").unwrap();
+                    app.panels[0].reload();
+                    for pick in [vec![long.as_str()], vec![long.as_str(), "a.txt"]] {
+                        select_names(&mut app, &pick);
+                        press(&mut app, KeyCode::F(5));
+                        let text = draw_text(&mut app, 80, 24);
+                        let label = if lang == crate::i18n::Lang::Ko {
+                            "대상 경로"
+                        } else {
+                            "target path"
+                        };
+                        assert!(text.contains(label), "{text}");
+                        press(&mut app, KeyCode::Esc);
+                        app.panels[0].selected.clear();
+                    }
+                });
+            }
         }
 
         // N5: the notice does not hide a fresh message

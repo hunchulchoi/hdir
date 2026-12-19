@@ -531,7 +531,8 @@ fn drop_changed(
     expect: &[(PathBuf, tasks::SrcKind)],
 ) -> (JobSpec, Vec<(PathBuf, String)>) {
     let gone = tasks::changed_since(expect);
-    spec.sources.retain(|s| !gone.iter().any(|(p, _)| p == s));
+    let gone_set: std::collections::HashSet<&PathBuf> = gone.iter().map(|(p, _)| p).collect();
+    spec.sources.retain(|s| !gone_set.contains(s));
     (spec, gone)
 }
 

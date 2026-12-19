@@ -6,7 +6,7 @@
 //! The spec type `P` is whatever the app needs to start a job later; it is
 //! built when the user confirms, from what was on screen then.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub type JobId = u64;
@@ -101,6 +101,39 @@ pub struct Meta {
     pub real: Real,
     /// The host the paths are on (`None`: this computer).
     pub host: Option<String>,
+    /// `paths` and `real` normalized once, for overlap lookups (filled in by
+    /// the queue when the job is enqueued and when `real` arrives).
+    pub(crate) idx: Index,
+}
+
+impl Meta {
+    /// Normalize the spelled and the resolved paths once.
+    pub(crate) fn index(&mut self) {
+        self.idx.spelled = PathSet::new(&self.paths);
+        self.index_real();
+    }
+
+    fn index_real(&mut self) {
+        self.idx.real = match &self.real {
+            Real::Known(v) => PathSet::new(v),
+            _ => PathSet::default(),
+        };
+    }
+
+    fn side(&self) -> Side<'_> {
+        Side {
+            nonempty: !self.paths.is_empty(),
+            real: &self.real,
+            spelled: &self.idx.spelled,
+            real_set: &self.idx.real,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Index {
+    spelled: PathSet,
+    real: PathSet,
 }
 
 /// The resolved form of a job's paths, worked out on a worker thread.
@@ -116,27 +149,98 @@ pub enum Real {
     Unknown,
 }
 
-/// Whether `paths` (of a job whose resolved form is `real`) touch `other`.
-/// Spelled paths are compared lexically (`.` / `..` folded, and case where
-/// the file system ignores it); resolved paths are compared too; a job that
-/// is not resolved yet, or could not be, may touch anything.
-fn touches(paths: &[PathBuf], real: &Real, other: &Meta) -> bool {
-    if paths
-        .iter()
-        .any(|p| other.paths.iter().any(|q| overlaps(p, q)))
-    {
+/// Paths normalized once (see [`lexical`]), with every ancestor, so that
+/// "is one of these inside, equal to, or outside this path" is a handful of
+/// hash lookups instead of a pass over all of them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PathSet {
+    norm: Vec<PathBuf>,
+    /// The paths themselves.
+    exact: HashSet<PathBuf>,
+    /// The paths and all their ancestors.
+    all: HashSet<PathBuf>,
+    /// One of the paths is empty: it holds every path (as `starts_with("")`).
+    has_empty: bool,
+}
+
+impl PathSet {
+    pub(crate) fn new(paths: &[PathBuf]) -> PathSet {
+        let norm: Vec<PathBuf> = paths.iter().map(|p| lexical(p)).collect();
+        let mut exact = HashSet::with_capacity(norm.len());
+        let mut all = HashSet::new();
+        for n in &norm {
+            exact.insert(n.clone());
+            for a in n.ancestors() {
+                // an ancestor already in brings its own ancestors with it
+                if !all.insert(a.to_path_buf()) {
+                    break;
+                }
+            }
+        }
+        let has_empty = norm.iter().any(|n| n.as_os_str().is_empty());
+        PathSet {
+            norm,
+            exact,
+            all,
+            has_empty,
+        }
+    }
+
+    /// `q` (already normalized) is one of the paths, inside one, or holds one.
+    fn hit(&self, q: &Path) -> bool {
+        if self.norm.is_empty() {
+            return false;
+        }
+        if self.has_empty || q.as_os_str().is_empty() {
+            return true;
+        }
+        self.all.contains(q) || q.ancestors().any(|a| self.exact.contains(a))
+    }
+
+    /// Any path of `other` overlaps any path here.
+    pub(crate) fn overlaps_set(&self, other: &PathSet) -> bool {
+        other.norm.iter().any(|q| self.hit(q))
+    }
+
+    /// Any of `others` (spelled; normalized here once each) overlaps.
+    pub(crate) fn overlaps_any(&self, others: &[PathBuf]) -> bool {
+        others.iter().any(|q| self.hit(&lexical(q)))
+    }
+}
+
+/// What a job left undone, for [`Queue::hold_after`].
+struct Hold {
+    id: JobId,
+    nonempty: bool,
+    spelled: PathSet,
+    real: Real,
+    real_set: PathSet,
+}
+
+/// What the overlap test needs to know about one job.
+struct Side<'a> {
+    nonempty: bool,
+    real: &'a Real,
+    spelled: &'a PathSet,
+    real_set: &'a PathSet,
+}
+
+/// Whether job `a` touches job `b`. Spelled paths are compared lexically
+/// (`.` / `..` folded, and case where the file system ignores it); resolved
+/// paths are compared too; a job that is not resolved yet, or could not be,
+/// may touch anything.
+fn touches(a: &Side, b: &Side) -> bool {
+    if a.spelled.overlaps_set(b.spelled) {
         return true;
     }
-    match (real, &other.real) {
-        (Real::Known(a), Real::Known(b)) => a.iter().any(|p| b.iter().any(|q| overlaps(p, q))),
+    match (a.real, b.real) {
+        (Real::Known(_), Real::Known(_)) => a.real_set.overlaps_set(b.real_set),
         // one side resolved, the other only spelled: the resolved paths
         // against the spelled ones
-        (Real::Known(a), Real::Spelled) => {
-            a.iter().any(|p| other.paths.iter().any(|q| overlaps(p, q)))
-        }
-        (Real::Spelled, Real::Known(b)) => b.iter().any(|q| paths.iter().any(|p| overlaps(p, q))),
+        (Real::Known(_), Real::Spelled) => a.real_set.overlaps_set(b.spelled),
+        (Real::Spelled, Real::Known(_)) => a.spelled.overlaps_set(b.real_set),
         (Real::Spelled, Real::Spelled) => false,
-        _ => !paths.is_empty(),
+        _ => a.nonempty,
     }
 }
 
@@ -244,7 +348,8 @@ impl<P> Queue<P> {
         self.waiting() >= WAITING_CAP
     }
 
-    pub fn enqueue(&mut self, meta: Meta, spec: P) -> Enqueued {
+    pub fn enqueue(&mut self, mut meta: Meta, spec: P) -> Enqueued {
+        meta.index();
         let id = self.next;
         self.next += 1;
         let ahead = self.live.len();
@@ -304,6 +409,7 @@ impl<P> Queue<P> {
             .find(|j| j.id == id)
         {
             j.meta.real = real;
+            j.meta.index_real();
         }
     }
 
@@ -362,24 +468,46 @@ impl<P> Queue<P> {
         let mut held = Vec::new();
         // a held job leaves its own paths undone: what waits behind it and
         // touches those is held in turn
-        let mut work = vec![(after, paths.to_vec(), real.clone())];
-        while let Some((after, paths, real)) = work.pop() {
-            if paths.is_empty() {
+        let mut work = vec![Hold {
+            id: after,
+            nonempty: !paths.is_empty(),
+            spelled: PathSet::new(paths),
+            real: real.clone(),
+            real_set: match real {
+                Real::Known(v) => PathSet::new(v),
+                _ => PathSet::default(),
+            },
+        }];
+        while let Some(h) = work.pop() {
+            if !h.nonempty {
                 continue;
             }
             let why = crate::tr!(
-                "앞 작업(#{after})이 온전히 끝나지 않아 실행하지 않음",
-                "Not run: the job before it (#{after}) did not finish cleanly"
+                "앞 작업(#{})이 온전히 끝나지 않아 실행하지 않음",
+                "Not run: the job before it (#{}) did not finish cleanly",
+                h.id
             );
+            let side = Side {
+                nonempty: h.nonempty,
+                real: &h.real,
+                spelled: &h.spelled,
+                real_set: &h.real_set,
+            };
             let mut keep = VecDeque::new();
             for mut w in std::mem::take(&mut self.live) {
                 let hit = w.state == State::Waiting
-                    && w.id > after
+                    && w.id > h.id
                     && w.meta.destructive
-                    && touches(&paths, &real, &w.meta);
+                    && touches(&side, &w.meta.side());
                 if hit {
                     held.push(w.id);
-                    work.push((w.id, w.meta.paths.clone(), w.meta.real.clone()));
+                    work.push(Hold {
+                        id: w.id,
+                        nonempty: !w.meta.paths.is_empty(),
+                        spelled: w.meta.idx.spelled.clone(),
+                        real: w.meta.real.clone(),
+                        real_set: w.meta.idx.real.clone(),
+                    });
                     w.state = State::Cancelled;
                     w.note = Some(why.clone());
                     w.spec = None;
@@ -529,14 +657,14 @@ impl<P> Queue<P> {
     pub fn finished_problem_on(&self, paths: &[PathBuf], host: Option<&str>) -> Option<&Job<P>> {
         // the new delete is spelled only: what it touches is compared with
         // the job's spelled and resolved paths
-        let probe = Meta {
+        let mut probe = Meta {
             paths: paths.to_vec(),
             ..Meta::default()
         };
+        probe.index();
+        let probe = probe.side();
         self.past.iter().rev().find(|j| {
-            j.state.problem()
-                && j.meta.host.as_deref() == host
-                && touches(&j.meta.paths, &j.meta.real, &probe)
+            j.state.problem() && j.meta.host.as_deref() == host && touches(&j.meta.side(), &probe)
         })
     }
 
@@ -741,15 +869,22 @@ pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<
     if blockers.is_empty() {
         return Vec::new();
     }
+    // each blocker's paths normalized once, each folder resolved once
+    let sets: Vec<(JobId, PathSet)> = blockers
+        .iter()
+        .map(|(id, theirs)| (*id, PathSet::new(theirs)))
+        .collect();
+    let mut folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     paths
         .iter()
         .filter_map(|p| {
-            let Real::Known(real) = resolve(std::slice::from_ref(p)) else {
-                return None;
-            };
-            let (id, _) = blockers
-                .iter()
-                .find(|(_, theirs)| theirs.iter().any(|t| real.iter().any(|r| overlaps(r, t))))?;
+            let (parent, name) = (p.parent()?, p.file_name()?);
+            let dir = folders
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| std::fs::canonicalize(parent).ok())
+                .as_ref()?;
+            let real = [dir.join(name)];
+            let (id, _) = sets.iter().find(|(_, set)| set.overlaps_any(&real))?;
             let why = crate::tr!(
                 "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",
                 "Not deleted, job #{id} did not finish cleanly: {}",
@@ -786,15 +921,15 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Two paths where one is the other or inside it.
-pub fn overlaps(a: &Path, b: &Path) -> bool {
-    let (a, b) = (lexical(a), lexical(b));
-    a.starts_with(&b) || b.starts_with(&a)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The straightforward test, kept as the reference for [`PathSet`].
+    fn overlaps(a: &Path, b: &Path) -> bool {
+        let (a, b) = (lexical(a), lexical(b));
+        a.starts_with(&b) || b.starts_with(&a)
+    }
 
     fn meta(kind: Kind, paths: &[&str]) -> Meta {
         Meta {
@@ -1200,6 +1335,130 @@ mod tests {
         // an unresolvable path is let through
         let gone = real.join("no/such/dir/x");
         assert!(blocked_by(&[gone], &theirs).is_empty());
+    }
+
+    /// Small deterministic generator for the property test.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn random_path(r: &mut Rng) -> PathBuf {
+        const SEGS: [&str; 9] = ["a", "A", "b", "B", "..", ".", "c", "한글", "q'x"];
+        if r.below(25) == 0 {
+            return PathBuf::new();
+        }
+        let mut p = String::new();
+        if r.below(4) != 0 {
+            p.push('/');
+        }
+        for i in 0..=r.below(4) {
+            if i > 0 {
+                p.push('/');
+            }
+            p.push_str(SEGS[r.below(SEGS.len() as u64) as usize]);
+        }
+        PathBuf::from(p)
+    }
+
+    #[test]
+    fn the_indexed_overlap_gives_the_same_answer_as_the_pairwise_one() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut hits, mut misses) = (0, 0);
+        for _ in 0..20_000 {
+            let a: Vec<PathBuf> = (0..r.below(6)).map(|_| random_path(&mut r)).collect();
+            let b: Vec<PathBuf> = (0..r.below(6)).map(|_| random_path(&mut r)).collect();
+            let naive = a.iter().any(|p| b.iter().any(|q| overlaps(p, q)));
+            let (sa, sb) = (PathSet::new(&a), PathSet::new(&b));
+            assert_eq!(sa.overlaps_set(&sb), naive, "{a:?} vs {b:?}");
+            assert_eq!(sb.overlaps_set(&sa), naive, "{b:?} vs {a:?}");
+            assert_eq!(sa.overlaps_any(&b), naive, "{a:?} vs {b:?} (spelled)");
+            if naive {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(
+            hits > 1000 && misses > 1000,
+            "{hits} / {misses}: a lopsided generator"
+        );
+    }
+
+    fn many(root: &str, n: usize) -> Vec<PathBuf> {
+        (0..n)
+            .map(|i| PathBuf::from(format!("/{root}/Dir{}/sub{}/file{i}.txt", i % 50, i % 7)))
+            .collect()
+    }
+
+    #[test]
+    fn thousands_of_paths_per_side_are_compared_without_a_pairwise_pass() {
+        // the pairwise version needed minutes for this; the bound is generous
+        let started = std::time::Instant::now();
+        let n = 20_000;
+        let mut q: Queue<()> = Queue::new();
+        let c = q.enqueue(
+            Meta {
+                kind: Kind::Copy,
+                paths: many("a", n),
+                ..Default::default()
+            },
+            (),
+        );
+        let apart = q.enqueue(
+            Meta {
+                kind: Kind::Trash,
+                destructive: true,
+                paths: many("b", n),
+                ..Default::default()
+            },
+            (),
+        );
+        let mut inside = many("b", n);
+        inside.push(PathBuf::from("/a/Dir3/sub3/file3.txt/deeper"));
+        let within = q.enqueue(
+            Meta {
+                kind: Kind::Trash,
+                destructive: true,
+                paths: inside,
+                ..Default::default()
+            },
+            (),
+        );
+        q.next_start();
+        let held = q.finish_holding(c.id, State::Failed, None, &many("a", n), 0);
+        assert_eq!(held, vec![within.id], "only the one that reaches inside");
+        assert_eq!(q.next_start().unwrap().id, apart.id);
+        assert!(q.finished_problem_on(&many("z", n), None).is_none());
+        assert!(q.finished_problem_on(&many("a", n), None).is_some());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_blocker_with_thousands_of_paths_is_looked_up_not_scanned() {
+        let t = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(t.path()).unwrap();
+        let theirs: Vec<PathBuf> = (0..20_000)
+            .map(|i| real.join(format!("d{}/f{i}", i % 9)))
+            .collect();
+        let mine: Vec<PathBuf> = (0..20_000)
+            .map(|i| real.join(format!("e{}/f{i}", i % 9)))
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(blocked_by(&mine, &[(1, theirs)]).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
