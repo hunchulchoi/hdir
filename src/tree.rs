@@ -97,6 +97,16 @@ struct Search {
     reread: HashSet<PathBuf>,
     /// Which names match the query (a name is compared once).
     cache: HashMap<String, bool>,
+    /// A fuzzy search: the query as parsed, and the score (or none) of each
+    /// candidate (a path is scored once).
+    fq: crate::fuzzy::Query,
+    fcache: HashMap<String, Option<u32>>,
+    /// A fuzzy whole-disk search: the score and length of each of `found`
+    /// (best first), the path the cursor is on, and whether the cursor
+    /// landed on the first results already.
+    ranks: Vec<(u32, usize)>,
+    cur_path: Option<PathBuf>,
+    landed: bool,
     /// The `rev` the matches were made for.
     matches_rev: Option<u64>,
 }
@@ -120,6 +130,8 @@ pub struct TreeView {
     walk_skip: Option<HashSet<PathBuf>>,
     search: Option<Search>,
     scope: Scope,
+    /// Fuzzy matching instead of a part of the name (for this view).
+    fuzzy: bool,
     counts: SearchCounts,
     /// Counts the changes of the rows (a search keeps its matches per one).
     rev: std::cell::Cell<u64>,
@@ -181,6 +193,7 @@ impl TreeView {
             walk_skip: None,
             search: None,
             scope: Scope::default(),
+            fuzzy: false,
             counts: SearchCounts::default(),
             rev: Default::default(),
             reads: Vec::new(),
@@ -547,6 +560,11 @@ impl TreeView {
             opened: HashSet::new(),
             reread: HashSet::new(),
             cache: HashMap::new(),
+            fq: crate::fuzzy::Query::parse(""),
+            fcache: HashMap::new(),
+            ranks: Vec::new(),
+            cur_path: None,
+            landed: false,
             matches_rev: None,
         });
     }
@@ -607,6 +625,67 @@ impl TreeView {
         out
     }
 
+    /// Row indexes of the rows the fuzzy query matches, best first (ties:
+    /// the shorter path, then the row order). A folder row is scored as its
+    /// path below the root, its own name having to take part; a favorite or
+    /// recent row as the text it shows.
+    fn fuzzy_rows(
+        rows: &[Row],
+        root: &Path,
+        query: &crate::fuzzy::Query,
+        cache: &mut HashMap<String, Option<u32>>,
+        counts: &SearchCounts,
+    ) -> Vec<usize> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        counts.scans.set(counts.scans.get() + 1);
+        let mut ranked: Vec<(std::cmp::Reverse<u32>, usize, usize)> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let (head, tail, key) = match &r.kind {
+                RowKind::Place => (String::new(), r.name.clone(), format!("\0{}", r.name)),
+                RowKind::Folder { .. } => match rel_parts(root, &r.path) {
+                    Some((head, tail)) => {
+                        let key = format!("{head}{tail}");
+                        (head, tail, key)
+                    }
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let score = match cache.get(&key) {
+                Some(s) => *s,
+                None => {
+                    counts.folds.set(counts.folds.get() + 1);
+                    let s =
+                        crate::fuzzy::with_thread_scorer(|sc| sc.score_tail(query, &head, &tail));
+                    cache.insert(key.clone(), s);
+                    s
+                }
+            };
+            if let Some(score) = score {
+                ranked.push((std::cmp::Reverse(score), key.chars().count(), i));
+            }
+        }
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, i)| i).collect()
+    }
+
+    /// The matches of the search's query in `rows`, in the mode it is in.
+    fn compute_matches(
+        rows: &[Row],
+        root: &Path,
+        fuzzy: bool,
+        s: &mut Search,
+        counts: &SearchCounts,
+    ) {
+        s.matches = if fuzzy {
+            Self::fuzzy_rows(rows, root, &s.fq, &mut s.fcache, counts)
+        } else {
+            Self::matching_rows(rows, &s.folded, &mut s.cache, counts)
+        };
+    }
+
     /// The row index a search began on.
     fn origin_index(&self, rows: &[Row], origin: &Origin) -> usize {
         match origin {
@@ -631,15 +710,29 @@ impl TreeView {
             // what matched the old query says nothing about the new one, in
             // either scope (the other one may be switched to later)
             s.cache.clear();
+            s.fcache.clear();
             s.matches.clear();
             s.matches_rev = None;
         }
+        if changed {
+            s.folded = crate::pattern::fold_text(&s.query);
+            if self.fuzzy {
+                s.fq = crate::fuzzy::Query::parse(&s.query);
+            }
+        }
+        let blank = if self.fuzzy {
+            s.fq.is_empty()
+        } else {
+            s.folded.is_empty()
+        };
         if changed && self.scope == Scope::All {
             // the walk answers; the cursor stays until it has a match
-            s.folded = crate::pattern::fold_text(&s.query);
             s.found.clear();
+            s.ranks.clear();
             s.current = None;
-            if s.folded.is_empty() {
+            s.cur_path = None;
+            s.landed = false;
+            if blank {
                 // an empty query is no search: back to where it began
                 let rows = self.rows();
                 let origin = self.origin_index(&rows, &s.origin);
@@ -648,13 +741,15 @@ impl TreeView {
                 }
             }
         } else if changed {
-            s.folded = crate::pattern::fold_text(&s.query);
             let rows = self.rows();
-            s.matches = Self::matching_rows(&rows, &s.folded, &mut s.cache, &self.counts);
+            Self::compute_matches(&rows, &self.root, self.fuzzy, &mut s, &self.counts);
             s.matches_rev = Some(self.rev.get());
             let origin = self.origin_index(&rows, &s.origin);
-            let target = if s.folded.is_empty() {
+            let target = if blank {
                 Some(origin)
+            } else if self.fuzzy {
+                // the best match, wherever the search began
+                s.matches.first().copied()
             } else {
                 first_from(&s.matches, origin)
             };
@@ -680,6 +775,7 @@ impl TreeView {
             } as usize;
             s.current = Some(to);
             let path = s.found[to].clone();
+            s.cur_path = Some(path.clone());
             self.land(path);
             return;
         }
@@ -695,6 +791,14 @@ impl TreeView {
         let here = self.cursor_index(&rows);
         let to = match s.matches.iter().position(|m| *m == here) {
             Some(p) => (p as isize + delta).rem_euclid(n) as usize,
+            // ranked, not in row order: off the list, an end of it
+            None if self.fuzzy => {
+                if delta > 0 {
+                    0
+                } else {
+                    n as usize - 1
+                }
+            }
             // between matches: the nearest one in that direction
             None if delta > 0 => s.matches.iter().position(|m| *m > here).unwrap_or(0),
             None => s
@@ -738,7 +842,7 @@ impl TreeView {
         }
         let rows = self.rows();
         if let Some(s) = self.search.as_mut() {
-            s.matches = Self::matching_rows(&rows, &s.folded, &mut s.cache, &self.counts);
+            Self::compute_matches(&rows, &self.root, self.fuzzy, s, &self.counts);
             s.matches_rev = Some(rev);
         }
     }
@@ -759,8 +863,12 @@ impl TreeView {
         if s.matches.is_empty() || s.matches.contains(&here) {
             return;
         }
-        let origin = self.origin_index(&rows, &s.origin);
-        if let Some(i) = first_from(&s.matches, origin) {
+        let target = if self.fuzzy {
+            s.matches.first().copied()
+        } else {
+            first_from(&s.matches, self.origin_index(&rows, &s.origin))
+        };
+        if let Some(i) = target {
             self.goto_row(&rows, i);
         }
     }
@@ -813,22 +921,90 @@ impl TreeView {
             return;
         };
         s.found.clear();
+        s.ranks.clear();
         s.current = None;
-        let (folded, origin) = (s.folded.clone(), s.origin.clone());
+        s.cur_path = None;
+        s.landed = false;
         if self.scope == Scope::Opened {
-            let rows = self.rows();
-            let rev = self.rev.get();
-            let Some(s) = self.search.as_mut() else {
-                return;
-            };
-            let matches = Self::matching_rows(&rows, &folded, &mut s.cache, &self.counts);
-            s.matches = matches.clone();
-            s.matches_rev = Some(rev);
-            let origin = self.origin_index(&rows, &origin);
-            if let Some(i) = first_from(&matches, origin) {
-                self.goto_row(&rows, i);
-            }
+            self.rematch_opened();
         }
+    }
+
+    /// Search the rows again for the query, as when the scope or the mode
+    /// changed: the cursor goes to the best match, or the first one from
+    /// where the search began.
+    fn rematch_opened(&mut self) {
+        let rows = self.rows();
+        let rev = self.rev.get();
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        Self::compute_matches(&rows, &self.root, self.fuzzy, s, &self.counts);
+        s.matches_rev = Some(rev);
+        let matches = s.matches.clone();
+        let origin = s.origin.clone();
+        let origin = self.origin_index(&rows, &origin);
+        let target = if self.fuzzy {
+            matches.first().copied()
+        } else {
+            first_from(&matches, origin)
+        };
+        if let Some(i) = target {
+            self.goto_row(&rows, i);
+        }
+    }
+
+    /// Fuzzy matching on or off (it lasts as long as this view). The query
+    /// is searched again the other way, from where the search began.
+    pub fn search_toggle_fuzzy(&mut self) {
+        self.fuzzy = !self.fuzzy;
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        s.fq = if self.fuzzy {
+            crate::fuzzy::Query::parse(&s.query)
+        } else {
+            crate::fuzzy::Query::parse("")
+        };
+        s.cache.clear();
+        s.fcache.clear();
+        s.matches.clear();
+        s.matches_rev = None;
+        // a whole-disk search starts over: its walk is the app's to restart
+        s.found.clear();
+        s.ranks.clear();
+        s.current = None;
+        s.cur_path = None;
+        s.landed = false;
+        if self.scope == Scope::Opened {
+            self.rematch_opened();
+        }
+    }
+
+    /// Is fuzzy matching on?
+    pub fn search_fuzzy(&self) -> bool {
+        self.fuzzy
+    }
+
+    /// Does the query look for something? (Not when it is empty, or in
+    /// fuzzy mode has no word that has to match.)
+    pub fn search_effective(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| {
+            if self.fuzzy {
+                !s.fq.is_empty()
+            } else {
+                !s.folded.is_empty()
+            }
+        })
+    }
+
+    /// The fuzzy query a whole-disk search walks for, if it has one.
+    pub fn search_fuzzy_query(&self) -> Option<crate::fuzzy::Query> {
+        self.search
+            .as_ref()
+            .filter(|_| self.fuzzy)
+            .map(|s| s.fq.clone())
+            .filter(|q| !q.is_empty())
     }
 
     /// The query as compared (for a whole-disk search), None when empty.
@@ -853,6 +1029,53 @@ impl TreeView {
             s.current = Some(0);
             let path = s.found[0].clone();
             self.land(path);
+        }
+    }
+
+    /// Hits a fuzzy whole-disk search found (score and path), in the order
+    /// found. They join the best ones kept so far: the list stays best
+    /// first (higher score, then the shorter path, then path order) and at
+    /// most [`FIND_CAP`] long. The first results take the cursor, once;
+    /// after that it stays on its hit, whatever order the list takes (or
+    /// leaves the list).
+    pub fn search_found_push_scored(&mut self, hits: Vec<(u32, PathBuf)>) {
+        self.search_found_push_capped(hits, FIND_CAP);
+    }
+
+    /// [`TreeView::search_found_push_scored`] keeping at most `cap` (what
+    /// the walk keeps).
+    pub fn search_found_push_capped(&mut self, hits: Vec<(u32, PathBuf)>, cap: usize) {
+        if self.scope != Scope::All || !self.fuzzy || hits.is_empty() {
+            return;
+        }
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        let mut all: Vec<Rank> = std::mem::take(&mut s.found)
+            .into_iter()
+            .zip(std::mem::take(&mut s.ranks))
+            .map(|(path, (score, len))| Rank { score, len, path })
+            .collect();
+        all.extend(hits.into_iter().map(|(score, path)| Rank {
+            score,
+            len: rank_len(&self.root, &path),
+            path,
+        }));
+        all.sort_unstable();
+        all.truncate(cap);
+        s.ranks = all.iter().map(|r| (r.score, r.len)).collect();
+        s.found = all.into_iter().map(|r| r.path).collect();
+        if s.landed {
+            // the hit the cursor is on, wherever it is now (or none)
+            s.current = s
+                .cur_path
+                .as_ref()
+                .and_then(|c| s.found.iter().position(|p| p == c));
+        } else if let Some(first) = s.found.first().cloned() {
+            s.landed = true;
+            s.current = Some(0);
+            s.cur_path = Some(first.clone());
+            self.land(first);
         }
     }
 
@@ -1149,6 +1372,8 @@ pub struct FindCounts {
     pub scanned: std::sync::atomic::AtomicUsize,
     /// Folders and entries that could not be read.
     pub errors: std::sync::atomic::AtomicUsize,
+    /// A fuzzy search: every match so far, kept or not.
+    pub matched: std::sync::atomic::AtomicUsize,
 }
 
 /// What a whole-disk search needs from the world.
@@ -1172,6 +1397,8 @@ pub struct FindEnv {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindBatch {
     pub hits: Vec<PathBuf>,
+    /// A fuzzy search: the score of each hit.
+    pub scores: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1187,6 +1414,67 @@ pub struct FindSummary {
 /// searches use: composed (NFC) and lowercase, a part of the name.
 pub fn name_matches(name: &str, folded: &str) -> bool {
     !folded.is_empty() && crate::pattern::fold_text(name).contains(folded)
+}
+
+/// A folder as a fuzzy candidate: its path below `root`, `/` between the
+/// names, split into what is above its own name (with the last `/`) and the
+/// name. None for `root` itself and for what is not below it.
+fn rel_parts(root: &Path, path: &Path) -> Option<(String, String)> {
+    use std::path::Component;
+    let rel = path.strip_prefix(root).ok()?;
+    let mut names: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let tail = names.pop()?;
+    let mut head = String::new();
+    for n in names {
+        head.push_str(&n);
+        head.push('/');
+    }
+    Some((head, tail))
+}
+
+/// How long the candidate [`rel_parts`] makes is, in characters.
+fn rank_len(root: &Path, path: &Path) -> usize {
+    rel_parts(root, path).map_or(0, |(h, t)| h.chars().count() + t.chars().count())
+}
+
+/// A fuzzy hit, ordered best first: the higher score, then the shorter
+/// path, then the path order. A total order, so what is kept and how it is
+/// listed never depends on which thread was first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rank {
+    score: u32,
+    len: usize,
+    path: PathBuf,
+}
+
+impl Ord for Rank {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then(self.len.cmp(&other.len))
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
+impl PartialOrd for Rank {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The note when a fuzzy search matched more than it keeps.
+pub fn fuzzy_cap_note(shown: usize, matched: usize) -> String {
+    crate::tr!(
+        "일치 {matched}개 중 점수 상위 {shown}개만 보여 줌 (한도)",
+        "Showing the best {shown} of {matched} matches (limit)"
+    )
 }
 
 type FindSend = Arc<dyn Fn(FindBatch) -> bool + Send + Sync>;
@@ -1215,8 +1503,14 @@ impl FindShared {
         }
         let batch = FindBatch {
             hits: std::mem::take(&mut *hits),
+            scores: Vec::new(),
         };
         self.pending.store(0, Relaxed);
+        self.deliver(batch)
+    }
+
+    fn deliver(&self, batch: FindBatch) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.cancel.load(Relaxed) || !(self.send)(batch) {
             self.stopped.store(true, Relaxed);
             return false;
@@ -1242,6 +1536,93 @@ impl FindShared {
         if found >= self.cap {
             self.flush(hits);
             return Flow::Quit;
+        }
+        Flow::Continue
+    }
+}
+
+/// The best hits kept (at most the cap: the worst on top of the heap), and
+/// those not sent yet.
+#[derive(Default)]
+struct Top {
+    best: std::collections::BinaryHeap<Rank>,
+    pending: Vec<(u32, PathBuf)>,
+}
+
+/// What the threads of a fuzzy search share, on top of [`FindShared`] (its
+/// `found` counts every match, and its `hits` stay unused).
+struct FuzzyShared {
+    base: Arc<FindShared>,
+    query: crate::fuzzy::Query,
+    /// What a candidate's path is below.
+    root: PathBuf,
+    top: std::sync::Mutex<Top>,
+    /// The top is full, and the score of its worst: a hit below it is out
+    /// without the lock.
+    full: std::sync::atomic::AtomicBool,
+    floor: std::sync::atomic::AtomicU32,
+}
+
+impl FuzzyShared {
+    fn flush_top(&self, mut top: std::sync::MutexGuard<'_, Top>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if top.pending.is_empty() {
+            return true;
+        }
+        let (scores, hits): (Vec<u32>, Vec<PathBuf>) =
+            std::mem::take(&mut top.pending).into_iter().unzip();
+        self.base.pending.store(0, Relaxed);
+        self.base.deliver(FindBatch { hits, scores })
+    }
+
+    fn flush_now(&self) -> bool {
+        self.flush_top(self.top.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Score a folder on this thread; what matches is counted, and kept if
+    /// it is among the best `cap` so far (the walk goes on: a better one
+    /// may come).
+    fn offer(&self, path: &Path) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((head, tail)) = rel_parts(&self.root, path) else {
+            return Flow::Continue;
+        };
+        let Some(score) =
+            crate::fuzzy::with_thread_scorer(|s| s.score_tail(&self.query, &head, &tail))
+        else {
+            return Flow::Continue;
+        };
+        self.base.found.fetch_add(1, Relaxed);
+        self.base.counts.matched.fetch_add(1, Relaxed);
+        let cap = self.base.cap;
+        if cap == 0 || (self.full.load(Relaxed) && score < self.floor.load(Relaxed)) {
+            return Flow::Continue;
+        }
+        let rank = Rank {
+            score,
+            len: head.chars().count() + tail.chars().count(),
+            path: path.to_path_buf(),
+        };
+        let mut top = self.top.lock().unwrap_or_else(|e| e.into_inner());
+        if top.best.len() >= cap {
+            // better than the worst kept (the order is total), or out
+            if top.best.peek().is_some_and(|worst| rank >= *worst) {
+                return Flow::Continue;
+            }
+            top.best.pop();
+        }
+        top.best.push(rank);
+        if top.best.len() >= cap
+            && let Some(worst) = top.best.peek()
+        {
+            self.floor.store(worst.score, Relaxed);
+            self.full.store(true, Relaxed);
+        }
+        top.pending.push((score, path.to_path_buf()));
+        self.base.pending.store(top.pending.len(), Relaxed);
+        if top.pending.len() >= cap {
+            self.flush_top(top);
         }
         Flow::Continue
     }
@@ -1292,17 +1673,82 @@ impl crate::pwalk::Visit for FindPhase {
     }
 }
 
+/// [`FindPhase`] of a fuzzy search.
+struct FuzzyPhase {
+    shared: Arc<FuzzyShared>,
+    prev: Option<PathBuf>,
+}
+
+impl crate::pwalk::Visit for FuzzyPhase {
+    fn folder(&self, f: &crate::pwalk::Folder) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        if self.prev.as_deref() == Some(f.path) {
+            return Flow::Skip;
+        }
+        self.shared.offer(f.path)
+    }
+
+    fn link_named(&self, _name: &str) -> bool {
+        // a fuzzy match is by the path, which a name does not tell: look
+        true
+    }
+
+    fn before_blocking(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.shared.base.pending.load(Relaxed) == 0 || self.shared.flush_now()
+    }
+
+    fn entered(&self, _path: &Path) {
+        self.shared
+            .base
+            .counts
+            .scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn failed(&self) {
+        self.shared
+            .base
+            .counts
+            .errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Search the disk for folders whose names match: the subtree of `home`
 /// first, then each ancestor's (minus what was walked), up to the root.
 /// Only matches are sent, in batches; within one subtree they come in no
 /// fixed order (several threads walk it). Blocking: run it on a worker, and
 /// never join that worker from the UI.
 pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
-    use crate::pwalk::Flow;
-    use std::sync::atomic::Ordering::Relaxed;
     if env.folded.is_empty() {
         return FindSummary::default();
     }
+    run_find(env, send, None)
+}
+
+/// What a fuzzy search looks for.
+pub struct FuzzySpec {
+    pub query: crate::fuzzy::Query,
+    /// The folder the candidates' paths are below (the tree's root).
+    pub root: PathBuf,
+}
+
+/// [`find`] for a fuzzy query (`env.folded` is not used): each folder is
+/// scored on the walking threads as its path below `spec.root`, and the
+/// best `env.cap` are sent, each with its score. The walk goes to the end:
+/// it cannot stop at the cap, as a better match may still come. The summary
+/// counts every match (`found`), and `capped` says some were left out.
+pub fn find_fuzzy(env: &FindEnv, spec: &FuzzySpec, send: FindSend) -> FindSummary {
+    if spec.query.is_empty() {
+        return FindSummary::default();
+    }
+    run_find(env, send, Some(spec))
+}
+
+fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<&FuzzySpec>) -> FindSummary {
+    use crate::pwalk::Flow;
+    use std::sync::atomic::Ordering::Relaxed;
     let shared = Arc::new(FindShared {
         folded: env.folded.clone(),
         cap: env.cap,
@@ -1314,6 +1760,20 @@ pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
         found: Default::default(),
         stopped: Default::default(),
     });
+    let fz = fuzzy.map(|spec| {
+        Arc::new(FuzzyShared {
+            base: Arc::clone(&shared),
+            query: spec.query.clone(),
+            root: spec.root.clone(),
+            top: Default::default(),
+            full: Default::default(),
+            floor: Default::default(),
+        })
+    });
+    let flush = || match &fz {
+        Some(f) => f.flush_now(),
+        None => shared.flush_now(),
+    };
     // the allowed devices: the home folder's and its ancestors'
     let allowed = allowed_devices(&env.home, &env.home, env.device.as_ref());
     let rules = crate::pwalk::Rules {
@@ -1332,28 +1792,44 @@ pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
         let own = root
             .file_name()
             .map_or_else(|| root.to_string_lossy(), |n| n.to_string_lossy());
-        if name_matches(&own, &env.folded) && matches!(shared.hit(root), Flow::Quit) {
+        let quit = match &fz {
+            Some(f) => matches!(f.offer(root), Flow::Quit),
+            None => name_matches(&own, &env.folded) && matches!(shared.hit(root), Flow::Quit),
+        };
+        if quit {
             break;
         }
         // reading `root` may block: its own match goes out first
-        if !shared.flush_now() {
+        if !flush() {
             break;
         }
-        let phase: Arc<dyn crate::pwalk::Visit> = Arc::new(FindPhase {
-            shared: Arc::clone(&shared),
-            prev: prev.clone(),
-        });
+        let phase: Arc<dyn crate::pwalk::Visit> = match &fz {
+            Some(f) => Arc::new(FuzzyPhase {
+                shared: Arc::clone(f),
+                prev: prev.clone(),
+            }),
+            None => Arc::new(FindPhase {
+                shared: Arc::clone(&shared),
+                prev: prev.clone(),
+            }),
+        };
         if !crate::pwalk::walk(root, &rules, &phase) {
             break;
         }
         prev = Some(root.to_path_buf());
     }
     let found = shared.found.load(Relaxed);
-    let capped = found >= env.cap;
+    // a fuzzy walk is not ended by the cap: `capped` is only that some of
+    // what matched is not kept
+    let capped = if fz.is_some() {
+        found > env.cap
+    } else {
+        found >= env.cap
+    };
     let stopped = shared.stopped.load(Relaxed);
-    let cancelled = !capped && (stopped || env.cancel.load(Relaxed));
+    let cancelled = (fz.is_some() || !capped) && (stopped || env.cancel.load(Relaxed));
     if !cancelled && !stopped {
-        shared.flush_now();
+        flush();
     }
     FindSummary {
         scanned: env.counts.scanned.load(Relaxed),
@@ -1441,6 +1917,8 @@ pub enum HintMode {
     Walking(usize),
     /// The search line is open.
     Search(Scope),
+    /// The search line is open, fuzzy.
+    Fuzzy(Scope),
 }
 
 /// The first key bound to `action` in the tree, as text.
@@ -1453,15 +1931,24 @@ fn key_text(km: &crate::keymap::Keymap, action: crate::keymap::Action) -> Option
 /// The hint in the tree's bottom border, with the keys as configured.
 pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
     use crate::keymap::Action;
-    if let HintMode::Search(scope) = mode {
-        return match scope {
-            Scope::Opened => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab search all · Enter keep · Esc cancel",
+    if let HintMode::Search(scope) | HintMode::Fuzzy(scope) = mode {
+        let fuzzy = matches!(mode, HintMode::Fuzzy(_));
+        return match (scope, fuzzy) {
+            (Scope::Opened, false) => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Ctrl+G 퍼지 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab search all · Ctrl+G fuzzy · Enter keep · Esc cancel",
             ),
-            Scope::All => crate::i18n::t(
-                "↑↓ 이전·다음 · Tab 열린 폴더만 · Enter 확정 · Esc 취소",
-                "↑↓ prev·next · Tab opened only · Enter keep · Esc cancel",
+            (Scope::All, false) => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 열린 폴더만 · Ctrl+G 퍼지 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab opened only · Ctrl+G fuzzy · Enter keep · Esc cancel",
+            ),
+            (Scope::Opened, true) => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Ctrl+G 퍼지 끄기 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab search all · Ctrl+G fuzzy off · Enter keep · Esc cancel",
+            ),
+            (Scope::All, true) => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 열린 폴더만 · Ctrl+G 퍼지 끄기 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab opened only · Ctrl+G fuzzy off · Enter keep · Esc cancel",
             ),
         }
         .to_string();
@@ -1531,9 +2018,23 @@ pub fn search_count(
     total: usize,
     find: FindProgress,
 ) -> String {
-    let tag = match scope {
-        Scope::Opened => crate::i18n::t("[열린 폴더]", "[opened]"),
-        Scope::All => crate::i18n::t("[전체]", "[all]"),
+    search_count_mode(scope, false, query_empty, pos, total, find)
+}
+
+/// [`search_count`], with the tag naming fuzzy matching when it is on.
+pub fn search_count_mode(
+    scope: Scope,
+    fuzzy: bool,
+    query_empty: bool,
+    pos: usize,
+    total: usize,
+    find: FindProgress,
+) -> String {
+    let tag = match (scope, fuzzy) {
+        (Scope::Opened, false) => crate::i18n::t("[열린 폴더]", "[opened]"),
+        (Scope::All, false) => crate::i18n::t("[전체]", "[all]"),
+        (Scope::Opened, true) => crate::i18n::t("[열린 폴더·퍼지]", "[opened·fuzzy]"),
+        (Scope::All, true) => crate::i18n::t("[전체·퍼지]", "[all·fuzzy]"),
     };
     if query_empty {
         return tag.to_string();
@@ -4097,5 +4598,766 @@ mod tests {
         let r = text_rows(&b);
         assert_eq!(r[2], "│  웹 \"서버\"  /srv…│", "{r:?}");
         assert_eq!(r[3], "│  …ng-name/the-end│", "{r:?}");
+    }
+
+    // ---- HDIR-168: fuzzy search ----
+
+    /// `/` with hdir (docs, src (lib)), other (src-old), src and a Korean
+    /// name the way macOS stores it (NFD); everything open, cursor on `/`.
+    fn fuzzable() -> TreeView {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "월간 보고서".nfd().collect();
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(
+            Path::new("/"),
+            Ok(vec![
+                sub("/", "hdir"),
+                sub("/", "other"),
+                sub("/", "src"),
+                sub("/", &nfd),
+            ]),
+        );
+        for (dir, subs) in [
+            ("/hdir", vec!["docs", "src"]),
+            ("/hdir/src", vec!["lib"]),
+            ("/other", vec!["src-old"]),
+        ] {
+            t.cursor = PathBuf::from(dir);
+            assert_eq!(t.expand(), [PathBuf::from(dir)]);
+            t.loaded(
+                Path::new(dir),
+                Ok(subs.into_iter().map(|n| sub(dir, n)).collect()),
+            );
+        }
+        t.home();
+        t
+    }
+
+    fn fuzzy_search(text: &str) -> TreeView {
+        let mut t = fuzzable();
+        t.search_open();
+        t.search_toggle_fuzzy();
+        type_into(&mut t, text);
+        t
+    }
+
+    /// Every match, best first, by stepping through them.
+    fn fuzzy_hits(t: &mut TreeView) -> Vec<String> {
+        let (_, total) = t.search_status();
+        if total == 0 {
+            return Vec::new();
+        }
+        // from the first match: one step back from it wraps to the last, so
+        // go to the first by stepping until the position is 1
+        for _ in 0..total {
+            if t.search_status().0 == 1 {
+                break;
+            }
+            t.search_step(1);
+        }
+        let mut out = Vec::new();
+        for _ in 0..total {
+            out.push(at(t));
+            t.search_step(1);
+        }
+        out
+    }
+
+    #[test]
+    fn fuzzy_is_off_until_asked_and_the_choice_outlasts_a_search() {
+        let mut t = fuzzable();
+        assert!(!t.search_fuzzy());
+        t.search_open();
+        t.search_toggle_fuzzy();
+        assert!(t.search_fuzzy());
+        t.search_accept();
+        t.search_open();
+        assert!(t.search_fuzzy(), "kept for the view, like the scope");
+        t.search_cancel();
+        t.search_open();
+        assert!(t.search_fuzzy());
+        t.search_toggle_fuzzy();
+        assert!(!t.search_fuzzy());
+    }
+
+    #[test]
+    fn fuzzy_finds_a_folder_by_the_path_above_it_and_literal_does_not() {
+        let mut t = fuzzable();
+        t.search_open();
+        type_into(&mut t, "hdsrc");
+        assert_eq!(t.search_status(), (0, 0), "not a part of any name");
+        t.search_toggle_fuzzy();
+        assert_eq!(fuzzy_hits(&mut t), ["/hdir/src"], "{:?}", t.search_status());
+        // two words: each anywhere in the path, the last one in the name
+        // (`h` and `d` of other/src-old are anywhere too)
+        let mut t = fuzzy_search("hd src");
+        assert_eq!((at(&t), t.search_status()), ("/hdir/src".into(), (1, 2)));
+        assert_eq!(fuzzy_hits(&mut t), ["/hdir/src", "/other/src-old"]);
+    }
+
+    #[test]
+    fn fuzzy_a_folder_matches_through_its_own_name_not_through_its_parents() {
+        let mut t = fuzzy_search("src");
+        let mut hits = fuzzy_hits(&mut t);
+        assert_eq!(hits[0], "/src", "the shortest, whole match first");
+        hits.sort();
+        assert_eq!(hits, ["/hdir/src", "/other/src-old", "/src"]);
+        // lib is under src, and not a match of it
+        assert!(!hits.iter().any(|h| h == "/hdir/src/lib"));
+        // the same with the path in the query
+        let mut t = fuzzy_search("hdirsrc");
+        assert_eq!(fuzzy_hits(&mut t), ["/hdir/src"]);
+    }
+
+    #[test]
+    fn fuzzy_anchors_and_not_words_narrow_the_match() {
+        let mut t = fuzzy_search("^src");
+        assert_eq!(fuzzy_hits(&mut t), ["/src"], "only what starts there");
+        let mut t = fuzzy_search("^hd");
+        assert_eq!(fuzzy_hits(&mut t), ["/hdir"], "not what is below it");
+        let mut t = fuzzy_search("src !old");
+        let mut hits = fuzzy_hits(&mut t);
+        hits.sort();
+        assert_eq!(hits, ["/hdir/src", "/src"]);
+        let mut t = fuzzy_search("!hdir src");
+        let mut hits = fuzzy_hits(&mut t);
+        hits.sort();
+        assert_eq!(hits, ["/other/src-old", "/src"]);
+        let mut t = fuzzy_search("src$");
+        let mut hits = fuzzy_hits(&mut t);
+        hits.sort();
+        assert_eq!(hits, ["/hdir/src", "/src"], "a suffix ends the path");
+    }
+
+    #[test]
+    fn fuzzy_a_query_with_nothing_to_match_is_no_search() {
+        let mut t = fuzzable();
+        t.search_open();
+        t.search_toggle_fuzzy();
+        type_into(&mut t, "src");
+        assert!(t.search_effective());
+        t.search_edit(|v, c| {
+            v.clear();
+            *c = 0;
+        });
+        assert!(!t.search_effective());
+        assert_eq!(at(&t), "/", "back where it began");
+        for q in ["!", "!old", "^", "  "] {
+            type_into(&mut t, q);
+            assert!(!t.search_effective(), "{q:?}");
+            assert_eq!(t.search_status(), (0, 0), "{q:?}");
+            assert_eq!(at(&t), "/", "{q:?}");
+            t.search_edit(|v, c| {
+                v.clear();
+                *c = 0;
+            });
+        }
+        type_into(&mut t, "!old src");
+        assert!(t.search_effective());
+        // literal: whatever is typed is a search, for that text
+        t.search_toggle_fuzzy();
+        assert!(t.search_effective());
+        assert_eq!(t.search_status(), (0, 0), "no name holds `!old src`");
+    }
+
+    #[test]
+    fn fuzzy_korean_composed_or_decomposed_matches_the_mac_name() {
+        for q in ["월간보고", "보고서", "월서"] {
+            let mut t = fuzzy_search(q);
+            let hits = fuzzy_hits(&mut t);
+            assert_eq!(hits.len(), 1, "{q}: {hits:?}");
+            assert!(crate::pattern::fold_text(&hits[0]).ends_with("월간 보고서"));
+        }
+        use unicode_normalization::UnicodeNormalization;
+        let typed: String = "보고서".nfd().collect();
+        let mut t = fuzzy_search(&typed);
+        assert_eq!(fuzzy_hits(&mut t).len(), 1);
+    }
+
+    #[test]
+    fn fuzzy_toggling_keeps_the_text_and_searches_again_either_way() {
+        let mut t = fuzzable();
+        t.search_open();
+        type_into(&mut t, "src");
+        assert_eq!(t.search_status().1, 3, "literal: names holding `src`");
+        t.search_toggle_fuzzy();
+        assert_eq!(t.search_query(), "src");
+        assert_eq!((at(&t), t.search_status()), ("/src".into(), (1, 3)));
+        t.search_toggle_fuzzy();
+        assert_eq!(t.search_query(), "src");
+        assert_eq!(t.search_status().1, 3);
+        // text only fuzzy finds, and back: nothing, the cursor stays
+        t.search_edit(|v, c| {
+            *v = "hdsrc".into();
+            *c = 5;
+        });
+        let here = at(&t);
+        t.search_toggle_fuzzy();
+        assert_eq!(at(&t), "/hdir/src");
+        t.search_toggle_fuzzy();
+        assert_eq!((t.search_status(), at(&t)), ((0, 0), "/hdir/src".into()));
+        assert_ne!(here, "");
+    }
+
+    #[test]
+    fn fuzzy_ranks_by_score_then_shorter_path_then_path_order() {
+        let r = |score, len, path: &str| Rank {
+            score,
+            len,
+            path: PathBuf::from(path),
+        };
+        let mut v = [
+            r(10, 5, "/b"),
+            r(20, 9, "/z"),
+            r(10, 3, "/y"),
+            r(10, 5, "/a"),
+            r(30, 9, "/q"),
+        ];
+        v.sort();
+        let order: Vec<&str> = v.iter().map(|r| r.path.to_str().unwrap()).collect();
+        assert_eq!(order, ["/q", "/z", "/y", "/a", "/b"]);
+        assert!(r(30, 9, "/q") < r(20, 1, "/a"), "score beats length");
+    }
+
+    #[test]
+    fn fuzzy_ties_in_the_opened_rows_go_by_length_then_row_order() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(
+            Path::new("/"),
+            Ok(vec![
+                sub("/", "k1"),
+                sub("/", "k22"),
+                sub("/", "k3"),
+                sub("/", "k4"),
+            ]),
+        );
+        t.home();
+        t.search_open();
+        t.search_toggle_fuzzy();
+        // `k` and a digit: the same score for the same shape of name
+        type_into(&mut t, "k");
+        let hits = fuzzy_hits(&mut t);
+        assert_eq!(hits.len(), 4);
+        let first_long = hits.iter().position(|h| h == "/k22").unwrap();
+        assert_eq!(first_long, 3, "the longer name after the shorter ones");
+        assert_eq!(hits[..3], ["/k1", "/k3", "/k4"], "equal: row order");
+    }
+
+    #[test]
+    fn fuzzy_steps_follow_the_ranked_order_and_wrap_with_n_of_m() {
+        let mut t = fuzzy_search("src");
+        let order = fuzzy_hits(&mut t);
+        assert!(t.search_fuzzy());
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[0], "/src", "the best first, not the row order");
+        assert_eq!((at(&t), t.search_status()), (order[0].clone(), (1, 3)));
+        t.search_step(1);
+        assert_eq!((at(&t), t.search_status()), (order[1].clone(), (2, 3)));
+        t.search_step(1);
+        assert_eq!((at(&t), t.search_status()), (order[2].clone(), (3, 3)));
+        t.search_step(1);
+        assert_eq!((at(&t), t.search_status()), (order[0].clone(), (1, 3)));
+        t.search_step(-1);
+        assert_eq!((at(&t), t.search_status()), (order[2].clone(), (3, 3)));
+    }
+
+    #[test]
+    fn fuzzy_typing_goes_to_the_best_match_not_the_next_one_after_the_start() {
+        let mut t = fuzzable();
+        t.cursor = PathBuf::from("/other");
+        t.search_open();
+        t.search_toggle_fuzzy();
+        type_into(&mut t, "src");
+        assert_eq!(at(&t), "/src", "the best one, wherever the search began");
+        t.search_cancel();
+        assert_eq!(at(&t), "/other");
+    }
+
+    #[test]
+    fn fuzzy_does_not_score_again_for_steps_idle_refreshes_or_other_rows() {
+        // `h` then `src`: only fuzzy finds them (hdir/src, other/src-old)
+        let mut t = fuzzy_search("hsr");
+        let before = t.search_folds();
+        type_into(&mut t, "c");
+        assert_eq!(t.search_status().1, 2);
+        let (scans, folds) = (t.search_scans(), t.search_folds());
+        assert_eq!(folds - before, 8, "every folder row (not the root), once");
+        for _ in 0..5 {
+            t.search_step(1);
+            t.search_refresh();
+            t.search_status();
+        }
+        assert_eq!((t.search_scans(), t.search_folds()), (scans, folds));
+        // rows came: one pass, and only the new names are scored
+        t.cursor = PathBuf::from("/hdir/docs");
+        assert_eq!(t.expand(), [PathBuf::from("/hdir/docs")]);
+        t.loaded(
+            Path::new("/hdir/docs"),
+            Ok(vec![sub("/hdir/docs", "src-new")]),
+        );
+        t.search_refresh();
+        t.search_refresh();
+        assert_eq!(t.search_scans(), scans + 1);
+        assert_eq!(t.search_folds(), folds + 1);
+        assert_eq!(t.search_status().1, 3, "the new folder is a match");
+    }
+
+    #[test]
+    fn fuzzy_new_rows_never_move_the_cursor_off_a_match() {
+        let mut t = fuzzy_search("src");
+        t.search_step(1);
+        let here = at(&t);
+        t.cursor = PathBuf::from("/hdir/docs");
+        t.expand();
+        t.loaded(Path::new("/hdir/docs"), Ok(vec![sub("/hdir/docs", "src")]));
+        // the cursor is on /hdir/docs, which is no match: a refresh goes to
+        // the best one; but from a match it stays
+        t.cursor = PathBuf::from(&here);
+        t.search_refresh();
+        assert_eq!(at(&t), here);
+        t.cursor = PathBuf::from("/hdir/docs");
+        t.search_refresh();
+        assert_eq!(at(&t), "/src", "off the matches: the best one");
+    }
+
+    // The best matches first, however the batches came (the same order as
+    // the workers keep).
+    fn scored(n: u32, path: &str) -> (u32, PathBuf) {
+        (n, PathBuf::from(path))
+    }
+
+    fn all_scope(root: &str) -> TreeView {
+        let mut t = TreeView::new(Path::new(root));
+        t.wanted();
+        t.search_open();
+        t.search_toggle_scope();
+        t.search_toggle_fuzzy();
+        type_into(&mut t, "x");
+        t
+    }
+
+    /// Where the cursor is (`shown` is the row, and a hit may have none yet).
+    fn on(t: &TreeView) -> String {
+        t.cursor().to_string_lossy().replace('\\', "/")
+    }
+
+    fn found(t: &TreeView) -> Vec<String> {
+        t.search
+            .as_ref()
+            .unwrap()
+            .found
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    #[test]
+    fn fuzzy_disk_hits_are_kept_best_first_and_the_cursor_lands_on_the_best_known() {
+        let mut t = all_scope("/");
+        t.search_found_push_scored(vec![
+            scored(10, "/a/x1"),
+            scored(50, "/a/x2"),
+            scored(30, "/a/x3"),
+        ]);
+        assert_eq!(found(&t), ["/a/x2", "/a/x3", "/a/x1"]);
+        assert_eq!((on(&t), t.search_status()), ("/a/x2".into(), (1, 3)));
+    }
+
+    #[test]
+    fn fuzzy_disk_better_hits_reorder_the_list_but_the_cursor_stays_on_its_hit() {
+        let mut t = all_scope("/");
+        t.search_found_push_scored(vec![scored(50, "/a/x2"), scored(10, "/a/x1")]);
+        t.search_found_push_scored(vec![scored(90, "/b/best"), scored(60, "/b/good")]);
+        assert_eq!(found(&t), ["/b/best", "/b/good", "/a/x2", "/a/x1"]);
+        assert_eq!(on(&t), "/a/x2", "it did not jump");
+        assert_eq!(t.search_status(), (3, 4), "its number follows it");
+        // the user steps from where it is, in the new order
+        t.search_step(1);
+        assert_eq!((on(&t), t.search_status()), ("/a/x1".into(), (4, 4)));
+        t.search_found_push_scored(vec![scored(95, "/c/top")]);
+        assert_eq!(on(&t), "/a/x1");
+        assert_eq!(t.search_status(), (5, 5));
+        t.search_step(-1);
+        assert_eq!(on(&t), "/a/x2");
+    }
+
+    #[test]
+    fn fuzzy_disk_the_first_results_are_landed_on_once_and_never_again() {
+        let mut t = all_scope("/");
+        assert_eq!(on(&t), "/", "nothing yet: it stays");
+        t.search_found_push_scored(Vec::new());
+        assert_eq!(on(&t), "/");
+        t.search_found_push_scored(vec![scored(5, "/a/low")]);
+        assert_eq!(on(&t), "/a/low");
+        t.search_found_push_scored(vec![scored(99, "/a/high")]);
+        assert_eq!(on(&t), "/a/low", "a better one did not take the cursor");
+        // the user moved on to the better hit: later ones leave it there
+        t.search_step(-1);
+        assert_eq!(on(&t), "/a/high");
+        t.search_found_push_scored(vec![scored(100, "/z/best")]);
+        assert_eq!(on(&t), "/a/high");
+        assert_eq!(t.search_status(), (2, 3));
+    }
+
+    #[test]
+    fn fuzzy_disk_ties_go_by_shorter_path_then_path_order_whatever_the_arrival() {
+        let hits = [
+            scored(7, "/b/zz"),
+            scored(7, "/a/zz"),
+            scored(7, "/q/z"),
+            scored(7, "/aa/zz"),
+            scored(9, "/m/zzz"),
+        ];
+        let want = ["/m/zzz", "/q/z", "/a/zz", "/b/zz", "/aa/zz"];
+        for split in [1, 2, 5] {
+            let mut t = all_scope("/");
+            for chunk in hits.chunks(split) {
+                t.search_found_push_scored(chunk.to_vec());
+            }
+            assert_eq!(found(&t), want, "batches of {split}");
+        }
+        let mut t = all_scope("/");
+        t.search_found_push_scored(hits.iter().rev().cloned().collect());
+        assert_eq!(found(&t), want, "reversed");
+    }
+
+    #[test]
+    fn fuzzy_disk_keeps_the_best_cap_and_a_cursor_pushed_out_stays_put() {
+        let mut t = all_scope("/");
+        // the first thousand are the worst; the cursor lands on one of them
+        let low: Vec<(u32, PathBuf)> = (0..FIND_CAP)
+            .map(|i| scored(1, &format!("/low/d{i:04}")))
+            .collect();
+        t.search_found_push_scored(low);
+        assert_eq!(found(&t).len(), FIND_CAP);
+        assert_eq!(on(&t), "/low/d0000");
+        let high: Vec<(u32, PathBuf)> = (0..500)
+            .map(|i| scored(100, &format!("/high/d{i:04}")))
+            .collect();
+        t.search_found_push_scored(high);
+        let f = found(&t);
+        assert_eq!(f.len(), FIND_CAP, "bounded");
+        assert!(f[..500].iter().all(|p| p.starts_with("/high/")));
+        assert!(f[500..].iter().all(|p| p.starts_with("/low/")));
+        assert_eq!(f.last().unwrap(), "/low/d0499", "the worst of them went");
+        // the cursor's hit is still the first low one, which stayed in
+        assert_eq!(on(&t), "/low/d0000");
+        assert_eq!(t.search_status(), (501, FIND_CAP));
+        // push the cursor's hit out: the cursor does not move, and does not
+        // land again on the next batch
+        let top: Vec<(u32, PathBuf)> = (0..600)
+            .map(|i| scored(200, &format!("/top/d{i:04}")))
+            .collect();
+        t.search_found_push_scored(top);
+        assert_eq!(found(&t).len(), FIND_CAP);
+        assert_eq!(on(&t), "/low/d0000", "it did not jump");
+        assert_eq!(t.search_status(), (0, FIND_CAP), "on none of the list");
+        t.search_found_push_scored(vec![scored(300, "/new/best")]);
+        assert_eq!(on(&t), "/low/d0000");
+        // a step from outside the list starts at an end
+        t.search_step(1);
+        assert_eq!(on(&t), "/new/best");
+    }
+
+    #[test]
+    fn fuzzy_disk_a_new_query_or_mode_forgets_the_old_hits_and_lands_again() {
+        let mut t = all_scope("/");
+        t.search_found_push_scored(vec![scored(5, "/a/x1")]);
+        t.search_edit(|v, c| {
+            v.push('y');
+            *c += 1;
+        });
+        assert!(found(&t).is_empty());
+        t.search_found_push_scored(vec![scored(3, "/b/xy")]);
+        assert_eq!(on(&t), "/b/xy", "landed again for the new query");
+        t.search_toggle_fuzzy();
+        assert!(found(&t).is_empty());
+        // scored hits are for a fuzzy search only
+        t.search_found_push_scored(vec![scored(3, "/c/xy")]);
+        assert!(found(&t).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_disk_the_list_keeps_as_many_as_the_walk_does() {
+        let mut t = all_scope("/");
+        t.search_found_push_capped(
+            vec![scored(1, "/a/x1"), scored(3, "/a/x3"), scored(2, "/a/x2")],
+            2,
+        );
+        t.search_found_push_capped(vec![scored(5, "/a/x5"), scored(4, "/a/x4")], 2);
+        assert_eq!(found(&t), ["/a/x5", "/a/x4"]);
+    }
+
+    // ---- fuzzy: the walk ----
+
+    struct FuzzyRun {
+        hits: Vec<(u32, PathBuf)>,
+        sum: FindSummary,
+        counts: Arc<FindCounts>,
+    }
+
+    fn run_fuzzy(root: &Path, home: &Path, text: &str, cap: usize, threads: usize) -> FuzzyRun {
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = Arc::clone(&hits);
+        let counts = Arc::new(FindCounts::default());
+        let env = FindEnv {
+            hidden: false,
+            device: fence(root, &[]),
+            cancel: Arc::new(AtomicBool::new(false)),
+            folded: String::new(),
+            home: home.to_path_buf(),
+            cap,
+            alias: alias_none(),
+            threads,
+            counts: Arc::clone(&counts),
+        };
+        let spec = FuzzySpec {
+            query: crate::fuzzy::Query::parse(text),
+            root: root.to_path_buf(),
+        };
+        let sum = find_fuzzy(
+            &env,
+            &spec,
+            Arc::new(move |b: FindBatch| {
+                assert_eq!(b.hits.len(), b.scores.len(), "a score for each hit");
+                h.lock().unwrap().extend(b.scores.into_iter().zip(b.hits));
+                true
+            }),
+        );
+        let hits = hits.lock().unwrap().clone();
+        FuzzyRun { hits, sum, counts }
+    }
+
+    fn rel_names(root: &Path, hits: &[(u32, PathBuf)]) -> Vec<String> {
+        hits.iter()
+            .map(|(_, p)| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fuzzy_find_matches_the_path_and_never_a_folder_only_through_its_parents() {
+        let t = real_tree(&["h/zq-a/deep", "h/zq-b", "h/other/zq-c", "h/plain"]);
+        let root = t.path();
+        let r = run_fuzzy(root, &root.join("h"), "zq", 1000, 4);
+        let mut names = rel_names(root, &r.hits);
+        names.sort();
+        assert_eq!(names, ["h/other/zq-c", "h/zq-a", "h/zq-b"]);
+        assert_eq!(
+            (r.sum.found, r.sum.capped, r.sum.cancelled),
+            (3, false, false)
+        );
+        // across the separator, and the parent's own match does not carry
+        let r = run_fuzzy(root, &root.join("h"), "hzqa", 1000, 4);
+        assert_eq!(rel_names(root, &r.hits), ["h/zq-a"]);
+        let r = run_fuzzy(root, &root.join("h"), "^h zq", 1000, 4);
+        let mut names = rel_names(root, &r.hits);
+        names.sort();
+        assert_eq!(names, ["h/other/zq-c", "h/zq-a", "h/zq-b"]);
+    }
+
+    #[test]
+    fn fuzzy_find_scores_like_the_tree_does_and_sends_them_with_the_hits() {
+        let t = real_tree(&["h/zq-a", "h/zqa", "h/z-q-a"]);
+        let root = t.path();
+        let r = run_fuzzy(root, &root.join("h"), "zqa", 1000, 2);
+        assert_eq!(r.hits.len(), 3);
+        let q = crate::fuzzy::Query::parse("zqa");
+        for (score, p) in &r.hits {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let (head, tail) = rel
+                .rsplit_once('/')
+                .map_or(("", rel.as_str()), |(h, t)| (h, t));
+            let head = if head.is_empty() {
+                String::new()
+            } else {
+                format!("{head}/")
+            };
+            let again = crate::fuzzy::Scorer::new().score_tail(&q, &head, tail);
+            assert_eq!(Some(*score), again, "{rel}");
+        }
+        let best = r.hits.iter().max_by_key(|(s, _)| *s).unwrap();
+        assert!(best.1.ends_with("zqa"), "{best:?}");
+    }
+
+    #[test]
+    fn fuzzy_find_keeps_the_best_cap_not_the_first_and_never_stops_early() {
+        // twenty weak matches and three strong ones, the weak ones first
+        // in the path order
+        let mut dirs: Vec<String> = (0..20).map(|i| format!("h/a{i:02}/z-x-m")).collect();
+        dirs.extend(["h/zz1/zxm", "h/zz2/zxm", "h/zz3/zxm"].map(String::from));
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let t = real_tree(&refs);
+        let root = t.path();
+        let home = root.join("h");
+        let mut kept: Option<Vec<String>> = None;
+        for threads in [1, 2, 4] {
+            let r = run_fuzzy(root, &home, "zxm", 5, threads);
+            assert_eq!(r.sum.found, 23, "every match is counted, {threads} threads");
+            assert!(r.sum.capped && !r.sum.cancelled);
+            assert_eq!(r.counts.matched.load(Ordering::SeqCst), 23);
+            // the 46 folders below h, h, the root around it, and each one above
+            let above = root.ancestors().count() - 1;
+            assert_eq!(r.sum.scanned, 46 + 1 + 1 + above, "walked it all");
+            let mut sent = r.hits.clone();
+            sent.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            sent.truncate(5);
+            let names = rel_names(root, &sent);
+            for strong in ["h/zz1/zxm", "h/zz2/zxm", "h/zz3/zxm"] {
+                assert!(names.iter().any(|n| n == strong), "{strong} in {names:?}");
+            }
+            match &kept {
+                None => kept = Some(names),
+                Some(first) => assert_eq!(first, &names, "same best five, {threads} threads"),
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_find_with_no_word_to_match_looks_at_nothing() {
+        let t = real_tree(&["h/zq-a"]);
+        let root = t.path();
+        for q in ["", "!zq", "^", "   "] {
+            let r = run_fuzzy(root, &root.join("h"), q, 10, 2);
+            assert_eq!((r.sum.scanned, r.sum.found), (0, 0), "{q:?}");
+            assert!(r.hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn fuzzy_find_a_cancelled_walk_says_so_and_sends_no_more() {
+        let t = real_tree(&["h/zq-a"]);
+        let root = t.path();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let env = FindEnv {
+            hidden: false,
+            device: fence(root, &[]),
+            cancel,
+            folded: String::new(),
+            home: root.join("h"),
+            cap: 10,
+            alias: alias_none(),
+            threads: 2,
+            counts: Arc::default(),
+        };
+        let spec = FuzzySpec {
+            query: crate::fuzzy::Query::parse("zq"),
+            root: root.to_path_buf(),
+        };
+        let sum = find_fuzzy(&env, &spec, Arc::new(|_: FindBatch| true));
+        assert!(sum.cancelled && !sum.capped, "{sum:?}");
+    }
+
+    // ---- fuzzy: the search line and the hint ----
+
+    #[test]
+    fn fuzzy_the_search_line_names_the_mode_and_fits_80_columns() {
+        use unicode_width::UnicodeWidthStr;
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let idle = FindProgress::default();
+            let c = |scope, fuzzy, total| search_count_mode(scope, fuzzy, false, 3, total, idle);
+            assert_eq!(c(Scope::Opened, true, 12), "[opened·fuzzy] 3/12");
+            assert_eq!(
+                c(Scope::Opened, false, 12),
+                "[opened] 3/12",
+                "literal as was"
+            );
+            let busy = FindProgress {
+                searching: true,
+                scanned: 40,
+                skipped: 0,
+                failed: false,
+            };
+            assert_eq!(
+                search_count_mode(Scope::All, true, false, 3, 12, busy),
+                "[all·fuzzy] 3/12+ · searching 40"
+            );
+            assert_eq!(
+                search_count_mode(Scope::All, true, true, 0, 0, busy),
+                "[all·fuzzy]"
+            );
+        });
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let idle = FindProgress::default();
+            assert_eq!(
+                search_count_mode(Scope::Opened, true, false, 1, 2, idle),
+                "[열린 폴더·퍼지] 1/2"
+            );
+            assert_eq!(
+                search_count_mode(Scope::All, true, false, 1, 2, idle),
+                "[전체·퍼지] 1/2 · 완료 0"
+            );
+        });
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let worst = FindProgress {
+                    searching: false,
+                    scanned: 123_456,
+                    skipped: 999,
+                    failed: true,
+                };
+                let c = search_count_mode(Scope::All, true, false, 1000, 1000, worst);
+                assert!(UnicodeWidthStr::width(c.as_str()) <= 78 - 1 - 20, "{c}");
+            });
+        }
+    }
+
+    #[test]
+    fn fuzzy_the_hint_names_the_key_in_both_modes_and_fits_80_columns() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for mode in [
+                    HintMode::Search(Scope::Opened),
+                    HintMode::Search(Scope::All),
+                    HintMode::Fuzzy(Scope::Opened),
+                    HintMode::Fuzzy(Scope::All),
+                ] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    assert!(text.contains("Ctrl+G"), "{lang:?} {mode:?}: {text}");
+                    assert!(
+                        UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
+                        "{lang:?} {preset} {mode:?}: {text}"
+                    );
+                }
+                let on = crate::i18n::with_lang(lang, || hint(&km, HintMode::Fuzzy(Scope::All)));
+                let off = crate::i18n::with_lang(lang, || hint(&km, HintMode::Search(Scope::All)));
+                assert_ne!(on, off, "the hint says which way the key turns it");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_the_limit_note_says_how_many_matched_and_how_many_show() {
+        use unicode_width::UnicodeWidthStr;
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let n = fuzzy_cap_note(1000, 4321);
+            assert!(
+                n.contains("1000") && n.contains("4321") && n.contains("best"),
+                "{n}"
+            );
+        });
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let n = fuzzy_cap_note(1000, 4321);
+            assert!(
+                n.contains("1000") && n.contains("4321") && n.contains("상위"),
+                "{n}"
+            );
+        });
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let n = crate::i18n::with_lang(lang, || fuzzy_cap_note(1000, 99_999_999));
+            assert!(UnicodeWidthStr::width(n.as_str()) <= 78, "{n}");
+        }
     }
 }

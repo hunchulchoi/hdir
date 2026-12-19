@@ -241,6 +241,8 @@ struct TreeFind {
     counts: Arc<crate::tree::FindCounts>,
     scanned: usize,
     errors: usize,
+    /// A fuzzy search: every match so far (more than the cap is kept).
+    matched: usize,
     done: bool,
     capped: bool,
     /// The worker died before it finished.
@@ -2774,9 +2776,10 @@ impl App {
     /// plan the new one after the debounce (never for an empty query).
     fn schedule_find(&mut self) {
         self.stop_find();
-        let wanted = self.tree.as_ref().is_some_and(|t| {
-            t.search_scope() == crate::tree::Scope::All && t.search_folded().is_some()
-        });
+        let wanted = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.search_scope() == crate::tree::Scope::All && t.search_effective());
         if wanted {
             let now = (self.clock)();
             self.find_due = Some((now + self.tree_find_debounce, now));
@@ -2812,7 +2815,12 @@ impl App {
             match f.rx.try_recv() {
                 Ok((generation, id, _)) if generation != f.generation || id != f.id => {}
                 Ok((_, _, FindMsg::Batch(b))) => {
-                    tree.search_found_push(b.hits);
+                    if b.scores.is_empty() {
+                        tree.search_found_push(b.hits);
+                    } else {
+                        let hits = b.scores.into_iter().zip(b.hits).collect();
+                        tree.search_found_push_capped(hits, self.tree_find_cap);
+                    }
                     changed = true;
                 }
                 Ok((_, _, FindMsg::Done(sum))) => {
@@ -2820,6 +2828,7 @@ impl App {
                     f.capped = sum.capped;
                     f.scanned = sum.scanned;
                     f.errors = sum.errors;
+                    f.matched = sum.found;
                     changed = true;
                     break;
                 }
@@ -2838,9 +2847,10 @@ impl App {
             let seen = (
                 f.counts.scanned.load(Ordering::Relaxed),
                 f.counts.errors.load(Ordering::Relaxed),
+                f.counts.matched.load(Ordering::Relaxed),
             );
-            if seen != (f.scanned, f.errors) {
-                (f.scanned, f.errors) = seen;
+            if seen != (f.scanned, f.errors, f.matched) {
+                (f.scanned, f.errors, f.matched) = seen;
                 changed = true;
             }
         }
@@ -2856,9 +2866,16 @@ impl App {
         let Some(tree) = self.tree.as_ref() else {
             return true;
         };
-        let Some(folded) = tree.search_folded().map(str::to_string) else {
+        if !tree.search_effective() {
             return true;
-        };
+        }
+        let fuzzy = tree
+            .search_fuzzy_query()
+            .map(|query| crate::tree::FuzzySpec {
+                query,
+                root: tree.root.clone(),
+            });
+        let folded = tree.search_folded().map(str::to_string).unwrap_or_default();
         if self.walkers_live.load(SeqCst) >= TREE_WALKERS {
             self.tree_note = Some(
                 crate::i18n::t(
@@ -2901,12 +2918,14 @@ impl App {
                     counts: env_counts,
                 };
                 let sender = tx.clone();
-                let sum = crate::tree::find(
-                    &env,
+                let send: Arc<dyn Fn(crate::tree::FindBatch) -> bool + Send + Sync> =
                     Arc::new(move |batch| {
                         sender.send((generation, id, FindMsg::Batch(batch))).is_ok()
-                    }),
-                );
+                    });
+                let sum = match fuzzy {
+                    Some(spec) => crate::tree::find_fuzzy(&env, &spec, send),
+                    None => crate::tree::find(&env, send),
+                };
                 let _ = tx.send((generation, id, FindMsg::Done(sum)));
             });
         if let Err(e) = started {
@@ -2922,6 +2941,7 @@ impl App {
             counts,
             scanned: 0,
             errors: 0,
+            matched: 0,
             done: false,
             capped: false,
             failed: false,
@@ -3153,7 +3173,7 @@ impl App {
                 // no result for this query yet, and the walk is coming or
                 // running: the search stays open (and starts now)
                 let waiting = tree.search_scope() == crate::tree::Scope::All
-                    && tree.search_folded().is_some()
+                    && tree.search_effective()
                     && tree.search_status().1 == 0
                     && (self.find_due.is_some()
                         || self.tree_find.as_ref().is_some_and(|f| !f.done));
@@ -3163,6 +3183,15 @@ impl App {
                     tree.search_accept();
                     self.stop_find();
                 }
+            }
+            // Ctrl+G: fuzzy matching on or off (fixed, like Tab; a key the
+            // user gave the tree's close action keeps that job, above)
+            KeyCode::Char('g' | 'G')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                tree.search_toggle_fuzzy();
+                again = true;
             }
             KeyCode::Up => tree.search_step(-1),
             KeyCode::Down => tree.search_step(1),
@@ -7095,6 +7124,9 @@ impl App {
         if let Some(tree) = self.tree.as_mut() {
             let walking = self.tree_walk.as_ref().map(|w| w.folders);
             let mode = match (tree.search_active(), walking) {
+                (true, _) if tree.search_fuzzy() => {
+                    crate::tree::HintMode::Fuzzy(tree.search_scope())
+                }
                 (true, _) => crate::tree::HintMode::Search(tree.search_scope()),
                 (false, Some(n)) => crate::tree::HintMode::Walking(n),
                 (false, None) => crate::tree::HintMode::Idle,
@@ -7114,8 +7146,9 @@ impl App {
                     skipped: self.tree_find.as_ref().map_or(0, |f| f.errors),
                     failed: self.tree_find.as_ref().is_some_and(|f| f.failed),
                 };
-                let mut count = crate::tree::search_count(
+                let mut count = crate::tree::search_count_mode(
                     scope,
+                    tree.search_fuzzy(),
                     tree.search_query().is_empty(),
                     pos,
                     total,
@@ -7126,7 +7159,14 @@ impl App {
                     count = format!("{count} · {progress}");
                 }
                 let queried = !tree.search_query().is_empty();
-                if self.tree_find.as_ref().is_some_and(|f| f.capped) {
+                let over = self.tree_find.as_ref().map_or(0, |f| f.matched);
+                if tree.search_fuzzy()
+                    && scope == crate::tree::Scope::All
+                    && over > self.tree_find_cap
+                {
+                    // the best ones are kept: not "the first"
+                    footer.note = Some(crate::tree::fuzzy_cap_note(self.tree_find_cap, over));
+                } else if self.tree_find.as_ref().is_some_and(|f| f.capped) {
                     let cap = self.tree_find_cap;
                     footer.note = Some(crate::tr!(
                         "앞의 {cap}개만 보여 줌 (한도)",
@@ -12614,6 +12654,219 @@ mod tests {
         assert!(!app.tick_find());
         gate.release();
         wait_until("workers end", || live(&app) == 0);
+    }
+
+    // ---- HDIR-168: fuzzy search in the tree ----
+
+    fn ctrl_g(app: &mut App) {
+        press_mods(app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn fuzzy_ctrl_g_turns_it_on_and_off_in_the_search_line_and_says_so() {
+        for cfg in ["", "[keys]\npreset = \"vim\"\n"] {
+            let (_t, mut app, _root, _g) = search_tree(cfg);
+            press(&mut app, KeyCode::Char('/'));
+            type_keys(&mut app, "jgk");
+            assert!(!app.tree.as_ref().unwrap().search_fuzzy(), "off at first");
+            ctrl_g(&mut app);
+            let tree = app.tree.as_ref().unwrap();
+            assert!(tree.search_fuzzy(), "{cfg:?}");
+            assert_eq!(
+                tree.search_query(),
+                "jgk",
+                "the key is no text, the text stays"
+            );
+            for (lang, tag, key) in [
+                (crate::i18n::Lang::En, "[opened·fuzzy]", "Ctrl+G fuzzy off"),
+                (
+                    crate::i18n::Lang::Ko,
+                    "[열린 폴더·퍼지]",
+                    "Ctrl+G 퍼지 끄기",
+                ),
+            ] {
+                let text = crate::i18n::with_lang(lang, || draw_text(&mut app, 80, 24));
+                assert!(text.contains(tag), "{lang:?} {cfg:?}\n{text}");
+                assert!(text.contains(key), "{lang:?} {cfg:?}\n{text}");
+                assert!(text.contains("Esc"), "the whole hint shows: {text}");
+            }
+            ctrl_g(&mut app);
+            assert!(!app.tree.as_ref().unwrap().search_fuzzy());
+            let text =
+                crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 80, 24));
+            assert!(
+                text.contains("[opened]") && text.contains("Ctrl+G fuzzy "),
+                "{text}"
+            );
+            assert!(!text.contains("fuzzy off"), "{text}");
+        }
+    }
+
+    #[test]
+    fn fuzzy_a_configured_key_that_closes_the_tree_keeps_that_job() {
+        let (_t, mut app, _root, _g) = search_tree("[keys.tree]\ncancel = [\"Ctrl+G\"]\n");
+        press(&mut app, KeyCode::Char('/'));
+        ctrl_g(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(!tree.search_active(), "it ended the search like Esc");
+        assert!(!tree.search_fuzzy());
+    }
+
+    #[test]
+    fn fuzzy_the_opened_folders_are_found_by_the_path_above_them_and_korean_syllables() {
+        // Korean names: nothing in a temp directory's path can match them
+        let (_t, mut app) = configured("", None);
+        let root = app.panels[0].cwd.clone();
+        let spec: &[(&str, &[&str])] =
+            &[("", &["자료", "문서"]), ("자료", &["월간 보고서", "메모"])];
+        let _gate = fake_disk(&mut app, &root, spec, &[]);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('/'));
+        type_keys(&mut app, "자보서");
+        assert_eq!(app.tree.as_ref().unwrap().search_status(), (0, 0));
+        ctrl_g(&mut app);
+        assert_eq!(shown(&app), root.join("자료/월간 보고서"));
+        assert_eq!(app.tree.as_ref().unwrap().search_status(), (1, 1));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.tree.as_ref().unwrap().search_active());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.tree.is_none(), "Enter again goes there, as ever");
+    }
+
+    /// Folders only fuzzy matching finds by `문함`.
+    fn fuzzy_find_tree() -> (TempDir, App, PathBuf, Gate) {
+        let (t, mut app) = fixture_suffix("fz-x");
+        let cfg = config_with("");
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        app.clock = fake_now;
+        let root = app.panels[0].cwd.clone();
+        for d in ["fz-a/문서함", "fz-b/문서함/세부", "fz-c/문서", "fz-d/함"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let gate = real_disk(&mut app, &root);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        (t, app, root, gate)
+    }
+
+    fn start_find_now(app: &mut App) {
+        advance(300);
+        app.tick();
+    }
+
+    #[test]
+    fn fuzzy_the_whole_disk_is_walked_and_scored_and_the_cursor_lands_on_the_best() {
+        let (_t, mut app, root, _g) = fuzzy_find_tree();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        assert_eq!(find_state(&app), (false, true), "waits for a pause");
+        start_find_now(&mut app);
+        settle_find(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.search_status().1, 2, "문서함 twice, not 문서 or 함");
+        let on = tree.cursor().to_path_buf();
+        assert!(
+            on == root.join("fz-a/문서함") || on == root.join("fz-b/문서함"),
+            "{on:?}"
+        );
+        // equal scores: the list is in path order, and the cursor is on
+        // whichever hit came in the first batch (the threads race for it)
+        let want = if on == root.join("fz-a/문서함") {
+            "1/2"
+        } else {
+            "2/2"
+        };
+        let text = crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
+        assert!(
+            text.contains("[all·fuzzy]") && text.contains(want),
+            "{text}"
+        );
+        assert!(text.contains("done"), "{text}");
+        // the literal search does not find them
+        ctrl_g(&mut app);
+        assert!(find_state(&app).1, "turning it off walks again");
+        start_find_now(&mut app);
+        settle_find(&mut app);
+        assert_eq!(app.tree.as_ref().unwrap().search_status().1, 0);
+        assert_eq!(app.tree_find_id, 2);
+        // and on again: the old walk is void, a new one runs
+        ctrl_g(&mut app);
+        start_find_now(&mut app);
+        settle_find(&mut app);
+        assert_eq!(app.tree_find_id, 3);
+        assert_eq!(app.tree.as_ref().unwrap().search_status().1, 2);
+        wait_until("the walkers are gone", || live(&app) == 0);
+    }
+
+    #[test]
+    fn fuzzy_a_query_without_a_word_to_match_never_walks() {
+        let (_t, mut app, _root, _g) = fuzzy_find_tree();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "!문");
+        assert_eq!(
+            find_state(&app),
+            (false, false),
+            "only a `!` word: no search"
+        );
+        type_keys(&mut app, " 함");
+        assert_eq!(find_state(&app), (false, true));
+        // Enter with nothing yet for a query that will walk waits for it
+        press(&mut app, KeyCode::Enter);
+        assert!(app.tree.as_ref().unwrap().search_active());
+        settle_find(&mut app);
+    }
+
+    #[test]
+    fn fuzzy_a_search_that_matched_more_than_the_cap_keeps_the_best_and_says_so() {
+        let (_t, mut app) = fixture_suffix("fz-cap");
+        app.clock = fake_now;
+        app.tree_find_cap = 100;
+        let root = app.panels[0].cwd.clone();
+        for i in 0..400 {
+            fs::create_dir(root.join(format!("문서-{i:04}"))).unwrap();
+        }
+        // and the best by far, last in the order
+        fs::create_dir(root.join("문서")).unwrap();
+        let _gate = real_disk(&mut app, &root);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문서");
+        start_find_now(&mut app);
+        settle_find(&mut app);
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.search_status().1, 100, "the best hundred of 401");
+        // the cursor landed on what was best when results first showed and
+        // stayed; the best of all is the top of the list, and was kept
+        for _ in 0..100 {
+            if app.tree.as_ref().unwrap().search_status().0 == 1 {
+                break;
+            }
+            press(&mut app, KeyCode::Down);
+        }
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.search_status(), (1, 100));
+        assert_eq!(tree.cursor(), root.join("문서"), "the best, not the first");
+        assert!(app.tree_find.as_ref().unwrap().capped);
+        for (lang, want) in [
+            (crate::i18n::Lang::En, "best 100 of 401"),
+            (crate::i18n::Lang::Ko, "401개 중 점수 상위 100개"),
+        ] {
+            let text = crate::i18n::with_lang(lang, || draw_text(&mut app, 100, 24));
+            assert!(text.contains(want), "{lang:?}\n{text}");
+        }
+        wait_until("the walkers are gone", || live(&app) == 0);
     }
 
     #[test]
