@@ -336,8 +336,19 @@ pub fn project_root(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn is_forbidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn check_text(s: &str) -> Result<String, BadPath> {
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(is_forbidden_char) {
         return Err(BadPath::Control);
     }
     Ok(s.to_owned())
@@ -385,17 +396,40 @@ pub fn format_path(
     }
 }
 
+/// Quote one path for space-separated pasting into a shell.
+/// Plain safe paths stay unquoted so `a.rs src/b.rs` stays readable.
+pub fn quote_for_shell(s: &str, windows: bool) -> String {
+    let safe = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '+')
+        });
+    if safe {
+        return s.to_owned();
+    }
+    if windows {
+        format!("'{}'", s.replace('\'', "''"))
+    } else {
+        String::from_utf8(crate::remote::sh_quote(s.as_bytes()))
+            .expect("sh_quote preserves valid UTF-8")
+    }
+}
+
 /// Join already-formatted path strings with `sep`. One bad item rejects all.
+/// `JoinSep::Space` shell-quotes items that contain whitespace or special chars.
 pub fn format_many(items: &[String], sep: JoinSep) -> Result<String, BadPath> {
     let mut out = String::new();
     for (i, s) in items.iter().enumerate() {
-        if s.chars().any(|c| c.is_control()) {
+        if s.chars().any(is_forbidden_char) {
             return Err(BadPath::Control);
         }
         if i > 0 {
             out.push_str(sep.as_str());
         }
-        out.push_str(s);
+        if sep == JoinSep::Space {
+            out.push_str(&quote_for_shell(s, cfg!(windows)));
+        } else {
+            out.push_str(s);
+        }
     }
     Ok(out)
 }
@@ -405,7 +439,7 @@ pub fn join_paths(paths: &[PathBuf]) -> Result<String, BadPath> {
     let mut out = String::new();
     for (i, p) in paths.iter().enumerate() {
         let s = p.to_str().ok_or(BadPath::NotUtf8)?;
-        if s.chars().any(|c| c.is_control()) {
+        if s.chars().any(is_forbidden_char) {
             return Err(BadPath::Control);
         }
         if i > 0 {
@@ -937,10 +971,32 @@ mod tests {
             format_many(&items, JoinSep::Space),
             Ok("a.rs src/b.rs".to_string())
         );
+        // Space join quotes names with spaces or quotes
+        let spaced = vec!["a.rs".to_string(), "my file's.txt".to_string()];
+        let want = if cfg!(windows) {
+            "a.rs 'my file''s.txt'"
+        } else {
+            "a.rs 'my file'\\''s.txt'"
+        };
+        assert_eq!(format_many(&spaced, JoinSep::Space), Ok(want.to_string()));
         assert_eq!(
             format_many(&["ok".to_string(), "bad\tname".to_string()], JoinSep::Space),
             Err(BadPath::Control)
         );
+        assert_eq!(
+            format_many(
+                &["ok".to_string(), "a\u{202E}b.txt".to_string()],
+                JoinSep::Newline
+            ),
+            Err(BadPath::Control)
+        );
+    }
+
+    #[test]
+    fn quote_for_shell_unix_and_windows() {
+        assert_eq!(quote_for_shell("src/main.rs", false), "src/main.rs");
+        assert_eq!(quote_for_shell("a b'c.txt", false), "'a b'\\''c.txt'");
+        assert_eq!(quote_for_shell("a b'c.txt", true), "'a b''c.txt'");
     }
 
     #[test]
