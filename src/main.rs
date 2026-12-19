@@ -90,6 +90,7 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
 
     let result = run(&mut terminal, app);
     term::restore()?;
+    term::report_worker_panics();
     result
 }
 
