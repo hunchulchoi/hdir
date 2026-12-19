@@ -66,7 +66,7 @@ impl Vfs for ListVfs {
         let mut skipped = 0;
         let mut items = Vec::with_capacity(self.rels.len());
         for rel in &self.rels {
-            let path = self.root.join(rel);
+            let path = crate::platform::exact(&self.root.join(rel));
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     let name = base_name(rel);
@@ -293,10 +293,12 @@ pub fn selected_inside(
 ) -> Vec<OsString> {
     // each key looks up its own ancestors: depth lookups, not a pass over
     // every path
-    let sent: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    // (Windows: some paths have a `\\?\`, so both sides in one spelling)
+    let shown = crate::platform::shown_path;
+    let sent: HashSet<PathBuf> = paths.iter().map(|p| shown(p)).collect();
     selected
         .iter()
-        .filter(|k| cwd.join(k).ancestors().any(|a| sent.contains(a)))
+        .filter(|k| shown(&cwd.join(k)).ancestors().any(|a| sent.contains(a)))
         .cloned()
         .collect()
 }

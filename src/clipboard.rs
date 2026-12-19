@@ -284,7 +284,8 @@ pub enum BadPath {
 /// The full path of `name` in `cwd`; a remote path always joins with `/`.
 pub fn full_path(cwd: &Path, name: &OsStr, remote: bool) -> PathBuf {
     if !remote {
-        return cwd.join(name);
+        // a name ending in a dot or space only works pasted as `\\?\...`
+        return crate::platform::join_exact(cwd, name);
     }
     let mut s: OsString = cwd.as_os_str().to_owned();
     if !s.to_string_lossy().ends_with('/') {
@@ -656,6 +657,37 @@ mod tests {
                 Vec::new()
             )
             .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_copied_paths_are_plain_unless_the_name_needs_the_exact_form() {
+        let p = |cwd: &str, name: &str| full_path(Path::new(cwd), OsStr::new(name), false);
+        assert_eq!(
+            p(r"C:\x y", "한글 a.txt"),
+            PathBuf::from(r"C:\x y\한글 a.txt")
+        );
+        assert_eq!(p(r"C:\x", "a.txt."), PathBuf::from(r"\\?\C:\x\a.txt."));
+        assert_eq!(p(r"C:\x", "foo "), PathBuf::from(r"\\?\C:\x\foo "));
+        // inside such a folder the panel's own cwd is already exact
+        assert_eq!(
+            p(r"\\?\C:\x\foo.", "in"),
+            PathBuf::from(r"\\?\C:\x\foo.\in")
+        );
+        // a remote path is never touched
+        assert_eq!(
+            full_path(Path::new("/srv/foo."), OsStr::new("a."), true),
+            PathBuf::from("/srv/foo./a.")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn alias202_copied_paths_keep_these_names_as_they_are_elsewhere() {
+        assert_eq!(
+            full_path(Path::new("/x"), OsStr::new("a.txt."), false),
+            PathBuf::from("/x/a.txt.")
         );
     }
 }
