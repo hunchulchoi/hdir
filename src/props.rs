@@ -29,9 +29,9 @@ pub const MAX_VALUE_COLS: usize = 512;
 pub const DEFAULT_MAX_WORKERS: usize = 2;
 /// Bytes of a file read to tell what it is.
 const SNIFF_BYTES: usize = 4096;
-/// Largest file hashed automatically in the properties popup (64 MiB).
+/// Largest file hashed automatically in the properties popup (4 MiB).
 /// Larger files can still be hashed on demand via the checksum action.
-const PROPS_HASH_LIMIT: u64 = 64 * 1024 * 1024;
+const PROPS_HASH_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {

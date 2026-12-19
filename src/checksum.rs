@@ -3,7 +3,6 @@
 //! Pure safe Rust with no extra crate dependencies. Computes both digests in a
 //! single streaming pass with cooperative cancellation.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -303,7 +302,11 @@ pub fn hash_reader<R: Read>(
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             break;
         }
@@ -318,13 +321,32 @@ pub fn hash_reader<R: Read>(
     }))
 }
 
-/// Compute SHA-256 and MD5 of a local file with cooperative cancellation.
+/// Compute SHA-256 and MD5 of a local regular file with cooperative cancellation.
+/// Opens with `platform::open_source` (`O_NOFOLLOW | O_NONBLOCK` on Unix) and verifies
+/// `is_file()` on the opened handle so FIFOs, sockets, device nodes, and symlinks never hang.
 pub fn hash_file(
     path: &Path,
     cancel: &AtomicBool,
     on_progress: impl FnMut(u64),
 ) -> io::Result<Option<Digests>> {
-    let file = File::open(path)?;
+    let Some(file) = crate::platform::open_source(path)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::i18n::t(
+                "심볼릭 링크나 일반 파일이 아닌 항목은 해시를 계산할 수 없음",
+                "Cannot hash a symlink or non-regular file",
+            ),
+        ));
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::i18n::t(
+                "일반 파일이 아님 (FIFO·소켓·장치 등)",
+                "Not a regular file (FIFO, socket, device, etc.)",
+            ),
+        ));
+    }
     hash_reader(file, cancel, on_progress)
 }
 
@@ -472,5 +494,55 @@ mod tests {
         let (same, lines) = compare_lines("a.bin", &d, "b.bin", &other);
         assert!(!same);
         assert!(lines[0].contains("불일치"));
+    }
+
+    #[test]
+    fn padding_boundaries_and_chunk_sizes_match() {
+        // NIST 896-bit vector
+        let msg896 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(
+            sha256(msg896),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+
+        for len in [55usize, 56, 63, 64, 65, 119, 120, 128] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let want_sha = sha256(&data);
+            let want_md5 = md5(&data);
+            for chunk_size in [1usize, 63] {
+                let mut hs = Sha256::new();
+                let mut hm = Md5::new();
+                for c in data.chunks(chunk_size) {
+                    hs.update(c);
+                    hm.update(c);
+                }
+                assert_eq!(
+                    hs.finalize_hex(),
+                    want_sha,
+                    "sha256 len={len} chunk={chunk_size}"
+                );
+                assert_eq!(
+                    hm.finalize_hex(),
+                    want_md5,
+                    "md5 len={len} chunk={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_fifo_and_symlink_without_blocking() {
+        use std::ffi::CString;
+        let t = tempfile::tempdir().unwrap();
+        let fifo = t.path().join("pipe");
+        let c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let cancel = AtomicBool::new(false);
+        assert!(hash_file(&fifo, &cancel, |_| {}).is_err());
+
+        let link = t.path().join("link-to-pipe");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert!(hash_file(&link, &cancel, |_| {}).is_err());
     }
 }
