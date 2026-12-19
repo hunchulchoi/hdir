@@ -107,6 +107,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Mkdir => ("새 폴더", "New folder"),
         Action::Rename => ("이름 변경", "Rename"),
         Action::Delete => ("삭제 (휴지통)", "Delete (to trash)"),
+        Action::DeletePermanent => (
+            "영구 삭제 (휴지통 안 거침)",
+            "Delete permanently (skips the trash)",
+        ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),

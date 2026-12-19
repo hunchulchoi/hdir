@@ -242,8 +242,9 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // or to compare
         Mkdir | TrashView | CompareDirs => Some(ListBlock::NotAFolder),
         // the files are from the search, not from a listing of hidden ones;
-        // renaming a whole selection is not done yet (it takes one folder)
-        ToggleHidden | MultiRename => Some(ListBlock::Unsupported),
+        // renaming a whole selection is not done yet (it takes one folder);
+        // a permanent delete checks against the folder's listing on screen
+        ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -269,8 +270,8 @@ fn when_other(action: Action) -> Option<ListBlock> {
         Copy | Move | CompareDirs => Some(ListBlock::NotAFolder),
         GoHome | CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent
         | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
-        | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit | QuitNoCd | Undo
-        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
+        | Mkdir | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd
+        | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
@@ -543,7 +544,11 @@ mod tests {
                 "{a:?}"
             );
         }
-        for a in [Action::ToggleHidden, Action::MultiRename] {
+        for a in [
+            Action::ToggleHidden,
+            Action::MultiRename,
+            Action::DeletePermanent,
+        ] {
             assert_eq!(
                 list_block(a, true, false),
                 Some(ListBlock::Unsupported),
