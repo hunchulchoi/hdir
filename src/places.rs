@@ -377,7 +377,13 @@ fn duplicate_label_warnings(items: &[HotEntry], warnings: &mut Vec<String>) {
                 .find(|(l, r, _)| *l == left.as_path() && *r == right.as_path())
             {
                 Some((_, _, l)) if *l != label.as_deref() => {
-                    let shown = format!("{} ⇄ {}", left.display(), right.display());
+                    let one = |p: &Path| {
+                        let s = p.display().to_string();
+                        s.chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect::<String>()
+                    };
+                    let shown = format!("{} ⇄ {}", one(left), one(right));
                     warnings.push(crate::tr!(
                         "favorites.toml: 같은 폴더 쌍이 다른 이름으로 또 있어 첫 항목만 씀: {shown}",
                         "favorites.toml: the pair has another label too, the first is used: {shown}"
@@ -1312,5 +1318,13 @@ mod tests {
         )]);
         save_favorites(t.path(), &l).unwrap();
         assert_eq!(load_favorites(Some(t.path())), (l, Vec::new()));
+    }
+
+    #[test]
+    fn the_duplicate_pair_warning_is_one_line() {
+        let (_, w) = parse_favorites(
+            "[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"1\"\n\n[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"2\"\n",
+        );
+        assert!(w.len() == 1 && !w[0].contains('\n'), "{w:?}");
     }
 }

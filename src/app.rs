@@ -234,6 +234,21 @@ struct PanelSpot {
     archive: bool,
 }
 
+/// Sends a failure answer when dropped before the real one was sent.
+struct PairGuard {
+    tx: Sender<PairAnswer>,
+    id: u64,
+    sent: bool,
+}
+
+impl Drop for PairGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send((self.id, false, false));
+        }
+    }
+}
+
 /// A worker's verdict on the two folders of the pair request `id`.
 type PairAnswer = (u64, bool, bool);
 
@@ -1626,9 +1641,14 @@ impl App {
         });
         self.status = None;
         self.start_pair_check();
-        if self.pair_wanted.is_some() {
+        if self.pair_waits() {
             self.status = Some(place_wait_msg().into());
         }
+    }
+
+    /// Whether the latest pair choice is queued: no check started for it.
+    fn pair_waits(&self) -> bool {
+        self.pair_wanted.as_ref().is_some_and(|w| !w.asked)
     }
 
     /// Forget a pair still being checked (something else was chosen).
@@ -1652,12 +1672,23 @@ impl App {
         let started = std::thread::Builder::new()
             .name("hdir-pair".into())
             .spawn(move || {
-                let _ = tx.send((id, check(&l), check(&r)));
+                // a check that panics still answers (as a failure)
+                let mut guard = PairGuard {
+                    tx,
+                    id,
+                    sent: false,
+                };
+                let answer = (id, check(&l), check(&r));
+                guard.sent = true;
+                let _ = guard.tx.send(answer);
             });
         match started {
             Ok(_) => {
                 w.asked = true;
                 self.pair_running += 1;
+                if self.status.as_deref() == Some(place_wait_msg()) {
+                    self.status = None; // it was queued, now it runs
+                }
             }
             Err(e) => {
                 self.pair_wanted = None;
@@ -2692,7 +2723,10 @@ impl App {
             let before = self.status.clone();
             self.check_place();
             changed |= self.status != before;
-            if !self.place_waits() && self.status.as_deref() == Some(place_wait_msg()) {
+            if !self.place_waits()
+                && !self.pair_waits()
+                && self.status.as_deref() == Some(place_wait_msg())
+            {
                 self.status = None;
                 changed = true;
             }
@@ -9490,14 +9524,39 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_pair_says_it_waits_and_a_dropped_one_clears_that() {
+    fn only_a_queued_pair_says_it_waits() {
         let (_t, mut app, _root, _l, _r) = pair_ready();
-        let (open, _) = hold_checks(&mut app);
+        let (open, started) = hold_checks(&mut app);
         app.go_to_entry(app.favorites.entries()[0].clone());
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()), "started");
+        for _ in 1..PLACE_CHECKS {
+            app.go_to_entry(app.favorites.entries()[0].clone());
+        }
+        wait_for("checks start", || {
+            started.load(Ordering::SeqCst) >= PLACE_CHECKS
+        });
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()));
+        // every slot taken: this one queues
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert_eq!(app.status.as_deref(), Some(place_wait_msg()));
+        // a late answer for a folder choice that was dropped says nothing
+        app.place_tx.send((PathBuf::from("/gone"), true)).unwrap();
+        app.tick();
         assert_eq!(app.status.as_deref(), Some(place_wait_msg()));
         open();
         settle_pair(&mut app);
         assert_ne!(app.status.as_deref(), Some(place_wait_msg()));
+    }
+
+    #[test]
+    fn a_panicking_pair_check_still_answers_and_frees_its_slot() {
+        let (_t, mut app, root, _l, _r) = pair_ready();
+        app.place_check = Arc::new(|_| panic!("check blew up"));
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        settle_pair(&mut app);
+        assert_eq!(app.pair_running, 0);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&root, &root));
+        assert!(app.status.as_deref().unwrap().contains("열 수 없음"));
     }
 
     #[test]
