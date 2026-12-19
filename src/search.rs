@@ -25,13 +25,30 @@ pub struct Query {
     pub show_hidden: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hit {
     /// Path below the search root.
     pub rel: PathBuf,
     pub is_dir: bool,
     /// First matching line (1-based) and its trimmed text.
     pub line: Option<(usize, String)>,
+    /// Size in bytes of a file as the walker found it (the link itself for a
+    /// link); `None` for a folder and for what could not be read. For show
+    /// only: nothing acts on it (a panel fed with hits re-reads every entry).
+    pub size: Option<u64>,
+    /// Modification time, same rules (a folder has one).
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Size and modification time of `path` itself: one lstat, never following a
+/// link (its target may be remote or offline) and never opening the file.
+/// A folder has no size here (the list says `[ SubDir ]`). `(None, None)`
+/// when it cannot be read: the hit is still a hit.
+fn stat_of(path: &Path, is_dir: bool) -> (Option<u64>, Option<std::time::SystemTime>) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => ((!is_dir).then_some(m.len()), m.modified().ok()),
+        Err(_) => (None, None),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -295,7 +312,15 @@ impl Finder {
             return Flow::Quit;
         }
         let rel = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
-        if (self.sink)(Hit { rel, is_dir, line }) {
+        let (size, modified) = stat_of(path, is_dir);
+        let hit = Hit {
+            rel,
+            is_dir,
+            line,
+            size,
+            modified,
+        };
+        if (self.sink)(hit) {
             Flow::Continue
         } else {
             self.gone.store(true, Ordering::SeqCst);
@@ -758,6 +783,7 @@ mod tests {
             rel: PathBuf::from(rel),
             is_dir: false,
             line: None,
+            ..Default::default()
         }
     }
 
@@ -1143,5 +1169,83 @@ mod tests {
         assert_eq!(line("foo./x").as_deref(), Some("X-foo-dot!"));
         let (hits, _) = search(&root, &q("*", Some("X-foo")));
         assert_eq!(rels(&hits), ["foo./x", "foo/x"]);
+    }
+
+    // ---- HDIR-213: size and time of a hit ----
+
+    fn hit_named<'a>(hits: &'a [Hit], rel: &str) -> &'a Hit {
+        hits.iter()
+            .find(|h| h.rel == Path::new(rel))
+            .unwrap_or_else(|| panic!("no hit {rel}: {:?}", rels(hits)))
+    }
+
+    #[test]
+    fn hits_carry_the_size_and_time_of_files_and_the_time_of_folders() {
+        let t = tree();
+        let (hits, _) = search(t.path(), &q("*", None));
+        let a = hit_named(&hits, "a.rs");
+        assert_eq!(a.size, Some("fn main() {}\n".len() as u64));
+        let want = fs::metadata(t.path().join("a.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(a.modified, Some(want));
+        let dir = hit_named(&hits, "src");
+        assert!(dir.is_dir);
+        assert_eq!(dir.size, None, "a folder shows [ SubDir ], no size");
+        assert!(dir.modified.is_some());
+        let korean = hit_named(&hits, "한글 폴더/내 파일.txt");
+        assert!(korean.size.is_some() && korean.modified.is_some());
+    }
+
+    #[test]
+    fn content_hits_carry_size_and_time_too() {
+        let t = tree();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        let h = hit_named(&hits, "src/b.rs");
+        assert_eq!(h.size, Some("// one\n// Needle here\n".len() as u64));
+        assert!(h.modified.is_some());
+    }
+
+    #[test]
+    fn a_hit_that_cannot_be_read_has_no_size_and_is_not_skipped() {
+        let t = tempfile::tempdir().unwrap();
+        let gone = t.path().join("gone.txt");
+        assert_eq!(stat_of(&gone, false), (None, None));
+        // the finder lists it all the same, and does not count it as skipped
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&got);
+        let sink: Sink = Arc::new(move |h| {
+            g.lock().unwrap().push(h);
+            true
+        });
+        let finder = Finder::new(
+            t.path(),
+            &q("*", None),
+            Arc::new(AtomicBool::new(false)),
+            sink,
+        );
+        finder.emit(&gone, false, None);
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].size, got[0].modified), (None, None));
+        assert_eq!(finder.skipped.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_measured_itself_and_a_broken_link_still_has_a_time() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        fs::write(r.join("big.dat"), vec![0u8; 5000]).unwrap();
+        std::os::unix::fs::symlink(r.join("big.dat"), r.join("l.dat")).unwrap();
+        std::os::unix::fs::symlink(r.join("nowhere"), r.join("broken.dat")).unwrap();
+        let (hits, _) = search(r, &q("*.dat", None));
+        let link = hit_named(&hits, "l.dat");
+        let own = fs::symlink_metadata(r.join("l.dat")).unwrap().len();
+        assert_eq!(link.size, Some(own));
+        assert_ne!(link.size, Some(5000), "the target is not followed");
+        let broken = hit_named(&hits, "broken.dat");
+        assert!(broken.size.is_some() && broken.modified.is_some());
     }
 }

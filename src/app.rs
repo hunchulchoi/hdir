@@ -15969,6 +15969,7 @@ mod tests {
                     rel: rel.into(),
                     is_dir: false,
                     line: None,
+                    ..Default::default()
                 };
                 tx.send(Msg::Hit(hit)).unwrap();
             }
@@ -34041,6 +34042,7 @@ mod tests {
                     rel: Path::new(&format!("d{i}")).join("f.txt"),
                     is_dir: false,
                     line: None,
+                    ..Default::default()
                 })
                 .collect();
             let session = Arc::new(crate::feed::ListSession::new(

@@ -393,13 +393,114 @@ pub(crate) fn clean(s: &str) -> String {
         .collect()
 }
 
-fn row_text(h: &Hit) -> String {
+/// Path text with unsafe characters made harmless; a folder ends in the
+/// separator.
+fn name_text(h: &Hit) -> String {
     let rel = clean(&h.rel.to_string_lossy());
-    match &h.line {
-        Some((n, snippet)) => format!("{rel}:{n}  {}", clean(snippet)),
-        None if h.is_dir => format!("{rel}{}", std::path::MAIN_SEPARATOR),
-        None => rel,
+    if h.is_dir {
+        format!("{rel}{}", std::path::MAIN_SEPARATOR)
+    } else {
+        rel
     }
+}
+
+/// The path (and `:line  snippet`) in `room` cells, padded to `room`.
+///
+/// What is cut is the folder part, on its left (`…/dir/name.txt`), so the
+/// file name stays. A content hit that does not fit gives its path at most
+/// half the room (cut on the left like above) so that `name:line` and at
+/// least [`MIN_SNIPPET`] cells of the snippet show; the snippet is cut at its
+/// right end.
+fn left_text(h: &Hit, room: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let Some((n, snippet)) = &h.line else {
+        return crate::ui::fit_width(&crate::ui::tail_width(&name_text(h), room), room);
+    };
+    let rel = name_text(h);
+    let tag = format!(":{n}  ");
+    let snippet = clean(snippet);
+    if rel.width() + tag.width() + snippet.width() <= room {
+        return crate::ui::fit_width(&format!("{rel}{tag}{snippet}"), room);
+    }
+    let head_room = (room / 2)
+        .min(room.saturating_sub(tag.width() + MIN_SNIPPET))
+        .max(1);
+    let head = crate::ui::tail_width(&rel, head_room);
+    let used = head.width() + tag.width();
+    let tail = crate::ui::fit_width(&snippet, room.saturating_sub(used));
+    crate::ui::fit_width(&format!("{head}{tag}{tail}"), room)
+}
+
+/// The path keeps at least this many cells while a column is drawn.
+const MIN_PATH: usize = 40;
+/// A content hit keeps this much of its snippet when the path is cut.
+const MIN_SNIPPET: usize = 8;
+
+/// Which columns a row of `w` cells has, and what is left for the path.
+/// Columns go time first, then date, then size, so that the path keeps
+/// [`MIN_PATH`] cells. Depends on `w` only: columns never move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowCols {
+    path: usize,
+    size: bool,
+    date: bool,
+    time: bool,
+}
+
+/// Cells of each column, with the space before it.
+const SIZE_CELLS: usize = 1 + crate::classic::SIZE_W;
+const DATE_CELLS: usize = 1 + crate::classic::DATE_W;
+const TIME_CELLS: usize = 1 + crate::classic::TIME_W;
+
+fn row_cols(w: usize) -> RowCols {
+    let (size, date, time) = if w >= MIN_PATH + SIZE_CELLS + DATE_CELLS + TIME_CELLS {
+        (true, true, true)
+    } else if w >= MIN_PATH + SIZE_CELLS + DATE_CELLS {
+        (true, true, false)
+    } else if w >= MIN_PATH + SIZE_CELLS {
+        (true, false, false)
+    } else {
+        (false, false, false)
+    };
+    let fixed = [(size, SIZE_CELLS), (date, DATE_CELLS), (time, TIME_CELLS)]
+        .iter()
+        .filter(|c| c.0)
+        .map(|c| c.1)
+        .sum::<usize>();
+    RowCols {
+        path: w - fixed,
+        size,
+        date,
+        time,
+    }
+}
+
+type LocalFn<'a> = &'a dyn Fn(std::time::SystemTime) -> Option<crate::clock::LocalTime>;
+
+/// One row, exactly `w` cells: the path on the left, then right-aligned
+/// size, date and time as the Classic list writes them. What is not known
+/// (a hit that could not be read) is blank.
+fn row_line(h: &Hit, w: usize, local: LocalFn) -> String {
+    let c = row_cols(w);
+    let mut out = left_text(h, c.path);
+    if c.size {
+        let size = match (h.is_dir, h.size) {
+            (true, _) => crate::classic::size_label(true, 0),
+            (false, Some(n)) => crate::classic::size_label(false, n),
+            (false, None) => String::new(),
+        };
+        out.push_str(&format!(" {size:>w$}", w = crate::classic::SIZE_W));
+    }
+    let when = h.modified.and_then(local);
+    if c.date {
+        let d = when.map(|l| l.short_date()).unwrap_or_default();
+        out.push_str(&format!(" {d:>w$}", w = crate::classic::DATE_W));
+    }
+    if c.time {
+        let t = when.map(|l| l.short_time()).unwrap_or_default();
+        out.push_str(&format!(" {t:>w$}", w = crate::classic::TIME_W));
+    }
+    out
 }
 
 pub fn render(
@@ -407,6 +508,19 @@ pub fn render(
     view: &mut SearchView,
     theme: &crate::theme::Theme,
     hint: &str,
+) {
+    render_with(frame, view, theme, hint, &|t| {
+        crate::clock::local(crate::clock::unix_secs(t))
+    });
+}
+
+/// [`render`] with the clock's zone replaceable (tests).
+pub fn render_with(
+    frame: &mut ratatui::Frame,
+    view: &mut SearchView,
+    theme: &crate::theme::Theme,
+    hint: &str,
+    local: LocalFn,
 ) {
     use ratatui::style::Style;
     use ratatui::text::Line;
@@ -447,7 +561,7 @@ pub fn render(
             } else {
                 base
             };
-            Line::styled(crate::ui::fit_width(&row_text(hit), w), style)
+            Line::styled(row_line(hit, w, local), style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -474,6 +588,7 @@ mod tests {
             rel: PathBuf::from(rel),
             is_dir: false,
             line: line.map(|(n, s)| (n, s.to_string())),
+            ..Default::default()
         }
     }
 
@@ -505,10 +620,23 @@ mod tests {
         (Slots::new(Arc::clone(&live), limit), live)
     }
 
+    /// Every time is 2026-12-19 7:11 pm, in any zone.
+    fn fixed_local(_: std::time::SystemTime) -> Option<crate::clock::LocalTime> {
+        Some(crate::clock::LocalTime {
+            year: 2026,
+            month: 12,
+            day: 19,
+            hour: 19,
+            minute: 11,
+            weekday: 6,
+        })
+    }
+
     fn drawn(v: &mut SearchView, w: u16, h: u16) -> Vec<String> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let theme = crate::theme::resolve("mdir", &[]).0;
-        t.draw(|f| render(f, v, &theme, "Esc")).unwrap();
+        t.draw(|f| render_with(f, v, &theme, "Esc", &fixed_local))
+            .unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)
             .map(|y| {
@@ -1012,5 +1140,333 @@ mod tests {
                 "{rel}"
             );
         }
+    }
+
+    // ---- HDIR-213: size, date and time columns ----
+
+    fn sized(rel: &str, size: u64) -> Hit {
+        Hit {
+            size: Some(size),
+            modified: Some(std::time::UNIX_EPOCH),
+            ..hit(rel, None)
+        }
+    }
+
+    fn folder(rel: &str) -> Hit {
+        Hit {
+            is_dir: true,
+            modified: Some(std::time::UNIX_EPOCH),
+            ..hit(rel, None)
+        }
+    }
+
+    /// The text between the frame's side bars of result row `i`.
+    fn body(rows: &[String], i: usize) -> String {
+        rows[1 + i]
+            .trim_start_matches('│')
+            .trim_end_matches('│')
+            .to_string()
+    }
+
+    /// Display column where `needle` starts in `s`.
+    fn col_of(s: &str, needle: &str) -> usize {
+        unicode_width::UnicodeWidthStr::width(&s[..s.find(needle).expect(needle)])
+    }
+
+    fn mixed() -> Vec<Hit> {
+        vec![
+            folder("src"),
+            sized("src/한글 파일.rs", 1234),
+            Hit {
+                size: Some(23),
+                modified: Some(std::time::UNIX_EPOCH),
+                ..hit("src/b.rs", Some((12, "let needle = 1;")))
+            },
+            hit("unreadable.txt", None),
+        ]
+    }
+
+    #[test]
+    fn wide_rows_end_in_size_date_and_time_like_the_panel_list() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = view_with(mixed(), State::Done(Summary::default()));
+        let rows = drawn(&mut v, 100, 24);
+        let b = body(&rows, 0);
+        assert_eq!(b.chars().count(), 98, "{rows:?}");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(b.starts_with(&format!("src{sep} ")), "{b:?}");
+        assert!(b.ends_with("[ SubDir ] 26-12-19  7:11p"), "{b:?}");
+        assert!(
+            body(&rows, 1).ends_with("      1.2K 26-12-19  7:11p"),
+            "{rows:?}"
+        );
+        let c = body(&rows, 2);
+        assert!(c.starts_with("src/b.rs:12  let needle = 1; "), "{c:?}");
+        assert!(c.ends_with("       23B 26-12-19  7:11p"), "{c:?}");
+        // nothing known: blank, but the row is there
+        assert_eq!(body(&rows, 3).trim_end(), "unreadable.txt");
+    }
+
+    #[test]
+    fn the_columns_stay_where_they_are_from_row_to_row() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        for w in [100u16, 80, 69, 62] {
+            let mut v = view_with(mixed(), State::Done(Summary::default()));
+            let rows = drawn(&mut v, w, 24);
+            let at: Vec<usize> = (0..3)
+                .map(|i| col_of(&body(&rows, i), "26-12-19"))
+                .collect();
+            assert!(at.windows(2).all(|p| p[0] == p[1]), "{w}: {at:?} {rows:?}");
+        }
+    }
+
+    #[test]
+    fn columns_do_not_move_while_results_arrive() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let (mut v, tx) = fed(vec![], State::Running);
+        tx.send(Msg::Hit(sized("a", 1))).unwrap();
+        v.poll();
+        let first = col_of(&body(&drawn(&mut v, 80, 10), 0), "26-12-19");
+        tx.send(Msg::Hit(sized(&"x/".repeat(60), 99_999_999)))
+            .unwrap();
+        v.poll();
+        let rows = drawn(&mut v, 80, 10);
+        assert_eq!(col_of(&body(&rows, 0), "26-12-19"), first, "{rows:?}");
+        assert_eq!(col_of(&body(&rows, 1), "26-12-19"), first, "{rows:?}");
+    }
+
+    #[test]
+    fn a_narrow_screen_drops_time_first_then_date_then_size() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let one = || view_with(vec![sized("a.txt", 5)], State::Done(Summary::default()));
+        let row = |w| body(&drawn(&mut one(), w, 6), 0);
+        let (full, no_time, size_only, bare) = (row(100), row(64), row(58), row(50));
+        assert!(
+            full.contains("26-12-19") && full.contains("7:11p"),
+            "{full:?}"
+        );
+        assert!(
+            no_time.contains("26-12-19") && !no_time.contains("7:11p"),
+            "{no_time:?}"
+        );
+        assert!(no_time.ends_with("5B 26-12-19"), "{no_time:?}");
+        assert!(
+            size_only.ends_with("5B") && !size_only.contains("26-12"),
+            "{size_only:?}"
+        );
+        assert_eq!(bare.trim_end(), "a.txt", "{bare:?}");
+        // the path keeps at least MIN_PATH cells whenever a column is drawn
+        for w in 30u16..=110 {
+            let inner = w as usize - 2;
+            let c = row_cols(inner);
+            assert!(
+                !(c.size || c.date || c.time) || c.path >= MIN_PATH,
+                "{w}: {c:?}"
+            );
+            let used = c.path
+                + 11 * usize::from(c.size)
+                + 9 * usize::from(c.date)
+                + 7 * usize::from(c.time);
+            assert_eq!(used, inner, "{w}: {c:?}");
+            assert!(c.size || !c.date, "{w}: date needs size");
+            assert!(c.date || !c.time, "{w}: time needs date");
+        }
+    }
+
+    #[test]
+    fn a_long_name_hit_keeps_its_file_name_and_loses_folders_on_the_left() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let rel = "very/long/folder/structure/that/keeps/going/on/and/on/file name.txt";
+        let mut v = view_with(vec![sized(rel, 10)], State::Done(Summary::default()));
+        let rows = drawn(&mut v, 80, 6);
+        let b = body(&rows, 0);
+        assert!(b.starts_with('…'), "{b:?}");
+        assert!(b.contains("on/file name.txt "), "{b:?}");
+        assert!(b.ends_with("       10B 26-12-19  7:11p"), "{b:?}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(b.as_str()), 78);
+    }
+
+    #[test]
+    fn a_long_hangul_path_is_cut_whole_characters_and_keeps_the_name() {
+        crate::i18n::set_lang(crate::i18n::Lang::Ko);
+        let rel = format!("{}내 파일 이름.txt", "가나다라마바사/".repeat(8));
+        let mut v = view_with(vec![sized(&rel, 2048)], State::Done(Summary::default()));
+        let rows = drawn(&mut v, 80, 6);
+        let b = body(&rows, 0);
+        assert!(
+            b.starts_with('…') && b.contains("내 파일 이름.txt "),
+            "{b:?}"
+        );
+        assert!(b.ends_with("      2.0K 26-12-19  7:11p"), "{b:?}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(b.as_str()), 78);
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+    }
+
+    #[test]
+    fn a_long_content_hit_keeps_name_line_number_and_some_snippet() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let rel = "aaaa/bbbb/cccc/dddd/eeee/ffff/gggg/hhhh/iiii/jjjj/kkkk/llll/main.rs";
+        let h = Hit {
+            size: Some(300),
+            modified: Some(std::time::UNIX_EPOCH),
+            ..hit(
+                rel,
+                Some((1234, "let the_needle_is_here = compute_everything_now();")),
+            )
+        };
+        let mut v = view_with(vec![h], State::Done(Summary::default()));
+        let rows = drawn(&mut v, 80, 6);
+        let b = body(&rows, 0);
+        assert!(b.starts_with('…'), "{b:?}");
+        assert!(b.contains("main.rs:1234  let the_nee"), "{b:?}");
+        assert!(b.contains("…  "), "the snippet is cut too: {b:?}");
+        assert!(b.ends_with("      300B 26-12-19  7:11p"), "{b:?}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(b.as_str()), 78);
+    }
+
+    #[test]
+    fn odd_names_do_not_break_the_columns() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = view_with(
+            vec![sized("odd\nna\"me\t'x'.txt", 7), sized("plain", 7)],
+            State::Done(Summary::default()),
+        );
+        let rows = drawn(&mut v, 80, 6);
+        assert!(
+            body(&rows, 0).starts_with("odd?na\"me?'x'.txt "),
+            "{rows:?}"
+        );
+        assert_eq!(
+            col_of(&body(&rows, 0), "26-12-19"),
+            col_of(&body(&rows, 1), "26-12-19")
+        );
+    }
+
+    #[test]
+    fn a_small_screen_still_draws_every_row_to_its_width() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        for (w, h) in [(40u16, 15u16), (60, 20), (80, 24), (100, 24), (12, 5)] {
+            let mut v = view_with(mixed(), State::Done(Summary::default()));
+            let rows = drawn(&mut v, w, h);
+            for r in &rows[1..5.min(rows.len() - 1)] {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(r.as_str()) <= w as usize,
+                    "{w}: {r:?}"
+                );
+            }
+        }
+    }
+
+    fn snap_hits() -> Vec<Hit> {
+        vec![
+            folder("src"),
+            sized("src/a.rs", 1234),
+            Hit {
+                size: Some(23),
+                modified: Some(std::time::UNIX_EPOCH),
+                ..hit("src/b.rs", Some((12, "let needle = 1;")))
+            },
+            sized("한글 폴더/내 파일.txt", 2048),
+            sized(
+                "very/long/folder/structure/that/keeps/going/on/and/on/and/on/and/on/file name.txt",
+                5_000_000,
+            ),
+            Hit {
+                size: Some(70_000),
+                modified: Some(std::time::UNIX_EPOCH),
+                ..hit(
+                    "한글 폴더/아주아주/긴/경로/들이/계속/이어지는/폴더/main.rs",
+                    Some((
+                        1234,
+                        "let the_needle_is_here = compute_everything_now(); // more words",
+                    )),
+                )
+            },
+            hit("gone.txt", None),
+        ]
+    }
+
+    /// The result rows (side bars off, trailing blanks off) of `snap_hits`.
+    fn snap(w: u16, h: u16, lang: crate::i18n::Lang) -> Vec<String> {
+        crate::i18n::set_lang(lang);
+        let mut v = view_with(snap_hits(), State::Done(Summary::default()));
+        let rows = drawn(&mut v, w, h);
+        (0..snap_hits().len())
+            .map(|i| body(&rows, i).trim_end().to_string())
+            .collect()
+    }
+
+    /// Whole-row snapshots at the screen sizes the tool is used at: columns
+    /// at the right edge, the file name kept in long paths, narrower screens
+    /// dropping time, then date, then size. The language changes nothing in
+    /// the rows (the folder label is `[ SubDir ]` in both, as in the lists).
+    #[test]
+    fn row_snapshots_at_four_screen_sizes_in_both_languages() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let cases: [(u16, u16, &[&str]); 4] = [
+            (
+                100,
+                24,
+                &[
+                    "src{SEP}                                                                    [ SubDir ] 26-12-19  7:11p",
+                    "src/a.rs                                                                      1.2K 26-12-19  7:11p",
+                    "src/b.rs:12  let needle = 1;                                                   23B 26-12-19  7:11p",
+                    "한글 폴더/내 파일.txt                                                         2.0K 26-12-19  7:11p",
+                    "…older/structure/that/keeps/going/on/and/on/and/on/and/on/file name.txt       4.8M 26-12-19  7:11p",
+                    "…로/들이/계속/이어지는/폴더/main.rs:1234  let the_needle_is_here = com…      68.4K 26-12-19  7:11p",
+                    "gone.txt",
+                ],
+            ),
+            (
+                80,
+                24,
+                &[
+                    "src{SEP}                                                [ SubDir ] 26-12-19  7:11p",
+                    "src/a.rs                                                  1.2K 26-12-19  7:11p",
+                    "src/b.rs:12  let needle = 1;                               23B 26-12-19  7:11p",
+                    "한글 폴더/내 파일.txt                                     2.0K 26-12-19  7:11p",
+                    "…/keeps/going/on/and/on/and/on/and/on/file name.txt       4.8M 26-12-19  7:11p",
+                    "…속/이어지는/폴더/main.rs:1234  let the_needle_is_…      68.4K 26-12-19  7:11p",
+                    "gone.txt",
+                ],
+            ),
+            (
+                60,
+                20,
+                &[
+                    "src{SEP}                                            [ SubDir ]",
+                    "src/a.rs                                              1.2K",
+                    "src/b.rs:12  let needle = 1;                           23B",
+                    "한글 폴더/내 파일.txt                                 2.0K",
+                    "…ps/going/on/and/on/and/on/and/on/file name.txt       4.8M",
+                    "…/이어지는/폴더/main.rs:1234  let the_needle_i…      68.4K",
+                    "gone.txt",
+                ],
+            ),
+            (
+                40,
+                15,
+                &[
+                    "src{SEP}",
+                    "src/a.rs",
+                    "src/b.rs:12  let needle = 1;",
+                    "한글 폴더/내 파일.txt",
+                    "…on/and/on/and/on/and/on/file name.txt",
+                    "…지는/폴더/main.rs:1234  let the_need…",
+                    "gone.txt",
+                ],
+            ),
+        ];
+        for (w, h, want) in cases {
+            for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ko] {
+                let got = snap(w, h, lang);
+                let want: Vec<String> = want
+                    .iter()
+                    .map(|r| r.replace("{SEP}", &sep.to_string()))
+                    .collect();
+                assert_eq!(got, want, "{w}x{h} {lang:?}");
+            }
+        }
+        crate::i18n::set_lang(crate::i18n::Lang::En);
     }
 }
