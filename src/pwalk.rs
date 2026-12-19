@@ -120,6 +120,11 @@ pub trait Visit: Send + Sync {
     fn link_named(&self, _name: &str) -> bool {
         true
     }
+    /// [`Visit::link_named`] for a visitor that needs the link's path to
+    /// say (before anything is looked at): by default, the name decides.
+    fn link_path(&self, _path: &Path, name: &str) -> bool {
+        self.link_named(name)
+    }
     /// A non-folder entry (only with [`Rules::files`]), decided where the
     /// entry is found, before it is queued: `Continue` queues it for
     /// [`Visit::file`], `Skip` drops it (a hit that needs nothing more is
@@ -266,7 +271,7 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
     if link {
         // The name first: the target is looked at only for a link that
         // could matter (a dead mount stalls that look, and the folder).
-        if !w.visit.link_named(&name) || !ready() {
+        if !w.visit.link_path(path, &name) || !ready() {
             return false;
         }
         // a link is named when it leads to a folder, and never followed
@@ -833,6 +838,59 @@ mod tests {
         let events = rec.events();
         assert!(events.contains(&"blocking".to_string()), "{events:?}");
         assert!(events.contains(&"folder:nope".to_string()), "{events:?}");
+    }
+
+    /// A visitor that decides a link by its path.
+    struct ByPath {
+        asked: Mutex<Vec<(PathBuf, String)>>,
+        blocking: AtomicUsize,
+        named: Mutex<Vec<String>>,
+    }
+
+    impl Visit for ByPath {
+        fn folder(&self, _f: &Folder) -> Flow {
+            Flow::Continue
+        }
+        fn link_named(&self, name: &str) -> bool {
+            self.named.lock().unwrap().push(name.to_string());
+            true
+        }
+        fn link_path(&self, path: &Path, name: &str) -> bool {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), name.to_string()));
+            false
+        }
+        fn before_blocking(&self) -> bool {
+            self.blocking.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_decided_by_its_path_when_the_visitor_asks_for_it() {
+        let t = tree(&["real"]);
+        let root = t.path();
+        std::os::unix::fs::symlink(root.join("real"), root.join("lnk")).unwrap();
+        let r = Rules {
+            threads: 1,
+            ..rules(root, one_device())
+        };
+        let v = Arc::new(ByPath {
+            asked: Mutex::default(),
+            blocking: AtomicUsize::new(0),
+            named: Mutex::default(),
+        });
+        let visit: Arc<dyn Visit> = Arc::clone(&v) as Arc<dyn Visit>;
+        walk(root, &r, &visit);
+        let asked = v.asked.lock().unwrap().clone();
+        assert_eq!(asked, [(root.join("lnk"), "lnk".to_string())]);
+        assert!(
+            v.named.lock().unwrap().is_empty(),
+            "the path replaced the name"
+        );
     }
 
     #[cfg(unix)]

@@ -239,6 +239,9 @@ struct TreeFind {
     rx: Receiver<FindEvent>,
     /// What the worker counts as it goes; read each tick.
     counts: Arc<crate::tree::FindCounts>,
+    /// A fuzzy search: when its first hits came (the cursor lands a
+    /// gathering period later, or when the walk ends).
+    first_hit: Option<std::time::SystemTime>,
     scanned: usize,
     errors: usize,
     /// A fuzzy search: every match so far (more than the cap is kept).
@@ -792,7 +795,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
             FileJump | CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites
             | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-            | Hotlist7 | Hotlist8 | Hotlist9 => Some(ArchiveBlock::Unsupported),
+            | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1028,6 +1031,15 @@ pub struct App {
     probe_gen: u64,
     /// Results of background spawns, shown by `tick`.
     spawn_tx: Sender<String>,
+    /// What the clipboard can use here (SSH, tmux, OS command).
+    clip_env: crate::clipboard::ClipEnv,
+    /// Runs the OS clipboard command on a worker thread.
+    clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
+    /// An OSC 52 sequence waiting for the main loop to write it between frames.
+    osc_out: Option<Vec<u8>>,
+    /// An OS clipboard command is running: one at a time, so a held key
+    /// cannot pile up processes and the newest copy is never overtaken.
+    clip_busy: Arc<AtomicBool>,
     spawn_rx: Receiver<String>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
@@ -1094,6 +1106,9 @@ pub struct App {
     find_due: Option<(std::time::SystemTime, std::time::SystemTime)>,
     /// How long typing must pause before a whole-disk search starts.
     pub tree_find_debounce: Duration,
+    /// How long a fuzzy whole-disk search gathers hits before the cursor
+    /// lands on the best of them.
+    pub tree_find_gather: Duration,
     /// Most matches a whole-disk search keeps.
     pub tree_find_cap: usize,
     /// Each panel's folder as last recorded in `history`.
@@ -1247,6 +1262,20 @@ impl App {
             probe: None,
             probe_next: None,
             probe_gen: 0,
+            clip_env: if cfg!(test) {
+                crate::clipboard::ClipEnv {
+                    ssh: false,
+                    tmux: false,
+                    os: None,
+                }
+            } else {
+                crate::clipboard::ClipEnv::detect()
+            },
+            clip_runner: Arc::new(crate::clipboard::RealRunner {
+                timeout: crate::clipboard::OS_TIMEOUT,
+            }),
+            osc_out: None,
+            clip_busy: Arc::new(AtomicBool::new(false)),
             spawn_tx,
             spawn_rx,
             cmd: Arc::new(SystemCmd),
@@ -1292,6 +1321,7 @@ impl App {
             tree_find_id: 0,
             find_due: None,
             tree_find_debounce: Duration::from_millis(250),
+            tree_find_gather: Duration::from_millis(150),
             tree_find_cap: crate::tree::FIND_CAP,
             fav_saver: None,
             fav_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2865,12 +2895,16 @@ impl App {
                 }
             }
         }
+        let now = (self.clock)();
+        let (gather, cap) = (self.tree_find_gather, self.tree_find_cap);
         let (Some(f), Some(tree)) = (self.tree_find.as_mut(), self.tree.as_mut()) else {
             return changed;
         };
         if f.done {
             return changed;
         }
+        // what a tick takes is merged and sorted once, not batch by batch
+        let mut scored: Vec<(u32, PathBuf)> = Vec::new();
         for _ in 0..TREE_FIND_BATCHES {
             match f.rx.try_recv() {
                 Ok((generation, id, _)) if generation != f.generation || id != f.id => {}
@@ -2878,8 +2912,8 @@ impl App {
                     if b.scores.is_empty() {
                         tree.search_found_push(b.hits);
                     } else {
-                        let hits = b.scores.into_iter().zip(b.hits).collect();
-                        tree.search_found_push_capped(hits, self.tree_find_cap);
+                        scored.extend(b.scores.into_iter().zip(b.hits));
+                        f.first_hit.get_or_insert(now);
                     }
                     changed = true;
                 }
@@ -2901,6 +2935,18 @@ impl App {
                     break;
                 }
             }
+        }
+        if !scored.is_empty() {
+            tree.search_found_push_capped(scored, cap);
+        }
+        // the cursor lands on the best so far once the gathering is over
+        // (a clock set back counts as over)
+        if let Some(first) = f.first_hit
+            && !tree.search_landed()
+            && (f.done || now >= first + gather || now < first)
+        {
+            tree.search_fuzzy_land();
+            changed = true;
         }
         if !f.done {
             // the totals the walkers keep: no message per step
@@ -2978,12 +3024,27 @@ impl App {
                     counts: env_counts,
                 };
                 let sender = tx.clone();
+                let fsender = tx.clone();
                 let send: Arc<dyn Fn(crate::tree::FindBatch) -> bool + Send + Sync> =
                     Arc::new(move |batch| {
                         sender.send((generation, id, FindMsg::Batch(batch))).is_ok()
                     });
                 let sum = match fuzzy {
-                    Some(spec) => crate::tree::find_fuzzy(&env, &spec, send),
+                    Some(spec) => {
+                        // never blocks: a full queue gives the batch back
+                        let send: crate::tree::FuzzySend = Arc::new(move |batch| {
+                            use std::sync::mpsc::TrySendError;
+                            match fsender.try_send((generation, id, FindMsg::Batch(batch))) {
+                                Ok(()) => crate::tree::Delivery::Sent,
+                                Err(TrySendError::Full((_, _, FindMsg::Batch(b)))) => {
+                                    crate::tree::Delivery::Full(b)
+                                }
+                                Err(TrySendError::Full(_)) => crate::tree::Delivery::Sent,
+                                Err(TrySendError::Disconnected(_)) => crate::tree::Delivery::Closed,
+                            }
+                        });
+                        crate::tree::find_fuzzy(&env, &spec, send)
+                    }
                     None => crate::tree::find(&env, send),
                 };
                 let _ = tx.send((generation, id, FindMsg::Done(sum)));
@@ -2999,6 +3060,7 @@ impl App {
             cancel,
             rx,
             counts,
+            first_hit: None,
             scanned: 0,
             errors: 0,
             matched: 0,
@@ -4599,6 +4661,7 @@ impl App {
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
+            Action::CopyPath => self.copy_path(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),
@@ -4880,6 +4943,113 @@ impl App {
 
     pub fn has_pending_edit(&self) -> bool {
         self.pending_edit.is_some()
+    }
+
+    /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
+    /// write between frames (a frontend without a terminal just never calls it).
+    pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
+        self.osc_out.take()
+    }
+
+    /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
+    /// cursor entry) to the clipboard. A remote panel copies the remote path.
+    fn copy_path(&mut self) {
+        use crate::clipboard::{self as clip, BadPath, Method};
+        let names = self.selected_or_current();
+        if names.is_empty() {
+            return;
+        }
+        let panel = self.active_panel();
+        let remote = panel.location.is_remote();
+        let paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| clip::full_path(&panel.cwd, n, remote))
+            .collect();
+        let text = match clip::join_paths(&paths) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = match e {
+                    BadPath::NotUtf8 => crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8"),
+                    BadPath::Control => {
+                        crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
+                    }
+                };
+                self.status = Some(crate::tr!(
+                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                    "Not copied ({why}): pasting could split lines or run commands"
+                ));
+                return;
+            }
+        };
+        let n = paths.len();
+        match clip::decide(self.settings.clipboard, &self.clip_env) {
+            Method::Unavailable => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+            }
+            Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                Ok(bytes) => {
+                    self.osc_out = Some(bytes);
+                    self.status = Some(crate::tr!(
+                        "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                        "Sent {n} path(s) to the terminal (OSC 52)"
+                    ));
+                }
+                Err(clip::TooLarge) => {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                            "Too much to copy (over the OSC 52 limit)",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            Method::Os(cmd) => {
+                if self.clip_busy.swap(true, Ordering::SeqCst) {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "이전 클립보드 복사가 아직 진행 중",
+                            "The previous clipboard copy is still running",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                /// Frees the slot however the worker ends.
+                struct Busy(Arc<AtomicBool>);
+                impl Drop for Busy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let busy = Busy(Arc::clone(&self.clip_busy));
+                let data = clip::encode_stdin(cmd.encoding, &text);
+                let runner = Arc::clone(&self.clip_runner);
+                let tx = self.spawn_tx.clone();
+                let started = std::thread::Builder::new()
+                    .name("hdir-clipboard".into())
+                    .spawn(move || {
+                        let _busy = busy;
+                        if let Err(e) = runner.run(&cmd, data) {
+                            let _ = tx.send(crate::tr!(
+                                "클립보드 복사 실패: {e}",
+                                "Clipboard copy failed: {e}"
+                            ));
+                        }
+                    });
+                // a thread that could not start dropped `busy` with its closure
+                self.status = Some(match started {
+                    Ok(_) => crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"),
+                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
+                });
+            }
+        }
     }
 
     /// Ctrl+Q: show / hide the preview in the other panel's place.
@@ -7230,10 +7400,12 @@ impl App {
                     skipped: self.tree_find.as_ref().map_or(0, |f| f.errors),
                     failed: self.tree_find.as_ref().is_some_and(|f| f.failed),
                 };
+                // a fuzzy query of only `!` words looks for nothing yet
+                let idle = tree.search_fuzzy() && !tree.search_effective();
                 let mut count = crate::tree::search_count_mode(
                     scope,
                     tree.search_fuzzy(),
-                    tree.search_query().is_empty(),
+                    tree.search_query().is_empty() || idle,
                     pos,
                     total,
                     find,
@@ -7244,7 +7416,9 @@ impl App {
                 }
                 let queried = !tree.search_query().is_empty();
                 let over = self.tree_find.as_ref().map_or(0, |f| f.matched);
-                if tree.search_fuzzy()
+                if idle && queried {
+                    footer.note = Some(crate::tree::fuzzy_blank_note());
+                } else if tree.search_fuzzy()
                     && scope == crate::tree::Scope::All
                     && over > self.tree_find_cap
                 {
@@ -13194,6 +13368,129 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_hits_reach_the_screen_past_a_stuck_walker_and_the_cursor_lands_after_the_gathering() {
+        let (_t, mut app, root, gate) = fuzzy_find_tree();
+        // a folder whose look at its inside never returns: the walker in it
+        // is stuck, the others go on
+        fs::create_dir_all(root.join("fz-h/x")).unwrap();
+        gate.hold(&root.join("fz-h/x"));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        start_find_now(&mut app);
+        gate.wait_stuck(1);
+        // the other walkers' hits are on the list while one is stuck
+        wait_until("the hits arrive", || {
+            app.tick();
+            app.tree.as_ref().unwrap().search_status().1 == 2
+        });
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.cursor(), root.as_path(), "still gathering: no landing");
+        assert!(!tree.search_landed());
+        advance(200);
+        app.tick();
+        let tree = app.tree.as_ref().unwrap();
+        assert!(tree.search_landed());
+        assert!(tree.cursor().ends_with("문서함"), "{:?}", tree.cursor());
+        gate.release();
+        settle_find(&mut app);
+        wait_until("the walkers are gone", || live(&app) == 0);
+    }
+
+    #[test]
+    fn fuzzy_a_walk_that_ends_before_the_gathering_does_lands_at_once() {
+        let (_t, mut app, _root, _g) = fuzzy_find_tree();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        start_find_now(&mut app);
+        settle_find(&mut app);
+        assert!(app.tree.as_ref().unwrap().search_landed());
+        assert!(app.tree.as_ref().unwrap().cursor().ends_with("문서함"));
+    }
+
+    #[test]
+    fn fuzzy_a_query_with_only_not_words_says_there_is_nothing_to_search_for_yet() {
+        use unicode_width::UnicodeWidthStr;
+        for all in [false, true] {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                let (_t, mut app, _root, _g) = search_tree("");
+                press(&mut app, KeyCode::Char('/'));
+                if all {
+                    press(&mut app, KeyCode::Tab);
+                }
+                ctrl_g(&mut app);
+                type_keys(&mut app, "!x");
+                let text = crate::i18n::with_lang(lang, || {
+                    let n = crate::tree::fuzzy_blank_note();
+                    assert!(UnicodeWidthStr::width(n.as_str()) <= 78, "{n}");
+                    draw_text(&mut app, 80, 24)
+                });
+                let n = crate::i18n::with_lang(lang, crate::tree::fuzzy_blank_note);
+                assert!(!n.is_empty());
+                assert!(text.contains(&n), "{lang:?} all={all}\n{text}");
+                for stale in [
+                    "No match",
+                    "일치 없음",
+                    "No folder",
+                    "일치하는 폴더 없음",
+                    "done 0",
+                    "완료 0",
+                ] {
+                    assert!(!text.contains(stale), "{lang:?} {stale}\n{text}");
+                }
+                assert_eq!(find_state(&app), (false, false), "no walk");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_esc_in_the_middle_of_the_walk_stops_it_and_frees_its_slot() {
+        let (_t, mut app, root, gate) = fuzzy_find_tree();
+        gate.hold(&root.join("fz-a"));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        start_find_now(&mut app);
+        gate.wait_stuck(1);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.tree_find.is_none() && app.find_due.is_none());
+        assert!(!app.tree.as_ref().unwrap().search_active());
+        gate.release();
+        wait_until("the walkers are gone", || live(&app) == 0);
+        app.tick();
+        assert!(app.tree_find.is_none(), "nothing came back to life");
+    }
+
+    #[test]
+    fn fuzzy_a_panic_while_scoring_is_reported_and_frees_the_slot() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let (_t, mut app, root, _g) = fuzzy_find_tree();
+            fs::create_dir(root.join("boom-panic-score")).unwrap();
+            press(&mut app, KeyCode::Char('/'));
+            press(&mut app, KeyCode::Tab);
+            ctrl_g(&mut app);
+            type_keys(&mut app, "boompanic");
+            start_find_now(&mut app);
+            wait_until("the worker died", || {
+                app.tick();
+                app.tree_find.as_ref().is_some_and(|f| f.failed)
+            });
+            assert!(app.tree_find.as_ref().unwrap().done);
+            let text =
+                crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
+            assert!(
+                text.contains("stopped") && text.contains("unexpectedly"),
+                "{text}"
+            );
+            wait_until("the slot is free", || live(&app) == 0);
+        });
+    }
+
+    #[test]
     fn fuzzy_a_query_without_a_word_to_match_never_walks() {
         let (_t, mut app, _root, _g) = fuzzy_find_tree();
         press(&mut app, KeyCode::Char('/'));
@@ -14644,6 +14941,337 @@ mod tests {
             app.dircmp = None;
             assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
             app.tick();
+        }
+    }
+
+    mod copy_path {
+        use super::*;
+        use crate::clipboard::{ClipEnv, ClipRunner, Encoding, OsCommand};
+
+        #[derive(Default)]
+        struct FakeRunner {
+            calls: Mutex<Vec<(String, Vec<u8>)>>,
+            fail: bool,
+        }
+        impl ClipRunner for FakeRunner {
+            fn run(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((cmd.program.to_string(), stdin));
+                if self.fail {
+                    Err("boom".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn env(ssh: bool, os: bool, toml: &str) -> (TempDir, TempDir, App, Arc<FakeRunner>) {
+            let (t, mut app) = fixture();
+            let cfg = config_with(toml);
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            app.clip_env = ClipEnv {
+                ssh,
+                tmux: false,
+                os: os.then_some(OsCommand {
+                    program: "fakeclip",
+                    args: &[],
+                    encoding: Encoding::Utf8,
+                    env: &[],
+                    unset: &[],
+                }),
+            };
+            let fake = Arc::new(FakeRunner::default());
+            app.clip_runner = fake.clone();
+            (t, cfg, app, fake)
+        }
+
+        fn alt_c(app: &mut App) {
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+        }
+
+        fn wait_calls(f: &FakeRunner) -> Vec<(String, Vec<u8>)> {
+            let start = Instant::now();
+            loop {
+                let c = f.calls.lock().unwrap().clone();
+                if !c.is_empty() || start.elapsed() > Duration::from_secs(5) {
+                    return c;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// Blocks in `run` until told to go on.
+        struct SlowRunner {
+            calls: Mutex<usize>,
+            go: Mutex<Receiver<()>>,
+        }
+        impl ClipRunner for SlowRunner {
+            fn run(&self, _: &OsCommand, _: Vec<u8>) -> Result<(), String> {
+                *self.calls.lock().unwrap() += 1;
+                let _ = self.go.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn a_second_copy_waits_for_the_running_command() {
+            let (_t, _c, mut app, _f) = env(false, true, "");
+            let (go, rx) = mpsc::channel();
+            let slow = Arc::new(SlowRunner {
+                calls: Mutex::new(0),
+                go: Mutex::new(rx),
+            });
+            app.clip_runner = slow.clone();
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let start = Instant::now();
+            while *slow.calls.lock().unwrap() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // held down: no second process while the first still runs
+            alt_c(&mut app);
+            alt_c(&mut app);
+            assert!(
+                app.status.as_deref().unwrap().contains("진행 중"),
+                "{:?}",
+                app.status
+            );
+            go.send(()).unwrap();
+            let start = Instant::now();
+            while app.clip_busy.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(*slow.calls.lock().unwrap(), 1);
+            // free again
+            alt_c(&mut app);
+            go.send(()).unwrap();
+            let start = Instant::now();
+            while *slow.calls.lock().unwrap() < 2 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn inside_an_archive_there_is_no_real_path_to_copy() {
+            assert_eq!(
+                archive_block(Action::CopyPath, true, false),
+                Some(ArchiveBlock::Unsupported)
+            );
+            assert_eq!(archive_block(Action::CopyPath, false, true), None);
+        }
+
+        fn osc_text(bytes: &[u8]) -> String {
+            let s = String::from_utf8(bytes.to_vec()).unwrap();
+            let b = s
+                .strip_prefix("\x1b]52;c;")
+                .unwrap()
+                .strip_suffix('\x07')
+                .unwrap();
+            b.to_string()
+        }
+
+        #[test]
+        fn the_cursor_entry_goes_to_the_os_command_through_a_worker() {
+            let (_t, _c, mut app, fake) = env(false, true, "");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let want = format!("{}", app.active_panel().cwd.join("f.txt").display());
+            let calls = wait_calls(&fake);
+            assert_eq!(calls, vec![("fakeclip".to_string(), want.into_bytes())]);
+            assert!(app.take_osc52().is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains('1'),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn selected_entries_are_joined_by_newlines_and_win_over_the_cursor() {
+            let (_t, _c, mut app, fake) = env(false, true, "");
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Char(' '));
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Char(' '));
+            cursor_to(&mut app, "bdir");
+            app.handle_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
+            let calls = wait_calls(&fake);
+            let r = app.active_panel().cwd.clone();
+            let want = format!(
+                "{}\n{}",
+                r.join("adir").display(),
+                r.join("f.txt").display()
+            );
+            assert_eq!(calls[0].1, want.into_bytes());
+            assert!(
+                app.status.as_deref().unwrap().contains('2'),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn the_parent_entry_alone_copies_nothing() {
+            let (_t, _c, mut app, fake) = env(false, true, "");
+            app.active_panel_mut().cursor = 0;
+            app.status = None;
+            alt_c(&mut app);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(app.take_osc52().is_none());
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn over_ssh_the_bytes_are_queued_for_the_main_loop_not_run() {
+            let (_t, _c, mut app, fake) = env(true, true, "");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            let want = crate::clipboard::base64(
+                app.active_panel()
+                    .cwd
+                    .join("f.txt")
+                    .display()
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert_eq!(osc_text(&bytes), want);
+            assert!(app.take_osc52().is_none(), "taken once");
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(
+                app.status.as_deref().unwrap().contains("OSC 52"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn the_clipboard_setting_picks_the_method() {
+            let (_t, _c, mut app, fake) = env(false, true, "clipboard = \"osc52\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_some());
+            assert!(fake.calls.lock().unwrap().is_empty());
+
+            let (_t, _c, mut app, fake) = env(true, true, "clipboard = \"off\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert_eq!(wait_calls(&fake).len(), 1);
+        }
+
+        #[test]
+        fn off_without_an_os_command_says_so_and_copies_nothing() {
+            let (_t, _c, mut app, fake) = env(false, false, "clipboard = \"off\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(
+                app.status.as_deref().unwrap().contains("클립보드"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_failing_command_is_reported_on_the_status_line() {
+            let (_t, _c, mut app, _f) = env(false, true, "");
+            let fake = Arc::new(FakeRunner {
+                fail: true,
+                ..Default::default()
+            });
+            app.clip_runner = fake.clone();
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            wait_calls(&fake);
+            let start = Instant::now();
+            while !app.status.as_deref().is_some_and(|s| s.contains("boom")) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "{:?}", app.status);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn names_with_control_characters_refuse_the_whole_copy() {
+            #[cfg(unix)]
+            {
+                let (t, _c, mut app, fake) = env(false, true, "");
+                fs::write(t.path().join("a\nb"), "x").unwrap();
+                app.active_panel_mut().reload();
+                cursor_to(&mut app, "adir");
+                press(&mut app, KeyCode::Char(' '));
+                cursor_to(&mut app, "a\nb");
+                press(&mut app, KeyCode::Char(' '));
+                alt_c(&mut app);
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(fake.calls.lock().unwrap().is_empty());
+                assert!(app.take_osc52().is_none());
+                assert!(
+                    app.status.as_deref().unwrap().contains("제어"),
+                    "{:?}",
+                    app.status
+                );
+            }
+        }
+
+        #[test]
+        fn too_much_text_for_osc52_is_refused_not_cut() {
+            let (t, _c, mut app, _f) = env(true, false, "");
+            let long = "x".repeat(200);
+            for i in 0..300 {
+                fs::write(t.path().join(format!("{long}{i:04}")), "").unwrap();
+            }
+            app.active_panel_mut().reload();
+            for e in app.active_panel().entries.clone() {
+                if e.kind != EntryKind::Parent {
+                    app.active_panel_mut().selected.insert(e.os_name.clone());
+                }
+            }
+            app.status = None;
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("너무"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_remote_panel_copies_the_remote_path_string() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv/한 글");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "it's.txt".into(),
+                os_name: "it's.txt".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            assert_eq!(
+                osc_text(&bytes),
+                crate::clipboard::base64("/srv/한 글/it's.txt".as_bytes())
+            );
         }
     }
 
