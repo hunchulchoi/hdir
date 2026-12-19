@@ -1329,6 +1329,8 @@ pub struct App {
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
+    /// The properties popup (Alt+I) and its reader.
+    pub props: crate::props::Props,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -1558,6 +1560,7 @@ impl App {
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tree_device: Arc::new(crate::search::device_of),
+            props: crate::props::Props::new(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,
@@ -3959,6 +3962,12 @@ impl App {
             self.handle_job_list_key(key);
             return;
         }
+        if self.props.open.is_some() {
+            let toggle =
+                self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::Properties);
+            self.props.handle_key(&key, toggle);
+            return;
+        }
         if self.tree.is_some() {
             self.handle_tree_key(key);
             return;
@@ -4966,6 +4975,12 @@ impl App {
                 }
             }
             Action::JobList => self.open_job_list(),
+            Action::Properties => {
+                if self.props.open_entry(&self.panels[self.active]) {
+                    self.invalidate_probe();
+                    self.status = None;
+                }
+            }
             Action::Copy => self.open_transfer(JobKind::Copy),
             Action::Move => self.open_transfer(JobKind::Move),
             Action::Undo => self.undo(),
@@ -7018,7 +7033,8 @@ impl App {
             | self.tick_tree()
             | self.tick_search()
             | self.tick_compare()
-            | self.tick_dircmp();
+            | self.tick_dircmp()
+            | self.props.tick();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         // a question held back by a prompt is asked once the prompt is over;
         // a freed slot (or a dropped connection) is seen to at once
@@ -7652,6 +7668,7 @@ impl App {
             && self.rename.is_none()
             && self.menu.is_none()
             && self.job_list.is_none()
+            && self.props.open.is_none()
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then
@@ -8568,6 +8585,9 @@ impl App {
                 &tasks::list_menu(&self.queue, cur),
                 &self.theme,
             );
+        }
+        if let Some(p) = self.props.open.as_mut() {
+            crate::props_view::render(frame, p, &self.theme);
         }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
@@ -24058,6 +24078,27 @@ mod tests {
         }
 
         // H2: a question never opens by itself over a plain panel
+
+        #[test]
+        fn a_question_waits_while_the_properties_popup_is_open() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/b.txt"), "OLDB").unwrap();
+            app.panels[1].reload();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            release(&mut app);
+            wait_pending_question(&mut app);
+            press_mods(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+            assert!(app.props.open.is_some());
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+            assert!(app.dialog.is_none(), "opened over the popup");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.props.open.is_none());
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+            assert!(app.dialog.is_some(), "asked once the popup is closed");
+        }
 
         #[test]
         fn a_question_that_comes_later_waits_for_alt_j_and_stray_keys_do_nothing() {
