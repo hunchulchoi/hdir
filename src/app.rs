@@ -1076,6 +1076,8 @@ pub struct App {
     tree_walk_id: u64,
     walkers_live: Arc<std::sync::atomic::AtomicUsize>,
     pub tree_device: TreeDevice,
+    /// The properties popup (Alt+I) and its reader.
+    pub props: crate::props::Props,
     /// Most folders an expand-all reads.
     pub tree_walk_cap: usize,
     /// Most subfolders an expand-all lets itself list in all.
@@ -1279,6 +1281,7 @@ impl App {
             tree_walk_id: 0,
             walkers_live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tree_device: Arc::new(crate::search::device_of),
+            props: crate::props::Props::new(),
             tree_walk_cap: crate::tree::WALK_CAP,
             tree_walk_listed_cap: crate::tree::WALK_LISTED_CAP,
             tree_note: None,
@@ -3669,6 +3672,12 @@ impl App {
             self.handle_dialog_key(key);
             return;
         }
+        if self.props.open.is_some() {
+            let toggle =
+                self.settings.keymap.lookup(Context::Panel, &key) == Some(Action::Properties);
+            self.props.handle_key(&key, toggle);
+            return;
+        }
         if self.tree.is_some() {
             self.handle_tree_key(key);
             return;
@@ -4401,6 +4410,11 @@ impl App {
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
                 }
+            }
+            Action::Properties => {
+                self.invalidate_probe();
+                self.status = None;
+                self.props.open_entry(&self.panels[self.active]);
             }
             Action::Copy => self.open_transfer(JobKind::Copy),
             Action::Move => self.open_transfer(JobKind::Move),
@@ -5861,7 +5875,8 @@ impl App {
             | self.tick_tree()
             | self.tick_search()
             | self.tick_compare()
-            | self.tick_dircmp();
+            | self.tick_dircmp()
+            | self.props.tick();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
         self.sync_filter();
@@ -7198,6 +7213,9 @@ impl App {
         }
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
+        }
+        if let Some(p) = self.props.open.as_mut() {
+            crate::props_view::render(frame, p, &self.theme);
         }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
