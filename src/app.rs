@@ -818,6 +818,21 @@ fn archive_read_only() -> String {
     .into()
 }
 
+/// What to say when the entry a search found is not in the folder's
+/// listing. The listing may lack it for more reasons than that it is gone
+/// (items that could not be read): a read error already on the panel is
+/// the better answer and is kept.
+fn not_in_list_note(name: &str, read_error: Option<&str>) -> Option<String> {
+    if read_error.is_some() {
+        return None;
+    }
+    Some(crate::tr!(
+        "목록에 없음: {}",
+        "Not in the list: {}",
+        crate::search_view::clean(name)
+    ))
+}
+
 fn archive_unsupported() -> String {
     crate::i18n::t(
         "압축 파일 안에서는 지원하지 않음",
@@ -1072,6 +1087,9 @@ pub struct App {
     pub search: Option<crate::search_view::SearchView>,
     /// The jump to a file below the folder (Ctrl+P), full screen.
     pub jump: Option<crate::jump_view::JumpView>,
+    /// The panel whose next load was asked to land on a found file: it says
+    /// so when the file is not in the listing.
+    report_missing: Option<usize>,
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -1302,6 +1320,7 @@ impl App {
             tree: None,
             search: None,
             jump: None,
+            report_missing: None,
             compare: None,
             dircmp: None,
             tree_gen: 0,
@@ -2768,13 +2787,7 @@ impl App {
             Event::View(path) => self.view_path(path),
             Event::Go(path) => {
                 self.jump = None;
-                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-                    self.go_local_dir_focus(
-                        self.active,
-                        dir.to_path_buf(),
-                        Some(name.to_os_string()),
-                    );
-                }
+                self.go_to_found(&path);
             }
         }
     }
@@ -2806,13 +2819,7 @@ impl App {
                 };
                 let path = view.path_of(hit);
                 self.search = None;
-                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-                    self.go_local_dir_focus(
-                        self.active,
-                        dir.to_path_buf(),
-                        Some(name.to_os_string()),
-                    );
-                }
+                self.go_to_found(&path);
             }
             Action::View | Action::Edit => {
                 let Some(hit) = view.current().filter(|h| !h.is_dir) else {
@@ -4413,7 +4420,18 @@ impl App {
     }
 
     /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
+    /// Go to a file a search found: its folder, the cursor on it (and a
+    /// note when the listing does not have it).
+    fn go_to_found(&mut self, path: &Path) {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            let idx = self.active;
+            self.go_local_dir_focus(idx, dir.to_path_buf(), Some(name.to_os_string()));
+            self.report_missing = Some(idx);
+        }
+    }
+
     fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
+        self.report_missing = None;
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         self.invalidate_probe();
@@ -6116,15 +6134,14 @@ impl App {
                 {
                     self.status = Some(disconnected_msg().into());
                 }
-                if let Some(gone) = self.panels[idx].focus_missed.take()
-                    && idx == self.active
-                {
-                    // asked to land on an entry that is no longer there
-                    self.status = Some(crate::tr!(
-                        "찾던 항목이 없어졌음: {}",
-                        "Gone since it was found: {}",
-                        crate::search_view::clean(&gone.to_string_lossy())
-                    ));
+                let missed = self.panels[idx].focus_missed.take();
+                if self.report_missing == Some(idx) {
+                    self.report_missing = None;
+                    if let Some(note) = missed.and_then(|n| {
+                        not_in_list_note(&n.to_string_lossy(), self.panels[idx].error.as_deref())
+                    }) {
+                        self.status = Some(note);
+                    }
                 }
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
@@ -11529,10 +11546,7 @@ mod tests {
                 fs::remove_file(app.panels[0].cwd.join("adir/inner.txt")).unwrap();
                 press(&mut app, KeyCode::Enter);
                 settle(&mut app);
-                assert_eq!(
-                    app.status.as_deref(),
-                    Some("Gone since it was found: inner.txt")
-                );
+                assert_eq!(app.status.as_deref(), Some("Not in the list: inner.txt"));
             });
         }
 
@@ -11754,10 +11768,7 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 settle(&mut app);
                 assert_eq!(app.panels[0].cwd, dir, "it still goes to the folder");
-                assert_eq!(
-                    app.status.as_deref(),
-                    Some("Gone since it was found: inner.txt")
-                );
+                assert_eq!(app.status.as_deref(), Some("Not in the list: inner.txt"));
                 // a file that is there says nothing
                 app.status = None;
                 ctrl_p(&mut app);
@@ -11768,6 +11779,29 @@ mod tests {
                 assert_eq!(name_at(&app, 0), "other.txt");
                 assert_eq!(app.status, None);
             });
+        }
+
+        #[test]
+        fn the_note_is_for_searches_only_and_never_hides_a_read_error() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                assert_eq!(
+                    not_in_list_note("a\nb", None).as_deref(),
+                    Some("Not in the list: a?b")
+                );
+                assert_eq!(not_in_list_note("a", Some("Could not read 2 items")), None);
+            });
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                assert_eq!(
+                    not_in_list_note("a", None).as_deref(),
+                    Some("목록에 없음: a")
+                );
+            });
+            // any other way to a folder with a missing focus is silent
+            let (_t, mut app) = jump_app();
+            let dir = app.panels[0].cwd.join("adir");
+            app.go_local_dir_focus(0, dir, Some("nope".into()));
+            settle(&mut app);
+            assert_eq!(app.status, None);
         }
 
         #[test]

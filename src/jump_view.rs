@@ -70,11 +70,13 @@ pub struct JumpView {
     broken: bool,
     /// Rows asked to move while the results were not those of the query: they
     /// are made on the new results.
-    pending: isize,
+    pending: Vec<isize>,
     /// What `poll` last reported of the state (see [`JumpView::poll`]).
     shown: (State, bool),
     /// When the wait for a slot began.
     waiting_from: Instant,
+    /// When the query last changed.
+    edited_at: Instant,
     clock: Clock,
 }
 
@@ -83,6 +85,12 @@ pub type Clock = std::sync::Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// How long a wait for a slot is plain "waiting" before it says a search
 /// may be stuck.
+/// Arrows pressed before the results of a new query came wait for an answer
+/// that covers the whole walk, but not longer than this after the last
+/// change of the query (a walk can take seconds; the keys must not stay dead
+/// that long, and 300 ms is past the first, weakest answers of a typing burst).
+const MOVE_WAIT: Duration = Duration::from_millis(300);
+
 const WAIT_NOTE: Duration = Duration::from_secs(1);
 
 impl JumpView {
@@ -110,9 +118,10 @@ impl JumpView {
             cfg,
             waiting: true,
             broken: false,
-            pending: 0,
+            pending: Vec::new(),
             shown: (State::Waiting, false),
             waiting_from: Instant::now(),
+            edited_at: Instant::now(),
             clock: std::sync::Arc::new(Instant::now),
         };
         view.begin();
@@ -124,6 +133,7 @@ impl JumpView {
     #[cfg(test)]
     pub(crate) fn set_clock(&mut self, clock: Clock) {
         self.waiting_from = clock();
+        self.edited_at = self.waiting_from;
         self.clock = clock;
         self.shown = (self.state(), self.stuck());
     }
@@ -165,8 +175,9 @@ impl JumpView {
     fn begin(&mut self) {
         // a new engine counts its revisions from 0
         self.rev = 0;
-        self.pending = 0;
+        self.pending.clear();
         self.waiting_from = (self.clock)();
+        self.edited_at = self.waiting_from;
         self.handle = Handle::start(self.cfg.clone()).ok();
         self.broken = self.handle.is_none();
         self.waiting = true;
@@ -237,6 +248,7 @@ impl JumpView {
         if let Some(snap) = self.handle.as_ref().and_then(Handle::take) {
             changed |= self.apply(snap);
         }
+        changed |= self.release_moves();
         let now = (self.state(), self.stuck());
         changed |= now != self.shown;
         self.shown = now;
@@ -258,12 +270,6 @@ impl JumpView {
         self.walk = snap.walk;
         self.fresh = true;
         self.cursor = 0;
-        if self.pending != 0 {
-            let last = self.hits.len().saturating_sub(1);
-            self.cursor = self.cursor.saturating_add_signed(self.pending).min(last);
-            self.moved = !self.hits.is_empty();
-            self.pending = 0;
-        }
         if let Some(hit) = kept {
             match self.hits.iter().position(|h| h.rel == hit.rel) {
                 Some(at) => self.cursor = at,
@@ -276,10 +282,41 @@ impl JumpView {
         true
     }
 
+    /// Make the moves queued before the results came, in the order they were
+    /// pressed (each stops at the ends): at the first answer that has hits
+    /// and is either complete (the walk ended) or has stood [`MOVE_WAIT`]
+    /// since the query last changed. Until then the cursor follows the best,
+    /// which may be a weak early one. A finished walk with no hits drops
+    /// them. True when the cursor moved.
+    fn release_moves(&mut self) -> bool {
+        if self.pending.is_empty() || !self.fresh {
+            return false;
+        }
+        let ended = self.walk != Walk::Reading;
+        if self.hits.is_empty() {
+            if ended {
+                self.pending.clear();
+            }
+            return false;
+        }
+        let waited = (self.clock)().saturating_duration_since(self.edited_at) >= MOVE_WAIT;
+        if !ended && !waited {
+            return false;
+        }
+        let last = self.hits.len() - 1;
+        let before = self.cursor;
+        for delta in std::mem::take(&mut self.pending) {
+            self.cursor = self.cursor.saturating_add_signed(delta).min(last);
+        }
+        self.moved = true;
+        self.cursor != before
+    }
+
     pub fn move_by(&mut self, delta: isize) {
-        if !self.fresh {
-            // the rows on screen are the old query's: move on the new ones
-            self.pending = self.pending.saturating_add(delta);
+        if !self.fresh || !self.pending.is_empty() {
+            // the rows on screen are the old query's, or moves are waiting
+            // for the walk to end: this one waits behind them
+            self.pending.push(delta);
             return;
         }
         let last = self.hits.len().saturating_sub(1);
@@ -304,7 +341,8 @@ impl JumpView {
         }
         self.blank = crate::fuzzy::Query::parse(&self.query).is_empty();
         self.moved = false;
-        self.pending = 0;
+        self.pending.clear();
+        self.edited_at = (self.clock)();
         self.cursor = 0;
         if let Some(h) = &self.handle {
             self.rev = h.query(&self.query);
@@ -888,6 +926,123 @@ mod tests {
         assert_eq!(v.hits[0].text, "docs/notes.md");
     }
 
+    fn snap_walk(rev: u64, texts: &[&str], walk: Walk) -> Snapshot {
+        Snapshot {
+            walk,
+            ..snap(rev, texts)
+        }
+    }
+
+    const DONE: Walk = Walk::Done {
+        capped: false,
+        skipped: 0,
+    };
+
+    #[test]
+    fn moves_made_for_an_old_query_are_forgotten_when_the_query_changes() {
+        let mut v = answered("a", &["o1", "o2", "o3", "o4"]);
+        type_text(&mut v, "b");
+        for _ in 0..3 {
+            v.key(key(KeyCode::Down), 10);
+        }
+        type_text(&mut v, "c");
+        v.offer(snap_walk(v.rev(), &["n1", "n2", "n3", "n4"], DONE));
+        v.poll();
+        assert_eq!(v.cursor, 0, "the three Downs were for the query before");
+    }
+
+    /// A clock the test moves (milliseconds since the start).
+    fn fake_clock(v: &mut JumpView) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (base, ms) = (Instant::now(), std::sync::Arc::new(AtomicU64::new(0)));
+        let m = std::sync::Arc::clone(&ms);
+        v.set_clock(std::sync::Arc::new(move || {
+            base + Duration::from_millis(m.load(Ordering::SeqCst))
+        }));
+        ms
+    }
+
+    #[test]
+    fn queued_moves_are_made_once_the_walk_ended_or_the_answer_has_stood_300_ms() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut v = answered("a", &["o1", "o2"]);
+        let ms = fake_clock(&mut v);
+        type_text(&mut v, "b");
+        v.key(key(KeyCode::Down), 10);
+        // an early answer, the walk still reading, just after the keys
+        ms.store(100, SeqCst);
+        v.offer(snap_walk(v.rev(), &["weak", "w2", "w3"], Walk::Reading));
+        assert!(v.poll());
+        assert_eq!(v.cursor, 0, "held: the cursor follows the best");
+        // arrows pressed meanwhile join the queue
+        v.key(key(KeyCode::Down), 10);
+        ms.store(299, SeqCst);
+        assert!(!v.poll());
+        assert_eq!(v.cursor, 0);
+        // time passes with no new answer: the poll makes the moves
+        ms.store(300, SeqCst);
+        assert!(v.poll(), "the screen has to change on its own");
+        assert_eq!((v.cursor, v.current().unwrap().text.as_str()), (2, "w3"));
+        // later arrows act at once
+        v.key(key(KeyCode::Up), 10);
+        assert_eq!(v.cursor, 1);
+        // a walk that ended makes them at the first answer, however fresh
+        type_text(&mut v, "c");
+        v.key(key(KeyCode::Down), 10);
+        v.offer(snap_walk(v.rev(), &["best", "b2", "b3"], DONE));
+        v.poll();
+        assert_eq!(v.cursor, 1);
+    }
+
+    #[test]
+    fn queued_moves_wait_for_a_non_empty_answer_and_a_query_with_no_hits_drops_them() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut v = answered("a", &["o1"]);
+        let ms = fake_clock(&mut v);
+        type_text(&mut v, "b");
+        v.key(key(KeyCode::Down), 10);
+        // nothing yet, the time is up: still held
+        v.offer(snap_walk(v.rev(), &[], Walk::Reading));
+        ms.store(500, SeqCst);
+        v.poll();
+        assert_eq!(v.pending.len(), 1);
+        // the first non-empty answer takes them
+        v.offer(snap_walk(v.rev(), &["p", "q"], Walk::Reading));
+        v.poll();
+        assert_eq!(v.cursor, 1);
+        assert!(v.pending.is_empty());
+        // nothing found when the walk ends: the queue goes
+        type_text(&mut v, "c");
+        v.key(key(KeyCode::Down), 10);
+        v.offer(snap_walk(v.rev(), &[], DONE));
+        v.poll();
+        assert!(v.pending.is_empty());
+        assert_eq!(v.cursor, 0);
+        // and moves in an empty list do nothing
+        v.key(key(KeyCode::Down), 10);
+        assert!(v.pending.is_empty());
+    }
+
+    #[test]
+    fn queued_moves_are_replayed_in_order_not_summed() {
+        let mut v = answered("a", &["o1"]);
+        type_text(&mut v, "b");
+        for k in [KeyCode::Up, KeyCode::Down, KeyCode::Down] {
+            v.key(key(k), 10);
+        }
+        v.offer(snap_walk(v.rev(), &["a", "b", "c", "d"], DONE));
+        v.poll();
+        assert_eq!(v.cursor, 2, "Up stops at the top, then two Downs");
+        // and the bottom stops it the same way
+        type_text(&mut v, "c");
+        for k in [KeyCode::PageDown, KeyCode::Up] {
+            v.key(key(k), 10);
+        }
+        v.offer(snap_walk(v.rev(), &["a", "b", "c"], DONE));
+        v.poll();
+        assert_eq!(v.cursor, 1, "PageDown to the last row, then one up");
+    }
+
     #[test]
     fn an_arrow_before_the_new_results_waits_for_them_and_moves_there() {
         let mut v = answered("a", &["old1", "old2", "old3"]);
@@ -900,7 +1055,7 @@ mod tests {
             3,
             "nothing is pinned or moved among the old ones"
         );
-        v.offer(snap(v.rev(), &["new1", "new2", "new3", "new4"]));
+        v.offer(snap_walk(v.rev(), &["new1", "new2", "new3", "new4"], DONE));
         v.poll();
         assert_eq!(
             names(&v),
@@ -917,7 +1072,7 @@ mod tests {
         for _ in 0..5 {
             v.key(key(KeyCode::Down), 10);
         }
-        v.offer(snap(v.rev(), &["x", "y"]));
+        v.offer(snap_walk(v.rev(), &["x", "y"], DONE));
         v.poll();
         assert_eq!(v.current().unwrap().text, "y");
         // a new query forgets moves made for the old one
@@ -1034,10 +1189,12 @@ mod tests {
     fn a_quick_wait_for_a_slot_is_plain_waiting_and_the_stuck_note_comes_later() {
         use std::sync::atomic::{AtomicU64, Ordering};
         with_lang(Lang::En, || {
-            let t = tree();
+            // no engine behind it: nothing but the clock changes the screen
             let (slots, live) = slots(1);
             live.store(1, Ordering::SeqCst);
-            let mut v = JumpView::open(t.path().to_path_buf(), false, true, slots, cfg());
+            let mut v = fed();
+            v.slots = slots;
+            v.waiting = true;
             let (base, ms) = (Instant::now(), std::sync::Arc::new(AtomicU64::new(0)));
             let m = std::sync::Arc::clone(&ms);
             v.set_clock(std::sync::Arc::new(move || {
