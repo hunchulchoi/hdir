@@ -104,6 +104,15 @@ pub enum Action {
     /// Preview the cursor entry in the other panel's place (Total Commander's
     /// Quick View).
     QuickView,
+    /// Follow the cursor file as it grows (`tail -f`) in the other panel's
+    /// place: open, switch to another file, or close (Shift+F3, Alt+V).
+    FollowLog,
+    /// Log follow pane: stop / resume following.
+    FollowPause,
+    /// Log follow pane: type a filter (a regular expression).
+    FollowFilter,
+    /// Log follow pane: full screen on / off.
+    FollowFull,
     /// Switch the active panel to the next Classic column set.
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
@@ -231,6 +240,8 @@ pub enum Context {
     Compare,
     /// The folder compare.
     DirCompare,
+    /// The log follow pane.
+    Follow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,6 +450,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    (A::FollowLog, &["Shift+F3", "Alt+V"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     (A::Pack, &["Alt+F5"]),
@@ -601,6 +613,27 @@ const MDIR_COMPARE: &[(Action, &[&str])] = &[
     (A::Quit, &["q", "F10"]),
 ];
 
+const MDIR_FOLLOW: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::ScrollLeft, &["Left"]),
+    (A::ScrollRight, &["Right"]),
+    (A::FollowPause, &["Space"]),
+    (A::Search, &["/"]),
+    // Ctrl too: a Korean keyboard composes the plain letter
+    (A::SearchNext, &["n", "Ctrl+N"]),
+    (A::FollowFilter, &["f", "Ctrl+F"]),
+    (A::FollowFull, &["Enter", "F3"]),
+    (A::SwitchPanel, &["Tab"]),
+    (A::Cancel, &["Esc"]),
+    (A::Quit, &["q", "F10"]),
+    (A::FollowLog, &["Shift+F3", "Alt+V"]),
+];
+
 const MDIR_DIRCOMPARE: &[(Action, &[&str])] = &[
     (A::CursorUp, &["Up"]),
     (A::CursorDown, &["Down"]),
@@ -665,6 +698,7 @@ impl Keymap {
         km.add_table(Context::Search, MDIR_SEARCH);
         km.add_table(Context::Compare, MDIR_COMPARE);
         km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
+        km.add_table(Context::Follow, MDIR_FOLLOW);
         km.add_table(Context::Panel, PROPERTIES_KEYS);
         km.add_table(Context::Panel, GO_HOME_KEYS);
         match name.to_lowercase().as_str() {
@@ -678,6 +712,7 @@ impl Keymap {
                 km.add_table(Context::Search, VIM_LIST);
                 km.add_table(Context::Compare, VIM_LIST);
                 km.add_table(Context::DirCompare, VIM_LIST);
+                km.add_table(Context::Follow, VIM_LIST);
                 km.add_table(Context::DirCompare, VIM_DIRCOMPARE);
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
@@ -752,6 +787,7 @@ pub struct KeysConfig {
     pub search: HashMap<String, StringOrVec>,
     pub compare: HashMap<String, StringOrVec>,
     pub dircompare: HashMap<String, StringOrVec>,
+    pub follow: HashMap<String, StringOrVec>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).
@@ -865,6 +901,7 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         (Context::Search, "keys.search", &cfg.search),
         (Context::Compare, "keys.compare", &cfg.compare),
         (Context::DirCompare, "keys.dircompare", &cfg.dircompare),
+        (Context::Follow, "keys.follow", &cfg.follow),
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
@@ -2379,5 +2416,146 @@ view        = []
             look(&km, Context::Panel, KeyCode::F(2), NONE),
             Some(Action::Properties)
         );
+    }
+}
+
+#[cfg(test)]
+mod follow_keys_tests {
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+    fn look(km: &Keymap, ctx: Context, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
+        km.lookup(ctx, &KeyEvent::new(code, mods))
+    }
+
+    fn cfg(toml_src: &str) -> KeysConfig {
+        #[derive(Deserialize)]
+        struct Root {
+            keys: KeysConfig,
+        }
+        toml::from_str::<Root>(toml_src).unwrap().keys
+    }
+
+    #[test]
+    fn follow_log_keys_are_in_every_preset_and_free_in_every_other_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::F(3), SHIFT),
+                Some(Action::FollowLog),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('v'), ALT),
+                Some(Action::FollowLog),
+                "{name}"
+            );
+            // the plain keys keep their meaning
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::F(3), NONE),
+                Some(Action::View)
+            );
+            for ctx in [
+                Context::Viewer,
+                Context::Dialog,
+                Context::Menu,
+                Context::Trash,
+                Context::Tree,
+                Context::Search,
+                Context::Compare,
+                Context::DirCompare,
+            ] {
+                assert_eq!(look(&km, ctx, KeyCode::F(3), SHIFT), None, "{name} {ctx:?}");
+                assert_eq!(
+                    look(&km, ctx, KeyCode::Char('v'), ALT),
+                    None,
+                    "{name} {ctx:?}"
+                );
+            }
+            // no other panel action took them
+            let others = km
+                .describe(Context::Panel)
+                .into_iter()
+                .filter(|(keys, a)| *a != Action::FollowLog && keys.contains("Shift+F3"))
+                .count();
+            assert_eq!(others, 0);
+            assert_eq!(km.keys_for(Context::Panel, Action::FollowLog).len(), 2);
+        }
+        let (_, warns) = build(&KeysConfig::default());
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn the_follow_context_has_its_own_table_and_vim_adds_its_list_keys() {
+        let km = Keymap::preset("mdir").unwrap();
+        let f = |c, m| look(&km, Context::Follow, c, m);
+        assert_eq!(f(KeyCode::Up, NONE), Some(Action::CursorUp));
+        assert_eq!(f(KeyCode::Down, NONE), Some(Action::CursorDown));
+        assert_eq!(f(KeyCode::PageUp, NONE), Some(Action::PageUp));
+        assert_eq!(f(KeyCode::PageDown, NONE), Some(Action::PageDown));
+        assert_eq!(f(KeyCode::Home, NONE), Some(Action::Home));
+        assert_eq!(f(KeyCode::End, NONE), Some(Action::End));
+        assert_eq!(f(KeyCode::Left, NONE), Some(Action::ScrollLeft));
+        assert_eq!(f(KeyCode::Right, NONE), Some(Action::ScrollRight));
+        assert_eq!(f(KeyCode::Char(' '), NONE), Some(Action::FollowPause));
+        assert_eq!(f(KeyCode::Char('/'), NONE), Some(Action::Search));
+        assert_eq!(f(KeyCode::Char('n'), NONE), Some(Action::SearchNext));
+        assert_eq!(f(KeyCode::Char('f'), NONE), Some(Action::FollowFilter));
+        assert_eq!(f(KeyCode::Enter, NONE), Some(Action::FollowFull));
+        assert_eq!(f(KeyCode::F(3), NONE), Some(Action::FollowFull));
+        assert_eq!(f(KeyCode::Tab, NONE), Some(Action::SwitchPanel));
+        assert_eq!(f(KeyCode::Esc, NONE), Some(Action::Cancel));
+        assert_eq!(f(KeyCode::Char('q'), NONE), Some(Action::Quit));
+        assert_eq!(f(KeyCode::F(10), NONE), Some(Action::Quit));
+        assert_eq!(f(KeyCode::F(3), SHIFT), Some(Action::FollowLog));
+        assert_eq!(f(KeyCode::Char('v'), ALT), Some(Action::FollowLog));
+        assert_eq!(f(KeyCode::Char('j'), NONE), None);
+        // reached while a Korean keyboard types syllables (a plain letter is not)
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(f(KeyCode::Char('f'), ctrl), Some(Action::FollowFilter));
+        assert_eq!(f(KeyCode::Char('n'), ctrl), Some(Action::SearchNext));
+        let vim = Keymap::preset("vim").unwrap();
+        let v = |c, m| look(&vim, Context::Follow, c, m);
+        assert_eq!(v(KeyCode::Char('j'), NONE), Some(Action::CursorDown));
+        assert_eq!(v(KeyCode::Char('k'), NONE), Some(Action::CursorUp));
+        assert_eq!(v(KeyCode::Char('g'), NONE), Some(Action::Home));
+        assert_eq!(v(KeyCode::Char('G'), NONE), Some(Action::End));
+    }
+
+    #[test]
+    fn the_follow_actions_have_config_names_and_the_follow_section_remaps() {
+        for (name, a) in [
+            ("follow_log", Action::FollowLog),
+            ("follow_pause", Action::FollowPause),
+            ("follow_filter", Action::FollowFilter),
+            ("follow_full", Action::FollowFull),
+        ] {
+            assert_eq!(Action::from_name(name), Some(a));
+            assert_eq!(a.name(), name);
+        }
+        let (km, warns) = build(&cfg(
+            "[keys.follow]\nfollow_pause = [\"p\"]\nfollow_filter = \"Ctrl+F\"\n[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        let f = |c, m| look(&km, Context::Follow, c, m);
+        assert_eq!(f(KeyCode::Char('p'), NONE), Some(Action::FollowPause));
+        assert_eq!(f(KeyCode::Char(' '), NONE), None);
+        assert_eq!(
+            f(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Some(Action::FollowFilter)
+        );
+        assert_eq!(
+            look(
+                &km,
+                Context::Panel,
+                KeyCode::Char('g'),
+                KeyModifiers::CONTROL
+            ),
+            Some(Action::FollowLog)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::F(3), SHIFT), None);
     }
 }

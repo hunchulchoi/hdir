@@ -701,6 +701,47 @@ fn body_split(mode: Mode, body: u16) -> (u16, u16) {
     }
 }
 
+/// Where the log follow pane goes: the half of the panels that is not the
+/// active one (Classic: the body's half, as Quick View's; Dev: the panel's box).
+pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
+    let covered = 1 - active.min(1);
+    if mode == Mode::Classic {
+        return halves(classic_areas(area).body)[covered];
+    }
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(layout(mode, area).panels)[covered]
+}
+
+/// Classic: the path row of the half the follow pane covers names the
+/// followed file, as Quick View's does. Dev has no such row.
+pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &str, theme: &Theme) {
+    if mode != Mode::Classic {
+        return;
+    }
+    let area = frame.area();
+    let r = halves(classic_areas(area).path)[1 - active.min(1)].intersection(area);
+    if r.width == 0 || r.height == 0 {
+        return;
+    }
+    let label = crate::i18n::t("로그 따라가기", "Log follow");
+    let room = (r.width as usize).saturating_sub(2);
+    let text = if title.is_empty() {
+        label.to_string()
+    } else {
+        tail_width(&format!("{label}: {title}"), room)
+    };
+    let mut style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    if active == 1 {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    frame.render_widget(
+        Paragraph::new(fit_width(&format!(" {text}"), r.width as usize)).style(style),
+        r,
+    );
+}
+
 pub fn layout(mode: Mode, area: Rect) -> Areas {
     let body = area.height.saturating_sub(fixed_rows(mode));
     let (panels_h, preview_h) = body_split(mode, body);
@@ -2760,6 +2801,26 @@ mod tests {
         };
         t.draw(|f| draw(f, &view)).unwrap();
         rows_of(t.backend().buffer())
+    }
+
+    #[test]
+    fn the_follow_area_is_the_inactive_half_in_both_layouts() {
+        let area = Rect::new(0, 0, 100, 30);
+        for active in [0usize, 1] {
+            let r = follow_area(Mode::Classic, area, active);
+            let body = classic_areas(area).body;
+            assert_eq!(r.y, body.y);
+            assert_eq!(r.height, body.height);
+            assert_eq!(r.width, 50);
+            assert_eq!(r.x, if active == 0 { 50 } else { 0 });
+            let d = follow_area(Mode::Dev, area, active);
+            let panels = layout(Mode::Dev, area).panels;
+            assert_eq!((d.y, d.height), (panels.y, panels.height));
+            assert_eq!(d.x, if active == 0 { 50 } else { 0 });
+        }
+        // a window of nothing does not panic
+        let _ = follow_area(Mode::Classic, Rect::new(0, 0, 0, 0), 0);
+        let _ = follow_area(Mode::Dev, Rect::new(0, 0, 1, 1), 1);
     }
 
     #[test]
