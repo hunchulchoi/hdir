@@ -74,6 +74,9 @@ pub enum Action {
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
+    /// Jump the panel to a favorite or often-visited folder, found by a
+    /// fuzzy name (Alt+Z; hdir's own history and, if installed, zoxide).
+    DirJump,
     /// Search results: show them in the active panel as one list.
     FeedPanel,
     /// Panel list of found files: go to the folder of the entry under the
@@ -417,6 +420,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     // palette and is not told apart from Ctrl+P elsewhere); Alt+X is Emacs'
     // M-x, for terminals that send Alt.
     (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
+    (A::DirJump, &["Alt+Z", "Ctrl+N"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -1310,6 +1314,31 @@ mod tests {
     }
 
     #[test]
+    fn dir_jump_is_on_alt_z_and_ctrl_n_in_every_preset_and_can_move() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let k = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(k('z', ALT), Some(Action::DirJump), "{name}");
+            assert_eq!(k('n', CTRL), Some(Action::DirJump), "{name}");
+            assert_eq!(k('z', NONE), None, "a bare z is not bound: {name}");
+            // none of the keys it took was bound to something else
+            assert!(k('p', CTRL).is_some(), "{name}: Ctrl+P untouched");
+            assert_eq!(k('z', CTRL), Some(Action::Undo), "{name}: Ctrl+Z is undo");
+        }
+        assert_eq!(Action::from_name("dir_jump"), Some(Action::DirJump));
+        let (km, warns) = build(&cfg("[keys.bind]\ndir_jump = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::DirJump)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Char('z'), ALT), None);
+        // and every key it uses is free in the default tables
+        let (_, warns) = build(&cfg("[keys]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
     fn multi_rename_has_keys_in_every_preset() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -2154,11 +2183,11 @@ view        = []
             Some(Action::DeletePermanent)
         );
         let (km, warns) = build(&cfg(
-            "[keys.bind]\ndelete_permanent = [\"Alt+Z\"]\n[keys.trash]\ndelete_permanent = \"Ctrl+P\"\n",
+            "[keys.bind]\ndelete_permanent = [\"Ctrl+F12\"]\n[keys.trash]\ndelete_permanent = \"Ctrl+P\"\n",
         ));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('z'), ALT),
+            look(&km, Context::Panel, KeyCode::F(12), CTRL),
             Some(Action::DeletePermanent)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::F(8), SHIFT), None);

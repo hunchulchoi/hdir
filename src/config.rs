@@ -86,9 +86,13 @@ pub struct Config {
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
+    /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
+    pub splash: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
+    /// `[dir_jump]`, read leniently by [`resolve_dir_jump`].
+    pub dir_jump: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -310,6 +314,69 @@ pub fn resolve_columns(v: Option<&toml::Value>) -> (ColumnSets, Vec<String>) {
     (out, warnings)
 }
 
+/// `[dir_jump]`: how the folder jump (Alt+Z) treats zoxide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirJumpConfig {
+    /// Read zoxide's database when the program is installed (default on).
+    /// Off: zoxide is never looked for or run.
+    pub zoxide: bool,
+    /// Tell zoxide about the folders you stay in (`zoxide add`). Default
+    /// off: it changes the zoxide database, which is the user's own.
+    pub update_zoxide: bool,
+    /// Keep hdir's own record of visited folders (`visits.toml`). Off: it is
+    /// neither written nor read, and the jump lists favorites and zoxide only.
+    pub history: bool,
+}
+
+impl Default for DirJumpConfig {
+    fn default() -> Self {
+        DirJumpConfig {
+            zoxide: true,
+            update_zoxide: false,
+            history: true,
+        }
+    }
+}
+
+/// Read `[dir_jump]`; a wrong type or an unknown key is a warning and the
+/// default stays.
+pub fn resolve_dir_jump(v: Option<&toml::Value>) -> (DirJumpConfig, Vec<String>) {
+    let mut out = DirJumpConfig::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: dir_jump는 [dir_jump] 표여야 함, 무시",
+            "config: dir_jump must be a [dir_jump] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        let slot = match key.as_str() {
+            "zoxide" => &mut out.zoxide,
+            "update_zoxide" => &mut out.update_zoxide,
+            "history" => &mut out.history,
+            other => {
+                warnings.push(crate::tr!(
+                    "config: [dir_jump]의 알 수 없는 키 '{other}' 무시",
+                    "config: ignoring unknown [dir_jump] key '{other}'"
+                ));
+                continue;
+            }
+        };
+        match val.as_bool() {
+            Some(b) => *slot = b,
+            None => warnings.push(crate::tr!(
+                "config: [dir_jump] {key}는 true/false여야 함, 무시",
+                "config: [dir_jump] {key} must be true or false, ignored"
+            )),
+        }
+    }
+    (out, warnings)
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -327,8 +394,12 @@ pub struct Settings {
     pub clipboard: crate::clipboard::Mode,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
+    /// The `splash` setting: show the start screen at startup (default on).
+    pub splash: bool,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
+    /// The folder jump's zoxide settings (`[dir_jump]`).
+    pub dir_jump: DirJumpConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -351,6 +422,18 @@ fn resolve_confirm_quit(value: Option<&toml::Value>) -> Result<bool, String> {
         Some(_) => Err(crate::tr!(
             "config: confirm_quit은 true 또는 false여야 함, 기본값(true) 사용",
             "config: confirm_quit must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// The `splash` value, read the same way.
+fn resolve_splash(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: splash는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: splash must be true or false, using the default (true)"
         )),
     }
 }
@@ -392,6 +475,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let splash = match resolve_splash(config.splash.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
     let (user_themes, w) = match dir {
@@ -411,6 +501,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (columns, w) = resolve_columns(config.columns.as_ref());
     warnings.extend(w);
+    let (dir_jump, w) = resolve_dir_jump(config.dir_jump.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -422,7 +514,9 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         icons,
         clipboard,
         confirm_quit,
+        splash,
         columns,
+        dir_jump,
         warnings,
     }
 }
@@ -854,6 +948,37 @@ cmd = "x {}"
     }
 
     #[test]
+    fn splash_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).splash);
+        assert!(load_settings(None).splash);
+
+        write_cfg(tmp.path(), "splash = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(!s.splash);
+
+        write_cfg(tmp.path(), "splash = true\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(s.splash);
+
+        // a wrong type warns and keeps the default, and the rest of the
+        // config still counts
+        for bad in ["\"no\"", "0", "[]"] {
+            write_cfg(tmp.path(), &format!("splash = {bad}\nicons = \"nerd\"\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.splash, "{bad}: stays on");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("splash")),
+                "{bad}: {:?}",
+                s.warnings
+            );
+            assert_eq!(s.icons, crate::icons::IconMode::Nerd, "{bad}: rest kept");
+        }
+    }
+
+    #[test]
     fn lang_setting_is_read_and_a_bad_one_warns() {
         let tmp = tempfile::tempdir().unwrap();
         write_cfg(tmp.path(), "lang = \"en\"\n");
@@ -1223,5 +1348,86 @@ cmd = "x {}"
         assert!(c.uses(Column::Owner));
         let (c, _) = columns_of("[columns]\nclassic = [\"name\", \"owner\"]\n");
         assert!(c.uses(Column::Owner));
+    }
+
+    // ---- HDIR-176: [dir_jump] ----
+
+    fn dir_jump_of(text: &str) -> (DirJumpConfig, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(tmp.path(), text);
+        let s = load_settings(Some(tmp.path()));
+        (s.dir_jump, s.warnings)
+    }
+
+    #[test]
+    fn dir_jump_reads_zoxide_but_never_writes_to_it_by_default() {
+        let (c, w) = dir_jump_of("");
+        assert_eq!(
+            c,
+            DirJumpConfig {
+                zoxide: true,
+                update_zoxide: false,
+                history: true
+            }
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(DirJumpConfig::default(), c);
+        let (c, w) = dir_jump_of(
+            "[dir_jump]
+",
+        );
+        assert_eq!(c, DirJumpConfig::default());
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn dir_jump_options_turn_zoxide_off_or_updating_on() {
+        let (c, w) = dir_jump_of(
+            "[dir_jump]
+zoxide = false
+",
+        );
+        assert_eq!((c.zoxide, c.update_zoxide), (false, false));
+        assert!(w.is_empty(), "{w:?}");
+        let (c, w) = dir_jump_of(
+            "[dir_jump]
+update_zoxide = true
+",
+        );
+        assert_eq!((c.zoxide, c.update_zoxide), (true, true));
+        assert!(w.is_empty(), "{w:?}");
+        let (c, _) = dir_jump_of(
+            "[dir_jump]
+zoxide = true
+update_zoxide = false
+",
+        );
+        assert_eq!(c, DirJumpConfig::default());
+        let (c, w) = dir_jump_of("[dir_jump]\nhistory = false\n");
+        assert!(!c.history && c.zoxide && !c.update_zoxide);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn dir_jump_wrong_types_and_unknown_keys_warn_and_keep_the_rest_of_the_config() {
+        for text in [
+            "[dir_jump]\nzoxide = \"yes\"\n",
+            "[dir_jump]\nupdate_zoxide = 1\n",
+            "[dir_jump]\nhistory = \"no\"\n",
+            "[dir_jump]\nupdate = true\n",
+            "dir_jump = 3\n",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_cfg(tmp.path(), &format!("icons = \"nerd\"\n{text}"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.icons, IconMode::Nerd, "{text}: config survived");
+            assert_eq!(s.dir_jump, DirJumpConfig::default(), "{text}");
+            assert_eq!(s.warnings.len(), 1, "{text}: {:?}", s.warnings);
+            assert!(s.warnings[0].contains("dir_jump"), "{text}");
+        }
+        // the good key next to a bad one still counts
+        let (c, w) = dir_jump_of("[dir_jump]\nzoxide = false\nupdate_zoxide = \"x\"\n");
+        assert_eq!((c.zoxide, c.update_zoxide), (false, false));
+        assert_eq!(w.len(), 1);
     }
 }

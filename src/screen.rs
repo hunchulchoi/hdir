@@ -134,6 +134,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "명령 팔레트 (명령 검색)",
             "Command palette (search commands)",
         ),
+        Action::DirJump => (
+            "자주 가는 폴더로 점프 (퍼지)",
+            "Jump to a favorite or frequent folder (fuzzy)",
+        ),
         Action::FeedPanel => (
             "결과를 패널 목록으로 보내기",
             "Send the results to the panel as a list",
@@ -271,6 +275,56 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(tree_search_help_lines());
     out.push(String::new());
     out.extend(jump_help_lines());
+    out.push(String::new());
+    out.extend(dir_jump_help_lines());
+    out
+}
+
+/// The fixed keys of the folder-jump popup (Alt+Z), for the help page.
+pub fn dir_jump_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)")
+    )];
+    let rows: [(&str, &str); 6] = [
+        (
+            t("글자", "any letter"),
+            t(
+                "모든 글자가 검색어 (폴더 이름에 맞춤)",
+                "the query, on the folder name",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "활성 패널을 그 폴더로 (없으면 알리고 그대로)",
+                "the active panel goes there (missing: reported)",
+            ),
+        ),
+        (
+            "↑ ↓ PageUp PageDown",
+            t(
+                "이동 (Ctrl+P/Ctrl+N: 위/아래)",
+                "move (Ctrl+P / Ctrl+N: up / down)",
+            ),
+        ),
+        (
+            "F8",
+            t(
+                "hdir 기록에서 지움 (나머지는 그대로)",
+                "forget from hdir's history (rest stays)",
+            ),
+        ),
+        (
+            "F H Z",
+            t(
+                "줄 앞 글자: 즐겨찾기 · hdir 기록 · zoxide",
+                "row letters: favorite · hdir · zoxide",
+            ),
+        ),
+        ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
