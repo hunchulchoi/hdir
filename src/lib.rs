@@ -41,6 +41,7 @@ pub mod search;
 pub mod search_view;
 pub mod servers;
 pub mod session;
+pub mod splash;
 pub mod startup;
 pub mod term;
 #[cfg(test)]

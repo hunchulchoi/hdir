@@ -63,6 +63,8 @@ pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) ->
     }
     let mut app = App::new(start.clone(), start);
     app.base_lang = lang;
+    // `configure` shows it unless the config turns it off or has warnings
+    app.want_splash();
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
     Prepared::Run(Box::new(Launch {
         app,
@@ -154,6 +156,27 @@ mod tests {
         // the start dir is resolved: macOS has its temp dir behind a link
         let dir = crate::cmdline::canonical_dir(&dir).unwrap();
         assert_eq!(l.app.panels[0].cwd, dir);
+    }
+
+    #[test]
+    fn prepare_asks_for_the_start_screen_and_configure_decides() {
+        let t = tempfile::tempdir().unwrap();
+        let Prepared::Run(mut l) = prepare(vec![t.path().as_os_str().to_owned()], false) else {
+            panic!("expected Run");
+        };
+        assert!(!l.app.splash_active(), "the setting is not read yet");
+        let cfg = tempfile::tempdir().unwrap();
+        l.app
+            .configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(l.app.splash_active());
+        // `splash = false` in the config turns it off
+        let Prepared::Run(mut l) = prepare(vec![t.path().as_os_str().to_owned()], false) else {
+            panic!("expected Run");
+        };
+        std::fs::write(cfg.path().join("config.toml"), "splash = false\n").unwrap();
+        l.app
+            .configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(!l.app.splash_active());
     }
 
     #[test]
