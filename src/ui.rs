@@ -263,8 +263,33 @@ fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
 }
 
 fn title_for(panel: &Panel, width: usize) -> String {
-    let mut s = match &panel.location {
+    // what follows the place: the order, the filter, a load under way
+    let mut tail = String::new();
+    if panel.sort != crate::panel::Sort::default() {
+        tail.push_str(&format!(" [{}]", panel.sort.label()));
+    }
+    if let Some(f) = panel.filter() {
+        tail.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
+        if panel.filter_invalid() {
+            // a half-typed condition: nothing is hidden yet
+            tail.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
+        }
+    }
+    if panel.loading_visible() {
+        tail.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
+    }
+    let place = match &panel.location {
         Location::Local | Location::Archive(_) => tilde(&panel.cwd),
+        Location::List(list) => {
+            // what was searched stays; the folder gives way to the rest
+            let shown = if panel.all.is_empty() {
+                panel.entries.len()
+            } else {
+                panel.all.len()
+            };
+            let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(tail.as_str()));
+            return format!("{}{tail}", crate::feed::title(list, shown, room));
+        }
         Location::Remote(sess) => {
             let mut t = format!("{}:{}", sess.name, panel.cwd.to_string_lossy());
             if !sess.is_alive() {
@@ -273,20 +298,7 @@ fn title_for(panel: &Panel, width: usize) -> String {
             t
         }
     };
-    if panel.sort != crate::panel::Sort::default() {
-        s.push_str(&format!(" [{}]", panel.sort.label()));
-    }
-    if let Some(f) = panel.filter() {
-        s.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
-        if panel.filter_invalid() {
-            // a half-typed condition: nothing is hidden yet
-            s.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
-        }
-    }
-    if panel.loading_visible() {
-        s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
-    }
-    tail_width(&s, width)
+    tail_width(&format!("{place}{tail}"), width)
 }
 
 /// The Classic path line of a panel: its title and column-set marker, cut
@@ -312,6 +324,12 @@ fn is_dirlike(e: &Entry) -> bool {
                 target_is_dir: true
             }
     )
+}
+
+/// A file an association rule applies to: by the file's own name, not by
+/// its path in a list of found files.
+fn has_rule(e: &Entry, assoc: &AssocTable) -> bool {
+    e.kind == EntryKind::File && assoc.find(std::ffi::OsStr::new(&e.name)).is_some()
 }
 
 fn entry_style(e: &Entry, selected: bool, has_rule: bool, theme: &Theme) -> Style {
@@ -418,7 +436,7 @@ fn panel_lines(
         .take(rows)
         .map(|(i, e)| {
             let sel = panel.selected.contains(&e.os_name);
-            let has_rule = e.kind == EntryKind::File && assoc.find(&e.os_name).is_some();
+            let has_rule = has_rule(e, assoc);
             let mut style = entry_style(e, sel, has_rule, theme);
             if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
@@ -426,6 +444,19 @@ fn panel_lines(
             if active && i == panel.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
+            // a list shows each entry's folder after its name, to tell same
+            // names apart; the Classic name and extension columns would cut
+            // or split that text, so there the status row says the path
+            let shown;
+            let e = if panel.is_list() && classic.is_none() {
+                shown = Entry {
+                    name: crate::feed::row_name(e),
+                    ..e.clone()
+                };
+                &shown
+            } else {
+                e
+            };
             let text = match classic {
                 Some(cols) => crate::classic::row_cols(e, w, icons, cols, |t| {
                     crate::clock::local(crate::clock::unix_secs(t))
@@ -1017,6 +1048,12 @@ pub fn classic_status(panel: &Panel) -> String {
         let bytes: u64 = sel.iter().filter(|e| !is_dirlike(e)).map(|e| e.size).sum();
         format!("{} Selected  {}", sel.len(), human_size(bytes))
     };
+    if panel.is_list()
+        && let Some(e) = panel.current()
+    {
+        // the folder of the entry under the cursor, in full
+        s.push_str(&format!("  {}", crate::feed::path_text(e)));
+    }
     if let (Location::Local, Some((free, total))) = (&panel.location, panel.space) {
         let pct = (free as u128 * 100).checked_div(total as u128).unwrap_or(0);
         s.push_str(&format!("  {}({pct}%) free", human_size(free)));
@@ -1318,6 +1355,39 @@ fn cmdline_window(view: &View, width: usize, lead: usize, prompt: &str) -> (usiz
         (v.chars().skip(start).collect(), before)
     });
     (avail, line, col)
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_is_looked_up_by_the_file_name_not_the_path_of_a_found_entry() {
+        let rule = crate::assoc::AssocRule {
+            ext: None,
+            glob: Some("d*".into()),
+            cmd: "cat {}".into(),
+            wait: false,
+            background: false,
+            name: None,
+        };
+        let (table, _) = AssocTable::from_rules(vec![rule]);
+        let mk = |name: &str, os: &str| Entry {
+            name: name.into(),
+            os_name: os.into(),
+            kind: EntryKind::File,
+            size: 0,
+            modified: None,
+            mode: 0,
+            hidden: false,
+            extra: Default::default(),
+        };
+        assert!(has_rule(&mk("data.txt", "data.txt"), &table));
+        assert!(
+            !has_rule(&mk("README", "dir/README"), &table),
+            "the folder is not the file"
+        );
+    }
 }
 
 #[cfg(test)]
