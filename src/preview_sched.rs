@@ -788,6 +788,8 @@ mod app_tests {
                 rel: std::path::Path::new(d).join("a.txt"),
                 is_dir: false,
                 line: None,
+                size: None,
+                modified: None,
             })
             .collect();
         let root = app.panels[0].cwd.clone();
