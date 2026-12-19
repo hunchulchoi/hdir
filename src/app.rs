@@ -4412,9 +4412,10 @@ impl App {
                 }
             }
             Action::Properties => {
-                self.invalidate_probe();
-                self.status = None;
-                self.props.open_entry(&self.panels[self.active]);
+                if self.props.open_entry(&self.panels[self.active]) {
+                    self.invalidate_probe();
+                    self.status = None;
+                }
             }
             Action::Copy => self.open_transfer(JobKind::Copy),
             Action::Move => self.open_transfer(JobKind::Move),

@@ -61,7 +61,7 @@ pub struct Ident {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkInfo {
     /// The target as written in the link.
-    pub target: String,
+    pub target: Option<String>,
     /// The real path it leads to (`canonicalize`).
     pub resolved: Option<String>,
     pub state: Option<LinkState>,
@@ -96,7 +96,24 @@ pub struct Facts {
 
 /// An untrusted string made safe to draw and cut to a sane length.
 fn clean(s: &str) -> String {
-    sanitize_upto(s, MAX_VALUE_COLS)
+    use unicode_width::UnicodeWidthChar;
+    let c = sanitize_upto(s, MAX_VALUE_COLS);
+    if unicode_width::UnicodeWidthStr::width(c.as_str()) <= MAX_VALUE_COLS {
+        return c;
+    }
+    // cut: keep MAX_VALUE_COLS - 1 columns and say so
+    let mut out = String::new();
+    let mut cols = 0;
+    for ch in c.chars() {
+        let w = ch.width().unwrap_or(0);
+        if cols + w > MAX_VALUE_COLS - 1 {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
 }
 
 fn kind_text(k: Kind) -> &'static str {
@@ -226,7 +243,9 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
         put(t("아이노드", "Inode"), n.to_string());
     }
     if let Some(l) = &f.link {
-        put(t("링크 대상", "Link target"), clean(&l.target));
+        if let Some(target) = &l.target {
+            put(t("링크 대상", "Link target"), clean(target));
+        }
         if let Some(r) = &l.resolved {
             put(t("실제 경로", "Real path"), clean(r));
         }
@@ -243,10 +262,33 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     out
 }
 
+/// Where a panel's list comes from: it decides how a path is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Local,
+    /// Inside an archive file: the panel's own path form (archive file path,
+    /// then the folders in it), as the panel title shows it.
+    Archive,
+    /// A server path: always `/`, whatever this machine uses.
+    Remote,
+}
+
+/// `dir` and `name` joined as a server writes paths.
+pub fn join_remote(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+fn entry_path(dir: &Path, name: &std::ffi::OsStr, origin: Origin) -> String {
+    match origin {
+        Origin::Remote => join_remote(&dir.to_string_lossy(), &name.to_string_lossy()),
+        Origin::Local | Origin::Archive => dir.join(name).to_string_lossy().into_owned(),
+    }
+}
+
 /// What a panel's list knows about `e` (a folder `dir` holds it).
 /// `win_attrs`: the listing carries Windows attribute bits, not a unix mode
 /// (a local Windows panel).
-pub fn facts_from_entry(e: &Entry, dir: &Path, win_attrs: bool) -> Facts {
+pub fn facts_from_entry(e: &Entry, dir: &Path, origin: Origin, win_attrs: bool) -> Facts {
     let kind = match e.kind {
         EntryKind::Dir => Kind::Dir,
         EntryKind::Symlink { .. } => Kind::Symlink,
@@ -255,7 +297,7 @@ pub fn facts_from_entry(e: &Entry, dir: &Path, win_attrs: bool) -> Facts {
     let own_attrs = win_attrs;
     Facts {
         name: e.name.clone(),
-        path: Some(dir.join(&e.os_name).to_string_lossy().into_owned()),
+        path: Some(entry_path(dir, &e.os_name, origin)),
         kind,
         size: (!e.extra.no_size && kind != Kind::Dir).then_some(e.size),
         modified: e.modified,
@@ -266,7 +308,7 @@ pub fn facts_from_entry(e: &Entry, dir: &Path, win_attrs: bool) -> Facts {
         }),
         attrs: (own_attrs && e.extra.attrs != 0).then_some(e.extra.attrs),
         link: e.extra.link.as_ref().map(|t| LinkInfo {
-            target: t.to_string(),
+            target: Some(t.to_string()),
             ..LinkInfo::default()
         }),
         ..Facts::default()
@@ -334,17 +376,30 @@ fn is_loop(e: &std::io::Error) -> bool {
     }
 }
 
+/// A path part that should be a folder is a file.
+fn is_not_dir(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENOTDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 fn link_info(p: &Path) -> LinkInfo {
     let target = std::fs::read_link(p)
         .map(|t| t.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .ok();
     let mut info = LinkInfo {
         target,
         ..LinkInfo::default()
     };
     match std::fs::canonicalize(p) {
         Ok(real) => {
-            info.resolved = Some(real.to_string_lossy().into_owned());
+            info.resolved = Some(strip_verbatim(&real.to_string_lossy()));
             info.state = Some(LinkState::Ok);
             if let Ok(m) = std::fs::metadata(p) {
                 let k = kind_of(m.file_type());
@@ -352,18 +407,55 @@ fn link_info(p: &Path) -> LinkInfo {
                 info.target_size = (k != Kind::Dir).then_some(m.len());
             }
         }
-        Err(e) if is_loop(&e) => info.state = Some(LinkState::Loop),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => info.state = Some(LinkState::Broken),
-        Err(e) => info.state = Some(LinkState::Unknown(e.to_string())),
+        Err(e) => info.state = Some(state_of_error(&e)),
     }
     info
+}
+
+/// How a failed `canonicalize` of a link reads.
+fn state_of_error(e: &std::io::Error) -> LinkState {
+    if is_loop(e) {
+        LinkState::Loop
+    } else if e.kind() == std::io::ErrorKind::NotFound || is_not_dir(e) {
+        LinkState::Broken
+    } else {
+        LinkState::Unknown(e.to_string())
+    }
+}
+
+/// A path as Windows `canonicalize` returns it, without the `\\?\` prefix
+/// (`\\?\UNC\srv\share` is `\\srv\share`). Other paths stay as they are.
+pub fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b.get(2).is_none_or(|c| *c == b'\\')
+        {
+            return rest.to_string();
+        }
+    }
+    path.to_string()
 }
 
 /// What the start of a plain file looks like. Opens without following a link
 /// and without blocking on a fifo swapped in since the `lstat`.
 fn content_kind(p: &Path, size: u64) -> Option<String> {
-    use std::io::Read;
     let file = crate::platform::open_source(p).ok().flatten()?;
+    sniff(file, size)
+}
+
+/// [`content_kind`] on an opened file.
+fn sniff(file: std::fs::File, size: u64) -> Option<String> {
+    use std::io::Read;
+    // the lstat said "plain file"; what got opened may be something else now
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take((SNIFF_BYTES + 3) as u64)
         .read_to_end(&mut buf)
@@ -427,41 +519,60 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
     Ok(f)
 }
 
+/// One `getgrgid_r` call into `buf`: the name found, none (no such group),
+/// or the error code.
+#[cfg(unix)]
+type GroupCall<'a> = &'a dyn Fn(u32, &mut [u8]) -> Result<Option<String>, i32>;
+
+/// The lookup loop behind [`group_name`]: grows the buffer on `ERANGE`,
+/// retries `EINTR`, and turns any other error into "no name".
+#[cfg(unix)]
+fn group_name_with(gid: u32, call: GroupCall) -> Option<String> {
+    let mut buf = vec![0u8; 1024];
+    for _ in 0..24 {
+        match call(gid, &mut buf) {
+            Ok(name) => return name,
+            // a group with many members needs a big buffer
+            Err(libc::ERANGE) if buf.len() < 1 << 20 => buf.resize(buf.len() * 2, 0),
+            Err(libc::EINTR) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// The real `getgrgid_r`.
+#[cfg(unix)]
+fn group_call(gid: u32, buf: &mut [u8]) -> Result<Option<String>, i32> {
+    use std::ffi::CStr;
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: `grp` and `buf` outlive the call; `getgrgid_r` only writes
+    // inside them, and `gr_name` points into `buf` when `found` is set.
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid as libc::gid_t,
+            &mut grp,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if found.is_null() || grp.gr_name.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: non-null, NUL-terminated inside `buf`.
+    let name = unsafe { CStr::from_ptr(grp.gr_name) };
+    Ok(Some(name.to_string_lossy().into_owned()))
+}
+
 /// The group name of `gid`, if the system knows one.
 #[cfg(unix)]
 pub fn group_name(gid: u32) -> Option<String> {
-    use std::ffi::CStr;
-    let mut buf = vec![0u8; 1024];
-    for _ in 0..24 {
-        // SAFETY: `grp` and `buf` outlive the call; `getgrgid_r` only writes
-        // inside them, and `gr_name` points into `buf` when `found` is set.
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut found: *mut libc::group = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getgrgid_r(
-                gid as libc::gid_t,
-                &mut grp,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut found,
-            )
-        };
-        if rc == libc::ERANGE && buf.len() < 1 << 20 {
-            // a group with many members needs a big buffer
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc == libc::EINTR {
-            continue;
-        }
-        if rc != 0 || found.is_null() || grp.gr_name.is_null() {
-            return None;
-        }
-        // SAFETY: non-null, NUL-terminated inside `buf`.
-        let name = unsafe { CStr::from_ptr(grp.gr_name) };
-        return Some(name.to_string_lossy().into_owned());
-    }
-    None
+    group_name_with(gid, &group_call)
 }
 
 // ------------------------------------------------------------ popup state
@@ -485,6 +596,10 @@ pub struct Popup {
     pub scroll: usize,
     /// Table rows that fit on screen (set when drawn).
     pub height: usize,
+    /// Lines the table takes at the width it was drawn at (0: not drawn yet).
+    pub lines: usize,
+    /// The path to read once a worker slot is free.
+    pub pending: Option<PathBuf>,
 }
 
 impl Popup {
@@ -504,8 +619,27 @@ impl Popup {
     }
 
     fn max_scroll(&self) -> usize {
-        self.display_rows().len().saturating_sub(self.height)
+        let total = match self.lines {
+            0 => self.display_rows().len(),
+            n => n,
+        };
+        total.saturating_sub(self.height)
     }
+}
+
+/// Why no reader was started.
+enum SpawnErr {
+    /// The pool is full.
+    Busy,
+    Failed(String),
+}
+
+fn busy_note() -> String {
+    t(
+        "자세한 정보를 읽는 중인 이전 요청이 끝나지 않음",
+        "An earlier request for details has not finished",
+    )
+    .to_string()
 }
 
 /// Counts a running reader; dropping it (even in a panic) frees the slot.
@@ -570,7 +704,12 @@ impl Props {
             return false;
         };
         let local = matches!(panel.location, Location::Local);
-        let facts = facts_from_entry(e, &panel.cwd, local && cfg!(windows));
+        let origin = match &panel.location {
+            Location::Local => Origin::Local,
+            Location::Remote(_) => Origin::Remote,
+            Location::Archive(_) => Origin::Archive,
+        };
+        let facts = facts_from_entry(e, &panel.cwd, origin, local && cfg!(windows));
         let read = local.then(|| panel.cwd.join(&e.os_name));
         self.show(facts, read);
         true
@@ -585,22 +724,23 @@ impl Props {
             ..Popup::default()
         };
         if let Some(path) = read {
-            match self.spawn(path) {
+            match self.spawn(path.clone()) {
                 Ok(()) => popup.loading = true,
-                Err(why) => popup.note = Some(why),
+                Err(SpawnErr::Busy) => {
+                    popup.note = Some(busy_note());
+                    // read it as soon as a slot is free
+                    popup.pending = Some(path);
+                }
+                Err(SpawnErr::Failed(why)) => popup.note = Some(why),
             }
         }
         self.open = Some(popup);
     }
 
     /// Start a reader for the popup being opened, unless the pool is full.
-    fn spawn(&self, path: PathBuf) -> Result<(), String> {
+    fn spawn(&self, path: PathBuf) -> Result<(), SpawnErr> {
         if self.live_workers() >= self.max_workers {
-            return Err(t(
-                "자세한 정보를 읽는 중인 이전 요청이 끝나지 않음",
-                "An earlier request for details has not finished",
-            )
-            .to_string());
+            return Err(SpawnErr::Busy);
         }
         let slot = Slot::take(&self.live);
         let (collector, tx, serial) = (Arc::clone(&self.collector), self.tx.clone(), self.serial);
@@ -616,7 +756,12 @@ impl Props {
                 let _ = tx.send((serial, res));
             })
             .map(|_| ())
-            .map_err(|e| crate::tr!("스레드를 만들 수 없음: {e}", "Cannot start a thread: {e}"))
+            .map_err(|e| {
+                SpawnErr::Failed(crate::tr!(
+                    "스레드를 만들 수 없음: {e}",
+                    "Cannot start a thread: {e}"
+                ))
+            })
     }
 
     pub fn close(&mut self) {
@@ -625,13 +770,15 @@ impl Props {
         self.open = None;
     }
 
-    /// Apply finished reads; true when the popup changed.
+    /// Apply finished reads and start a read that was waiting for a free
+    /// worker; true when the popup changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
-        let Ok(rx) = self.rx.lock() else {
-            return false;
+        let done: Vec<Msg> = match self.rx.lock() {
+            Ok(rx) => rx.try_iter().collect(),
+            Err(_) => return false,
         };
-        while let Ok((serial, res)) = rx.try_recv() {
+        for (serial, res) in done {
             let Some(p) = self.open.as_mut().filter(|p| p.serial == serial) else {
                 continue;
             };
@@ -643,6 +790,26 @@ impl Props {
                 }
             }
             changed = true;
+        }
+        let waiting = self.open.as_ref().and_then(|p| p.pending.clone());
+        if let Some(path) = waiting {
+            let started = self.spawn(path);
+            if let Some(p) = self.open.as_mut() {
+                match started {
+                    Ok(()) => {
+                        p.pending = None;
+                        p.loading = true;
+                        p.note = None;
+                        changed = true;
+                    }
+                    Err(SpawnErr::Busy) => {}
+                    Err(SpawnErr::Failed(why)) => {
+                        p.pending = None;
+                        p.note = Some(why);
+                        changed = true;
+                    }
+                }
+            }
         }
         changed
     }
@@ -810,7 +977,7 @@ mod tests {
         en(|| {
             let r = rows(
                 &link_facts(LinkInfo {
-                    target: "../real.txt".into(),
+                    target: Some("../real.txt".into()),
                     resolved: Some("/x/real.txt".into()),
                     state: Some(LinkState::Ok),
                     target_kind: Some(Kind::File),
@@ -837,7 +1004,7 @@ mod tests {
             ] {
                 let r = rows(
                     &link_facts(LinkInfo {
-                        target: "nowhere".into(),
+                        target: Some("nowhere".into()),
                         state: Some(state),
                         ..LinkInfo::default()
                     }),
@@ -856,7 +1023,7 @@ mod tests {
     fn control_characters_in_names_and_link_targets_are_replaced() {
         en(|| {
             let mut f = link_facts(LinkInfo {
-                target: "t\u{1b}[31m\nx\u{202e}y".into(),
+                target: Some("t\u{1b}[31m\nx\u{202e}y".into()),
                 resolved: Some("/r\u{7}".into()),
                 state: Some(LinkState::Ok),
                 ..LinkInfo::default()
@@ -900,10 +1067,11 @@ mod tests {
             let r = rows(&f, &time);
             let v = get(&r, "Name").unwrap();
             assert!(
-                unicode_width::UnicodeWidthStr::width(v) <= MAX_VALUE_COLS + 2,
+                unicode_width::UnicodeWidthStr::width(v) <= MAX_VALUE_COLS,
                 "{}",
                 v.len()
             );
+            assert!(v.ends_with('…'), "a cut value says so");
         });
     }
 
@@ -944,7 +1112,7 @@ mod tests {
         en(|| {
             let mut e = entry("r.txt", EntryKind::File);
             e.extra.owner = Some("deploy".into());
-            let f = facts_from_entry(&e, Path::new("/srv/app"), false);
+            let f = facts_from_entry(&e, Path::new("/srv/app"), Origin::Remote, false);
             let r = rows(&f, &time);
             assert_eq!(get(&r, "Name"), Some("r.txt"));
             assert_eq!(get(&r, "Path"), Some("/srv/app/r.txt"));
@@ -968,7 +1136,10 @@ mod tests {
                 },
             );
             e.extra.link = Some("../t".into());
-            let r = rows(&facts_from_entry(&e, Path::new("/srv"), false), &time);
+            let r = rows(
+                &facts_from_entry(&e, Path::new("/srv"), Origin::Remote, false),
+                &time,
+            );
             assert_eq!(get(&r, "Type"), Some("Symbolic link"));
             assert_eq!(get(&r, "Link target"), Some("../t"));
             assert!(get(&r, "Real path").is_none());
@@ -982,7 +1153,10 @@ mod tests {
             let mut e = entry("in.zip", EntryKind::File);
             e.extra.no_mode = true;
             e.extra.no_size = true;
-            let r = rows(&facts_from_entry(&e, Path::new("/a.zip"), false), &time);
+            let r = rows(
+                &facts_from_entry(&e, Path::new("/a.zip"), Origin::Archive, false),
+                &time,
+            );
             assert!(get(&r, "Permissions").is_none());
             assert!(get(&r, "Size").is_none());
             assert_eq!(get(&r, "Modified"), Some("T100"));
@@ -993,7 +1167,10 @@ mod tests {
     fn a_listed_folder_has_no_size_row() {
         en(|| {
             let e = entry("sub", EntryKind::Dir);
-            let r = rows(&facts_from_entry(&e, Path::new("/srv"), false), &time);
+            let r = rows(
+                &facts_from_entry(&e, Path::new("/srv"), Origin::Remote, false),
+                &time,
+            );
             assert_eq!(get(&r, "Type"), Some("Folder"));
             assert!(get(&r, "Size").is_none());
         });
@@ -1004,7 +1181,7 @@ mod tests {
         en(|| {
             let mut e = entry("w.txt", EntryKind::File);
             e.extra.attrs = 0x4;
-            let f = facts_from_entry(&e, Path::new("C:\\d"), true);
+            let f = facts_from_entry(&e, Path::new("C:\\d"), Origin::Local, true);
             assert_eq!(f.attrs, Some(0x4));
             assert_eq!(f.mode, None);
         });
@@ -1069,7 +1246,9 @@ mod tests {
         assert_eq!(f.inode, Some(meta.ino()));
         assert_eq!(f.owner.as_ref().and_then(|o| o.id), Some(meta.uid()));
         assert_eq!(f.group.as_ref().and_then(|o| o.id), Some(meta.gid()));
-        assert!(f.owner.unwrap().name.is_some());
+        let want_owner = crate::panel::owner_for(meta.uid()).to_string();
+        assert_eq!(f.owner.unwrap().name, Some(want_owner));
+        assert_eq!(f.group.unwrap().name, group_name(meta.gid()));
     }
 
     #[cfg(unix)]
@@ -1092,7 +1271,7 @@ mod tests {
         let f = collect(&ln).unwrap();
         assert_eq!(f.kind, Kind::Symlink);
         let l = f.link.unwrap();
-        assert_eq!(l.target, "real.txt");
+        assert_eq!(l.target.as_deref(), Some("real.txt"));
         assert_eq!(l.state, Some(LinkState::Ok));
         assert!(l.resolved.unwrap().ends_with("real.txt"));
         assert_eq!(l.target_kind, Some(Kind::File));
@@ -1106,7 +1285,7 @@ mod tests {
         let ln = d.path().join("ln");
         std::os::unix::fs::symlink("nowhere", &ln).unwrap();
         let l = collect(&ln).unwrap().link.unwrap();
-        assert_eq!(l.target, "nowhere");
+        assert_eq!(l.target.as_deref(), Some("nowhere"));
         assert_eq!(l.state, Some(LinkState::Broken));
         assert_eq!(l.resolved, None);
         assert_eq!(l.target_kind, None);
@@ -1224,27 +1403,118 @@ mod tests {
         time(t)
     }
 
+    /// A collector with one gate per file name: it returns once its name
+    /// was released, and counts its calls.
+    #[derive(Clone, Default)]
+    struct PathGate {
+        released: Arc<Mutex<Vec<String>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PathGate {
+        fn release(&self, name: &str) {
+            self.released.lock().unwrap().push(name.to_string());
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn collector(&self) -> Collector {
+            let (released, calls) = (Arc::clone(&self.released), Arc::clone(&self.calls));
+            Arc::new(move |p: &Path| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                let start = std::time::Instant::now();
+                while !released.lock().unwrap().contains(&name)
+                    && start.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(Facts {
+                    name,
+                    size: Some(7),
+                    ..Facts::default()
+                })
+            })
+        }
+    }
+
     #[test]
     fn a_result_after_close_or_for_an_older_popup_is_dropped() {
         en(|| {
-            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = PathGate::default();
             let mut p = Props::new();
-            p.collector = gated(&release, &calls);
+            p.collector = gate.collector();
             p.show(base("old"), Some(PathBuf::from("/x/old")));
             p.close();
             assert!(p.open.is_none());
             p.show(base("new"), Some(PathBuf::from("/x/new")));
-            release.store(true, Ordering::SeqCst);
-            wait_until("both workers done", || {
-                p.tick();
-                p.live_workers() == 0 && calls.load(Ordering::SeqCst) == 2
-            });
-            p.tick();
+            wait_until("both started", || gate.calls() == 2);
+            // only the old read finishes: its result must not touch the new popup
+            gate.release("old");
+            wait_until("old worker done", || p.live_workers() == 1);
+            assert!(!p.tick(), "nothing for the new popup yet");
             let open = p.open.as_ref().unwrap();
-            // the table is the new one's, once; the old result never replaced it
+            assert!(open.loading, "still reading");
             assert_eq!(get(&open.rows, "Name"), Some("new"));
+            assert_eq!(get(&open.rows, "Size"), None, "the old result's size");
+            // now the new one finishes
+            gate.release("new");
+            wait_until("new result", || p.tick());
+            let open = p.open.as_ref().unwrap();
             assert!(!open.loading);
+            assert_eq!(get(&open.rows, "Size"), Some("7 bytes"));
+        });
+    }
+
+    #[test]
+    fn a_popup_that_found_the_pool_full_reads_when_a_slot_frees() {
+        en(|| {
+            let gate = PathGate::default();
+            let mut p = Props::new();
+            p.collector = gate.collector();
+            p.show(base("a"), Some(PathBuf::from("/x/a")));
+            p.show(base("b"), Some(PathBuf::from("/x/b")));
+            wait_until("two started", || gate.calls() == 2);
+            p.show(base("c"), Some(PathBuf::from("/x/c")));
+            assert!(!p.open.as_ref().unwrap().loading);
+            assert!(p.open.as_ref().unwrap().note.is_some());
+            assert!(!p.tick(), "no slot yet: nothing starts");
+            assert_eq!(gate.calls(), 2);
+            gate.release("a");
+            wait_until("a freed its slot", || p.live_workers() == 1);
+            assert!(p.tick(), "the pending read starts");
+            wait_until("c started", || gate.calls() == 3);
+            let open = p.open.as_ref().unwrap();
+            assert!(open.loading, "reading now");
+            assert_eq!(open.note, None, "the busy note is gone");
+            gate.release("c");
+            wait_until("c result", || {
+                p.tick();
+                !p.open.as_ref().unwrap().loading
+            });
+            assert_eq!(get(&p.open.as_ref().unwrap().rows, "Size"), Some("7 bytes"));
+            gate.release("b");
+        });
+    }
+
+    #[test]
+    fn a_closed_popup_does_not_start_its_pending_read() {
+        en(|| {
+            let gate = PathGate::default();
+            let mut p = Props::new();
+            p.collector = gate.collector();
+            for n in ["a", "b", "c"] {
+                p.show(base(n), Some(PathBuf::from(format!("/x/{n}"))));
+            }
+            wait_until("two started", || gate.calls() == 2);
+            p.close();
+            gate.release("a");
+            gate.release("b");
+            wait_until("pool drained", || p.live_workers() == 0);
+            p.tick();
+            assert_eq!(gate.calls(), 2, "nothing started for the closed popup");
         });
     }
 
@@ -1370,6 +1640,168 @@ mod tests {
             p.handle_key(&key(code), toggle);
             assert!(p.open.is_none(), "{code:?}");
         }
+    }
+
+    // ---- review fixes ----
+
+    #[test]
+    fn join_remote_uses_slashes_and_does_not_double_them() {
+        assert_eq!(join_remote("/srv/app", "r.txt"), "/srv/app/r.txt");
+        assert_eq!(join_remote("/srv/app/", "r.txt"), "/srv/app/r.txt");
+        assert_eq!(join_remote("/", "x"), "/x");
+        assert_eq!(join_remote("C:/Users", "a b"), "C:/Users/a b");
+        assert_eq!(join_remote("/s", "한글'q\\"), "/s/한글'q\\");
+    }
+
+    #[test]
+    fn a_remote_path_ignores_this_hosts_separator_and_an_archive_path_follows_the_panel() {
+        let e = entry("r.txt", EntryKind::File);
+        let f = facts_from_entry(&e, Path::new("/srv/app"), Origin::Remote, false);
+        assert_eq!(f.path.as_deref(), Some("/srv/app/r.txt"));
+        let dir = Path::new("/x/a.zip").join("docs");
+        let f = facts_from_entry(&e, &dir, Origin::Archive, false);
+        assert_eq!(
+            f.path,
+            Some(dir.join("r.txt").to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn a_link_whose_target_cannot_be_read_has_no_link_target_row() {
+        en(|| {
+            let r = rows(
+                &link_facts(LinkInfo {
+                    target: None,
+                    state: Some(LinkState::Unknown("denied".into())),
+                    ..LinkInfo::default()
+                }),
+                &time,
+            );
+            assert_eq!(get(&r, "Link target"), None);
+            assert_eq!(get(&r, "Link state"), Some("Unknown: denied"));
+        });
+    }
+
+    #[test]
+    fn strip_verbatim_removes_the_windows_prefix() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Users\x y"), r"C:\Users\x y");
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\f"), r"\\srv\share\f");
+        assert_eq!(strip_verbatim("/usr/lib"), "/usr/lib");
+        assert_eq!(strip_verbatim(r"C:\a"), r"C:\a");
+        assert_eq!(strip_verbatim(r"\\srv\share"), r"\\srv\share");
+        assert_eq!(
+            strip_verbatim(r"\\?\Volume{1234}\x"),
+            r"\\?\Volume{1234}\x",
+            "a form with no drive or share stays"
+        );
+    }
+
+    #[test]
+    fn the_error_of_a_failed_canonicalize_reads_as_a_link_state() {
+        let io = std::io::Error::from_raw_os_error;
+        assert_eq!(
+            state_of_error(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            LinkState::Broken
+        );
+        assert!(matches!(
+            state_of_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            LinkState::Unknown(_)
+        ));
+        #[cfg(unix)]
+        {
+            assert_eq!(state_of_error(&io(libc::ELOOP)), LinkState::Loop);
+            assert_eq!(state_of_error(&io(libc::ENOTDIR)), LinkState::Broken);
+            assert_eq!(state_of_error(&io(libc::ENOENT)), LinkState::Broken);
+            assert!(matches!(
+                state_of_error(&io(libc::EACCES)),
+                LinkState::Unknown(_)
+            ));
+        }
+        let _ = io;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_a_plain_file_is_broken() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("file.txt"), "x").unwrap();
+        let ln = d.path().join("ln");
+        std::os::unix::fs::symlink("file.txt/inner", &ln).unwrap();
+        let l = collect(&ln).unwrap().link.unwrap();
+        assert_eq!(l.target.as_deref(), Some("file.txt/inner"));
+        assert_eq!(l.state, Some(LinkState::Broken));
+    }
+
+    #[cfg(unix)]
+    fn group_calls(results: Vec<Result<Option<String>, i32>>) -> (Option<String>, Vec<usize>) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let queue = std::cell::RefCell::new(results.into_iter());
+        let got = group_name_with(7, &|gid, buf| {
+            assert_eq!(gid, 7);
+            seen.borrow_mut().push(buf.len());
+            queue.borrow_mut().next().unwrap_or(Err(libc::EIO))
+        });
+        (got, seen.into_inner())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_lookup_grows_the_buffer_on_erange_then_returns_the_name() {
+        let (got, sizes) = group_calls(vec![
+            Err(libc::ERANGE),
+            Err(libc::ERANGE),
+            Ok(Some("staff".into())),
+        ]);
+        assert_eq!(got.as_deref(), Some("staff"));
+        assert_eq!(sizes, [1024, 2048, 4096]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_lookup_stops_growing_at_a_megabyte() {
+        let calls = std::cell::Cell::new(0);
+        let biggest = std::cell::Cell::new(0);
+        let got = group_name_with(1, &|_, buf| {
+            calls.set(calls.get() + 1);
+            biggest.set(biggest.get().max(buf.len()));
+            Err(libc::ERANGE)
+        });
+        assert_eq!(got, None);
+        assert_eq!(biggest.get(), 1 << 20);
+        assert!(calls.get() <= 24, "{}", calls.get());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_lookup_retries_eintr_and_gives_no_name_for_other_errors() {
+        let (got, sizes) = group_calls(vec![Err(libc::EINTR), Ok(Some("g".into()))]);
+        assert_eq!(got.as_deref(), Some("g"));
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(group_calls(vec![Ok(None)]).0, None, "no such group");
+        assert_eq!(group_calls(vec![Err(libc::ENOENT)]).0, None);
+        assert_eq!(group_calls(vec![Err(libc::EIO)]).0, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sniff_reads_a_plain_file_but_not_a_fifo_opened_in_its_place() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let plain = d.path().join("p.txt");
+        std::fs::write(&plain, "hello").unwrap();
+        en(|| {
+            let f = std::fs::File::open(&plain).unwrap();
+            assert_eq!(sniff(f, 5).as_deref(), Some("Text"));
+        });
+        let fifo = d.path().join("pipe");
+        mkfifo(&fifo);
+        // what a swap between the lstat and the open leaves behind
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert_eq!(within_5s(move || sniff(f, 5)), None);
     }
 
     // ---- inside the app ----
@@ -1549,26 +1981,49 @@ mod tests {
         fn a_result_after_closing_or_for_an_older_item_is_dropped() {
             en(|| {
                 let (_t, mut app) = env();
-                let fake = install(&mut app);
+                let gate = PathGate::default();
+                app.props.collector = gate.collector();
                 cursor_to(&mut app, "a.txt");
                 alt_i(&mut app);
                 press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
                 cursor_to(&mut app, "sub");
                 alt_i(&mut app);
-                wait_until("both started", || fake.calls.load(Ordering::SeqCst) == 2);
-                fake.release.store(true, Ordering::SeqCst);
-                wait_until("both done", || {
-                    app.tick();
-                    app.props.live_workers() == 0
-                });
-                app.tick();
+                wait_until("both started", || gate.calls() == 2);
+                // only the first read finishes
+                gate.release("a.txt");
+                wait_until("first worker done", || app.props.live_workers() == 1);
+                assert!(!app.tick(), "its result changes nothing");
+                let open = app.props.open.as_ref().unwrap();
+                assert!(open.loading, "the popup for sub is still reading");
                 let rows = display(&app);
-                assert_eq!(get(&rows, "Name"), Some("sub"), "{rows:?}");
+                assert_eq!(get(&rows, "Name"), Some("sub"));
+                assert_eq!(get(&rows, "Size"), None);
+                gate.release("sub");
+                wait_until("sub filled in", || {
+                    app.tick();
+                    !app.props.open.as_ref().unwrap().loading
+                });
+                assert_eq!(get(&display(&app), "Size"), Some("7 bytes"));
                 // and a result with nobody waiting changes nothing
                 press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
                 app.tick();
                 assert!(app.props.open.is_none());
             });
+        }
+
+        #[test]
+        fn opening_nothing_keeps_the_status_line_and_opening_clears_it() {
+            let (_t, mut app) = env();
+            install(&mut app);
+            app.status = Some("keep me".into());
+            cursor_to(&mut app, "..");
+            alt_i(&mut app);
+            assert!(app.props.open.is_none());
+            assert_eq!(app.status.as_deref(), Some("keep me"));
+            cursor_to(&mut app, "a.txt");
+            alt_i(&mut app);
+            assert!(app.props.open.is_some());
+            assert_eq!(app.status, None);
         }
 
         #[test]

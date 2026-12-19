@@ -1917,13 +1917,23 @@ view        = []
     #[test]
     fn properties_can_be_rebound_under_keys_bind() {
         assert_eq!(Action::from_name("properties"), Some(Action::Properties));
-        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"F2\"\n"));
-        assert!(w.is_empty() || w.iter().any(|m| m.contains("F2")), "{w:?}");
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"Alt+J\"\n"));
+        assert_eq!(w, Vec::<String>::new());
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::F(2), NONE),
+            look(&km, Context::Panel, KeyCode::Char('j'), ALT),
             Some(Action::Properties)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::Char('i'), ALT), None);
         assert_eq!(look(&km, Context::Panel, KeyCode::Enter, ALT), None);
+        // a key another action has: the new binding wins, with one warning
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"F2\"\n"));
+        assert_eq!(
+            w,
+            ["[keys.bind] key 'F2' bound to both Rename and Properties; using Properties"]
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(2), NONE),
+            Some(Action::Properties)
+        );
     }
 }
