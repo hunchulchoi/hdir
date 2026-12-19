@@ -99,6 +99,8 @@ pub struct Meta {
     pub selection: Option<SelectionBack>,
     /// `paths` with links and `..` resolved (see [`Real`]).
     pub real: Real,
+    /// The host the paths are on (`None`: this computer).
+    pub host: Option<String>,
 }
 
 /// The resolved form of a job's paths, worked out on a worker thread.
@@ -357,31 +359,37 @@ impl<P> Queue<P> {
     /// and moves confirmed after it that touch them are not run, since what
     /// it was to do with them is not done.
     fn hold_after(&mut self, after: JobId, paths: &[PathBuf], real: &Real) -> Vec<JobId> {
-        let why = crate::tr!(
-            "앞 작업(#{after})이 온전히 끝나지 않아 실행하지 않음",
-            "Not run: the job before it (#{after}) did not finish cleanly"
-        );
-        if paths.is_empty() {
-            return Vec::new();
-        }
         let mut held = Vec::new();
-        let mut keep = VecDeque::new();
-        for mut w in std::mem::take(&mut self.live) {
-            let hit = w.state == State::Waiting
-                && w.id > after
-                && w.meta.destructive
-                && touches(paths, real, &w.meta);
-            if hit {
-                held.push(w.id);
-                w.state = State::Cancelled;
-                w.note = Some(why.clone());
-                w.spec = None;
-                self.remember(w);
-            } else {
-                keep.push_back(w);
+        // a held job leaves its own paths undone: what waits behind it and
+        // touches those is held in turn
+        let mut work = vec![(after, paths.to_vec(), real.clone())];
+        while let Some((after, paths, real)) = work.pop() {
+            if paths.is_empty() {
+                continue;
             }
+            let why = crate::tr!(
+                "앞 작업(#{after})이 온전히 끝나지 않아 실행하지 않음",
+                "Not run: the job before it (#{after}) did not finish cleanly"
+            );
+            let mut keep = VecDeque::new();
+            for mut w in std::mem::take(&mut self.live) {
+                let hit = w.state == State::Waiting
+                    && w.id > after
+                    && w.meta.destructive
+                    && touches(&paths, &real, &w.meta);
+                if hit {
+                    held.push(w.id);
+                    work.push((w.id, w.meta.paths.clone(), w.meta.real.clone()));
+                    w.state = State::Cancelled;
+                    w.note = Some(why.clone());
+                    w.spec = None;
+                    self.remember(w);
+                } else {
+                    keep.push_back(w);
+                }
+            }
+            self.live = keep;
         }
-        self.live = keep;
         held
     }
 
@@ -516,18 +524,34 @@ impl<P> Queue<P> {
         before - self.past.len()
     }
 
-    /// The newest finished job that ended badly and worked on any of `paths`.
-    pub fn finished_problem_on(&self, paths: &[PathBuf]) -> Option<&Job<P>> {
+    /// The newest finished job that ended badly and worked on any of `paths`
+    /// on the same host (`None`: this computer).
+    pub fn finished_problem_on(&self, paths: &[PathBuf], host: Option<&str>) -> Option<&Job<P>> {
         // the new delete is spelled only: what it touches is compared with
         // the job's spelled and resolved paths
         let probe = Meta {
             paths: paths.to_vec(),
             ..Meta::default()
         };
+        self.past.iter().rev().find(|j| {
+            j.state.problem()
+                && j.meta.host.as_deref() == host
+                && touches(&j.meta.paths, &j.meta.real, &probe)
+        })
+    }
+
+    /// The resolved paths of the finished jobs that ended badly (this
+    /// computer only): a delete stops at the worker when what it removes
+    /// turns out to be one of them, however it was spelled.
+    pub fn problem_reals(&self) -> Vec<(JobId, Vec<PathBuf>)> {
         self.past
             .iter()
-            .rev()
-            .find(|j| j.state.problem() && touches(&j.meta.paths, &j.meta.real, &probe))
+            .filter(|j| j.state.problem() && j.meta.host.is_none())
+            .filter_map(|j| match &j.meta.real {
+                Real::Known(v) => Some((j.id, v.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn has_finished(&self) -> bool {
@@ -633,16 +657,16 @@ impl Stamp {
         })
     }
 
-    /// The same thing still. A file: size and time. A folder: only its own
-    /// time (what is inside is not walked: that is not cheap, and the folder
-    /// time moves when an entry is added or removed). A link: its kind (the
-    /// listing's size and time for links are not trusted to match).
+    /// The same thing still. A file: size and time. A folder: its kind only:
+    /// its own time moves whenever an entry is added, moved out or removed,
+    /// and "move something out, then delete the folder" must work; what is
+    /// inside is not walked (not cheap). A link: its kind (the listing's size
+    /// and time for links are not trusted to match).
     fn same_as(&self, now: &Stamp) -> bool {
         self.kind == now.kind
             && match self.kind {
                 SrcKind::File => self.size == now.size && self.mtime == now.mtime,
-                SrcKind::Dir => self.mtime == now.mtime,
-                SrcKind::Link => true,
+                SrcKind::Dir | SrcKind::Link => true,
             }
     }
 }
@@ -686,9 +710,9 @@ pub fn row_text<P>(j: &Job<P>) -> String {
     format!(
         "{} {} {} {} → {}",
         fit_width(&format!("#{}", j.id), 4),
-        fit_width(&state, 12),
+        fit_width(&state, 14),
         fit_width(j.meta.kind.label(), 10),
-        fit_width(&tail_width(&j.meta.from, 20), 20),
+        fit_width(&tail_width(&j.meta.from, 18), 18),
         tail_width(&j.meta.to, 25)
     )
 }
@@ -707,6 +731,33 @@ pub fn list_menu<P>(q: &Queue<P>, cursor: usize) -> crate::menu::Menu {
         rows.iter().map(|j| row_text(j)).collect()
     };
     crate::menu::Menu::new(&title, items, cursor)
+}
+
+/// The paths that turn out, once resolved, to be among what a finished job
+/// that ended badly worked on, with the reason. IO: call it on a worker.
+/// A path that cannot be resolved is let through (a spelled overlap was
+/// asked about when the delete was confirmed).
+pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<(PathBuf, String)> {
+    if blockers.is_empty() {
+        return Vec::new();
+    }
+    paths
+        .iter()
+        .filter_map(|p| {
+            let Real::Known(real) = resolve(std::slice::from_ref(p)) else {
+                return None;
+            };
+            let (id, _) = blockers
+                .iter()
+                .find(|(_, theirs)| theirs.iter().any(|t| real.iter().any(|r| overlaps(r, t))))?;
+            let why = crate::tr!(
+                "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",
+                "Not deleted, job #{id} did not finish cleanly: {}",
+                p.display()
+            );
+            Some((p.clone(), why))
+        })
+        .collect()
 }
 
 /// `path` with `.` and `..` folded, without touching the disk, and lowered
@@ -1102,6 +1153,56 @@ mod tests {
     }
 
     #[test]
+    fn a_held_move_holds_what_waits_behind_it() {
+        let mut q = q();
+        let c = q.enqueue(meta(Kind::Copy, &["/x/a"]), "copy");
+        let mut mv = meta(Kind::Move, &["/x/a", "/x/b"]);
+        mv.destructive = true;
+        let m = q.enqueue(mv, "move");
+        let d = q.enqueue(meta(Kind::Trash, &["/x/b"]), "delete b");
+        let other = q.enqueue(meta(Kind::Trash, &["/y"]), "other");
+        q.next_start();
+        let mut held = q.finish_holding(c.id, State::Partial, None, &[PathBuf::from("/x/a")], 1);
+        held.sort();
+        assert_eq!(held, vec![m.id, d.id]);
+        assert_eq!(q.next_start().unwrap().id, other.id);
+    }
+
+    #[test]
+    fn a_problem_job_is_only_met_on_its_own_host() {
+        let mut q: Queue<()> = Queue::new();
+        let mut m = meta(Kind::Copy, &["/srv/a.txt"]);
+        m.host = Some("prod".into());
+        let id = q.enqueue(m, ()).id;
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        let p = [PathBuf::from("/srv/a.txt")];
+        assert!(q.finished_problem_on(&p, Some("prod")).is_some());
+        assert!(q.finished_problem_on(&p, Some("other")).is_none());
+        assert!(q.finished_problem_on(&p, None).is_none());
+    }
+
+    #[test]
+    fn blocked_by_stops_what_resolves_into_a_problem_jobs_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(real.join("data")).unwrap();
+        let theirs = vec![(7, vec![real.join("data/한글 'q'.txt")])];
+        // the same file, spelled with a dot-dot
+        let same = real.join("data/../data/한글 'q'.txt");
+        let other = real.join("data/other.txt");
+        let got = blocked_by(&[same.clone(), other], &theirs);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, same);
+        assert!(got[0].1.contains("#7"), "{}", got[0].1);
+        // nothing to be blocked by: nothing is looked at
+        assert!(blocked_by(&[same], &[]).is_empty());
+        // an unresolvable path is let through
+        let gone = real.join("no/such/dir/x");
+        assert!(blocked_by(&[gone], &theirs).is_empty());
+    }
+
+    #[test]
     fn dots_and_dot_dots_do_not_hide_an_overlap() {
         assert!(overlaps(Path::new("/a/b/../c"), Path::new("/a/c/d")));
         assert!(overlaps(Path::new("/a/./b"), Path::new("/a/b")));
@@ -1382,22 +1483,22 @@ mod tests {
 
     const EXPECT_KO: &[&str] = &[
         "┌ 작업 목록 (6) · Del 취소 · c 지우기 · Esc 닫기 ──────────────────────────────┐",
-        "│ #4   질문 대기    복사       …ce-folder-name-here → …disk/2026/12/19/snapshot│",
-        "│ #5   대기         압축 풀기  개발 자료.zip · docs → /tmp/out                 │",
-        "│ #6   대기         비교 복사  /data/left           → /data/right              │",
-        "│ #3   취소         삭제       old.log              → 휴지통                   │",
-        "│ #2   실패         이동       a b.txt 외 3개       → /srv/한글 폴더           │",
-        "│ #1   완료         복사       report.txt           → /home/u/backup           │",
+        "│ #4   질문 대기      복사       …-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #5   대기           압축 풀기  … 자료.zip · docs  → /tmp/out                 │",
+        "│ #6   대기           비교 복사  /data/left         → /data/right              │",
+        "│ #3   취소           삭제       old.log            → 휴지통                   │",
+        "│ #2   실패           이동       a b.txt 외 3개     → /srv/한글 폴더           │",
+        "│ #1   완료           복사       report.txt         → /home/u/backup           │",
         "└──────────────────────────────────────────────────────────────────────────────┘",
     ];
     const EXPECT_EN: &[&str] = &[
         "┌ Jobs (6) · Del cancel · c clear · Esc close ─────────────────────────────────┐",
-        "│ #4   asking       Copy       …ce-folder-name-here → …disk/2026/12/19/snapshot│",
-        "│ #5   waiting      Extract    개발 자료.zip · docs → /tmp/out                 │",
-        "│ #6   waiting      Sync       /data/left           → /data/right              │",
-        "│ #3   cancelled    Delete     old.log              → 휴지통                   │",
-        "│ #2   failed       Move       a b.txt 외 3개       → /srv/한글 폴더           │",
-        "│ #1   done         Copy       report.txt           → /home/u/backup           │",
+        "│ #4   asking         Copy       …-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #5   waiting        Extract    … 자료.zip · docs  → /tmp/out                 │",
+        "│ #6   waiting        Sync       /data/left         → /data/right              │",
+        "│ #3   cancelled      Delete     old.log            → 휴지통                   │",
+        "│ #2   failed         Move       a b.txt 외 3개     → /srv/한글 폴더           │",
+        "│ #1   done           Copy       report.txt         → /home/u/backup           │",
         "└──────────────────────────────────────────────────────────────────────────────┘",
     ];
 }
