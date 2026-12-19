@@ -19,8 +19,9 @@ pub const WAITING_CAP: usize = 64;
 
 /// What a job does. Adding a kind: a variant here, its label, and the arm
 /// that starts it in the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
+    #[default]
     Copy,
     Move,
     Extract,
@@ -47,6 +48,8 @@ pub enum State {
     Waiting,
     Running,
     Done,
+    /// Ended without error but left something undone (skipped, partial).
+    Partial,
     Failed,
     Cancelled,
 }
@@ -58,23 +61,27 @@ impl State {
             State::Waiting => t("대기", "waiting"),
             State::Running => t("실행 중", "running"),
             State::Done => t("완료", "done"),
+            State::Partial => t("완료·일부 못함", "done, not all"),
             State::Failed => t("실패", "failed"),
             State::Cancelled => t("취소", "cancelled"),
         }
     }
 
     pub fn finished(self) -> bool {
-        matches!(self, State::Done | State::Failed | State::Cancelled)
+        matches!(
+            self,
+            State::Done | State::Partial | State::Failed | State::Cancelled
+        )
     }
 
     /// Done well; anything else is a problem the list keeps showing.
     pub fn problem(self) -> bool {
-        matches!(self, State::Failed | State::Cancelled)
+        matches!(self, State::Partial | State::Failed | State::Cancelled)
     }
 }
 
 /// What the list shows about a job (captured at confirmation).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub kind: Kind,
     pub from: String,
@@ -85,6 +92,76 @@ pub struct Meta {
     /// Removes what it is given (a waiting one is held when an earlier job
     /// on the same paths did not finish).
     pub destructive: bool,
+    /// The finished report lists every source it handled, so a source it
+    /// did not list was left undone (copy / move).
+    pub exact: bool,
+    /// Where the selection came from, to give it back (see the app).
+    pub selection: Option<SelectionBack>,
+    /// `paths` with links and `..` resolved (see [`Real`]).
+    pub real: Real,
+}
+
+/// The resolved form of a job's paths, worked out on a worker thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Real {
+    /// Not resolved, and not to be: only the spelled paths are compared.
+    #[default]
+    Spelled,
+    /// Being resolved: until it is known, the job may be anywhere.
+    Pending,
+    Known(Vec<PathBuf>),
+    /// Could not be resolved: the job may be anywhere.
+    Unknown,
+}
+
+/// Whether `paths` (of a job whose resolved form is `real`) touch `other`.
+/// Spelled paths are compared lexically (`.` / `..` folded, and case where
+/// the file system ignores it); resolved paths are compared too; a job that
+/// is not resolved yet, or could not be, may touch anything.
+fn touches(paths: &[PathBuf], real: &Real, other: &Meta) -> bool {
+    if paths
+        .iter()
+        .any(|p| other.paths.iter().any(|q| overlaps(p, q)))
+    {
+        return true;
+    }
+    match (real, &other.real) {
+        (Real::Known(a), Real::Known(b)) => a.iter().any(|p| b.iter().any(|q| overlaps(p, q))),
+        // one side resolved, the other only spelled: the resolved paths
+        // against the spelled ones
+        (Real::Known(a), Real::Spelled) => {
+            a.iter().any(|p| other.paths.iter().any(|q| overlaps(p, q)))
+        }
+        (Real::Spelled, Real::Known(b)) => b.iter().any(|q| paths.iter().any(|p| overlaps(p, q))),
+        (Real::Spelled, Real::Spelled) => false,
+        _ => !paths.is_empty(),
+    }
+}
+
+/// Resolve what a job works on: the folder holding each path with its links
+/// resolved, plus the name (the item itself is not followed: a delete
+/// removes a link, not what it points at). IO: call it on a worker.
+pub fn resolve(paths: &[PathBuf]) -> Real {
+    let mut out = Vec::new();
+    for p in paths {
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+            return Real::Unknown;
+        };
+        match std::fs::canonicalize(parent) {
+            Ok(dir) => out.push(dir.join(name)),
+            Err(_) => return Real::Unknown,
+        }
+    }
+    Real::Known(out)
+}
+
+/// The names that were selected when a job was confirmed, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionBack {
+    pub panel: usize,
+    pub server: Option<usize>,
+    pub cwd: PathBuf,
+    pub names: Vec<std::ffi::OsString>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,6 +184,10 @@ pub struct Job<P> {
     pub waited: bool,
     /// Waiting for the user's answer to a question.
     pub asking: bool,
+    /// How many items a [`State::Partial`] job left undone (0 = unknown).
+    pub undone: usize,
+    /// The list showed this finished job (see [`Queue::mark_seen`]).
+    pub seen: bool,
     spec: Option<P>,
 }
 
@@ -173,6 +254,8 @@ impl<P> Queue<P> {
             note: None,
             waited: ahead > 0,
             asking: false,
+            undone: 0,
+            seen: false,
             spec: Some(spec),
         });
         Enqueued { id, ahead }
@@ -210,6 +293,18 @@ impl<P> Queue<P> {
         }
     }
 
+    /// The resolved form of a job's paths arrived.
+    pub fn set_real(&mut self, id: JobId, real: Real) {
+        if let Some(j) = self
+            .live
+            .iter_mut()
+            .chain(self.past.iter_mut())
+            .find(|j| j.id == id)
+        {
+            j.meta.real = real;
+        }
+    }
+
     pub fn set_asking(&mut self, id: JobId, asking: bool) {
         if let Some(j) = self.live.iter_mut().find(|j| j.id == id) {
             j.asking = asking;
@@ -219,6 +314,29 @@ impl<P> Queue<P> {
     /// The job ended. A failed or stopped one holds waiting deletes of the
     /// same paths; their ids come back.
     pub fn finish(&mut self, id: JobId, state: State, note: Option<String>) -> Vec<JobId> {
+        let hold = match state {
+            State::Failed | State::Cancelled => self
+                .live
+                .iter()
+                .find(|j| j.id == id)
+                .map(|j| j.meta.paths.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.finish_holding(id, state, note, &hold, 0)
+    }
+
+    /// [`Queue::finish`] with the paths the job left undone: later waiting
+    /// deletes (and moves) that overlap any of them are held. `undone` is
+    /// how many items it left (shown for a [`State::Partial`] job).
+    pub fn finish_holding(
+        &mut self,
+        id: JobId,
+        state: State,
+        note: Option<String>,
+        hold: &[PathBuf],
+        undone: usize,
+    ) -> Vec<JobId> {
         let Some(at) = self.live.iter().position(|j| j.id == id) else {
             return Vec::new();
         };
@@ -228,33 +346,31 @@ impl<P> Queue<P> {
         job.state = state;
         job.note = note;
         job.asking = false;
+        job.undone = undone;
         job.spec = None;
-        let held = if state.problem() {
-            self.hold_after(&job)
-        } else {
-            Vec::new()
-        };
+        let held = self.hold_after(job.id, hold, &job.meta.real);
         self.remember(job);
         held
     }
 
-    /// `job` ended badly (or never ran): the waiting deletes of the same
-    /// paths are not run, since what it was to do with them is not done.
-    fn hold_after(&mut self, job: &Job<P>) -> Vec<JobId> {
+    /// Job `after` left `paths` undone (or never ran): the waiting deletes
+    /// and moves confirmed after it that touch them are not run, since what
+    /// it was to do with them is not done.
+    fn hold_after(&mut self, after: JobId, paths: &[PathBuf], real: &Real) -> Vec<JobId> {
         let why = crate::tr!(
-            "앞 작업(#{})이 끝나지 않아 삭제하지 않음",
-            "Not deleted: the job before it (#{}) did not finish",
-            job.id
+            "앞 작업(#{after})이 온전히 끝나지 않아 실행하지 않음",
+            "Not run: the job before it (#{after}) did not finish cleanly"
         );
+        if paths.is_empty() {
+            return Vec::new();
+        }
         let mut held = Vec::new();
         let mut keep = VecDeque::new();
         for mut w in std::mem::take(&mut self.live) {
             let hit = w.state == State::Waiting
+                && w.id > after
                 && w.meta.destructive
-                && w.meta
-                    .paths
-                    .iter()
-                    .any(|p| job.meta.paths.iter().any(|q| overlaps(p, q)));
+                && touches(paths, real, &w.meta);
             if hit {
                 held.push(w.id);
                 w.state = State::Cancelled;
@@ -293,7 +409,7 @@ impl<P> Queue<P> {
         if let Some(mut j) = self.live.remove(at) {
             j.state = State::Cancelled;
             j.spec = None;
-            held = self.hold_after(&j);
+            held = self.hold_after(j.id, &j.meta.paths, &j.meta.real);
             self.remember(j);
         }
         Cancel::Removed(held)
@@ -332,7 +448,7 @@ impl<P> Queue<P> {
         }
         let mut held = Vec::new();
         for j in gone {
-            held.extend(self.hold_after(&j));
+            held.extend(self.hold_after(j.id, &j.meta.paths, &j.meta.real));
             self.remember(j);
         }
         (failed, held)
@@ -380,6 +496,38 @@ impl<P> Queue<P> {
         let n = self.past.len();
         self.past.clear();
         n
+    }
+
+    /// The list drew its first `rows` rows: the finished jobs among them
+    /// were seen, and only those may be dismissed when it closes.
+    pub fn mark_seen(&mut self, rows: usize) {
+        let live = self.live.len();
+        let shown = rows.saturating_sub(live);
+        let n = self.past.len();
+        for j in self.past.iter_mut().rev().take(shown.min(n)) {
+            j.seen = true;
+        }
+    }
+
+    /// Forget the finished jobs the list has shown; how many.
+    pub fn clear_seen(&mut self) -> usize {
+        let before = self.past.len();
+        self.past.retain(|j| !j.seen);
+        before - self.past.len()
+    }
+
+    /// The newest finished job that ended badly and worked on any of `paths`.
+    pub fn finished_problem_on(&self, paths: &[PathBuf]) -> Option<&Job<P>> {
+        // the new delete is spelled only: what it touches is compared with
+        // the job's spelled and resolved paths
+        let probe = Meta {
+            paths: paths.to_vec(),
+            ..Meta::default()
+        };
+        self.past
+            .iter()
+            .rev()
+            .find(|j| j.state.problem() && touches(&j.meta.paths, &j.meta.real, &probe))
     }
 
     pub fn has_finished(&self) -> bool {
@@ -457,6 +605,72 @@ pub fn changed_since(expect: &[(PathBuf, SrcKind)]) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
+/// What a source to be deleted looked like when the delete was confirmed.
+/// A delete that waited runs only on what it was confirmed on: any change,
+/// even one an earlier queued job made, holds it (the safe side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    pub kind: SrcKind,
+    pub size: u64,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    /// What `path` is now (not following links); `None` when it is gone.
+    pub fn now(path: &Path) -> Option<Stamp> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        let kind = if m.file_type().is_symlink() {
+            SrcKind::Link
+        } else if m.is_dir() {
+            SrcKind::Dir
+        } else {
+            SrcKind::File
+        };
+        Some(Stamp {
+            kind,
+            size: m.len(),
+            mtime: m.modified().ok(),
+        })
+    }
+
+    /// The same thing still. A file: size and time. A folder: only its own
+    /// time (what is inside is not walked: that is not cheap, and the folder
+    /// time moves when an entry is added or removed). A link: its kind (the
+    /// listing's size and time for links are not trusted to match).
+    fn same_as(&self, now: &Stamp) -> bool {
+        self.kind == now.kind
+            && match self.kind {
+                SrcKind::File => self.size == now.size && self.mtime == now.mtime,
+                SrcKind::Dir => self.mtime == now.mtime,
+                SrcKind::Link => true,
+            }
+    }
+}
+
+/// [`changed_since`] for deletes: kind, and size and time too. Reads the
+/// disk: call it on a worker.
+pub fn stamps_changed_since(expect: &[(PathBuf, Stamp)]) -> Vec<(PathBuf, String)> {
+    expect
+        .iter()
+        .filter_map(|(path, was)| {
+            let why = match Stamp::now(path) {
+                Some(now) if was.same_as(&now) => return None,
+                None => crate::tr!(
+                    "없어져서 건너뜀: {}",
+                    "Skipped, it is gone: {}",
+                    path.display()
+                ),
+                Some(_) => crate::tr!(
+                    "확인한 뒤 바뀌어서 지우지 않음: {}",
+                    "Not deleted, it changed since it was confirmed: {}",
+                    path.display()
+                ),
+            };
+            Some((path.clone(), why))
+        })
+        .collect()
+}
+
 /// One line of the job list: `#3 running 45%  Copy   a.txt → /dst`.
 pub fn row_text<P>(j: &Job<P>) -> String {
     use crate::ui::{fit_width, tail_width};
@@ -464,6 +678,9 @@ pub fn row_text<P>(j: &Job<P>) -> String {
         State::Running if j.asking => crate::tr!("질문 대기", "asking"),
         State::Running => format!("{} {}%", j.state.label(), j.progress.percent),
         State::Waiting if j.asking => crate::tr!("질문 대기", "asking"),
+        State::Partial if j.undone > 0 => {
+            crate::tr!("완료·{}개 못함", "done, {} left", j.undone)
+        }
         s => s.label().to_string(),
     };
     format!(
@@ -492,9 +709,36 @@ pub fn list_menu<P>(q: &Queue<P>, cursor: usize) -> crate::menu::Menu {
     crate::menu::Menu::new(&title, items, cursor)
 }
 
+/// `path` with `.` and `..` folded, without touching the disk, and lowered
+/// where the file system ignores case (macOS, Windows).
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(n) => {
+                if cfg!(any(target_os = "macos", windows)) {
+                    out.push(n.to_string_lossy().to_lowercase());
+                } else {
+                    out.push(n);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Two paths where one is the other or inside it.
 pub fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (lexical(a), lexical(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 #[cfg(test)]
@@ -508,6 +752,7 @@ mod tests {
             to: "b".into(),
             paths: paths.iter().map(PathBuf::from).collect(),
             destructive: kind == Kind::Trash,
+            ..Default::default()
         }
     }
 
@@ -829,6 +1074,120 @@ mod tests {
     }
 
     #[test]
+    fn a_done_job_that_left_items_undone_holds_only_the_deletes_that_touch_them() {
+        let mut q = q();
+        let c = q.enqueue(meta(Kind::Copy, &["/x/a", "/x/b"]), "copy");
+        let da = q.enqueue(meta(Kind::Trash, &["/x/a"]), "delete a");
+        let db = q.enqueue(meta(Kind::Trash, &["/x/b"]), "delete b");
+        q.next_start();
+        let held = q.finish_holding(c.id, State::Partial, None, &[PathBuf::from("/x/b")], 1);
+        assert_eq!(held, vec![db.id]);
+        assert_eq!(q.get(c.id).unwrap().undone, 1);
+        assert!(q.has_problem(), "a partial job counts as a problem");
+        assert_eq!(q.next_start().unwrap().id, da.id);
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            assert!(row_text(q.get(c.id).unwrap()).contains("done, 1 left"));
+        });
+    }
+
+    #[test]
+    fn a_move_waiting_behind_a_job_that_left_its_source_is_held_too() {
+        let mut q = q();
+        let c = q.enqueue(meta(Kind::Copy, &["/x/a"]), "copy");
+        let mut mv = meta(Kind::Move, &["/x/a"]);
+        mv.destructive = true;
+        let m = q.enqueue(mv, "move");
+        q.next_start();
+        assert_eq!(q.finish(c.id, State::Failed, None), vec![m.id]);
+    }
+
+    #[test]
+    fn dots_and_dot_dots_do_not_hide_an_overlap() {
+        assert!(overlaps(Path::new("/a/b/../c"), Path::new("/a/c/d")));
+        assert!(overlaps(Path::new("/a/./b"), Path::new("/a/b")));
+        assert!(!overlaps(Path::new("/a/b/../b2"), Path::new("/a/b")));
+    }
+
+    #[test]
+    fn case_counts_only_where_the_file_system_has_it() {
+        let hit = overlaps(Path::new("/Data/Photos"), Path::new("/data/photos/x"));
+        assert_eq!(hit, cfg!(any(target_os = "macos", windows)));
+    }
+
+    #[test]
+    fn a_link_to_the_folder_is_found_once_resolved() {
+        let mut q = q();
+        let mut copy = meta(Kind::Copy, &["/real/x"]);
+        copy.real = Real::Known(vec![PathBuf::from("/real/x")]);
+        let mut del = meta(Kind::Trash, &["/link/x"]);
+        del.real = Real::Known(vec![PathBuf::from("/real/x")]);
+        let c = q.enqueue(copy, "copy");
+        let d = q.enqueue(del, "delete");
+        q.next_start();
+        assert_eq!(q.finish(c.id, State::Failed, None), vec![d.id]);
+    }
+
+    #[test]
+    fn what_is_not_resolved_yet_or_could_not_be_counts_as_overlapping() {
+        for real in [Real::Pending, Real::Unknown] {
+            let mut q = q();
+            let mut copy = meta(Kind::Copy, &["/x"]);
+            copy.real = Real::Known(vec![PathBuf::from("/x")]);
+            let mut del = meta(Kind::Trash, &["/elsewhere"]);
+            del.real = real.clone();
+            let c = q.enqueue(copy, "copy");
+            let d = q.enqueue(del, "delete");
+            q.next_start();
+            assert_eq!(q.finish(c.id, State::Failed, None), vec![d.id], "{real:?}");
+        }
+        // spelled-only paths that are apart stay apart
+        let mut q = q();
+        let c = q.enqueue(meta(Kind::Copy, &["/x"]), "copy");
+        q.enqueue(meta(Kind::Trash, &["/elsewhere"]), "delete");
+        q.next_start();
+        assert!(q.finish(c.id, State::Failed, None).is_empty());
+    }
+
+    #[test]
+    fn a_delete_confirmed_before_the_failed_job_is_not_held_by_a_later_one() {
+        // only deletes confirmed after the job (higher ids) can be held
+        let mut q = q();
+        let d = q.enqueue(meta(Kind::Trash, &["/x"]), "delete");
+        let c = q.enqueue(meta(Kind::Copy, &["/x"]), "copy");
+        assert_eq!(d.id, 1);
+        assert!(q.cancel(c.id) == Cancel::Removed(vec![]));
+    }
+
+    #[test]
+    fn resolve_follows_links_in_the_folder_but_not_the_item() {
+        let t = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(real.join("data")).unwrap();
+        std::fs::write(real.join("data/한글 'q'.txt"), "x").unwrap();
+        let got = resolve(&[real.join("data/한글 'q'.txt"), real.join("data/./x")]);
+        assert_eq!(
+            got,
+            Real::Known(vec![real.join("data/한글 'q'.txt"), real.join("data/x")])
+        );
+        assert_eq!(resolve(&[real.join("no/such/dir/x")]), Real::Unknown);
+        assert_eq!(resolve(&[PathBuf::from("/")]), Real::Unknown);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(real.join("data"), real.join("lnk")).unwrap();
+            assert_eq!(
+                resolve(&[real.join("lnk/a.txt")]),
+                Real::Known(vec![real.join("data/a.txt")])
+            );
+            // a link as the item is the link itself
+            std::os::unix::fs::symlink(real.join("data"), real.join("data/self")).unwrap();
+            assert_eq!(
+                resolve(&[real.join("data/self")]),
+                Real::Known(vec![real.join("data/self")])
+            );
+        }
+    }
+
+    #[test]
     fn a_source_that_is_gone_or_became_something_else_is_reported() {
         let t = tempfile::tempdir().unwrap();
         let d = t.path();
@@ -889,6 +1248,7 @@ mod tests {
             to: to.into(),
             paths: Vec::new(),
             destructive: false,
+            ..Default::default()
         }
     }
 

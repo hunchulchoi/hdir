@@ -354,12 +354,12 @@ fn item_key(i: &TrashItem) -> ItemKey {
 pub fn delete_checked(
     store: &dyn TrashBackend,
     paths: &[PathBuf],
-    expect: &[(PathBuf, crate::tasks::SrcKind)],
+    expect: &[(PathBuf, crate::tasks::Stamp)],
 ) -> TrackedDelete {
     if expect.is_empty() {
         return delete_tracked(store, paths);
     }
-    let bad = crate::tasks::changed_since(expect);
+    let bad = crate::tasks::stamps_changed_since(expect);
     let live: Vec<PathBuf> = paths
         .iter()
         .filter(|p| !bad.iter().any(|(b, _)| b == *p))
