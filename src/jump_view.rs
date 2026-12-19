@@ -515,6 +515,53 @@ pub fn hint_line_with(
     parts.join(" · ")
 }
 
+/// The `> text` line of a popup in `row`: the text scrolls to keep the caret
+/// in view, and the terminal cursor goes to the caret.
+pub(crate) fn draw_query_line(
+    frame: &mut ratatui::Frame,
+    row: ratatui::layout::Rect,
+    query: &str,
+    caret: usize,
+    base: ratatui::style::Style,
+) {
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Paragraph;
+    use unicode_width::UnicodeWidthStr;
+
+    let w = row.width as usize;
+    let prompt = "> ";
+    let shown = clean(query);
+    frame.render_widget(
+        Paragraph::new(prompt).style(base),
+        Rect {
+            width: (prompt.width() as u16).min(row.width),
+            ..row
+        },
+    );
+    // the text scrolls to keep the caret in view
+    let room = w.saturating_sub(prompt.width());
+    if room > 0 {
+        let line = crate::dialog::input_line(&shown, caret, room, base);
+        frame.render_widget(
+            Paragraph::new(line).style(base),
+            Rect {
+                x: row.x + prompt.width() as u16,
+                width: room as u16,
+                ..row
+            },
+        );
+        let start = crate::dialog::input_window_start(&shown, caret, room);
+        let before: usize = shown
+            .chars()
+            .skip(start)
+            .take(caret.saturating_sub(start))
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum();
+        let x = (prompt.width() + before).min(w.saturating_sub(1)) as u16;
+        frame.set_cursor_position((row.x + x, row.y));
+    }
+}
+
 pub fn render(
     frame: &mut ratatui::Frame,
     view: &mut JumpView,
@@ -554,37 +601,7 @@ pub fn render(
     let w = inner.width as usize;
     // the query line, the status line, then the list (and the preview)
     let query_row = Rect { height: 1, ..inner };
-    let prompt = "> ";
-    let shown = clean(&view.query);
-    frame.render_widget(
-        Paragraph::new(prompt).style(base),
-        Rect {
-            width: (prompt.width() as u16).min(inner.width),
-            ..query_row
-        },
-    );
-    // the text scrolls to keep the caret in view
-    let room = w.saturating_sub(prompt.width());
-    if room > 0 {
-        let line = crate::dialog::input_line(&shown, view.caret, room, base);
-        frame.render_widget(
-            Paragraph::new(line).style(base),
-            Rect {
-                x: inner.x + prompt.width() as u16,
-                width: room as u16,
-                ..query_row
-            },
-        );
-        let start = crate::dialog::input_window_start(&shown, view.caret, room);
-        let before: usize = shown
-            .chars()
-            .skip(start)
-            .take(view.caret.saturating_sub(start))
-            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-            .sum();
-        let x = (prompt.width() + before).min(w.saturating_sub(1)) as u16;
-        frame.set_cursor_position((inner.x + x, inner.y));
-    }
+    draw_query_line(frame, query_row, &view.query, view.caret, base);
     if inner.height < 2 {
         return;
     }

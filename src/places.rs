@@ -662,14 +662,19 @@ pub fn load_favorites_checked(dir: Option<&Path>) -> Loaded {
 /// `.bak.1`, `.bak.2`... when that name is taken; never replaces a file.
 /// Returns the copy's path. Blocking: run off the UI thread.
 pub fn backup_broken(dir: &Path) -> Result<PathBuf, String> {
+    backup_named(dir, "favorites.toml")
+}
+
+/// [`backup_broken`] for any file of the config folder (`visits.toml`...).
+pub(crate) fn backup_named(dir: &Path, file: &str) -> Result<PathBuf, String> {
     use std::io::Write;
-    let src = favorites_file(dir);
+    let src = dir.join(file);
     let bytes = std::fs::read(&src).map_err(|e| e.to_string())?;
     for n in 0..1000 {
         let name = if n == 0 {
-            "favorites.toml.bak".to_string()
+            format!("{file}.bak")
         } else {
-            format!("favorites.toml.bak.{n}")
+            format!("{file}.bak.{n}")
         };
         let to = dir.join(name);
         match std::fs::OpenOptions::new()
