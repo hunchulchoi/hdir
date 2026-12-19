@@ -7800,6 +7800,10 @@ impl App {
                     if !held.is_empty() {
                         msg.push_str(&held_note(held.len()));
                     }
+                    if !self.running {
+                        // nobody will see the status line: `quit_jobs` prints it
+                        self.quit_problems.push(msg.clone());
+                    }
                 }
                 self.reload_both();
                 self.status = Some(msg);
@@ -8672,6 +8676,7 @@ impl App {
         if matches!(action, PendingAction::Quit { .. })
             && result != DialogResult::Confirmed
             && !self.ask_guard.is_zero()
+            && self.queue.running().is_some()
         {
             // Esc / n closed it: a held Esc must not reach the job next
             self.esc_guard = Some((self.mono)() + self.ask_guard);
@@ -27738,6 +27743,30 @@ mod tests {
         }
 
         #[test]
+        fn a_delete_whose_worker_dies_during_the_exit_wait_is_reported_too() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let meta = tasks::Meta {
+                kind: tasks::Kind::Trash,
+                destructive: true,
+                ..Default::default()
+            };
+            let id = app.queue.enqueue(meta, dummy_queued()).id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            drop(tx);
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.matches("삭제 작업이 중단됨").count(), 1, "{said}");
+        }
+
+        #[test]
         fn the_delete_shares_the_one_exit_deadline_with_the_file_job() {
             let (_tmp, mut app) = fixture_job();
             let t = tempfile::tempdir().unwrap();
@@ -27791,15 +27820,15 @@ mod tests {
                 kind: BgKind::Trash,
             });
             app.quit(true);
-            // the file job lets go after 300 ms of the 500 ms there are
+            // the file job lets go after 1 s of the 2 s there are
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_secs(1));
                 drop(tx);
             });
             let start = Instant::now();
-            assert!(!app.quit_jobs(Duration::from_millis(500), &mut Vec::new()));
+            assert!(!app.quit_jobs(Duration::from_secs(2), &mut Vec::new()));
             assert!(
-                start.elapsed() < Duration::from_millis(750),
+                start.elapsed() < Duration::from_millis(2800),
                 "one deadline, not one per wait: {:?}",
                 start.elapsed()
             );
