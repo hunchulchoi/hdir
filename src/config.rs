@@ -80,6 +80,9 @@ pub struct Config {
     pub icons: Option<String>,
     /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
     pub clipboard: Option<String>,
+    /// `true` (default) or `false`: ask before quitting. Read leniently by
+    /// [`resolve_confirm_quit`], so a wrong type never costs the rest.
+    pub confirm_quit: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -319,6 +322,8 @@ pub struct Settings {
     pub icons: IconMode,
     /// The `clipboard` setting.
     pub clipboard: crate::clipboard::Mode,
+    /// The `confirm_quit` setting: ask before the app stops (default on).
+    pub confirm_quit: bool,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
     /// config, keymap, theme, assoc and column warnings, in that order.
@@ -331,6 +336,19 @@ impl Settings {
             Mode::Classic => &self.classic,
             Mode::Dev => &self.dev,
         }
+    }
+}
+
+/// The `confirm_quit` value: absent means on; anything but a boolean is a
+/// warning (the `Err`) and the default stays.
+fn resolve_confirm_quit(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: confirm_quit은 true 또는 false여야 함, 기본값(true) 사용",
+            "config: confirm_quit must be true or false, using the default (true)"
+        )),
     }
 }
 
@@ -364,6 +382,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
         None => crate::clipboard::Mode::Auto,
     };
+    let confirm_quit = match resolve_confirm_quit(config.confirm_quit.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
     let (user_themes, w) = match dir {
@@ -393,6 +418,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         lang,
         icons,
         clipboard,
+        confirm_quit,
         columns,
         warnings,
     }
@@ -773,6 +799,40 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn confirm_quit_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).confirm_quit);
+        assert!(load_settings(None).confirm_quit);
+
+        write_cfg(tmp.path(), "confirm_quit = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(!s.confirm_quit);
+
+        write_cfg(tmp.path(), "confirm_quit = true\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(s.confirm_quit);
+
+        // a wrong type warns and keeps the default, and the rest of the
+        // config still counts
+        for bad in ["\"no\"", "0", "[]"] {
+            write_cfg(
+                tmp.path(),
+                &format!("confirm_quit = {bad}\nicons = \"nerd\"\n"),
+            );
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.confirm_quit, "{bad}: stays on");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("confirm_quit")),
+                "{bad}: {:?}",
+                s.warnings
+            );
+            assert_eq!(s.icons, crate::icons::IconMode::Nerd, "{bad}: rest kept");
+        }
     }
 
     #[test]

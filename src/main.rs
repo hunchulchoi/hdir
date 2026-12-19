@@ -59,10 +59,13 @@ fn main() -> ExitCode {
             )
         );
     }
+    // A cancelled copy removes its temporary files before it ends; the job
+    // must not still be working while the uploads are waited for.
+    let job_clean = app.quit_job(Duration::from_secs(5), &mut std::io::stderr());
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
-    let mut code = if uploaded {
+    let mut code = if uploaded && job_clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
