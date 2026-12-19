@@ -29,6 +29,8 @@ pub enum RowKind {
     Folder {
         expanded: bool,
         link: bool,
+        /// Open, listed, and nothing in it: there is nothing to close.
+        empty: bool,
     },
     /// Placeholder under an expanded folder still being read.
     Loading,
@@ -53,6 +55,34 @@ pub struct Row {
     pub lasts: Vec<bool>,
 }
 
+/// Where a search began, by identity (rows move while a walk adds them).
+#[derive(Debug, Clone)]
+enum Origin {
+    Place(usize),
+    Folder(PathBuf),
+}
+
+/// The folder search (`/`): a query, and the rows it matches.
+#[derive(Debug, Clone)]
+struct Search {
+    query: String,
+    /// The caret, as a char index.
+    caret: usize,
+    /// The query as compared (composed, lowercase).
+    folded: String,
+    origin: Origin,
+    origin_scroll: usize,
+    /// Indexes of the matching rows, as of the last update.
+    matches: Vec<usize>,
+    /// Whole-disk scope: the matches found so far, in the order found, and
+    /// the one the cursor is on.
+    found: Vec<PathBuf>,
+    current: Option<usize>,
+    /// The open folders from before a match first had its ancestors opened
+    /// (Esc puts them back).
+    saved_expanded: Option<HashSet<PathBuf>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TreeView {
     pub root: PathBuf,
@@ -67,11 +97,42 @@ pub struct TreeView {
     /// The cursor is on `places[i]` instead of in the tree.
     on_place: Option<usize>,
     pub scroll: usize,
+    /// Folders the user closed while an expand-all walk ran: what the walk
+    /// reads at or under them is dropped. `None` when no walk runs.
+    walk_skip: Option<HashSet<PathBuf>>,
+    search: Option<Search>,
+    scope: Scope,
+    /// Folders the tree must read (see [`TreeView::take_reads`]).
+    reads: Vec<PathBuf>,
     /// [`TreeView::rows`], kept until the tree changes (cursor moves and
     /// redraws reuse it).
     cache: std::cell::RefCell<Option<std::sync::Arc<Vec<Row>>>>,
     /// Test seam: how many times the rows were built.
     builds: std::cell::Cell<usize>,
+}
+
+/// A listing a walk read: the folder and its subfolders (or why not).
+pub type Listing = (PathBuf, Result<Vec<Sub>, String>);
+
+/// The row of the folder `path`, or of the deepest shown folder above it.
+fn folder_index(rows: &[Row], path: &Path) -> Option<usize> {
+    let folder = |r: &Row| matches!(r.kind, RowKind::Folder { .. });
+    rows.iter()
+        .position(|r| r.path == path && folder(r))
+        .or_else(|| {
+            // one pass: each row's depth among the cursor's ancestors
+            let depth: HashMap<PathBuf, usize> = chain(path)
+                .into_iter()
+                .enumerate()
+                .map(|(d, p)| (p, d))
+                .collect();
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| folder(r))
+                .filter_map(|(i, r)| depth.get(&r.path).map(|d| (*d, i)))
+                .max()
+                .map(|(_, i)| i)
+        })
 }
 
 /// `path` and its ancestors, root first.
@@ -96,6 +157,10 @@ impl TreeView {
             places: Vec::new(),
             on_place: None,
             scroll: 0,
+            walk_skip: None,
+            search: None,
+            scope: Scope::default(),
+            reads: Vec::new(),
             cache: Default::default(),
             builds: Default::default(),
         }
@@ -181,6 +246,12 @@ impl TreeView {
 
     /// A listing of `dir` arrived, already in [`sort_subs`] order.
     pub fn loaded(&mut self, dir: &Path, result: Result<Vec<Sub>, String>) {
+        self.store(dir, result);
+        self.changed();
+    }
+
+    /// Keep a listing (the rows are not told; see [`TreeView::changed`]).
+    fn store(&mut self, dir: &Path, result: Result<Vec<Sub>, String>) {
         let c = match result {
             Ok(mut subs) => {
                 // a hidden folder on the way to the start is always shown
@@ -206,7 +277,6 @@ impl TreeView {
             Err(e) => Children::Failed(e),
         };
         self.children.insert(dir.to_path_buf(), c);
-        self.changed();
     }
 
     /// Every row, top to bottom; built once per change of the tree.
@@ -233,11 +303,17 @@ impl TreeView {
         lasts: Vec<bool>,
     ) {
         let expanded = !link && self.expanded.contains(path);
+        let empty =
+            expanded && matches!(self.children.get(path), Some(Children::Ready(s)) if s.is_empty());
         out.push(Row {
             path: path.to_path_buf(),
             name,
             depth,
-            kind: RowKind::Folder { expanded, link },
+            kind: RowKind::Folder {
+                expanded,
+                link,
+                empty,
+            },
             labeled: false,
             lasts: lasts.clone(),
         });
@@ -271,16 +347,7 @@ impl TreeView {
         if let Some(i) = self.on_place {
             return i;
         }
-        rows.iter()
-            .position(|r| r.path == self.cursor && matches!(r.kind, RowKind::Folder { .. }))
-            .or_else(|| {
-                // the deepest shown ancestor of the cursor
-                chain(&self.cursor).iter().rev().find_map(|a| {
-                    rows.iter()
-                        .position(|r| r.path == *a && matches!(r.kind, RowKind::Folder { .. }))
-                })
-            })
-            .unwrap_or(self.places.len())
+        folder_index(rows, &self.cursor).unwrap_or(self.places.len())
     }
 
     /// The folder under the cursor (a place's folder when on one).
@@ -311,12 +378,17 @@ impl TreeView {
         let at = stops.iter().position(|&i| i == here).unwrap_or(0) as isize;
         let to = (at + delta).clamp(0, stops.len() as isize - 1) as usize;
         if let Some(&i) = stops.get(to) {
-            if i < self.places.len() {
-                self.on_place = Some(i);
-            } else {
-                self.on_place = None;
-                self.cursor = rows[i].path.clone();
-            }
+            self.goto_row(&rows, i);
+        }
+    }
+
+    /// Put the cursor on row `i` (a place or a folder).
+    fn goto_row(&mut self, rows: &[Row], i: usize) {
+        if i < self.places.len() {
+            self.on_place = Some(i);
+        } else {
+            self.on_place = None;
+            self.cursor = rows[i].path.clone();
         }
     }
 
@@ -329,19 +401,387 @@ impl TreeView {
         self.move_by(isize::MAX / 2);
     }
 
-    /// Expand the cursor folder; the listings to read (empty if none).
+    /// Expand the cursor folder; the listing to read (empty if none).
     pub fn expand(&mut self) -> Vec<PathBuf> {
         if self.on_place.is_some() {
             return Vec::new();
         }
         let rows = self.rows();
         let i = self.cursor_index(&rows);
-        if let RowKind::Folder { link: false, .. } = rows[i].kind
-            && self.expanded.insert(rows[i].path.clone())
-        {
+        let RowKind::Folder { link: false, .. } = rows[i].kind else {
+            return Vec::new();
+        };
+        let p = rows[i].path.clone();
+        if let Some(skip) = self.walk_skip.as_mut() {
+            skip.remove(&p);
+        }
+        let fresh = self.expanded.insert(p.clone());
+        if fresh {
             self.changed();
         }
-        self.wanted()
+        // only this folder: scanning every open folder for a missing
+        // listing would cost a pass over the whole tree per key
+        if self.children.contains_key(&p) {
+            return Vec::new();
+        }
+        self.children.insert(p.clone(), Children::Loading);
+        self.changed();
+        vec![p]
+    }
+
+    /// Is `dir` open?
+    pub fn is_expanded(&self, dir: &Path) -> bool {
+        self.expanded.contains(dir)
+    }
+
+    /// The folder `*` / `_` act on: the one under the cursor, unless that is
+    /// a link or a favorite / recent row.
+    pub fn all_target(&self) -> Option<PathBuf> {
+        if self.on_place.is_some() {
+            return None;
+        }
+        let rows = self.rows();
+        let row = rows.get(self.cursor_index(&rows))?;
+        matches!(row.kind, RowKind::Folder { link: false, .. }).then(|| row.path.clone())
+    }
+
+    /// Close the cursor folder and forget everything below it; the cursor
+    /// stays on it. The folder, or None when there is nothing to act on.
+    pub fn collapse_all(&mut self) -> Option<PathBuf> {
+        let dir = self.all_target()?;
+        self.expanded.retain(|p| !p.starts_with(&dir));
+        self.children.retain(|p, _| !p.starts_with(&dir));
+        if let Some(skip) = self.walk_skip.as_mut() {
+            skip.insert(dir.clone());
+        }
+        self.cursor = dir.clone();
+        self.changed();
+        Some(dir)
+    }
+
+    /// An expand-all walk starts: folders the user closes from now on are
+    /// not opened again by it.
+    pub fn walk_begin(&mut self) {
+        self.walk_skip = Some(HashSet::new());
+    }
+
+    /// The walk is over (or cancelled).
+    pub fn walk_end(&mut self) {
+        self.walk_skip = None;
+    }
+
+    /// Open and fill the folders a walk read, except those the user closed
+    /// (or any below them). The number applied. Costs the depth of each
+    /// path: no scan of the tree, and no rows are built.
+    pub fn walk_apply(&mut self, batch: Vec<Listing>) -> usize {
+        let mut applied = 0;
+        for (dir, result) in batch {
+            let closed = self
+                .walk_skip
+                .as_ref()
+                .is_some_and(|skip| dir.ancestors().any(|a| skip.contains(a)));
+            if closed {
+                continue;
+            }
+            self.expanded.insert(dir.clone());
+            self.store(&dir, result);
+            applied += 1;
+        }
+        if applied > 0 {
+            self.changed();
+        }
+        applied
+    }
+
+    // ---- search ----
+
+    /// Start a search at the cursor.
+    pub fn search_open(&mut self) {
+        self.search = Some(Search {
+            query: String::new(),
+            caret: 0,
+            folded: String::new(),
+            origin: match self.on_place {
+                Some(i) => Origin::Place(i),
+                None => Origin::Folder(self.cursor.clone()),
+            },
+            origin_scroll: self.scroll,
+            matches: Vec::new(),
+            found: Vec::new(),
+            current: None,
+            saved_expanded: None,
+        });
+    }
+
+    pub fn search_active(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn search_query(&self) -> &str {
+        self.search.as_ref().map_or("", |s| s.query.as_str())
+    }
+
+    /// The caret, as a char index into the query.
+    pub fn search_caret(&self) -> usize {
+        self.search.as_ref().map_or(0, |s| s.caret)
+    }
+
+    /// Row indexes of the rows `folded` is part of (folders and favorite /
+    /// recent rows, by the name they show).
+    fn matching_rows(rows: &[Row], folded: &str) -> Vec<usize> {
+        if folded.is_empty() {
+            return Vec::new();
+        }
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r.kind, RowKind::Folder { .. } | RowKind::Place))
+            .filter(|(_, r)| name_matches(&r.name, folded))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The row index a search began on.
+    fn origin_index(&self, rows: &[Row], origin: &Origin) -> usize {
+        match origin {
+            Origin::Place(i) => *i,
+            Origin::Folder(p) => folder_index(rows, p).unwrap_or(self.places.len()),
+        }
+    }
+
+    /// Edit the query (a text edit with its caret); the cursor then goes to
+    /// the first match at or after where the search began (wrapping), or
+    /// back there when the query is empty, and stays when nothing matches.
+    /// Whether the text changed.
+    pub fn search_edit(&mut self, edit: impl FnOnce(&mut String, &mut usize)) -> bool {
+        let Some(mut s) = self.search.take() else {
+            return false;
+        };
+        let before = s.query.clone();
+        edit(&mut s.query, &mut s.caret);
+        s.caret = s.caret.min(s.query.chars().count());
+        let changed = s.query != before;
+        if changed && self.scope == Scope::All {
+            // the walk answers; the cursor stays until it has a match
+            s.folded = crate::pattern::fold_text(&s.query);
+            s.found.clear();
+            s.current = None;
+        } else if changed {
+            s.folded = crate::pattern::fold_text(&s.query);
+            let rows = self.rows();
+            s.matches = Self::matching_rows(&rows, &s.folded);
+            let origin = self.origin_index(&rows, &s.origin);
+            let target = if s.folded.is_empty() {
+                Some(origin)
+            } else {
+                first_from(&s.matches, origin)
+            };
+            if let Some(i) = target.filter(|i| *i < rows.len()) {
+                self.goto_row(&rows, i);
+            }
+        }
+        self.search = Some(s);
+        changed
+    }
+
+    /// Go to the next (`1`) or previous (`-1`) match, wrapping.
+    pub fn search_step(&mut self, delta: isize) {
+        if self.scope == Scope::All {
+            let Some(s) = self.search.as_mut().filter(|s| !s.found.is_empty()) else {
+                return;
+            };
+            let n = s.found.len() as isize;
+            let to = match s.current {
+                Some(c) => (c as isize + delta).rem_euclid(n),
+                None if delta > 0 => 0,
+                None => n - 1,
+            } as usize;
+            s.current = Some(to);
+            let path = s.found[to].clone();
+            self.land(path);
+            return;
+        }
+        self.search_refresh_matches();
+        let Some(s) = self.search.as_ref() else {
+            return;
+        };
+        let n = s.matches.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let rows = self.rows();
+        let here = self.cursor_index(&rows);
+        let to = match s.matches.iter().position(|m| *m == here) {
+            Some(p) => (p as isize + delta).rem_euclid(n) as usize,
+            // between matches: the nearest one in that direction
+            None if delta > 0 => s.matches.iter().position(|m| *m > here).unwrap_or(0),
+            None => s
+                .matches
+                .iter()
+                .rposition(|m| *m < here)
+                .unwrap_or(n as usize - 1),
+        };
+        let i = s.matches[to];
+        self.goto_row(&rows, i);
+    }
+
+    /// 1-based position of the cursor among the matches (0 when it is on
+    /// none) and how many there are.
+    pub fn search_status(&self) -> (usize, usize) {
+        let Some(s) = self.search.as_ref() else {
+            return (0, 0);
+        };
+        if self.scope == Scope::All {
+            return (s.current.map_or(0, |c| c + 1), s.found.len());
+        }
+        let rows = self.rows();
+        let here = self.cursor_index(&rows);
+        let pos = s
+            .matches
+            .iter()
+            .position(|m| *m == here)
+            .map_or(0, |p| p + 1);
+        (pos, s.matches.len())
+    }
+
+    fn search_refresh_matches(&mut self) {
+        let rows = self.rows();
+        if let Some(s) = self.search.as_mut() {
+            s.matches = Self::matching_rows(&rows, &s.folded);
+        }
+    }
+
+    /// Rows were added or removed: update the matches. The cursor stays on
+    /// a row that matches; if it is on none it goes to the first match
+    /// after where the search began.
+    pub fn search_refresh(&mut self) {
+        if self.scope == Scope::All {
+            return;
+        }
+        self.search_refresh_matches();
+        let Some(s) = self.search.as_ref() else {
+            return;
+        };
+        let rows = self.rows();
+        let here = self.cursor_index(&rows);
+        if s.matches.is_empty() || s.matches.contains(&here) {
+            return;
+        }
+        let origin = self.origin_index(&rows, &s.origin);
+        if let Some(i) = first_from(&s.matches, origin) {
+            self.goto_row(&rows, i);
+        }
+    }
+
+    /// End the search; the cursor stays where it is.
+    pub fn search_accept(&mut self) {
+        self.search = None;
+    }
+
+    /// End the search; the cursor and the scroll go back to where they
+    /// were when it began.
+    pub fn search_cancel(&mut self) {
+        let Some(s) = self.search.take() else {
+            return;
+        };
+        match s.origin {
+            Origin::Place(i) => self.on_place = Some(i),
+            Origin::Folder(p) => {
+                self.on_place = None;
+                self.cursor = p;
+            }
+        }
+        self.scroll = s.origin_scroll;
+        if let Some(before) = s.saved_expanded {
+            self.expanded = before;
+            let open = &self.expanded;
+            self.children.retain(|p, _| open.contains(p));
+            self.reads.clear();
+            self.changed();
+        }
+    }
+
+    // ---- whole-disk scope ----
+
+    /// The scope of the search (it lasts as long as this view).
+    pub fn search_scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// Switch between the opened folders and every folder on disk. Going
+    /// back to the opened folders searches the rows again from where the
+    /// search began.
+    pub fn search_toggle_scope(&mut self) {
+        self.scope = match self.scope {
+            Scope::Opened => Scope::All,
+            Scope::All => Scope::Opened,
+        };
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        s.found.clear();
+        s.current = None;
+        let (folded, origin) = (s.folded.clone(), s.origin.clone());
+        if self.scope == Scope::Opened {
+            let rows = self.rows();
+            let matches = Self::matching_rows(&rows, &folded);
+            let origin = self.origin_index(&rows, &origin);
+            if let Some(i) = first_from(&matches, origin) {
+                self.goto_row(&rows, i);
+            }
+            if let Some(s) = self.search.as_mut() {
+                s.matches = matches;
+            }
+        }
+    }
+
+    /// The query as compared (for a whole-disk search), None when empty.
+    pub fn search_folded(&self) -> Option<&str> {
+        self.search
+            .as_ref()
+            .map(|s| s.folded.as_str())
+            .filter(|f| !f.is_empty())
+    }
+
+    /// Matches a whole-disk search found, in the order found. The first one
+    /// takes the cursor if there is no current match; later ones never do.
+    pub fn search_found_push(&mut self, hits: Vec<PathBuf>) {
+        if self.scope != Scope::All {
+            return;
+        }
+        let Some(s) = self.search.as_mut() else {
+            return;
+        };
+        s.found.extend(hits);
+        if s.current.is_none() && !s.found.is_empty() {
+            s.current = Some(0);
+            let path = s.found[0].clone();
+            self.land(path);
+        }
+    }
+
+    /// Put the cursor on `path`, opening the folders above it so that it
+    /// shows once they are read (what has to be read is in `take_reads`).
+    fn land(&mut self, path: PathBuf) {
+        if let Some(s) = self.search.as_mut()
+            && s.saved_expanded.is_none()
+        {
+            s.saved_expanded = Some(self.expanded.clone());
+        }
+        for dir in path.ancestors().skip(1) {
+            self.expanded.insert(dir.to_path_buf());
+            if !self.children.contains_key(dir) {
+                self.children.insert(dir.to_path_buf(), Children::Loading);
+                self.reads.push(dir.to_path_buf());
+            }
+        }
+        self.on_place = None;
+        self.cursor = path;
+        self.changed();
+    }
+
+    /// Reads the tree must start (the folders a match needed opened).
+    pub fn take_reads(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.reads)
     }
 
     /// Collapse the cursor folder, or when it is collapsed (or a link) go
@@ -357,10 +797,14 @@ impl TreeView {
             RowKind::Folder {
                 expanded: true,
                 link: false,
+                ..
             } if p != self.root || self.expanded.contains(&p) => {
                 // the cursor may sit below, on a row not shown yet: it
                 // lands on the folder it showed on
                 self.cursor = p.clone();
+                if let Some(skip) = self.walk_skip.as_mut() {
+                    skip.insert(p.clone());
+                }
                 self.expanded.remove(&p);
                 // a later expand reads it afresh
                 self.children.remove(&p);
@@ -373,6 +817,15 @@ impl TreeView {
             }
         }
     }
+}
+
+/// The first of the sorted `matches` at or after `from`, else the first.
+fn first_from(matches: &[usize], from: usize) -> Option<usize> {
+    matches
+        .iter()
+        .find(|m| **m >= from)
+        .or_else(|| matches.first())
+        .copied()
 }
 
 fn sort_key(s: &Sub) -> (String, String) {
@@ -416,6 +869,261 @@ pub fn read_subdirs(dir: &Path, hidden: bool) -> Result<Vec<Sub>, String> {
     Ok(out)
 }
 
+/// Most folders an expand-all reads.
+pub const WALK_CAP: usize = 10_000;
+
+/// Listings sent together by a walk (and what a level may leave unsent).
+pub const WALK_BATCH: usize = 16;
+
+/// Reads one tree folder (blocking), as the app's `tree_reader`.
+pub type DirReader<'a> = &'a dyn Fn(&Path, bool) -> Result<Vec<Sub>, String>;
+
+/// What a walk needs from the world; tests replace the lookups.
+pub struct WalkEnv<'a> {
+    pub hidden: bool,
+    pub reader: DirReader<'a>,
+    /// The device a folder is on (None where unknown: nothing is skipped).
+    pub device: &'a dyn Fn(&Path) -> Option<u64>,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub cap: usize,
+    /// The folder the tree started on: its device and its ancestors' are
+    /// the ones a walk may enter (on macOS `/` and `/Users` differ).
+    pub home: &'a Path,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalkSummary {
+    /// Folders read (and sent).
+    pub folders: usize,
+    /// Stopped at the cap with folders left unread.
+    pub capped: bool,
+    pub cancelled: bool,
+}
+
+/// The devices a walk may enter: those of `root` and of `home` and its
+/// ancestors (on macOS `/` and `/Users` are different volumes, so the
+/// start folder's own device alone would leave out the rest). Empty where
+/// devices are unknown: nothing is skipped.
+fn allowed_devices(root: &Path, home: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for p in std::iter::once(root).chain(home.ancestors()) {
+        if let Some(d) = device(p)
+            && !out.contains(&d)
+        {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn may_enter(allowed: &[u64], device: &dyn Fn(&Path) -> Option<u64>, dir: &Path) -> bool {
+    allowed.is_empty() || device(dir).is_some_and(|d| allowed.contains(&d))
+}
+
+/// Read `root` and everything below it, level by level, sending the
+/// listings in batches to `send` (which says false when nobody listens any
+/// more). Links and folders on another device than `root` are listed but
+/// not entered; an unreadable folder is sent as its error and the walk goes
+/// on. Blocking: run it on a worker.
+pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bool) -> WalkSummary {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut sum = WalkSummary::default();
+    let allowed = allowed_devices(root, env.home, env.device);
+    let mut level = vec![root.to_path_buf()];
+    let mut batch: Vec<Listing> = Vec::new();
+    // Send what is gathered; false when the walk must end.
+    let flush = |batch: &mut Vec<Listing>,
+                 send: &mut dyn FnMut(Vec<Listing>) -> bool,
+                 sum: &mut WalkSummary| {
+        if batch.is_empty() {
+            return true;
+        }
+        if env.cancel.load(Relaxed) || !send(std::mem::take(batch)) {
+            sum.cancelled = true;
+            return false;
+        }
+        true
+    };
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for dir in level {
+            if sum.folders >= env.cap {
+                sum.capped = true;
+                flush(&mut batch, send, &mut sum);
+                return sum;
+            }
+            if env.cancel.load(Relaxed) {
+                sum.cancelled = true;
+                return sum;
+            }
+            let result = (env.reader)(&dir, env.hidden);
+            if env.cancel.load(Relaxed) {
+                sum.cancelled = true;
+                return sum;
+            }
+            if let Ok(subs) = &result {
+                next.extend(
+                    subs.iter()
+                        .filter(|s| !s.link)
+                        .filter(|s| may_enter(&allowed, env.device, &s.path))
+                        .map(|s| s.path.clone()),
+                );
+            }
+            sum.folders += 1;
+            batch.push((dir, result));
+            if batch.len() >= WALK_BATCH && !flush(&mut batch, send, &mut sum) {
+                return sum;
+            }
+        }
+        // a level's listings go out before the next one is read
+        if !flush(&mut batch, send, &mut sum) {
+            return sum;
+        }
+        level = next;
+    }
+    sum
+}
+
+/// Which folders the search looks in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// The folders already read and shown.
+    #[default]
+    Opened,
+    /// Every folder on disk (found by a walk), opened or not.
+    All,
+}
+
+/// Most matches a whole-disk search keeps.
+pub const FIND_CAP: usize = 1_000;
+
+/// What a whole-disk search needs from the world.
+pub struct FindEnv<'a> {
+    pub hidden: bool,
+    pub reader: DirReader<'a>,
+    pub device: &'a dyn Fn(&Path) -> Option<u64>,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    /// The query as compared ([`crate::pattern::fold_text`]); never empty.
+    pub folded: &'a str,
+    /// The folder the tree started on: searched first, then its ancestors.
+    pub home: &'a Path,
+    pub cap: usize,
+}
+
+/// Matches found since the last batch, and the totals so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindBatch {
+    pub hits: Vec<PathBuf>,
+    pub scanned: usize,
+    pub errors: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindSummary {
+    pub scanned: usize,
+    pub errors: usize,
+    pub found: usize,
+    pub capped: bool,
+    pub cancelled: bool,
+}
+
+/// Do the names of folders match the query? The one comparison both
+/// searches use: composed (NFC) and lowercase, a part of the name.
+pub fn name_matches(name: &str, folded: &str) -> bool {
+    !folded.is_empty() && crate::pattern::fold_text(name).contains(folded)
+}
+
+/// Search the disk for folders whose names match: the subtree of `home`
+/// first, then each ancestor's (minus what was walked), up to the root.
+/// Only matches are sent, in batches. Blocking: run it on a worker.
+pub fn find(env: &FindEnv, send: &mut dyn FnMut(FindBatch) -> bool) -> FindSummary {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut sum = FindSummary::default();
+    if env.folded.is_empty() {
+        return sum;
+    }
+    let mut batch = FindBatch::default();
+    // Send the hits gathered (and the totals); false ends the search.
+    let flush =
+        |batch: &mut FindBatch, sum: &mut FindSummary, send: &mut dyn FnMut(FindBatch) -> bool| {
+            batch.scanned = sum.scanned;
+            batch.errors = sum.errors;
+            if env.cancel.load(Relaxed) || !send(std::mem::take(batch)) {
+                sum.cancelled = true;
+                return false;
+            }
+            true
+        };
+    // the allowed devices: the home folder's and its ancestors'
+    let allowed = allowed_devices(env.home, env.home, env.device);
+    let mut prev: Option<PathBuf> = None;
+    for root in env.home.ancestors() {
+        // each folder on the way up is a candidate by its own name
+        let own = root
+            .file_name()
+            .map_or_else(|| root.to_string_lossy(), |n| n.to_string_lossy());
+        let hit = |path: &Path, batch: &mut FindBatch, sum: &mut FindSummary| {
+            batch.hits.push(path.to_path_buf());
+            sum.found += 1;
+            sum.found >= env.cap
+        };
+        if name_matches(&own, env.folded) && hit(root, &mut batch, &mut sum) {
+            sum.capped = true;
+            flush(&mut batch, &mut sum, send);
+            return sum;
+        }
+        let mut stack: Vec<std::vec::IntoIter<Sub>> = Vec::new();
+        let mut next_dir: Option<PathBuf> = Some(root.to_path_buf());
+        loop {
+            if let Some(dir) = next_dir.take() {
+                // hits go out before a read that may block
+                if (!batch.hits.is_empty() || (sum.scanned > 0 && sum.scanned % FIND_PROGRESS == 0))
+                    && !flush(&mut batch, &mut sum, send)
+                {
+                    return sum;
+                }
+                if env.cancel.load(Relaxed) {
+                    sum.cancelled = true;
+                    return sum;
+                }
+                sum.scanned += 1;
+                match (env.reader)(&dir, env.hidden) {
+                    Ok(subs) => stack.push(subs.into_iter()),
+                    Err(_) => sum.errors += 1,
+                }
+            }
+            let Some(top) = stack.last_mut() else {
+                break;
+            };
+            let Some(sub) = top.next() else {
+                stack.pop();
+                continue;
+            };
+            // the folder walked before (and matched as an ancestor) is done
+            if prev.as_deref() == Some(sub.path.as_path()) {
+                continue;
+            }
+            if name_matches(&sub.name, env.folded) && hit(&sub.path, &mut batch, &mut sum) {
+                sum.capped = true;
+                flush(&mut batch, &mut sum, send);
+                return sum;
+            }
+            if !sub.link && may_enter(&allowed, env.device, &sub.path) {
+                next_dir = Some(sub.path);
+            }
+        }
+        prev = Some(root.to_path_buf());
+    }
+    flush(&mut batch, &mut sum, send);
+    sum
+}
+
+/// A whole-disk search reports its progress at least every this many folders.
+const FIND_PROGRESS: usize = 32;
+
+/// Columns of a row's mark and the space after it.
+pub const MARK_W: usize = 4;
+
 /// `│ `, `├─`, `└─` prefix of a row.
 pub fn prefix(row: &Row) -> String {
     let mut s = String::new();
@@ -432,15 +1140,30 @@ pub fn prefix(row: &Row) -> String {
     s
 }
 
-/// The text of a row: branch lines, `+`/`-` (closed / open) or `→` (link),
-/// then the name.
-pub fn row_text(row: &Row) -> String {
+/// A folder's mark, [`MARK_W`] columns: `[+] ` closed, `[-] ` open, blank
+/// for an open folder with nothing in it, ` →  ` for a link; with `icons`
+/// the Nerd Font plus-square / minus-square (U+F0FE / U+F146) instead of the
+/// brackets.
+fn folder_mark(expanded: bool, link: bool, empty: bool, icons: bool) -> &'static str {
+    match (link, expanded, empty, icons) {
+        (true, ..) => " →  ",
+        (_, true, true, _) => "    ",
+        (_, true, false, false) => "[-] ",
+        (_, false, _, false) => "[+] ",
+        (_, true, false, true) => " \u{f146}  ",
+        (_, false, _, true) => " \u{f0fe}  ",
+    }
+}
+
+/// The text of a row: branch lines, the mark (see [`folder_mark`]), then
+/// the name.
+pub fn row_text(row: &Row, icons: bool) -> String {
     let mark = match &row.kind {
-        RowKind::Folder { link: true, .. } => "→",
-        RowKind::Folder { expanded: true, .. } => "-",
         RowKind::Folder {
-            expanded: false, ..
-        } => "+",
+            expanded,
+            link,
+            empty,
+        } => folder_mark(*expanded, *link, *empty, icons),
         RowKind::Loading => {
             return format!("{}{}", prefix(row), crate::i18n::t("읽는 중…", "Loading…"));
         }
@@ -467,13 +1190,157 @@ fn place_text(row: &Row, w: usize) -> String {
     }
 }
 
+/// What the bottom border says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintMode {
+    Idle,
+    /// An expand-all is running, `n` folders so far.
+    Walking(usize),
+    /// The search line is open.
+    Search(Scope),
+}
+
+/// The first key bound to `action` in the tree, as text.
+fn key_text(km: &crate::keymap::Keymap, action: crate::keymap::Action) -> Option<String> {
+    km.keys_for(crate::keymap::Context::Tree, action)
+        .first()
+        .map(ToString::to_string)
+}
+
+/// The hint in the tree's bottom border, with the keys as configured.
+pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
+    use crate::keymap::Action;
+    if let HintMode::Search(scope) = mode {
+        return match scope {
+            Scope::Opened => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 전체 폴더 검색 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab search all · Enter keep · Esc cancel",
+            ),
+            Scope::All => crate::i18n::t(
+                "↑↓ 이전·다음 · Tab 열린 폴더만 · Enter 확정 · Esc 취소",
+                "↑↓ prev·next · Tab opened only · Enter keep · Esc cancel",
+            ),
+        }
+        .to_string();
+    }
+    if let HintMode::Walking(n) = mode {
+        return crate::tr!(
+            "펼치는 중… {n}개 · Esc 중단",
+            "Expanding… {n} folders · Esc stop"
+        );
+    }
+    let mut parts = vec![crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string()];
+    let pair = (
+        key_text(km, Action::ExpandAll),
+        key_text(km, Action::CollapseAll),
+    );
+    match pair {
+        (Some(e), Some(c)) => parts.push(crate::tr!(
+            "{e} {c} 전체 펼침·접음",
+            "{e} {c} all open·close"
+        )),
+        (Some(e), None) => parts.push(crate::tr!("{e} 전체 펼침", "{e} open all")),
+        (None, Some(c)) => parts.push(crate::tr!("{c} 전체 접음", "{c} close all")),
+        (None, None) => {}
+    }
+    if let Some(k) = key_text(km, Action::Search) {
+        parts.push(crate::tr!("{k} 검색", "{k} search"));
+    }
+    parts.push(crate::i18n::t("Enter 이동", "Enter go").to_string());
+    parts.push(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
+    parts.join(" · ")
+}
+
+/// The note under the search when nothing matches in the opened folders:
+/// the scope key, and the key that opens them all, if there is one.
+pub fn no_match_note(km: &crate::keymap::Keymap) -> String {
+    match key_text(km, crate::keymap::Action::ExpandAll) {
+        Some(k) => crate::tr!(
+            "일치하는 폴더 없음. 열려 있는 폴더만 검색합니다: Tab으로 전체 폴더 검색 (`{k}`로 모두 펼침)",
+            "No match. Only opened folders are searched: Tab searches all folders (`{k}` opens them all)"
+        ),
+        None => crate::i18n::t(
+            "일치하는 폴더 없음. 열려 있는 폴더만 검색합니다: Tab으로 전체 폴더 검색",
+            "No match. Only opened folders are searched: Tab searches all folders",
+        )
+        .to_string(),
+    }
+}
+
+/// How a whole-disk search is doing, for the search line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindProgress {
+    /// Waiting out the typing pause, or walking.
+    pub searching: bool,
+    pub scanned: usize,
+    /// Folders that could not be read.
+    pub skipped: usize,
+}
+
+/// The right side of the search line: the scope, `3/12` (a `+` while the
+/// walk still looks), and the walk's state.
+pub fn search_count(
+    scope: Scope,
+    query_empty: bool,
+    pos: usize,
+    total: usize,
+    find: FindProgress,
+) -> String {
+    let tag = match scope {
+        Scope::Opened => crate::i18n::t("[열린 폴더]", "[opened]"),
+        Scope::All => crate::i18n::t("[전체]", "[all]"),
+    };
+    if query_empty {
+        return tag.to_string();
+    }
+    let mut out = format!("{tag} ");
+    out.push_str(&if total == 0 {
+        "0".to_string()
+    } else {
+        format!("{pos}/{total}")
+    });
+    if scope == Scope::All {
+        let n = find.scanned;
+        if find.searching {
+            out.push('+');
+            out.push_str(&crate::tr!(" · 찾는 중 {n}", " · searching {n}"));
+        } else {
+            out.push_str(&crate::tr!(" · 완료 {n}", " · done {n}"));
+        }
+        let k = find.skipped;
+        if k > 0 {
+            out.push_str(&crate::tr!(" · 읽지 못함 {k}", " · skipped {k}"));
+        }
+    }
+    out
+}
+
+/// The search line: `/query`, and on its right the match count.
+#[derive(Debug, Clone, Default)]
+pub struct SearchLine {
+    pub query: String,
+    /// The caret, as a char index.
+    pub caret: usize,
+    pub count: String,
+}
+
+/// Lines under the tree: a message, and the search line below it.
+#[derive(Debug, Clone, Default)]
+pub struct Footer {
+    pub note: Option<String>,
+    pub search: Option<SearchLine>,
+}
+
 /// Full-screen tree with `hint` in the bottom border.
 pub fn render(
     frame: &mut ratatui::Frame,
     tree: &mut TreeView,
     theme: &crate::theme::Theme,
     hint: &str,
+    icons: bool,
+    footer: &Footer,
 ) {
+    use ratatui::layout::Rect;
     use ratatui::style::Style;
     use ratatui::text::Line;
     use ratatui::widgets::{Block, Borders, Paragraph};
@@ -486,8 +1353,49 @@ pub fn render(
         .title(format!(" {title} "))
         .title_bottom(format!(" {hint} "))
         .style(base);
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
+    // the search line takes the last line and its message the one above,
+    // when there is room beside the tree
+    let room = |inner: &ratatui::layout::Rect| inner.height > 1;
+    if let Some(sl) = footer.search.as_ref().filter(|_| room(&inner)) {
+        let line = ratatui::layout::Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        inner.height -= 1;
+        let count = format!(" {}", sl.count);
+        let count_w = if sl.count.is_empty() {
+            0
+        } else {
+            unicode_width::UnicodeWidthStr::width(count.as_str()).min(line.width as usize / 2)
+        } as u16;
+        let label = Rect::new(line.x, line.y, line.width.min(1), 1);
+        let input_w = line.width.saturating_sub(1 + count_w);
+        let input = Rect::new(line.x + label.width, line.y, input_w, 1);
+        frame.render_widget(Paragraph::new("/").style(base.fg(theme.title)), label);
+        frame.render_widget(
+            Paragraph::new(crate::dialog::input_line(
+                &sl.query,
+                sl.caret,
+                input_w as usize,
+                base,
+            ))
+            .style(base),
+            input,
+        );
+        if count_w > 0 {
+            let at = Rect::new(line.x + line.width - count_w, line.y, count_w, 1);
+            let text = crate::ui::fit_width(&count, count_w as usize);
+            frame.render_widget(Paragraph::new(text).style(base.fg(theme.hidden)), at);
+        }
+    }
+    if let Some(note) = footer.note.as_deref().filter(|_| room(&inner)) {
+        let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        inner.height -= 1;
+        let text = crate::ui::fit_width(note, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::styled(text, base.fg(theme.title))).style(base),
+            line,
+        );
+    }
     let rows = tree.rows();
     let h = inner.height as usize;
     let cur = tree.cursor_index(&rows);
@@ -517,7 +1425,7 @@ pub fn render(
             // a place keeps the end of its path, which tells them apart
             let text = match r.kind {
                 RowKind::Place => format!("  {}", place_text(r, w.saturating_sub(2))),
-                _ => row_text(r),
+                _ => row_text(r, icons),
             };
             Line::styled(crate::ui::fit_width(&text, w), style)
         })
@@ -653,19 +1561,70 @@ mod tests {
         let mut t = tree();
         t.move_by(1);
         t.expand(); // src: loading
-        let text: Vec<String> = t.rows().iter().map(row_text).collect();
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
         assert_eq!(
             text,
             [
-                "-/",
-                "├─-home",
-                "│ ├─-me",
-                "│ │ └─-src",
+                "[-] /",
+                "├─[-] home",
+                "│ ├─[-] me",
+                "│ │ └─[-] src",
                 "│ │   └─읽는 중…",
-                "│ └─+공유 폴더",
-                "└─+usr",
+                "│ └─[+] 공유 폴더",
+                "└─[+] usr",
             ]
         );
+    }
+
+    fn folder(expanded: bool, link: bool, empty: bool) -> Row {
+        Row {
+            path: PathBuf::from("/x"),
+            name: "x".into(),
+            depth: 1,
+            kind: RowKind::Folder {
+                expanded,
+                link,
+                empty,
+            },
+            labeled: false,
+            lasts: vec![true],
+        }
+    }
+
+    #[test]
+    fn marks_are_ascii_boxes_or_nerd_squares_of_one_width() {
+        use unicode_width::UnicodeWidthStr;
+        let cases = [
+            (folder(false, false, false), "[+] ", " \u{f0fe}  "),
+            (folder(true, false, false), "[-] ", " \u{f146}  "),
+            (folder(true, false, true), "    ", "    "),
+            (folder(false, true, false), " →  ", " →  "),
+        ];
+        for (row, ascii, nerd) in cases {
+            assert_eq!(row_text(&row, false), format!("└─{ascii}x"), "{row:?}");
+            assert_eq!(row_text(&row, true), format!("└─{nerd}x"), "{row:?}");
+            assert_eq!(UnicodeWidthStr::width(ascii), MARK_W);
+            assert_eq!(UnicodeWidthStr::width(nerd), MARK_W);
+        }
+    }
+
+    #[test]
+    fn an_open_folder_listed_empty_has_a_blank_mark_but_a_closed_one_does_not() {
+        let mut t = tree();
+        t.move_by(1); // src
+        let w = t.expand();
+        // still loading: open
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert!(text.iter().any(|l| l.ends_with("[-] src")), "{text:?}");
+        t.loaded(&w[0], Ok(vec![]));
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert!(text.iter().any(|l| l.ends_with("└─    src")), "{text:?}");
+        // an unreadable one keeps its minus (the error row is under it)
+        let w = t.expand();
+        assert!(w.is_empty());
+        t.loaded(&PathBuf::from("/home/me/src"), Err("denied".into()));
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert!(text.iter().any(|l| l.ends_with("[-] src")), "{text:?}");
     }
 
     #[test]
@@ -715,10 +1674,1230 @@ mod tests {
         );
     }
 
+    /// `/` with `home` (me, 공유 폴더) and `usr`, all open and read, plus
+    /// `/homework` open beside `/home`; the cursor on `/home`.
+    fn deep() -> TreeView {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.wanted();
+        t.loaded(
+            Path::new("/"),
+            sorted(vec![
+                sub("/", "home"),
+                sub("/", "homework"),
+                sub("/", "usr"),
+            ]),
+        );
+        t.loaded(
+            Path::new("/home"),
+            sorted(vec![sub("/home", "me"), sub("/home", "공유 폴더")]),
+        );
+        t.loaded(Path::new("/home/me"), sorted(vec![sub("/home/me", "src")]));
+        for dir in ["/home/me/src", "/homework", "/usr"] {
+            t.cursor = PathBuf::from(dir);
+            let w = t.expand();
+            assert_eq!(w, [PathBuf::from(dir)]);
+        }
+        t.loaded(
+            Path::new("/home/me/src"),
+            sorted(vec![sub("/home/me/src", "deep")]),
+        );
+        t.loaded(Path::new("/homework"), sorted(vec![sub("/homework", "a")]));
+        t.loaded(Path::new("/usr"), sorted(vec![sub("/usr", "lib")]));
+        t.cursor = PathBuf::from("/home");
+        t
+    }
+
+    #[test]
+    fn all_acts_on_a_real_folder_only() {
+        let mut t = deep();
+        assert_eq!(t.all_target(), Some(PathBuf::from("/home")));
+        // a link
+        let mut l = sub("/usr", "loop");
+        l.link = true;
+        t.loaded(Path::new("/usr"), Ok(vec![l]));
+        t.cursor = PathBuf::from("/usr/loop");
+        assert_eq!(t.all_target(), None);
+        assert_eq!(t.collapse_all(), None);
+        // a favorite
+        t.set_places(&[(PathBuf::from("/home"), None)], &[]);
+        t.move_by(-100);
+        assert_eq!(t.shown(), Path::new("/home"));
+        assert_eq!(t.all_target(), None, "a place row");
+        assert_eq!(t.collapse_all(), None);
+    }
+
+    #[test]
+    fn collapse_all_forgets_the_subtree_and_a_new_expand_shows_one_level() {
+        let mut t = deep();
+        assert_eq!(t.collapse_all(), Some(PathBuf::from("/home")));
+        for gone in ["/home", "/home/me", "/home/me/src"] {
+            assert!(!t.is_expanded(Path::new(gone)), "{gone}");
+        }
+        assert!(t.is_expanded(Path::new("/usr")), "elsewhere stays open");
+        assert!(
+            t.is_expanded(Path::new("/homework")),
+            "a name that only starts the same is not below"
+        );
+        assert_eq!(t.cursor(), Path::new("/home"));
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert!(text.iter().any(|l| l.ends_with("[+] home")), "{text:?}");
+        assert!(!text.iter().any(|l| l.ends_with(" me")), "{text:?}");
+        assert_eq!(t.expand(), [PathBuf::from("/home")]);
+        t.loaded(
+            Path::new("/home"),
+            sorted(vec![sub("/home", "me"), sub("/home", "공유 폴더")]),
+        );
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert!(
+            text.iter().any(|l| l.ends_with("[+] me")),
+            "one level: {text:?}"
+        );
+        assert!(!text.iter().any(|l| l.ends_with("src")), "{text:?}");
+        // the cursor that sat deep below goes to the folder
+        let mut t = deep();
+        t.cursor = PathBuf::from("/home/me/src/deep/unlisted");
+        assert_eq!(t.all_target(), Some(PathBuf::from("/home/me/src/deep")));
+        t.collapse_all();
+        assert_eq!(t.cursor(), Path::new("/home/me/src/deep"));
+        assert!(t.is_expanded(Path::new("/home/me/src")), "above it stays");
+    }
+
+    #[test]
+    fn a_walk_opens_what_it_read_and_leaves_the_rest_closed() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), sorted(vec![sub("/", "a"), sub("/", "b")]));
+        t.walk_begin();
+        let n = t.walk_apply(vec![
+            (PathBuf::from("/a"), sorted(vec![sub("/a", "x")])),
+            (PathBuf::from("/a/x"), Ok(vec![])),
+        ]);
+        assert_eq!(n, 2);
+        t.walk_end();
+        let text: Vec<String> = t.rows().iter().map(|r| row_text(r, false)).collect();
+        assert_eq!(
+            text,
+            ["[-] /", "├─[-] a", "│ └─    x", "└─[+] b"],
+            "x is open and empty, b was never read"
+        );
+        // a folder that could not be read shows the error and is not "Loading"
+        t.walk_apply(vec![(PathBuf::from("/b"), Err("denied".into()))]);
+        let kinds: Vec<RowKind> = t.rows().iter().map(|r| r.kind.clone()).collect();
+        assert!(
+            kinds.contains(&RowKind::Error("denied".into())),
+            "{kinds:?}"
+        );
+        assert!(!kinds.contains(&RowKind::Loading));
+    }
+
+    #[test]
+    fn a_folder_the_user_closed_during_a_walk_stays_closed() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), sorted(vec![sub("/", "a"), sub("/", "b")]));
+        t.walk_begin();
+        t.walk_apply(vec![(PathBuf::from("/a"), sorted(vec![sub("/a", "x")]))]);
+        t.cursor = PathBuf::from("/a");
+        t.collapse(); // the user closes a
+        let n = t.walk_apply(vec![
+            (PathBuf::from("/a/x"), Ok(vec![])),
+            (PathBuf::from("/a"), sorted(vec![sub("/a", "x")])),
+            (PathBuf::from("/b"), Ok(vec![])),
+        ]);
+        assert_eq!(n, 1, "only b");
+        assert!(!t.is_expanded(Path::new("/a")));
+        assert!(!t.is_expanded(Path::new("/a/x")));
+        assert!(t.is_expanded(Path::new("/b")));
+        // opening it again by hand works, and the walk may fill it then
+        assert_eq!(t.expand(), [PathBuf::from("/a")]);
+        assert_eq!(t.walk_apply(vec![(PathBuf::from("/a"), Ok(vec![]))]), 1);
+        // a collapse-all counts as well
+        t.cursor = PathBuf::from("/b");
+        t.collapse_all();
+        assert_eq!(t.walk_apply(vec![(PathBuf::from("/b"), Ok(vec![]))]), 0);
+        // after the walk the memory is gone
+        t.walk_end();
+        assert_eq!(t.walk_apply(vec![(PathBuf::from("/b"), Ok(vec![]))]), 1);
+    }
+
+    #[test]
+    fn applying_walk_batches_builds_no_rows_until_they_are_wanted() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        let top: Vec<Sub> = (0..200).map(|i| sub("/", &format!("d{i:03}"))).collect();
+        t.loaded(Path::new("/"), Ok(top));
+        let _ = t.rows();
+        let built = t.row_builds();
+        t.walk_begin();
+        for chunk in 0..20 {
+            let batch: Vec<Listing> = (0..10)
+                .map(|i| {
+                    let d = format!("/d{:03}", chunk * 10 + i);
+                    (PathBuf::from(d.clone()), Ok(vec![sub(&d, "child")]))
+                })
+                .collect();
+            assert_eq!(t.walk_apply(batch), 10);
+        }
+        assert_eq!(t.row_builds(), built, "applying reads and builds nothing");
+        assert_eq!(t.rows().len(), 1 + 200 + 200);
+        assert_eq!(t.row_builds(), built + 1, "one build for the whole lot");
+    }
+
+    #[test]
+    fn expand_asks_for_the_cursor_folder_only() {
+        // /, /home and /home/me are open but nothing was read yet; only /
+        // is shown, so it is what the cursor is on
+        let mut t = TreeView::new(Path::new("/home/me"));
+        assert_eq!(t.expand(), [PathBuf::from("/")]);
+        assert!(t.expand().is_empty(), "already being read");
+    }
+
+    #[test]
+    fn the_cursor_row_falls_back_to_the_deepest_shown_ancestor_in_one_pass() {
+        let mut t = deep();
+        t.cursor = PathBuf::from("/home/me/src/deep/never/shown");
+        let rows = t.rows();
+        assert_eq!(
+            rows[t.cursor_index(&rows)].path,
+            Path::new("/home/me/src/deep")
+        );
+        t.cursor = PathBuf::from("/homeless/x");
+        let rows = t.rows();
+        assert_eq!(rows[t.cursor_index(&rows)].path, Path::new("/"));
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A fake disk: folder -> subfolders (`name` or `name>` for a link).
+    fn disk(spec: &[(&str, &[&str])]) -> HashMap<PathBuf, Vec<Sub>> {
+        spec.iter()
+            .map(|(dir, subs)| {
+                let list = subs
+                    .iter()
+                    .map(|n| {
+                        let link = n.ends_with('>');
+                        let name = n.trim_end_matches('>');
+                        Sub {
+                            name: name.into(),
+                            path: Path::new(dir).join(name),
+                            link,
+                        }
+                    })
+                    .collect();
+                (PathBuf::from(dir), list)
+            })
+            .collect()
+    }
+
+    fn run_walk(
+        disk: &HashMap<PathBuf, Vec<Sub>>,
+        cap: usize,
+        device: &dyn Fn(&Path) -> Option<u64>,
+    ) -> (Vec<Vec<Listing>>, WalkSummary) {
+        let cancel = AtomicBool::new(false);
+        let reader = |p: &Path, _h: bool| {
+            disk.get(p)
+                .cloned()
+                .ok_or_else(|| format!("no such folder {}", p.display()))
+        };
+        let env = WalkEnv {
+            hidden: false,
+            reader: &reader,
+            device,
+            cancel: &cancel,
+            cap,
+            home: Path::new("/r"),
+        };
+        let mut batches = Vec::new();
+        let sum = walk(Path::new("/r"), &env, &mut |b| {
+            batches.push(b);
+            true
+        });
+        (batches, sum)
+    }
+
+    fn dirs(batches: &[Vec<Listing>]) -> Vec<String> {
+        batches
+            .iter()
+            .flatten()
+            .map(|(d, _)| d.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    #[test]
+    fn a_walk_reads_every_folder_level_by_level() {
+        let d = disk(&[
+            ("/r", &["a", "b"]),
+            ("/r/a", &["x"]),
+            ("/r/b", &[]),
+            ("/r/a/x", &["y"]),
+            ("/r/a/x/y", &[]),
+        ]);
+        let (batches, sum) = run_walk(&d, 100, &|_| Some(1));
+        assert_eq!(dirs(&batches), ["/r", "/r/a", "/r/b", "/r/a/x", "/r/a/x/y"]);
+        assert_eq!(
+            sum,
+            WalkSummary {
+                folders: 5,
+                capped: false,
+                cancelled: false
+            }
+        );
+        assert!(batches.iter().flatten().all(|(_, r)| r.is_ok()));
+    }
+
+    #[test]
+    fn a_walk_does_not_follow_links_or_cross_devices() {
+        let d = disk(&[
+            ("/r", &["a", "loop>", "mnt"]),
+            ("/r/a", &[]),
+            ("/r/loop", &["never"]),
+            ("/r/mnt", &["never"]),
+        ]);
+        let dev = |p: &Path| Some(if p.starts_with("/r/mnt") { 2 } else { 1 });
+        let (batches, sum) = run_walk(&d, 100, &dev);
+        assert_eq!(dirs(&batches), ["/r", "/r/a"]);
+        assert_eq!(sum.folders, 2);
+        // the other device's folder is still a row of /r's listing
+        let names: Vec<&str> = match &batches[0][0].1 {
+            Ok(v) => v.iter().map(|s| s.name.as_str()).collect(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(names, ["a", "loop", "mnt"]);
+        // where devices are unknown nothing is skipped
+        let (batches, _) = run_walk(&d, 100, &|_| None);
+        assert_eq!(dirs(&batches), ["/r", "/r/a", "/r/mnt", "/r/mnt/never"]);
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_sent_as_its_error_and_the_walk_goes_on() {
+        let d = disk(&[("/r", &["gone", "ok"]), ("/r/ok", &["z"]), ("/r/ok/z", &[])]);
+        let (batches, sum) = run_walk(&d, 100, &|_| Some(1));
+        assert_eq!(dirs(&batches), ["/r", "/r/gone", "/r/ok", "/r/ok/z"]);
+        let flat: Vec<&Listing> = batches.iter().flatten().collect();
+        assert!(flat[1].1.as_ref().is_err_and(|e| e.contains("no such")));
+        assert_eq!(sum.folders, 4);
+    }
+
+    #[test]
+    fn a_walk_stops_at_the_cap_and_says_so() {
+        let d = disk(&[
+            ("/r", &["a", "b", "c"]),
+            ("/r/a", &[]),
+            ("/r/b", &[]),
+            ("/r/c", &[]),
+        ]);
+        let (batches, sum) = run_walk(&d, 3, &|_| Some(1));
+        assert_eq!(dirs(&batches), ["/r", "/r/a", "/r/b"]);
+        assert!(sum.capped && !sum.cancelled);
+        assert_eq!(sum.folders, 3);
+        // exactly as many folders as the cap is not "capped"
+        let (_, sum) = run_walk(&d, 4, &|_| Some(1));
+        assert_eq!(sum.folders, 4);
+        assert!(!sum.capped);
+    }
+
+    #[test]
+    fn listings_travel_in_batches_and_a_level_is_never_held_back() {
+        let kids: Vec<String> = (0..40).map(|i| format!("d{i:02}")).collect();
+        let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        let mut spec: Vec<(&str, &[&str])> = vec![("/r", &kid_refs)];
+        let paths: Vec<String> = kids.iter().map(|k| format!("/r/{k}")).collect();
+        for p in &paths {
+            spec.push((p.as_str(), &[]));
+        }
+        let (batches, sum) = run_walk(&disk(&spec), 100, &|_| Some(1));
+        assert_eq!(sum.folders, 41);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1, 16, 16, 8], "root's level, then 16s, the rest");
+        assert!(sizes.iter().all(|n| *n <= WALK_BATCH));
+    }
+
+    #[test]
+    fn cancelling_stops_the_walk_before_the_next_read() {
+        let d = disk(&[("/r", &["a", "b"]), ("/r/a", &[]), ("/r/b", &[])]);
+        let cancel = AtomicBool::new(false);
+        let reads = std::cell::Cell::new(0);
+        let reader = |p: &Path, _h: bool| {
+            reads.set(reads.get() + 1);
+            if p == Path::new("/r/a") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(d[p].clone())
+        };
+        let env = WalkEnv {
+            hidden: true,
+            reader: &reader,
+            device: &|_| Some(1),
+            cancel: &cancel,
+            cap: 100,
+            home: Path::new("/r"),
+        };
+        let mut got = Vec::new();
+        let sum = walk(Path::new("/r"), &env, &mut |b| {
+            got.extend(b);
+            true
+        });
+        assert_eq!(reads.get(), 2, "/r and /r/a, not /r/b");
+        assert!(sum.cancelled);
+        assert!(got.len() <= 2);
+        // nobody listening: it stops too
+        let cancel = AtomicBool::new(false);
+        let env = WalkEnv {
+            cancel: &cancel,
+            ..env
+        };
+        let mut sent = 0;
+        let sum = walk(Path::new("/r"), &env, &mut |_| {
+            sent += 1;
+            false
+        });
+        assert_eq!(sent, 1);
+        assert!(sum.cancelled);
+    }
+
+    #[test]
+    fn the_hidden_setting_reaches_the_reader() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let reader = |_: &Path, h: bool| {
+            seen.borrow_mut().push(h);
+            Ok(vec![])
+        };
+        let cancel = AtomicBool::new(false);
+        let env = WalkEnv {
+            hidden: true,
+            reader: &reader,
+            device: &|_| None,
+            cancel: &cancel,
+            cap: 5,
+            home: Path::new("/r"),
+        };
+        walk(Path::new("/r"), &env, &mut |_| true);
+        assert_eq!(*seen.borrow(), [true]);
+    }
+
+    /// `/` with alpha (open: a-beta, a-two), beta, gamma and a Korean name
+    /// the way macOS stores it (NFD); the cursor on `/`.
+    fn searchable() -> TreeView {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "월간 보고서".nfd().collect();
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(
+            Path::new("/"),
+            Ok(vec![
+                sub("/", "alpha"),
+                sub("/", "beta"),
+                sub("/", "gamma"),
+                sub("/", &nfd),
+            ]),
+        );
+        t.cursor = PathBuf::from("/alpha");
+        assert_eq!(t.expand(), [PathBuf::from("/alpha")]);
+        t.loaded(
+            Path::new("/alpha"),
+            Ok(vec![
+                sub("/alpha", "a-beta"),
+                sub("/alpha", "a.b"),
+                sub("/alpha", "axb"),
+            ]),
+        );
+        t.home();
+        t
+    }
+
+    fn type_into(t: &mut TreeView, text: &str) {
+        for c in text.chars() {
+            t.search_edit(|v, at| {
+                v.insert(v.char_indices().nth(*at).map_or(v.len(), |(i, _)| i), c);
+                *at += 1;
+            });
+        }
+    }
+
+    fn at(t: &TreeView) -> String {
+        t.shown().to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn typing_goes_to_the_first_match_at_or_after_the_start_and_wraps() {
+        let mut t = searchable();
+        t.cursor = PathBuf::from("/gamma");
+        t.search_open();
+        assert!(t.search_active());
+        type_into(&mut t, "beta");
+        // beta (below gamma? no: above) -> after gamma comes the Korean one,
+        // so it wraps to the first match from the top
+        assert_eq!(at(&t), "/alpha/a-beta");
+        assert_eq!(t.search_query(), "beta");
+        // a start above the matches finds the first one below it
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "beta");
+        assert_eq!(at(&t), "/alpha/a-beta");
+        // narrowing the text searches from the start again, not from the match
+        let mut t = searchable();
+        t.cursor = PathBuf::from("/beta");
+        t.search_open();
+        type_into(&mut t, "g");
+        assert_eq!(at(&t), "/gamma");
+        type_into(&mut t, "x");
+        assert_eq!(at(&t), "/gamma", "no match: the cursor stays");
+        assert_eq!(t.search_status(), (0, 0));
+        // an empty query goes back to where the search began
+        t.search_edit(|v, c| {
+            v.clear();
+            *c = 0;
+        });
+        assert_eq!(at(&t), "/beta");
+    }
+
+    #[test]
+    fn the_match_ignores_case_and_composition_and_is_a_plain_substring() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "GAMM");
+        assert_eq!(at(&t), "/gamma");
+        // typed composed, stored decomposed
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "보고");
+        assert!(crate::pattern::fold_text(&at(&t)).ends_with("고서"));
+        // typed decomposed, stored composed (a NFC name)
+        use unicode_normalization::UnicodeNormalization;
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "보고서"), sub("/", "x")]));
+        t.search_open();
+        let nfd: String = "보고".nfd().collect();
+        type_into(&mut t, &nfd);
+        assert_eq!(at(&t), "/보고서");
+        // `.` is a dot, not "any character"
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "a.b");
+        assert_eq!(at(&t), "/alpha/a.b");
+        assert_eq!(t.search_status(), (1, 1));
+    }
+
+    #[test]
+    fn next_and_previous_wrap_and_the_count_is_known() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "b"); // a-beta, a.b, axb, beta
+        assert_eq!(at(&t), "/alpha/a-beta");
+        assert_eq!(t.search_status(), (1, 4));
+        t.search_step(1);
+        assert_eq!((at(&t), t.search_status()), ("/alpha/a.b".into(), (2, 4)));
+        t.search_step(1);
+        t.search_step(1);
+        assert_eq!((at(&t), t.search_status()), ("/beta".into(), (4, 4)));
+        t.search_step(1);
+        assert_eq!(at(&t), "/alpha/a-beta", "wraps to the first");
+        t.search_step(-1);
+        assert_eq!(at(&t), "/beta", "and back to the last");
+        t.search_step(-1);
+        assert_eq!(at(&t), "/alpha/axb");
+    }
+
+    #[test]
+    fn enter_keeps_the_cursor_and_esc_goes_back_with_the_scroll() {
+        let mut t = searchable();
+        t.scroll = 2;
+        t.search_open();
+        type_into(&mut t, "gam");
+        assert_eq!(at(&t), "/gamma");
+        let mut kept = t.clone();
+        kept.search_accept();
+        assert!(!kept.search_active());
+        assert_eq!(at(&kept), "/gamma");
+        t.search_cancel();
+        assert!(!t.search_active());
+        assert_eq!(at(&t), "/");
+        assert_eq!(t.scroll, 2);
+        assert_eq!(t.search_query(), "");
+    }
+
+    #[test]
+    fn favorites_and_recent_rows_match_by_their_text_and_keep_their_identity() {
+        let mut t = searchable();
+        t.set_places(
+            &[(PathBuf::from("/alpha"), Some("웹 서버".into()))],
+            &[PathBuf::from("/gamma")],
+        );
+        t.home();
+        t.search_open();
+        type_into(&mut t, "서버");
+        let rows = t.rows();
+        let cur = t.cursor_index(&rows);
+        assert_eq!(
+            rows[cur].kind,
+            RowKind::Place,
+            "the favorite, not the folder"
+        );
+        assert_eq!(at(&t), "/alpha");
+        // the same path as a tree row is another match
+        let mut t2 = t.clone();
+        t2.search_cancel();
+        t2.home();
+        t2.search_open();
+        type_into(&mut t2, "alpha");
+        assert_eq!(t2.search_status().1, 2, "the favorite and the folder");
+        // headings are never matches
+        let mut t3 = t.clone();
+        t3.search_cancel();
+        t3.search_open();
+        type_into(&mut t3, "F11");
+        assert_eq!(t3.search_status(), (0, 0));
+    }
+
+    #[test]
+    fn new_rows_update_the_matches_but_never_move_the_cursor_off_a_match() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "zeta");
+        assert_eq!(at(&t), "/", "nothing yet");
+        // a listing arrives that has one
+        t.loaded(
+            Path::new("/alpha"),
+            Ok(vec![sub("/alpha", "a-beta"), sub("/alpha", "zeta-1")]),
+        );
+        t.search_refresh();
+        assert_eq!(at(&t), "/alpha/zeta-1");
+        // more rows above it do not take the cursor away from it
+        t.search_edit(|v, c| {
+            v.clear();
+            *c = 0;
+        });
+        type_into(&mut t, "beta");
+        assert_eq!(at(&t), "/alpha/a-beta");
+        t.search_step(1);
+        assert_eq!(at(&t), "/beta");
+        t.loaded(
+            Path::new("/alpha"),
+            Ok(vec![sub("/alpha", "0-beta"), sub("/alpha", "a-beta")]),
+        );
+        t.search_refresh();
+        assert_eq!(at(&t), "/beta", "still on the match it was on");
+        assert_eq!(t.search_status(), (3, 3));
+    }
+
+    #[test]
+    fn the_query_has_a_caret() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "gamma");
+        t.search_edit(|_, c| *c = 2);
+        type_into(&mut t, "X");
+        assert_eq!(t.search_query(), "gaXmma");
+        assert_eq!(t.search_caret(), 3);
+    }
+
+    #[test]
+    fn the_hint_names_the_configured_keys_and_fits_80_columns() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for mode in [
+                    HintMode::Idle,
+                    HintMode::Walking(10_000),
+                    HintMode::Search(Scope::Opened),
+                    HintMode::Search(Scope::All),
+                ] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    // " {hint} " in a border of 80 columns, minus the corners
+                    assert!(
+                        UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
+                        "{lang:?} {preset} {mode:?}: {text}"
+                    );
+                    // and it is what the screen really shows, whole
+                    let theme = crate::theme::builtin("mdir").unwrap();
+                    let mut t = tree();
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 5)).unwrap();
+                    term.draw(|f| render(f, &mut t, &theme, &text, false, &Footer::default()))
+                        .unwrap();
+                    let bottom = text_rows(term.backend().buffer())[4].clone();
+                    assert!(bottom.contains(&text), "{bottom} / {text}");
+                }
+            }
+        }
+        let km = crate::keymap::Keymap::preset("mdir").unwrap();
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        assert!(idle.contains("* _") && idle.contains("/ search"), "{idle}");
+        // remapped keys are the ones shown; an unbound action is left out
+        let cfg: crate::keymap::KeysConfig =
+            toml::from_str("[tree]\nexpand_all = [\"F4\"]\nsearch = []\n").unwrap();
+        let km = crate::keymap::build(&cfg).0;
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        assert!(idle.contains("F4 _"), "{idle}");
+        assert!(!idle.contains("search"), "{idle}");
+        // the walking hint counts
+        let walking =
+            crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Walking(42)));
+        assert!(
+            walking.contains("42") && walking.contains("Esc stop"),
+            "{walking}"
+        );
+    }
+
+    #[test]
+    fn the_search_line_and_its_note_take_the_last_rows() {
+        let mut t = tree();
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let footer = Footer {
+            note: Some("no match".into()),
+            search: Some(SearchLine {
+                query: "한글".into(),
+                caret: 1,
+                count: "3/12".into(),
+            }),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
+        term.draw(|f| render(f, &mut t, &theme, "Esc", false, &footer))
+            .unwrap();
+        let rows = text_rows(term.backend().buffer());
+        assert_eq!(rows[7], "│no match                    │");
+        assert_eq!(rows[8], "│/한글                   3/12│");
+        // the cursor row stays visible with the lines in the way
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 5)).unwrap();
+        t.end();
+        term.draw(|f| render(f, &mut t, &theme, "Esc", false, &footer))
+            .unwrap();
+        // no room: the tree wins over the lines, and nothing panics
+        for (w, h) in [(0, 0), (1, 1), (5, 2), (3, 3), (30, 4)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, &mut t, &theme, "Esc", false, &footer))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_walk_over_real_folders_with_odd_names_skips_hidden_ones_and_links() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("공 백/it's q")).unwrap();
+        std::fs::create_dir_all(r.join("plain/inner")).unwrap();
+        std::fs::create_dir_all(r.join(".hidden/x")).unwrap();
+        std::fs::write(r.join("plain/file.txt"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(r, r.join("plain/loop")).unwrap();
+        let cancel = AtomicBool::new(false);
+        for hidden in [false, true] {
+            let reader = |p: &Path, h: bool| read_subdirs(p, h);
+            let env = WalkEnv {
+                hidden,
+                reader: &reader,
+                device: &crate::search::device_of,
+                cancel: &cancel,
+                cap: WALK_CAP,
+                home: r,
+            };
+            let mut got: Vec<PathBuf> = Vec::new();
+            let sum = walk(r, &env, &mut |b| {
+                got.extend(b.into_iter().map(|(d, res)| {
+                    assert!(res.is_ok());
+                    d
+                }));
+                true
+            });
+            let rel: Vec<String> = got
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(r)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            let mut want = vec!["", "공 백", "plain", "공 백/it's q", "plain/inner"];
+            if hidden {
+                want.extend([".hidden", ".hidden/x"]);
+            }
+            let mut have = rel.clone();
+            have.sort();
+            want.sort();
+            assert_eq!(have, want, "hidden={hidden}");
+            assert_eq!(sum.folders, want.len());
+            assert!(!sum.capped && !sum.cancelled);
+        }
+    }
+
+    #[test]
+    fn a_walk_may_enter_the_devices_of_the_start_folder_and_its_ancestors() {
+        // macOS: `/` and `/Users` are different volumes; the walk starts in
+        // a folder on one of them and may meet the other
+        let spec = [
+            ("/Users/me/proj", &["a", "vol", "mnt"][..]),
+            ("/Users/me/proj/a", &[]),
+            ("/Users/me/proj/vol", &[]),
+            ("/Users/me/proj/mnt", &["never"]),
+            ("/Users/me/proj/mnt/never", &[]),
+        ];
+        let disk: HashMap<PathBuf, Vec<Sub>> = spec
+            .iter()
+            .map(|(d, names)| {
+                (
+                    PathBuf::from(d),
+                    names.iter().map(|n| sub(d, n)).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let dev = |p: &Path| {
+            Some(if p.starts_with("/Users/me/proj/mnt") {
+                3
+            } else if p.starts_with("/Users/me/proj/vol") || p == Path::new("/") {
+                1
+            } else {
+                2
+            })
+        };
+        let cancel = AtomicBool::new(false);
+        let reader = |p: &Path, _h: bool| Ok(disk.get(p).cloned().unwrap_or_default());
+        let env = WalkEnv {
+            hidden: false,
+            reader: &reader,
+            device: &dev,
+            cancel: &cancel,
+            cap: 100,
+            home: Path::new("/Users/me/proj"),
+        };
+        let mut got = Vec::new();
+        walk(Path::new("/Users/me/proj"), &env, &mut |b| {
+            got.extend(b.into_iter().map(|(d, _)| d));
+            true
+        });
+        let got: Vec<String> = got
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            got,
+            ["/Users/me/proj", "/Users/me/proj/a", "/Users/me/proj/vol"],
+            "vol is on `/`'s device, an ancestor's; mnt is on another"
+        );
+        // the walk's own folder counts too, though no ancestor shares it
+        let dev = |p: &Path| {
+            Some(if p.starts_with("/Users/me/proj") {
+                5
+            } else {
+                1
+            })
+        };
+        let env = WalkEnv {
+            device: &dev,
+            home: Path::new("/Users"),
+            ..env
+        };
+        let mut got = Vec::new();
+        walk(Path::new("/Users/me/proj"), &env, &mut |b| {
+            got.extend(b.into_iter().map(|(d, _)| d));
+            true
+        });
+        assert_eq!(got.len(), 5, "everything below, mnt included: {got:?}");
+    }
+
+    /// Folders for `find`: path -> subfolders; unknown paths read as empty.
+    fn find_disk(spec: &[(&str, &[&str])]) -> HashMap<PathBuf, Vec<Sub>> {
+        spec.iter()
+            .map(|(d, names)| {
+                let subs = names
+                    .iter()
+                    .map(|n| {
+                        let link = n.ends_with('>');
+                        sub(d, n.trim_end_matches('>')).tap_link(link)
+                    })
+                    .collect();
+                (PathBuf::from(d), subs)
+            })
+            .collect()
+    }
+
+    impl Sub {
+        fn tap_link(mut self, link: bool) -> Sub {
+            self.link = link;
+            self
+        }
+    }
+
+    struct Found {
+        hits: Vec<String>,
+        sum: FindSummary,
+        reads: Vec<String>,
+    }
+
+    fn run_find(
+        disk: &HashMap<PathBuf, Vec<Sub>>,
+        query: &str,
+        home: &str,
+        cap: usize,
+        fail: &[&str],
+        device: &dyn Fn(&Path) -> Option<u64>,
+    ) -> Found {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let reader = |p: &Path, _h: bool| {
+            reads
+                .borrow_mut()
+                .push(p.to_string_lossy().replace('\\', "/"));
+            if fail.iter().any(|f| Path::new(f) == p) {
+                return Err("denied".to_string());
+            }
+            Ok(disk.get(p).cloned().unwrap_or_default())
+        };
+        let cancel = AtomicBool::new(false);
+        let folded = crate::pattern::fold_text(query);
+        let env = FindEnv {
+            hidden: false,
+            reader: &reader,
+            device,
+            cancel: &cancel,
+            folded: &folded,
+            home: Path::new(home),
+            cap,
+        };
+        let mut hits = Vec::new();
+        let sum = find(&env, &mut |b| {
+            hits.extend(b.hits);
+            true
+        });
+        let hits = hits
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let reads = reads.borrow().clone();
+        Found { hits, sum, reads }
+    }
+
+    fn city() -> HashMap<PathBuf, Vec<Sub>> {
+        find_disk(&[
+            ("/h/p", &["x-find", "y"]),
+            ("/h/p/y", &["find-deep"]),
+            ("/h", &["p", "find-sib", "q"]),
+            ("/h/q", &["z-find"]),
+            ("/", &["h", "find-top", "other"]),
+            ("/other", &["find-o"]),
+        ])
+    }
+
+    #[test]
+    fn find_searches_the_start_folder_first_then_outward_without_repeating() {
+        let f = run_find(&city(), "FIND", "/h/p", 100, &[], &|_| Some(1));
+        assert_eq!(
+            f.hits,
+            [
+                "/h/p/x-find",
+                "/h/p/y/find-deep",
+                "/h/find-sib",
+                "/h/q/z-find",
+                "/find-top",
+                "/other/find-o"
+            ]
+        );
+        let mut sorted = f.reads.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            f.reads.len(),
+            "no folder read twice: {:?}",
+            f.reads
+        );
+        assert_eq!(f.sum.scanned, f.reads.len());
+        assert_eq!(f.sum.found, 6);
+        assert!(!f.sum.capped && !f.sum.cancelled && f.sum.errors == 0);
+        // the start folder and the ancestors are themselves candidates
+        let f = run_find(&city(), "h", "/h/p", 100, &[], &|_| Some(1));
+        assert_eq!(
+            f.hits,
+            ["/h", "/other"],
+            "an ancestor is matched by its name"
+        );
+        // names are compared the way the opened-folders search does
+        assert!(name_matches(
+            "월간 보고서",
+            &crate::pattern::fold_text("보고")
+        ));
+        assert!(!name_matches("abc", ""));
+    }
+
+    #[test]
+    fn find_follows_no_links_and_enters_the_devices_of_home_and_its_ancestors() {
+        let disk = find_disk(&[
+            ("/Users/me/p", &["loop>", "ok", "mnt"]),
+            ("/Users/me/p/loop", &["find-via-link"]),
+            ("/Users/me/p/ok", &["find-ok"]),
+            ("/Users/me/p/mnt", &["find-mounted"]),
+            ("/", &["Users", "vol", "net"]),
+            ("/vol", &["find-vol"]),
+            ("/net", &["find-net"]),
+        ]);
+        // `/` 1, `/Users...` 2, /net another volume
+        let dev = |p: &Path| {
+            Some(
+                if p.starts_with("/net") || p.starts_with("/Users/me/p/mnt") {
+                    9
+                } else if p.starts_with("/Users") {
+                    2
+                } else {
+                    1
+                },
+            )
+        };
+        let f = run_find(&disk, "find", "/Users/me/p", 100, &[], &dev);
+        assert_eq!(f.hits, ["/Users/me/p/ok/find-ok", "/vol/find-vol"]);
+        // the dead folder's names are not matched either: /net, /Users/me/p/mnt
+        // themselves are listed by their parents, so a name can match
+        let f = run_find(&disk, "net", "/Users/me/p", 100, &[], &dev);
+        assert_eq!(f.hits, ["/net"], "named, not entered");
+        assert!(!f.reads.contains(&"/net".to_string()));
+    }
+
+    #[test]
+    fn find_stops_at_the_cap_counts_unreadable_folders_and_survives_them() {
+        let f = run_find(&city(), "find", "/h/p", 2, &[], &|_| Some(1));
+        assert_eq!(f.hits.len(), 2);
+        assert!(f.sum.capped && f.sum.found == 2);
+        let f = run_find(&city(), "find", "/h/p", 100, &["/h/p/y", "/h/q"], &|_| {
+            Some(1)
+        });
+        assert_eq!(f.sum.errors, 2);
+        assert_eq!(
+            f.hits,
+            ["/h/p/x-find", "/h/find-sib", "/find-top", "/other/find-o"],
+            "what is below the unreadable ones is not seen, the rest is"
+        );
+        // reaching the cap is saying so, even when nothing more was left
+        let f = run_find(&city(), "find", "/h/p", 6, &[], &|_| Some(1));
+        assert!(f.sum.capped && f.sum.found == 6);
+    }
+
+    #[test]
+    fn find_stops_when_cancelled_or_unheard_and_never_runs_on_an_empty_query() {
+        let disk = city();
+        let cancel = AtomicBool::new(false);
+        let reads = std::cell::Cell::new(0);
+        let reader = |p: &Path, _h: bool| {
+            reads.set(reads.get() + 1);
+            if p == Path::new("/h/p/y") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(disk.get(p).cloned().unwrap_or_default())
+        };
+        let env = FindEnv {
+            hidden: true,
+            reader: &reader,
+            device: &|_| Some(1),
+            cancel: &cancel,
+            folded: "find",
+            home: Path::new("/h/p"),
+            cap: 100,
+        };
+        let mut hits = Vec::new();
+        let sum = find(&env, &mut |b| {
+            hits.extend(b.hits);
+            true
+        });
+        assert!(sum.cancelled);
+        assert_eq!(
+            reads.get(),
+            3,
+            "/h/p, /h/p/x-find and /h/p/y, then it stops"
+        );
+        assert!(hits.len() <= 1, "{hits:?}");
+        let cancel2 = AtomicBool::new(false);
+        let env = FindEnv {
+            cancel: &cancel2,
+            ..env
+        };
+        let sum = find(&env, &mut |_| false);
+        assert!(sum.cancelled, "nobody listens");
+        let env = FindEnv { folded: "", ..env };
+        let before = reads.get();
+        let sum = find(&env, &mut |_| true);
+        assert_eq!(
+            (sum.scanned, reads.get()),
+            (0, before),
+            "nothing to look for"
+        );
+    }
+
+    #[test]
+    fn find_reports_hits_before_it_blocks_in_the_next_read() {
+        let disk = city();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let reader = |p: &Path, _h: bool| {
+            if p == Path::new("/h/p/y") {
+                // the batch before this read already carried the first hit
+                assert!(!sent.borrow().is_empty(), "hit held back");
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(disk.get(p).cloned().unwrap_or_default())
+        };
+        let env = FindEnv {
+            hidden: false,
+            reader: &reader,
+            device: &|_| Some(1),
+            cancel: &cancel,
+            folded: "find",
+            home: Path::new("/h/p"),
+            cap: 100,
+        };
+        find(&env, &mut |b| {
+            sent.borrow_mut().push(b);
+            true
+        });
+        assert_eq!(sent.borrow()[0].hits, [PathBuf::from("/h/p/x-find")]);
+    }
+
+    /// `/`, alpha (open: a-beta, a-two), beta, gamma; reads listed.
+    #[test]
+    fn the_scope_toggles_and_lasts_for_the_view() {
+        let mut t = searchable();
+        assert_eq!(t.search_scope(), Scope::Opened);
+        t.search_open();
+        t.search_toggle_scope();
+        assert_eq!(t.search_scope(), Scope::All);
+        t.search_accept();
+        t.search_open();
+        assert_eq!(t.search_scope(), Scope::All, "kept for the next search");
+        t.search_toggle_scope();
+        assert_eq!(t.search_scope(), Scope::Opened);
+    }
+
+    #[test]
+    fn a_whole_disk_match_opens_its_ancestors_and_takes_the_cursor_once() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "a"), sub("/", "b")]));
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "deep");
+        assert_eq!(at(&t), "/", "nothing found yet: the cursor stays");
+        t.search_found_push(vec![PathBuf::from("/a/x/deep1")]);
+        assert_eq!(t.search_status(), (1, 1));
+        assert_eq!(t.cursor(), Path::new("/a/x/deep1"));
+        for dir in ["/a", "/a/x"] {
+            assert!(t.is_expanded(Path::new(dir)), "{dir}");
+        }
+        assert!(!t.is_expanded(Path::new("/a/x/deep1")));
+        let mut reads = t.take_reads();
+        reads.sort();
+        assert_eq!(reads, [PathBuf::from("/a"), PathBuf::from("/a/x")]);
+        assert!(t.take_reads().is_empty(), "handed over once");
+        // until the listings arrive the cursor shows on the nearest folder
+        assert_eq!(t.shown(), Path::new("/a"));
+        t.loaded(Path::new("/a"), Ok(vec![sub("/a", "x")]));
+        t.loaded(Path::new("/a/x"), Ok(vec![sub("/a/x", "deep1")]));
+        assert_eq!(t.shown(), Path::new("/a/x/deep1"));
+        // more results do not take the cursor from the current one
+        t.search_found_push(vec![PathBuf::from("/b/deep2"), PathBuf::from("/b/deep3")]);
+        assert_eq!(t.cursor(), Path::new("/a/x/deep1"));
+        assert_eq!(t.search_status(), (1, 3));
+        t.search_step(1);
+        assert_eq!(t.cursor(), Path::new("/b/deep2"));
+        t.search_step(-1);
+        t.search_step(-1);
+        assert_eq!(t.cursor(), Path::new("/b/deep3"), "wraps in found order");
+        assert_eq!(t.search_status(), (3, 3));
+        // a changed query forgets the results but not where the cursor is
+        type_into(&mut t, "x");
+        assert_eq!(t.search_status(), (0, 0));
+        assert_eq!(t.cursor(), Path::new("/b/deep3"));
+        t.search_found_push(vec![PathBuf::from("/b/deepx")]);
+        assert_eq!(t.cursor(), Path::new("/b/deepx"), "a new first result");
+    }
+
+    #[test]
+    fn esc_restores_the_expansion_from_before_the_search_and_enter_keeps_it() {
+        let build = || {
+            let mut t = TreeView::new(Path::new("/"));
+            t.wanted();
+            t.loaded(Path::new("/"), Ok(vec![sub("/", "a"), sub("/", "b")]));
+            t.scroll = 1;
+            t.search_open();
+            t.search_toggle_scope();
+            type_into(&mut t, "d");
+            t.search_found_push(vec![PathBuf::from("/a/x/d")]);
+            t.take_reads();
+            t.loaded(Path::new("/a"), Ok(vec![sub("/a", "x")]));
+            t
+        };
+        let mut t = build();
+        assert!(t.is_expanded(Path::new("/a/x")));
+        t.search_cancel();
+        assert!(!t.is_expanded(Path::new("/a")) && !t.is_expanded(Path::new("/a/x")));
+        assert!(t.is_expanded(Path::new("/")), "what was open stays");
+        assert_eq!((at(&t), t.scroll), ("/".to_string(), 1));
+        let names: Vec<String> = t.rows().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["/", "a", "b"], "no x");
+        let mut t = build();
+        t.search_accept();
+        assert!(t.is_expanded(Path::new("/a/x")));
+        assert_eq!(t.cursor(), Path::new("/a/x/d"));
+    }
+
+    #[test]
+    fn switching_back_to_the_opened_folders_searches_the_rows_again() {
+        let mut t = searchable();
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "gam");
+        t.search_found_push(vec![PathBuf::from("/elsewhere/gamut")]);
+        assert_eq!(t.cursor(), Path::new("/elsewhere/gamut"));
+        t.search_toggle_scope();
+        assert_eq!(at(&t), "/gamma", "the first row match from where it began");
+        assert_eq!(t.search_status(), (1, 1));
+    }
+
+    #[test]
+    fn the_search_line_shows_the_scope_the_count_and_the_walk_state() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let idle = FindProgress::default();
+            let c = |scope, empty, pos, total, find| search_count(scope, empty, pos, total, find);
+            assert_eq!(c(Scope::Opened, false, 3, 12, idle), "[opened] 3/12");
+            assert_eq!(c(Scope::Opened, true, 0, 0, idle), "[opened]");
+            assert_eq!(c(Scope::Opened, false, 0, 0, idle), "[opened] 0");
+            let busy = FindProgress {
+                searching: true,
+                scanned: 40,
+                skipped: 0,
+            };
+            assert_eq!(
+                c(Scope::All, false, 3, 12, busy),
+                "[all] 3/12+ · searching 40"
+            );
+            let done = FindProgress {
+                searching: false,
+                scanned: 900,
+                skipped: 2,
+            };
+            assert_eq!(
+                c(Scope::All, false, 3, 12, done),
+                "[all] 3/12 · done 900 · skipped 2"
+            );
+            assert_eq!(c(Scope::All, true, 0, 0, busy), "[all]");
+        });
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let busy = FindProgress {
+                searching: true,
+                scanned: 1,
+                skipped: 0,
+            };
+            assert_eq!(
+                search_count(Scope::All, false, 1, 2, busy),
+                "[전체] 1/2+ · 찾는 중 1"
+            );
+        });
+    }
+
     fn draw(t: &mut TreeView, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         let theme = crate::theme::builtin("mdir").unwrap();
-        term.draw(|f| render(f, t, &theme, "Esc")).unwrap();
+        term.draw(|f| render(f, t, &theme, "Esc", false, &Footer::default()))
+            .unwrap();
         term.backend().buffer().clone()
     }
 
@@ -746,19 +2925,38 @@ mod tests {
             text_rows(&b),
             [
                 "┌ Directory tree ────────────┐",
-                "│-/                          │",
-                "│├─-home                     │",
-                "││ ├─-me                     │",
-                "││ │ └─+src                  │",
-                "││ └─+공유 폴더              │",
-                "│└─+usr                      │",
+                "│[-] /                       │",
+                "│├─[-] home                  │",
+                "││ ├─[-] me                  │",
+                "││ │ └─[+] src               │",
+                "││ └─[+] 공유 폴더           │",
+                "│└─[+] usr                   │",
                 "│                            │",
                 "└ Esc ───────────────────────┘",
             ]
         );
-        assert_eq!(b[(5, 3)].bg, theme.cursor_bg, "cursor on me");
-        assert_eq!(b[(5, 2)].fg, theme.dir);
+        assert_eq!(b[(9, 3)].bg, theme.cursor_bg, "cursor on me");
+        assert_eq!(b[(9, 2)].fg, theme.dir);
         assert_eq!(b[(5, 7)].bg, theme.bg);
+    }
+
+    #[test]
+    fn the_icon_marks_take_the_same_columns_on_screen() {
+        let mut t = tree();
+        let ascii = crate::i18n::with_lang(crate::i18n::Lang::En, || draw(&mut t, 30, 9));
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 9)).unwrap();
+        term.draw(|f| render(f, &mut t, &theme, "Esc", true, &Footer::default()))
+            .unwrap();
+        let nerd = term.backend().buffer().clone();
+        let a = text_rows(&ascii);
+        let n = text_rows(&nerd);
+        assert_eq!(n[2], "│├─ \u{f146}  home                  │", "{n:?}");
+        assert_eq!(n[4], "││ │ └─ \u{f0fe}  src               │", "{n:?}");
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(a[3].as_str()),
+            unicode_width::UnicodeWidthStr::width(n[3].as_str())
+        );
     }
 
     #[test]
@@ -769,7 +2967,7 @@ mod tests {
         let b = draw(&mut t, 30, 4);
         let rows = text_rows(&b);
         assert!(rows[2].contains("usr"), "{rows:?}");
-        assert_eq!(b[(5, 2)].bg, theme.cursor_bg);
+        assert_eq!(b[(9, 2)].bg, theme.cursor_bg);
         // tiny screens never panic
         for (w, h) in [(0, 0), (1, 1), (5, 2), (3, 10)] {
             draw(&mut t, w, h);
@@ -932,7 +3130,7 @@ mod tests {
         // short: the cursor's row is in view, and moving up brings the places
         let b = draw(&mut t, 30, 5);
         assert!(
-            text_rows(&b).iter().any(|r| r.contains("-me")),
+            text_rows(&b).iter().any(|r| r.contains("[-] me")),
             "{:?}",
             text_rows(&b)
         );
