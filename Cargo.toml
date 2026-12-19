@@ -28,6 +28,9 @@ similar = "3.3.0"
 zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.1.11"
 ignore = "0.4.35"
+
+# not on Windows: a notify watch holds the folder open there (see watch.rs)
+[target.'cfg(not(windows))'.dependencies]
 notify = "8.2.2"
 
 [target.'cfg(unix)'.dependencies]

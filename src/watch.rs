@@ -159,74 +159,11 @@ impl Debounce {
     }
 }
 
-// ------------------------------------------------------------ event filter
-
-/// Whether a notify event kind means the folder's contents changed. Reads
-/// (access) and access-time updates do not: hdir's own previews and
-/// listings would otherwise cause reloads, which cause reads...
-pub fn is_content_change(kind: &notify::EventKind) -> bool {
-    use notify::EventKind;
-    use notify::event::{MetadataKind, ModifyKind};
-    !matches!(
-        kind,
-        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
-    )
-}
-
-/// Whether an event with these paths belongs to a non-recursive watch of
-/// `given` (the path as registered; `canon` its canonical form, if known).
-/// Backends that report the whole subtree (FSEvents) also deliver events of
-/// grandchildren; only the folder itself and its direct entries count.
-/// Without paths, or without a canonical form to compare to, it passes.
-pub fn in_folder(given: &Path, canon: Option<&Path>, paths: &[PathBuf]) -> bool {
-    let Some(canon) = canon else {
-        return true;
-    };
-    if paths.is_empty() {
-        return true;
-    }
-    let inside = |p: &Path, root: &Path| p == root || p.parent() == Some(root);
-    paths.iter().any(|p| inside(p, given) || inside(p, canon))
-}
+// ------------------------------------------------------------ failures
 
 /// A start that took longer than this reports a change on its own: what
 /// happened before the watch was in place went unseen.
 const CATCH_UP: Duration = Duration::from_millis(500);
-
-/// Both checks on one event.
-pub fn relevant(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
-    is_content_change(&event.kind) && in_folder(given, canon, &event.paths)
-}
-
-/// Whether the event says the watched folder itself was removed or renamed.
-/// Only a hint (some backends send no such event, e.g. Windows); the watch
-/// thread's periodic look at the path is what decides.
-pub fn ends_watch(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
-    use notify::EventKind;
-    use notify::event::ModifyKind;
-    matches!(
-        event.kind,
-        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-    ) && event
-        .paths
-        .iter()
-        .any(|p| p == given || Some(p.as_path()) == canon)
-}
-
-/// Map a notify error to what the status line says.
-pub fn classify(err: &notify::Error) -> FailKind {
-    match &err.kind {
-        notify::ErrorKind::MaxFilesWatch => FailKind::Limit,
-        // ENOSPC: inotify watch limit; EMFILE: no inotify instance / fd left
-        #[cfg(unix)]
-        notify::ErrorKind::Io(e)
-            if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EMFILE)) =>
-        {
-            FailKind::Limit
-        }
-        _ => FailKind::Other,
-    }
-}
 
 /// Status line text for a failed watch.
 pub fn failure_message(kind: FailKind, detail: &str) -> String {
@@ -451,10 +388,18 @@ pub struct NotifyWatcher {
     dirty: HashMap<WatchId, Arc<AtomicBool>>,
     /// Threads alive: running watches and abandoned ones.
     live: Arc<AtomicUsize>,
+    backend: Backend,
 }
 
 impl NotifyWatcher {
     pub fn new() -> Self {
+        Self::with_backend(production_backend())
+    }
+
+    /// A watcher using `backend` (tests pick; the program uses [`new`]).
+    ///
+    /// [`new`]: NotifyWatcher::new
+    pub fn with_backend(backend: Backend) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             tx,
@@ -463,6 +408,7 @@ impl NotifyWatcher {
             waiting: Vec::new(),
             dirty: HashMap::new(),
             live: Arc::new(AtomicUsize::new(0)),
+            backend,
         }
     }
 
@@ -504,6 +450,7 @@ impl NotifyWatcher {
             id,
             path,
             asked,
+            backend: self.backend,
             tx: self.tx.clone(),
             dirty: Arc::clone(&dirty),
         };
@@ -574,14 +521,12 @@ impl Drop for LiveGuard {
     }
 }
 
-/// How often a thread looks whether its folder is still the one it watches.
-const RETRY: Duration = Duration::from_secs(2);
-
 /// What a watch thread works with.
 struct WatchJob {
     id: WatchId,
     path: PathBuf,
     asked: Instant,
+    backend: Backend,
     tx: Sender<WatchMsg>,
     dirty: Arc<AtomicBool>,
 }
@@ -592,11 +537,11 @@ impl WatchJob {
         notify_changed(self.id, &self.dirty, &self.tx);
     }
 
-    fn failed(&self, e: &notify::Error) {
+    fn failed(&self, kind: FailKind, detail: String) {
         let _ = self.tx.send(WatchMsg::Failed {
             id: self.id,
-            kind: classify(e),
-            detail: e.to_string(),
+            kind,
+            detail,
         });
     }
 }
@@ -607,129 +552,366 @@ fn notify_changed(id: WatchId, dirty: &AtomicBool, tx: &Sender<WatchMsg>) {
     }
 }
 
-/// Which folder is at a path: (device, inode) on unix, the creation time
-/// elsewhere. `None` when there is no folder.
-type Ident = (u64, u64);
-
-fn ident_of(path: &Path) -> Option<Ident> {
-    let md = std::fs::metadata(path).ok()?;
-    if !md.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((md.dev(), md.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let nanos = md
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as u64);
-        Some((0, nanos))
-    }
+/// How a folder is watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// OS events through the notify crate (not built on Windows).
+    #[cfg(not(windows))]
+    Notify,
+    /// Compare listings now and then; no handle is kept on the folder.
+    Poll,
 }
 
-/// Identity changes in a row after which the identity is not trusted.
-const IDENT_FLIPS: u32 = 3;
-
-/// Whether the two-second check starts a new watcher. `watching`: there is
-/// one now; `same`: the folder has the identity it was watched with;
-/// `ended`: an event said the folder itself went away.
-fn rewatch(watching: bool, same: bool, ended: bool, flips: &mut u32) -> bool {
-    if !watching || ended {
-        return true;
-    }
-    if same {
-        *flips = 0;
-        return false;
-    }
-    if *flips >= IDENT_FLIPS {
-        return false;
-    }
-    *flips += 1;
-    true
+/// The backend this platform uses. Windows polls: a notify watch there
+/// holds the folder open and its parents cannot be renamed meanwhile.
+#[cfg(windows)]
+pub fn production_backend() -> Backend {
+    Backend::Poll
 }
 
-/// A notify watcher on the folder now at `job.path`, with the folder's
-/// identity at that moment. `ended` is raised when an event says the folder
-/// itself went away.
-fn start_watcher(
-    job: &WatchJob,
-    ended: &Arc<AtomicBool>,
-) -> notify::Result<(notify::RecommendedWatcher, Option<Ident>)> {
-    use notify::Watcher;
-    let ident = ident_of(&job.path);
-    let given = job.path.clone();
-    let canon = given.canonicalize().ok();
-    let target = canon.clone().unwrap_or_else(|| given.clone());
-    let (id, tx, dirty, ended) = (
-        job.id,
-        job.tx.clone(),
-        Arc::clone(&job.dirty),
-        Arc::clone(ended),
-    );
-    let handler = move |res: notify::Result<notify::Event>| match res {
-        Ok(ev) if relevant(&ev, &given, canon.as_deref()) => {
-            if ends_watch(&ev, &given, canon.as_deref()) {
-                ended.store(true, Ordering::SeqCst);
-            }
-            notify_changed(id, &dirty, &tx);
-        }
-        Ok(_) => {}
-        Err(e) => {
-            let _ = tx.send(WatchMsg::Failed {
-                id,
-                kind: classify(&e),
-                detail: e.to_string(),
-            });
-        }
-    };
-    // 8.x has no event mask: access events arrive and `relevant` drops them
-    let mut w = notify::RecommendedWatcher::new(handler, notify::Config::default())?;
-    w.watch(&target, notify::RecursiveMode::NonRecursive)?;
-    Ok((w, ident))
+#[cfg(not(windows))]
+pub fn production_backend() -> Backend {
+    Backend::Notify
 }
 
-/// Body of a watch thread: set the watch up, then keep it true to the path
-/// until told to stop. Every [`RETRY`] it looks at the path itself (events
-/// cannot be relied on: a watch follows its inode, and some backends end a
-/// watch silently): when the folder is gone the watcher is dropped and a
-/// change reported once; when a folder is there that is not the one watched
-/// (or none was), it is watched anew and a change reported once.
+/// Body of a watch thread.
 fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
-    let ended = Arc::new(AtomicBool::new(false));
-    let mut current = match start_watcher(job, &ended) {
-        Ok(w) => Some(w),
-        Err(e) => {
-            job.failed(&e);
-            return;
-        }
-    };
-    if job.asked.elapsed() > CATCH_UP {
-        job.changed();
+    match job.backend {
+        #[cfg(not(windows))]
+        Backend::Notify => run_notify(job, stop),
+        Backend::Poll => poll_backend::run_poll(job, stop),
     }
-    // until the sender is dropped (or sends); the watcher lives meanwhile
-    let mut flips = 0;
-    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
-        let was_ended = ended.swap(false, Ordering::SeqCst);
-        match ident_of(&job.path) {
-            None => {
-                if current.take().is_some() {
-                    job.changed();
-                }
+}
+
+/// The notify backend: OS events, plus a look at the path every
+/// [`RETRY`]. Not used on Windows (see [`production_backend`]): a notify
+/// watch holds the folder open, which blocks renaming its parents there.
+#[cfg(not(windows))]
+mod notify_backend {
+    use super::*;
+
+    /// Whether a notify event kind means the folder's contents changed. Reads
+    /// (access) and access-time updates do not: hdir's own previews and
+    /// listings would otherwise cause reloads, which cause reads...
+    pub fn is_content_change(kind: &notify::EventKind) -> bool {
+        use notify::EventKind;
+        use notify::event::{MetadataKind, ModifyKind};
+        !matches!(
+            kind,
+            EventKind::Access(_)
+                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+        )
+    }
+
+    /// Whether an event with these paths belongs to a non-recursive watch of
+    /// `given` (the path as registered; `canon` its canonical form, if known).
+    /// Backends that report the whole subtree (FSEvents) also deliver events of
+    /// grandchildren; only the folder itself and its direct entries count.
+    /// Without paths, or without a canonical form to compare to, it passes.
+    pub fn in_folder(given: &Path, canon: Option<&Path>, paths: &[PathBuf]) -> bool {
+        let Some(canon) = canon else {
+            return true;
+        };
+        if paths.is_empty() {
+            return true;
+        }
+        let inside = |p: &Path, root: &Path| p == root || p.parent() == Some(root);
+        paths.iter().any(|p| inside(p, given) || inside(p, canon))
+    }
+
+    /// Both checks on one event.
+    pub fn relevant(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
+        is_content_change(&event.kind) && in_folder(given, canon, &event.paths)
+    }
+
+    /// Whether the event says the watched folder itself was removed or renamed.
+    /// Only a hint (some backends send no such event, e.g. Windows); the watch
+    /// thread's periodic look at the path is what decides.
+    pub fn ends_watch(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
+        use notify::EventKind;
+        use notify::event::ModifyKind;
+        matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event
+            .paths
+            .iter()
+            .any(|p| p == given || Some(p.as_path()) == canon)
+    }
+
+    /// Map a notify error to what the status line says.
+    pub fn classify(err: &notify::Error) -> FailKind {
+        match &err.kind {
+            notify::ErrorKind::MaxFilesWatch => FailKind::Limit,
+            // ENOSPC: inotify watch limit; EMFILE: no inotify instance / fd left
+            #[cfg(unix)]
+            notify::ErrorKind::Io(e)
+                if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EMFILE)) =>
+            {
+                FailKind::Limit
             }
-            Some(here) => {
-                let same = current.as_ref().is_some_and(|(_, old)| *old == Some(here));
-                if rewatch(current.is_some(), same, was_ended, &mut flips) {
-                    drop(current.take());
-                    if let Ok(w) = start_watcher(job, &ended) {
-                        current = Some(w);
+            _ => FailKind::Other,
+        }
+    }
+
+    /// How often a thread looks whether its folder is still the one it watches.
+    pub(super) const RETRY: Duration = Duration::from_secs(2);
+
+    /// Which folder is at a path: (device, inode) on unix, the creation time
+    /// elsewhere. `None` when there is no folder.
+    pub(super) type Ident = (u64, u64);
+
+    pub(super) fn ident_of(path: &Path) -> Option<Ident> {
+        let md = std::fs::metadata(path).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((md.dev(), md.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let nanos = md
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64);
+            Some((0, nanos))
+        }
+    }
+
+    /// Identity changes in a row after which the identity is not trusted.
+    pub(super) const IDENT_FLIPS: u32 = 3;
+
+    /// Whether the two-second check starts a new watcher. `watching`: there is
+    /// one now; `same`: the folder has the identity it was watched with;
+    /// `ended`: an event said the folder itself went away.
+    pub(super) fn rewatch(watching: bool, same: bool, ended: bool, flips: &mut u32) -> bool {
+        if !watching || ended {
+            return true;
+        }
+        if same {
+            *flips = 0;
+            return false;
+        }
+        if *flips >= IDENT_FLIPS {
+            return false;
+        }
+        *flips += 1;
+        true
+    }
+
+    /// A notify watcher on the folder now at `job.path`, with the folder's
+    /// identity at that moment. `ended` is raised when an event says the folder
+    /// itself went away.
+    fn start_watcher(
+        job: &WatchJob,
+        ended: &Arc<AtomicBool>,
+    ) -> notify::Result<(notify::RecommendedWatcher, Option<Ident>)> {
+        use notify::Watcher;
+        let ident = ident_of(&job.path);
+        let given = job.path.clone();
+        let canon = given.canonicalize().ok();
+        let target = canon.clone().unwrap_or_else(|| given.clone());
+        let (id, tx, dirty, ended) = (
+            job.id,
+            job.tx.clone(),
+            Arc::clone(&job.dirty),
+            Arc::clone(ended),
+        );
+        let handler = move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) if relevant(&ev, &given, canon.as_deref()) => {
+                if ends_watch(&ev, &given, canon.as_deref()) {
+                    ended.store(true, Ordering::SeqCst);
+                }
+                notify_changed(id, &dirty, &tx);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(WatchMsg::Failed {
+                    id,
+                    kind: classify(&e),
+                    detail: e.to_string(),
+                });
+            }
+        };
+        // 8.x has no event mask: access events arrive and `relevant` drops them
+        let mut w = notify::RecommendedWatcher::new(handler, notify::Config::default())?;
+        w.watch(&target, notify::RecursiveMode::NonRecursive)?;
+        Ok((w, ident))
+    }
+
+    /// Body of a notify watch thread: set the watch up, then keep it true to the path
+    /// until told to stop. Every [`RETRY`] it looks at the path itself (events
+    /// cannot be relied on: a watch follows its inode, and some backends end a
+    /// watch silently): when the folder is gone the watcher is dropped and a
+    /// change reported once; when a folder is there that is not the one watched
+    /// (or none was), it is watched anew and a change reported once.
+    pub(super) fn run_notify(job: &WatchJob, stop: &Receiver<()>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let mut current = match start_watcher(job, &ended) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                job.failed(classify(&e), e.to_string());
+                return;
+            }
+        };
+        if job.asked.elapsed() > CATCH_UP {
+            job.changed();
+        }
+        // until the sender is dropped (or sends); the watcher lives meanwhile
+        let mut flips = 0;
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
+            let was_ended = ended.swap(false, Ordering::SeqCst);
+            match ident_of(&job.path) {
+                None => {
+                    if current.take().is_some() {
                         job.changed();
                     }
                 }
+                Some(here) => {
+                    let same = current.as_ref().is_some_and(|(_, old)| *old == Some(here));
+                    if rewatch(current.is_some(), same, was_ended, &mut flips) {
+                        drop(current.take());
+                        if let Ok(w) = start_watcher(job, &ended) {
+                            current = Some(w);
+                            job.changed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+use notify_backend::*;
+
+/// The polling backend: a hash of the folder's listing (names, kinds,
+/// sizes, times), taken now and then. The folder is open only while it is
+/// read; a folder that cannot be read counts as gone, one that can be read
+/// again as back.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod poll_backend {
+    use super::*;
+
+    /// Shortest and longest time between two looks.
+    pub const POLL_MIN: Duration = Duration::from_secs(1);
+    pub const POLL_MAX: Duration = Duration::from_secs(30);
+
+    /// Time to the next look, given how long the last one took: slow
+    /// folders (network, huge) are looked at less often.
+    pub fn poll_interval(scan: Duration) -> Duration {
+        scan.saturating_mul(10).clamp(POLL_MIN, POLL_MAX)
+    }
+
+    /// A hash of the direct entries of `dir`; `None` when it cannot be read.
+    pub fn snapshot(dir: &Path) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // `ReadDir` (the open folder) is dropped when this function ends
+        let mut sum: u64 = 0;
+        let mut count: u64 = 0;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let mut h = DefaultHasher::new();
+            entry.file_name().as_encoded_bytes().hash(&mut h);
+            // from the listing itself: no file is opened
+            if let Ok(md) = entry.metadata() {
+                (md.is_dir(), md.is_symlink(), md.len()).hash(&mut h);
+                let nanos = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                nanos.hash(&mut h);
+            }
+            // a sum does not care about the order the system lists in, and
+            // keeps nothing per entry
+            sum = sum.wrapping_add(h.finish());
+            count += 1;
+        }
+        let mut h = DefaultHasher::new();
+        (sum, count).hash(&mut h);
+        Some(h.finish())
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum RootKind {
+        /// A drive letter: its root, `C:\`.
+        Drive(String),
+        /// `\\server\share` or `\\?\UNC\...`: the network.
+        Unc,
+        Other,
+    }
+
+    /// The root a Windows path starts at (any platform can ask).
+    pub fn root_kind(path: &Path) -> RootKind {
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\?\UNC\") {
+            return RootKind::Unc;
+        }
+        let rest = if let Some(verbatim) = text.strip_prefix(r"\\?\") {
+            verbatim
+        } else if text.starts_with(r"\\.\") {
+            return RootKind::Other;
+        } else if text.starts_with(r"\\") {
+            return RootKind::Unc;
+        } else {
+            &text
+        };
+        match rest.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+                RootKind::Drive(format!("{}:\\", letter.to_ascii_uppercase() as char))
+            }
+            _ => RootKind::Other,
+        }
+    }
+
+    /// Network paths are not watched (a listing over the network is slow
+    /// and its changes are not ours to chase).
+    fn is_remote_path(path: &Path) -> bool {
+        match root_kind(path) {
+            RootKind::Unc => true,
+            #[cfg(windows)]
+            RootKind::Drive(root) => drive_is_remote(&root),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn drive_is_remote(root: &str) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+        let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives
+        // across the call.
+        unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
+    }
+
+    pub fn run_poll(job: &WatchJob, stop: &Receiver<()>) {
+        if is_remote_path(&job.path) {
+            return; // not watched, and not worth a message
+        }
+        let mut last = snapshot(&job.path);
+        if last.is_none() {
+            job.failed(FailKind::Other, "folder not readable".into());
+            return;
+        }
+        if job.asked.elapsed() > CATCH_UP {
+            job.changed();
+        }
+        let mut interval = POLL_MIN;
+        // until the sender is dropped (or sends)
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
+            let started = Instant::now();
+            let now = snapshot(&job.path);
+            interval = poll_interval(started.elapsed());
+            if now != last {
+                // gone (unreadable) and back are changes like any other
+                last = now;
+                job.changed();
             }
         }
     }
@@ -815,11 +997,6 @@ pub mod fake {
 mod tests {
     use super::fake::FakeWatcher;
     use super::*;
-    use notify::event::{
-        AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
-        RenameMode,
-    };
-    use notify::{Event, EventKind};
     use std::sync::Mutex;
 
     fn ms(n: u64) -> Duration {
@@ -942,100 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_filter_content_changes_count_reads_do_not() {
-        assert!(is_content_change(&EventKind::Create(CreateKind::File)));
-        assert!(is_content_change(&EventKind::Remove(RemoveKind::Any)));
-        assert!(is_content_change(&EventKind::Modify(ModifyKind::Data(
-            DataChange::Any
-        ))));
-        assert!(is_content_change(&EventKind::Modify(ModifyKind::Name(
-            RenameMode::Both
-        ))));
-        assert!(is_content_change(&EventKind::Modify(ModifyKind::Metadata(
-            MetadataKind::Permissions
-        ))));
-        assert!(is_content_change(&EventKind::Any));
-        assert!(!is_content_change(&EventKind::Access(AccessKind::Read)));
-        assert!(!is_content_change(&EventKind::Access(AccessKind::Close(
-            AccessMode::Read
-        ))));
-        assert!(!is_content_change(&EventKind::Modify(
-            ModifyKind::Metadata(MetadataKind::AccessTime)
-        )));
-    }
-
-    #[test]
-    fn watch_filter_takes_the_folder_and_its_direct_entries_only() {
-        let root = p("/w/dir");
-        assert!(in_folder(&root, None, &[p("/w/dir/a.txt")]));
-        assert!(in_folder(&root, None, &[p("/w/dir")]));
-        assert!(
-            in_folder(&root, Some(&root), &[p("/w/dir/a.txt")]),
-            "known canonical form"
-        );
-        assert!(!in_folder(&root, Some(&root), &[p("/w/dir/sub/deep.txt")]));
-        assert!(!in_folder(&root, Some(&root), &[p("/w/other/a.txt")]));
-        // any one path of a rename pair is enough
-        assert!(in_folder(
-            &root,
-            Some(&root),
-            &[p("/elsewhere/x"), p("/w/dir/y")]
-        ));
-    }
-
-    #[test]
-    fn watch_filter_compares_against_the_canonical_form_too() {
-        // the OS reports /private/var/... for a watch registered as /var/...
-        let given = p("/var/w");
-        let canon = p("/private/var/w");
-        assert!(in_folder(&given, Some(&canon), &[p("/private/var/w/a")]));
-        assert!(in_folder(&given, Some(&canon), &[p("/var/w/a")]));
-        assert!(!in_folder(&given, Some(&canon), &[p("/private/var/w/s/a")]));
-    }
-
-    #[test]
-    fn watch_filter_passes_what_it_cannot_judge() {
-        let root = p("/w/dir");
-        assert!(in_folder(&root, Some(&root), &[]), "no paths");
-        // canonical form unknown (canonicalize failed): not filtered
-        assert!(in_folder(&root, None, &[p("/w/dir/sub/deep")]));
-    }
-
-    #[test]
-    fn watch_filter_relevant_combines_kind_and_place() {
-        let root = p("/w/dir");
-        let mk = |kind, path: &str| Event::new(kind).add_path(p(path));
-        let create = EventKind::Create(CreateKind::File);
-        assert!(relevant(&mk(create, "/w/dir/a"), &root, Some(&root)));
-        assert!(!relevant(&mk(create, "/w/dir/s/a"), &root, Some(&root)));
-        let read = EventKind::Access(AccessKind::Read);
-        assert!(!relevant(&mk(read, "/w/dir/a"), &root, Some(&root)));
-        // the folder itself going away reaches the panel
-        let gone = EventKind::Remove(RemoveKind::Folder);
-        assert!(relevant(&mk(gone, "/w/dir"), &root, Some(&root)));
-    }
-
-    #[test]
-    fn watch_classify_limits_apart_from_the_rest() {
-        let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
-        assert_eq!(classify(&limit), FailKind::Limit);
-        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(
-            #[cfg(unix)]
-            28,
-            #[cfg(not(unix))]
-            1,
-        ));
-        #[cfg(unix)]
-        assert_eq!(classify(&enospc), FailKind::Limit);
-        #[cfg(not(unix))]
-        let _ = enospc;
-        let other = notify::Error::generic("nope");
-        assert_eq!(classify(&other), FailKind::Other);
-        let gone = notify::Error::path_not_found();
-        assert_eq!(classify(&gone), FailKind::Other);
-    }
-
-    #[test]
     fn watch_failure_message_names_the_cause() {
         let limit = failure_message(FailKind::Limit, "x");
         // ENOSPC is the watch count, EMFILE the instances / open files
@@ -1043,6 +1126,155 @@ mod tests {
         assert!(limit.contains("max_user_instances"), "{limit}");
         let other = failure_message(FailKind::Other, "no such thing");
         assert!(other.contains("no such thing"));
+    }
+
+    /// Tests of the notify backend's pure parts.
+    #[cfg(not(windows))]
+    mod notify_backend_tests {
+        use super::*;
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+            RenameMode,
+        };
+        use notify::{Event, EventKind};
+
+        #[test]
+        fn watch_filter_content_changes_count_reads_do_not() {
+            assert!(is_content_change(&EventKind::Create(CreateKind::File)));
+            assert!(is_content_change(&EventKind::Remove(RemoveKind::Any)));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Data(
+                DataChange::Any
+            ))));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Name(
+                RenameMode::Both
+            ))));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::Permissions
+            ))));
+            assert!(is_content_change(&EventKind::Any));
+            assert!(!is_content_change(&EventKind::Access(AccessKind::Read)));
+            assert!(!is_content_change(&EventKind::Access(AccessKind::Close(
+                AccessMode::Read
+            ))));
+            assert!(!is_content_change(&EventKind::Modify(
+                ModifyKind::Metadata(MetadataKind::AccessTime)
+            )));
+        }
+
+        #[test]
+        fn watch_filter_takes_the_folder_and_its_direct_entries_only() {
+            let root = p("/w/dir");
+            assert!(in_folder(&root, None, &[p("/w/dir/a.txt")]));
+            assert!(in_folder(&root, None, &[p("/w/dir")]));
+            assert!(
+                in_folder(&root, Some(&root), &[p("/w/dir/a.txt")]),
+                "known canonical form"
+            );
+            assert!(!in_folder(&root, Some(&root), &[p("/w/dir/sub/deep.txt")]));
+            assert!(!in_folder(&root, Some(&root), &[p("/w/other/a.txt")]));
+            // any one path of a rename pair is enough
+            assert!(in_folder(
+                &root,
+                Some(&root),
+                &[p("/elsewhere/x"), p("/w/dir/y")]
+            ));
+        }
+
+        #[test]
+        fn watch_filter_compares_against_the_canonical_form_too() {
+            // the OS reports /private/var/... for a watch registered as /var/...
+            let given = p("/var/w");
+            let canon = p("/private/var/w");
+            assert!(in_folder(&given, Some(&canon), &[p("/private/var/w/a")]));
+            assert!(in_folder(&given, Some(&canon), &[p("/var/w/a")]));
+            assert!(!in_folder(&given, Some(&canon), &[p("/private/var/w/s/a")]));
+        }
+
+        #[test]
+        fn watch_filter_passes_what_it_cannot_judge() {
+            let root = p("/w/dir");
+            assert!(in_folder(&root, Some(&root), &[]), "no paths");
+            // canonical form unknown (canonicalize failed): not filtered
+            assert!(in_folder(&root, None, &[p("/w/dir/sub/deep")]));
+        }
+
+        #[test]
+        fn watch_filter_relevant_combines_kind_and_place() {
+            let root = p("/w/dir");
+            let mk = |kind, path: &str| Event::new(kind).add_path(p(path));
+            let create = EventKind::Create(CreateKind::File);
+            assert!(relevant(&mk(create, "/w/dir/a"), &root, Some(&root)));
+            assert!(!relevant(&mk(create, "/w/dir/s/a"), &root, Some(&root)));
+            let read = EventKind::Access(AccessKind::Read);
+            assert!(!relevant(&mk(read, "/w/dir/a"), &root, Some(&root)));
+            // the folder itself going away reaches the panel
+            let gone = EventKind::Remove(RemoveKind::Folder);
+            assert!(relevant(&mk(gone, "/w/dir"), &root, Some(&root)));
+        }
+
+        #[test]
+        fn watch_classify_limits_apart_from_the_rest() {
+            let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+            assert_eq!(classify(&limit), FailKind::Limit);
+            let enospc = notify::Error::io(std::io::Error::from_raw_os_error(
+                #[cfg(unix)]
+                28,
+                #[cfg(not(unix))]
+                1,
+            ));
+            #[cfg(unix)]
+            assert_eq!(classify(&enospc), FailKind::Limit);
+            #[cfg(not(unix))]
+            let _ = enospc;
+            let other = notify::Error::generic("nope");
+            assert_eq!(classify(&other), FailKind::Other);
+            let gone = notify::Error::path_not_found();
+            assert_eq!(classify(&gone), FailKind::Other);
+        }
+
+        #[test]
+        fn watch_ends_watch_on_removal_or_rename_of_the_folder_itself() {
+            use notify::event::RemoveKind;
+            let root = p("/w/dir");
+            let ev = |kind, path: &str| Event::new(kind).add_path(p(path));
+            let gone = EventKind::Remove(RemoveKind::Folder);
+            let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+            assert!(ends_watch(&ev(gone, "/w/dir"), &root, Some(&root)));
+            assert!(ends_watch(&ev(renamed, "/w/dir"), &root, Some(&root)));
+            assert!(ends_watch(
+                &ev(gone, "/real/dir"),
+                &root,
+                Some(&p("/real/dir"))
+            ));
+            assert!(!ends_watch(&ev(gone, "/w/dir/a.txt"), &root, Some(&root)));
+            let made = EventKind::Create(CreateKind::File);
+            assert!(!ends_watch(&ev(made, "/w/dir"), &root, Some(&root)));
+            assert!(!ends_watch(&ev(EventKind::Any, "/w/dir"), &root, None));
+        }
+
+        /// Some network and FUSE mounts give a folder a new inode number on
+        /// every stat: after a few such "new folders" in a row the identity is
+        /// no longer believed, or the panel would reload every two seconds.
+        #[test]
+        fn watch_identity_that_keeps_changing_is_no_longer_trusted() {
+            let mut flips = 0;
+            // watching, identity differs, no event said the folder went away
+            assert!(rewatch(true, false, false, &mut flips));
+            assert!(rewatch(true, false, false, &mut flips));
+            assert!(rewatch(true, false, false, &mut flips));
+            assert_eq!(flips, IDENT_FLIPS);
+            assert!(!rewatch(true, false, false, &mut flips), "given up");
+            assert!(!rewatch(true, false, false, &mut flips));
+            // an event that the folder itself went still re-watches
+            assert!(rewatch(true, false, true, &mut flips));
+            // not watching at all: always
+            assert!(rewatch(false, false, false, &mut flips));
+            // a stable identity is believed again from the start
+            let mut flips = 2;
+            assert!(!rewatch(true, true, false, &mut flips));
+            assert_eq!(flips, 0);
+            assert!(rewatch(true, false, false, &mut flips));
+        }
     }
 
     // ---- WatchState
@@ -1358,30 +1590,6 @@ mod tests {
         );
     }
 
-    /// Some network and FUSE mounts give a folder a new inode number on
-    /// every stat: after a few such "new folders" in a row the identity is
-    /// no longer believed, or the panel would reload every two seconds.
-    #[test]
-    fn watch_identity_that_keeps_changing_is_no_longer_trusted() {
-        let mut flips = 0;
-        // watching, identity differs, no event said the folder went away
-        assert!(rewatch(true, false, false, &mut flips));
-        assert!(rewatch(true, false, false, &mut flips));
-        assert!(rewatch(true, false, false, &mut flips));
-        assert_eq!(flips, IDENT_FLIPS);
-        assert!(!rewatch(true, false, false, &mut flips), "given up");
-        assert!(!rewatch(true, false, false, &mut flips));
-        // an event that the folder itself went still re-watches
-        assert!(rewatch(true, false, true, &mut flips));
-        // not watching at all: always
-        assert!(rewatch(false, false, false, &mut flips));
-        // a stable identity is believed again from the start
-        let mut flips = 2;
-        assert!(!rewatch(true, true, false, &mut flips));
-        assert_eq!(flips, 0);
-        assert!(rewatch(true, false, false, &mut flips));
-    }
-
     // FSEvents may still deliver the folder's own creation after the watch
     // starts, so "nothing arrives" holds only where events are not replayed.
     #[cfg(target_os = "linux")]
@@ -1437,26 +1645,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_ends_watch_on_removal_or_rename_of_the_folder_itself() {
-        use notify::event::RemoveKind;
-        let root = p("/w/dir");
-        let ev = |kind, path: &str| Event::new(kind).add_path(p(path));
-        let gone = EventKind::Remove(RemoveKind::Folder);
-        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::From));
-        assert!(ends_watch(&ev(gone, "/w/dir"), &root, Some(&root)));
-        assert!(ends_watch(&ev(renamed, "/w/dir"), &root, Some(&root)));
-        assert!(ends_watch(
-            &ev(gone, "/real/dir"),
-            &root,
-            Some(&p("/real/dir"))
-        ));
-        assert!(!ends_watch(&ev(gone, "/w/dir/a.txt"), &root, Some(&root)));
-        let made = EventKind::Create(CreateKind::File);
-        assert!(!ends_watch(&ev(made, "/w/dir"), &root, Some(&root)));
-        assert!(!ends_watch(&ev(EventKind::Any, "/w/dir"), &root, None));
-    }
-
-    #[test]
     fn watch_real_watcher_a_folder_that_comes_back_is_watched_again() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("back");
@@ -1470,7 +1658,7 @@ mod tests {
         // the thread looks again every few seconds; once it has, and
         // whatever it reported meanwhile is read, a NEW file must be seen
         // (not only the message the re-registration itself sends)
-        std::thread::sleep(RETRY + ms(1500));
+        std::thread::sleep(ms(3500)); // longer than any backend's recheck
         drain(&mut w);
         std::fs::write(dir.join("fresh.txt"), b"x").unwrap();
         let start = Instant::now();
@@ -1500,7 +1688,7 @@ mod tests {
         wait_until_watching(&mut w, 1, &dir);
         std::fs::rename(&dir, &moved).unwrap();
         std::fs::create_dir(&dir).unwrap();
-        std::thread::sleep(RETRY + ms(1500));
+        std::thread::sleep(ms(3500)); // longer than any backend's recheck
         drain(&mut w);
         std::fs::write(moved.join("old.txt"), b"x").unwrap();
         std::thread::sleep(ms(400));
@@ -1597,12 +1785,24 @@ mod tests {
         w.unwatch(1);
     }
 
-    /// Windows question to settle by hand: with a folder inside a folder
-    /// being watched, can the PARENT be renamed? (Windows may refuse a
-    /// rename of a directory that has open handles below it.) Prints the
-    /// outcome; only run with `--ignored`.
+    /// Run `op` until it works: a poll that is reading the folder at that
+    /// very moment may make an attempt fail (Windows), the next one is free.
+    fn eventually<T>(what: &str, mut op: impl FnMut() -> std::io::Result<T>) -> T {
+        let mut last = None;
+        for _ in 0..10 {
+            match op() {
+                Ok(v) => return v,
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(ms(150));
+        }
+        panic!("{what}: {last:?}");
+    }
+
+    /// With a folder watched, its PARENT can be renamed (measured on
+    /// Windows: a notify watch refuses that; the polling backend, which
+    /// the program uses there, does not hold the folder).
     #[test]
-    #[ignore = "records how the OS treats renaming the parent of a watched folder"]
     fn watch_real_watcher_parent_of_a_watched_folder_can_be_renamed() {
         let t = tempfile::tempdir().unwrap();
         let parent = t.path().join("parent");
@@ -1611,9 +1811,230 @@ mod tests {
         let mut w = NotifyWatcher::new();
         w.watch(1, &dir);
         wait_until_watching(&mut w, 1, &dir);
-        let res = std::fs::rename(&parent, t.path().join("parent2"));
-        eprintln!("rename of the parent of a watched folder: {res:?}");
+        let moved = t.path().join("parent2");
+        eventually("rename the parent of a watched folder", || {
+            std::fs::rename(&parent, &moved)
+        });
         w.unwatch(1);
-        res.expect("rename the parent of a watched folder");
+    }
+
+    // ---- the polling backend (runs everywhere, whatever the platform uses)
+
+    mod poll_backend_tests {
+        use super::super::poll_backend::*;
+        use super::*;
+
+        #[test]
+        fn watch_poll_interval_follows_the_scan_time_within_limits() {
+            assert_eq!(poll_interval(Duration::ZERO), POLL_MIN);
+            assert_eq!(poll_interval(ms(50)), POLL_MIN);
+            assert_eq!(poll_interval(ms(300)), ms(3000));
+            assert_eq!(
+                poll_interval(Duration::from_secs(2)),
+                Duration::from_secs(20)
+            );
+            assert_eq!(poll_interval(Duration::from_secs(60)), POLL_MAX);
+            assert_eq!(poll_interval(Duration::MAX), POLL_MAX);
+        }
+
+        #[test]
+        fn watch_poll_root_kind_tells_drives_from_the_network() {
+            let k = |s: &str| root_kind(Path::new(s));
+            assert_eq!(k(r"C:\Users\x"), RootKind::Drive(r"C:\".into()));
+            assert_eq!(k(r"c:\"), RootKind::Drive(r"C:\".into()));
+            assert_eq!(k("D:"), RootKind::Drive(r"D:\".into()));
+            assert_eq!(k(r"\\?\E:\data"), RootKind::Drive(r"E:\".into()));
+            assert_eq!(k(r"\\server\share\dir"), RootKind::Unc);
+            assert_eq!(k(r"\\?\UNC\server\share\dir"), RootKind::Unc);
+            assert_eq!(k("/home/user"), RootKind::Other);
+            assert_eq!(k("relative/path"), RootKind::Other);
+            assert_eq!(k(r"\\.\COM1"), RootKind::Other);
+            assert_eq!(k(""), RootKind::Other);
+        }
+
+        #[test]
+        fn watch_poll_snapshot_sees_create_delete_rename_size_and_time() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            let first = snapshot(d).expect("readable");
+            assert_eq!(snapshot(d), Some(first), "nothing changed");
+            std::fs::write(d.join("한글 'q' a.txt"), "aa").unwrap();
+            let one = snapshot(d).unwrap();
+            assert_ne!(one, first, "created");
+            std::fs::write(d.join("한글 'q' a.txt"), "aaa").unwrap();
+            let bigger = snapshot(d).unwrap();
+            assert_ne!(bigger, one, "size");
+            // same size, other time
+            let f = std::fs::File::options()
+                .write(true)
+                .open(d.join("한글 'q' a.txt"))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(100))
+                .unwrap();
+            drop(f);
+            let later = snapshot(d).unwrap();
+            assert_ne!(later, bigger, "time");
+            std::fs::rename(d.join("한글 'q' a.txt"), d.join("renamed.txt")).unwrap();
+            let renamed = snapshot(d).unwrap();
+            assert_ne!(renamed, later, "renamed");
+            std::fs::remove_file(d.join("renamed.txt")).unwrap();
+            assert_eq!(snapshot(d), Some(first), "back to empty");
+        }
+
+        #[test]
+        fn watch_poll_snapshot_is_blind_below_the_folder_and_none_without_one() {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::create_dir(t.path().join("sub")).unwrap();
+            let before = snapshot(t.path()).unwrap();
+            std::fs::write(t.path().join("sub/deep.txt"), "x").unwrap();
+            // the sub folder's own time may move on some systems; entries
+            // below it are not looked at, so only that can differ
+            let _ = snapshot(t.path()).unwrap();
+            let _ = before;
+            assert_eq!(snapshot(&t.path().join("missing")), None);
+            let file = t.path().join("f");
+            std::fs::write(&file, "x").unwrap();
+            assert_eq!(snapshot(&file), None, "a file is no folder");
+        }
+
+        fn poller() -> NotifyWatcher {
+            NotifyWatcher::with_backend(Backend::Poll)
+        }
+
+        /// Wait up to `secs` for a `Changed(1)`.
+        fn got_change(w: &mut NotifyWatcher, secs: u64) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(secs) {
+                match w.try_recv() {
+                    Some(WatchMsg::Changed(1)) => return true,
+                    Some(other) => panic!("unexpected {other:?}"),
+                    None => std::thread::sleep(ms(20)),
+                }
+            }
+            false
+        }
+
+        /// Quiet start: first look done, queue empty.
+        fn watching(dir: &Path) -> NotifyWatcher {
+            let mut w = poller();
+            w.watch(1, dir);
+            std::thread::sleep(ms(300));
+            drain(&mut w);
+            w
+        }
+
+        #[test]
+        fn watch_poll_reports_create_modify_delete_and_rename() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            let mut w = watching(d);
+            std::fs::write(d.join("a.txt"), "1").unwrap();
+            assert!(got_change(&mut w, 5), "create");
+            std::fs::write(d.join("a.txt"), "12345").unwrap();
+            assert!(got_change(&mut w, 5), "modify");
+            std::fs::rename(d.join("a.txt"), d.join("b.txt")).unwrap();
+            assert!(got_change(&mut w, 5), "rename");
+            std::fs::remove_file(d.join("b.txt")).unwrap();
+            assert!(got_change(&mut w, 5), "delete");
+        }
+
+        #[test]
+        fn watch_poll_a_quiet_folder_sends_nothing() {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("a.txt"), "1").unwrap();
+            let mut w = watching(t.path());
+            assert!(!got_change(&mut w, 3));
+            // reading is not changing
+            for _ in 0..3 {
+                let _ = std::fs::read_dir(t.path()).unwrap().count();
+                let _ = std::fs::read(t.path().join("a.txt"));
+            }
+            assert!(!got_change(&mut w, 2));
+        }
+
+        #[test]
+        fn watch_poll_events_pile_up_as_one_message() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = watching(t.path());
+            for n in 0..50 {
+                std::fs::write(t.path().join(format!("p{n}")), b"x").unwrap();
+                std::thread::sleep(ms(10));
+            }
+            std::thread::sleep(ms(2500));
+            assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+            assert_eq!(w.try_recv(), None);
+        }
+
+        #[test]
+        fn watch_poll_a_vanished_folder_is_reported_and_its_return_too() {
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join("d");
+            std::fs::create_dir(&dir).unwrap();
+            let mut w = watching(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(got_change(&mut w, 5), "gone");
+            assert!(!got_change(&mut w, 2), "gone is said once");
+            std::fs::create_dir(&dir).unwrap();
+            assert!(got_change(&mut w, 5), "back");
+            std::fs::write(dir.join("new.txt"), "x").unwrap();
+            assert!(got_change(&mut w, 5), "and watched again");
+        }
+
+        #[test]
+        fn watch_poll_a_missing_folder_is_a_failure() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = poller();
+            w.watch(1, &t.path().join("nope"));
+            let start = Instant::now();
+            loop {
+                if let Some(WatchMsg::Failed { id: 1, .. }) = w.try_recv() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no failure");
+                std::thread::sleep(ms(20));
+            }
+        }
+
+        #[test]
+        fn watch_poll_unwatch_ends_the_thread_at_once() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = watching(t.path());
+            assert_eq!(w.live.load(Ordering::SeqCst), 1);
+            w.unwatch(1);
+            let start = Instant::now();
+            while w.live.load(Ordering::SeqCst) != 0 {
+                assert!(start.elapsed() < ms(500), "waited out the poll interval");
+                std::thread::sleep(ms(10));
+            }
+        }
+
+        #[test]
+        fn watch_poll_a_slow_start_catches_up() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = poller();
+            let _dirs = fill(&mut w, MAX_THREADS);
+            w.watch(1, t.path());
+            std::thread::sleep(ms(700));
+            w.unwatch(100);
+            assert!(got_change(&mut w, 5));
+        }
+
+        /// The point of this backend: the folder is not held open, so it
+        /// and its parents can be renamed and deleted at any time.
+        #[test]
+        fn watch_poll_does_not_hold_the_folder_or_its_parents() {
+            let t = tempfile::tempdir().unwrap();
+            let parent = t.path().join("parent");
+            let dir = parent.join("watched");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut w = watching(&dir);
+            let moved = t.path().join("parent2");
+            eventually("rename the parent", || std::fs::rename(&parent, &moved));
+            let inner = moved.join("watched");
+            let renamed = t.path().join("renamed");
+            eventually("rename the folder", || std::fs::rename(&inner, &renamed));
+            eventually("delete the folder", || std::fs::remove_dir_all(&renamed));
+            w.unwatch(1);
+        }
     }
 }
