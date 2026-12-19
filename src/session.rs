@@ -928,7 +928,13 @@ pub fn start_path_cmd(path: &str) -> Vec<u8> {
 /// Remote command that changes to `cwd`, then to `target` (see
 /// [`start_path_cmd`] for the forms: `~`, `~/x`, plain paths) and prints the
 /// resulting absolute directory, NUL-terminated.
+///
+/// Home does not go through `cwd`: it is the way out of a folder that was
+/// deleted or cannot be entered any more.
 pub fn cd_cmd(cwd: &[u8], target: &str) -> Vec<u8> {
+    if target == "~" || target.starts_with("~/") {
+        return start_path_cmd(target);
+    }
     [
         b"cd -- ".as_slice(),
         &sh_quote(cwd),
@@ -1571,11 +1577,9 @@ mod tests {
             s("/srv/it's", "sub dir"),
             format!("cd -- '/srv/it'\\''s' && cd -- 'sub dir'{tail}")
         );
-        assert_eq!(s("/x", "~"), format!("cd -- '/x' && cd -- \"$HOME\"{tail}"));
-        assert_eq!(
-            s("/x", "~/a b"),
-            format!("cd -- '/x' && cd -- \"$HOME\"'/a b'{tail}")
-        );
+        // home does not depend on the current folder, which may be gone
+        assert_eq!(s("/x", "~"), format!("cd -- \"$HOME\"{tail}"));
+        assert_eq!(s("/x", "~/a b"), format!("cd -- \"$HOME\"'/a b'{tail}"));
         assert_eq!(s("/x", "-v"), format!("cd -- '/x' && cd -- '-v'{tail}"));
     }
 

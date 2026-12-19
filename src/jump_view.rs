@@ -472,12 +472,23 @@ fn clean(s: &str) -> String {
 /// waits for an answer) and the keys. Enter and Esc always stay: the other
 /// keys are dropped first, then the message is cut; the note stays whole.
 pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
     let full = crate::i18n::t(
         "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
         "Enter go · F3 view · Tab .gitignore · Esc close",
     );
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
+    hint_line_with(full, short, msg, note, width)
+}
+
+/// [`hint_line`] for another popup: its own `full` and `short` key lists.
+pub fn hint_line_with(
+    full: &'static str,
+    short: &'static str,
+    msg: Option<&str>,
+    note: Option<&str>,
+    width: usize,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
     let msg = msg.map(clean).filter(|m| !m.is_empty());
     let note = note.map(clean).filter(|m| !m.is_empty());
     // the title is drawn between the borders with a space on each side
