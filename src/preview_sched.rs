@@ -666,9 +666,12 @@ mod app_tests {
             app.tick();
         }
         assert_eq!(probe.entered.load(Ordering::SeqCst), super::MAX_WORKERS);
+        assert_eq!(probe.count("d.txt"), 0, "skipped positions are not read");
         probe.release();
         wait_until(&mut app, "newest shown", |a| shows(a, "e.txt"));
-        assert_eq!(probe.count("d.txt"), 0, "skipped positions are not read");
+        // once e is shown the idle read-ahead may read d (the line above): at
+        // most that one read, never a second one for the skipped position
+        assert!(probe.count("d.txt") <= 1, "skipped positions are not read");
     }
 
     #[test]

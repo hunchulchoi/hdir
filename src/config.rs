@@ -80,6 +80,10 @@ pub struct Config {
     pub icons: Option<String>,
     /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
     pub clipboard: Option<String>,
+    /// Optional IDE command opened at the active panel's folder (e.g. `"code"`).
+    pub ide: Option<String>,
+    /// Optional terminal command opened at the active panel's folder.
+    pub terminal: Option<String>,
     /// `true` (default) or `false`: ask before quitting. Read leniently by
     /// [`resolve_confirm_quit`], so a wrong type never costs the rest.
     pub confirm_quit: Option<toml::Value>,
@@ -395,6 +399,10 @@ pub struct Settings {
     pub icons: IconMode,
     /// The `clipboard` setting.
     pub clipboard: crate::clipboard::Mode,
+    /// Configured IDE command (trimmed, non-empty).
+    pub ide: Option<String>,
+    /// Configured terminal command (trimmed, non-empty).
+    pub terminal: Option<String>,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
     /// The `splash` setting: show the start screen at startup (default on).
@@ -473,6 +481,18 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
         None => crate::clipboard::Mode::Auto,
     };
+    let ide = config
+        .ide
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let terminal = config
+        .terminal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let confirm_quit = match resolve_confirm_quit(config.confirm_quit.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -525,6 +545,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         lang,
         icons,
         clipboard,
+        ide,
+        terminal,
         confirm_quit,
         splash,
         restore,
@@ -895,6 +917,23 @@ cmd = "x {}"
             s.warnings.iter().any(|w| w.contains("yes")),
             "{:?}",
             s.warnings
+        );
+    }
+
+    #[test]
+    fn ide_and_terminal_settings_are_trimmed_and_empty_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.ide, None);
+        assert_eq!(s.terminal, None);
+        write_cfg(tmp.path(), "ide = \"  cursor  \"\nterminal = \"   \"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.ide.as_deref(), Some("cursor"));
+        assert_eq!(s.terminal, None);
+        write_cfg(tmp.path(), "terminal = \"wezterm start --cwd {dir}\"\n");
+        assert_eq!(
+            load_settings(Some(tmp.path())).terminal.as_deref(),
+            Some("wezterm start --cwd {dir}")
         );
     }
 

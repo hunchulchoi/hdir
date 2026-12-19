@@ -51,11 +51,34 @@ pub use crate::ui::panel_rows;
 /// Reverses one op off the UI thread.
 pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 
+/// Background SHA-256 / MD5 calculation state.
+struct ChecksumJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<ChecksumResult>,
+}
+
+enum ChecksumResult {
+    Single {
+        name: String,
+        result: Result<Option<crate::checksum::Digests>, String>,
+    },
+    Compare {
+        left_name: String,
+        right_name: String,
+        result: Result<Option<(crate::checksum::Digests, crate::checksum::Digests)>, String>,
+    },
+}
+
 /// What a currently open dialog will do once answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// Checksum dialog: copy SHA-256 (0), copy MD5 (1), or close (2).
+    Checksum {
+        sha256: String,
+        md5: String,
+    },
     Mkdir {
         at: PanelsAt,
     },
@@ -207,6 +230,8 @@ enum MenuKind {
     },
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
+    /// Alt+W: copy path format & separator choices.
+    CopyPath(Vec<(crate::clipboard::PathFormat, crate::clipboard::JoinSep)>),
     /// Alt+F1/F2 location picker for `panel`: item 0 is local, then the
     /// drive roots (Windows), then `servers`.
     Location {
@@ -1145,9 +1170,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | CompareFiles | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
             FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
             | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => {
-                Some(ArchiveBlock::Unsupported)
-            }
+            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum | CompareChecksum
+            | OpenIde | OpenTerminal | CopyPathMenu => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1155,7 +1179,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if other {
         return match action {
             Copy | Move => Some(ArchiveBlock::ReadOnly),
-            CompareDirs | CompareFiles => Some(ArchiveBlock::Unsupported),
+            CompareDirs | CompareFiles | CompareChecksum => Some(ArchiveBlock::Unsupported),
             _ => None,
         };
     }
@@ -1482,12 +1506,16 @@ pub struct App {
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
     clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
-    /// An OSC 52 sequence waiting for the main loop to write it between frames.
-    osc_out: Option<Vec<u8>>,
+    /// OSC 52 sequences waiting for the main loop to write between frames.
+    osc_out: std::collections::VecDeque<Vec<u8>>,
     /// An OS clipboard command is running: one at a time, so a held key
     /// cannot pile up processes and the newest copy is never overtaken.
     clip_busy: Arc<AtomicBool>,
+    clip_osc_rx: Receiver<(Vec<u8>, usize)>,
+    clip_osc_tx: Sender<(Vec<u8>, usize)>,
     spawn_rx: Receiver<String>,
+    checksum: Option<ChecksumJob>,
+    pending_checksum: Option<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
     /// ssh ControlPath template (`cm-%C` inside a private directory).
@@ -1757,6 +1785,7 @@ impl App {
 
     pub fn with_trash(left: PathBuf, right: PathBuf, trash: Arc<dyn TrashBackend>) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        let (clip_osc_tx, clip_osc_rx) = mpsc::channel();
         let (zox_tx, zox_rx) = mpsc::channel();
         let (place_tx, place_rx) = mpsc::channel();
         let (pair_tx, pair_rx) = mpsc::channel();
@@ -1884,10 +1913,14 @@ impl App {
             clip_runner: Arc::new(crate::clipboard::RealRunner {
                 timeout: crate::clipboard::OS_TIMEOUT,
             }),
-            osc_out: None,
+            osc_out: std::collections::VecDeque::new(),
             clip_busy: Arc::new(AtomicBool::new(false)),
+            clip_osc_rx,
+            clip_osc_tx,
             spawn_tx,
             spawn_rx,
+            checksum: None,
+            pending_checksum: None,
             cmd: Arc::new(SystemCmd),
             // Windows OpenSSH has no ControlMaster: an empty path means
             // one connection per command (see remote::uses_master)
@@ -4963,6 +4996,20 @@ impl App {
                 }
                 return;
             }
+            MenuKind::CopyPath(choices) => {
+                let choices = choices.clone();
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(&(format, sep)) = choices.get(i) {
+                            self.copy_paths_as(format, sep);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
             MenuKind::History(paths) => {
                 let paths = paths.clone();
                 match event {
@@ -5104,7 +5151,8 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
-        any |= self.osc_out.take().is_some(); // meant for a terminal
+        any |= !self.osc_out.is_empty(); // meant for a terminal
+        self.osc_out.clear();
         self.pending_remote_edit = None;
         any |= self.pending_shell.take().is_some();
         any |= self.pending_run.take().is_some();
@@ -6600,6 +6648,10 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if let Some(cs) = self.checksum.as_ref() {
+                    cs.cancel.store(true, Ordering::Relaxed);
+                    self.status =
+                        Some(crate::i18n::t("체크섬 계산 취소 중…", "Cancelling checksum…").into());
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -6725,6 +6777,11 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
+            Action::Checksum => self.start_checksum_single(),
+            Action::CompareChecksum => self.start_checksum_compare(),
+            Action::OpenIde => self.open_in_ide(),
+            Action::OpenTerminal => self.open_in_terminal(),
+            Action::CopyPathMenu => self.open_copy_path_menu(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),
@@ -7157,40 +7214,355 @@ impl App {
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
-        self.osc_out.take()
+        self.osc_out.pop_front()
     }
 
-    /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
-    /// cursor entry) to the clipboard. A remote panel copies the remote path.
-    fn copy_path(&mut self) {
-        use crate::clipboard::{self as clip, BadPath, Method};
-        let names = self.selected_or_current();
-        if names.is_empty() {
+    /// Alt+E: open the active panel's folder in the configured (or default) IDE.
+    fn open_in_ide(&mut self) {
+        let panel = self.active_panel();
+        if panel.location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 IDE를 열 수 없음",
+                    "Cannot open an IDE on a remote panel",
+                )
+                .into(),
+            );
             return;
         }
-        let panel = self.active_panel();
-        let remote = panel.location.is_remote();
-        let paths: Vec<PathBuf> = names
-            .iter()
-            .map(|n| clip::full_path(&panel.cwd, n, remote))
-            .collect();
-        let text = match clip::join_paths(&paths) {
-            Ok(t) => t,
+        if panel.location.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "검색 결과 목록에서는 IDE를 열 수 없음",
+                    "Cannot open an IDE on a search result list",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cwd = panel.cwd.clone();
+        if let Err(msg) = crate::platform::plain_only(&cwd) {
+            self.status = Some(msg);
+            return;
+        }
+        let path_env = std::env::var_os("PATH");
+        let ide_cmd = self.settings.ide.clone().or_else(|| {
+            launcher::find_default_ide(|p| crate::clipboard::on_path(p, path_env.as_deref()))
+                .map(str::to_owned)
+        });
+        let Some(cmd) = ide_cmd else {
+            self.status = Some(
+                crate::i18n::t(
+                    "설치된 IDE를 찾을 수 없음 (config.toml의 ide 설정 참고)",
+                    "No IDE found (see ide setting in config.toml)",
+                )
+                .into(),
+            );
+            return;
+        };
+        let argv = match launcher::ide_argv(&cmd, &cwd) {
+            Ok(a) => a,
             Err(e) => {
-                let why = match e {
-                    BadPath::NotUtf8 => crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8"),
-                    BadPath::Control => {
-                        crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
-                    }
-                };
-                self.status = Some(crate::tr!(
-                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
-                    "Not copied ({why}): pasting could split lines or run commands"
-                ));
+                self.status = Some(e);
                 return;
             }
         };
-        let n = paths.len();
+        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+            Ok(()) => crate::tr!("IDE로 열기: {cmd}", "Opened in IDE: {cmd}"),
+            Err(e) => crate::tr!("IDE 실행 실패: {e}", "Failed to open IDE: {e}"),
+        });
+    }
+
+    /// Alt+N: open a new terminal window at the active panel's folder.
+    fn open_in_terminal(&mut self) {
+        let panel = self.active_panel();
+        if panel.location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 새 터미널을 열 수 없음",
+                    "Cannot open a terminal on a remote panel",
+                )
+                .into(),
+            );
+            return;
+        }
+        if panel.location.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "검색 결과 목록에서는 새 터미널을 열 수 없음",
+                    "Cannot open a terminal on a search result list",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cwd = panel.cwd.clone();
+        if let Err(msg) = crate::platform::plain_only(&cwd) {
+            self.status = Some(msg);
+            return;
+        }
+        let path_env = std::env::var_os("PATH");
+        let argv = match launcher::terminal_argv(
+            launcher::TargetOs::current(),
+            self.settings.terminal.as_deref(),
+            &cwd,
+            |p| crate::clipboard::on_path(p, path_env.as_deref()),
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                self.status = Some(e);
+                return;
+            }
+        };
+        let name = argv[0].to_string_lossy().into_owned();
+        self.status = Some(match self.launcher.spawn_detached(&argv, &cwd) {
+            Ok(()) => crate::tr!("새 터미널 열기: {name}", "Opened terminal: {name}"),
+            Err(e) => crate::tr!("터미널 실행 실패: {e}", "Failed to open terminal: {e}"),
+        });
+    }
+
+    fn cursor_local_file(&self, idx: usize) -> Result<(String, PathBuf), String> {
+        let p = &self.panels[idx];
+        if p.location.is_remote() {
+            return Err(crate::i18n::t(
+                "원격 파일 체크섬은 아직 지원하지 않음",
+                "Remote file checksums are not supported yet",
+            )
+            .to_string());
+        }
+        if p.location.is_archive() {
+            return Err(crate::i18n::t(
+                "압축 파일 안의 항목은 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum inside an archive",
+            )
+            .to_string());
+        }
+        let Some(entry) = p.current() else {
+            return Err(crate::i18n::t("선택된 파일 없음", "No file selected").to_string());
+        };
+        if matches!(entry.kind, EntryKind::Dir | EntryKind::Parent) {
+            return Err(crate::i18n::t(
+                "폴더는 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum of a folder",
+            )
+            .to_string());
+        }
+        if matches!(entry.kind, EntryKind::Symlink { .. }) {
+            return Err(crate::i18n::t(
+                "심볼릭 링크는 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum of a symlink",
+            )
+            .to_string());
+        }
+        let path = p.entry_path(entry);
+        Ok((entry.name.clone(), path))
+    }
+
+    fn start_checksum_single(&mut self) {
+        let (name, path) = match self.cursor_local_file(self.active) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        if let Some(prev) = self.checksum.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let name_bg = name.clone();
+        std::thread::Builder::new()
+            .name("hdir-checksum".into())
+            .spawn(move || {
+                let res = crate::checksum::hash_file(&path, &cancel_bg, |_| {})
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ChecksumResult::Single {
+                    name: name_bg,
+                    result: res,
+                });
+            })
+            .ok();
+        self.checksum = Some(ChecksumJob { cancel, rx });
+        self.status = Some(crate::tr!(
+            "체크섬 계산 중: {name}… (Esc 취소)",
+            "Calculating checksum: {name}… (Esc to cancel)"
+        ));
+    }
+
+    fn start_checksum_compare(&mut self) {
+        let (left_name, left_path) = match self.cursor_local_file(0) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        let (right_name, right_path) = match self.cursor_local_file(1) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        if let Some(prev) = self.checksum.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("hdir-checksum".into())
+            .spawn(move || {
+                let both = (|| -> Result<Option<_>, String> {
+                    let Some(l) = crate::checksum::hash_file(&left_path, &cancel_bg, |_| {})
+                        .map_err(|e| e.to_string())?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(r) = crate::checksum::hash_file(&right_path, &cancel_bg, |_| {})
+                        .map_err(|e| e.to_string())?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((l, r)))
+                })();
+                let _ = tx.send(ChecksumResult::Compare {
+                    left_name,
+                    right_name,
+                    result: both,
+                });
+            })
+            .ok();
+        self.checksum = Some(ChecksumJob { cancel, rx });
+        self.status = Some(
+            crate::i18n::t(
+                "양쪽 파일 체크섬 비교 중… (Esc 취소)",
+                "Comparing file checksums… (Esc to cancel)",
+            )
+            .into(),
+        );
+    }
+
+    fn tick_checksum(&mut self) -> bool {
+        let mut changed = false;
+        if self.dialog.is_none()
+            && let Some((dlg, pending, status)) = self.pending_checksum.take()
+        {
+            self.dialog = Some((dlg, pending));
+            if status.is_some() {
+                self.status = status;
+            }
+            changed = true;
+        }
+        let Some(job) = self.checksum.as_ref() else {
+            return changed;
+        };
+        let msg = match job.rx.try_recv() {
+            Ok(m) => m,
+            Err(TryRecvError::Empty) => return changed,
+            Err(TryRecvError::Disconnected) => {
+                self.checksum = None;
+                self.status = None;
+                return true;
+            }
+        };
+        self.checksum = None;
+        let show = |app: &mut App, dlg: Dialog, pending: PendingAction, status: Option<String>| {
+            if app.dialog.is_none() {
+                app.dialog = Some((dlg, pending));
+                app.status = status;
+            } else {
+                app.pending_checksum = Some((dlg, pending, status));
+            }
+        };
+        match msg {
+            ChecksumResult::Single { name, result } => match result {
+                Ok(Some(d)) => {
+                    let lines = crate::checksum::single_lines(&name, &d);
+                    let opts = vec![
+                        crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
+                        crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
+                        crate::i18n::t("닫기", "Close").to_string(),
+                    ];
+                    show(
+                        self,
+                        Dialog::choice_with_default(
+                            crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
+                            lines,
+                            opts,
+                            0,
+                        ),
+                        PendingAction::Checksum {
+                            sha256: d.sha256,
+                            md5: d.md5,
+                        },
+                        None,
+                    );
+                }
+                Ok(None) => {
+                    self.status =
+                        Some(crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled").into());
+                }
+                Err(e) => {
+                    self.status = Some(crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"));
+                }
+            },
+            ChecksumResult::Compare {
+                left_name,
+                right_name,
+                result,
+            } => match result {
+                Ok(Some((l, r))) => {
+                    let (same, lines) =
+                        crate::checksum::compare_lines(&left_name, &l, &right_name, &r);
+                    let opts = vec![
+                        crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
+                        crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
+                        crate::i18n::t("닫기", "Close").to_string(),
+                    ];
+                    let status = Some(
+                        if same {
+                            crate::i18n::t("체크섬 일치", "Checksums match")
+                        } else {
+                            crate::i18n::t("체크섬 불일치", "Checksums differ")
+                        }
+                        .into(),
+                    );
+                    show(
+                        self,
+                        Dialog::choice_with_default(
+                            crate::i18n::t("체크섬 비교", "Compare checksums"),
+                            lines,
+                            opts,
+                            2,
+                        ),
+                        PendingAction::Checksum {
+                            sha256: l.sha256,
+                            md5: l.md5,
+                        },
+                        status,
+                    );
+                }
+                Ok(None) => {
+                    self.status = Some(
+                        crate::i18n::t("체크섬 비교 취소됨", "Checksum compare cancelled").into(),
+                    );
+                }
+                Err(e) => {
+                    self.status = Some(crate::tr!(
+                        "체크섬 비교 실패: {e}",
+                        "Checksum compare failed: {e}"
+                    ));
+                }
+            },
+        }
+        true
+    }
+
+    fn copy_raw_text(&mut self, text: &str, ok_status: String) {
+        use crate::clipboard::{self as clip, Method};
         match clip::decide(self.settings.clipboard, &self.clip_env) {
             Method::Unavailable => {
                 self.status = Some(
@@ -7203,7 +7575,304 @@ impl App {
             }
             Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
                 Ok(bytes) => {
-                    self.osc_out = Some(bytes);
+                    self.osc_out.push_back(bytes);
+                    self.status = Some(ok_status);
+                }
+                Err(clip::TooLarge) => {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                            "Too much to copy (over the OSC 52 limit)",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            Method::Os(cmd) => {
+                if self.clip_busy.swap(true, Ordering::SeqCst) {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "이전 클립보드 복사가 아직 진행 중",
+                            "The previous clipboard copy is still running",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                struct Busy(Arc<AtomicBool>);
+                impl Drop for Busy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let busy = Busy(Arc::clone(&self.clip_busy));
+                let data = clip::encode_stdin(cmd.encoding, text);
+                let runner = Arc::clone(&self.clip_runner);
+                let tx = self.spawn_tx.clone();
+                let started = std::thread::Builder::new()
+                    .name("hdir-clipboard".into())
+                    .spawn(move || {
+                        let _busy = busy;
+                        if let Err(e) = runner.run(&cmd, data) {
+                            let _ = tx.send(crate::tr!(
+                                "클립보드 복사 실패: {e}",
+                                "Clipboard copy failed: {e}"
+                            ));
+                        }
+                    });
+                self.status = Some(match started {
+                    Ok(_) => ok_status,
+                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
+                });
+            }
+        }
+    }
+
+    /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
+    /// cursor entry) to the clipboard. A remote panel copies the remote path.
+    fn copy_path(&mut self) {
+        use crate::clipboard::{JoinSep, PathFormat};
+        self.copy_paths_as(PathFormat::Absolute, JoinSep::Newline);
+    }
+
+    /// Alt+W: open a menu to copy paths in another format and separator.
+    fn open_copy_path_menu(&mut self) {
+        use crate::clipboard::{JoinSep, PathFormat};
+        if self.selected_or_current().is_empty() {
+            return;
+        }
+        let remote_host = self
+            .active_panel()
+            .location
+            .session()
+            .map(|s| s.name.clone());
+        let mut choices = vec![
+            (PathFormat::Absolute, JoinSep::Newline),
+            (PathFormat::Absolute, JoinSep::Space),
+            (PathFormat::Relative, JoinSep::Newline),
+            (PathFormat::Relative, JoinSep::Space),
+            (PathFormat::Name, JoinSep::Newline),
+            (PathFormat::Name, JoinSep::Space),
+        ];
+        let mut items = vec![
+            crate::i18n::t("절대 경로 (줄바꿈)", "Absolute path (newline)").to_string(),
+            crate::i18n::t("절대 경로 (공백)", "Absolute path (space)").to_string(),
+            crate::i18n::t("상대 경로 (줄바꿈)", "Relative path (newline)").to_string(),
+            crate::i18n::t("상대 경로 (공백)", "Relative path (space)").to_string(),
+            crate::i18n::t("파일명만 (줄바꿈)", "File name only (newline)").to_string(),
+            crate::i18n::t("파일명만 (공백)", "File name only (space)").to_string(),
+        ];
+        if let Some(host) = remote_host {
+            choices.push((PathFormat::Remote, JoinSep::Newline));
+            choices.push((PathFormat::Remote, JoinSep::Space));
+            items.push(crate::tr!(
+                "원격 {host}:/경로 (줄바꿈)",
+                "Remote {host}:/path (newline)"
+            ));
+            items.push(crate::tr!(
+                "원격 {host}:/경로 (공백)",
+                "Remote {host}:/path (space)"
+            ));
+        }
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("경로 복사", "Copy path"), items, 0),
+            kind: MenuKind::CopyPath(choices),
+        });
+    }
+
+    fn copy_paths_as(
+        &mut self,
+        format: crate::clipboard::PathFormat,
+        sep: crate::clipboard::JoinSep,
+    ) {
+        use crate::clipboard::{self as clip, BadPath, Method, PathFormat};
+        let names = self.selected_or_current();
+        if names.is_empty() {
+            return;
+        }
+        let panel = self.active_panel();
+        let remote_host = panel.location.session().map(|s| s.name.clone());
+        let cwd = panel.cwd.clone();
+
+        // For local panels, refuse Windows alias paths (trailing dot/space or \\?\)
+        // so plain-text clipboard content never names a different item.
+        if remote_host.is_none() {
+            for n in &names {
+                let p = panel.path_of(n);
+                if let Err(msg) = crate::platform::plain_only(&p) {
+                    self.status = Some(msg);
+                    return;
+                }
+            }
+        }
+
+        // Local Relative needs project_root (.git walk), which calls stat(); run it
+        // off the UI thread so slow NFS/SMB mounts never freeze the UI.
+        if format == PathFormat::Relative && remote_host.is_none() {
+            let method = clip::decide(self.settings.clipboard, &self.clip_env);
+            if matches!(method, Method::Unavailable) {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if self.clip_busy.swap(true, Ordering::SeqCst) {
+                self.status = Some(
+                    crate::i18n::t(
+                        "이전 클립보드 복사가 아직 진행 중",
+                        "The previous clipboard copy is still running",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            let runner = Arc::clone(&self.clip_runner);
+            let tx = self.spawn_tx.clone();
+            let osc_tx = self.clip_osc_tx.clone();
+            let busy_flag = Arc::clone(&self.clip_busy);
+            let n = names.len();
+            let started = std::thread::Builder::new()
+                .name("hdir-clipboard".into())
+                .spawn(move || {
+                    struct Busy(Arc<AtomicBool>);
+                    impl Drop for Busy {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _busy = Busy(busy_flag);
+                    let base = clip::project_root(&cwd).unwrap_or_else(|| cwd.clone());
+                    let mut formatted = Vec::with_capacity(names.len());
+                    for name in &names {
+                        match clip::format_path(&cwd, name, PathFormat::Relative, Some(&base), None)
+                        {
+                            Ok(s) => formatted.push(s),
+                            Err(e) => {
+                                let why = match e {
+                                    BadPath::NotUtf8 => {
+                                        crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8")
+                                    }
+                                    BadPath::Control => crate::i18n::t(
+                                        "제어 문자가 든 이름",
+                                        "a name has control characters",
+                                    ),
+                                };
+                                let _ = tx.send(crate::tr!(
+                                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                                    "Not copied ({why}): pasting could split lines or run commands"
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    let text = match clip::format_many(&formatted, sep) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let _ = tx.send(
+                                crate::i18n::t(
+                                    "복사할 수 없음 (제어 문자가 든 이름): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                                    "Not copied (a name has control characters): pasting could split lines or run commands",
+                                )
+                                .into(),
+                            );
+                            return;
+                        }
+                    };
+                    match method {
+                        Method::Unavailable => {}
+                        Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                            Ok(bytes) => {
+                                let _ = osc_tx.send((bytes, formatted.len()));
+                            }
+                            Err(clip::TooLarge) => {
+                                let _ = tx.send(
+                                    crate::i18n::t(
+                                        "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                                        "Too much to copy (over the OSC 52 limit)",
+                                    )
+                                    .into(),
+                                );
+                            }
+                        },
+                        Method::Os(cmd) => {
+                            let data = clip::encode_stdin(cmd.encoding, &text);
+                            if let Err(e) = runner.run(&cmd, data) {
+                                let _ = tx.send(crate::tr!(
+                                    "클립보드 복사 실패: {e}",
+                                    "Clipboard copy failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                });
+            self.status = Some(match started {
+                Ok(_) => crate::tr!("{n}개 경로 복사 중…", "Copying {n} path(s)…"),
+                Err(e) => {
+                    self.clip_busy.store(false, Ordering::SeqCst);
+                    crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}")
+                }
+            });
+            return;
+        }
+
+        let base = (format == PathFormat::Relative).then_some(cwd.as_path());
+        let mut formatted = Vec::with_capacity(names.len());
+        for n in &names {
+            match clip::format_path(&cwd, n, format, base, remote_host.as_deref()) {
+                Ok(s) => formatted.push(s),
+                Err(e) => {
+                    let why = match e {
+                        BadPath::NotUtf8 => {
+                            crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8")
+                        }
+                        BadPath::Control => {
+                            crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
+                        }
+                    };
+                    self.status = Some(crate::tr!(
+                        "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                        "Not copied ({why}): pasting could split lines or run commands"
+                    ));
+                    return;
+                }
+            }
+        }
+        let text = match clip::format_many(&formatted, sep) {
+            Ok(t) => t,
+            Err(_) => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "복사할 수 없음 (제어 문자가 든 이름): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                        "Not copied (a name has control characters): pasting could split lines or run commands",
+                    )
+                    .into(),
+                );
+                return;
+            }
+        };
+        self.send_to_clipboard(&text, formatted.len());
+    }
+
+    fn send_to_clipboard(&mut self, text: &str, n: usize) {
+        use crate::clipboard::{self as clip, Method};
+        match clip::decide(self.settings.clipboard, &self.clip_env) {
+            Method::Unavailable => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+            }
+            Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                Ok(bytes) => {
+                    self.osc_out.push_back(bytes);
                     self.status = Some(crate::tr!(
                         "{n}개 경로를 터미널로 보냄 (OSC 52)",
                         "Sent {n} path(s) to the terminal (OSC 52)"
@@ -7238,7 +7907,7 @@ impl App {
                     }
                 }
                 let busy = Busy(Arc::clone(&self.clip_busy));
-                let data = clip::encode_stdin(cmd.encoding, &text);
+                let data = clip::encode_stdin(cmd.encoding, text);
                 let runner = Arc::clone(&self.clip_runner);
                 let tx = self.spawn_tx.clone();
                 let started = std::thread::Builder::new()
@@ -9057,6 +9726,7 @@ impl App {
             | self.tick_restore()
             | self.tick_compare()
             | self.tick_dircmp()
+            | self.tick_checksum()
             | self.props.tick()
             | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -9157,6 +9827,14 @@ impl App {
     /// Show the newest finished background-spawn result.
     fn tick_spawn(&mut self) -> bool {
         let mut changed = false;
+        while let Ok((bytes, n)) = self.clip_osc_rx.try_recv() {
+            self.osc_out.push_back(bytes);
+            self.status = Some(crate::tr!(
+                "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                "Sent {n} path(s) to the terminal (OSC 52)"
+            ));
+            changed = true;
+        }
         while let Ok(msg) = self.spawn_rx.try_recv() {
             self.status = Some(msg);
             changed = true;
@@ -10782,6 +11460,16 @@ impl App {
             (PendingAction::TrashAfterProblem { paths }, DialogResult::Chosen(1)) => {
                 self.queue_trash(paths, true);
             }
+            (PendingAction::Checksum { sha256, md5: _ }, DialogResult::Chosen(0)) => {
+                self.copy_raw_text(
+                    &sha256,
+                    crate::i18n::t("SHA-256 복사됨", "SHA-256 copied").into(),
+                );
+            }
+            (PendingAction::Checksum { sha256: _, md5 }, DialogResult::Chosen(1)) => {
+                self.copy_raw_text(&md5, crate::i18n::t("MD5 복사됨", "MD5 copied").into());
+            }
+            (PendingAction::Checksum { .. }, _) => {}
             (
                 PendingAction::RemoteDelete {
                     panel,
@@ -11941,7 +12629,10 @@ mod tests {
         let (_t, mut app) = configured("[keys.bind]\ncopy = [\"c\"]\n", Some("truecolor"));
         press(&mut app, KeyCode::F(1));
         let text = page_text(&app);
-        let copy = text.lines().find(|l| l.contains("복사")).unwrap();
+        let copy = text
+            .lines()
+            .find(|l| l.trim_end().ends_with("  복사"))
+            .unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
     }
 
@@ -13013,7 +13704,7 @@ mod tests {
         #[test]
         fn what_only_a_terminal_can_do_is_dropped_with_the_reason() {
             let (_t, mut app) = fixture();
-            app.osc_out = Some(b"x".to_vec());
+            app.osc_out.push_back(b"x".to_vec());
             assert!(app.cancel_pending_actions("no terminal"));
             assert!(app.take_osc52().is_none());
             assert_eq!(app.status.as_deref(), Some("no terminal"));
@@ -21678,6 +22369,377 @@ mod tests {
                 osc_text(&bytes),
                 crate::clipboard::base64("/srv/한 글/it's.txt".as_bytes())
             );
+        }
+
+        #[test]
+        fn copy_path_menu_local_copies_relative_name_and_space_sep() {
+            let (t, _c, mut app, _f) = env(true, false, "");
+            fs::create_dir(t.path().join(".git")).unwrap();
+            let sub = t.path().join("src");
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("a.rs"), "1").unwrap();
+            fs::write(sub.join("b.rs"), "2").unwrap();
+            app.panels[0].cwd = sub;
+            app.panels[0].reload();
+            app.panels[0].selected.insert("a.rs".into());
+            app.panels[0].selected.insert("b.rs".into());
+
+            // Alt+W opens the menu with 6 local options
+            app.panel_action(Action::CopyPathMenu);
+            let menu = app.menu.as_ref().expect("copy path menu open");
+            assert_eq!(menu.menu.items.len(), 6);
+
+            // Option 3: Relative path (space)
+            let (fmt, sep) = match &menu.kind {
+                MenuKind::CopyPath(v) => v[3],
+                other => panic!("unexpected menu kind: {other:?}"),
+            };
+            assert_eq!(
+                (fmt, sep),
+                (
+                    crate::clipboard::PathFormat::Relative,
+                    crate::clipboard::JoinSep::Space
+                )
+            );
+            app.menu = None;
+            app.copy_paths_as(fmt, sep);
+            let start = std::time::Instant::now();
+            let got = loop {
+                app.tick_spawn();
+                if let Some(bytes) = app.take_osc52() {
+                    break bytes;
+                }
+                assert!(start.elapsed().as_secs() < 5, "osc52 worker timed out");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let want = format!(
+                "{} {}",
+                Path::new("src").join("a.rs").to_string_lossy(),
+                Path::new("src").join("b.rs").to_string_lossy()
+            );
+            assert_eq!(osc_text(&got), crate::clipboard::base64(want.as_bytes()));
+
+            // Name only (newline)
+            app.copy_paths_as(
+                crate::clipboard::PathFormat::Name,
+                crate::clipboard::JoinSep::Newline,
+            );
+            let got = app.take_osc52().expect("osc52 queued");
+            assert_eq!(osc_text(&got), crate::clipboard::base64(b"a.rs\nb.rs"));
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("2")));
+        }
+
+        #[test]
+        fn copy_path_menu_remote_adds_host_prefix_options() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            let host = sess.name.clone();
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv/app");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "a.log".into(),
+                os_name: "a.log".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+
+            app.panel_action(Action::CopyPathMenu);
+            let menu = app.menu.as_ref().expect("copy path menu open");
+            assert_eq!(menu.menu.items.len(), 8);
+
+            // Option 6: Remote host:/path (newline)
+            let (fmt, sep) = match &menu.kind {
+                MenuKind::CopyPath(v) => v[6],
+                other => panic!("unexpected menu kind: {other:?}"),
+            };
+            app.menu = None;
+            app.copy_paths_as(fmt, sep);
+            let got = app.take_osc52().expect("osc52 queued");
+            let want = format!("{host}:/srv/app/a.log");
+            assert_eq!(osc_text(&got), crate::clipboard::base64(want.as_bytes()));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_alias_name_is_refused_for_copy_path_and_menu() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "foo.".into(),
+                os_name: "foo.".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+            app.copy_paths_as(
+                crate::clipboard::PathFormat::Name,
+                crate::clipboard::JoinSep::Newline,
+            );
+            assert!(app.take_osc52().is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+        }
+    }
+
+    mod open_ide_terminal {
+        use super::*;
+
+        struct RecordLauncher {
+            calls: std::sync::Mutex<Vec<(Vec<OsString>, PathBuf)>>,
+        }
+
+        impl crate::launcher::Launcher for RecordLauncher {
+            fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn spawn_detached(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((argv.to_vec(), cwd.to_path_buf()));
+                Ok(())
+            }
+            fn wait_key(&self) {}
+        }
+
+        #[test]
+        fn open_ide_and_terminal_spawn_detached_in_panel_cwd() {
+            let (_t, mut app) = configured(
+                "ide = \"cursor --reuse-window\"\nterminal = \"kitty --single-instance\"\n",
+                Some("truecolor"),
+            );
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            let cwd = app.panels[0].cwd.clone();
+
+            app.panel_action(Action::OpenIde);
+            app.panel_action(Action::OpenTerminal);
+
+            let calls = rec.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[0],
+                (
+                    vec![
+                        OsString::from("cursor"),
+                        OsString::from("--reuse-window"),
+                        cwd.as_os_str().to_owned()
+                    ],
+                    cwd.clone()
+                )
+            );
+            assert_eq!(
+                calls[1],
+                (
+                    vec![
+                        OsString::from("kitty"),
+                        OsString::from("--single-instance"),
+                        cwd.as_os_str().to_owned()
+                    ],
+                    cwd
+                )
+            );
+        }
+
+        #[test]
+        fn open_ide_and_terminal_refuse_remote_panel() {
+            let (_t, mut app) =
+                configured("ide = \"code\"\nterminal = \"kitty\"\n", Some("truecolor"));
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+
+            app.panel_action(Action::OpenIde);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("IDE")));
+            app.panel_action(Action::OpenTerminal);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("터미널")));
+            assert!(rec.calls.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn open_ide_and_terminal_refuse_list_panel() {
+            let (t, mut app) =
+                configured("ide = \"code\"\nterminal = \"kitty\"\n", Some("truecolor"));
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            app.panels[0].location = Location::List(Arc::new(crate::feed::ListSession {
+                id: 1,
+                root: t.path().to_path_buf(),
+                query: "find".into(),
+                capped: false,
+                back_focus: None,
+            }));
+
+            app.panel_action(Action::OpenIde);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("목록")));
+            app.panel_action(Action::OpenTerminal);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("목록")));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn open_ide_and_terminal_refuse_windows_alias_folder() {
+            let (_t, mut app) =
+                configured("ide = \"code\"\nterminal = \"wt.exe\"\n", Some("truecolor"));
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            app.panels[0].cwd = PathBuf::from(r"\\?\C:\x\foo.");
+
+            app.panel_action(Action::OpenIde);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+            app.panel_action(Action::OpenTerminal);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+        }
+    }
+
+    mod checksum_actions {
+        use super::*;
+
+        fn wait_checksum(app: &mut App) {
+            let start = std::time::Instant::now();
+            while app.checksum.is_some() {
+                assert!(start.elapsed().as_secs() < 10, "checksum worker timed out");
+                app.tick_checksum();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn checksum_single_and_compare_work_and_refuse_remote() {
+            let (t, mut app) = fixture();
+            let a = t.path().join("a.bin");
+            let b = t.path().join("b.bin");
+            fs::write(&a, b"abc").unwrap();
+            fs::write(&b, b"abc").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            let ia = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "a.bin")
+                .unwrap();
+            let ib = app.panels[1]
+                .entries
+                .iter()
+                .position(|e| e.name == "b.bin")
+                .unwrap();
+            app.panels[0].cursor = ia;
+            app.panels[1].cursor = ib;
+
+            // Single checksum
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            match app.dialog.take() {
+                Some((Dialog::Choice { message, .. }, PendingAction::Checksum { sha256, md5 })) => {
+                    assert_eq!(
+                        sha256,
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                    );
+                    assert_eq!(md5, "900150983cd24fb0d6963f7d28e17f72");
+                    assert!(message.iter().any(|l| l.contains(&sha256)));
+                }
+                other => panic!("unexpected dialog: {other:?}"),
+            }
+
+            // Compare matching files
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("일치")));
+            app.dialog = None;
+
+            // Compare differing files
+            fs::write(&b, b"xyz").unwrap();
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("불일치")));
+            app.dialog = None;
+
+            // Remote panel refused
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panel_action(Action::Checksum);
+            assert!(app.checksum.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("원격")));
+
+            // Open dialog is never clobbered by a finishing checksum
+            let (t2, mut app2) = fixture();
+            let f = t2.path().join("x.bin");
+            fs::write(&f, b"abc").unwrap();
+            app2.panels[0].reload();
+            app2.panels[0].cursor = app2.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "x.bin")
+                .unwrap();
+            app2.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app2.panel_action(Action::Checksum);
+            wait_checksum(&mut app2);
+            assert!(matches!(
+                app2.dialog,
+                Some((Dialog::Input { .. }, PendingAction::Notice))
+            ));
+            assert!(app2.pending_checksum.is_some());
+            app2.dialog = None;
+            assert!(app2.tick_checksum());
+            assert!(matches!(
+                app2.dialog,
+                Some((Dialog::Choice { .. }, PendingAction::Checksum { .. }))
+            ));
+
+            // Parent (..) is refused
+            app2.dialog = None;
+            app2.panels[0].cursor = 0; // ".."
+            app2.panel_action(Action::Checksum);
+            assert!(app2.checksum.is_none());
+            assert!(app2.status.as_deref().is_some_and(|s| s.contains("폴더")));
+
+            // Esc cancels active checksum
+            app2.panels[0].cursor = app2.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "x.bin")
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app2.checksum = Some(ChecksumJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            app2.panel_action(Action::CancelJob);
+            assert!(cancel.load(Ordering::Relaxed));
+            drop(tx);
+            assert!(app2.tick_checksum());
+            assert!(app2.checksum.is_none());
+            assert!(app2.status.is_none());
         }
     }
 

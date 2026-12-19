@@ -46,7 +46,7 @@ fn run(
     let mut dirty = true;
     while app.running {
         // Between frames, so the escape sequence never lands inside a draw.
-        if let Some(bytes) = app.take_osc52() {
+        while let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
         // keys that were already waiting before this frame was drawn were
