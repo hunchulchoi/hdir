@@ -1152,15 +1152,18 @@ fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     if !job.is_empty() {
         message.push(job.to_string());
     }
-    // Default to Skip so a stray Enter never destroys data.
+    // Default to Skip so a stray Enter never destroys data. The harmless
+    // answers come first and the choice stops at the ends, so one or two
+    // steps either way from the default never land on an overwrite.
     Dialog::choice_with_default(
         crate::i18n::t("덮어쓰기 확인", "Confirm overwrite"),
         message,
-        ["Overwrite", "Skip", "Overwrite all", "Skip all", "Cancel"]
+        ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
             .map(String::from)
             .to_vec(),
-        1,
+        0,
     )
+    .no_wrap()
 }
 
 pub struct App {
@@ -1194,6 +1197,10 @@ pub struct App {
     ask_guard_len: Duration,
     /// The question on screen, to put it back to waiting.
     ask_open: Option<Asked>,
+    /// The key that gave the last answer (a held key repeats it).
+    ask_last_key: Option<KeyCode>,
+    /// The question on screen was asked for (Alt+J), not opened by itself.
+    ask_by_user: bool,
     /// Rename failures to show once nothing else has the keyboard.
     stranded_waiting: Vec<(String, Vec<(String, String)>)>,
     /// The job whose question was answered last (its next question follows
@@ -1478,6 +1485,8 @@ impl App {
             ask_ignore_until: None,
             ask_guard_len: Duration::ZERO,
             ask_open: None,
+            ask_last_key: None,
+            ask_by_user: false,
             stranded_waiting: Vec::new(),
             ask_answered: None,
             mono: Instant::now,
@@ -7003,9 +7012,10 @@ impl App {
                     ),
                     job.to_string(),
                 ],
-                ["Go on", "Cancel"].map(String::from).to_vec(),
-                1,
-            ),
+                ["Cancel", "Go on"].map(String::from).to_vec(),
+                0,
+            )
+            .no_wrap(),
             PendingAction::ExtractLarge,
         )
     }
@@ -7545,6 +7555,16 @@ impl App {
     }
 
     /// Show a rename-failure notice that had to wait.
+    pub fn leftover_notices(&self) -> Vec<String> {
+        self.stranded_waiting
+            .iter()
+            .map(|(cause, left)| {
+                let names: Vec<String> = left.iter().map(|(n, o)| format!("{n} → {o}")).collect();
+                format!("{cause}: {}", names.join(", "))
+            })
+            .collect()
+    }
+
     fn open_waiting_stranded(&mut self) {
         if self.stranded_waiting.is_empty() || !self.calm() {
             return;
@@ -7820,6 +7840,7 @@ impl App {
             self.ask_guard_len = self.ask_guard;
             self.ask_ignore_until = None;
         }
+        self.ask_by_user = wanted;
         if wanted {
             // asked for: the job's next questions follow at once, as long as
             // no other key is pressed
@@ -8161,7 +8182,11 @@ impl App {
                 QuestionKey::Dialog => {}
             }
         }
+        let before = self.ask_answered;
         self.dispatch_dialog_key(key);
+        if self.ask_answered != before {
+            self.ask_last_key = Some(self.dialog_key(key).code);
+        }
         self.open_pending_conflict();
     }
 
@@ -8181,19 +8206,36 @@ impl App {
         let chord = mapped
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // Tab moves the choice only in a question the user asked for; in
+        // one that opened by itself it is the key that switches panels
+        let tab = matches!(mapped.code, KeyCode::Tab | KeyCode::BackTab);
         let for_question = !chord
             && matches!(
                 mapped.code,
-                KeyCode::Esc
-                    | KeyCode::Enter
-                    | KeyCode::Tab
-                    | KeyCode::BackTab
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Char(_)
-            );
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(_)
+            )
+            || tab && !chord && self.ask_by_user;
         if !for_question {
             return QuestionKey::Elsewhere;
+        }
+        let len = if self.ask_guard_len.is_zero() {
+            self.ask_guard
+        } else {
+            self.ask_guard_len
+        };
+        // a key held down repeats the one that just answered: for it the
+        // full guard counts from that answer, not the short one between
+        // consecutive questions
+        if !self.ask_guard.is_zero()
+            && self.ask_last_key == Some(mapped.code)
+            && let Some((j, at)) = self.ask_answered
+            && Some(j) == self.job.as_ref().map(|r| r.id)
+            && now.saturating_duration_since(at) < Duration::from_secs(1)
+        {
+            let until = at + self.ask_guard;
+            if self.ask_ignore_until.is_none_or(|u| u < until) {
+                self.ask_ignore_until = Some(until);
+            }
         }
         let guarded = self.ask_ignore_until.is_some_and(|u| now < u);
         let answer_letter = matches!(mapped.code, KeyCode::Char(_))
@@ -8201,13 +8243,16 @@ impl App {
                 // a trial on a copy: does this letter pick an option?
                 !matches!(d.clone().handle_key(mapped), DialogResult::Pending)
             });
+        // a plain key the panel has a use for (`:`, `+`, Space, vim's j/k, ...)
+        // is no typing for the question: it does its own work, like a chord
+        if matches!(mapped.code, KeyCode::Char(_))
+            && !answer_letter
+            && self.settings.keymap.lookup(Context::Panel, key).is_some()
+        {
+            return QuestionKey::Elsewhere;
+        }
         let typing = matches!(mapped.code, KeyCode::Char(_)) && !answer_letter;
         if guarded || typing {
-            let len = if self.ask_guard_len.is_zero() {
-                self.ask_guard
-            } else {
-                self.ask_guard_len
-            };
             self.ask_ignore_until = (!len.is_zero()).then(|| now + len);
             return QuestionKey::Swallow;
         }
@@ -8438,7 +8483,7 @@ impl App {
                 self.start_job(kind, sources, &input);
             }
             (PendingAction::ExtractLarge, result) => {
-                self.answer_job(if result == DialogResult::Chosen(0) {
+                self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
                 } else {
                     ConflictAnswer::Cancel
@@ -8500,10 +8545,10 @@ impl App {
             }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
-                    DialogResult::Chosen(0) => ConflictAnswer::Overwrite,
-                    DialogResult::Chosen(1) => ConflictAnswer::Skip,
-                    DialogResult::Chosen(2) => ConflictAnswer::OverwriteAll,
-                    DialogResult::Chosen(3) => ConflictAnswer::SkipAll,
+                    DialogResult::Chosen(0) => ConflictAnswer::Skip,
+                    DialogResult::Chosen(1) => ConflictAnswer::SkipAll,
+                    DialogResult::Chosen(3) => ConflictAnswer::Overwrite,
+                    DialogResult::Chosen(4) => ConflictAnswer::OverwriteAll,
                     _ => ConflictAnswer::Cancel,
                 };
                 self.answer_job(answer);
@@ -10458,7 +10503,9 @@ mod tests {
         press(&mut app, KeyCode::F(5));
         press(&mut app, KeyCode::Enter);
         wait_dialog(&mut app);
-        press(&mut app, KeyCode::Right); // default Skip -> Overwrite all
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Right); // Skip -> ... -> Overwrite all
+        }
         press(&mut app, KeyCode::Enter);
         let mut dialogs = 0;
         let start = std::time::Instant::now();
@@ -17331,7 +17378,7 @@ mod tests {
         let (tmp, mut app) = fixture_job();
         start_conflict(&mut app, &tmp);
         match &app.dialog.as_ref().unwrap().0 {
-            Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
+            Dialog::Choice { selected, .. } => assert_eq!(*selected, 0),
             d => panic!("{d:?}"),
         }
         press(&mut app, KeyCode::Enter); // bare Enter must be Skip
@@ -17371,7 +17418,7 @@ mod tests {
         press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
         press(&mut app, KeyCode::Enter);
         match &app.dialog.as_ref().expect("conflict dialog queued").0 {
-            Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
+            Dialog::Choice { selected, .. } => assert_eq!(*selected, 0),
             d => panic!("{d:?}"),
         }
         press(&mut app, KeyCode::Esc);
@@ -22281,7 +22328,7 @@ mod tests {
             let start = Instant::now();
             while app.job.is_some() {
                 if matches!(app.dialog, Some((_, PendingAction::Conflict))) {
-                    press(&mut app, KeyCode::Left); // default is Skip; pick Overwrite
+                    press(&mut app, KeyCode::Char('o')); // default is Skip; pick Overwrite
                     press(&mut app, KeyCode::Enter);
                 }
                 app.tick();
@@ -23425,7 +23472,7 @@ mod tests {
             // the answer to a question that may come long after the
             // confirmation defaults to "Cancel"
             assert!(
-                matches!(app.dialog, Some((Dialog::Choice { selected: 1, .. }, _))),
+                matches!(app.dialog, Some((Dialog::Choice { selected: 0, .. }, _))),
                 "{:?}",
                 app.dialog
             );
@@ -23444,7 +23491,7 @@ mod tests {
             press(&mut app, KeyCode::F(5));
             press(&mut app, KeyCode::Enter);
             wait_dialog(&mut app);
-            press(&mut app, KeyCode::Left);
+            press(&mut app, KeyCode::Right);
             press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert_eq!(
@@ -25042,7 +25089,7 @@ mod tests {
             }
             assert!(app.dialog.is_some());
             advance(150); // past a quarter of the guard, far short of all of it
-            press(&mut app, KeyCode::Char('s'));
+            press(&mut app, KeyCode::Char('c')); // another key than the last answer
             wait_idle(&mut app);
         }
 
@@ -25244,7 +25291,7 @@ mod tests {
             press(&mut app, KeyCode::Right);
             press(&mut app, KeyCode::Left);
             match &app.dialog.as_ref().unwrap().0 {
-                Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
+                Dialog::Choice { selected, .. } => assert_eq!(*selected, 0),
                 d => panic!("{d:?}"),
             }
             press(&mut app, KeyCode::Enter); // the default: Skip
@@ -25343,6 +25390,197 @@ mod tests {
                 matches!(app.dialog, Some((_, PendingAction::Notice))),
                 "shown once the screen is calm"
             );
+        }
+
+        // ---- third review: Tab, bound keys, a held key, a notice at quit ----
+
+        fn choice_of(app: &App) -> (Vec<String>, usize) {
+            match &app.dialog.as_ref().expect("a question").0 {
+                Dialog::Choice {
+                    options, selected, ..
+                } => (options.clone(), *selected),
+                d => panic!("{d:?}"),
+            }
+        }
+
+        #[test]
+        fn tab_after_a_pause_goes_to_the_panel_not_to_overwrite_all() {
+            for key in [KeyCode::Tab, KeyCode::BackTab] {
+                let (tmp, mut app) = question_at_t0();
+                advance(500);
+                press(&mut app, key);
+                press(&mut app, KeyCode::Enter);
+                assert!(
+                    !matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                    "{key:?}: the question went back to waiting"
+                );
+                assert!(app.pending_conflict.is_some());
+                assert_eq!(dst_a(&tmp), "OLD");
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn a_question_opened_from_the_list_lets_tab_move_the_choice_safely() {
+            let (tmp, mut app) = question_at_t0();
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT); // back to waiting
+            app.dialog = None;
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            press(&mut app, KeyCode::Tab);
+            let (opts, sel) = choice_of(&app);
+            assert_eq!(
+                opts[sel], "Skip all",
+                "one step from the default is harmless"
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "OLD");
+        }
+
+        #[test]
+        fn one_or_two_steps_from_the_default_never_reach_an_overwrite() {
+            let (_tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            let (opts, sel) = choice_of(&app);
+            assert_eq!(
+                opts,
+                ["Skip", "Skip all", "Cancel", "Overwrite", "Overwrite all"]
+            );
+            assert_eq!(opts[sel], "Skip");
+            // Left does not wrap round to the end
+            press(&mut app, KeyCode::Left);
+            press(&mut app, KeyCode::Left);
+            assert_eq!(choice_of(&app).1, 0);
+            for _ in 0..2 {
+                press(&mut app, KeyCode::Right);
+                let (o, s) = choice_of(&app);
+                assert!(!o[s].starts_with("Overwrite"), "{}", o[s]);
+            }
+            // the letters are the same as before
+            press(&mut app, KeyCode::Char('c'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn the_large_extraction_question_starts_on_the_harmless_answer() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            let id = app.job.as_ref().unwrap().id;
+            app.pending_large = Some(5 << 30);
+            app.ask_fresh = Some(id);
+            app.open_pending_conflict();
+            let (opts, sel) = choice_of(&app);
+            assert_eq!(opts, ["Cancel", "Go on"]);
+            assert_eq!(sel, 0);
+            press(&mut app, KeyCode::Left);
+            assert_eq!(choice_of(&app).1, 0, "no wrap onto Go on");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(app.queue.rows().iter().any(|j| j.state == State::Cancelled));
+        }
+
+        #[test]
+        fn a_key_bound_in_the_panel_is_no_typing_for_the_question() {
+            // `:` opens the command line; the `o` that follows is typed there
+            let (tmp, mut app) = question_at_t0();
+            advance(450);
+            press(&mut app, KeyCode::Char(':'));
+            assert!(app.cmdline.is_some(), "the colon went to the panel");
+            advance(100);
+            press(&mut app, KeyCode::Char('o'));
+            assert_eq!(app.cmdline.as_ref().unwrap().value, "o");
+            assert_eq!(dst_a(&tmp), "OLD");
+            press(&mut app, KeyCode::Esc);
+            finish_by_skipping(&mut app);
+            assert_eq!(dst_a(&tmp), "OLD");
+        }
+
+        #[test]
+        fn vim_letters_that_move_the_cursor_go_to_the_panel() {
+            let (tmp, mut app) = fixture_job();
+            let cfg = config_with("[keys]\npreset = \"vim\"\n");
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            confirm(&mut app, KeyCode::F(5), "a.txt");
+            wait_dialog(&mut app);
+            advance(500);
+            let before = app.panels[0].cursor;
+            press(&mut app, KeyCode::Char('j'));
+            assert!(
+                !matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                "j went to the panel"
+            );
+            assert_ne!(app.panels[0].cursor, before);
+            assert_eq!(dst_a(&tmp), "OLD");
+            // and an answer letter still belongs to the question
+            finish_by_skipping(&mut app);
+            assert_eq!(dst_a(&tmp), "OLD");
+        }
+
+        #[test]
+        fn a_held_key_answers_one_question_not_the_next_ones() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(tmp.path().join("src").join(n), "NEW").unwrap();
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[0].reload();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            select_names(&mut app, &["a.txt", "b.txt", "c.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            advance(700);
+            press(&mut app, KeyCode::Char('o')); // the first answer
+            let start = Instant::now();
+            while app.job.is_some() && app.dialog.is_none() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            // the key stays down: the first repeat after the delay, then 30 ms
+            advance(300);
+            press(&mut app, KeyCode::Char('o'));
+            for _ in 0..40 {
+                advance(30);
+                press(&mut app, KeyCode::Char('o'));
+            }
+            assert!(app.dialog.is_some(), "still asking");
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Esc);
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "NEW");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "OLD"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/c.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn a_rename_notice_still_waiting_at_quit_is_not_lost() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':'));
+            app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
+            let left = app.leftover_notices();
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(
+                left[0].contains("a.tmp") && left[0].contains("boom"),
+                "{left:?}"
+            );
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(app.leftover_notices().is_empty(), "shown: nothing is left");
         }
 
         // N5: the notice does not hide a fresh message

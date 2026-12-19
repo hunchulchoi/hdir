@@ -73,6 +73,13 @@ fn main() -> ExitCode {
             app.unfinished_note()
         );
     }
+    // Rename failures that never got their turn on screen.
+    for line in app.leftover_notices() {
+        eprintln!(
+            "hdir: {}: {line}",
+            hdir::tr!("이름 변경 실패", "rename failed")
+        );
+    }
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
