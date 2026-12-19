@@ -2023,10 +2023,10 @@ view        = []
     #[test]
     fn properties_can_be_rebound_under_keys_bind() {
         assert_eq!(Action::from_name("properties"), Some(Action::Properties));
-        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"Alt+J\"\n"));
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"Alt+U\"\n"));
         assert_eq!(w, Vec::<String>::new());
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('j'), ALT),
+            look(&km, Context::Panel, KeyCode::Char('u'), ALT),
             Some(Action::Properties)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::Char('i'), ALT), None);
