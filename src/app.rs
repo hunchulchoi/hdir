@@ -22065,6 +22065,24 @@ mod tests {
     }
 
     #[test]
+    fn backslash_in_the_tree_goes_to_the_top_folder() {
+        let (t, mut app) = fixture();
+        cursor_to(&mut app, "adir");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        tree_inside(&mut app, t.path());
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        let tree = app.tree.as_ref().expect("tree open");
+        let top = tree.root.clone();
+        assert_ne!(tree.cursor(), top.as_path(), "it starts deep inside");
+        press(&mut app, KeyCode::Char('\\'));
+        let tree = app.tree.as_ref().expect("still open");
+        assert_eq!(tree.cursor(), top.as_path());
+        assert!(tree.is_expanded(&top), "nothing was closed");
+    }
+
+    #[test]
     fn alt_f10_opens_the_tree_on_the_current_folder_and_enter_goes_there() {
         let (t, mut app) = fixture();
         let root = app.panels[0].cwd.clone();

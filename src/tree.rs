@@ -2433,12 +2433,14 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
     let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
     // the longest of these that fits between the corners; the ways up stay
+    // longest
     let forms = [
         [&arrows, &up, &top, &all, &search, &enter, &esc],
         [&arrows, &up, &top, &all_short, &search, &enter, &esc],
         [&arrows, &up, &top, &all_short, &search, &None, &esc],
         [&None, &up, &top, &None, &search, &enter, &esc],
         [&None, &up, &top, &None, &None, &None, &esc],
+        [&None, &None, &top, &None, &None, &None, &esc],
     ]
     .map(|f| {
         f.into_iter()
@@ -3613,7 +3615,7 @@ mod tests {
                 for cols in [40u16, 60, 80, 100, 120, 200] {
                     let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
                     assert!(
-                        UnicodeWidthStr::width(text.as_str()) + 4 <= cols as usize || cols < 60,
+                        UnicodeWidthStr::width(text.as_str()) + 4 <= cols as usize,
                         "{lang:?} {cols}: {text}"
                     );
                     let (up, top) = match lang {
@@ -3634,6 +3636,36 @@ mod tests {
         let km = crate::keymap::build(&cfg).0;
         let text = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 120));
         assert!(text.contains("F4 top") && !text.contains(" up"), "{text}");
+    }
+
+    /// Nothing is cut off on a small screen either: the way to the top and
+    /// the way out are drawn whole.
+    #[test]
+    fn the_hint_is_drawn_whole_on_a_narrow_screen() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for cols in [24u16, 30, 40, 50] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
+                    assert!(
+                        text.contains('\\') && text.contains("Esc"),
+                        "{cols}: {text}"
+                    );
+                    let mut t = tree();
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, 5))
+                            .unwrap();
+                    term.draw(|f| render(f, &mut t, &theme, &text, false, &Footer::default()))
+                        .unwrap();
+                    let bottom = text_rows(term.backend().buffer())[4].clone();
+                    assert!(
+                        bottom.contains(&format!(" {text} ")),
+                        "{cols}: {bottom} / {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
