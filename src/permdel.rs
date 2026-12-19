@@ -2493,7 +2493,8 @@ mod tests {
         let ids = |p: &Path, follow: bool| {
             let real = file_id(p, follow)?;
             if !follow && p.file_name() == Some(OsStr::new("f.txt")) && !odd.replace(!odd.get()) {
-                return Ok(FileId(real.0, real.1 ^ 1));
+                // far from any real inode: a neighbour's (^ 1) can be home's
+                return Ok(FileId(real.0, !real.1));
             }
             Ok(real)
         };

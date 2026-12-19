@@ -2374,8 +2374,9 @@ fn key_text(km: &crate::keymap::Keymap, action: crate::keymap::Action) -> Option
         .map(ToString::to_string)
 }
 
-/// The hint in the tree's bottom border, with the keys as configured.
-pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
+/// The hint in the bottom border of a tree `cols` wide, with the keys as
+/// configured. A narrow one leaves the less needed keys out.
+pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     use crate::keymap::Action;
     if let HintMode::Search(scope) | HintMode::Fuzzy(scope) = mode {
         let fuzzy = matches!(mode, HintMode::Fuzzy(_));
@@ -2405,26 +2406,53 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
             "Expanding… {n} folders · Esc stop"
         );
     }
-    let mut parts = vec![crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string()];
     let pair = (
         key_text(km, Action::ExpandAll),
         key_text(km, Action::CollapseAll),
     );
-    match pair {
-        (Some(e), Some(c)) => parts.push(crate::tr!(
-            "{e} {c} 전체 펼침·접음",
-            "{e} {c} all open·close"
+    let all = match pair {
+        (Some(e), Some(c)) => Some((
+            crate::tr!("{e} {c} 전체 펼침·접음", "{e} {c} all open·close"),
+            crate::tr!("{e} {c} 모두", "{e} {c} all"),
         )),
-        (Some(e), None) => parts.push(crate::tr!("{e} 전체 펼침", "{e} open all")),
-        (None, Some(c)) => parts.push(crate::tr!("{c} 전체 접음", "{c} close all")),
-        (None, None) => {}
-    }
-    if let Some(k) = key_text(km, Action::Search) {
-        parts.push(crate::tr!("{k} 검색", "{k} search"));
-    }
-    parts.push(crate::i18n::t("Enter 이동", "Enter go").to_string());
-    parts.push(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
-    parts.join(" · ")
+        (Some(e), None) => Some((
+            crate::tr!("{e} 전체 펼침", "{e} open all"),
+            crate::tr!("{e} 펼침", "{e} open"),
+        )),
+        (None, Some(c)) => Some((
+            crate::tr!("{c} 전체 접음", "{c} close all"),
+            crate::tr!("{c} 접음", "{c} close"),
+        )),
+        (None, None) => None,
+    };
+    let (all, all_short) = all.unzip();
+    let arrows = Some(crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string());
+    let up = key_text(km, Action::Parent).map(|k| crate::tr!("{k} 위로", "{k} up"));
+    let top = key_text(km, Action::Home).map(|k| crate::tr!("{k} 최상위", "{k} top"));
+    let search = key_text(km, Action::Search).map(|k| crate::tr!("{k} 검색", "{k} search"));
+    let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
+    let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
+    // the longest of these that fits between the corners; the ways up stay
+    // longest
+    let forms = [
+        [&arrows, &up, &top, &all, &search, &enter, &esc],
+        [&arrows, &up, &top, &all_short, &search, &enter, &esc],
+        [&arrows, &up, &top, &all_short, &search, &None, &esc],
+        [&None, &up, &top, &None, &search, &enter, &esc],
+        [&None, &up, &top, &None, &None, &None, &esc],
+        [&None, &None, &top, &None, &None, &None, &esc],
+    ]
+    .map(|f| {
+        f.into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let room = usize::from(cols).saturating_sub(4);
+    let fits = |f: &&String| unicode_width::UnicodeWidthStr::width(f.as_str()) <= room;
+    let last = forms.len() - 1;
+    forms.iter().find(fits).unwrap_or(&forms[last]).clone()
 }
 
 /// The note under the search when nothing matches in the opened folders:
@@ -3579,6 +3607,68 @@ mod tests {
     }
 
     #[test]
+    fn the_hint_shows_the_keys_that_go_up_and_to_the_top_at_every_width() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for cols in [40u16, 60, 80, 100, 120, 200] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
+                    assert!(
+                        UnicodeWidthStr::width(text.as_str()) + 4 <= cols as usize,
+                        "{lang:?} {cols}: {text}"
+                    );
+                    let (up, top) = match lang {
+                        crate::i18n::Lang::Ko => ("Backspace 위로", "\\ 최상위"),
+                        _ => ("Backspace up", "\\ top"),
+                    };
+                    assert!(text.contains(up) && text.contains(top), "{cols}: {text}");
+                }
+                let wide = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, 120));
+                for k in ["←→", "* _", "/ ", "Enter", "Esc"] {
+                    assert!(wide.contains(k), "{k}: {wide}");
+                }
+            }
+        }
+        // the configured keys, and nothing for an unbound one
+        let cfg: crate::keymap::KeysConfig =
+            toml::from_str("[tree]\nhome = [\"F4\"]\nparent = []\n").unwrap();
+        let km = crate::keymap::build(&cfg).0;
+        let text = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 120));
+        assert!(text.contains("F4 top") && !text.contains(" up"), "{text}");
+    }
+
+    /// Nothing is cut off on a small screen either: the way to the top and
+    /// the way out are drawn whole.
+    #[test]
+    fn the_hint_is_drawn_whole_on_a_narrow_screen() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for cols in [24u16, 30, 40, 50] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
+                    assert!(
+                        text.contains('\\') && text.contains("Esc"),
+                        "{cols}: {text}"
+                    );
+                    let mut t = tree();
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, 5))
+                            .unwrap();
+                    term.draw(|f| render(f, &mut t, &theme, &text, false, &Footer::default()))
+                        .unwrap();
+                    let bottom = text_rows(term.backend().buffer())[4].clone();
+                    assert!(
+                        bottom.contains(&format!(" {text} ")),
+                        "{cols}: {bottom} / {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_hint_names_the_configured_keys_and_fits_80_columns() {
         use unicode_width::UnicodeWidthStr;
         for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
@@ -3590,7 +3680,7 @@ mod tests {
                     HintMode::Search(Scope::Opened),
                     HintMode::Search(Scope::All),
                 ] {
-                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode, 80));
                     // " {hint} " in a border of 80 columns, minus the corners
                     assert!(
                         UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
@@ -3609,18 +3699,19 @@ mod tests {
             }
         }
         let km = crate::keymap::Keymap::preset("mdir").unwrap();
-        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 80));
         assert!(idle.contains("* _") && idle.contains("/ search"), "{idle}");
         // remapped keys are the ones shown; an unbound action is left out
         let cfg: crate::keymap::KeysConfig =
             toml::from_str("[tree]\nexpand_all = [\"F4\"]\nsearch = []\n").unwrap();
         let km = crate::keymap::build(&cfg).0;
-        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 80));
         assert!(idle.contains("F4 _"), "{idle}");
         assert!(!idle.contains("search"), "{idle}");
         // the walking hint counts
-        let walking =
-            crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Walking(42)));
+        let walking = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            hint(&km, HintMode::Walking(42), 80)
+        });
         assert!(
             walking.contains("42") && walking.contains("Esc stop"),
             "{walking}"
@@ -6234,15 +6325,17 @@ mod tests {
                     HintMode::Fuzzy(Scope::Opened),
                     HintMode::Fuzzy(Scope::All),
                 ] {
-                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode, 80));
                     assert!(text.contains("Ctrl+G"), "{lang:?} {mode:?}: {text}");
                     assert!(
                         UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
                         "{lang:?} {preset} {mode:?}: {text}"
                     );
                 }
-                let on = crate::i18n::with_lang(lang, || hint(&km, HintMode::Fuzzy(Scope::All)));
-                let off = crate::i18n::with_lang(lang, || hint(&km, HintMode::Search(Scope::All)));
+                let on =
+                    crate::i18n::with_lang(lang, || hint(&km, HintMode::Fuzzy(Scope::All), 80));
+                let off =
+                    crate::i18n::with_lang(lang, || hint(&km, HintMode::Search(Scope::All), 80));
                 assert_ne!(on, off, "the hint says which way the key turns it");
             }
         }
