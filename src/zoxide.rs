@@ -24,7 +24,8 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(3);
 /// ageing keeps it about 10,000 folders at most).
 pub const MAX_ROWS: usize = 20_000;
 
-/// The most bytes of its answer that are read.
+/// The most bytes of its answer that are parsed (the whole answer is read,
+/// then cut here).
 pub const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 /// One folder zoxide knows, with its score (zoxide's own scale).

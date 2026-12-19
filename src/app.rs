@@ -3627,7 +3627,9 @@ impl App {
             at: now,
         }]);
         let cfg = self.settings.dir_jump;
-        if cfg.zoxide && cfg.update_zoxide {
+        // zoxide (and the shell after it) reads plain paths: a part ending in
+        // a dot or space would be stored as another folder on Windows
+        if cfg.zoxide && cfg.update_zoxide && crate::platform::plain_only(path).is_ok() {
             self.zoxide_add(path);
         }
     }
@@ -16410,6 +16412,27 @@ mod tests {
             drop(t);
         }
 
+        #[cfg(windows)]
+        #[test]
+        fn zoxide_is_not_told_a_path_windows_would_read_as_another_folder() {
+            let fake = Fake::new(Ok(vec![]));
+            let (t, _c, mut app) = dj_app("[dir_jump]\nupdate_zoxide = true\n", Some(fake.clone()));
+            // `foo.` without `\\?\` is read as `foo` by zoxide and the shell
+            app.count_visit(Path::new(r"C:\hdir-test\foo."), 5);
+            app.count_visit(Path::new(r"C:\hdir-test\bar"), 5);
+            let start = Instant::now();
+            while fake.added.lock().unwrap().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                *fake.added.lock().unwrap(),
+                [PathBuf::from(r"C:\hdir-test\bar")]
+            );
+            drop(t);
+        }
+
         #[test]
         fn a_job_question_does_not_open_over_the_dir_jump_popup_and_waits_for_alt_j() {
             crate::i18n::with_lang(crate::i18n::Lang::En, || {
@@ -27062,6 +27085,31 @@ mod tests {
             app.tick();
             app.finish_visits();
             let archived = app.panels[0].cwd.clone();
+            assert!(
+                !app.visits.entries().iter().any(|e| e.path == archived),
+                "{:?}",
+                app.visits.entries()
+            );
+        }
+
+        #[test]
+        fn leaving_from_an_archive_panel_does_not_count_its_pending_stay() {
+            let (_t, mut app) = env();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            open_zip(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            app.visits = crate::frecency::Frecency::default();
+            let archived = app.panels[0].cwd.clone();
+            // a stay that would be counted if the panel were a local folder
+            app.visit_watch = [
+                Some(VisitWatch {
+                    path: archived.clone(),
+                    since: 1_700_000_000,
+                    counted: false,
+                }),
+                None,
+            ];
+            app.finish_visits();
             assert!(
                 !app.visits.entries().iter().any(|e| e.path == archived),
                 "{:?}",
