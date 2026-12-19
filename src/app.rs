@@ -4436,6 +4436,9 @@ impl App {
             }
             KeyCode::Up => tree.search_step(-1),
             KeyCode::Down => tree.search_step(1),
+            // Home and End move the caret of the query: not the list's
+            KeyCode::PageUp => tree.search_page(-1),
+            KeyCode::PageDown => tree.search_page(1),
             KeyCode::Tab => {
                 tree.search_toggle_scope();
                 again = true;
@@ -4498,6 +4501,7 @@ impl App {
                 self.read_tree(wanted);
             }
             Action::Collapse => tree.collapse(),
+            Action::Parent => tree.go_parent(),
             Action::Search => tree.search_open(),
             Action::ExpandAll => match tree.all_target() {
                 Some(dir) => self.start_walk(dir),
@@ -10807,6 +10811,7 @@ impl App {
                     query: tree.search_query().to_string(),
                     caret: tree.search_caret(),
                     count,
+                    searching: find.searching,
                 });
             }
             crate::tree::render(frame, tree, &self.theme, &hint, self.icons_on, &footer);
@@ -18672,6 +18677,73 @@ mod tests {
         alt_f10(&mut app);
         settle_tree(&mut app);
         (t, app, root, gate)
+    }
+
+    #[test]
+    fn the_matches_show_beside_the_tree_and_page_keys_move_through_them() {
+        {
+            let (_t, mut app, root, _g) = find_tree("");
+            press(&mut app, KeyCode::Char('/'));
+            press(&mut app, KeyCode::Tab);
+            assert!(
+                !draw_text(&mut app, 100, 24).contains("찾은 폴더"),
+                "no query yet: the plain tree"
+            );
+            type_keys(&mut app, "d-");
+            advance(300);
+            app.tick();
+            settle_find(&mut app);
+            let (pos, total) = app.tree.as_ref().unwrap().search_status();
+            assert!(total >= 2 && pos == 1, "{pos}/{total}");
+            let screen = draw_text(&mut app, 100, 24);
+            assert!(screen.contains(&format!("찾은 폴더 1/{total}")), "{screen}");
+            assert!(screen.contains("d-only"), "{screen}");
+            // Home and End are the query's caret, not the list's
+            press(&mut app, KeyCode::Home);
+            assert_eq!(app.tree.as_ref().unwrap().search_caret(), 0);
+            press(&mut app, KeyCode::End);
+            assert_eq!(app.tree.as_ref().unwrap().search_caret(), 2);
+            assert_eq!(app.tree.as_ref().unwrap().search_status().0, 1);
+            press(&mut app, KeyCode::PageDown);
+            assert_eq!(app.tree.as_ref().unwrap().search_status().0, total);
+            press(&mut app, KeyCode::PageUp);
+            assert_eq!(app.tree.as_ref().unwrap().search_status().0, 1);
+            // a narrow screen keeps the tree alone
+            assert!(!draw_text(&mut app, 50, 20).contains("찾은 폴더"));
+            // Enter ends the search: the plain tree, on the match
+            press(&mut app, KeyCode::Down);
+            let at = app.tree.as_ref().unwrap().cursor().to_path_buf();
+            press(&mut app, KeyCode::Enter);
+            assert!(!draw_text(&mut app, 100, 24).contains("찾은 폴더"));
+            assert_eq!(app.tree.as_ref().unwrap().cursor(), at);
+            // Esc too
+            press(&mut app, KeyCode::Char('/'));
+            type_keys(&mut app, "d");
+            assert!(draw_text(&mut app, 100, 24).contains("찾은 폴더"));
+            press(&mut app, KeyCode::Esc);
+            assert!(!draw_text(&mut app, 100, 24).contains("찾은 폴더"));
+            let _ = root;
+        }
+    }
+
+    #[test]
+    fn backspace_in_the_tree_goes_up_one_level_and_in_the_search_it_deletes() {
+        let (_t, mut app) = fixture();
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        let t = app.tree.as_ref().unwrap();
+        let here = t.cursor().to_path_buf();
+        assert!(t.is_expanded(&here), "the start folder is open");
+        let up = crate::platform::parent_exact(&here).unwrap();
+        press(&mut app, KeyCode::Backspace);
+        let t = app.tree.as_ref().unwrap();
+        assert_eq!(t.cursor(), up);
+        assert!(t.is_expanded(&here), "nothing was collapsed");
+        press(&mut app, KeyCode::Char('/'));
+        type_keys(&mut app, "ab");
+        press(&mut app, KeyCode::Backspace);
+        let t = app.tree.as_ref().unwrap();
+        assert_eq!(t.search_query(), "a", "the search input kept the key");
     }
 
     #[test]

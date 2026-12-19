@@ -545,7 +545,9 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::Home, &["Home"]),
     (A::End, &["End"]),
     (A::Expand, &["Right", "+"]),
-    (A::Collapse, &["Left", "-", "Backspace"]),
+    (A::Collapse, &["Left", "-"]),
+    // one level up, whatever is open (the tree's own Parent, not a panel's)
+    (A::Parent, &["Backspace"]),
     (A::ExpandAll, &["*"]),
     (A::CollapseAll, &["_"]),
     (A::Search, &["/", "Ctrl+F"]),
@@ -1749,6 +1751,45 @@ mod tests {
         );
         assert_eq!(Action::from_name("expand_all"), Some(Action::ExpandAll));
         assert_eq!(Action::from_name("collapse_all"), Some(Action::CollapseAll));
+    }
+
+    #[test]
+    fn backspace_in_the_tree_is_the_parent_and_left_and_minus_still_collapse() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Backspace, NONE),
+                Some(Action::Parent),
+                "{name}"
+            );
+            for k in [KeyCode::Left, KeyCode::Char('-')] {
+                assert_eq!(look(&km, Context::Tree, k, NONE), Some(Action::Collapse));
+            }
+            // the panel's Backspace is the same action
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Backspace, NONE),
+                Some(Action::Parent)
+            );
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(
+            look(&vim, Context::Tree, KeyCode::Char('h'), NONE),
+            Some(Action::Collapse)
+        );
+        // the user may give the key back to collapsing, or move the parent
+        let (km, warns) = build(&cfg("[keys.tree]\ncollapse = [\"Backspace\"]\n"));
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Tree, KeyCode::Backspace, NONE),
+            Some(Action::Collapse)
+        );
+        let (km, warns) = build(&cfg("[keys.tree]\nparent = [\"F4\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Tree, KeyCode::F(4), NONE),
+            Some(Action::Parent)
+        );
+        assert_eq!(look(&km, Context::Tree, KeyCode::Backspace, NONE), None);
     }
 
     #[test]
