@@ -51,9 +51,10 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 - 리뷰 요약을 PR 본문과 Plane 이슈 코멘트에 기록.
 
 ## 6. Linux 테스트
-- 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 서버에서 검증한다.
-- 서버: `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone).
-- 절차: 브랜치를 push한 뒤 서버에서 같은 브랜치를 맞추고 게이트 실행.
+- 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 컴퓨터에서 검증한다.
+- 기본: Ubuntu 컴퓨터 `choi-MINI-S`의 Claude 세션이 실행한다(ssh 접속은 열려 있지 않음). 브랜치를 push하고 커밋 SHA를 알려 주면, 그 세션이 별도 워크트리에서 게이트를 돌려 통과 수와 실패 원문을 알려 준다.
+- 예비: stage 서버. `choi-MINI-S`를 쓸 수 없을 때만 쓴다(2026-12-19 유선 랜 끊김이 잦았음). 실제 ssh 테스트의 접속 상대는 계속 stage다.
+  - `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone)
   ```sh
   git push
   ssh choi@stage.devfor.link 'cd /home/choi/workspace/project/hdir && git fetch -q origin && git checkout -q <branch> && git reset -q --hard origin/<branch> && source ~/.cargo/env && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test'
