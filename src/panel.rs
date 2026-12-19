@@ -219,6 +219,9 @@ pub struct LoadRequest {
     /// (into or out of an archive); taken over once the load lands, so a
     /// failed load leaves the panel as it was.
     pub location: Option<Location>,
+    /// Started by the folder watcher, not by the user: nothing shows that
+    /// it is loading.
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +250,9 @@ pub struct Panel {
     pub loading: Option<LoadRequest>,
     /// A task finished while a navigation load was in flight; reload once it lands.
     pub reload_after_load: bool,
+    /// The entry the last `Enter` load was to put the cursor on, when the
+    /// folder no longer has it (the app says so, once).
+    pub focus_missed: Option<OsString>,
     /// `(available, total)` bytes where a local listing came from.
     pub space: Option<(u64, u64)>,
     /// How the list is ordered; kept across folders.
@@ -284,6 +290,7 @@ impl Panel {
             error: None,
             loading: None,
             reload_after_load: false,
+            focus_missed: None,
             space: None,
             shown_load: None,
             col_set: 0,
@@ -731,6 +738,7 @@ impl Panel {
             focus,
             kind,
             location,
+            quiet: false,
         };
         self.loading = Some(req.clone());
         req
@@ -779,6 +787,20 @@ impl Panel {
         let dir = self.cwd.clone();
         self.reload_after_load = false;
         self.begin_change_dir(id, dir, focus, LoadKind::Reload)
+    }
+
+    /// A reload the folder watcher asks for: like [`Panel::begin_reload`],
+    /// but it shows no "loading" and leaves the preview alone.
+    pub fn begin_auto_reload(&mut self, id: u64) -> LoadRequest {
+        let mut req = self.begin_reload(id, None);
+        req.quiet = true;
+        self.loading = Some(req.clone());
+        req
+    }
+
+    /// A load the user should see (the title and status say "Loading…").
+    pub fn loading_visible(&self) -> bool {
+        self.loading.as_ref().is_some_and(|r| !r.quiet)
     }
 
     pub fn begin_toggle_hidden(&mut self, id: u64) -> LoadRequest {
@@ -860,11 +882,13 @@ impl Panel {
                 self.selected.clear();
                 self.drop_filter();
                 self.apply_listing_sorted(listing, sorted);
-                if let Some(i) = req
-                    .focus
-                    .and_then(|n| self.entries.iter().position(|e| e.os_name == n))
-                {
-                    self.cursor = i;
+                self.focus_missed = None;
+                if let Some(n) = req.focus {
+                    match self.entries.iter().position(|e| e.os_name == n) {
+                        Some(i) => self.cursor = i,
+                        None if req.kind == LoadKind::Enter => self.focus_missed = Some(n),
+                        None => {}
+                    }
                 }
             }
             LoadKind::Reload => {
@@ -1902,6 +1926,7 @@ mod tests {
             focus: None,
             kind: LoadKind::Enter,
             location: None,
+            quiet: false,
         };
         let old = p.cwd.clone();
         assert!(!p.finish_load(load_of(&req, false)));

@@ -30,6 +30,10 @@ flate2 = "1.1.11"
 ignore = "0.4.35"
 nucleo-matcher = "0.3.1"
 
+# not on Windows: a notify watch holds the folder open there (see watch.rs)
+[target.'cfg(not(windows))'.dependencies]
+notify = "8.2.2"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 

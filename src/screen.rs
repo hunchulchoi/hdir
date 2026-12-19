@@ -84,123 +84,141 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 
-/// Display name of an action (help screen).
-pub fn action_label(a: Action) -> &'static str {
+/// Display name of an action in both languages: `(Korean, English)`.
+pub fn action_texts(a: Action) -> (&'static str, &'static str) {
     match a {
-        Action::CursorUp => t("위로 이동", "Move up"),
-        Action::CursorDown => t("아래로 이동", "Move down"),
-        Action::PageUp => t("페이지 위로", "Page up"),
-        Action::PageDown => t("페이지 아래로", "Page down"),
-        Action::Home => t("처음으로", "Go to top"),
-        Action::End => t("끝으로", "Go to end"),
-        Action::Enter => t("열기 / 실행", "Open / run"),
-        Action::Parent => t("상위 디렉터리", "Parent directory"),
-        Action::SwitchPanel => t("패널 전환", "Switch panel"),
-        Action::FocusLeft => t("왼쪽 패널로", "Go to the left panel"),
-        Action::FocusRight => t("오른쪽 패널로", "Go to the right panel"),
-        Action::ToggleSelect => t("선택 토글", "Toggle selection"),
-        Action::ToggleHidden => t("숨김 파일 토글", "Toggle hidden files"),
-        Action::View => t("보기", "View"),
-        Action::Edit => t("편집", "Edit"),
-        Action::Copy => t("복사", "Copy"),
-        Action::Move => t("이동", "Move"),
-        Action::Mkdir => t("새 폴더", "New folder"),
-        Action::Rename => t("이름 변경", "Rename"),
-        Action::Delete => t("삭제 (휴지통)", "Delete (to trash)"),
-        Action::TrashView => t("휴지통 보기", "View trash"),
-        Action::Menu => t("메뉴", "Menu"),
-        Action::Help => t("도움말", "Help"),
-        Action::Quit => t("종료", "Quit"),
-        Action::QuitNoCd => t("종료 (cd 안 함)", "Quit (no cd)"),
-        Action::Undo => t("되돌리기", "Undo"),
-        Action::CommandLine => t("명령줄", "Command line"),
-        Action::ToggleMode => t("모드 전환", "Switch mode"),
-        Action::ConnectLeft => t("왼쪽 패널 연결", "Connect left panel"),
-        Action::ConnectRight => t("오른쪽 패널 연결", "Connect right panel"),
-        Action::OpenWith => t("연결 프로그램 선택", "Choose program"),
-        Action::Favorites => t("즐겨찾기", "Favorites"),
-        Action::History => t("최근 경로", "History"),
-        Action::Tree => t("디렉터리 트리", "Directory tree"),
-        Action::FindFiles => t("파일 찾기", "Find files"),
-        Action::Sort => t("정렬", "Sort"),
-        Action::Filter => t("빠른 필터", "Quick filter"),
-        Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
-        Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
-        Action::InvertSelect => t("선택 반전", "Invert selection"),
-        Action::SelectSameExt => t(
+        Action::CursorUp => ("위로 이동", "Move up"),
+        Action::CursorDown => ("아래로 이동", "Move down"),
+        Action::PageUp => ("페이지 위로", "Page up"),
+        Action::PageDown => ("페이지 아래로", "Page down"),
+        Action::Home => ("처음으로", "Go to top"),
+        Action::End => ("끝으로", "Go to end"),
+        Action::Enter => ("열기 / 실행", "Open / run"),
+        Action::Parent => ("상위 디렉터리", "Parent directory"),
+        Action::SwitchPanel => ("패널 전환", "Switch panel"),
+        Action::FocusLeft => ("왼쪽 패널로", "Go to the left panel"),
+        Action::FocusRight => ("오른쪽 패널로", "Go to the right panel"),
+        Action::ToggleSelect => ("선택 토글", "Toggle selection"),
+        Action::ToggleHidden => ("숨김 파일 토글", "Toggle hidden files"),
+        Action::View => ("보기", "View"),
+        Action::Edit => ("편집", "Edit"),
+        Action::Copy => ("복사", "Copy"),
+        Action::Move => ("이동", "Move"),
+        Action::Mkdir => ("새 폴더", "New folder"),
+        Action::Rename => ("이름 변경", "Rename"),
+        Action::Delete => ("삭제 (휴지통)", "Delete (to trash)"),
+        Action::TrashView => ("휴지통 보기", "View trash"),
+        Action::Menu => ("메뉴", "Menu"),
+        Action::Help => ("도움말", "Help"),
+        Action::Quit => ("종료", "Quit"),
+        Action::QuitNoCd => ("종료 (cd 안 함)", "Quit (no cd)"),
+        Action::Undo => ("되돌리기", "Undo"),
+        Action::CommandLine => ("명령줄", "Command line"),
+        Action::ToggleMode => ("모드 전환", "Switch mode"),
+        Action::ConnectLeft => ("왼쪽 패널 연결", "Connect left panel"),
+        Action::ConnectRight => ("오른쪽 패널 연결", "Connect right panel"),
+        Action::OpenWith => ("연결 프로그램 선택", "Choose program"),
+        Action::Favorites => ("즐겨찾기", "Favorites"),
+        Action::History => ("최근 경로", "History"),
+        Action::Tree => ("디렉터리 트리", "Directory tree"),
+        Action::FindFiles => ("파일 찾기", "Find files"),
+        Action::FileJump => (
+            "하위 파일로 바로 이동 (퍼지)",
+            "Jump to a file below (fuzzy)",
+        ),
+        Action::CommandPalette => (
+            "명령 팔레트 (명령 검색)",
+            "Command palette (search commands)",
+        ),
+        Action::Sort => ("정렬", "Sort"),
+        Action::Filter => ("빠른 필터", "Quick filter"),
+        Action::SelectPattern => ("패턴으로 선택", "Select by pattern"),
+        Action::UnselectPattern => ("패턴으로 선택 해제", "Unselect by pattern"),
+        Action::InvertSelect => ("선택 반전", "Invert selection"),
+        Action::SelectSameExt => (
             "커서 파일과 같은 확장자 선택",
             "Select same extension as cursor file",
         ),
-        Action::UnselectSameExt => t(
+        Action::UnselectSameExt => (
             "커서 파일과 같은 확장자 선택 해제",
             "Unselect same extension as cursor file",
         ),
-        Action::CompareFiles => t("파일 내용 비교", "Compare files"),
-        Action::CompareDirs => t("폴더 비교·동기화", "Compare folders"),
-        Action::QuickView => t(
+        Action::CompareFiles => ("파일 내용 비교", "Compare files"),
+        Action::CompareDirs => ("폴더 비교·동기화", "Compare folders"),
+        Action::QuickView => (
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
-        Action::Properties => t("속성 보기 (커서 항목)", "Properties (cursor entry)"),
-        Action::CycleColumns => t("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
-        Action::CopyPath => t("경로를 클립보드로", "Copy path to clipboard"),
-        Action::DirToRight => t("오른쪽으로 복사로 계획", "Plan copy to the right"),
-        Action::DirToLeft => t("왼쪽으로 복사로 계획", "Plan copy to the left"),
-        Action::DirSkip => t("건너뛰기 전환", "Toggle skip"),
-        Action::DirClear => t("계획 지우기", "Clear plan"),
-        Action::DirApply => t("계획대로 복사", "Copy as planned"),
-        Action::DirShowOnlyLeft => t("왼쪽에만 있는 항목 보기 전환", "Show / hide left only"),
-        Action::DirShowOnlyRight => t("오른쪽에만 있는 항목 보기 전환", "Show / hide right only"),
-        Action::DirShowSame => t("같은 항목 보기 전환", "Show / hide same"),
-        Action::DirShowNewer => t("더 새로운 항목 보기 전환", "Show / hide newer"),
-        Action::DirShowDiffer => t("다른 항목 보기 전환", "Show / hide different"),
-        Action::DirSubdirs => t("하위 폴더 포함 전환", "Include subfolders"),
-        Action::DirContent => t("내용 비교 전환", "Compare content"),
-        Action::NextHunk => t("다음 차이", "Next difference"),
-        Action::PrevHunk => t("이전 차이", "Previous difference"),
-        Action::ToggleEqual => t("같은 줄 숨김 전환", "Hide / show equal lines"),
-        Action::MultiRename => t("이름 일괄 변경", "Rename many"),
-        Action::ToggleMarkdown => t(
+        Action::GoHome => (
+            "홈 폴더로 (서버에서는 원격 홈)",
+            "Go to the home folder (remote home on a server)",
+        ),
+        Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
+        Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
+        Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
+        Action::DirToRight => ("오른쪽으로 복사로 계획", "Plan copy to the right"),
+        Action::DirToLeft => ("왼쪽으로 복사로 계획", "Plan copy to the left"),
+        Action::DirSkip => ("건너뛰기 전환", "Toggle skip"),
+        Action::DirClear => ("계획 지우기", "Clear plan"),
+        Action::DirApply => ("계획대로 복사", "Copy as planned"),
+        Action::DirShowOnlyLeft => ("왼쪽에만 있는 항목 보기 전환", "Show / hide left only"),
+        Action::DirShowOnlyRight => ("오른쪽에만 있는 항목 보기 전환", "Show / hide right only"),
+        Action::DirShowSame => ("같은 항목 보기 전환", "Show / hide same"),
+        Action::DirShowNewer => ("더 새로운 항목 보기 전환", "Show / hide newer"),
+        Action::DirShowDiffer => ("다른 항목 보기 전환", "Show / hide different"),
+        Action::DirSubdirs => ("하위 폴더 포함 전환", "Include subfolders"),
+        Action::DirContent => ("내용 비교 전환", "Compare content"),
+        Action::NextHunk => ("다음 차이", "Next difference"),
+        Action::PrevHunk => ("이전 차이", "Previous difference"),
+        Action::ToggleEqual => ("같은 줄 숨김 전환", "Hide / show equal lines"),
+        Action::MultiRename => ("이름 일괄 변경", "Rename many"),
+        Action::ToggleMarkdown => (
             "서식 / 원문 전환 (Markdown)",
             "Formatted / source (Markdown)",
         ),
-        Action::Expand => t("펼치기", "Expand"),
-        Action::Collapse => t("접기 / 상위", "Collapse / up"),
-        Action::ExpandAll => t("하위 폴더 모두 펼치기", "Expand all folders below"),
-        Action::CollapseAll => t("하위 폴더 모두 접기", "Collapse all folders below"),
-        Action::CancelJob => t("작업 취소", "Cancel job"),
-        Action::JobList => t(
+        Action::Expand => ("펼치기", "Expand"),
+        Action::Collapse => ("접기 / 상위", "Collapse / up"),
+        Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),
+        Action::CollapseAll => ("하위 폴더 모두 접기", "Collapse all folders below"),
+        Action::CancelJob => ("작업 취소", "Cancel job"),
+        Action::JobList => (
             "작업 목록 (대기·진행·완료)",
             "Job list (waiting, running, done)",
         ),
-        Action::ScrollLeft => t("왼쪽으로 스크롤", "Scroll left"),
-        Action::ScrollRight => t("오른쪽으로 스크롤", "Scroll right"),
-        Action::Search => t("검색", "Search"),
-        Action::SearchNext => t("다음 검색 결과", "Next match"),
-        Action::ItemUp => t("항목 위로 (즐겨찾기)", "Move item up (favorites)"),
-        Action::ItemDown => t("항목 아래로 (즐겨찾기)", "Move item down (favorites)"),
-        Action::Separator => t("구분선 넣기 (즐겨찾기)", "Insert separator (favorites)"),
-        Action::AddLabeled => t("이름 붙여 추가 (즐겨찾기)", "Add with a label (favorites)"),
-        Action::AddPair => t(
+        Action::ScrollLeft => ("왼쪽으로 스크롤", "Scroll left"),
+        Action::ScrollRight => ("오른쪽으로 스크롤", "Scroll right"),
+        Action::Search => ("검색", "Search"),
+        Action::SearchNext => ("다음 검색 결과", "Next match"),
+        Action::ItemUp => ("항목 위로 (즐겨찾기)", "Move item up (favorites)"),
+        Action::ItemDown => ("항목 아래로 (즐겨찾기)", "Move item down (favorites)"),
+        Action::Separator => ("구분선 넣기 (즐겨찾기)", "Insert separator (favorites)"),
+        Action::AddLabeled => ("이름 붙여 추가 (즐겨찾기)", "Add with a label (favorites)"),
+        Action::AddPair => (
             "좌우 폴더 쌍 추가 (즐겨찾기)",
             "Add left+right pair (favorites)",
         ),
-        Action::AddPairLabeled => t(
+        Action::AddPairLabeled => (
             "이름 붙여 쌍 추가 (즐겨찾기)",
             "Add pair with a label (favorites)",
         ),
-        Action::Hotlist1 => t("즐겨찾기 1번으로", "Go to favorite 1"),
-        Action::Hotlist2 => t("즐겨찾기 2번으로", "Go to favorite 2"),
-        Action::Hotlist3 => t("즐겨찾기 3번으로", "Go to favorite 3"),
-        Action::Hotlist4 => t("즐겨찾기 4번으로", "Go to favorite 4"),
-        Action::Hotlist5 => t("즐겨찾기 5번으로", "Go to favorite 5"),
-        Action::Hotlist6 => t("즐겨찾기 6번으로", "Go to favorite 6"),
-        Action::Hotlist7 => t("즐겨찾기 7번으로", "Go to favorite 7"),
-        Action::Hotlist8 => t("즐겨찾기 8번으로", "Go to favorite 8"),
-        Action::Hotlist9 => t("즐겨찾기 9번으로", "Go to favorite 9"),
-        Action::Confirm => t("확인", "OK"),
-        Action::Cancel => t("취소", "Cancel"),
+        Action::Hotlist1 => ("즐겨찾기 1번으로", "Go to favorite 1"),
+        Action::Hotlist2 => ("즐겨찾기 2번으로", "Go to favorite 2"),
+        Action::Hotlist3 => ("즐겨찾기 3번으로", "Go to favorite 3"),
+        Action::Hotlist4 => ("즐겨찾기 4번으로", "Go to favorite 4"),
+        Action::Hotlist5 => ("즐겨찾기 5번으로", "Go to favorite 5"),
+        Action::Hotlist6 => ("즐겨찾기 6번으로", "Go to favorite 6"),
+        Action::Hotlist7 => ("즐겨찾기 7번으로", "Go to favorite 7"),
+        Action::Hotlist8 => ("즐겨찾기 8번으로", "Go to favorite 8"),
+        Action::Hotlist9 => ("즐겨찾기 9번으로", "Go to favorite 9"),
+        Action::Confirm => ("확인", "OK"),
+        Action::Cancel => ("취소", "Cancel"),
     }
+}
+
+/// Display name of an action (help screen), in the screen language.
+pub fn action_label(a: Action) -> &'static str {
+    let (ko, en) = action_texts(a);
+    t(ko, en)
 }
 
 fn context_label(c: Context) -> &'static str {
@@ -239,6 +257,51 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(rule_help_lines());
     out.push(String::new());
     out.extend(tree_search_help_lines());
+    out.push(String::new());
+    out.extend(jump_help_lines());
+    out
+}
+
+/// The fixed keys of the file-jump popup (Ctrl+P), for the help page. The
+/// words are typed with the fuzzy syntax listed under the tree search.
+pub fn jump_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)")
+    )];
+    let rows: [(&str, &str); 6] = [
+        (
+            t("글자", "any letter"),
+            t(
+                "모든 글자가 검색어 (문법은 위와 같음)",
+                "the query (syntax as above)",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "그 폴더로 가서 커서를 둠 (폴더도 같음)",
+                "go to its folder, cursor on it",
+            ),
+        ),
+        ("F3", t("파일 보기 (Esc로 돌아옴)", "view (Esc comes back)")),
+        (
+            "↑ ↓ PageUp PageDown",
+            t(
+                "이동 (Ctrl+P/Ctrl+N: 위/아래)",
+                "move (Ctrl+P / Ctrl+N: up / down)",
+            ),
+        ),
+        (
+            "Tab",
+            t(
+                ".gitignore 켜기·끄기 (다시 훑음)",
+                ".gitignore on / off (reads again)",
+            ),
+        ),
+        ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
@@ -568,6 +631,27 @@ mod tests {
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
+    }
+
+    #[test]
+    fn the_help_lists_the_jump_popup_keys_in_both_languages() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let h = crate::i18n::with_lang(lang, || help_lines(&Keymap::preset("mdir").unwrap()));
+            let at = h
+                .iter()
+                .position(|l| l.starts_with("[파일 점프") || l.starts_with("[Jump to file"));
+            let at = at.unwrap_or_else(|| panic!("{lang:?}: {h:?}"));
+            assert!(h[at..].iter().any(|l| l.contains("Enter")));
+            assert!(
+                h[at..]
+                    .iter()
+                    .any(|l| l.contains("Tab") && l.contains(".gitignore"))
+            );
+            assert!(h[at..].iter().all(|l| l.width() <= 78), "{lang:?}");
+            // and the opening key is in the panel's list
+            assert!(h.iter().any(|l| l.contains("Ctrl+P, Alt+P")), "{lang:?}");
+        }
     }
 
     #[test]
