@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::loader::LoadResult;
@@ -29,6 +30,29 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub mode: u32,
     pub hidden: bool,
+    /// Metadata only the column views need.
+    pub extra: Extra,
+}
+
+/// Listing metadata for the Classic custom columns, gathered by the loader
+/// worker (never at draw time). Blank where a source cannot tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extra {
+    /// Symlink target as written in the link.
+    pub link: Option<Box<str>>,
+    /// Owner user id (from the `lstat`); unix local listings only.
+    pub uid: Option<u32>,
+    /// Owner name (the number when it has none), filled by the loader worker
+    /// only while some column set shows `owner`.
+    pub owner: Option<std::sync::Arc<str>>,
+    /// No permission bits are known (an archive entry without a mode), as
+    /// opposed to a real mode 000.
+    pub no_mode: bool,
+    /// The listing has no size for this entry (an archive link) rather
+    /// than a real size of 0.
+    pub no_size: bool,
+    /// Windows file attribute bits of a local listing; 0 elsewhere.
+    pub attrs: u32,
 }
 
 /// What a panel's list is ordered by. Folders stay above files and `..` on
@@ -71,6 +95,19 @@ impl Sort {
     pub fn label(self) -> String {
         let down = matches!(self.key, SortKey::Size | SortKey::Time) != self.reverse;
         format!("{}{}", self.key.label(), if down { "↓" } else { "↑" })
+    }
+}
+
+/// What a selection rule sees of an entry: a folder has no usable size.
+pub(crate) fn subject(e: &Entry) -> crate::pattern::Subject<'_> {
+    let dir = is_dirlike(e);
+    // a link's own size and time (lstat) say nothing about the file it names
+    let link = matches!(e.kind, EntryKind::Symlink { .. });
+    crate::pattern::Subject {
+        name: &e.name,
+        is_dir: dir,
+        size: (!dir && !link && !e.extra.no_size).then_some(e.size),
+        mtime: if link { None } else { e.modified },
     }
 }
 
@@ -178,6 +215,10 @@ pub struct LoadRequest {
     /// Entry to put the cursor on once loaded.
     pub focus: Option<OsString>,
     pub kind: LoadKind,
+    /// Where `dir` is read from when that is not where the panel is now
+    /// (into or out of an archive); taken over once the load lands, so a
+    /// failed load leaves the panel as it was.
+    pub location: Option<Location>,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +254,13 @@ pub struct Panel {
     /// Id of the load whose listing is shown: a disk space answer for an
     /// earlier visit of the same folder is not taken.
     pub shown_load: Option<u64>,
+    /// Index of the Classic column set this panel shows (0 = the default);
+    /// kept for the session only.
+    pub col_set: usize,
+    /// The moment time conditions of the filter are measured from: set
+    /// with the filter text, so a reload does not move the threshold (and
+    /// hide selected entries behind the user's back).
+    pub(crate) filter_now: SystemTime,
 }
 
 impl Panel {
@@ -225,6 +273,7 @@ impl Panel {
             entries: Vec::new(),
             all: Vec::new(),
             filter: None,
+            filter_now: SystemTime::now(),
             editing: false,
             cursor: 0,
             scroll: 0,
@@ -235,6 +284,7 @@ impl Panel {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            col_set: 0,
             sort: Sort::default(),
         };
         panel.reload();
@@ -354,11 +404,17 @@ impl Panel {
             return;
         };
         let keep = self.current().map(|e| e.os_name.clone());
-        let m = crate::pattern::Matcher::new(text);
+        // a rule that does not parse (a condition still being typed) hides
+        // nothing
+        let rule = crate::pattern::Rule::parse(text).ok();
+        let now = self.filter_now;
         self.entries = self
             .all
             .iter()
-            .filter(|e| e.kind == EntryKind::Parent || m.filters(&e.name, is_dirlike(e)))
+            .filter(|e| {
+                e.kind == EntryKind::Parent
+                    || rule.as_ref().is_none_or(|r| r.filters(&subject(e), now))
+            })
             .cloned()
             .collect();
         self.settle_after_narrowing(keep);
@@ -392,15 +448,27 @@ impl Panel {
     /// Narrow the list to the entries matching `text` (see
     /// [`crate::pattern`]); empty text clears the filter.
     pub fn set_filter(&mut self, text: &str) {
+        self.set_filter_at(text, SystemTime::now());
+    }
+
+    /// [`Panel::set_filter`] with the moment time conditions (`newer:7d`)
+    /// count from. A reload keeps that moment: time filters are evaluated
+    /// as of when the filter was typed.
+    pub fn set_filter_at(&mut self, text: &str, now: SystemTime) {
         self.editing = false;
-        self.apply_filter(text);
+        self.apply_filter(text, now);
     }
 
     /// Like [`Panel::set_filter`] for text still being typed: hidden entries
     /// keep their selection until [`Panel::commit_filter`].
     pub fn preview_filter(&mut self, text: &str) {
+        self.preview_filter_at(text, SystemTime::now());
+    }
+
+    /// [`Panel::preview_filter`] counting time conditions from `now`.
+    pub fn preview_filter_at(&mut self, text: &str, now: SystemTime) {
         self.editing = true;
-        self.apply_filter(text);
+        self.apply_filter(text, now);
     }
 
     /// The typed filter is final: what it hides leaves the selection.
@@ -409,7 +477,7 @@ impl Panel {
         self.prune_selection();
     }
 
-    fn apply_filter(&mut self, text: &str) {
+    fn apply_filter(&mut self, text: &str, now: SystemTime) {
         if text.trim().is_empty() {
             self.clear_filter();
             return;
@@ -418,6 +486,7 @@ impl Panel {
             self.all = std::mem::take(&mut self.entries);
         }
         self.filter = Some(text.to_string());
+        self.filter_now = now;
         self.refilter();
     }
 
@@ -443,13 +512,32 @@ impl Panel {
         self.all.clear();
     }
 
-    /// Select (or unselect) the shown entries matching `text`; how many
-    /// matched. Folders match only a pattern ending in `/`.
-    pub fn select_matching(&mut self, text: &str, select: bool) -> usize {
-        let m = crate::pattern::Matcher::new(text);
+    /// The filter text is not a valid rule (so the list is not narrowed).
+    pub fn filter_invalid(&self) -> bool {
+        self.filter_error().is_some()
+    }
+
+    /// Why the filter text is not a valid rule.
+    pub fn filter_error(&self) -> Option<String> {
+        self.filter
+            .as_deref()
+            .and_then(|t| crate::pattern::Rule::parse(t).err())
+    }
+
+    /// Select (or unselect) the shown entries matching the rule `text` (see
+    /// [`crate::pattern::Rule`]) as of `now`; how many matched. Folders
+    /// match only a rule that asks for them. A rule that does not parse is
+    /// an error and changes nothing.
+    pub fn select_matching(
+        &mut self,
+        text: &str,
+        select: bool,
+        now: SystemTime,
+    ) -> Result<usize, String> {
+        let rule = crate::pattern::Rule::parse(text)?;
         let mut n = 0;
         for e in &self.entries {
-            if e.kind == EntryKind::Parent || !m.selects(&e.name, is_dirlike(e)) {
+            if e.kind == EntryKind::Parent || !rule.selects(&subject(e), now) {
                 continue;
             }
             n += 1;
@@ -459,7 +547,34 @@ impl Panel {
                 self.selected.remove(&e.os_name);
             }
         }
-        n
+        Ok(n)
+    }
+
+    /// Select (or unselect) the shown files with the cursor file's
+    /// extension (none: the files without one); how many. `None` when the
+    /// cursor is on a folder or `..`.
+    pub fn select_same_extension(&mut self, select: bool) -> Option<usize> {
+        let cur = self.current()?;
+        if cur.kind == EntryKind::Parent || is_dirlike(cur) {
+            return None;
+        }
+        let want = crate::pattern::extension(&cur.name);
+        let mut n = 0;
+        for e in &self.entries {
+            if e.kind == EntryKind::Parent
+                || is_dirlike(e)
+                || crate::pattern::extension(&e.name) != want
+            {
+                continue;
+            }
+            n += 1;
+            if select {
+                self.selected.insert(e.os_name.clone());
+            } else {
+                self.selected.remove(&e.os_name);
+            }
+        }
+        Some(n)
     }
 
     /// Swap selected and unselected among the shown files (not folders).
@@ -556,14 +671,62 @@ impl Panel {
         focus: Option<OsString>,
         kind: LoadKind,
     ) -> LoadRequest {
+        // a folder outside the archive file is read from the disk
+        let location = match &self.location {
+            Location::Archive(s) if !dir.starts_with(&s.path) => Some(Location::Local),
+            _ => None,
+        };
+        self.begin_change_dir_in(id, dir, focus, kind, location)
+    }
+
+    /// [`Panel::begin_change_dir`] reading `dir` from `location` (None: here).
+    fn begin_change_dir_in(
+        &mut self,
+        id: u64,
+        dir: PathBuf,
+        focus: Option<OsString>,
+        kind: LoadKind,
+        location: Option<Location>,
+    ) -> LoadRequest {
         let req = LoadRequest {
             id,
             dir,
             focus,
             kind,
+            location,
         };
         self.loading = Some(req.clone());
         req
+    }
+
+    /// Open the archive file `path` in this panel (the panel shows the
+    /// archive once the load lands).
+    pub fn begin_open_archive(
+        &mut self,
+        id: u64,
+        path: PathBuf,
+        kind: crate::archive::Kind,
+    ) -> LoadRequest {
+        let session = Arc::new(crate::archive_io::ArchiveSession::new(path.clone(), kind));
+        self.begin_change_dir_in(
+            id,
+            path,
+            None,
+            LoadKind::Enter,
+            Some(Location::Archive(session)),
+        )
+    }
+
+    /// The real folder this panel is in: the one holding the archive file
+    /// while inside an archive.
+    pub fn real_cwd(&self) -> PathBuf {
+        match &self.location {
+            Location::Archive(s) => s
+                .path
+                .parent()
+                .map_or_else(|| self.cwd.clone(), Path::to_path_buf),
+            _ => self.cwd.clone(),
+        }
     }
 
     /// Async counterpart of `go_parent`; None at the filesystem root.
@@ -651,6 +814,9 @@ impl Panel {
         };
         match req.kind {
             LoadKind::Enter | LoadKind::Parent => {
+                if let Some(location) = req.location {
+                    self.location = location;
+                }
                 self.cwd = req.dir;
                 self.cursor = 0;
                 self.scroll = 0;
@@ -726,6 +892,7 @@ fn parent_entry() -> Entry {
         modified: None,
         mode: 0,
         hidden: false,
+        extra: Default::default(),
     }
 }
 
@@ -748,6 +915,143 @@ fn mode_of(meta: &fs::Metadata) -> u32 {
 #[cfg(not(any(unix, windows)))]
 fn mode_of(_meta: &fs::Metadata) -> u32 {
     0
+}
+
+/// The column metadata of a local entry. Runs on the loader worker, with the
+/// `lstat` already in hand: only a symlink costs one more `readlink`.
+fn extra_of(path: &Path, meta: &fs::Metadata) -> Extra {
+    let link = meta
+        .file_type()
+        .is_symlink()
+        .then(|| fs::read_link(path).ok())
+        .flatten()
+        .map(|t| t.to_string_lossy().into());
+    Extra {
+        link,
+        uid: uid_of(meta),
+        owner: None,
+        no_mode: false,
+        no_size: false,
+        attrs: attrs_of(meta),
+    }
+}
+
+#[cfg(unix)]
+fn uid_of(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.uid())
+}
+
+#[cfg(not(unix))]
+fn uid_of(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn attrs_of(meta: &fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+#[cfg(not(windows))]
+fn attrs_of(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+/// One user-name lookup: found, certainly no such user, or an error that
+/// may pass (EINTR, a slow directory service).
+#[cfg(unix)]
+enum Lookup {
+    Found(String),
+    NotFound,
+    Failed,
+}
+
+/// The name for `uid` through `cache`: names and "no such user" are kept,
+/// errors are not, so a later call asks again.
+#[cfg(unix)]
+fn owner_cached(
+    cache: &std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<str>>>,
+    uid: u32,
+    lookup: &dyn Fn(u32) -> Lookup,
+) -> std::sync::Arc<str> {
+    use std::sync::Arc;
+    if let Some(n) = cache.lock().ok().and_then(|c| c.get(&uid).cloned()) {
+        return n;
+    }
+    let (name, keep): (Arc<str>, bool) = match lookup(uid) {
+        Lookup::Found(n) => (n.into(), true),
+        Lookup::NotFound => (uid.to_string().into(), true),
+        Lookup::Failed => (uid.to_string().into(), false),
+    };
+    if keep && let Ok(mut c) = cache.lock() {
+        c.insert(uid, Arc::clone(&name));
+    }
+    name
+}
+
+/// The user name of `uid` (the number when it has none), looked up once per
+/// process. Blocking: only loader workers call this, never the UI thread.
+#[cfg(unix)]
+pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<str>>>> = OnceLock::new();
+    owner_cached(CACHE.get_or_init(Default::default), uid, &user_lookup)
+}
+
+#[cfg(not(unix))]
+pub fn owner_for(uid: u32) -> std::sync::Arc<str> {
+    uid.to_string().into()
+}
+
+/// A non-zero `getpwuid_r` result: some systems and NSS backends report an
+/// unknown user this way instead of a null result.
+#[cfg(unix)]
+fn failed_lookup(rc: i32) -> Lookup {
+    match rc {
+        libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => Lookup::NotFound,
+        _ => Lookup::Failed,
+    }
+}
+
+#[cfg(unix)]
+fn user_lookup(uid: u32) -> Lookup {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 1024];
+    let mut tries = 0;
+    loop {
+        // SAFETY: `pwd` and `buf` outlive the call; `getpwuid_r` only writes
+        // inside them, and `pw_name` points into `buf` when `found` is set.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        tries += 1;
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc == libc::EINTR && tries < 8 {
+            continue;
+        }
+        if rc != 0 {
+            return failed_lookup(rc);
+        }
+        if found.is_null() || pwd.pw_name.is_null() {
+            return Lookup::NotFound;
+        }
+        // SAFETY: non-null, NUL-terminated inside `buf`.
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+        return Lookup::Found(name.to_string_lossy().into_owned());
+    }
 }
 
 /// Hidden by the platform: a leading dot everywhere, plus the hidden attribute on Windows.
@@ -836,6 +1140,7 @@ fn build_listing_with(
             modified: meta.modified().ok(),
             mode: mode_of(&meta),
             hidden,
+            extra: extra_of(&path, &meta),
         });
     }
 
@@ -980,6 +1285,75 @@ mod tests {
         assert_eq!(p.cursor, 2);
         p.toggle_hidden();
         assert_eq!(p.current().unwrap().name, "vis");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_local_listing_carries_windows_attributes() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("ro.txt");
+        fs::write(&f, "x").unwrap();
+        let original = fs::metadata(&f).unwrap().permissions();
+        let mut perm = original.clone();
+        perm.set_readonly(true);
+        fs::set_permissions(&f, perm).unwrap();
+        let (entries, _) = read_listing(t.path(), true).unwrap();
+        let e = entries.iter().find(|e| e.name == "ro.txt").unwrap();
+        assert_ne!(e.extra.attrs & 0x1, 0, "read-only bit");
+        assert!(crate::classic::perm_text(e).starts_with('R'));
+        assert!(e.extra.owner.is_none());
+        // put the original permissions back (never `set_readonly(false)`)
+        fs::set_permissions(&f, original).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lookup_caches_found_and_not_found_but_never_errors() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        let cache = Mutex::new(HashMap::new());
+        let n = &Cell::new(0);
+        let look = |r: fn() -> Lookup| {
+            n.set(0);
+            move |_: u32| {
+                n.set(n.get() + 1);
+                r()
+            }
+        };
+        let f = look(|| Lookup::Found("bob".into()));
+        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
+        assert_eq!(&*owner_cached(&cache, 1, &f), "bob");
+        assert_eq!(n.get(), 1, "found is cached");
+        let f = look(|| Lookup::NotFound);
+        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
+        assert_eq!(&*owner_cached(&cache, 2, &f), "2");
+        assert_eq!(n.get(), 1, "not found is cached");
+        let f = look(|| Lookup::Failed);
+        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
+        assert_eq!(&*owner_cached(&cache, 3, &f), "3");
+        assert_eq!(n.get(), 2, "an error is retried next time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn some_errno_values_mean_no_such_user() {
+        for rc in [libc::ENOENT, libc::ESRCH, libc::EBADF, libc::EPERM] {
+            assert!(matches!(failed_lookup(rc), Lookup::NotFound), "{rc}");
+        }
+        for rc in [libc::EIO, libc::EMFILE, libc::ENOMEM] {
+            assert!(matches!(failed_lookup(rc), Lookup::Failed), "{rc}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_lookup_names_the_current_owner_and_numbers_unknown_ids() {
+        use std::os::unix::fs::MetadataExt;
+        let me = fs::metadata(".").unwrap().uid();
+        assert!(!owner_for(me).is_empty());
+        assert!(std::sync::Arc::ptr_eq(&owner_for(me), &owner_for(me)));
+        assert_eq!(&*owner_for(4_000_000_123), "4000000123");
     }
 
     #[cfg(unix)]
@@ -1489,10 +1863,127 @@ mod tests {
             dir: p.cwd.join("adir"),
             focus: None,
             kind: LoadKind::Enter,
+            location: None,
         };
         let old = p.cwd.clone();
         assert!(!p.finish_load(load_of(&req, false)));
         assert_eq!(p.cwd, old);
+    }
+
+    // ---- archives (HDIR-152) ----
+
+    fn zip_in(dir: &Path, name: &str) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut w = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("d/in side.txt", o).unwrap();
+        w.write_all(b"x").unwrap();
+        w.start_file("top.txt", o).unwrap();
+        w.write_all(b"y").unwrap();
+        w.finish().unwrap();
+        path
+    }
+
+    /// Run `req` the way the loader does: from the panel's location, or the
+    /// one the request names.
+    fn archive_load_of(p: &Panel, req: &LoadRequest) -> crate::loader::LoadResult {
+        let loc = req.location.clone().unwrap_or_else(|| p.location.clone());
+        crate::loader::LoadResult {
+            id: req.id,
+            dir: req.dir.clone(),
+            result: loc.vfs().list(&req.dir, false),
+            sorted: Sort::default(),
+        }
+    }
+
+    #[test]
+    fn open_archive_switches_the_location_when_the_load_lands() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a b.zip");
+        let before = p.cwd.clone();
+        let req = p.begin_open_archive(3, z.clone(), crate::archive::Kind::Zip);
+        assert_eq!(req.dir, z);
+        assert!(matches!(req.location, Some(Location::Archive(_))));
+        assert_eq!(p.location, Location::Local, "not yet");
+        assert_eq!(p.cwd, before);
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert!(p.location.is_archive());
+        assert_eq!(p.cwd, z);
+        assert_eq!(names(&p), vec!["..", "d", "top.txt"]);
+        assert_eq!(p.real_cwd(), before);
+    }
+
+    #[test]
+    fn a_broken_archive_leaves_the_panel_where_it_was() {
+        let (_t, mut p) = tree();
+        let bad = p.cwd.join("bad.zip");
+        fs::write(&bad, "not a zip").unwrap();
+        let before = p.cwd.clone();
+        let req = p.begin_open_archive(1, bad, crate::archive::Kind::Zip);
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(p.location, Location::Local);
+        assert_eq!(p.cwd, before);
+        assert!(p.error.is_some());
+        assert!(names(&p).contains(&"adir"));
+    }
+
+    #[test]
+    fn folders_in_an_archive_enter_and_leave_like_folders() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let req = p.begin_open_archive(1, z.clone(), crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        p.cursor = 1; // d
+        let req = started(p.begin_enter(2));
+        assert_eq!(req.dir, z.join("d"));
+        assert!(req.location.is_none(), "still the same archive");
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(names(&p), vec!["..", "in side.txt"]);
+        let req = p.begin_parent(3).unwrap();
+        assert_eq!(req.dir, z);
+        assert!(req.location.is_none());
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert!(p.location.is_archive());
+        assert_eq!(p.current().unwrap().name, "d", "back on the folder");
+    }
+
+    #[test]
+    fn parent_at_the_top_of_an_archive_leaves_it_onto_the_archive_file() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let folder = p.cwd.clone();
+        let req = p.begin_open_archive(1, z, crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        p.cursor = 0; // ..
+        let req = started(p.begin_enter(2));
+        assert_eq!(req.dir, folder);
+        assert_eq!(req.focus, Some(OsString::from("a.zip")));
+        assert_eq!(req.location, Some(Location::Local));
+        assert!(p.location.is_archive(), "until the folder is read");
+        assert!(p.finish_load(archive_load_of(&p, &req)));
+        assert_eq!(p.location, Location::Local);
+        assert_eq!(p.cwd, folder);
+        assert_eq!(p.current().unwrap().name, "a.zip");
+    }
+
+    #[test]
+    fn a_failed_leave_keeps_the_archive() {
+        let (_t, mut p) = tree();
+        let z = zip_in(&p.cwd.clone(), "a.zip");
+        let req = p.begin_open_archive(1, z, crate::archive::Kind::Zip);
+        p.finish_load(archive_load_of(&p, &req));
+        let req = p.begin_parent(2).unwrap();
+        let failed = crate::loader::LoadResult {
+            id: req.id,
+            dir: req.dir.clone(),
+            result: Err("gone".into()),
+            sorted: Sort::default(),
+        };
+        assert!(p.finish_load(failed));
+        assert!(p.location.is_archive());
+        assert_eq!(p.error.as_deref(), Some("gone"));
+        assert!(names(&p).contains(&"top.txt"));
     }
 
     #[test]
@@ -1631,6 +2122,7 @@ mod tests {
                 modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
                 mode: 0,
                 hidden: false,
+                extra: Default::default(),
             }
         }
 
@@ -1918,12 +2410,12 @@ mod tests {
             let mut p = Panel::new(t.path());
             p.set_filter("rs");
             assert_eq!(
-                p.select_matching("*", true),
-                2,
+                p.select_matching("*", true, now()),
+                Ok(2),
                 "folders are not taken by *"
             );
             assert_eq!(p.selected.len(), 2);
-            assert_eq!(p.select_matching("a*", false), 1);
+            assert_eq!(p.select_matching("a*", false, now()), Ok(1));
             assert_eq!(p.selected.len(), 1);
             p.invert_selection();
             assert_eq!(p.selected.len(), 1, "c.rs was selected, a.rs was not");
@@ -1932,18 +2424,235 @@ mod tests {
             assert!(!p.selected.contains(std::ffi::OsStr::new("b.md")));
         }
 
+        fn now() -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
+        /// `name -> size` files; modified `age` seconds ago when given.
+        fn sized(files: &[(&str, u64, u64)]) -> tempfile::TempDir {
+            let t = tempfile::tempdir().unwrap();
+            for (name, size, age) in files {
+                let f = fs::File::create(t.path().join(name)).unwrap();
+                f.set_len(*size).unwrap();
+                f.set_modified(now() - std::time::Duration::from_secs(*age))
+                    .unwrap();
+            }
+            fs::create_dir(t.path().join("dirs")).unwrap();
+            t
+        }
+
+        fn chosen(p: &Panel) -> Vec<String> {
+            let mut v: Vec<String> = p
+                .selected
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+
+        #[test]
+        fn select_matching_by_size_and_time() {
+            let t = sized(&[
+                ("big.log", 20 << 20, 10),
+                ("small.log", 5, 10),
+                ("old.tmp", 5, 10 * 86_400),
+                ("new.tmp", 5, 60),
+            ]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(
+                p.select_matching("*.log >10M; *.tmp older:7d", true, now()),
+                Ok(2)
+            );
+            assert_eq!(chosen(&p), ["big.log", "old.tmp"]);
+            assert_eq!(p.select_matching("*.tmp", false, now()), Ok(2));
+            assert_eq!(chosen(&p), ["big.log"]);
+            assert_eq!(p.select_matching(">10M", false, now()), Ok(1));
+            assert!(p.selected.is_empty());
+        }
+
+        #[test]
+        fn folders_are_not_selected_by_size_but_by_dir() {
+            let t = sized(&[("a", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.select_matching("<1G", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["a"]);
+            assert_eq!(p.select_matching("kind:dir", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["a", "dirs"]);
+        }
+
+        #[test]
+        fn a_bad_rule_is_an_error_and_changes_nothing() {
+            let t = sized(&[("a.rs", 5, 1), ("b.rs", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.select_matching("a*", true, now()).unwrap();
+            assert!(p.select_matching("*.rs >10Q", true, now()).is_err());
+            assert!(p.select_matching("*.rs newer:xx", false, now()).is_err());
+            assert_eq!(chosen(&p), ["a.rs"]);
+        }
+
+        #[test]
+        fn a_size_filter_narrows_the_list() {
+            let t = sized(&[("big", 5000, 1), ("small", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.set_filter(">1K");
+            assert_eq!(names(&p), vec!["..", "big"]);
+            assert!(!p.filter_invalid());
+            p.set_filter("<1K ext:nope;small");
+            assert_eq!(names(&p), vec!["..", "small"]);
+        }
+
+        #[test]
+        fn a_half_typed_condition_filters_nothing_and_is_flagged() {
+            let t = sized(&[("big", 5000, 1), ("small", 5, 1)]);
+            let mut p = Panel::new(t.path());
+            p.preview_filter(">1");
+            assert!(!p.filter_invalid());
+            p.preview_filter(">1K");
+            assert_eq!(names(&p), vec!["..", "big"]);
+            for bad in [">", ">1KK", "newer:", "big newer:7"] {
+                p.preview_filter(bad);
+                assert!(p.filter_invalid(), "{bad}");
+                assert_eq!(
+                    names(&p),
+                    vec!["..", "dirs", "big", "small"],
+                    "{bad}: shows everything"
+                );
+                assert_eq!(p.filter(), Some(bad), "the text is kept");
+            }
+            p.preview_filter(">1K");
+            assert!(!p.filter_invalid());
+            assert_eq!(names(&p), vec!["..", "big"]);
+        }
+
+        #[test]
+        fn the_cursor_extension_selects_and_unselects_same_extension_files() {
+            let t = sized(&[
+                ("a.RS", 1, 1),
+                ("b.rs", 1, 1),
+                ("c.md", 1, 1),
+                ("README", 1, 1),
+                ("LICENSE", 1, 1),
+            ]);
+            let mut p = Panel::new(t.path());
+            let go = |p: &mut Panel, n: &str| {
+                p.cursor = p.entries.iter().position(|e| e.name == n).unwrap();
+            };
+            go(&mut p, "b.rs");
+            assert_eq!(p.select_same_extension(true), Some(2));
+            assert_eq!(chosen(&p), ["a.RS", "b.rs"], "folded, folders ignored");
+            go(&mut p, "a.RS");
+            assert_eq!(p.select_same_extension(false), Some(2));
+            assert!(p.selected.is_empty());
+            // no extension: every file without one
+            go(&mut p, "README");
+            assert_eq!(p.select_same_extension(true), Some(2));
+            assert_eq!(chosen(&p), ["LICENSE", "README"]);
+            // on a folder or `..` nothing happens
+            go(&mut p, "dirs");
+            assert_eq!(p.select_same_extension(true), None);
+            go(&mut p, "..");
+            assert_eq!(p.select_same_extension(true), None);
+            assert_eq!(chosen(&p), ["LICENSE", "README"]);
+        }
+
+        #[test]
+        fn the_cursor_extension_only_takes_shown_files() {
+            let t = sized(&[("a.rs", 1, 1), ("b.rs", 1, 1), ("c.rs", 1, 1)]);
+            let mut p = Panel::new(t.path());
+            p.set_filter("a;b");
+            p.cursor = 1;
+            assert_eq!(p.select_same_extension(true), Some(2));
+            p.clear_filter();
+            assert_eq!(chosen(&p), ["a.rs", "b.rs"]);
+        }
+
+        fn link_entry(name: &str, size: u64) -> Entry {
+            Entry {
+                name: name.into(),
+                os_name: name.into(),
+                kind: EntryKind::Symlink {
+                    target_is_dir: false,
+                },
+                size,
+                modified: Some(now()),
+                mode: 0o777,
+                hidden: false,
+                extra: Extra::default(),
+            }
+        }
+
+        #[test]
+        fn a_file_symlink_has_no_size_or_time_for_a_rule() {
+            // lstat gives the link's own size (the path length, or 0 on
+            // Windows) and time, not the file's
+            let l = link_entry("l", 0);
+            let s = subject(&l);
+            assert_eq!((s.size, s.mtime), (None, None));
+            let rule = |t: &str| crate::pattern::Rule::parse(t).unwrap();
+            for t in ["=0", "<1G", ">=0", "newer:1d", "older:1d"] {
+                assert!(!rule(t).selects(&s, now()), "{t}");
+                assert!(!rule(t).filters(&s, now()), "{t}");
+            }
+            assert!(rule("l").selects(&s, now()), "by name it is a file");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_real_symlink_is_never_taken_by_size_or_time_rules() {
+            let t = sized(&[("target", 5, 1)]);
+            std::os::unix::fs::symlink("target", t.path().join("lnk")).unwrap();
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.select_matching("<1G", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["target"]);
+            assert_eq!(p.select_matching("newer:1d", true, now()), Ok(1));
+            assert_eq!(p.select_matching("lnk", true, now()), Ok(1));
+            assert_eq!(chosen(&p), ["lnk", "target"]);
+        }
+
+        #[test]
+        fn time_filters_use_the_moment_the_filter_was_set() {
+            // files are 3 hours old; "now" is fixed 5 hours back
+            let t = sized(&[("a", 1, 3 * 3600), ("b", 1, 3 * 3600)]);
+            let mut p = Panel::new(t.path());
+            let then = now() - std::time::Duration::from_secs(5 * 3600);
+            p.set_filter_at("older:1h", then);
+            assert_eq!(names(&p), vec![".."], "not older than 1h as of `then`");
+            // a reload (the time has moved on) neither shows them nor drops
+            // anything from the selection
+            p.reload();
+            assert_eq!(names(&p), vec![".."]);
+            p.set_filter_at("older:1h", now());
+            assert_eq!(names(&p), vec!["..", "a", "b"]);
+            p.selected.insert("a".into());
+            p.reload();
+            assert_eq!(names(&p), vec!["..", "a", "b"]);
+            assert_eq!(chosen(&p), ["a"], "a reload keeps the selection");
+        }
+
+        #[test]
+        fn filter_error_carries_the_parse_message() {
+            let t = sized(&[("a", 1, 1)]);
+            let mut p = Panel::new(t.path());
+            assert_eq!(p.filter_error(), None);
+            p.set_filter(">1Q");
+            assert!(p.filter_error().unwrap().contains(">1Q"));
+            p.set_filter(">1K");
+            assert_eq!(p.filter_error(), None);
+        }
+
         #[test]
         fn a_trailing_slash_selects_folders() {
             let t = dir_with(&["a.rs"]);
             let mut p = Panel::new(t.path());
-            assert_eq!(p.select_matching("d*/", true), 1);
+            assert_eq!(p.select_matching("d*/", true, now()), Ok(1));
             assert!(p.selected.contains(std::ffi::OsStr::new("dirs")));
-            p.select_matching("*", false);
+            p.select_matching("*", false, now()).unwrap();
             assert!(
                 p.selected.contains(std::ffi::OsStr::new("dirs")),
                 "* leaves folders"
             );
-            p.select_matching("d*/", false);
+            p.select_matching("d*/", false, now()).unwrap();
             assert!(p.selected.is_empty());
         }
     }

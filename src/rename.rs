@@ -1,0 +1,1400 @@
+//! Multi-rename (Ctrl+R): the rules, the preview plan, the order of the
+//! renames and the engine that applies them. No terminal and no UI state:
+//! the form is in [`crate::rename_view`].
+//!
+//! A new name comes from a template (`[N]` name without extension, `[E]`
+//! extension, `[C]` counter, `[N2-5]` characters 2 to 5 of the name), then
+//! one find / replace over the result.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+
+use unicode_normalization::UnicodeNormalization;
+
+/// Longest counter padding; a typed `999999999` must not hang the preview.
+pub const MAX_DIGITS: usize = 20;
+/// Longest file name: bytes on unix, UTF-16 units on Windows.
+const NAME_MAX: usize = 255;
+
+/// One thing to rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub name: OsString,
+    /// Folders have no extension: `v1.2` is all name.
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules {
+    pub template: String,
+    pub find: String,
+    pub replace: String,
+    pub regex: bool,
+    pub ignore_case: bool,
+    pub start: i64,
+    pub step: i64,
+    pub digits: usize,
+    /// The target filesystem treats `a` and `A` as one name.
+    pub fold_case: bool,
+    /// Names must also be valid on Windows.
+    pub windows: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Rules {
+        Rules {
+            template: "[N].[E]".into(),
+            find: String::new(),
+            replace: String::new(),
+            regex: false,
+            ignore_case: false,
+            start: 1,
+            step: 1,
+            digits: 1,
+            fold_case: cfg!(any(windows, target_os = "macos")),
+            windows: cfg!(windows),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    Empty,
+    Dot,
+    Separator,
+    /// Not a name this system (or Windows) can have.
+    Invalid,
+    TooLong,
+    NonUtf8,
+    /// Another item gets the same new name.
+    Duplicate,
+    /// An entry that is not being renamed has this name.
+    Exists,
+}
+
+impl Problem {
+    pub fn label(self) -> String {
+        match self {
+            Problem::Empty => crate::tr!("빈 이름", "empty name"),
+            Problem::Dot => crate::tr!("사용할 수 없는 이름", "unusable name"),
+            Problem::Separator => crate::tr!("경로 구분 문자 포함", "contains a path separator"),
+            Problem::Invalid => crate::tr!("사용할 수 없는 문자", "unusable characters"),
+            Problem::TooLong => crate::tr!("이름이 너무 김", "name too long"),
+            Problem::NonUtf8 => crate::tr!("UTF-8이 아닌 이름", "name is not UTF-8"),
+            Problem::Duplicate => crate::tr!("이름 중복", "duplicate name"),
+            Problem::Exists => crate::tr!("이미 존재", "already exists"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// Lossy display of the old name.
+    pub old: String,
+    pub new: String,
+    pub problem: Option<Problem>,
+}
+
+impl Row {
+    pub fn changed(&self) -> bool {
+        self.old != self.new
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Plan {
+    pub rows: Vec<Row>,
+    /// The rules cannot be used at all (a bad regex).
+    pub error: Option<String>,
+}
+
+impl Plan {
+    /// Something stops the batch: a bad rule or a row with a problem.
+    pub fn blocked(&self) -> bool {
+        self.error.is_some() || self.rows.iter().any(|r| r.problem.is_some())
+    }
+
+    pub fn changes(&self) -> usize {
+        self.rows.iter().filter(|r| r.changed()).count()
+    }
+
+    /// Enter may apply it.
+    pub fn ready(&self) -> bool {
+        !self.blocked() && self.changes() > 0
+    }
+
+    /// `(old, new)` of the rows that change.
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        self.rows
+            .iter()
+            .filter(|r| r.changed())
+            .map(|r| (r.old.clone(), r.new.clone()))
+            .collect()
+    }
+}
+
+/// `(name without extension, extension)`. A leading dot is part of the name
+/// (`.bashrc`), only the last dot splits (`a.tar.gz` -> `a.tar`, `gz`), and
+/// folders have no extension.
+pub fn split_name(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+        _ => (name, ""),
+    }
+}
+
+enum Tag {
+    Name,
+    Ext,
+    Counter,
+    /// Characters `from..=to` of the name (1-based); `to` open = to the end.
+    Part(usize, Option<usize>),
+}
+
+fn parse_tag(inner: &str) -> Option<Tag> {
+    match inner {
+        "N" => return Some(Tag::Name),
+        "E" => return Some(Tag::Ext),
+        "C" => return Some(Tag::Counter),
+        _ => {}
+    }
+    let rest = inner.strip_prefix('N')?;
+    let num = |s: &str| -> Option<usize> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().unwrap_or(usize::MAX))
+    };
+    match rest.split_once('-') {
+        None => num(rest).map(|n| Tag::Part(n, Some(n))),
+        Some(("", to)) => num(to).map(|t| Tag::Part(1, Some(t))),
+        Some((from, "")) => num(from).map(|f| Tag::Part(f, None)),
+        Some((from, to)) => Some(Tag::Part(num(from)?, Some(num(to)?))),
+    }
+}
+
+/// The template with `[N]`, `[E]`, `[C]`, `[Na-b]` filled in. Anything else in
+/// brackets stays as typed; a dot right before an empty `[E]` goes with it.
+pub fn expand(template: &str, stem: &str, ext: &str, counter: &str) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    // the last thing written was a literal dot (for `.[E]` with no extension)
+    let mut dot = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let tag = (chars[i] == '[')
+            .then(|| chars[i + 1..].iter().position(|&c| c == ']'))
+            .flatten()
+            .and_then(|len| {
+                let inner: String = chars[i + 1..i + 1 + len].iter().collect();
+                parse_tag(&inner).map(|t| (t, len))
+            });
+        let Some((tag, len)) = tag else {
+            out.push(chars[i]);
+            dot = chars[i] == '.';
+            i += 1;
+            continue;
+        };
+        match tag {
+            Tag::Name => out.push_str(stem),
+            Tag::Ext if ext.is_empty() => {
+                if dot {
+                    out.pop();
+                }
+            }
+            Tag::Ext => out.push_str(ext),
+            Tag::Counter => out.push_str(counter),
+            Tag::Part(from, to) => {
+                let skip = from.saturating_sub(1);
+                let take = to.map_or(usize::MAX, |t| t.saturating_sub(skip));
+                out.extend(stem.chars().skip(skip).take(take));
+            }
+        }
+        dot = false;
+        i += len + 2;
+    }
+    out
+}
+
+fn counter_text(rules: &Rules, index: usize) -> String {
+    let n = i64::try_from(index)
+        .ok()
+        .and_then(|i| rules.step.checked_mul(i))
+        .map_or(i64::MAX, |d| rules.start.saturating_add(d));
+    format!("{n:0w$}", w = rules.digits.min(MAX_DIGITS))
+}
+
+/// One find / replace, compiled once for the whole batch.
+enum Finder {
+    None,
+    Plain { find: String, with: String },
+    Regex { re: regex::Regex, with: String },
+}
+
+impl Finder {
+    fn new(rules: &Rules) -> Result<Finder, String> {
+        if rules.find.is_empty() {
+            return Ok(Finder::None);
+        }
+        // names are matched composed: a Finder (NFD) name and a typed
+        // (NFC) text are the same letters
+        let find: String = rules.find.nfc().collect();
+        if !rules.regex && !rules.ignore_case {
+            return Ok(Finder::Plain {
+                find,
+                with: rules.replace.clone(),
+            });
+        }
+        let pattern = if rules.regex {
+            find
+        } else {
+            regex::escape(&find)
+        };
+        let pattern = if rules.ignore_case {
+            format!("(?i){pattern}")
+        } else {
+            pattern
+        };
+        let re = regex::Regex::new(&pattern).map_err(|e| {
+            // the first line of the message names the problem
+            let first = e.to_string();
+            first.lines().last().unwrap_or("").trim().to_string()
+        })?;
+        // plain text must not read `$` as a group
+        let with = if rules.regex {
+            rules.replace.clone()
+        } else {
+            rules.replace.replace('$', "$$")
+        };
+        Ok(Finder::Regex { re, with })
+    }
+
+    /// Find / replace on the composed form of `s`; a name it does not change
+    /// stays exactly as it was (not recomposed).
+    fn run(&self, s: &str) -> String {
+        let composed: String = s.nfc().collect();
+        let done = self.run_exact(&composed);
+        if done == composed {
+            s.to_string()
+        } else {
+            done
+        }
+    }
+
+    fn run_exact(&self, s: &str) -> String {
+        match self {
+            Finder::None => s.to_string(),
+            Finder::Plain { find, with } => s.replace(find.as_str(), with),
+            Finder::Regex { re, with } => re.replace_all(s, with.as_str()).into_owned(),
+        }
+    }
+}
+
+/// How names are compared: exact, or the way a case-folding filesystem does.
+fn key(name: &str, fold_case: bool) -> String {
+    if fold_case {
+        name.nfc().collect::<String>().to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+fn name_problem(new: &str, rules: &Rules) -> Option<Problem> {
+    if new.is_empty() {
+        return Some(Problem::Empty);
+    }
+    if new == "." || new == ".." {
+        return Some(Problem::Dot);
+    }
+    if new.contains('/') || (rules.windows && new.contains('\\')) {
+        return Some(Problem::Separator);
+    }
+    if new.contains('\0') || (rules.windows && !crate::untar::windows_part_ok(new)) {
+        return Some(Problem::Invalid);
+    }
+    // Windows counts UTF-16 units, the others bytes
+    let len = if rules.windows {
+        new.encode_utf16().count()
+    } else {
+        new.len()
+    };
+    (len > NAME_MAX).then_some(Problem::TooLong)
+}
+
+/// The new names (and what is wrong with them) for `items`, in order.
+/// `existing` is every name in the folder.
+pub fn plan(items: &[Item], rules: &Rules, existing: &[OsString]) -> Plan {
+    let finder = match Finder::new(rules) {
+        Ok(f) => f,
+        Err(e) => {
+            return Plan {
+                rows: items
+                    .iter()
+                    .map(|it| {
+                        let old = it.name.to_string_lossy().into_owned();
+                        Row {
+                            new: old.clone(),
+                            old,
+                            problem: None,
+                        }
+                    })
+                    .collect(),
+                error: Some(e),
+            };
+        }
+    };
+    let mut rows: Vec<Row> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let old = it.name.to_string_lossy().into_owned();
+            let Some(name) = it.name.to_str() else {
+                return Row {
+                    new: old.clone(),
+                    old,
+                    problem: Some(Problem::NonUtf8),
+                };
+            };
+            let (stem, ext) = split_name(name, it.is_dir);
+            let made = expand(&rules.template, stem, ext, &counter_text(rules, i));
+            let new = finder.run(&made);
+            let problem = (new != old).then(|| name_problem(&new, rules)).flatten();
+            Row { old, new, problem }
+        })
+        .collect();
+
+    let fold = rules.fold_case;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for r in &rows {
+        *counts.entry(key(&r.new, fold)).or_default() += 1;
+    }
+    let moving: HashSet<String> = rows.iter().map(|r| key(&r.old, fold)).collect();
+    let taken: HashSet<String> = existing
+        .iter()
+        .map(|n| key(&n.to_string_lossy(), fold))
+        .filter(|k| !moving.contains(k))
+        .collect();
+    for r in rows
+        .iter_mut()
+        .filter(|r| r.changed() && r.problem.is_none())
+    {
+        let k = key(&r.new, fold);
+        if counts.get(&k).copied().unwrap_or(0) > 1 {
+            r.problem = Some(Problem::Duplicate);
+        } else if taken.contains(&k) {
+            r.problem = Some(Problem::Exists);
+        }
+    }
+    Plan { rows, error: None }
+}
+
+/// The renames to run, in a safe order, from `(old, new)` pairs: a name that
+/// is another pair's source is freed first; a cycle (or a case-only change on
+/// a case-folding filesystem) goes through a temporary name from `tmp`.
+/// Linear in the number of pairs: a renumbering of thousands of files that
+/// shifts every name by one must not stall the worker.
+pub fn order_steps(
+    pairs: &[(String, String)],
+    fold_case: bool,
+    tmp: &mut dyn FnMut(&str) -> String,
+) -> Result<Vec<(String, String)>, String> {
+    let mut items: Vec<(String, String)> = pairs.to_vec();
+    let to_key: Vec<String> = pairs.iter().map(|p| key(&p.1, fold_case)).collect();
+    // two pairs for one name can never both be done
+    let mut targets = HashSet::new();
+    if let Some(i) = to_key.iter().position(|k| !targets.insert(k)) {
+        return Err(crate::tr!(
+            "같은 이름이 두 번 나옴: {}",
+            "The same name twice: {}",
+            pairs[i].1
+        ));
+    }
+    // how many pairs still have each name as their source
+    let mut sources: HashMap<String, usize> = HashMap::new();
+    for p in pairs {
+        *sources.entry(key(&p.0, fold_case)).or_default() += 1;
+    }
+    // the pairs that wait for a name to be given up
+    let mut waiting: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, k) in to_key.iter().enumerate() {
+        waiting.entry(k.clone()).or_default().push(i);
+    }
+    // 0 waits, 1 is queued, 2 is done
+    let mut state = vec![0u8; items.len()];
+    let mut ready: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for (i, k) in to_key.iter().enumerate() {
+        // a case-only change counts its own name as taken, so it parks
+        if !sources.contains_key(k) {
+            state[i] = 1;
+            ready.push_back(i);
+        }
+    }
+    let mut out = Vec::with_capacity(pairs.len() + 1);
+    let mut scan = 0;
+    let mut left = items.len();
+    let mut parked = 0;
+    // a name was given up: whoever waited for it may go
+    let release = |k: String,
+                   sources: &mut HashMap<String, usize>,
+                   waiting: &mut HashMap<String, Vec<usize>>,
+                   state: &mut [u8],
+                   ready: &mut std::collections::VecDeque<usize>| {
+        let Some(n) = sources.get_mut(&k) else {
+            return;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        sources.remove(&k);
+        for w in waiting.remove(&k).unwrap_or_default() {
+            if state[w] == 0 {
+                state[w] = 1;
+                ready.push_back(w);
+            }
+        }
+    };
+    while left > 0 {
+        if let Some(i) = ready.pop_front() {
+            let (from, to) = items[i].clone();
+            state[i] = 2;
+            left -= 1;
+            out.push((from.clone(), to));
+            release(
+                key(&from, fold_case),
+                &mut sources,
+                &mut waiting,
+                &mut state,
+                &mut ready,
+            );
+            continue;
+        }
+        // everything left waits for something left: park the first (each
+        // pair is parked at most once, or something is wrong)
+        parked += 1;
+        if parked > pairs.len() {
+            return Err(
+                crate::i18n::t("이름 순서를 정하지 못함", "Could not order the renames").into(),
+            );
+        }
+        while state[scan] != 0 {
+            scan += 1;
+        }
+        let from = items[scan].0.clone();
+        let t = tmp(&from);
+        out.push((from.clone(), t.clone()));
+        items[scan].0 = t.clone();
+        *sources.entry(key(&t, fold_case)).or_default() += 1;
+        release(
+            key(&from, fold_case),
+            &mut sources,
+            &mut waiting,
+            &mut state,
+            &mut ready,
+        );
+    }
+    Ok(out)
+}
+
+/// A batch that stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchError {
+    /// What to tell the user (the step that failed, and what is left).
+    pub message: String,
+    /// Just the step that failed, for places that list the leftovers apart.
+    pub cause: String,
+    /// Everything done was put back.
+    pub rolled_back: bool,
+    /// Names the rollback could not put back: `(where it is now, where it was)`.
+    pub stranded: Vec<(String, String)>,
+}
+
+/// Run `steps` in `dir` with `rename`; when one fails, undo the done ones in
+/// reverse.
+pub fn apply_steps(
+    dir: &Path,
+    steps: &[(String, String)],
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), BatchError> {
+    for (n, (from, to)) in steps.iter().enumerate() {
+        let Err(e) = rename(&dir.join(from), &dir.join(to)) else {
+            continue;
+        };
+        let mut stranded = Vec::new();
+        for (f, t) in steps[..n].iter().rev() {
+            if rename(&dir.join(t), &dir.join(f)).is_err() {
+                stranded.push((t.clone(), f.clone()));
+            }
+        }
+        let cause = crate::tr!("{from} → {to}: {e}", "{from} → {to}: {e}");
+        let mut message = cause.clone();
+        if !stranded.is_empty() {
+            let left: Vec<String> = stranded
+                .iter()
+                .map(|(now, was)| format!("{now} ({was})"))
+                .collect();
+            message.push_str(&crate::tr!(
+                " · 되돌리지 못함: {}",
+                " · could not put back: {}",
+                left.join(", ")
+            ));
+        }
+        return Err(BatchError {
+            cause,
+            message,
+            rolled_back: stranded.is_empty(),
+            stranded,
+        });
+    }
+    Ok(())
+}
+
+/// Longest part of the parked name kept in its temporary name (bytes).
+const TEMP_KEEP: usize = 120;
+
+/// A name in the same folder for `orig` while it waits: it holds the original
+/// name, so whoever finds it after a crash knows what to rename it back to.
+/// Unlikely to exist; if it does, the rename that wants it fails instead of
+/// replacing.
+fn temp_name(orig: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut keep = orig.len().min(TEMP_KEEP);
+    while !orig.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!(
+        ".hdir-rename-{}.{}-{nanos}-{}.tmp",
+        &orig[..keep],
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Rename the `(old, new)` pairs in `dir` on the real filesystem; never
+/// replaces anything.
+pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<(), BatchError> {
+    let steps = order_steps(pairs, fold_case, &mut temp_name).map_err(|message| BatchError {
+        cause: message.clone(),
+        message,
+        rolled_back: true,
+        stranded: Vec::new(),
+    })?;
+    apply_steps(dir, &steps, &|f, t| crate::fs_ops::rename_noreplace(f, t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn file(n: &str) -> Item {
+        Item {
+            name: n.into(),
+            is_dir: false,
+        }
+    }
+
+    fn dir(n: &str) -> Item {
+        Item {
+            name: n.into(),
+            is_dir: true,
+        }
+    }
+
+    /// Rules that behave the same on every host.
+    fn rules() -> Rules {
+        Rules {
+            fold_case: false,
+            windows: false,
+            ..Rules::default()
+        }
+    }
+
+    fn news(items: &[Item], r: &Rules) -> Vec<String> {
+        plan(items, r, &[])
+            .rows
+            .into_iter()
+            .map(|r| r.new)
+            .collect()
+    }
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    // ---- split / template ----
+
+    #[test]
+    fn split_name_handles_dotfiles_and_multiple_dots() {
+        assert_eq!(split_name("a.txt", false), ("a", "txt"));
+        assert_eq!(split_name("a.tar.gz", false), ("a.tar", "gz"));
+        assert_eq!(split_name(".bashrc", false), (".bashrc", ""));
+        assert_eq!(split_name(".a.b", false), (".a", "b"));
+        assert_eq!(split_name("README", false), ("README", ""));
+        assert_eq!(split_name("a.", false), ("a.", ""));
+        assert_eq!(split_name("v1.2", true), ("v1.2", ""));
+        assert_eq!(split_name("보고서 최종.hwp", false), ("보고서 최종", "hwp"));
+    }
+
+    #[test]
+    fn expand_fills_name_extension_and_counter() {
+        assert_eq!(expand("[N].[E]", "a", "txt", "1"), "a.txt");
+        assert_eq!(expand("img_[C].[E]", "a", "png", "007"), "img_007.png");
+        assert_eq!(expand("[N]-[N]", "ab", "", "1"), "ab-ab");
+        assert_eq!(expand("x[Q]y[", "a", "b", "1"), "x[Q]y[");
+    }
+
+    #[test]
+    fn expand_drops_the_dot_before_an_empty_extension() {
+        assert_eq!(expand("[N].[E]", "README", "", "1"), "README");
+        assert_eq!(expand("[N]_[C].[E]", "README", "", "2"), "README_2");
+        assert_eq!(expand("[N].[E]", "a.", "", "1"), "a.");
+        assert_eq!(expand("[N][E]", "a", "", "1"), "a");
+    }
+
+    #[test]
+    fn expand_takes_characters_of_the_name() {
+        assert_eq!(expand("[N1-3]", "abcdef", "", "1"), "abc");
+        assert_eq!(expand("[N2-]", "abcdef", "", "1"), "bcdef");
+        assert_eq!(expand("[N-2]", "abcdef", "", "1"), "ab");
+        assert_eq!(expand("[N3]", "abcdef", "", "1"), "c");
+        assert_eq!(expand("[N4-99]", "abcdef", "", "1"), "def");
+        assert_eq!(expand("[N9-12]", "abc", "", "1"), "");
+        assert_eq!(expand("[N1-2]", "보고서 최종", "", "1"), "보고");
+    }
+
+    #[test]
+    fn the_default_template_keeps_every_name() {
+        let names = [
+            "a.txt",
+            "a.",
+            ".bashrc",
+            "a..b",
+            ".a.b",
+            "README",
+            "보고서 최종.hwp",
+            "it's.txt",
+            "a.tar.gz",
+        ];
+        let items: Vec<Item> = names.iter().map(|n| file(n)).collect();
+        assert_eq!(news(&items, &rules()), names);
+        let dirs: Vec<Item> = ["v1.2", ".git", "a."].iter().map(|n| dir(n)).collect();
+        assert_eq!(news(&dirs, &rules()), ["v1.2", ".git", "a."]);
+    }
+
+    #[test]
+    fn counter_uses_start_step_and_digits() {
+        let items = [file("a.txt"), file("b.txt"), file("c.txt")];
+        let r = Rules {
+            template: "[C].[E]".into(),
+            start: 5,
+            step: 10,
+            digits: 3,
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["005.txt", "015.txt", "025.txt"]);
+        let r = Rules {
+            template: "[C]".into(),
+            start: 2,
+            step: -1,
+            digits: 1,
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["2", "1", "0"]);
+    }
+
+    #[test]
+    fn counter_is_safe_with_huge_numbers() {
+        let items = [file("a"), file("b")];
+        let r = Rules {
+            template: "[C]".into(),
+            start: i64::MAX,
+            step: i64::MAX,
+            digits: 999_999_999,
+            ..rules()
+        };
+        let p = plan(&items, &r, &[]);
+        assert_eq!(p.rows.len(), 2);
+        assert!(p.rows[0].new.len() <= MAX_DIGITS + 1);
+    }
+
+    #[test]
+    fn names_with_spaces_and_korean_expand() {
+        let items = [file("여행 사진.jpg"), file("my file.jpg")];
+        let r = Rules {
+            template: "[N] ([C]).[E]".into(),
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["여행 사진 (1).jpg", "my file (2).jpg"]);
+    }
+
+    // ---- find / replace ----
+
+    #[test]
+    fn plain_find_replace_runs_on_the_template_result() {
+        let items = [file("a b c.txt")];
+        let r = Rules {
+            find: " ".into(),
+            replace: "_".into(),
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["a_b_c.txt"]);
+        let r = Rules {
+            template: "[N]x.[E]".into(),
+            find: "x.".into(),
+            replace: "-".into(),
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["a b c-txt"]);
+    }
+
+    #[test]
+    fn plain_replace_does_not_expand_dollar_and_empty_find_is_a_noop() {
+        let items = [file("ab.txt")];
+        for ignore_case in [false, true] {
+            let r = Rules {
+                find: "a".into(),
+                replace: "$1".into(),
+                ignore_case,
+                ..rules()
+            };
+            assert_eq!(news(&items, &r), ["$1b.txt"], "ignore_case={ignore_case}");
+        }
+        for regex in [false, true] {
+            let r = Rules {
+                find: String::new(),
+                replace: "X".into(),
+                regex,
+                ..rules()
+            };
+            assert_eq!(news(&items, &r), ["ab.txt"], "regex={regex}");
+        }
+    }
+
+    #[test]
+    fn plain_find_can_ignore_case() {
+        let items = [file("Foo FOO foo.txt")];
+        let r = Rules {
+            find: "foo".into(),
+            replace: "x".into(),
+            ignore_case: true,
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["x x x.txt"]);
+        let r = Rules {
+            ignore_case: false,
+            ..r
+        };
+        assert_eq!(news(&items, &r), ["Foo FOO x.txt"]);
+    }
+
+    #[test]
+    fn regex_replace_with_groups() {
+        let items = [file("IMG_2024-05-01.jpg"), file("사진 12.png")];
+        let r = Rules {
+            find: r"(\d+)-(\d+)-(\d+)".into(),
+            replace: "${3}.${2}.${1}".into(),
+            regex: true,
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["IMG_01.05.2024.jpg", "사진 12.png"]);
+        let r = Rules {
+            find: r"^(.*?) (\d+)".into(),
+            replace: "$2 $1".into(),
+            regex: true,
+            ..rules()
+        };
+        assert_eq!(news(&items[1..], &r), ["12 사진.png"]);
+    }
+
+    #[test]
+    fn regex_can_ignore_case_and_a_bad_one_blocks() {
+        let items = [file("ABC.txt")];
+        let r = Rules {
+            find: "b".into(),
+            replace: "x".into(),
+            regex: true,
+            ignore_case: true,
+            ..rules()
+        };
+        assert_eq!(news(&items, &r), ["AxC.txt"]);
+        let r = Rules {
+            find: "(".into(),
+            regex: true,
+            ..rules()
+        };
+        let p = plan(&items, &r, &[]);
+        assert!(p.error.is_some() && p.blocked() && !p.ready());
+        assert_eq!(p.rows[0].new, "ABC.txt");
+    }
+
+    // ---- problems ----
+
+    fn problems(items: &[Item], r: &Rules, existing: &[&str]) -> Vec<Option<Problem>> {
+        let existing: Vec<OsString> = existing.iter().map(OsString::from).collect();
+        plan(items, r, &existing)
+            .rows
+            .into_iter()
+            .map(|r| r.problem)
+            .collect()
+    }
+
+    fn with_template(t: &str) -> Rules {
+        Rules {
+            template: t.into(),
+            ..rules()
+        }
+    }
+
+    #[test]
+    fn empty_dot_and_separator_names_are_problems() {
+        let items = [file("a.txt")];
+        let one = |t: &str| problems(&items, &with_template(t), &[]);
+        assert_eq!(one(""), [Some(Problem::Empty)]);
+        assert_eq!(one("."), [Some(Problem::Dot)]);
+        assert_eq!(one(".."), [Some(Problem::Dot)]);
+        assert_eq!(one("x/[N]"), [Some(Problem::Separator)]);
+        assert_eq!(one("a\0b"), [Some(Problem::Invalid)]);
+        assert_eq!(one(&"x".repeat(300)), [Some(Problem::TooLong)]);
+    }
+
+    #[test]
+    fn the_length_limit_counts_utf16_units_on_windows_and_bytes_elsewhere() {
+        let items = [file("a.txt")];
+        let korean = "가".repeat(200); // 600 bytes, 200 units
+        let t = with_template(&korean);
+        assert_eq!(problems(&items, &t, &[]), [Some(Problem::TooLong)]);
+        let w = Rules { windows: true, ..t };
+        assert_eq!(problems(&items, &w, &[]), [None]);
+        let long = Rules {
+            windows: true,
+            ..with_template(&"x".repeat(256))
+        };
+        assert_eq!(problems(&items, &long, &[]), [Some(Problem::TooLong)]);
+    }
+
+    #[test]
+    fn backslash_is_a_separator_only_with_windows_rules() {
+        let items = [file("a.txt")];
+        let t = with_template("x\\y");
+        assert_eq!(problems(&items, &t, &[]), [None]);
+        let w = Rules { windows: true, ..t };
+        assert_eq!(problems(&items, &w, &[]), [Some(Problem::Separator)]);
+    }
+
+    #[test]
+    fn windows_rules_reject_unusable_names() {
+        let items = [file("a.txt")];
+        for t in ["con", "a:b", "a?", "x ", "x.", "nul.txt"] {
+            let r = Rules {
+                windows: true,
+                ..with_template(t)
+            };
+            assert_eq!(problems(&items, &r, &[]), [Some(Problem::Invalid)], "{t}");
+            assert_eq!(problems(&items, &with_template(t), &[]), [None], "{t}");
+        }
+    }
+
+    #[test]
+    fn two_items_with_one_new_name_are_duplicates() {
+        let items = [file("a.txt"), file("b.txt"), file("c.txt")];
+        let p = problems(&items, &with_template("same.[E]"), &[]);
+        assert_eq!(p, [Some(Problem::Duplicate); 3]);
+    }
+
+    #[test]
+    fn an_unchanged_item_keeps_its_name_so_another_cannot_take_it() {
+        let items = [file("a.txt"), file("b.txt")];
+        let p = plan(&items, &with_template("a.txt"), &[]);
+        assert!(!p.rows[0].changed());
+        assert_eq!(p.rows[1].problem, Some(Problem::Duplicate));
+    }
+
+    #[test]
+    fn duplicates_fold_case_only_where_the_filesystem_does() {
+        let items = [file("a"), file("b")];
+        let r = Rules {
+            find: "a".into(),
+            replace: "B".into(),
+            ..with_template("[N]")
+        };
+        // a -> B, b stays: distinct when case matters, one name when folded
+        assert_eq!(problems(&items, &r, &[]), [None, None]);
+        let folded = Rules {
+            fold_case: true,
+            ..r
+        };
+        assert_eq!(
+            problems(&items, &folded, &[]),
+            [Some(Problem::Duplicate), None]
+        );
+    }
+
+    #[test]
+    fn a_name_taken_outside_the_set_is_a_problem() {
+        let items = [file("a.txt")];
+        assert_eq!(
+            problems(&items, &with_template("b.txt"), &["a.txt", "b.txt", "z"]),
+            [Some(Problem::Exists)]
+        );
+        // a name inside the set is not "existing": it is a duplicate or free
+        let items = [file("a"), file("b")];
+        let r = Rules {
+            find: "a".into(),
+            replace: "b".into(),
+            ..with_template("[N]")
+        };
+        assert_eq!(
+            problems(&items, &r, &["a", "b"]),
+            [Some(Problem::Duplicate), None]
+        );
+        let r = Rules {
+            template: "[N]x".into(),
+            ..rules()
+        };
+        assert_eq!(problems(&items, &r, &["a", "b"]), [None, None]);
+    }
+
+    #[test]
+    fn existing_names_fold_case_when_the_filesystem_does() {
+        let items = [file("a.txt")];
+        let r = with_template("B.txt");
+        assert_eq!(problems(&items, &r, &["a.txt", "b.txt"]), [None]);
+        let r = Rules {
+            fold_case: true,
+            ..r
+        };
+        assert_eq!(
+            problems(&items, &r, &["a.txt", "b.txt"]),
+            [Some(Problem::Exists)]
+        );
+    }
+
+    #[test]
+    fn a_case_only_change_of_the_item_itself_is_fine() {
+        let items = [file("a.txt")];
+        let r = Rules {
+            fold_case: true,
+            ..with_template("A.txt")
+        };
+        assert_eq!(problems(&items, &r, &["a.txt"]), [None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_blocks() {
+        use std::os::unix::ffi::OsStringExt;
+        let items = [Item {
+            name: OsString::from_vec(vec![b'a', 0xff]),
+            is_dir: false,
+        }];
+        let p = plan(&items, &rules(), &[]);
+        assert_eq!(p.rows[0].problem, Some(Problem::NonUtf8));
+        assert!(p.blocked());
+    }
+
+    #[test]
+    fn plan_reports_changes_and_readiness() {
+        let items = [file("a.txt"), file("b.txt")];
+        let p = plan(&items, &rules(), &[]);
+        assert_eq!((p.changes(), p.ready(), p.blocked()), (0, false, false));
+        let r = Rules {
+            find: "a".into(),
+            replace: "z".into(),
+            ..rules()
+        };
+        let p = plan(&items, &r, &[]);
+        assert_eq!((p.changes(), p.ready()), (1, true));
+        assert_eq!(p.pairs(), pairs(&[("a.txt", "z.txt")]));
+        assert!(!p.rows[1].changed());
+    }
+
+    // ---- ordering ----
+
+    /// Plays `steps` on a set of names; every step must move an existing name
+    /// to a free one (same key rules as the filesystem). Returns the sorted
+    /// names left.
+    fn play(start: &[&str], steps: &[(String, String)], fold: bool) -> Vec<String> {
+        let key = |s: &str| {
+            if fold {
+                s.to_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
+        let mut names: Vec<String> = start.iter().map(|s| s.to_string()).collect();
+        for (f, t) in steps {
+            let at = names
+                .iter()
+                .position(|n| n == f)
+                .unwrap_or_else(|| panic!("{f} is not there"));
+            names.remove(at);
+            assert!(
+                !names.iter().any(|n| key(n) == key(t)),
+                "{t} is taken when {f} moves"
+            );
+            names.push(t.clone());
+        }
+        names.sort();
+        names
+    }
+
+    fn counter_tmp() -> impl FnMut(&str) -> String {
+        let mut n = 0;
+        move |_| {
+            n += 1;
+            format!(".tmp{n}")
+        }
+    }
+
+    #[test]
+    fn independent_renames_stay_direct() {
+        let p = pairs(&[("a", "x"), ("b", "y")]);
+        assert_eq!(order_steps(&p, false, &mut counter_tmp()).unwrap(), p);
+    }
+
+    #[test]
+    fn a_chain_frees_the_end_first() {
+        let p = pairs(&[("a", "b"), ("b", "c")]);
+        let s = order_steps(&p, false, &mut counter_tmp()).unwrap();
+        assert_eq!(s, pairs(&[("b", "c"), ("a", "b")]));
+        assert_eq!(play(&["a", "b"], &s, false), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_swap_goes_through_one_temp_name() {
+        let p = pairs(&[("a", "b"), ("b", "a")]);
+        let s = order_steps(&p, false, &mut counter_tmp()).unwrap();
+        assert_eq!(s.len(), 3);
+        assert_eq!(play(&["a", "b"], &s, false), ["a", "b"]);
+        assert!(s.iter().any(|(_, t)| t == ".tmp1"));
+    }
+
+    #[test]
+    fn a_cycle_of_three_and_a_tail_are_ordered() {
+        let p = pairs(&[("a", "b"), ("b", "c"), ("c", "a"), ("d", "e"), ("e", "f")]);
+        let s = order_steps(&p, false, &mut counter_tmp()).unwrap();
+        assert_eq!(
+            play(&["a", "b", "c", "d", "e"], &s, false),
+            ["a", "b", "c", "e", "f"]
+        );
+        // exactly one name was parked for the cycle
+        assert_eq!(s.len(), p.len() + 1);
+    }
+
+    #[test]
+    fn a_long_shift_by_one_is_ordered_in_linear_time() {
+        // 3000 files renumbered up by one: f1 -> f2, f2 -> f3, ...
+        let n = 3000;
+        let names: Vec<String> = (1..=n).map(|i| format!("f{i}")).collect();
+        let p: Vec<(String, String)> = (1..=n)
+            .map(|i| (format!("f{i}"), format!("f{}", i + 1)))
+            .collect();
+        for fold in [false, true] {
+            let s = order_steps(&p, fold, &mut counter_tmp()).unwrap();
+            assert_eq!(s.len(), n, "a chain needs no temp name");
+            assert_eq!(s[0], ("f3000".to_string(), "f3001".to_string()));
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let end = play(&refs, &s, fold);
+            assert_eq!(end.len(), n);
+            assert!(end.contains(&"f3001".to_string()) && !end.contains(&"f1".to_string()));
+        }
+        // and a long cycle needs exactly one
+        let cyc: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("f{i}"), format!("f{}", (i + 1) % n)))
+            .collect();
+        let s = order_steps(&cyc, false, &mut counter_tmp()).unwrap();
+        assert_eq!(s.len(), n + 1);
+    }
+
+    #[test]
+    fn the_temp_name_gets_the_name_being_parked() {
+        let mut seen = Vec::new();
+        let mut tmp = |o: &str| {
+            seen.push(o.to_string());
+            format!(".t{}", seen.len())
+        };
+        let p = pairs(&[("a b", "c"), ("c", "a b")]);
+        order_steps(&p, false, &mut tmp).unwrap();
+        assert_eq!(seen, ["a b"]);
+    }
+
+    #[test]
+    fn a_temp_name_on_disk_says_where_the_file_came_from() {
+        let a = temp_name("보고서 최종.txt");
+        let b = temp_name("보고서 최종.txt");
+        assert!(a.starts_with(".hdir-rename-보고서 최종.txt."), "{a}");
+        assert!(a.ends_with(".tmp"), "{a}");
+        assert_ne!(a, b, "unique");
+        // a very long name is cut on a character boundary and still fits
+        let long = "가".repeat(100); // 300 bytes
+        let t = temp_name(&long);
+        assert!(t.len() <= NAME_MAX, "{}", t.len());
+        assert!(t.starts_with(".hdir-rename-가가가") && t.ends_with(".tmp"));
+        assert!(!t.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn a_swap_leaves_the_parked_file_findable_when_the_rest_fails() {
+        let t = tempdir().unwrap();
+        write(t.path(), "a", "A");
+        write(t.path(), "b", "B");
+        // the step that puts the parked name back fails and so does its rollback
+        let steps = order_steps(&pairs(&[("a", "b"), ("b", "a")]), false, &mut temp_name).unwrap();
+        let rename = |f: &Path, to: &Path| -> io::Result<()> {
+            if base(to) == "a" {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(f, to)
+        };
+        let e = apply_steps(t.path(), &steps, &rename).unwrap_err();
+        assert!(!e.rolled_back);
+        let left = listing(t.path());
+        assert!(
+            left.iter().any(|n| n.starts_with(".hdir-rename-a.")),
+            "{left:?}"
+        );
+        assert!(e.message.contains(".hdir-rename-a."), "{}", e.message);
+    }
+
+    #[test]
+    fn two_pairs_with_one_target_are_refused_not_looped() {
+        let p = pairs(&[("a", "x"), ("b", "x")]);
+        assert!(order_steps(&p, false, &mut counter_tmp()).is_err());
+        // folded: X and x are the same name
+        let p = pairs(&[("a", "x"), ("b", "X")]);
+        assert!(order_steps(&p, true, &mut counter_tmp()).is_err());
+        assert!(order_steps(&p, false, &mut counter_tmp()).is_ok());
+        let t = tempdir().unwrap();
+        write(t.path(), "a", "A");
+        write(t.path(), "b", "B");
+        let e = apply(t.path(), &pairs(&[("a", "x"), ("b", "x")]), false).unwrap_err();
+        assert!(e.rolled_back);
+        assert_eq!(listing(t.path()), ["a", "b"], "nothing ran");
+    }
+
+    #[test]
+    fn find_matches_a_decomposed_name_typed_composed_and_the_other_way() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "한글 파일.txt".nfd().collect();
+        assert_ne!(nfd, "한글 파일.txt");
+        let items = [file(&nfd), file("그대로.txt")];
+        for regex in [false, true] {
+            let r = Rules {
+                find: "한글".into(),
+                replace: "x".into(),
+                regex,
+                ..rules()
+            };
+            let p = plan(&items, &r, &[]);
+            assert_eq!(p.rows[0].new, "x 파일.txt", "regex={regex}");
+            assert!(!p.rows[1].changed());
+        }
+        // typed decomposed, name composed
+        let r = Rules {
+            find: "한글".nfd().collect(),
+            replace: "x".into(),
+            ..rules()
+        };
+        assert_eq!(news(&[file("한글 파일.txt")], &r), ["x 파일.txt"]);
+        // no match: the decomposed name is not renamed to its composed form
+        let r = Rules {
+            find: "zzz".into(),
+            replace: "x".into(),
+            ..rules()
+        };
+        assert!(!plan(&items, &r, &[]).rows[0].changed());
+        assert!(!plan(&items, &rules(), &[]).rows[0].changed());
+    }
+
+    #[test]
+    fn a_case_only_change_is_parked_on_a_folding_filesystem() {
+        let p = pairs(&[("a.txt", "A.txt")]);
+        let s = order_steps(&p, true, &mut counter_tmp()).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(play(&["a.txt"], &s, true), ["A.txt"]);
+        // where case matters it is one plain rename
+        assert_eq!(order_steps(&p, false, &mut counter_tmp()).unwrap(), p);
+    }
+
+    #[test]
+    fn a_swap_that_differs_by_case_only_is_ordered_when_folding() {
+        let p = pairs(&[("a", "B"), ("b", "A")]);
+        let s = order_steps(&p, true, &mut counter_tmp()).unwrap();
+        assert_eq!(play(&["a", "b"], &s, true), ["A", "B"]);
+    }
+
+    #[test]
+    fn korean_and_spaced_names_order_like_any_other() {
+        let p = pairs(&[("가 나", "다 라"), ("다 라", "가 나")]);
+        let s = order_steps(&p, false, &mut counter_tmp()).unwrap();
+        assert_eq!(play(&["가 나", "다 라"], &s, false), ["가 나", "다 라"]);
+    }
+
+    // ---- engine ----
+
+    fn write(d: &Path, name: &str, body: &str) {
+        fs::write(d.join(name), body).unwrap();
+    }
+
+    fn read(d: &Path, name: &str) -> String {
+        fs::read_to_string(d.join(name)).unwrap()
+    }
+
+    fn listing(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn apply_renames_a_simple_batch() {
+        let t = tempdir().unwrap();
+        write(t.path(), "a.txt", "A");
+        write(t.path(), "b c.txt", "B");
+        fs::create_dir(t.path().join("폴더")).unwrap();
+        apply(
+            t.path(),
+            &pairs(&[
+                ("a.txt", "x.txt"),
+                ("b c.txt", "y z.txt"),
+                ("폴더", "새 폴더"),
+            ]),
+            false,
+        )
+        .unwrap();
+        let mut want = vec!["x.txt".to_string(), "y z.txt".into(), "새 폴더".into()];
+        want.sort();
+        assert_eq!(listing(t.path()), want);
+        assert_eq!(read(t.path(), "x.txt"), "A");
+        assert_eq!(read(t.path(), "y z.txt"), "B");
+    }
+
+    #[test]
+    fn apply_swaps_two_files() {
+        let t = tempdir().unwrap();
+        write(t.path(), "a", "A");
+        write(t.path(), "b", "B");
+        apply(t.path(), &pairs(&[("a", "b"), ("b", "a")]), false).unwrap();
+        assert_eq!(read(t.path(), "a"), "B");
+        assert_eq!(read(t.path(), "b"), "A");
+        assert_eq!(listing(t.path()), ["a", "b"], "no temp name is left");
+    }
+
+    #[test]
+    fn apply_rotates_a_cycle_of_three() {
+        let t = tempdir().unwrap();
+        for (n, b) in [("a", "A"), ("b", "B"), ("c", "C")] {
+            write(t.path(), n, b);
+        }
+        apply(
+            t.path(),
+            &pairs(&[("a", "b"), ("b", "c"), ("c", "a")]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(read(t.path(), "b"), "A");
+        assert_eq!(read(t.path(), "c"), "B");
+        assert_eq!(read(t.path(), "a"), "C");
+        assert_eq!(listing(t.path()), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn apply_never_replaces_a_name_the_listing_did_not_show() {
+        let t = tempdir().unwrap();
+        write(t.path(), "a", "A");
+        write(t.path(), "b", "B");
+        write(t.path(), ".hidden", "H");
+        let e = apply(t.path(), &pairs(&[("a", "a2"), ("b", ".hidden")]), false).unwrap_err();
+        assert!(e.rolled_back, "{e:?}");
+        assert_eq!(listing(t.path()), [".hidden", "a", "b"]);
+        assert_eq!(read(t.path(), ".hidden"), "H");
+        assert_eq!(read(t.path(), "a"), "A");
+    }
+
+    fn base(p: &Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_failure_midway_rolls_everything_back() {
+        let t = tempdir().unwrap();
+        for n in ["a", "b", "c"] {
+            write(t.path(), n, n);
+        }
+        let log = RefCell::new(Vec::new());
+        let rename = |f: &Path, to: &Path| -> io::Result<()> {
+            log.borrow_mut().push((base(f), base(to)));
+            if base(to) == "z" {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(f, to)
+        };
+        let steps = pairs(&[("a", "x"), ("b", "y"), ("c", "z")]);
+        let e = apply_steps(t.path(), &steps, &rename).unwrap_err();
+        assert!(e.rolled_back && e.stranded.is_empty());
+        assert!(e.message.contains('z'), "{}", e.message);
+        assert_eq!(listing(t.path()), ["a", "b", "c"]);
+        assert_eq!(read(t.path(), "a"), "a");
+        // the two done steps were undone, last first
+        let log = log.into_inner();
+        assert_eq!(&log[3..], &pairs(&[("y", "b"), ("x", "a")])[..]);
+    }
+
+    #[test]
+    fn a_failed_rollback_names_what_is_left() {
+        let t = tempdir().unwrap();
+        for n in ["a", "b"] {
+            write(t.path(), n, n);
+        }
+        let rename = |f: &Path, to: &Path| -> io::Result<()> {
+            // the forward step b->y fails, and so does putting x back
+            if base(to) == "y" || base(to) == "a" {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(f, to)
+        };
+        let e = apply_steps(t.path(), &pairs(&[("a", "x"), ("b", "y")]), &rename).unwrap_err();
+        assert!(!e.rolled_back);
+        assert_eq!(e.stranded, pairs(&[("x", "a")]));
+        assert!(e.message.contains('x'), "{}", e.message);
+        assert!(
+            e.cause.contains('y') && !e.cause.contains("x (a)"),
+            "the bare step error: {}",
+            e.cause
+        );
+        assert_eq!(listing(t.path()), ["b", "x"]);
+    }
+
+    #[test]
+    fn apply_with_a_folding_filesystem_still_swaps_and_changes_case() {
+        let t = tempdir().unwrap();
+        write(t.path(), "a.txt", "A");
+        write(t.path(), "b", "B");
+        write(t.path(), "c", "C");
+        apply(
+            t.path(),
+            &pairs(&[("a.txt", "A.txt"), ("b", "c"), ("c", "b")]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(read(t.path(), "A.txt"), "A");
+        assert_eq!(read(t.path(), "b"), "C");
+        assert_eq!(read(t.path(), "c"), "B");
+        assert_eq!(listing(t.path()), ["A.txt", "b", "c"]);
+    }
+}

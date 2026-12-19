@@ -10,6 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::assoc::AssocTable;
+use crate::classic::Columns;
 use crate::config::Mode;
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
@@ -36,6 +37,9 @@ pub struct PreviewView<'a> {
 
 pub struct View<'a> {
     pub preview: Option<PreviewView<'a>>,
+    /// Classic: Quick View is on and fits the screen, so the preview takes
+    /// the inactive panel's half. Decided once, by the app.
+    pub quick: bool,
     pub mode: Mode,
     pub panels: [&'a Panel; 2],
     pub active: usize,
@@ -59,6 +63,8 @@ pub struct View<'a> {
     pub now: Option<crate::clock::LocalTime>,
     /// Show file-type icons before the names (`icons = "nerd"`).
     pub icons: bool,
+    /// The Classic column set each panel shows.
+    pub columns: [&'a Columns; 2],
 }
 
 /// F-key bar slots: the action each slot stands for and its label.
@@ -255,7 +261,7 @@ fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
 
 fn title_for(panel: &Panel, width: usize) -> String {
     let mut s = match &panel.location {
-        Location::Local => tilde(&panel.cwd),
+        Location::Local | Location::Archive(_) => tilde(&panel.cwd),
         Location::Remote(sess) => {
             let mut t = format!("{}:{}", sess.name, panel.cwd.to_string_lossy());
             if !sess.is_alive() {
@@ -269,11 +275,30 @@ fn title_for(panel: &Panel, width: usize) -> String {
     }
     if let Some(f) = panel.filter() {
         s.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
+        if panel.filter_invalid() {
+            // a half-typed condition: nothing is hidden yet
+            s.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
+        }
     }
     if panel.loading.is_some() {
         s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
     }
     tail_width(&s, width)
+}
+
+/// The Classic path line of a panel: its title and column-set marker, cut
+/// from the left to `room` cells (the marker stays).
+fn classic_title(panel: &Panel, room: usize) -> String {
+    let full = format!("{}{}", title_for(panel, room), columns_marker(panel));
+    tail_width(&full, room)
+}
+
+/// ` [열 2]` after the Classic title of a panel on a non-default column set.
+fn columns_marker(panel: &Panel) -> String {
+    match panel.col_set {
+        0 => String::new(),
+        n => format!(" [{} {}]", crate::i18n::t("열", "cols"), n + 1),
+    }
 }
 
 fn is_dirlike(e: &Entry) -> bool {
@@ -360,7 +385,7 @@ fn draw_panel(
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = panel_lines(panel, active, assoc, theme, inner, false, icons);
+    let lines = panel_lines(panel, active, assoc, theme, inner, None, icons);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -372,7 +397,7 @@ fn panel_lines(
     assoc: &AssocTable,
     theme: &Theme,
     area: Rect,
-    classic: bool,
+    classic: Option<&Columns>,
     icons: bool,
 ) -> Vec<Line<'static>> {
     let w = area.width as usize;
@@ -392,16 +417,17 @@ fn panel_lines(
             let sel = panel.selected.contains(&e.os_name);
             let has_rule = e.kind == EntryKind::File && assoc.find(&e.os_name).is_some();
             let mut style = entry_style(e, sel, has_rule, theme);
-            if classic && sel {
+            if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
             }
             if active && i == panel.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
-            let text = if classic {
-                crate::classic::row_local(e, w, icons)
-            } else {
-                row_text(e, sel, w, icons)
+            let text = match classic {
+                Some(cols) => crate::classic::row_cols(e, w, icons, cols, |t| {
+                    crate::clock::local(crate::clock::unix_secs(t))
+                }),
+                None => row_text(e, sel, w, icons),
             };
             Line::from(Span::styled(text, style))
         })
@@ -623,6 +649,9 @@ fn fixed_rows(mode: Mode) -> u16 {
         Mode::Dev => 4,
     }
 }
+
+/// Narrowest screen that still has room for Quick View's two halves.
+pub const QUICK_VIEW_MIN_WIDTH: u16 = 60;
 
 /// Smallest body (panels + preview) that still gets a preview area.
 const MIN_BODY_FOR_PREVIEW: u16 = 12;
@@ -1143,11 +1172,27 @@ fn draw_classic(frame: &mut Frame, view: &View) {
 
     let path_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     for (i, r) in halves(a.path).into_iter().enumerate() {
-        let label = crate::i18n::t("경로 ", "Path ");
+        // the half a preview covers has no path of its own to label
+        let covered = view.quick && i != view.active;
+        let label = if covered {
+            ""
+        } else {
+            crate::i18n::t("경로 ", "Path ")
+        };
         let room = (r.width as usize).saturating_sub(label.width() + 1);
         let place = match view.trash[i] {
+            // the half the preview covers has no path to show
+            _ if covered => {
+                let title = view.preview.as_ref().map_or("", |p| p.title.as_str());
+                let label = crate::i18n::t("빠른 보기", "Quick view");
+                if title.is_empty() {
+                    label.to_string()
+                } else {
+                    tail_width(&format!("{label}: {title}"), room)
+                }
+            }
             Some(_) => crate::i18n::t("휴지통", "Trash").to_string(),
-            None => title_for(view.panels[i], room),
+            None => classic_title(view.panels[i], room),
         };
         let mut style = path_style;
         if i == view.active {
@@ -1174,6 +1219,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             ..r
         };
         let active = view.active == i;
+        // Quick View: the preview takes the inactive half's place.
+        if !active && view.quick {
+            draw_preview(frame, r, view.preview.as_ref(), theme);
+            continue;
+        }
         let (lines, total, cursor, scroll) = match view.trash[i] {
             Some(tv) => (
                 trash_lines(tv, active, pt, list, view.icons),
@@ -1184,7 +1234,15 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             None => {
                 let p = view.panels[i];
                 (
-                    panel_lines(p, active, view.assoc, pt, list, true, view.icons),
+                    panel_lines(
+                        p,
+                        active,
+                        view.assoc,
+                        pt,
+                        list,
+                        Some(view.columns[i]),
+                        view.icons,
+                    ),
                     p.entries.len(),
                     p.cursor,
                     p.scroll,
@@ -1369,8 +1427,25 @@ mod tests {
         w: u16,
         h: u16,
     ) -> Buffer {
+        let d = Columns::default_set();
+        render_cols(mode, icons, [&d, &d], a, b, active, status, w, h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cols(
+        mode: Mode,
+        icons: bool,
+        columns: [&Columns; 2],
+        a: &Panel,
+        b: &Panel,
+        active: usize,
+        status: Option<&str>,
+        w: u16,
+        h: u16,
+    ) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns,
             panels: [a, b],
             active,
             status,
@@ -1379,6 +1454,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -1404,6 +1480,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -1412,6 +1489,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -1453,6 +1531,20 @@ mod tests {
         assert!(t.contains("[크기↓]") || t.contains("[Size↓]"), "{t}");
         pa.clear_filter();
         assert!(!title_for(&pa, 200).contains(f));
+    }
+
+    #[test]
+    fn a_title_hints_at_a_filter_that_is_not_a_valid_rule() {
+        let (a, _) = setup();
+        let mut pa = Panel::new(a.path());
+        pa.set_filter(">1");
+        assert!(!title_for(&pa, 200).contains("확인") && !title_for(&pa, 200).contains("check"));
+        pa.set_filter(">1Q");
+        let t = title_for(&pa, 200);
+        assert!(
+            t.contains(">1Q") && (t.contains("(조건 확인)") || t.contains("(check condition)")),
+            "{t}"
+        );
     }
 
     #[test]
@@ -1583,6 +1675,7 @@ mod tests {
             modified: None,
             mode: 0,
             hidden: false,
+            extra: Default::default(),
         }];
         for (n, kind, size) in names {
             entries.push(Entry {
@@ -1593,6 +1686,7 @@ mod tests {
                 modified: None,
                 mode: 0o644,
                 hidden: false,
+                extra: Default::default(),
             });
         }
         Panel {
@@ -1601,6 +1695,7 @@ mod tests {
             entries,
             all: Vec::new(),
             filter: None,
+            filter_now: std::time::SystemTime::now(),
             editing: false,
             cursor: 0,
             scroll: 0,
@@ -1611,6 +1706,7 @@ mod tests {
             reload_after_load: false,
             space: None,
             shown_load: None,
+            col_set: 0,
             sort: Default::default(),
         }
     }
@@ -1848,6 +1944,7 @@ mod tests {
             draw(
                 f,
                 &View {
+                    columns: [&Columns::default_set(), &Columns::default_set()],
                     panels: [&pa, &pb],
                     active: 0,
                     status: None,
@@ -1856,6 +1953,7 @@ mod tests {
                     os: "macos",
                     mode: BOXED,
                     preview: None,
+                    quick: false,
                     trash: tvs,
                     theme: &th(),
                     panel_themes: [&th(), &th()],
@@ -1901,6 +1999,7 @@ mod tests {
     fn render_two_themes(a: &Panel, b: &Panel, active: usize, ta: &Theme, tb: &Theme) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active,
             status: None,
@@ -1909,6 +2008,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: if active == 0 { ta } else { tb },
             panel_themes: [ta, tb],
@@ -1961,6 +2061,7 @@ mod tests {
     fn render_assoc(a: &Panel, b: &Panel, theme: &Theme, assoc: &AssocTable) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active: 0,
             status: None,
@@ -1969,6 +2070,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme,
             panel_themes: [theme, theme],
@@ -2229,6 +2331,7 @@ mod tests {
         let fkeys = crate::i18n::with_lang(crate::i18n::Lang::En, || fkey_bar(&km, Context::Panel));
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2237,6 +2340,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2282,6 +2386,7 @@ mod tests {
             dir: "/tmp/a".into(),
             focus: None,
             kind: crate::panel::LoadKind::Enter,
+            location: None,
         });
         let pb = fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]);
         let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
@@ -2301,6 +2406,50 @@ mod tests {
         assert!(buf[(1, 1)].modifier.contains(Modifier::BOLD));
         assert!(!buf[(31, 1)].modifier.contains(Modifier::BOLD));
         assert!(!got[1].chars().skip(30).any(|c| c == '읽'));
+    }
+
+    // ---- HDIR-152: an archive panel ----
+
+    #[test]
+    fn archive_panel_snapshot_60x12() {
+        let archive = std::path::PathBuf::from("/tmp/a/x 한글.zip");
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("docs", EntryKind::Dir, 0),
+                ("it's.txt", EntryKind::File, 1234),
+                (
+                    "link",
+                    EntryKind::Symlink {
+                        target_is_dir: false,
+                    },
+                    0,
+                ),
+            ],
+        );
+        pa.cwd = archive.join("inner dir");
+        pa.location = crate::vfs::Location::Archive(std::sync::Arc::new(
+            crate::archive_io::ArchiveSession::new(archive, crate::archive::Kind::Zip),
+        ));
+        let pb = fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]);
+        let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
+        let got: Vec<String> = (0..12).map(|y| row(&buf, y)).collect();
+        let sep = std::path::MAIN_SEPARATOR;
+        // wide glyphs leave blank continuation cells in the buffer, so the
+        // title is looked at without its spaces
+        let title: String = got[1].chars().filter(|c| !c.is_whitespace()).collect();
+        let want = format!("x한글.zip{sep}innerdir");
+        assert!(title.contains(&want), "{title}");
+        assert!(got[3].starts_with(".."), "{}", got[3]);
+        assert!(got[4].starts_with("docs"), "{}", got[4]);
+        assert!(got[5].starts_with("it's"), "{}", got[5]);
+        assert!(got[6].starts_with("link"), "{}", got[6]);
+        // no disk space line: it is not a disk
+        assert!(
+            !got[10].contains("free") && !got[10].contains("여유"),
+            "{}",
+            got[10]
+        );
     }
 
     // ---- HDIR-62: trash view ----
@@ -2334,6 +2483,7 @@ mod tests {
         let (a, b) = (Panel::new(dir.path()), Panel::new(dir.path()));
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&a, &b],
             active,
             status: None,
@@ -2342,6 +2492,7 @@ mod tests {
             os: "macos",
             mode: BOXED,
             preview: None,
+            quick: false,
             trash: [Some(tv), None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2476,6 +2627,7 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2484,6 +2636,7 @@ mod tests {
             os: "macos",
             mode,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2494,6 +2647,96 @@ mod tests {
         };
         t.draw(|f| draw(f, &view)).unwrap();
         rows_of(t.backend().buffer())
+    }
+
+    fn render_quick(active: usize, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        render_quick_with(active, true, p, w, h)
+    }
+
+    fn render_quick_flag(quick: bool, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        render_quick_with(0, quick, p, w, h)
+    }
+
+    fn render_quick_with(active: usize, quick: bool, p: &Preview, w: u16, h: u16) -> Vec<String> {
+        let (a, b) = setup();
+        let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
+            quick,
+            panels: [&pa, &pb],
+            active,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode: Mode::Classic,
+            preview: Some(PreviewView {
+                title: "my file.txt".into(),
+                body: PreviewBody::Ready(p),
+            }),
+            trash: [None, None],
+            theme: &th(),
+            panel_themes: [&th(), &th()],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            cmdline: None,
+            now: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        rows_of(t.backend().buffer())
+    }
+
+    #[test]
+    fn quick_view_replaces_the_inactive_half_with_the_preview() {
+        let p = Preview::Text {
+            lines: vec!["첫 줄".into(), "second".into()],
+            truncated: false,
+        };
+        let packed = |s: &str| s.replace(' ', "");
+        // active left: the box is the right half
+        let rows = render_quick(0, &p, 100, 30);
+        let all = packed(&rows.join("\n"));
+        assert!(all.contains("미리보기:myfile.txt"), "{rows:?}");
+        assert!(all.contains("첫줄") && all.contains("second"), "{rows:?}");
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(
+            !rows[y].starts_with('┌'),
+            "the left half is the list: {:?}",
+            rows[y]
+        );
+        assert!(rows[y].trim_end().ends_with('┐'), "{:?}", rows[y]);
+        assert!(rows[y + 1].trim_end().ends_with('│'), "{:?}", rows[y + 1]);
+        // the active (left) list still shows its entries; the covered one does not
+        let left: String = rows
+            .iter()
+            .map(|r| r.chars().take(48).collect::<String>())
+            .collect();
+        assert!(left.contains("SubDir"), "{left}");
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+        // active right: the box is the left half
+        let rows = render_quick(1, &p, 100, 30);
+        let y = rows
+            .iter()
+            .position(|r| packed(r).contains("미리보기"))
+            .unwrap();
+        assert!(rows[y].starts_with('┌'), "{:?}", rows[y]);
+        assert_eq!(packed(&rows.join("")).matches("SubDir").count(), 1);
+    }
+
+    #[test]
+    fn a_preview_without_the_quick_flag_does_not_cover_a_classic_panel() {
+        // the app decides (it knows the width); the screen just obeys
+        let p = Preview::Text {
+            lines: vec!["secret preview".into()],
+            truncated: false,
+        };
+        let rows = render_quick_flag(false, &p, 50, 20);
+        assert!(!rows.join("").contains("secret"), "{rows:?}");
+        assert!(!rows.join("").replace(' ', "").contains("미리보기"));
     }
 
     #[test]
@@ -2629,6 +2872,7 @@ mod tests {
             modified: None,
             mode,
             hidden: false,
+            extra: Default::default(),
         };
         assert_eq!(
             kind_text(&e("a.ZIP", EntryKind::File, 0o644), &t),
@@ -2653,6 +2897,7 @@ mod tests {
     fn render_classic_now(a: &Panel, b: &Panel, w: u16, h: u16) -> Buffer {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
             panels: [a, b],
             active: 0,
             status: None,
@@ -2661,6 +2906,7 @@ mod tests {
             os: "macos",
             mode: Mode::Classic,
             preview: None,
+            quick: false,
             trash: [None, None],
             theme: &th(),
             panel_themes: [&th(), &th()],
@@ -2706,6 +2952,88 @@ mod tests {
             "{info}"
         );
         assert!(info.contains("압축파일"), "{info}");
+    }
+
+    #[test]
+    fn a_custom_column_set_snapshot_and_the_default_stays_as_it_was() {
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("문서", EntryKind::Dir, 0),
+                ("이력서.HWP", EntryKind::File, 45_056),
+                ("a \"b\" 'c'.sh", EntryKind::File, 83),
+            ],
+        );
+        pa.entries[3].mode = 0o755;
+        let pb = fixed_panel("/tmp/b", &[]);
+        let custom = Columns::new(vec![
+            crate::classic::Column::Name,
+            crate::classic::Column::Size,
+            crate::classic::Column::Perm,
+        ]);
+        let d = Columns::default_set();
+        let buf = render_cols(
+            Mode::Classic,
+            false,
+            [&custom, &d],
+            &pa,
+            &pb,
+            0,
+            None,
+            80,
+            12,
+        );
+        let got: Vec<String> = (3..7).map(|y| cells(&buf, y, 0, 40)).collect();
+        assert_eq!(
+            got,
+            [
+                "..                  [ UpDir ]          ▲",
+                "문서               [ SubDir ] rw-r--r-- ",
+                "이력서.HWP              44.0K rw-r--r-- ",
+                "a \"b\" 'c'.sh              83B rwxr-xr-x ",
+            ]
+        );
+        // the other panel keeps its own (default) layout
+        let right = cells(&buf, 3, 40, 79);
+        assert_eq!(right, "..            [ UpDir ]                ");
+        // the same panels with the default set are the unchanged layout
+        let buf = render_cols(Mode::Classic, false, [&d, &d], &pa, &pb, 0, None, 80, 12);
+        assert_eq!(
+            cells(&buf, 4, 0, 40),
+            "문서         [ SubDir ]                 "
+        );
+    }
+
+    #[test]
+    fn a_marked_title_never_exceeds_its_room() {
+        let (a, _) = setup();
+        let mut pa = Panel::new(a.path());
+        pa.col_set = 1;
+        for room in 0..40 {
+            let t = classic_title(&pa, room);
+            assert!(t.width() <= room, "{room}: {t:?}");
+        }
+        assert!(
+            classic_title(&pa, 30).ends_with("[열 2]")
+                || classic_title(&pa, 30).ends_with("[cols 2]")
+        );
+    }
+
+    #[test]
+    fn the_title_marks_a_non_default_column_set_in_classic_only() {
+        let (a, b) = setup();
+        let (mut pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let d = Columns::default_set();
+        let title = |pa: &Panel, mode| {
+            let buf = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                render_cols(mode, false, [&d, &d], pa, &pb, 0, None, 100, 24)
+            });
+            (0..24).map(|y| row(&buf, y)).collect::<String>()
+        };
+        assert!(!title(&pa, Mode::Classic).contains("cols"));
+        pa.col_set = 2;
+        assert!(title(&pa, Mode::Classic).contains("[cols 3]"));
+        assert!(!title(&pa, Mode::Dev).contains("[cols"));
     }
 
     #[test]
@@ -2858,6 +3186,8 @@ mod tests {
         let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
+            quick: false,
             preview: Some(pv),
             panels: [&pa, &pb],
             active: 0,

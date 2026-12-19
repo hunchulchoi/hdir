@@ -10,6 +10,8 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -117,11 +119,43 @@ pub fn action_label(a: Action) -> &'static str {
         Action::Favorites => t("즐겨찾기", "Favorites"),
         Action::History => t("최근 경로", "History"),
         Action::Tree => t("디렉터리 트리", "Directory tree"),
+        Action::FindFiles => t("파일 찾기", "Find files"),
         Action::Sort => t("정렬", "Sort"),
         Action::Filter => t("빠른 필터", "Quick filter"),
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
         Action::UnselectPattern => t("패턴으로 선택 해제", "Unselect by pattern"),
         Action::InvertSelect => t("선택 반전", "Invert selection"),
+        Action::SelectSameExt => t(
+            "커서 파일과 같은 확장자 선택",
+            "Select same extension as cursor file",
+        ),
+        Action::UnselectSameExt => t(
+            "커서 파일과 같은 확장자 선택 해제",
+            "Unselect same extension as cursor file",
+        ),
+        Action::CompareFiles => t("파일 내용 비교", "Compare files"),
+        Action::CompareDirs => t("폴더 비교·동기화", "Compare folders"),
+        Action::QuickView => t(
+            "빠른 보기 (반대편 패널에 미리보기)",
+            "Quick view (preview in the other panel)",
+        ),
+        Action::CycleColumns => t("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
+        Action::DirToRight => t("오른쪽으로 복사로 계획", "Plan copy to the right"),
+        Action::DirToLeft => t("왼쪽으로 복사로 계획", "Plan copy to the left"),
+        Action::DirSkip => t("건너뛰기 전환", "Toggle skip"),
+        Action::DirClear => t("계획 지우기", "Clear plan"),
+        Action::DirApply => t("계획대로 복사", "Copy as planned"),
+        Action::DirShowOnlyLeft => t("왼쪽에만 있는 항목 보기 전환", "Show / hide left only"),
+        Action::DirShowOnlyRight => t("오른쪽에만 있는 항목 보기 전환", "Show / hide right only"),
+        Action::DirShowSame => t("같은 항목 보기 전환", "Show / hide same"),
+        Action::DirShowNewer => t("더 새로운 항목 보기 전환", "Show / hide newer"),
+        Action::DirShowDiffer => t("다른 항목 보기 전환", "Show / hide different"),
+        Action::DirSubdirs => t("하위 폴더 포함 전환", "Include subfolders"),
+        Action::DirContent => t("내용 비교 전환", "Compare content"),
+        Action::NextHunk => t("다음 차이", "Next difference"),
+        Action::PrevHunk => t("이전 차이", "Previous difference"),
+        Action::ToggleEqual => t("같은 줄 숨김 전환", "Hide / show equal lines"),
+        Action::MultiRename => t("이름 일괄 변경", "Rename many"),
         Action::ToggleMarkdown => t(
             "서식 / 원문 전환 (Markdown)",
             "Formatted / source (Markdown)",
@@ -133,6 +167,27 @@ pub fn action_label(a: Action) -> &'static str {
         Action::ScrollRight => t("오른쪽으로 스크롤", "Scroll right"),
         Action::Search => t("검색", "Search"),
         Action::SearchNext => t("다음 검색 결과", "Next match"),
+        Action::ItemUp => t("항목 위로 (즐겨찾기)", "Move item up (favorites)"),
+        Action::ItemDown => t("항목 아래로 (즐겨찾기)", "Move item down (favorites)"),
+        Action::Separator => t("구분선 넣기 (즐겨찾기)", "Insert separator (favorites)"),
+        Action::AddLabeled => t("이름 붙여 추가 (즐겨찾기)", "Add with a label (favorites)"),
+        Action::AddPair => t(
+            "좌우 폴더 쌍 추가 (즐겨찾기)",
+            "Add left+right pair (favorites)",
+        ),
+        Action::AddPairLabeled => t(
+            "이름 붙여 쌍 추가 (즐겨찾기)",
+            "Add pair with a label (favorites)",
+        ),
+        Action::Hotlist1 => t("즐겨찾기 1번으로", "Go to favorite 1"),
+        Action::Hotlist2 => t("즐겨찾기 2번으로", "Go to favorite 2"),
+        Action::Hotlist3 => t("즐겨찾기 3번으로", "Go to favorite 3"),
+        Action::Hotlist4 => t("즐겨찾기 4번으로", "Go to favorite 4"),
+        Action::Hotlist5 => t("즐겨찾기 5번으로", "Go to favorite 5"),
+        Action::Hotlist6 => t("즐겨찾기 6번으로", "Go to favorite 6"),
+        Action::Hotlist7 => t("즐겨찾기 7번으로", "Go to favorite 7"),
+        Action::Hotlist8 => t("즐겨찾기 8번으로", "Go to favorite 8"),
+        Action::Hotlist9 => t("즐겨찾기 9번으로", "Go to favorite 9"),
         Action::Confirm => t("확인", "OK"),
         Action::Cancel => t("취소", "Cancel"),
     }
@@ -146,6 +201,9 @@ fn context_label(c: Context) -> &'static str {
         Context::Dialog => t("대화상자", "Dialog"),
         Context::Menu => t("메뉴", "Menu"),
         Context::Tree => t("디렉터리 트리", "Directory tree"),
+        Context::Search => t("파일 찾기 결과", "Find results"),
+        Context::Compare => t("파일 비교", "File compare"),
+        Context::DirCompare => t("폴더 비교", "Folder compare"),
     }
 }
 
@@ -153,7 +211,7 @@ const KEY_COL: usize = 26;
 
 /// Help text: every context's bindings, generated from the live keymap.
 pub fn help_lines(km: &Keymap) -> Vec<String> {
-    help_lines_for(
+    let mut out = help_lines_for(
         km,
         &[
             Context::Panel,
@@ -162,8 +220,95 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Dialog,
             Context::Menu,
             Context::Tree,
+            Context::Search,
+            Context::Compare,
+            Context::DirCompare,
         ],
-    )
+    );
+    out.push(String::new());
+    out.extend(rule_help_lines());
+    out
+}
+
+/// The `+` / `-` / Ctrl+F rule syntax, for the help page.
+pub fn rule_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t(
+            "선택 규칙 (+ / - / Ctrl+F)",
+            "Selection rules (+ / - / Ctrl+F)"
+        )
+    )];
+    out.extend(
+        rule_help_rows()
+            .into_iter()
+            .map(|(syntax, what)| rule_help_row(syntax, what)),
+    );
+    out
+}
+
+/// One row: the syntax padded to the key column, always with a gap.
+fn rule_help_row(syntax: &str, what: &str) -> String {
+    let pad = KEY_COL
+        .saturating_sub(UnicodeWidthStr::width(syntax))
+        .max(1);
+    format!("  {syntax}{}{what}", " ".repeat(pad))
+}
+
+fn rule_help_rows() -> [(&'static str, &'static str); 9] {
+    [
+        (
+            "*.log >10M; *.tmp older:7d",
+            t(
+                "공백으로 이은 조건은 모두, ; 로 이은 항목은 하나만 맞으면 됨",
+                "space joins conditions (all), ; joins terms (any)",
+            ),
+        ),
+        (
+            ">10M  >=1K  <500  <=2G  =0",
+            t(
+                "크기 (K M G T, 1024 단위, 폴더는 안 맞음)",
+                "size (K M G T, binary; never folders)",
+            ),
+        ),
+        (
+            "newer:7d  older:2h",
+            t("수정 시각 (m 분, h 시간, d 일, w 주)", "modified (m h d w)"),
+        ),
+        (
+            "newer:2024-01-31",
+            t(
+                "그날 0시(로컬) 이후 / older: 이전",
+                "on or after that local midnight / older: before",
+            ),
+        ),
+        (
+            "ext:rs,toml",
+            t("확장자 (대소문자 무시)", "extensions (case-blind)"),
+        ),
+        (
+            "kind:dir  kind:file",
+            t(
+                "폴더만 / 파일만 (조건만 쓰면 모든 이름)",
+                "folders / files only (conditions alone mean every name)",
+            ),
+        ),
+        ("docs/", t("끝에 / 이면 폴더", "a trailing / means folders")),
+        (
+            "\\>x  \\newer:x",
+            t(
+                "이름으로 쓰려면 앞에 \\ (>, <, =, newer:, older:, ext:, kind:로 시작할 때)",
+                "a leading \\ makes a word a name (for >, <, =, newer:, older:, ext:, kind:)",
+            ),
+        ),
+        (
+            "Ctrl+F >1M",
+            t(
+                "빠른 필터도 같은 규칙 (입력 중 덜 쓴 조건은 거르지 않음)",
+                "the quick filter takes the same rules (a half-typed one filters nothing)",
+            ),
+        ),
+    ]
 }
 
 /// Help text for just the given contexts.
@@ -355,8 +500,13 @@ mod tests {
         let h = help_lines(&km("[bind]\ncopy = [\"c\"]\nview = []\n"));
         let copy = find(&h, "복사").unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
+        // the panel list only: the results page has its own F3 "보기"
+        let panel = help_lines_for(
+            &km("[bind]\ncopy = [\"c\"]\nview = []\n"),
+            &[Context::Panel],
+        );
         assert!(
-            !h.iter().any(|l| l.trim_end().ends_with("  보기")),
+            !panel.iter().any(|l| l.trim_end().ends_with("  보기")),
             "disabled action is not listed"
         );
     }
@@ -426,6 +576,27 @@ mod en_tests {
             assert!(lines.contains(&"[Dialog]".to_string()));
             assert!(lines.iter().any(|l| l.ends_with("Toggle hidden files")));
         });
+    }
+
+    #[test]
+    fn every_rule_help_row_has_a_gap_before_its_description() {
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                for (syntax, what) in rule_help_rows() {
+                    let line = rule_help_row(syntax, what);
+                    let rest = line.strip_prefix(&format!("  {syntax}")).unwrap();
+                    assert!(rest.starts_with(' '), "{line:?}");
+                    assert!(rest.ends_with(what) && !rest.trim_start().is_empty());
+                    // descriptions line up where the syntax is short enough
+                    if UnicodeWidthStr::width(syntax) < KEY_COL {
+                        assert_eq!(
+                            UnicodeWidthStr::width(&line[..line.len() - what.len()]),
+                            2 + KEY_COL
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

@@ -67,6 +67,43 @@ pub fn unix_secs(t: SystemTime) -> i64 {
     }
 }
 
+/// Unix seconds of a calendar date and time read as UTC.
+pub fn civil_to_unix(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 {
+    // days since 1970-01-01 in the civil calendar
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400 + hour * 3600 + min * 60 + sec
+}
+
+/// Unix seconds of a local wall-clock time given as if it were UTC (what a
+/// DOS timestamp holds): the zone's offset at that moment is taken off.
+pub fn wall_to_unix(wall: i64) -> i64 {
+    // the offset belongs to the instant, which depends on the offset: two
+    // rounds settle it except inside a clock change
+    let offset = |ts: i64| -> Option<i64> {
+        let l = local(ts)?;
+        let shown = civil_to_unix(
+            l.year.into(),
+            l.month.into(),
+            l.day.into(),
+            l.hour.into(),
+            l.minute.into(),
+            0,
+        );
+        Some(shown - ts.div_euclid(60) * 60)
+    };
+    let mut ts = wall;
+    for _ in 0..2 {
+        if let Some(o) = offset(ts) {
+            ts = wall - o;
+        }
+    }
+    ts
+}
+
 /// `ts` (unix seconds) in the local time zone, with the rules in force at
 /// that instant.
 #[cfg(unix)]
@@ -124,6 +161,39 @@ pub fn local(ts: i64) -> Option<LocalTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_dates_count_from_the_epoch() {
+        assert_eq!(civil_to_unix(1970, 1, 1, 0, 0, 0), 0);
+        assert_eq!(civil_to_unix(2023, 11, 14, 22, 13, 20), 1_700_000_000);
+        assert_eq!(civil_to_unix(2000, 2, 29, 0, 0, 1), 951_782_401);
+        assert_eq!(civil_to_unix(1980, 1, 1, 0, 0, 0), 315_532_800);
+    }
+
+    #[test]
+    fn a_wall_time_comes_back_as_the_same_wall_time_here() {
+        // whatever zone the machine is in, reading the instant back in that
+        // zone gives the wall time we started from (not shifted by the zone)
+        for (y, mo, d, h, mi) in [
+            (2024, 6, 15, 12, 34),
+            (2024, 1, 10, 8, 5),
+            (1999, 12, 31, 23, 59),
+        ] {
+            let ts = wall_to_unix(civil_to_unix(y, mo, d, h, mi, 0));
+            let l = local(ts).unwrap();
+            assert_eq!(
+                (
+                    i64::from(l.year),
+                    i64::from(l.month),
+                    i64::from(l.day),
+                    i64::from(l.hour),
+                    i64::from(l.minute)
+                ),
+                (y, mo, d, h, mi),
+                "{ts}"
+            );
+        }
+    }
 
     fn at(hour: u32, minute: u32) -> LocalTime {
         LocalTime {

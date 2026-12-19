@@ -40,3 +40,17 @@ fn readme_examples_load_without_warnings() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!list.is_empty());
 }
+
+#[test]
+fn readme_favorites_example_loads_with_labels_and_a_separator() {
+    let readme = include_str!("../README.md").replace("\r\n", "\n");
+    let (list, warnings) = hdir::places::parse_favorites(&example(&readme, "favorites.toml"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let e = list.entries();
+    assert_eq!(e.len(), 4);
+    assert_eq!(e[0].label(), Some("웹 서버"));
+    assert!(e[1].is_separator());
+    assert_eq!(e[2].label(), None);
+    assert_eq!(e[3].label(), Some("웹 작업"));
+    assert!(e[3].pair_paths().is_some(), "the pair is read from entries");
+}

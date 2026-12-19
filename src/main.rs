@@ -8,6 +8,8 @@ use hdir::term;
 use ratatui::crossterm::event;
 
 fn main() -> ExitCode {
+    // before any thread: the umask can only be read by setting it
+    hdir::archive_io::init_umask();
     let launch = match startup::prepare(std::env::args_os().skip(1), true) {
         Prepared::Run(l) => l,
         Prepared::Exit(code) => return ExitCode::from(code),

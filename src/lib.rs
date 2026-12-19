@@ -1,13 +1,20 @@
 //! hdir: Mdir-style dual-panel TUI file manager.
 
 pub mod app;
+pub mod archive;
+pub mod archive_io;
 pub mod assoc;
 pub mod classic;
 pub mod cli;
 pub mod clock;
 pub mod cmdline;
+pub mod compare_view;
 pub mod config;
 pub mod dialog;
+pub mod diff;
+pub mod dircmp;
+pub mod dircmp_fs;
+pub mod dircmp_view;
 pub mod editor;
 pub mod fs_ops;
 pub mod gui;
@@ -27,7 +34,11 @@ pub mod platform;
 pub mod preview;
 pub mod remote;
 pub mod remote_ops;
+pub mod rename;
+pub mod rename_view;
 pub mod screen;
+pub mod search;
+pub mod search_view;
 pub mod servers;
 pub mod session;
 pub mod startup;

@@ -62,6 +62,8 @@ pub enum Action {
     History,
     /// The directory tree view (Alt+F10).
     Tree,
+    /// Find files by name / content under the panel's folder (Alt+F7).
+    FindFiles,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -70,6 +72,41 @@ pub enum Action {
     SelectPattern,
     UnselectPattern,
     InvertSelect,
+    /// Select / unselect the files with the cursor file's extension.
+    SelectSameExt,
+    UnselectSameExt,
+    /// Rename the selected items by a template, a counter and find / replace.
+    MultiRename,
+    /// Compare two files side by side.
+    CompareFiles,
+    /// Compare two folders and copy what differs.
+    CompareDirs,
+    /// Preview the cursor entry in the other panel's place (Total Commander's
+    /// Quick View).
+    QuickView,
+    /// Switch the active panel to the next Classic column set.
+    CycleColumns,
+    /// Folder compare: plan a copy to the right / to the left, skip a row,
+    /// clear its plan, run the plan.
+    DirToRight,
+    DirToLeft,
+    DirSkip,
+    DirClear,
+    DirApply,
+    /// Folder compare: show / hide a group of rows.
+    DirShowOnlyLeft,
+    DirShowOnlyRight,
+    DirShowSame,
+    DirShowNewer,
+    DirShowDiffer,
+    /// Folder compare: look into subfolders / compare the bytes of files.
+    DirSubdirs,
+    DirContent,
+    /// Compare view: jump to the next / previous changed block.
+    NextHunk,
+    PrevHunk,
+    /// Compare view: show only the changed blocks and their neighbours.
+    ToggleEqual,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
     /// Tree: open / close the folder under the cursor.
@@ -82,6 +119,26 @@ pub enum Action {
     /// Viewer: start a forward search / jump to the next match.
     Search,
     SearchNext,
+    /// Favorites list: move the entry up / down, put a separator below it,
+    /// add the current folder under a label.
+    ItemUp,
+    ItemDown,
+    Separator,
+    AddLabeled,
+    /// Favorites list: add the left + right folders as one pair (the
+    /// second asks for a label first).
+    AddPair,
+    AddPairLabeled,
+    /// Panel: go to favorite number 1-9 without opening the list.
+    Hotlist1,
+    Hotlist2,
+    Hotlist3,
+    Hotlist4,
+    Hotlist5,
+    Hotlist6,
+    Hotlist7,
+    Hotlist8,
+    Hotlist9,
     /// Dialog: accept.
     Confirm,
     /// Dialog/menu: dismiss.
@@ -89,6 +146,18 @@ pub enum Action {
 }
 
 impl Action {
+    /// `Hotlist1`..`Hotlist9`: the favorite number they go to.
+    pub fn hotlist_number(self) -> Option<usize> {
+        use Action::*;
+        [
+            Hotlist1, Hotlist2, Hotlist3, Hotlist4, Hotlist5, Hotlist6, Hotlist7, Hotlist8,
+            Hotlist9,
+        ]
+        .iter()
+        .position(|a| *a == self)
+        .map(|i| i + 1)
+    }
+
     /// Parse a snake_case action name (as used in config files).
     pub fn from_name(s: &str) -> Option<Action> {
         use serde::de::IntoDeserializer;
@@ -106,6 +175,12 @@ pub enum Context {
     Menu,
     Trash,
     Tree,
+    /// The results of a file search.
+    Search,
+    /// The side-by-side file compare.
+    Compare,
+    /// The folder compare.
+    DirCompare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,11 +370,22 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Favorites, &["F11", "Alt+D"]),
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
+    (A::FindFiles, &["Alt+F7", "Alt+G"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
+    (A::MultiRename, &["Ctrl+R", "Alt+R"]),
+    (A::CompareFiles, &["Ctrl+K", "Alt+K"]),
+    (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
+    // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
+    // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit
+    // is taken. Bind them under [keys.bind] to a key your terminal sends.
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
+    (A::SelectSameExt, &["Alt+="]),
+    (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
 ];
 
@@ -329,6 +415,14 @@ const MDIR_MENU: &[(Action, &[&str])] = &[
     (A::End, &["End"]),
     (A::Delete, &["Delete", "F8"]),
     (A::Enter, &["Enter"]),
+    // the favorites list
+    (A::Rename, &["F2", "r"]),
+    (A::ItemUp, &["Shift+Up", "Alt+Up"]),
+    (A::ItemDown, &["Shift+Down", "Alt+Down"]),
+    (A::Separator, &["-"]),
+    (A::AddLabeled, &["a", "Shift+Enter"]),
+    (A::AddPair, &["p"]),
+    (A::AddPairLabeled, &["P"]),
     (A::Cancel, &["Esc", "F9"]),
 ];
 
@@ -347,6 +441,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::SwitchPanel, &["Tab"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -389,6 +484,59 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::Cancel, &["Esc", "Alt+F10"]),
 ];
 
+const MDIR_SEARCH: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::Enter, &["Enter"]),
+    (A::View, &["F3"]),
+    (A::Edit, &["F4"]),
+    (A::Cancel, &["Esc"]),
+];
+
+const MDIR_COMPARE: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown", "Space"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::NextHunk, &["n", "F7"]),
+    (A::PrevHunk, &["p", "Shift+F7"]),
+    (A::ToggleEqual, &["e"]),
+    (A::Cancel, &["Esc"]),
+    (A::Quit, &["q", "F10"]),
+];
+
+const MDIR_DIRCOMPARE: &[(Action, &[&str])] = &[
+    (A::CursorUp, &["Up"]),
+    (A::CursorDown, &["Down"]),
+    (A::PageUp, &["PageUp"]),
+    (A::PageDown, &["PageDown"]),
+    (A::Home, &["Home"]),
+    (A::End, &["End"]),
+    (A::DirToRight, &["Right"]),
+    (A::DirToLeft, &["Left"]),
+    (A::DirSkip, &["Space"]),
+    (A::DirClear, &["=", "Delete"]),
+    (A::DirApply, &["F5", "Enter"]),
+    (A::DirShowOnlyLeft, &["1"]),
+    (A::DirShowOnlyRight, &["2"]),
+    (A::DirShowSame, &["3"]),
+    (A::DirShowNewer, &["4"]),
+    (A::DirShowDiffer, &["5"]),
+    (A::DirSubdirs, &["s"]),
+    (A::DirContent, &["c"]),
+    (A::ToggleHidden, &["."]),
+    (A::Cancel, &["Esc"]),
+    (A::Quit, &["q", "F10"]),
+];
+
+const VIM_DIRCOMPARE: &[(Action, &[&str])] = &[(A::DirToLeft, &["h"]), (A::DirToRight, &["l"])];
+
 const VIM_TREE: &[(Action, &[&str])] = &[(A::Collapse, &["h"]), (A::Expand, &["l"])];
 
 const VIM_LIST: &[(Action, &[&str])] = &[
@@ -424,6 +572,9 @@ impl Keymap {
         km.add_table(Context::Menu, MDIR_MENU);
         km.add_table(Context::Trash, MDIR_TRASH);
         km.add_table(Context::Tree, MDIR_TREE);
+        km.add_table(Context::Search, MDIR_SEARCH);
+        km.add_table(Context::Compare, MDIR_COMPARE);
+        km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -432,6 +583,10 @@ impl Keymap {
                 km.add_table(Context::Menu, VIM_LIST);
                 km.add_table(Context::Trash, VIM_LIST);
                 km.add_table(Context::Tree, VIM_LIST);
+                km.add_table(Context::Search, VIM_LIST);
+                km.add_table(Context::Compare, VIM_LIST);
+                km.add_table(Context::DirCompare, VIM_LIST);
+                km.add_table(Context::DirCompare, VIM_DIRCOMPARE);
                 km.add_table(Context::Tree, VIM_TREE);
                 Some(km)
             }
@@ -502,6 +657,9 @@ pub struct KeysConfig {
     pub menu: HashMap<String, StringOrVec>,
     pub trash: HashMap<String, StringOrVec>,
     pub tree: HashMap<String, StringOrVec>,
+    pub search: HashMap<String, StringOrVec>,
+    pub compare: HashMap<String, StringOrVec>,
+    pub dircompare: HashMap<String, StringOrVec>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).
@@ -606,9 +764,24 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
         (Context::Menu, "keys.menu", &cfg.menu),
         (Context::Trash, "keys.trash", &cfg.trash),
         (Context::Tree, "keys.tree", &cfg.tree),
+        (Context::Search, "keys.search", &cfg.search),
+        (Context::Compare, "keys.compare", &cfg.compare),
+        (Context::DirCompare, "keys.dircompare", &cfg.dircompare),
     ];
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
+    }
+    // The trash view follows the panel's Quick View key unless it has its own.
+    if cfg.bind.contains_key("quick_view") && !cfg.trash.contains_key("quick_view") {
+        let keys = km.keys_for(Context::Panel, Action::QuickView);
+        let list = km.maps.entry(Context::Trash).or_default();
+        list.retain(|(_, a)| *a != Action::QuickView);
+        for k in keys {
+            // a key the trash view uses for something else stays with that
+            if !list.iter().any(|(o, _)| *o == k) {
+                list.push((k, Action::QuickView));
+            }
+        }
     }
     (km, warns)
 }
@@ -969,6 +1142,261 @@ mod tests {
     }
 
     #[test]
+    fn cursor_extension_selection_keys_exist_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('=', ALT), Some(Action::SelectSameExt), "{name}");
+            assert_eq!(p('-', ALT), Some(Action::UnselectSameExt), "{name}");
+            // plain `-` is still the pattern unselect
+            assert_eq!(p('-', NONE), Some(Action::UnselectPattern), "{name}");
+            assert_eq!(p('=', NONE), None, "{name}");
+            let keys = km.keys_for(Context::Panel, Action::SelectSameExt);
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].to_string(), "Alt+=");
+        }
+    }
+
+    #[test]
+    fn find_files_has_keys_in_every_preset_and_the_results_have_a_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let f7 = look(&km, Context::Panel, KeyCode::F(7), ALT);
+            assert_eq!(f7, Some(Action::FindFiles), "{name}");
+            let g = look(&km, Context::Panel, KeyCode::Char('g'), ALT);
+            assert_eq!(g, Some(Action::FindFiles), "{name}");
+            // plain F7 is still the new folder
+            let plain = look(&km, Context::Panel, KeyCode::F(7), NONE);
+            assert_eq!(plain, Some(Action::Mkdir), "{name}");
+            let s = |c, m| look(&km, Context::Search, c, m);
+            assert_eq!(s(KeyCode::Enter, NONE), Some(Action::Enter), "{name}");
+            assert_eq!(s(KeyCode::F(3), NONE), Some(Action::View), "{name}");
+            assert_eq!(s(KeyCode::F(4), NONE), Some(Action::Edit), "{name}");
+            assert_eq!(s(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(s(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let j = look(&vim, Context::Search, KeyCode::Char('j'), NONE);
+        assert_eq!(j, Some(Action::CursorDown));
+        assert_eq!(Action::from_name("find_files"), Some(Action::FindFiles));
+        let (km, warns) = build(&cfg("[keys.search]\ncancel = [\"Esc\", \"q\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Search, KeyCode::Char('q'), NONE),
+            Some(Action::Cancel)
+        );
+    }
+
+    #[test]
+    fn multi_rename_has_keys_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let r = |m| look(&km, Context::Panel, KeyCode::Char('r'), m);
+            assert_eq!(r(CTRL), Some(Action::MultiRename), "{name}");
+            assert_eq!(r(ALT), Some(Action::MultiRename), "{name}");
+            // F2 / the vim letter are still the one-file rename
+            let f2 = look(&km, Context::Panel, KeyCode::F(2), NONE);
+            assert_eq!(f2, Some(Action::Rename), "{name}");
+            // Ctrl+M is Enter in a terminal: never bound
+            let m = look(&km, Context::Panel, KeyCode::Char('m'), CTRL);
+            assert_ne!(m, Some(Action::MultiRename), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(
+            look(&vim, Context::Panel, KeyCode::Char('r'), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(Action::from_name("multi_rename"), Some(Action::MultiRename));
+    }
+
+    #[test]
+    fn compare_has_keys_in_every_preset_and_its_own_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('k', CTRL), Some(Action::CompareFiles), "{name}");
+            assert_eq!(p('k', ALT), Some(Action::CompareFiles), "{name}");
+            let c = |code, m| look(&km, Context::Compare, code, m);
+            assert_eq!(
+                c(KeyCode::Char('n'), NONE),
+                Some(Action::NextHunk),
+                "{name}"
+            );
+            assert_eq!(
+                c(KeyCode::Char('p'), NONE),
+                Some(Action::PrevHunk),
+                "{name}"
+            );
+            assert_eq!(c(KeyCode::F(7), NONE), Some(Action::NextHunk), "{name}");
+            assert_eq!(c(KeyCode::F(7), SHIFT), Some(Action::PrevHunk), "{name}");
+            assert_eq!(
+                c(KeyCode::Char('e'), NONE),
+                Some(Action::ToggleEqual),
+                "{name}"
+            );
+            assert_eq!(c(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(c(KeyCode::Char('q'), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::F(10), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let j = look(&vim, Context::Compare, KeyCode::Char('j'), NONE);
+        assert_eq!(j, Some(Action::CursorDown));
+        assert_eq!(
+            Action::from_name("compare_files"),
+            Some(Action::CompareFiles)
+        );
+        let (km, warns) = build(&cfg("[keys.compare]\nnext_hunk = [\"Tab\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Compare, KeyCode::Tab, NONE),
+            Some(Action::NextHunk)
+        );
+    }
+
+    #[test]
+    fn cycle_columns_has_keys_in_every_preset_and_only_in_the_panel() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('l', CTRL), Some(Action::CycleColumns), "{name}");
+            assert_eq!(p('l', ALT), Some(Action::CycleColumns), "{name}");
+            // plain l keeps its preset meaning
+            assert_ne!(p('l', NONE), Some(Action::CycleColumns), "{name}");
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('l'), CTRL),
+                None,
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::CycleColumns).len(), 2);
+        }
+        assert_eq!(
+            Action::from_name("cycle_columns"),
+            Some(Action::CycleColumns)
+        );
+        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+E\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            Some(Action::CycleColumns)
+        );
+    }
+
+    #[test]
+    fn quick_view_has_keys_in_every_preset_and_takes_no_other_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('q', CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(p('q', ALT), Some(Action::QuickView), "{name}");
+            // plain q still quits
+            assert_eq!(p('q', NONE), Some(Action::Quit), "{name}");
+            // the key is only bound in the panel context
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('q'), CTRL),
+                None,
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::QuickView).len(), 2);
+        }
+        assert_eq!(Action::from_name("quick_view"), Some(Action::QuickView));
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('g'), CTRL),
+            Some(Action::QuickView)
+        );
+    }
+
+    #[test]
+    fn a_user_quit_on_ctrl_q_warns_and_keeps_quit_while_alt_q_stays_quick_view() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquit = [\"F10\", \"Ctrl+Q\"]\n"));
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("Ctrl+Q"), "{warns:?}");
+        let p = |m| look(&km, Context::Panel, KeyCode::Char('q'), m);
+        assert_eq!(p(CTRL), Some(Action::Quit));
+        assert_eq!(p(ALT), Some(Action::QuickView));
+    }
+
+    #[test]
+    fn quick_view_can_be_turned_off_from_the_trash_context_too() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let t = |m| look(&km, Context::Trash, KeyCode::Char('q'), m);
+            assert_eq!(t(CTRL), Some(Action::QuickView), "{name}");
+            assert_eq!(t(ALT), Some(Action::QuickView), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_user_quick_view_key_reaches_the_trash_context_unless_it_has_its_own() {
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('g', CTRL), Some(Action::QuickView));
+        assert_eq!(t('q', CTRL), None, "the preset key is gone there too");
+        assert_eq!(t('q', ALT), None);
+        // a trash section of its own wins
+        let (km, warns) = build(&cfg(
+            "[keys.bind]\nquick_view = [\"Ctrl+G\"]\n[keys.trash]\nquick_view = [\"Ctrl+B\"]\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('b', CTRL), Some(Action::QuickView));
+        assert_eq!(t('g', CTRL), None);
+        // nothing set: the presets stay as they are
+        let (km, _) = build(&cfg("[keys]\npreset = \"vim\"\n"));
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('q', CTRL), Some(Action::QuickView));
+    }
+
+    #[test]
+    fn dir_compare_has_keys_in_every_preset_and_its_own_context() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let p = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(p('y', CTRL), Some(Action::CompareDirs), "{name}");
+            assert_eq!(p('y', ALT), Some(Action::CompareDirs), "{name}");
+            // no other panel key was taken over
+            assert_ne!(p('k', CTRL), Some(Action::CompareDirs), "{name}");
+            let c = |code, m| look(&km, Context::DirCompare, code, m);
+            let ch = KeyCode::Char;
+            assert_eq!(c(KeyCode::Right, NONE), Some(Action::DirToRight), "{name}");
+            assert_eq!(c(KeyCode::Left, NONE), Some(Action::DirToLeft), "{name}");
+            assert_eq!(c(ch(' '), NONE), Some(Action::DirSkip), "{name}");
+            assert_eq!(c(ch('='), NONE), Some(Action::DirClear), "{name}");
+            assert_eq!(c(KeyCode::Delete, NONE), Some(Action::DirClear), "{name}");
+            assert_eq!(c(KeyCode::F(5), NONE), Some(Action::DirApply), "{name}");
+            assert_eq!(c(KeyCode::Enter, NONE), Some(Action::DirApply), "{name}");
+            assert_eq!(c(ch('1'), NONE), Some(Action::DirShowOnlyLeft), "{name}");
+            assert_eq!(c(ch('2'), NONE), Some(Action::DirShowOnlyRight), "{name}");
+            assert_eq!(c(ch('3'), NONE), Some(Action::DirShowSame), "{name}");
+            assert_eq!(c(ch('4'), NONE), Some(Action::DirShowNewer), "{name}");
+            assert_eq!(c(ch('5'), NONE), Some(Action::DirShowDiffer), "{name}");
+            assert_eq!(c(ch('s'), NONE), Some(Action::DirSubdirs), "{name}");
+            assert_eq!(c(ch('c'), NONE), Some(Action::DirContent), "{name}");
+            assert_eq!(c(ch('.'), NONE), Some(Action::ToggleHidden), "{name}");
+            assert_eq!(c(KeyCode::Esc, NONE), Some(Action::Cancel), "{name}");
+            assert_eq!(c(ch('q'), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::F(10), NONE), Some(Action::Quit), "{name}");
+            assert_eq!(c(KeyCode::PageDown, NONE), Some(Action::PageDown), "{name}");
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        let v = |code| look(&vim, Context::DirCompare, code, NONE);
+        assert_eq!(v(KeyCode::Char('j')), Some(Action::CursorDown));
+        assert_eq!(v(KeyCode::Char('h')), Some(Action::DirToLeft));
+        assert_eq!(v(KeyCode::Char('l')), Some(Action::DirToRight));
+        assert_eq!(Action::from_name("compare_dirs"), Some(Action::CompareDirs));
+        assert_eq!(Action::from_name("dir_apply"), Some(Action::DirApply));
+        let (km, warns) = build(&cfg("[keys.dircompare]\ndir_apply = [\"F6\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::DirCompare, KeyCode::F(6), NONE),
+            Some(Action::DirApply)
+        );
+    }
+
+    #[test]
     fn vim_preset_has_single_keys() {
         let km = Keymap::preset("vim").unwrap();
         let p = |c| look(&km, Context::Panel, KeyCode::Char(c), NONE);
@@ -1248,7 +1676,7 @@ preset = "mdir"
 [keys.bind]
 copy        = ["F5", "c"]
 delete      = ["F8", "Delete"]
-quit        = ["F10", "Ctrl+Q"]
+quit        = ["F10", "Ctrl+W"]
 toggle_mode = "Ctrl+T"
 view        = []
 "#;
@@ -1258,7 +1686,7 @@ view        = []
         assert_eq!(p(KeyCode::Char('c'), NONE), Some(Action::Copy));
         assert_eq!(p(KeyCode::Delete, NONE), Some(Action::Delete));
         assert_eq!(p(KeyCode::F(8), NONE), Some(Action::Delete));
-        assert_eq!(p(KeyCode::Char('q'), CTRL), Some(Action::Quit));
+        assert_eq!(p(KeyCode::Char('w'), CTRL), Some(Action::Quit));
         assert_eq!(p(KeyCode::F(10), NONE), Some(Action::Quit));
         assert_eq!(p(KeyCode::Char('q'), NONE), None); // quit replaced
         assert_eq!(p(KeyCode::Char('t'), CTRL), Some(Action::ToggleMode));
@@ -1284,5 +1712,105 @@ view        = []
             assert_eq!(Action::from_name(n), Some(a));
         }
         assert_eq!(Action::from_name("nope"), None);
+    }
+
+    #[test]
+    fn hotlist_jumps_have_no_default_key_and_can_be_bound() {
+        let km = mdir();
+        for n in 1..=9u32 {
+            let c = char::from_digit(n, 10).unwrap();
+            for mods in [NONE, CTRL, ALT] {
+                let got = look(&km, Context::Panel, KeyCode::Char(c), mods);
+                assert!(
+                    got.is_none_or(|a| a.hotlist_number().is_none()),
+                    "{mods:?} {c}: {got:?}"
+                );
+            }
+            assert_eq!(
+                Action::from_name(&format!("hotlist{n}"))
+                    .unwrap()
+                    .hotlist_number(),
+                Some(n as usize)
+            );
+        }
+        let (km, w) = build(&cfg(
+            "[keys.bind]\nhotlist3 = [\"Alt+!\", \"Ctrl+F5\"]\nhotlist1 = \"Ctrl+1\"\n",
+        ));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('!'), ALT),
+            Some(Action::Hotlist3)
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(5), CTRL),
+            Some(Action::Hotlist3)
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('1'), CTRL),
+            Some(Action::Hotlist1)
+        );
+    }
+
+    #[test]
+    fn the_hotlist_list_has_keys_for_label_move_separator_and_add() {
+        let km = mdir();
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('r'), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::F(2), NONE),
+            Some(Action::Rename)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, SHIFT),
+            Some(Action::ItemUp)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, ALT),
+            Some(Action::ItemUp)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Down, SHIFT),
+            Some(Action::ItemDown)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Down, ALT),
+            Some(Action::ItemDown)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('-'), NONE),
+            Some(Action::Separator)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('a'), NONE),
+            Some(Action::AddLabeled)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Enter, SHIFT),
+            Some(Action::AddLabeled)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Up, NONE),
+            Some(Action::CursorUp)
+        );
+    }
+
+    #[test]
+    fn the_hotlist_list_has_keys_for_adding_a_pair() {
+        let km = mdir();
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('p'), NONE),
+            Some(Action::AddPair)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('P'), SHIFT),
+            Some(Action::AddPairLabeled)
+        );
+        assert_eq!(Action::from_name("add_pair"), Some(Action::AddPair));
+        assert_eq!(
+            Action::from_name("add_pair_labeled"),
+            Some(Action::AddPairLabeled)
+        );
     }
 }

@@ -7,6 +7,8 @@ use hdir::gui::window;
 use hdir::startup::{self, Prepared};
 
 fn main() -> ExitCode {
+    // before any thread: the umask can only be read by setting it
+    hdir::archive_io::init_umask();
     // the GUI has its own window: no terminal needed
     let launch = match startup::prepare(std::env::args_os().skip(1), false) {
         Prepared::Run(l) => l,
