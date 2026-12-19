@@ -254,7 +254,7 @@ fn tilde(path: &std::path::Path) -> String {
 
 /// [`tilde`] against `home`, by whole path components (so `C:\\Users\\a`
 /// is home but `C:\\Users\\ab` is not), keeping the platform separator.
-fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+pub(crate) fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
