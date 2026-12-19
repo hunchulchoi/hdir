@@ -97,7 +97,7 @@ pub enum Side {
 }
 
 impl Side {
-    fn session(&self) -> Option<&RemoteSession> {
+    pub(crate) fn session(&self) -> Option<&RemoteSession> {
         match self {
             Side::Local => None,
             Side::Remote(s) => Some(s),

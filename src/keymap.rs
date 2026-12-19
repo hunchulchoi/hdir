@@ -124,6 +124,8 @@ pub enum Action {
     ExpandAll,
     CollapseAll,
     CancelJob,
+    /// The list of copy / move / delete jobs: running, waiting, finished.
+    JobList,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -401,6 +403,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectSameExt, &["Alt+="]),
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
+    (A::JobList, &["Alt+J"]),
 ];
 
 /// The properties popup, the same in every preset: Alt+I first (Windows
@@ -462,6 +465,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    (A::JobList, &["Alt+J"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
