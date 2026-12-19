@@ -1129,6 +1129,9 @@ pub struct App {
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
     drawn_minute: Option<i64>,
+    /// Watches the local folders the panels show (`auto_refresh`). Off until
+    /// [`App::enable_auto_refresh`]; tests inject a fake.
+    pub watch: crate::watch::WatchState,
 }
 
 /// A prompt answered after its panels moved (a connect or a load landed).
@@ -1326,7 +1329,14 @@ impl App {
             place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
+            watch: crate::watch::WatchState::off(),
         }
+    }
+
+    /// Use the OS file watcher for `auto_refresh` (the real program; `new`
+    /// leaves it off so tests never start one).
+    pub fn enable_auto_refresh(&mut self) {
+        self.watch = crate::watch::WatchState::real();
     }
 
     /// Load the config from `config_dir` (synchronous file IO, deliberately:
@@ -5992,7 +6002,8 @@ impl App {
             | self.tick_tree()
             | self.tick_search()
             | self.tick_compare()
-            | self.tick_dircmp();
+            | self.tick_dircmp()
+            | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         self.track_history();
         self.sync_filter();
@@ -6002,6 +6013,58 @@ impl App {
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         self.tick_job() || loaded || task || preview || spawned || minute
+    }
+
+    /// The local folder panel `idx` shows, when it should be watched: not a
+    /// remote or archive location, not the trash view.
+    fn watch_target(&self, idx: usize) -> Option<PathBuf> {
+        let p = &self.panels[idx];
+        (matches!(p.location, Location::Local) && self.trash_views[idx].is_none())
+            .then(|| p.cwd.clone())
+    }
+
+    /// Something is open that a reload under it would confuse: a question
+    /// about files, a form over names, text being typed, a full-screen page.
+    fn watch_deferred(&self) -> bool {
+        self.dialog.is_some()
+            || self.pending_conflict.is_some()
+            || self.rename.is_some()
+            || self.filter_input.is_some()
+            || self.cmdline.is_some()
+            || self.menu.is_some()
+            || self.screen.is_some()
+            || self.viewer.is_some()
+            || self.viewer_load.is_some()
+            || self.tree.is_some()
+            || self.search.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+    }
+
+    /// Keep the folder watches in line with the panels and reload the
+    /// panels whose folders changed on disk (debounced, see [`crate::watch`]).
+    fn tick_watch(&mut self) -> bool {
+        let on = self.settings.config.auto_refresh.unwrap_or(true);
+        let wanted = [self.watch_target(0), self.watch_target(1)];
+        let mut msgs = self.watch.sync(on, &wanted);
+        msgs.extend(self.watch.pump());
+        let mut changed = false;
+        if let Some(msg) = msgs.pop() {
+            self.status = Some(msg);
+            changed = true;
+        }
+        if on && !self.watch_deferred() {
+            let ready = [
+                self.panels[0].loading.is_none(),
+                self.panels[1].loading.is_none(),
+            ];
+            let gap = self.busy().then_some(crate::watch::BUSY_GAP);
+            for idx in self.watch.take_due(ready, gap) {
+                self.reload_panel(idx, None);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Show the newest finished background-spawn result.
@@ -21547,6 +21610,542 @@ mod tests {
             settle_preview(&mut app);
             let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
             assert!(rows.contains("quote"), "{rows}");
+        }
+    }
+
+    // ---- HDIR-181: automatic refresh ----
+
+    mod auto_refresh {
+        use super::*;
+        use crate::watch::{FailKind, WatchMsg, WatchState, fake::FakeWatcher};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct Clock(Mutex<Instant>);
+
+        struct Env {
+            _tmp: TempDir,
+            app: App,
+            fake: FakeWatcher,
+            clock: Arc<Clock>,
+            left: PathBuf,
+            right: PathBuf,
+        }
+
+        /// Left: a.txt b.txt c.txt; right: x.txt. A fake watcher and clock.
+        fn env() -> Env {
+            let tmp = tempfile::tempdir().unwrap();
+            let left = tmp.path().join("left dir '한글'");
+            let right = tmp.path().join("right");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(left.join(n), "x").unwrap();
+            }
+            fs::write(right.join("x.txt"), "x").unwrap();
+            let mut app = App::new(left, right);
+            let left = app.panels[0].cwd.clone();
+            let right = app.panels[1].cwd.clone();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            Env {
+                _tmp: tmp,
+                app,
+                fake,
+                clock,
+                left,
+                right,
+            }
+        }
+
+        impl Env {
+            fn advance(&mut self, ms: u64) {
+                *self.clock.0.lock().unwrap() += Duration::from_millis(ms);
+            }
+            /// Tick, then wait for loads to land (ticking at the same time).
+            fn settle(&mut self) {
+                self.app.tick();
+                settle(&mut self.app);
+                self.app.tick();
+            }
+            /// An outside change in the left folder, then `ms` of quiet.
+            fn change_left(&mut self, ms: u64) {
+                self.app.tick();
+                self.fake.changed_in(&self.left);
+                self.app.tick();
+                self.advance(ms);
+            }
+            fn loads(&self) -> u64 {
+                self.app.next_load_id
+            }
+        }
+
+        #[test]
+        fn watch_app_registers_both_local_panels() {
+            let mut e = env();
+            e.app.tick();
+            let mut paths: Vec<_> = e.fake.active().into_iter().map(|(_, p)| p).collect();
+            paths.sort();
+            let mut want = vec![e.left.clone(), e.right.clone()];
+            want.sort();
+            assert_eq!(paths, want);
+        }
+
+        #[test]
+        fn watch_app_same_folder_in_both_panels_is_one_watch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = App::new(tmp.path().to_path_buf(), tmp.path().to_path_buf());
+            let fake = FakeWatcher::default();
+            app.watch = WatchState::with_watcher(Box::new(fake.clone()), Arc::new(Instant::now));
+            app.tick();
+            assert_eq!(fake.active().len(), 1);
+        }
+
+        #[test]
+        fn watch_app_a_folder_change_moves_the_watch() {
+            let mut e = env();
+            let sub = e.left.join("sub");
+            fs::create_dir(&sub).unwrap();
+            e.app.reload_panel(0, None);
+            e.settle();
+            e.fake.clear_calls();
+            cursor_to(&mut e.app, "sub");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert_eq!(e.app.panels[0].cwd, sub);
+            assert!(e.fake.active().iter().any(|(_, p)| *p == sub));
+            assert!(!e.fake.active().iter().any(|(_, p)| *p == e.left));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_remote_archive_and_trash_panels_are_not_watched() {
+            let mut e = env();
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            e.app.panels[0].location = Location::Remote(sess);
+            e.app.panels[0].cwd = PathBuf::from("/srv");
+            e.app.trash_views[1] = Some(TrashView::new(e.right.clone()));
+            e.app.tick();
+            assert!(e.fake.active().is_empty(), "{:?}", e.fake.active());
+        }
+
+        #[test]
+        fn watch_app_inside_an_archive_is_not_watched() {
+            let mut e = env();
+            archive_app::make_zip(&e.left.join("a.zip"));
+            e.app.reload_panel(0, None);
+            e.settle();
+            cursor_to(&mut e.app, "a.zip");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert!(e.app.panels[0].location.is_archive());
+            assert!(!e.fake.active().iter().any(|(_, p)| p.starts_with(&e.left)));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_auto_refresh_false_registers_nothing() {
+            let cfg = config_with("auto_refresh = false\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+            assert!(e.fake.calls().is_empty());
+        }
+
+        #[test]
+        fn watch_app_turning_it_off_in_the_config_drops_the_watches() {
+            let cfg = config_with("auto_refresh = true\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert_eq!(e.fake.active().len(), 2);
+            fs::write(cfg.path().join("config.toml"), "auto_refresh = false\n").unwrap();
+            e.app.reload_config();
+            let start = Instant::now();
+            while e.app.task.is_some() {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+        }
+
+        #[test]
+        fn watch_app_an_event_reloads_the_panel_once_after_the_quiet_time() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.change_left(100);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "too early");
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.advance(150);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            e.advance(5000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "no more reloads");
+        }
+
+        #[test]
+        fn watch_app_idle_means_no_reloads_at_all() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            for _ in 0..20 {
+                e.advance(1000);
+                e.app.tick();
+            }
+            assert_eq!(e.loads(), before);
+        }
+
+        #[test]
+        fn watch_app_cursor_selection_and_filter_survive_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            cursor_to(&mut e.app, "b.txt");
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("c.txt".into());
+            e.app.panels[0].scroll = 1;
+            // a file appears before the cursor
+            fs::write(e.left.join("0first.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(
+                e.app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "0first.txt")
+            );
+            assert_eq!(name_at(&e.app, 0), "b.txt");
+            assert!(e.app.panels[0].scroll <= e.app.panels[0].cursor);
+            let mut sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            sel.sort();
+            assert_eq!(sel, vec![OsString::from("a.txt"), OsString::from("c.txt")]);
+        }
+
+        #[test]
+        fn watch_app_the_quick_filter_survives_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].set_filter("txt");
+            fs::write(e.left.join("n.txt"), "n").unwrap();
+            fs::write(e.left.join("n.dat"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            let names: Vec<_> = e.app.panels[0]
+                .entries
+                .iter()
+                .map(|x| x.name.clone())
+                .collect();
+            assert!(names.contains(&"n.txt".to_string()), "{names:?}");
+            assert!(!names.contains(&"n.dat".to_string()), "{names:?}");
+            assert_eq!(e.app.panels[0].filter(), Some("txt"));
+        }
+
+        #[test]
+        fn watch_app_a_load_in_progress_is_not_overlapped_and_one_follows() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None); // in flight, held back
+            let before = e.loads();
+            e.change_left(250);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some());
+            assert_eq!(e.loads(), before, "no second load while one runs");
+            drop(held);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "one follows");
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_a_burst_of_events_is_capped() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            // 10 s of events every 20 ms
+            for _ in 0..500 {
+                e.fake.changed_in(&e.left);
+                e.app.tick();
+                e.advance(20);
+                if e.app.panels[0].loading.is_some() {
+                    settle(&mut e.app);
+                }
+            }
+            settle(&mut e.app);
+            let n = e.loads() - before;
+            assert!(n >= 1, "never reloaded");
+            assert!(n <= 10, "{n} reloads in 10 s");
+        }
+
+        #[test]
+        fn watch_app_a_running_job_stretches_the_gap() {
+            let (_t, mut app) = fixture_job();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            app.tick();
+            let src = app.panels[0].cwd.clone();
+            // a reload just happened; an event 600 ms later
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(250);
+            app.tick();
+            settle(&mut app);
+            let after_first = app.next_load_id;
+            app.task = Some(BgTask::spawn(BgKind::ConfigReload, || {
+                std::thread::sleep(Duration::from_secs(3));
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(700);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first, "busy: wait longer");
+            *clock.0.lock().unwrap() += Duration::from_millis(1500);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first + 1);
+            app.task = None;
+        }
+
+        #[test]
+        fn watch_app_a_failure_is_shown_once() {
+            let mut e = env();
+            e.app.tick();
+            e.fake.fail_in(&e.left, FailKind::Limit);
+            e.app.tick();
+            let first = e.app.status.clone().expect("a message");
+            assert!(first.contains("inotify"), "{first}");
+            e.app.status = None;
+            e.fake.fail_in(&e.right, FailKind::Limit);
+            e.app.tick();
+            assert_eq!(e.app.status, None, "same kind: not repeated");
+        }
+
+        #[test]
+        fn watch_app_unknown_watch_ids_are_ignored() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.fake.push(WatchMsg::Changed(9999));
+            e.app.tick();
+            e.advance(2000);
+            e.app.tick();
+            assert_eq!(e.loads(), before);
+        }
+
+        // ---- deferral while the user is in the middle of something
+
+        /// An event arrives and quiet passes while `open` holds; nothing
+        /// reloads until `close`, then exactly one.
+        fn defers(open: impl Fn(&mut App), close: impl Fn(&mut App)) {
+            let mut e = env();
+            e.app.tick();
+            open(&mut e.app);
+            let before = e.loads();
+            fs::write(e.left.join("late.txt"), "n").unwrap();
+            e.change_left(300);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "reloaded under an open window");
+            close(&mut e.app);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_dialog_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].cursor = 1;
+                    press(app, KeyCode::F(8));
+                    assert!(app.dialog.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.dialog.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_multi_rename_form_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].selected.insert("a.txt".into());
+                    app.panels[0].selected.insert("b.txt".into());
+                    press_mods(app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+                    assert!(app.rename.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.rename.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_quick_filter_is_typed() {
+            defers(
+                |app| {
+                    app.filter_input = Some(FilterInput::default());
+                },
+                |app| {
+                    app.filter_input = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_command_line_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::Char(':'));
+                    assert!(app.cmdline.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.cmdline.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_menu_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(9));
+                    assert!(app.menu.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.menu.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    press(app, KeyCode::F(3));
+                    assert!(app.viewer.is_some() || app.viewer_load.is_some());
+                },
+                |app| {
+                    app.viewer = None;
+                    app.viewer_load = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_conflict_question_is_pending() {
+            defers(
+                |app| app.pending_conflict = Some(PathBuf::from("x")),
+                |app| app.pending_conflict = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_tree_is_open() {
+            defers(
+                |app| {
+                    app.open_tree();
+                    assert!(app.tree.is_some());
+                },
+                |app| app.tree = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_search_results_are_open() {
+            defers(
+                |app| {
+                    press_mods(app, KeyCode::F(7), KeyModifiers::ALT);
+                    press(app, KeyCode::Enter);
+                    press(app, KeyCode::Enter);
+                    assert!(app.search.is_some(), "{:?}", app.dialog.is_some());
+                },
+                |app| app.search = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_file_compare_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    app.active = 1;
+                    cursor_to(app, "x.txt");
+                    app.active = 0;
+                    app.open_compare();
+                    assert!(app.compare.is_some());
+                },
+                |app| app.compare = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_folder_compare_is_open() {
+            defers(
+                |app| {
+                    app.open_dircmp();
+                    assert!(app.dircmp.is_some());
+                },
+                |app| app.dircmp = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_still_loading() {
+            defers(
+                |app| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    Box::leak(Box::new(tx)); // keeps the load "running"
+                    app.viewer_load = Some(ViewerLoad { rx });
+                },
+                |app| app.viewer_load = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_full_screen_page_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(1));
+                    assert!(app.screen.is_some());
+                },
+                |app| {
+                    app.screen = None;
+                },
+            );
         }
     }
 }
