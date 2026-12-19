@@ -11774,6 +11774,7 @@ mod tests {
                 cwd: PathBuf::from("."),
                 mode: assoc::RunMode::Wait,
                 panel: 0,
+                key: "f.txt".into(),
                 name: "f.txt".into(),
                 label: "x".into(),
                 temp: None,
