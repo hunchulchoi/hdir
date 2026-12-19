@@ -24,6 +24,9 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(3);
 /// ageing keeps it about 10,000 folders at most).
 pub const MAX_ROWS: usize = 20_000;
 
+/// The most bytes of its answer that are read.
+pub const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+
 /// One folder zoxide knows, with its score (zoxide's own scale).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -40,9 +43,14 @@ pub enum Failure {
     Failed(String),
 }
 
-/// `query --list --score`: every folder, best first, with its score.
+/// `query --list --score --all`: every folder, best first, with its score.
+/// `--all` matters: without it zoxide checks each folder and deletes the rows
+/// of those missing right now (an unplugged disk) from the user's database.
+/// With it reading adds and removes nothing.
 pub fn query_argv() -> Vec<OsString> {
-    ["query", "--list", "--score"].map(OsString::from).to_vec()
+    ["query", "--list", "--score", "--all"]
+        .map(OsString::from)
+        .to_vec()
 }
 
 /// `add -- <path>`: the path is one argument, after `--` so a name that
@@ -139,7 +147,14 @@ pub fn list_with(
     let program = program.ok_or(Failure::Missing)?;
     let out = exec(&argv_of(program, query_argv()));
     check(&out)?;
-    Ok(parse_list(&out.stdout))
+    // only the first part is read (the rows are best first)
+    let mut text = &out.stdout[..out.stdout.len().min(MAX_OUTPUT)];
+    if text.len() < out.stdout.len() {
+        // not a half row at the cut
+        let whole = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        text = &text[..whole];
+    }
+    Ok(parse_list(text))
 }
 
 /// Tell zoxide about `path` through `exec`.
@@ -192,7 +207,15 @@ fn is_runnable_file(p: &Path) -> bool {
 }
 
 fn run_real(argv: &[OsString]) -> Output {
-    crate::session::run_limited(argv, TIME_LIMIT)
+    run_within(argv, TIME_LIMIT)
+}
+
+/// Run `argv` for at most `limit`. Its own process group is killed at the
+/// limit (unix), so a wrapper script's children cannot keep the output open;
+/// Windows reads through files, so no pipe is waited on.
+fn run_within(argv: &[OsString], limit: Duration) -> Output {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    crate::session::run_cancellable(argv, limit, &never)
 }
 
 fn program() -> Option<PathBuf> {
@@ -269,8 +292,77 @@ mod tests {
     }
 
     #[test]
-    fn zoxide_the_query_is_list_with_scores_and_nothing_else() {
-        assert_eq!(query_argv(), os(&["query", "--list", "--score"]));
+    fn zoxide_the_query_is_list_with_scores_and_all_so_it_removes_nothing() {
+        // without --all zoxide deletes the rows of folders missing right now
+        // from its own database (an unplugged disk): reading must not do that
+        assert_eq!(query_argv(), os(&["query", "--list", "--score", "--all"]));
+    }
+
+    /// The real program against a database in a temporary folder, only when
+    /// zoxide is installed. The data folder is set on the child alone.
+    #[test]
+    fn zoxide_the_real_query_keeps_rows_of_folders_that_are_gone() {
+        let Some(program) = locate(
+            std::env::var_os("PATH").as_deref(),
+            cfg!(windows),
+            &is_runnable_file,
+        ) else {
+            return;
+        };
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (kept, gone) = (work.path().join("kept"), work.path().join("gone"));
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::create_dir(&gone).unwrap();
+        let zo = |args: Vec<OsString>| {
+            std::process::Command::new(&program)
+                .args(args)
+                .env("_ZO_DATA_DIR", data.path())
+                .env_remove("_ZO_EXCLUDE_DIRS")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        assert!(zo(add_argv(&kept)).status.success());
+        assert!(zo(add_argv(&gone)).status.success());
+        std::fs::remove_dir(&gone).unwrap();
+        for _ in 0..2 {
+            let out = zo(query_argv());
+            assert!(out.status.success());
+            let paths: Vec<PathBuf> = parse_list(&out.stdout)
+                .into_iter()
+                .map(|r| r.path)
+                .collect();
+            assert!(paths.iter().any(|p| p.ends_with("gone")), "{paths:?}");
+            assert!(paths.iter().any(|p| p.ends_with("kept")), "{paths:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zoxide_the_time_limit_covers_a_wrapper_scripts_children_too() {
+        let start = std::time::Instant::now();
+        let argv: Vec<OsString> = vec!["sh".into(), "-c".into(), "sleep 6 & sleep 6".into()];
+        let out = run_within(&argv, Duration::from_millis(200));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(out.code, None);
+    }
+
+    #[test]
+    fn zoxide_only_the_first_part_of_a_huge_answer_is_read() {
+        let line = format!("   1.0 /{}\n", "d".repeat(1000));
+        let text = line.repeat(MAX_OUTPUT / 1000 + 1500);
+        let exec = |_: &[OsString]| done(0, text.as_bytes());
+        let rows = list_with(Some(Path::new("/z")), &exec).unwrap();
+        assert!(
+            !rows.is_empty() && rows.len() < MAX_OUTPUT / 1000,
+            "{}",
+            rows.len()
+        );
     }
 
     #[test]

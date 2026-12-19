@@ -290,7 +290,7 @@ pub fn parse(text: &str) -> Loaded {
         };
     };
     let mut db = Frecency::default();
-    for row in file.dirs {
+    for row in file.dirs.into_iter().take(MAX_ENTRIES) {
         let Some(path) = row.path.as_ref().and_then(toml::Value::as_str) else {
             continue;
         };
@@ -309,11 +309,6 @@ pub fn parse(text: &str) -> Loaded {
             .and_then(toml::Value::as_integer)
             .map_or(0, |v| u64::try_from(v).unwrap_or(0));
         db.insert_row(PathBuf::from(path), count, last);
-    }
-    if db.entries.len() > MAX_ENTRIES {
-        db.entries
-            .sort_by(|a, b| b.count.total_cmp(&a.count).then(b.last.cmp(&a.last)));
-        db.entries.truncate(MAX_ENTRIES);
     }
     Loaded { db, broken: false }
 }
@@ -598,7 +593,9 @@ mod tests {
     }
 
     #[test]
-    fn frecency_a_file_with_too_many_rows_keeps_the_best_within_the_cap() {
+    fn frecency_only_the_first_rows_up_to_the_cap_are_read() {
+        // hdir writes at most MAX_ENTRIES rows: more is not its file, and
+        // reading them one by one would take quadratic time
         let mut text = String::new();
         for i in 0..MAX_ENTRIES + 300 {
             text.push_str(&format!(
@@ -606,8 +603,13 @@ mod tests {
                 1 + i % 7
             ));
         }
+        text.push_str("[[dirs]]\npath = \"/late\"\ncount = 500\nlast = 1\n");
         let l = parse(&text);
         assert_eq!(l.db.len(), MAX_ENTRIES);
+        assert!(at(&l.db, "/late").is_none());
+        assert!(at(&l.db, "/d0").is_some());
+        assert!(at(&l.db, &format!("/d{}", MAX_ENTRIES - 1)).is_some());
+        assert!(at(&l.db, &format!("/d{MAX_ENTRIES}")).is_none());
     }
 
     #[test]

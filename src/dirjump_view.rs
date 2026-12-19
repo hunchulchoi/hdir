@@ -51,6 +51,8 @@ pub struct DirJumpView {
     pub cursor: usize,
     pub scroll: usize,
     pub zox: Zox,
+    /// A folder left out while nothing is typed (where the panel is).
+    hide: Option<PathBuf>,
     /// Said instead of the status until the next key that changes something.
     note: Option<String>,
 }
@@ -66,8 +68,15 @@ impl DirJumpView {
             cursor: 0,
             scroll: 0,
             zox,
+            hide: None,
             note: None,
         }
+    }
+
+    /// Leave `path` out of the list while nothing is typed.
+    pub fn hide_when_blank(&mut self, path: PathBuf) {
+        self.hide = Some(path);
+        self.rerank(None);
     }
 
     /// The row under the cursor.
@@ -93,6 +102,11 @@ impl DirJumpView {
     /// when it is listed, else to the best.
     fn rerank(&mut self, keep: Option<PathBuf>) {
         self.rows = self.pool.rank(&self.query);
+        if crate::fuzzy::Query::parse(&self.query).is_empty()
+            && let Some(at) = self.hide.as_deref().and_then(|p| self.pool.find(p))
+        {
+            self.rows.retain(|r| *r != at);
+        }
         self.cursor = keep
             .and_then(|p| self.pool.find(&p))
             .and_then(|i| self.rows.iter().position(|r| *r == i))
@@ -235,7 +249,7 @@ pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String 
         "Enter go · F8 forget · Esc close",
     );
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
-    crate::jump_view::fit_hint(full, short, msg, note, width)
+    crate::jump_view::hint_line_with(full, short, msg, note, width)
 }
 
 /// The three letters before a row: F (favorite), H (hdir's history), Z

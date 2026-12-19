@@ -33,6 +33,7 @@ pub mod loader;
 pub mod markdown;
 pub mod menu;
 pub mod nerdfont;
+pub mod palette;
 pub mod panel;
 pub mod pattern;
 pub mod places;
@@ -63,6 +64,7 @@ pub mod undo;
 pub mod untar;
 pub mod vfs;
 pub mod viewer;
+pub mod watch;
 pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";

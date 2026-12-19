@@ -1067,6 +1067,12 @@ mod tests {
     fn a_gitignore_outside_a_repository_hides_nothing() {
         let t = tree(&["out", "keep"]);
         let r = t.path();
+        // A home folder kept in git puts the temp folder inside a repository
+        // (seen on the Windows test machine): nothing to check there.
+        if let Some(repo) = r.ancestors().find(|d| d.join(".git").exists()) {
+            eprintln!("skipped: {} is a repository", repo.display());
+            return;
+        }
         std::fs::write(r.join(".gitignore"), "out/\n*.log\n").unwrap();
         std::fs::write(r.join("a.log"), "").unwrap();
         std::fs::write(r.join("out/x.txt"), "").unwrap();

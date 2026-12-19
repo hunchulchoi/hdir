@@ -47,6 +47,11 @@ pub const TOP: usize = 1000;
 /// The most zoxide folders taken (the best by its own score).
 pub const MAX_ZOXIDE: usize = 5000;
 
+/// A source's scores are divided by its best score, but by at least this
+/// (four visits within the hour): a history of one visit is thin, and its
+/// only folder must not count as the best there is.
+pub const MIN_TOP: f64 = 16.0;
+
 /// Where a folder comes from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sources {
@@ -155,12 +160,12 @@ impl Pool {
     }
 
     pub fn add_own(&mut self, own: &Frecency, now: u64) {
-        let top = own.top_score(now);
+        let top = own.top_score(now).max(MIN_TOP);
         for e in own.entries() {
             let i = self.upsert(&e.path, None);
             let c = &mut self.cands[i];
             c.sources.own = true;
-            c.own = if top > 0.0 { e.score(now) / top } else { 0.0 };
+            c.own = e.score(now) / top;
         }
     }
 
@@ -174,12 +179,12 @@ impl Pool {
         let mut best: Vec<&Row> = rows.iter().collect();
         best.sort_by(|a, b| b.score.total_cmp(&a.score));
         best.truncate(MAX_ZOXIDE);
-        let top = best.first().map_or(0.0, |r| r.score);
+        let top = best.first().map_or(0.0, |r| r.score).max(MIN_TOP);
         for r in best {
             let i = self.upsert(&r.path, None);
             let c = &mut self.cands[i];
             c.sources.zoxide = true;
-            c.zox = if top > 0.0 { r.score / top } else { 0.0 };
+            c.zox = r.score / top;
         }
     }
 
@@ -202,13 +207,13 @@ impl Pool {
         let q = Query::parse(query);
         let by_frecency = |a: &usize, b: &usize| {
             let (a, b) = (&self.cands[*a], &self.cands[*b]);
-            b.frecency()
-                .total_cmp(&a.frecency())
-                .then_with(|| a.text.cmp(&b.text))
+            b.frecency().total_cmp(&a.frecency())
         };
         if q.is_empty() {
             let mut all: Vec<usize> = (0..self.cands.len()).collect();
-            all.sort_by(by_frecency);
+            all.sort_by(|a, b| {
+                by_frecency(a, b).then_with(|| self.cands[*a].text.cmp(&self.cands[*b].text))
+            });
             all.truncate(TOP);
             return all;
         }
@@ -231,17 +236,23 @@ impl Pool {
                 .collect()
         });
         hits.sort_by(|(a, sa, ea), (b, sb, eb)| {
-            let fit = |s: u32| (s >= DIRECT_BAND, (s & (DIRECT_BAND - 1)) / FIT_STEP);
-            let (da, fa) = fit(*sa);
-            let (db, fb) = fit(*sb);
+            let (da, fa) = fit_class(*sa);
+            let (db, fb) = fit_class(*sb);
             (db, eb, fb)
                 .cmp(&(da, ea, fa))
                 .then_with(|| by_frecency(a, b))
                 .then_with(|| self.cands[*a].text.len().cmp(&self.cands[*b].text.len()))
+                .then_with(|| self.cands[*a].text.cmp(&self.cands[*b].text))
         });
         hits.truncate(TOP);
         hits.into_iter().map(|(i, _, _)| i).collect()
     }
+}
+
+/// What the fit of a score is worth: direct or not, and which step of
+/// [`FIT_STEP`] points.
+pub(crate) fn fit_class(score: u32) -> (bool, u32) {
+    (score >= DIRECT_BAND, (score & (DIRECT_BAND - 1)) / FIT_STEP)
 }
 
 /// A query that is one plain word: the name it asks for, whole.
@@ -458,6 +469,40 @@ mod tests {
             ["/fav/hot", "/hot", "/fav/new", "/warm", "/cool"]
         );
         assert_eq!(order(&p, "   "), order(&p, ""), "blank is nothing typed");
+    }
+
+    #[test]
+    fn dirjump_a_thin_history_does_not_outrank_zoxide_or_favorites() {
+        // one visit is 4 points: against zoxide's 500 it is nothing
+        let p = pool(
+            UNIX,
+            &[fav("/fav", None)],
+            &[("/thin", 1)],
+            &[zrow("/z/one", 500.0)],
+        );
+        assert_eq!(order(&p, ""), ["/z/one", "/fav", "/thin"]);
+        // and the same the other way: zoxide with one low row
+        let p = pool(UNIX, &[fav("/fav", None)], &[], &[zrow("/z/one", 2.0)]);
+        assert_eq!(order(&p, ""), ["/fav", "/z/one"]);
+        let f = |p: &Pool, s: &str| p.get(p.find(Path::new(s)).unwrap()).unwrap().frecency();
+        assert!(f(&p, "/z/one") < 0.5, "{}", f(&p, "/z/one"));
+    }
+
+    #[test]
+    fn dirjump_the_fit_is_counted_in_steps_and_direct_matches_are_a_class_of_their_own() {
+        assert_eq!(FIT_STEP, 16);
+        assert_eq!(fit_class(0), (false, 0));
+        assert_eq!(fit_class(15), (false, 0));
+        assert_eq!(fit_class(16), (false, 1));
+        assert_eq!(fit_class(DIRECT_BAND + 15), (true, 0));
+        assert_eq!(fit_class(DIRECT_BAND + 16), (true, 1));
+        assert_eq!(fit_class(DIRECT_BAND + 47), (true, 2));
+    }
+
+    #[test]
+    fn dirjump_with_equal_fit_and_frecency_the_shorter_path_comes_first() {
+        let p = pool(UNIX, &[], &[("/aaaa/aaaa/docs", 1), ("/b/docs", 1)], &[]);
+        assert_eq!(order(&p, "docs"), ["/b/docs", "/aaaa/aaaa/docs"]);
     }
 
     #[test]

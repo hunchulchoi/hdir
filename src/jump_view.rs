@@ -477,14 +477,13 @@ pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String 
         "Enter go · F3 view · Tab .gitignore · Esc close",
     );
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
-    fit_hint(full, short, msg, note, width)
+    hint_line_with(full, short, msg, note, width)
 }
 
-/// [`hint_line`] for any popup: the `full` keys, or the `short` ones when
-/// they do not fit (the short text must hold Enter and Esc).
-pub(crate) fn fit_hint(
-    full: &str,
-    short: &str,
+/// [`hint_line`] for another popup: its own `full` and `short` key lists.
+pub fn hint_line_with(
+    full: &'static str,
+    short: &'static str,
     msg: Option<&str>,
     note: Option<&str>,
     width: usize,
