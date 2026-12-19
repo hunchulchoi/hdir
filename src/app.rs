@@ -7669,17 +7669,19 @@ impl App {
         ));
     }
 
-    /// Show a rename-failure notice that had to wait.
+    /// The rename-failure notices that never got their turn, to print at
+    /// exit (names made safe for a terminal).
     pub fn leftover_notices(&self) -> Vec<String> {
         self.stranded_waiting
             .iter()
             .map(|(cause, left)| {
                 let names: Vec<String> = left.iter().map(|(n, o)| format!("{n} → {o}")).collect();
-                format!("{cause}: {}", names.join(", "))
+                crate::search_view::clean(&format!("{cause}: {}", names.join(", ")))
             })
             .collect()
     }
 
+    /// Show a rename-failure notice that had to wait.
     fn open_waiting_stranded(&mut self) {
         if self.stranded_waiting.is_empty() || !self.calm() {
             return;
@@ -26237,6 +26239,19 @@ mod tests {
             press(&mut app, KeyCode::Esc);
             app.tick();
             assert!(app.leftover_notices().is_empty(), "shown: nothing is left");
+        }
+
+        #[test]
+        fn a_rename_notice_printed_at_quit_holds_no_terminal_codes() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':'));
+            app.notice_stranded(
+                "bo\nom",
+                &[("\u{1b}]0;x\u{7}a".into(), "b\r\nhdir: fake".into())],
+            );
+            let left = app.leftover_notices();
+            assert_eq!(left.len(), 1);
+            assert!(!left[0].chars().any(char::is_control), "{left:?}");
         }
 
         // N5: the notice does not hide a fresh message
