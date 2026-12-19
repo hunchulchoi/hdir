@@ -149,8 +149,9 @@ impl Platform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
-    /// UTF-16LE with a BOM, which `clip.exe` needs to keep Hangul intact.
-    Utf16LeBom,
+    /// UTF-16LE, which `clip.exe` needs to keep Hangul intact. No BOM:
+    /// `clip.exe` would keep it as a first character U+FEFF.
+    Utf16Le,
 }
 
 /// An OS clipboard command; it reads the text from stdin, never from args.
@@ -159,6 +160,10 @@ pub struct OsCommand {
     pub program: &'static str,
     pub args: &'static [&'static str],
     pub encoding: Encoding,
+    /// Variables set for the command.
+    pub env: &'static [(&'static str, &'static str)],
+    /// Variables removed for the command (after `env`).
+    pub unset: &'static [&'static str],
 }
 
 /// The command for `platform`; `have` says whether a program is installed.
@@ -174,13 +179,25 @@ pub fn os_command(
         program,
         args,
         encoding: Encoding::Utf8,
+        env: &[],
+        unset: &[],
     };
     match platform {
-        Platform::Mac => have("pbcopy").then(|| utf8("pbcopy", &[])),
+        // pbcopy decodes stdin by the locale; with none (launchd, `env -i`)
+        // Hangul turns into mojibake, and LC_ALL would win over LC_CTYPE.
+        Platform::Mac => have("pbcopy").then_some(OsCommand {
+            program: "pbcopy",
+            args: &[],
+            encoding: Encoding::Utf8,
+            env: &[("LC_CTYPE", "UTF-8")],
+            unset: &["LC_ALL"],
+        }),
         Platform::Windows => have("clip.exe").then_some(OsCommand {
             program: "clip.exe",
             args: &[],
-            encoding: Encoding::Utf16LeBom,
+            encoding: Encoding::Utf16Le,
+            env: &[],
+            unset: &[],
         }),
         Platform::Linux => {
             if wayland && have("wl-copy") {
@@ -200,13 +217,7 @@ pub fn os_command(
 pub fn encode_stdin(encoding: Encoding, text: &str) -> Vec<u8> {
     match encoding {
         Encoding::Utf8 => text.as_bytes().to_vec(),
-        Encoding::Utf16LeBom => {
-            let mut out = vec![0xFF, 0xFE];
-            for u in text.encode_utf16() {
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            out
-        }
+        Encoding::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
     }
 }
 
@@ -312,8 +323,12 @@ pub struct RealRunner {
 impl ClipRunner for RealRunner {
     fn run(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
         use std::process::{Command, Stdio};
-        let mut child = Command::new(cmd.program)
-            .args(cmd.args)
+        let mut command = Command::new(cmd.program);
+        command.args(cmd.args).envs(cmd.env.iter().copied());
+        for name in cmd.unset {
+            command.env_remove(name);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -451,8 +466,13 @@ mod tests {
             (c.program, c.args, c.encoding),
             ("pbcopy", &[][..], Encoding::Utf8)
         );
+        // pbcopy reads stdin by the locale: without one Hangul comes out as
+        // mojibake, and LC_ALL would win over LC_CTYPE
+        assert_eq!(c.env, &[("LC_CTYPE", "UTF-8")][..]);
+        assert_eq!(c.unset, &["LC_ALL"][..]);
         let c = os_command(Platform::Windows, false, false, all).unwrap();
-        assert_eq!((c.program, c.encoding), ("clip.exe", Encoding::Utf16LeBom));
+        assert_eq!((c.program, c.encoding), ("clip.exe", Encoding::Utf16Le));
+        assert!(c.env.is_empty() && c.unset.is_empty());
         let c = os_command(Platform::Linux, true, true, all).unwrap();
         assert_eq!(c.program, "wl-copy");
         let c = os_command(Platform::Linux, false, true, all).unwrap();
@@ -507,17 +527,18 @@ mod tests {
     #[test]
     fn stdin_encoding_per_command() {
         assert_eq!(encode_stdin(Encoding::Utf8, "한"), "한".as_bytes());
-        // U+D55C, little endian, after the BOM
+        // U+D55C, little endian. No BOM: clip.exe keeps it as a first
+        // character U+FEFF (seen with Get-Clipboard on Windows 11)
         assert_eq!(
-            encode_stdin(Encoding::Utf16LeBom, "/한a"),
-            vec![0xFF, 0xFE, 0x2F, 0x00, 0x5C, 0xD5, 0x61, 0x00]
+            encode_stdin(Encoding::Utf16Le, "/한a"),
+            vec![0x2F, 0x00, 0x5C, 0xD5, 0x61, 0x00]
         );
         // outside the BMP: a surrogate pair
         assert_eq!(
-            encode_stdin(Encoding::Utf16LeBom, "😀"),
-            vec![0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE]
+            encode_stdin(Encoding::Utf16Le, "😀"),
+            vec![0x3D, 0xD8, 0x00, 0xDE]
         );
-        assert_eq!(encode_stdin(Encoding::Utf16LeBom, ""), vec![0xFF, 0xFE]);
+        assert_eq!(encode_stdin(Encoding::Utf16Le, ""), Vec::<u8>::new());
     }
 
     #[test]
@@ -582,6 +603,8 @@ mod tests {
             program: "sh",
             args,
             encoding: Encoding::Utf8,
+            env: &[],
+            unset: &[],
         };
         let t = tempfile::tempdir().unwrap();
         let out = t.path().join("out");
@@ -593,6 +616,24 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "한글\n");
         assert!(r.run(&cmd(&["-c", "exit 3"]), Vec::new()).is_err());
+        // the command's own environment reaches the child
+        let seen = t.path().join("env");
+        let script: &'static str = Box::leak(
+            format!(
+                "printf %s \"$HDIR_T_SET:${{HDIR_T_GONE-unset}}:${{PATH:+path}}\" > '{}'",
+                seen.display()
+            )
+            .into_boxed_str(),
+        );
+        let with_env = OsCommand {
+            program: "sh",
+            args: Box::leak(Box::new(["-c", script])),
+            encoding: Encoding::Utf8,
+            env: &[("HDIR_T_SET", "yes"), ("HDIR_T_GONE", "x")],
+            unset: &["HDIR_T_GONE"],
+        };
+        r.run(&with_env, Vec::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "yes:unset:path");
         let slow = RealRunner {
             timeout: Duration::from_millis(100),
         };
@@ -608,7 +649,9 @@ mod tests {
                 &OsCommand {
                     program: "hdir-no-such-program",
                     args: &[],
-                    encoding: Encoding::Utf8
+                    encoding: Encoding::Utf8,
+                    env: &[],
+                    unset: &[],
                 },
                 Vec::new()
             )

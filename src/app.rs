@@ -14171,6 +14171,8 @@ mod tests {
                     program: "fakeclip",
                     args: &[],
                     encoding: Encoding::Utf8,
+                    env: &[],
+                    unset: &[],
                 }),
             };
             let fake = Arc::new(FakeRunner::default());
