@@ -65,6 +65,8 @@ struct SearchCounts {
     scans: std::cell::Cell<usize>,
     /// Names compared with the query.
     folds: std::cell::Cell<usize>,
+    /// Rows built for the list of matches beside the tree.
+    hits: std::cell::Cell<usize>,
 }
 
 /// Where a search began, by identity (rows move while a walk adds them).
@@ -109,6 +111,10 @@ struct Search {
     landed: bool,
     /// The `rev` the matches were made for.
     matches_rev: Option<u64>,
+    /// The list of matches beside the tree: its first row, and how many
+    /// rows it showed last (what a page is).
+    list_scroll: usize,
+    list_h: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -572,6 +578,8 @@ impl TreeView {
             cur_path: None,
             landed: false,
             matches_rev: None,
+            list_scroll: 0,
+            list_h: 0,
         });
     }
 
@@ -780,12 +788,7 @@ impl TreeView {
                 None if delta > 0 => 0,
                 None => n - 1,
             } as usize;
-            s.current = Some(to);
-            let path = s.found[to].clone();
-            s.cur_path = Some(path.clone());
-            // stepping is a landing: results that come later leave it be
-            s.landed = true;
-            self.land(path);
+            self.land_found(to);
             return;
         }
         self.search_refresh_matches();
@@ -818,6 +821,19 @@ impl TreeView {
         };
         let i = s.matches[to];
         self.goto_row(&rows, i);
+    }
+
+    /// The cursor goes to whole-disk match `to`.
+    fn land_found(&mut self, to: usize) {
+        let Some(s) = self.search.as_mut().filter(|s| to < s.found.len()) else {
+            return;
+        };
+        s.current = Some(to);
+        let path = s.found[to].clone();
+        s.cur_path = Some(path.clone());
+        // stepping is a landing: results that come later leave it be
+        s.landed = true;
+        self.land(path);
     }
 
     /// 1-based position of the cursor among the matches (0 when it is on
@@ -1195,6 +1211,195 @@ impl TreeView {
                     self.cursor = parent;
                 }
             }
+        }
+    }
+}
+
+/// Inside width from which the tree shares its area with the matches.
+pub const SPLIT_MIN: usize = 60;
+
+/// Columns of the tree and of the matches (with their divider) when the
+/// area is `inner` wide; None when it is too narrow for both.
+pub fn split_widths(inner: usize) -> Option<(usize, usize)> {
+    (inner >= SPLIT_MIN).then(|| (inner - inner / 2, inner / 2))
+}
+
+/// The part of the list of matches that shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HitWindow {
+    pub total: usize,
+    /// Index of the current match in the whole list.
+    pub current: Option<usize>,
+    /// Index of the first row shown.
+    pub top: usize,
+    /// The folders of the rows shown (empty for a row that is gone).
+    pub paths: Vec<PathBuf>,
+}
+
+fn is_sep(c: char) -> bool {
+    c == '/' || (cfg!(windows) && c == '\\')
+}
+
+/// One row of the list: the name, and the folder it is in (to be drawn
+/// dimmed, after two blanks). Together at most `width` columns. The name
+/// comes first and is only cut when it alone is too long; the folder loses
+/// its left end (`…/foo/bar`), whole folders where it can. `home` is
+/// written `~`.
+pub fn hit_line(path: &Path, home: Option<&Path>, width: usize) -> (String, String) {
+    use unicode_width::UnicodeWidthStr;
+    let shown = crate::platform::shown_path(path);
+    let raw = match shown.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => shown.to_string_lossy().into_owned(),
+    };
+    let name = crate::compare_view::sanitize_upto(&raw, width);
+    let name_w = name.width();
+    if name_w > width {
+        return (
+            crate::ui::fit_width(&name, width).trim_end().to_string(),
+            String::new(),
+        );
+    }
+    let Some(parent) = shown.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return (name, String::new());
+    };
+    // the blanks between, and at least `…` and a letter of the folder
+    let Some(room) = (width - name_w).checked_sub(2).filter(|r| *r >= 2) else {
+        return (name, String::new());
+    };
+    let dir = crate::compare_view::sanitize(&crate::ui::tilde_with(parent, home));
+    if dir.width() <= room {
+        return (name, dir);
+    }
+    let cut = crate::ui::tail_width(&dir, room);
+    // not in the middle of a name, when a whole one is left to show
+    let dir = match cut.strip_prefix('…') {
+        Some(rest) if !rest.starts_with(is_sep) => match rest.find(is_sep) {
+            Some(i) => format!("…{}", &rest[i..]),
+            None => cut,
+        },
+        _ => cut,
+    };
+    (name, dir)
+}
+
+/// The title over the list: where the current match is, and how many.
+pub fn hits_title(current: Option<usize>, total: usize) -> String {
+    match current {
+        Some(c) => {
+            let at = c + 1;
+            crate::tr!("찾은 폴더 {at}/{total}", "Found folders {at}/{total}")
+        }
+        None => crate::tr!("찾은 폴더 {total}", "Found folders {total}"),
+    }
+}
+
+impl TreeView {
+    /// Is the list of matches shown beside the tree? (A search with a query.)
+    pub fn search_split(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| !s.query.is_empty())
+    }
+
+    /// The rows of the list that show in `h` lines: the matches in the
+    /// order the arrow keys go through them, scrolled to keep the current
+    /// one in view. Only those rows are made.
+    pub fn hit_window(&mut self, h: usize) -> HitWindow {
+        if self.scope == Scope::Opened {
+            self.search_refresh_matches();
+        }
+        let rows = self.rows();
+        let here = (self.scope == Scope::Opened).then(|| self.cursor_index(&rows));
+        let Some(s) = self.search.as_mut() else {
+            return HitWindow::default();
+        };
+        s.list_h = h;
+        let (total, current) = match here {
+            None => (s.found.len(), s.current),
+            Some(here) => (s.matches.len(), s.matches.iter().position(|m| *m == here)),
+        };
+        let top = match current {
+            Some(c) => crate::ui::visible_offset(c, s.list_scroll, h),
+            None => s.list_scroll,
+        }
+        .min(total.saturating_sub(h));
+        s.list_scroll = top;
+        let end = (top + h).min(total);
+        let paths: Vec<PathBuf> = (top..end)
+            .map(|i| match here {
+                None => s.found[i].clone(),
+                Some(_) => rows
+                    .get(s.matches[i])
+                    .map(|r| r.path.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        self.counts.hits.set(self.counts.hits.get() + paths.len());
+        HitWindow {
+            total,
+            current,
+            top,
+            paths,
+        }
+    }
+
+    /// Test seam: rows built for the list.
+    pub fn search_hit_rows(&self) -> usize {
+        self.counts.hits.get()
+    }
+
+    /// Go a page (the height the list was drawn with) on in the matches
+    /// (`1`) or back (`-1`). It stops at the ends, and the cursor lands once,
+    /// on the folder it arrives at.
+    pub fn search_page(&mut self, pages: isize) {
+        let page = match self.search.as_ref().map_or(0, |s| s.list_h) {
+            0 => 10,
+            h => h as isize,
+        };
+        let by = pages.saturating_mul(page);
+        if self.scope == Scope::All {
+            let Some(s) = self.search.as_ref().filter(|s| !s.found.is_empty()) else {
+                return;
+            };
+            let last = s.found.len() as isize - 1;
+            let to = match s.current {
+                Some(c) => (c as isize).saturating_add(by).clamp(0, last),
+                None if by > 0 => 0,
+                None => last,
+            };
+            self.land_found(to as usize);
+            return;
+        }
+        self.search_refresh_matches();
+        let Some(s) = self.search.as_ref().filter(|s| !s.matches.is_empty()) else {
+            return;
+        };
+        let rows = self.rows();
+        let here = self.cursor_index(&rows);
+        let last = s.matches.len() as isize - 1;
+        let to = match s.matches.iter().position(|m| *m == here) {
+            Some(p) => (p as isize).saturating_add(by).clamp(0, last),
+            None if by > 0 => 0,
+            None => last,
+        };
+        let i = s.matches[to as usize];
+        self.goto_row(&rows, i);
+    }
+
+    /// The cursor goes to the folder above, whatever is open (nothing
+    /// closes). On the root, or a favorites or recent row, it stays.
+    pub fn go_parent(&mut self) {
+        if self.on_place.is_some() {
+            return;
+        }
+        let rows = self.rows();
+        let Some(row) = rows
+            .get(self.cursor_index(&rows))
+            .filter(|r| matches!(r.kind, RowKind::Folder { .. }) && r.path != self.root)
+        else {
+            return;
+        };
+        if let Some(parent) = crate::platform::parent_exact(&row.path) {
+            self.cursor = parent;
         }
     }
 }
@@ -2169,8 +2374,9 @@ fn key_text(km: &crate::keymap::Keymap, action: crate::keymap::Action) -> Option
         .map(ToString::to_string)
 }
 
-/// The hint in the tree's bottom border, with the keys as configured.
-pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
+/// The hint in the bottom border of a tree `cols` wide, with the keys as
+/// configured. A narrow one leaves the less needed keys out.
+pub fn hint(km: &crate::keymap::Keymap, mode: HintMode, cols: u16) -> String {
     use crate::keymap::Action;
     if let HintMode::Search(scope) | HintMode::Fuzzy(scope) = mode {
         let fuzzy = matches!(mode, HintMode::Fuzzy(_));
@@ -2200,26 +2406,53 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
             "Expanding… {n} folders · Esc stop"
         );
     }
-    let mut parts = vec![crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string()];
     let pair = (
         key_text(km, Action::ExpandAll),
         key_text(km, Action::CollapseAll),
     );
-    match pair {
-        (Some(e), Some(c)) => parts.push(crate::tr!(
-            "{e} {c} 전체 펼침·접음",
-            "{e} {c} all open·close"
+    let all = match pair {
+        (Some(e), Some(c)) => Some((
+            crate::tr!("{e} {c} 전체 펼침·접음", "{e} {c} all open·close"),
+            crate::tr!("{e} {c} 모두", "{e} {c} all"),
         )),
-        (Some(e), None) => parts.push(crate::tr!("{e} 전체 펼침", "{e} open all")),
-        (None, Some(c)) => parts.push(crate::tr!("{c} 전체 접음", "{c} close all")),
-        (None, None) => {}
-    }
-    if let Some(k) = key_text(km, Action::Search) {
-        parts.push(crate::tr!("{k} 검색", "{k} search"));
-    }
-    parts.push(crate::i18n::t("Enter 이동", "Enter go").to_string());
-    parts.push(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
-    parts.join(" · ")
+        (Some(e), None) => Some((
+            crate::tr!("{e} 전체 펼침", "{e} open all"),
+            crate::tr!("{e} 펼침", "{e} open"),
+        )),
+        (None, Some(c)) => Some((
+            crate::tr!("{c} 전체 접음", "{c} close all"),
+            crate::tr!("{c} 접음", "{c} close"),
+        )),
+        (None, None) => None,
+    };
+    let (all, all_short) = all.unzip();
+    let arrows = Some(crate::i18n::t("←→ 접기·펼치기", "←→ collapse·expand").to_string());
+    let up = key_text(km, Action::Parent).map(|k| crate::tr!("{k} 위로", "{k} up"));
+    let top = key_text(km, Action::Home).map(|k| crate::tr!("{k} 최상위", "{k} top"));
+    let search = key_text(km, Action::Search).map(|k| crate::tr!("{k} 검색", "{k} search"));
+    let enter = Some(crate::i18n::t("Enter 이동", "Enter go").to_string());
+    let esc = Some(crate::i18n::t("Esc 취소", "Esc cancel").to_string());
+    // the longest of these that fits between the corners; the ways up stay
+    // longest
+    let forms = [
+        [&arrows, &up, &top, &all, &search, &enter, &esc],
+        [&arrows, &up, &top, &all_short, &search, &enter, &esc],
+        [&arrows, &up, &top, &all_short, &search, &None, &esc],
+        [&None, &up, &top, &None, &search, &enter, &esc],
+        [&None, &up, &top, &None, &None, &None, &esc],
+        [&None, &None, &top, &None, &None, &None, &esc],
+    ]
+    .map(|f| {
+        f.into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let room = usize::from(cols).saturating_sub(4);
+    let fits = |f: &&String| unicode_width::UnicodeWidthStr::width(f.as_str()) <= room;
+    let last = forms.len() - 1;
+    forms.iter().find(fits).unwrap_or(&forms[last]).clone()
 }
 
 /// The note under the search when nothing matches in the opened folders:
@@ -2311,6 +2544,8 @@ pub struct SearchLine {
     /// The caret, as a char index.
     pub caret: usize,
     pub count: String,
+    /// A walk is still looking (the list of matches says so while empty).
+    pub searching: bool,
 }
 
 /// Lines under the tree: a message, and the search line below it.
@@ -2324,6 +2559,71 @@ pub struct Footer {
 /// all but 21 columns (room for the query) when that is more.
 fn count_budget(width: usize) -> usize {
     (width / 2).max(width.saturating_sub(21))
+}
+
+/// The matches of a search beside the tree: a divider, a title, and a row
+/// each (see [`hit_line`]) for the part of the list that shows. `searching`:
+/// a walk is still looking.
+fn render_hits(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    tree: &mut TreeView,
+    theme: &crate::theme::Theme,
+    searching: bool,
+) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph};
+    let base = Style::default().fg(theme.fg).bg(theme.bg);
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(theme.border_active).bg(theme.bg))
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = inner.width as usize;
+    let win = tree.hit_window(inner.height as usize - 1);
+    let mut lines = vec![Line::styled(
+        crate::ui::fit_width(&hits_title(win.current, win.total), w),
+        base.fg(theme.title).add_modifier(Modifier::BOLD),
+    )];
+    if win.total == 0 {
+        let note = if searching {
+            crate::i18n::t("찾는 중…", "Searching…")
+        } else {
+            crate::i18n::t("없음", "None")
+        };
+        lines.push(Line::styled(note, base.fg(theme.hidden)));
+    }
+    let home = dirs::home_dir();
+    for (k, path) in win.paths.iter().enumerate() {
+        if path.as_os_str().is_empty() {
+            lines.push(Line::raw(""));
+            continue;
+        }
+        let (name, dir) = hit_line(path, home.as_deref(), w);
+        if win.current == Some(win.top + k) {
+            let text = if dir.is_empty() {
+                name
+            } else {
+                format!("{name}  {dir}")
+            };
+            lines.push(Line::styled(
+                crate::ui::fit_width(&text, w),
+                Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg),
+            ));
+        } else {
+            let mut spans = vec![Span::styled(name, base.fg(theme.dir))];
+            if !dir.is_empty() {
+                spans.push(Span::styled(format!("  {dir}"), base.fg(theme.hidden)));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 
 /// Full-screen tree with `hint` in the bottom border.
@@ -2391,6 +2691,16 @@ pub fn render(
             Paragraph::new(Line::styled(text, base.fg(theme.title))).style(base),
             line,
         );
+    }
+    // a search with a query: the matches take the right half
+    if tree.search_split()
+        && inner.height > 0
+        && let Some((left, right)) = split_widths(inner.width as usize)
+    {
+        let list = Rect::new(inner.x + left as u16, inner.y, right as u16, inner.height);
+        inner.width = left as u16;
+        let searching = footer.search.as_ref().is_some_and(|s| s.searching);
+        render_hits(frame, list, tree, theme, searching);
     }
     let rows = tree.rows();
     let h = inner.height as usize;
@@ -3297,6 +3607,68 @@ mod tests {
     }
 
     #[test]
+    fn the_hint_shows_the_keys_that_go_up_and_to_the_top_at_every_width() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for cols in [40u16, 60, 80, 100, 120, 200] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
+                    assert!(
+                        UnicodeWidthStr::width(text.as_str()) + 4 <= cols as usize,
+                        "{lang:?} {cols}: {text}"
+                    );
+                    let (up, top) = match lang {
+                        crate::i18n::Lang::Ko => ("Backspace 위로", "\\ 최상위"),
+                        _ => ("Backspace up", "\\ top"),
+                    };
+                    assert!(text.contains(up) && text.contains(top), "{cols}: {text}");
+                }
+                let wide = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, 120));
+                for k in ["←→", "* _", "/ ", "Enter", "Esc"] {
+                    assert!(wide.contains(k), "{k}: {wide}");
+                }
+            }
+        }
+        // the configured keys, and nothing for an unbound one
+        let cfg: crate::keymap::KeysConfig =
+            toml::from_str("[tree]\nhome = [\"F4\"]\nparent = []\n").unwrap();
+        let km = crate::keymap::build(&cfg).0;
+        let text = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 120));
+        assert!(text.contains("F4 top") && !text.contains(" up"), "{text}");
+    }
+
+    /// Nothing is cut off on a small screen either: the way to the top and
+    /// the way out are drawn whole.
+    #[test]
+    fn the_hint_is_drawn_whole_on_a_narrow_screen() {
+        let theme = crate::theme::builtin("mdir").unwrap();
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            for preset in ["mdir", "vim"] {
+                let km = crate::keymap::Keymap::preset(preset).unwrap();
+                for cols in [24u16, 30, 40, 50] {
+                    let text = crate::i18n::with_lang(lang, || hint(&km, HintMode::Idle, cols));
+                    assert!(
+                        text.contains('\\') && text.contains("Esc"),
+                        "{cols}: {text}"
+                    );
+                    let mut t = tree();
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, 5))
+                            .unwrap();
+                    term.draw(|f| render(f, &mut t, &theme, &text, false, &Footer::default()))
+                        .unwrap();
+                    let bottom = text_rows(term.backend().buffer())[4].clone();
+                    assert!(
+                        bottom.contains(&format!(" {text} ")),
+                        "{cols}: {bottom} / {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_hint_names_the_configured_keys_and_fits_80_columns() {
         use unicode_width::UnicodeWidthStr;
         for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
@@ -3308,7 +3680,7 @@ mod tests {
                     HintMode::Search(Scope::Opened),
                     HintMode::Search(Scope::All),
                 ] {
-                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode, 80));
                     // " {hint} " in a border of 80 columns, minus the corners
                     assert!(
                         UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
@@ -3327,18 +3699,19 @@ mod tests {
             }
         }
         let km = crate::keymap::Keymap::preset("mdir").unwrap();
-        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 80));
         assert!(idle.contains("* _") && idle.contains("/ search"), "{idle}");
         // remapped keys are the ones shown; an unbound action is left out
         let cfg: crate::keymap::KeysConfig =
             toml::from_str("[tree]\nexpand_all = [\"F4\"]\nsearch = []\n").unwrap();
         let km = crate::keymap::build(&cfg).0;
-        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle));
+        let idle = crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Idle, 80));
         assert!(idle.contains("F4 _"), "{idle}");
         assert!(!idle.contains("search"), "{idle}");
         // the walking hint counts
-        let walking =
-            crate::i18n::with_lang(crate::i18n::Lang::En, || hint(&km, HintMode::Walking(42)));
+        let walking = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            hint(&km, HintMode::Walking(42), 80)
+        });
         assert!(
             walking.contains("42") && walking.contains("Esc stop"),
             "{walking}"
@@ -3355,6 +3728,7 @@ mod tests {
                 query: "한글".into(),
                 caret: 1,
                 count: "3/12".into(),
+                searching: false,
             }),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
@@ -4540,6 +4914,7 @@ mod tests {
                             query: "abc".into(),
                             caret: 3,
                             count: c.clone(),
+                            searching: false,
                         }),
                     };
                     let mut term =
@@ -5950,15 +6325,17 @@ mod tests {
                     HintMode::Fuzzy(Scope::Opened),
                     HintMode::Fuzzy(Scope::All),
                 ] {
-                    let text = crate::i18n::with_lang(lang, || hint(&km, mode));
+                    let text = crate::i18n::with_lang(lang, || hint(&km, mode, 80));
                     assert!(text.contains("Ctrl+G"), "{lang:?} {mode:?}: {text}");
                     assert!(
                         UnicodeWidthStr::width(text.as_str()) + 2 <= 80 - 2,
                         "{lang:?} {preset} {mode:?}: {text}"
                     );
                 }
-                let on = crate::i18n::with_lang(lang, || hint(&km, HintMode::Fuzzy(Scope::All)));
-                let off = crate::i18n::with_lang(lang, || hint(&km, HintMode::Search(Scope::All)));
+                let on =
+                    crate::i18n::with_lang(lang, || hint(&km, HintMode::Fuzzy(Scope::All), 80));
+                let off =
+                    crate::i18n::with_lang(lang, || hint(&km, HintMode::Search(Scope::All), 80));
                 assert_ne!(on, off, "the hint says which way the key turns it");
             }
         }
@@ -6082,5 +6459,582 @@ mod tests {
         let r = read_subdirs(&home, true);
         t.loaded(&home, r);
         assert!(!t.is_expanded(&dot));
+    }
+}
+
+/// The list of matches beside the tree, and Backspace to the parent.
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::i18n::{Lang, with_lang};
+    use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
+
+    const SEP: char = std::path::MAIN_SEPARATOR;
+
+    fn theme() -> crate::theme::Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    /// A whole-disk search for `d` that found `n` folders `/x/dNNNN/leaf`.
+    fn found_tree(n: usize) -> TreeView {
+        let mut t = TreeView::new(Path::new("/x"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub_at("/", "x")]));
+        t.loaded(
+            Path::new("/x"),
+            Ok((0..n).map(|i| sub_at("/x", &format!("d{i:04}"))).collect()),
+        );
+        t.search_open();
+        t.search_toggle_scope();
+        t.search_edit(|s, c| {
+            s.push('d');
+            *c = 1;
+        });
+        t.search_found_push(
+            (0..n)
+                .map(|i| PathBuf::from(format!("/x/d{i:04}/leaf")))
+                .collect(),
+        );
+        t
+    }
+
+    fn footer(count: &str, searching: bool, note: Option<&str>) -> Footer {
+        Footer {
+            note: note.map(Into::into),
+            search: Some(SearchLine {
+                query: "d".into(),
+                caret: 1,
+                count: count.into(),
+                searching,
+            }),
+        }
+    }
+
+    fn draw(t: &mut TreeView, w: u16, h: u16, f: &Footer) -> ratatui::buffer::Buffer {
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|fr| render(fr, t, &theme(), "Esc", false, f))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn text(b: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..b.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < b.area.width {
+                    let sym = b[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn line(p: &str, home: Option<&str>, w: usize) -> (String, String) {
+        hit_line(Path::new(p), home.map(Path::new), w)
+    }
+
+    #[test]
+    fn the_split_needs_sixty_columns_and_gives_the_matches_half() {
+        assert_eq!(split_widths(59), None);
+        assert_eq!(split_widths(0), None);
+        assert_eq!(split_widths(60), Some((30, 30)));
+        assert_eq!(split_widths(78), Some((39, 39)));
+        assert_eq!(split_widths(117), Some((59, 58)));
+    }
+
+    #[test]
+    fn a_row_is_the_name_then_the_folder_it_is_in() {
+        assert_eq!(
+            line("/home/me/src/hdir", None, 40),
+            ("hdir".into(), "/home/me/src".into())
+        );
+        assert_eq!(
+            line("/home/me/src/hdir", Some("/home/me"), 40),
+            ("hdir".into(), format!("~{SEP}src"))
+        );
+        // nothing above it: no folder part
+        assert_eq!(line("/", None, 40).1, "");
+        assert_eq!(line("/top", None, 40), ("top".into(), "/".into()));
+    }
+
+    #[test]
+    fn a_long_folder_is_cut_on_the_left_at_a_separator_and_the_name_stays() {
+        let (n, d) = line("/home/me/aaa/bbb/ccc/hdir", None, 20);
+        assert_eq!((n.as_str(), d.as_str()), ("hdir", "…/aaa/bbb/ccc"));
+        // in cells: Hangul is two wide
+        let (n, d) = line("/홈/문서/자료실/프로젝트", None, 24);
+        assert_eq!((n.as_str(), d.as_str()), ("프로젝트", "…/문서/자료실"));
+        for w in 0..40 {
+            for p in [
+                "/홈/문서/자료실/프로젝트",
+                "/home/me/aaa/bbb/ccc/hdir",
+                "/a/b",
+            ] {
+                let (n, d) = line(p, None, w);
+                let used = UnicodeWidthStr::width(n.as_str())
+                    + if d.is_empty() {
+                        0
+                    } else {
+                        2 + UnicodeWidthStr::width(d.as_str())
+                    };
+                assert!(used <= w, "{p} in {w}: {n:?} {d:?} is {used}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_does_not_fit_is_cut_and_leaves_no_room_for_the_folder() {
+        let (n, d) = line("/a/아주긴폴더이름", None, 8);
+        assert!(n.starts_with("아주긴…"), "{n:?}");
+        assert!(UnicodeWidthStr::width(n.as_str()) <= 8);
+        assert_eq!(d, "");
+    }
+
+    #[test]
+    fn names_with_control_characters_cannot_reach_the_screen() {
+        let (n, d) = line("/p\nq/a\nb\x1b[31m\"x\" y", None, 40);
+        assert!(
+            !n.chars().chain(d.chars()).any(char::is_control),
+            "{n:?} {d:?}"
+        );
+        assert!(n.contains("\"x\" y"), "quotes and blanks stay: {n:?}");
+        assert!(d.starts_with("/p?q"), "{d:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_roots_and_shares_look_right() {
+        assert_eq!(line(r"C:\", None, 30), (r"C:\".into(), "".into()));
+        assert_eq!(
+            line(r"C:\Users\a\proj", None, 14),
+            ("proj".into(), r"…\a".into())
+        );
+        assert_eq!(
+            line(r"\\srv\share\a\b", None, 40),
+            ("b".into(), r"\\srv\share\a".into())
+        );
+        assert_eq!(line(r"\\?\C:\a\b", None, 40), ("b".into(), r"C:\a".into()));
+        assert_eq!(line(r"D:\x", None, 40), ("x".into(), r"D:\".into()));
+    }
+
+    #[test]
+    fn the_title_says_where_the_current_match_is() {
+        with_lang(Lang::En, || {
+            assert_eq!(hits_title(Some(2), 1000), "Found folders 3/1000");
+            assert_eq!(hits_title(None, 12), "Found folders 12");
+            assert_eq!(hits_title(None, 0), "Found folders 0");
+        });
+        with_lang(Lang::Ko, || {
+            assert_eq!(hits_title(Some(0), 3), "찾은 폴더 1/3");
+        });
+    }
+
+    #[test]
+    fn the_window_follows_the_current_match_to_both_ends_and_wraps() {
+        let mut t = found_tree(1000);
+        let w = t.hit_window(10);
+        assert_eq!(
+            (w.total, w.current, w.top, w.paths.len()),
+            (1000, Some(0), 0, 10)
+        );
+        assert_eq!(w.paths[0], Path::new("/x/d0000/leaf"));
+        t.search_step(-1); // wraps to the last
+        let w = t.hit_window(10);
+        assert_eq!((w.current, w.top), (Some(999), 990));
+        assert_eq!(w.paths.last().unwrap(), Path::new("/x/d0999/leaf"));
+        t.search_step(1); // and back to the first
+        let w = t.hit_window(10);
+        assert_eq!((w.current, w.top), (Some(0), 0));
+        // a step inside the window does not scroll it; one past the end does
+        for _ in 0..10 {
+            t.search_step(1);
+        }
+        let w = t.hit_window(10);
+        assert_eq!((w.current, w.top), (Some(10), 1));
+        // fewer rows than the height: all of them, from the top
+        let mut few = found_tree(3);
+        assert_eq!(few.hit_window(10).paths.len(), 3);
+        assert_eq!(few.hit_window(0).paths.len(), 0);
+    }
+
+    #[test]
+    fn drawing_builds_only_the_visible_rows_and_does_no_search_work() {
+        let mut t = found_tree(1000);
+        let f = footer("1/1000+", false, None);
+        draw(&mut t, 100, 24, &f);
+        let (scans, folds, builds) = (t.search_scans(), t.search_folds(), t.builds.get());
+        let built = t.search_hit_rows();
+        assert!(built > 0 && built <= 22, "{built} rows for a 22-line list");
+        for _ in 0..5 {
+            draw(&mut t, 100, 24, &f);
+            t.search_page(1);
+            draw(&mut t, 100, 24, &f);
+        }
+        assert_eq!(
+            (t.search_scans(), t.search_folds()),
+            (scans, folds),
+            "no search work per frame or page"
+        );
+        assert!(
+            t.builds.get() <= builds + 10,
+            "rows are not rebuilt per frame"
+        );
+        assert!(t.search_hit_rows() <= built + 10 * 22);
+    }
+
+    #[test]
+    fn a_page_is_the_height_of_the_list_stops_at_the_ends_and_lands_once() {
+        let mut t = found_tree(1000);
+        t.take_reads();
+        draw(&mut t, 100, 24, &footer("", false, None));
+        let h = t.hit_window(100).total; // (only to see the total)
+        assert_eq!(h, 1000);
+        let page = t.search_status().0;
+        assert_eq!(page, 1);
+        let before = t.search_status().0;
+        t.search_page(1);
+        let after = t.search_status().0;
+        assert!(after > before + 1, "a page is more than a row: {after}");
+        let rows = after - before;
+        assert!(
+            t.take_reads().len() <= 3,
+            "one landing, not a step per match passed"
+        );
+        t.search_page(-1);
+        assert_eq!(t.search_status().0, before);
+        t.search_page(-1);
+        assert_eq!(t.search_status().0, 1, "no wrapping at the start");
+        for _ in 0..1000 / rows + 2 {
+            t.search_page(1);
+        }
+        assert_eq!(t.search_status().0, 1000, "no wrapping at the end");
+        assert_eq!(t.cursor(), Path::new("/x/d0999/leaf"));
+    }
+
+    #[test]
+    fn results_that_arrive_while_the_list_is_open_do_not_move_it() {
+        let mut t = found_tree(5);
+        t.search_step(1);
+        t.search_step(1);
+        let w = t.hit_window(10);
+        assert_eq!((w.total, w.current), (5, Some(2)));
+        t.search_found_push(
+            (5..1000)
+                .map(|i| PathBuf::from(format!("/x/d{i:04}/leaf")))
+                .collect(),
+        );
+        let w = t.hit_window(10);
+        assert_eq!((w.total, w.current, w.top), (1000, Some(2), 0));
+        assert_eq!(w.paths.len(), 10);
+        assert_eq!(t.cursor(), Path::new("/x/d0002/leaf"));
+    }
+
+    #[test]
+    fn a_fuzzy_search_lists_its_hits_best_first() {
+        let mut t = TreeView::new(Path::new("/x"));
+        t.wanted();
+        t.search_open();
+        t.search_toggle_scope();
+        t.search_toggle_fuzzy();
+        t.search_edit(|s, c| {
+            s.push_str("lf");
+            *c = 2;
+        });
+        t.search_found_push_scored(vec![
+            (10, PathBuf::from("/x/low")),
+            (90, PathBuf::from("/x/high")),
+        ]);
+        let w = t.hit_window(10);
+        assert_eq!(w.paths, [PathBuf::from("/x/high"), PathBuf::from("/x/low")]);
+        t.search_fuzzy_land();
+        assert_eq!(t.hit_window(10).current, Some(0));
+    }
+
+    #[test]
+    fn the_opened_folders_scope_lists_its_matches_in_row_order() {
+        let mut t = TreeView::new(Path::new("/home/me"));
+        t.wanted();
+        let sub = |n: &str| Sub {
+            name: n.into(),
+            path: Path::new("/home/me").join(n),
+            link: false,
+        };
+        t.loaded(Path::new("/"), Ok(vec![sub_at("/", "home")]));
+        t.loaded(Path::new("/home"), Ok(vec![sub_at("/home", "me")]));
+        t.loaded(
+            Path::new("/home/me"),
+            Ok(vec![sub("alpha"), sub("beta"), sub("alpine")]),
+        );
+        t.search_open();
+        assert!(!t.search_split(), "no query: no list");
+        t.search_edit(|s, c| {
+            s.push_str("alp");
+            *c = 3;
+        });
+        assert!(t.search_split());
+        let w = t.hit_window(10);
+        assert_eq!(
+            w.paths,
+            [
+                PathBuf::from("/home/me/alpha"),
+                PathBuf::from("/home/me/alpine")
+            ]
+        );
+        assert_eq!(w.current, Some(0));
+        t.search_step(1);
+        assert_eq!(t.hit_window(10).current, Some(1));
+        t.search_page(-1);
+        assert_eq!(t.hit_window(10).current, Some(0));
+        t.search_page(1);
+        assert_eq!(t.cursor(), Path::new("/home/me/alpine"));
+    }
+
+    fn sub_at(parent: &str, name: &str) -> Sub {
+        Sub {
+            name: name.into(),
+            path: Path::new(parent).join(name),
+            link: false,
+        }
+    }
+
+    #[test]
+    fn the_screen_splits_in_half_at_80_and_120_columns() {
+        for (w, h) in [(80u16, 24u16), (120, 30)] {
+            let mut t = found_tree(3);
+            let b = draw(&mut t, w, h, &footer("1/3", false, None));
+            let rows = text(&b);
+            let left = (w as usize - 2) - (w as usize - 2) / 2;
+            let div = 1 + left;
+            assert_eq!(b[(div as u16, 1)].symbol(), "│", "{w}: divider\n{rows:#?}");
+            assert_eq!(b[(div as u16, 5)].symbol(), "│");
+            let right: String = rows[1].chars().skip(div + 1).collect();
+            assert!(
+                right.starts_with("찾은 폴더 1/3") || right.starts_with("Found"),
+                "{right}"
+            );
+            assert!(
+                rows[2].contains("leaf") && rows[2].contains("/x/d0000"),
+                "{}",
+                rows[2]
+            );
+            // the tree is on the left, with the same folder
+            let l: String = rows[2].chars().take(div).collect();
+            assert!(l.contains('x'), "{l}");
+        }
+    }
+
+    #[test]
+    fn english_titles_and_rows() {
+        with_lang(Lang::En, || {
+            let mut t = found_tree(3);
+            let b = draw(&mut t, 80, 24, &footer("1/3", false, None));
+            let rows = text(&b);
+            assert!(rows[1].contains("Found folders 1/3"), "{}", rows[1]);
+        });
+    }
+
+    #[test]
+    fn narrow_screens_keep_the_plain_tree() {
+        for w in [50u16, 61] {
+            let mut t = found_tree(3);
+            let rows = text(&draw(&mut t, w, 20, &footer("1/3", false, None)));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r.contains("찾은 폴더") || r.contains("Found")),
+                "{w}: {rows:#?}"
+            );
+        }
+        let mut t = found_tree(3);
+        let rows = text(&draw(&mut t, 62, 20, &footer("1/3", false, None)));
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("찾은 폴더") || r.contains("Found"))
+        );
+    }
+
+    #[test]
+    fn both_panes_show_the_current_match() {
+        let mut t = found_tree(1000);
+        for _ in 0..500 {
+            t.search_step(1);
+        }
+        let b = draw(&mut t, 100, 24, &footer("501/1000", false, None));
+        let rows = text(&b);
+        let tree_side: Vec<String> = rows.iter().map(|r| r.chars().take(50).collect()).collect();
+        let list_side: Vec<String> = rows.iter().map(|r| r.chars().skip(51).collect()).collect();
+        assert!(
+            tree_side.iter().any(|r| r.contains("d0500")),
+            "{tree_side:#?}"
+        );
+        let y = list_side
+            .iter()
+            .position(|r| r.contains("leaf") && r.contains("/x/d0500"))
+            .unwrap_or_else(|| panic!("{list_side:#?}"));
+        // the row is highlighted
+        assert_eq!(b[(52, y as u16)].bg, theme().cursor_bg);
+        assert_ne!(b[(52, 1)].bg, theme().cursor_bg);
+        assert!(list_side[1].contains("501/1000"));
+    }
+
+    #[test]
+    fn hangul_and_long_paths_stay_inside_their_pane() {
+        let mut t = TreeView::new(Path::new("/x"));
+        t.wanted();
+        t.search_open();
+        t.search_toggle_scope();
+        t.search_edit(|s, c| {
+            s.push('프');
+            *c = 1;
+        });
+        t.search_found_push(vec![PathBuf::from(
+            "/x/아주아주긴폴더/또긴폴더이름/더더더더긴/그리고/프로젝트 문서 \"사본\"",
+        )]);
+        let b = draw(&mut t, 80, 24, &footer("1/1", false, None));
+        let rows = text(&b);
+        for r in &rows {
+            assert_eq!(UnicodeWidthStr::width(r.as_str()), 80, "{r:?}");
+        }
+        let y = rows
+            .iter()
+            .position(|r| r.contains("프로젝트 문서"))
+            .unwrap();
+        assert!(rows[y].contains('…'), "{}", rows[y]);
+        assert!(rows[y].ends_with('│'), "inside the border: {}", rows[y]);
+    }
+
+    #[test]
+    fn an_empty_list_says_none_or_that_it_is_still_looking() {
+        with_lang(Lang::En, || {
+            let mut t = found_tree(0);
+            let rows = text(&draw(&mut t, 80, 24, &footer("0", false, None)));
+            assert!(rows[2].contains("None"), "{}", rows[2]);
+            let rows = text(&draw(&mut t, 80, 24, &footer("0", true, None)));
+            assert!(rows[2].contains("Searching"), "{}", rows[2]);
+        });
+        with_lang(Lang::Ko, || {
+            let mut t = found_tree(0);
+            let rows = text(&draw(&mut t, 80, 24, &footer("0", false, None)));
+            assert!(rows[2].contains("없음"), "{}", rows[2]);
+            let rows = text(&draw(&mut t, 80, 24, &footer("0", true, None)));
+            assert!(rows[2].contains("찾는 중"), "{}", rows[2]);
+        });
+    }
+
+    #[test]
+    fn the_note_and_the_search_line_keep_the_whole_width() {
+        let mut t = found_tree(3);
+        let rows = text(&draw(
+            &mut t,
+            100,
+            24,
+            &footer("1/3", false, Some("Showing the first 1000 matches (limit)")),
+        ));
+        assert!(
+            rows[21].starts_with("│Showing the first 1000 matches (limit)"),
+            "{}",
+            rows[21]
+        );
+        assert!(rows[22].starts_with("│/d"), "{}", rows[22]);
+        assert!(rows[23].contains("Esc"));
+        assert!(!rows[21].contains('│') || rows[21].matches('│').count() == 2);
+    }
+
+    #[test]
+    fn enter_and_esc_leave_the_plain_tree() {
+        for accept in [true, false] {
+            let mut t = found_tree(3);
+            assert!(t.search_split());
+            if accept {
+                t.search_accept();
+            } else {
+                t.search_cancel();
+            }
+            assert!(!t.search_split());
+            let rows = text(&draw(&mut t, 100, 24, &Footer::default()));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r.contains("찾은 폴더") || r.contains("Found"))
+            );
+            assert!(
+                (1..22).all(|y| rows[y].chars().nth(50) != Some('│')),
+                "{rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_screens_do_not_panic() {
+        for (w, h) in [(0, 0), (1, 1), (62, 2), (62, 3), (100, 4), (70, 1)] {
+            let mut t = found_tree(30);
+            draw(&mut t, w, h, &footer("1/30", true, Some("note")));
+        }
+    }
+
+    #[test]
+    fn dump_of_the_split_screen() {
+        with_lang(Lang::Ko, || {
+            let mut t = found_tree(1000);
+            for _ in 0..3 {
+                t.search_step(1);
+            }
+            let b = draw(
+                &mut t,
+                100,
+                24,
+                &footer("4/1000+ · 찾는 중 120", true, None),
+            );
+            println!("{}", text(&b).join("\n"));
+        });
+    }
+
+    /// `/`, `/a`, `/a/b`: the cursor on `/a/b`.
+    fn nested() -> TreeView {
+        let mut t = TreeView::new(Path::new("/a/b"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub_at("/", "a")]));
+        t.loaded(Path::new("/a"), Ok(vec![sub_at("/a", "b")]));
+        t.loaded(Path::new("/a/b"), Ok(vec![sub_at("/a/b", "c")]));
+        t
+    }
+
+    #[test]
+    fn backspace_goes_to_the_parent_even_from_an_open_folder_and_closes_nothing() {
+        let mut t = nested();
+        assert!(t.is_expanded(Path::new("/a/b")));
+        t.go_parent();
+        assert_eq!(t.cursor(), Path::new("/a"));
+        assert!(t.is_expanded(Path::new("/a/b")), "nothing was collapsed");
+        assert!(t.is_expanded(Path::new("/a")));
+        t.go_parent();
+        assert_eq!(t.cursor(), Path::new("/"));
+        t.go_parent(); // the root: nowhere to go
+        assert_eq!(t.cursor(), Path::new("/"));
+        assert!(t.is_expanded(Path::new("/")));
+        // on a closed folder too
+        let mut t = nested();
+        t.move_by(1); // c
+        assert_eq!(t.cursor(), Path::new("/a/b/c"));
+        t.go_parent();
+        assert_eq!(t.cursor(), Path::new("/a/b"));
+    }
+
+    #[test]
+    fn backspace_on_a_favorites_row_does_nothing() {
+        let mut t = nested();
+        t.set_places(&[(PathBuf::from("/fav/one"), None)], &[]);
+        t.move_by(-100);
+        assert!(t.on_place.is_some());
+        let before = t.cursor().to_path_buf();
+        let rev = t.rev.get();
+        t.go_parent();
+        assert_eq!(t.cursor(), before);
+        assert!(t.on_place.is_some());
+        assert_eq!(t.rev.get(), rev);
     }
 }

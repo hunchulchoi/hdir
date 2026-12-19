@@ -107,6 +107,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Mkdir => ("새 폴더", "New folder"),
         Action::Rename => ("이름 변경", "Rename"),
         Action::Delete => ("삭제 (휴지통)", "Delete (to trash)"),
+        Action::DeletePermanent => (
+            "영구 삭제 (휴지통 안 거침)",
+            "Delete permanently (skips the trash)",
+        ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
@@ -171,6 +175,20 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Pack => (
             "선택 파일 압축 (.zip, .tar.gz)",
             "Create archive (.zip, .tar.gz)",
+        ),
+        Action::Checksum => (
+            "파일 체크섬 계산 (SHA-256, MD5)",
+            "Calculate checksum (SHA-256, MD5)",
+        ),
+        Action::CompareChecksum => (
+            "양쪽 파일 체크섬 비교 (SHA-256, MD5)",
+            "Compare checksums of both files",
+        ),
+        Action::OpenIde => ("현재 폴더를 IDE로 열기", "Open folder in IDE"),
+        Action::OpenTerminal => ("현재 폴더로 새 터미널 열기", "Open new terminal here"),
+        Action::CopyPathMenu => (
+            "경로 복사 메뉴 (절대·상대·이름·원격)",
+            "Copy path menu (absolute, relative, name, remote)",
         ),
         Action::DirToRight => ("오른쪽으로 복사로 계획", "Plan copy to the right"),
         Action::DirToLeft => ("왼쪽으로 복사로 계획", "Plan copy to the left"),
@@ -378,7 +396,14 @@ pub fn tree_search_help_lines() -> Vec<String> {
         "[{}]",
         t("트리 검색줄 (/)", "Tree search line (/)")
     )];
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
+        (
+            "PageUp / PageDown",
+            t(
+                "일치 목록을 한 쪽씩 (트리 오른쪽 목록)",
+                "matches by a page (list beside the tree)",
+            ),
+        ),
         (
             "Tab",
             t(
@@ -693,7 +718,7 @@ mod tests {
     fn help_lists_default_bindings_with_labels() {
         let h = help_lines(&Keymap::preset("mdir").unwrap());
         assert_eq!(h[0], "[패널]");
-        let copy = find(&h, "복사").unwrap();
+        let copy = h.iter().find(|l| l.trim_end().ends_with("  복사")).unwrap();
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
@@ -760,7 +785,7 @@ mod tests {
     #[test]
     fn help_reflects_remaps() {
         let h = help_lines(&km("[bind]\ncopy = [\"c\"]\nview = []\n"));
-        let copy = find(&h, "복사").unwrap();
+        let copy = h.iter().find(|l| l.trim_end().ends_with("  복사")).unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
         // the panel list only: the results page has its own F3 "보기"
         let panel = help_lines_for(
