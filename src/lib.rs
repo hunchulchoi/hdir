@@ -18,6 +18,7 @@ pub mod dircmp_fs;
 pub mod dircmp_view;
 pub mod editor;
 pub mod fs_ops;
+pub mod fuzzy;
 pub mod i18n;
 pub mod icons;
 pub mod job;
