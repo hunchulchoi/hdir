@@ -542,7 +542,9 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::CursorDown, &["Down"]),
     (A::PageUp, &["PageUp"]),
     (A::PageDown, &["PageDown"]),
-    (A::Home, &["Home"]),
+    // the top folder; `\\` first, as the hint shows it (a Korean keyboard
+    // may send the won sign for it)
+    (A::Home, &["\\", "Home", "₩"]),
     (A::End, &["End"]),
     (A::Expand, &["Right", "+"]),
     (A::Collapse, &["Left", "-"]),
@@ -1790,6 +1792,21 @@ mod tests {
             Some(Action::Parent)
         );
         assert_eq!(look(&km, Context::Tree, KeyCode::Backspace, NONE), None);
+    }
+
+    /// `\\` is the won sign on a Korean keyboard, and some send that.
+    #[test]
+    fn backslash_in_the_tree_goes_to_the_top_like_home() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            for k in [KeyCode::Char('\\'), KeyCode::Char('₩'), KeyCode::Home] {
+                assert_eq!(
+                    look(&km, Context::Tree, k, NONE),
+                    Some(Action::Home),
+                    "{name} {k:?}"
+                );
+            }
+        }
     }
 
     #[test]

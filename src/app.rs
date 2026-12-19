@@ -10886,7 +10886,7 @@ impl App {
                 (false, Some(n)) => crate::tree::HintMode::Walking(n),
                 (false, None) => crate::tree::HintMode::Idle,
             };
-            let hint = crate::tree::hint(&self.settings.keymap, mode);
+            let hint = crate::tree::hint(&self.settings.keymap, mode, frame.area().width);
             let mut footer = crate::tree::Footer {
                 note: notice.clone().or_else(|| self.tree_note.clone()),
                 search: None,
@@ -16189,12 +16189,13 @@ mod tests {
             cursor_to(&mut app, "f.txt");
             ctrl_q(&mut app);
             settle_preview(&mut app);
-            app.preview_debounce = Duration::from_millis(120);
+            // an hour: a slow machine must not wait it out before F3
+            app.preview_debounce = Duration::from_secs(3600);
             cursor_to(&mut app, "g.txt");
             app.tick(); // g.txt is wanted now, but waits out the debounce
             press(&mut app, KeyCode::F(3));
             assert!(app.viewer.is_some());
-            std::thread::sleep(Duration::from_millis(200));
+            app.preview_debounce = Duration::ZERO; // it is over now
             for _ in 0..3 {
                 app.tick();
                 std::thread::sleep(Duration::from_millis(3));
