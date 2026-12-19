@@ -49,11 +49,29 @@ pub use crate::ui::panel_rows;
 /// Reverses one op off the UI thread.
 pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 
+/// Background archive creation (`.zip` / `.tar.gz`) state.
+struct PackJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<Option<crate::archive_io::PackReport>, String>>,
+    dest: PathBuf,
+}
+
 /// What a currently open dialog will do once answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// Alt+F5: archive destination path input.
+    Pack {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    /// Confirm overwriting an existing archive file.
+    PackOverwrite {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        kind: crate::archive::Kind,
+    },
     Mkdir {
         at: PanelsAt,
     },
@@ -1095,7 +1113,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if here {
         return match action {
             Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
-            | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
+            | FindFiles | Undo | TrashView | Pack => Some(ArchiveBlock::ReadOnly),
             FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
             | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
             | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => {
@@ -1425,6 +1443,7 @@ pub struct App {
     /// cannot pile up processes and the newest copy is never overtaken.
     clip_busy: Arc<AtomicBool>,
     spawn_rx: Receiver<String>,
+    pack: Option<PackJob>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
     /// ssh ControlPath template (`cm-%C` inside a private directory).
@@ -1809,6 +1828,7 @@ impl App {
             clip_busy: Arc::new(AtomicBool::new(false)),
             spawn_tx,
             spawn_rx,
+            pack: None,
             cmd: Arc::new(SystemCmd),
             // Windows OpenSSH has no ControlMaster: an empty path means
             // one connection per command (see remote::uses_master)
@@ -5043,6 +5063,9 @@ impl App {
             job.handle.cancel();
             job.cancelling = true;
         }
+        if let Some(pk) = self.pack.as_ref() {
+            pk.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The quit question is open: nothing may take over the terminal now.
@@ -5066,6 +5089,11 @@ impl App {
     pub fn quit_jobs(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
         let end = Instant::now() + timeout;
         let clean = self.quit_job(timeout, err);
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(pk) = self.pack.take() {
+            pk.cancel.store(true, Ordering::Relaxed);
+            let _ = pk.rx.recv_timeout(left);
+        }
         let left = end.saturating_duration_since(Instant::now());
         let over = self.finish_jobs(left);
         let problems = std::mem::take(&mut self.quit_problems);
@@ -6283,6 +6311,10 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if let Some(pk) = self.pack.as_ref() {
+                    pk.cancel.store(true, Ordering::Relaxed);
+                    self.status =
+                        Some(crate::i18n::t("압축 취소 중…", "Cancelling archive…").into());
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -6405,6 +6437,7 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
+            Action::Pack => self.open_pack(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),
@@ -6724,6 +6757,163 @@ impl App {
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
         self.osc_out.take()
+    }
+
+    /// Alt+F5: prompt for destination `.zip` or `.tar.gz` and pack selected items.
+    fn open_pack(&mut self) {
+        if self.pack.is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 압축 작업이 아직 진행 중",
+                    "An archive creation is already running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let active = self.active_panel();
+        if active.location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 압축 생성을 아직 지원하지 않음",
+                    "Creating archives from a remote panel is not supported yet",
+                )
+                .into(),
+            );
+            return;
+        }
+        let names = self.selected_or_current();
+        if names.is_empty() {
+            return;
+        }
+        let sources: Vec<PathBuf> = names.iter().map(|n| active.path_of(n)).collect();
+        let active_cwd = active.cwd.clone();
+        let other = &self.panels[1 - self.active];
+        let dest_dir = if !other.location.is_remote()
+            && !other.location.is_archive()
+            && !other.location.is_list()
+        {
+            other.cwd.clone()
+        } else {
+            active_cwd.clone()
+        };
+        let suggested = dest_dir.join(crate::archive::default_archive_name(&sources, &active_cwd));
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t(
+                    "압축 생성 (.zip / .tar.gz)",
+                    "Create archive (.zip / .tar.gz)",
+                ),
+                crate::i18n::t("대상 파일:", "Destination:"),
+                &suggested.to_string_lossy(),
+            ),
+            PendingAction::Pack { sources, dest_dir },
+        ));
+    }
+
+    fn start_pack(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        kind: crate::archive::Kind,
+        overwrite: bool,
+    ) {
+        if self.pack.is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 압축 작업이 아직 진행 중",
+                    "An archive creation is already running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let dest_bg = dest.clone();
+        let started = std::thread::Builder::new()
+            .name("hdir-pack".into())
+            .spawn(move || {
+                let res = crate::archive_io::create_archive(
+                    &dest_bg,
+                    &sources,
+                    kind,
+                    overwrite,
+                    &cancel_bg,
+                    |_, _| {},
+                );
+                let _ = tx.send(res);
+            });
+        match started {
+            Ok(_) => {
+                self.pack = Some(PackJob { cancel, rx, dest });
+                self.status = Some(
+                    crate::i18n::t(
+                        "압축 생성 중… (Esc 취소)",
+                        "Creating archive… (Esc to cancel)",
+                    )
+                    .into(),
+                );
+            }
+            Err(e) => {
+                self.status = Some(crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}"));
+            }
+        }
+    }
+
+    fn tick_pack(&mut self) -> bool {
+        let Some(pk) = self.pack.as_ref() else {
+            return false;
+        };
+        let res = match pk.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.pack = None;
+                self.status = Some(
+                    crate::i18n::t(
+                        "압축 작업이 비정상 종료됨",
+                        "Archive worker stopped unexpectedly",
+                    )
+                    .into(),
+                );
+                return true;
+            }
+        };
+        let dest = self.pack.take().unwrap().dest;
+        match res {
+            Ok(Some(report)) => {
+                let name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive");
+                let size = crate::ui::human_size(report.bytes);
+                let entries = report.entries;
+                let skipped = report.skipped;
+                self.status = Some(if skipped > 0 {
+                    crate::tr!(
+                        "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
+                        "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
+                    )
+                } else {
+                    crate::tr!(
+                        "압축 완료: {name} ({size}, {entries}개)",
+                        "Created archive: {name} ({size}, {entries} items)"
+                    )
+                });
+                self.reload_panel_quiet(0);
+                self.reload_panel_quiet(1);
+            }
+            Ok(None) => {
+                self.status =
+                    Some(crate::i18n::t("압축 생성 취소됨", "Archive creation cancelled").into());
+            }
+            Err(e) => {
+                self.status = Some(crate::tr!("압축 생성 실패: {e}", "Archive failed: {e}"));
+            }
+        }
+        true
     }
 
     /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
@@ -8612,6 +8802,7 @@ impl App {
             | self.tick_dir_jump()
             | self.tick_compare()
             | self.tick_dircmp()
+            | self.tick_pack()
             | self.props.tick()
             | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -10126,6 +10317,61 @@ impl App {
             }
             (PendingAction::TrashAfterProblem { paths }, DialogResult::Chosen(1)) => {
                 self.queue_trash(paths, true);
+            }
+            (PendingAction::Pack { sources, dest_dir }, DialogResult::Submitted(raw)) => {
+                let raw = raw.trim();
+                let p = PathBuf::from(raw);
+                let dest = if p.is_absolute() { p } else { dest_dir.join(p) };
+                let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or(raw);
+                let Some(kind) = crate::archive::pack_kind_of(name) else {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "지원하지 않는 압축 형식 (.zip 또는 .tar.gz만 가능)",
+                            "Unsupported archive format (use .zip or .tar.gz)",
+                        )
+                        .into(),
+                    );
+                    return;
+                };
+                if dest.is_dir() {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "대상 경로가 폴더임: 파일 이름을 지정하세요",
+                            "Destination is a folder: specify a file name",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                if dest.exists() {
+                    self.dialog = Some((
+                        Dialog::confirm(
+                            crate::i18n::t("덮어쓰기 확인", "Overwrite archive?"),
+                            vec![crate::tr!(
+                                "이미 존재하는 파일을 덮어쓸까요? {}",
+                                "Overwrite existing file? {}",
+                                dest.display()
+                            )],
+                        ),
+                        PendingAction::PackOverwrite {
+                            sources,
+                            dest,
+                            kind,
+                        },
+                    ));
+                } else {
+                    self.start_pack(sources, dest, kind, false);
+                }
+            }
+            (
+                PendingAction::PackOverwrite {
+                    sources,
+                    dest,
+                    kind,
+                },
+                DialogResult::Confirmed,
+            ) => {
+                self.start_pack(sources, dest, kind, true);
             }
             (
                 PendingAction::RemoteDelete {
@@ -20672,6 +20918,55 @@ mod tests {
                 osc_text(&bytes),
                 crate::clipboard::base64("/srv/한 글/it's.txt".as_bytes())
             );
+        }
+    }
+
+    mod pack_archive {
+        use super::*;
+
+        #[test]
+        fn pack_creates_zip_in_other_panel_and_refuses_remote() {
+            let (t, mut app) = fixture();
+            let out_dir = tempfile::tempdir().unwrap();
+            fs::write(t.path().join("hello.txt"), "hello pack").unwrap();
+            app.panels[0].reload();
+            app.panels[1].cwd = out_dir.path().to_path_buf();
+            app.panels[1].reload();
+            let idx = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "hello.txt")
+                .unwrap();
+            app.panels[0].cursor = idx;
+
+            app.panel_action(Action::Pack);
+            let (sources, dest) = match app.dialog.take() {
+                Some((Dialog::Input { value, .. }, PendingAction::Pack { sources, .. })) => {
+                    (sources, PathBuf::from(value))
+                }
+                other => panic!("unexpected dialog: {other:?}"),
+            };
+            assert!(dest.starts_with(out_dir.path()));
+            assert!(dest.to_string_lossy().ends_with(".zip"));
+
+            app.start_pack(sources, dest.clone(), crate::archive::Kind::Zip, false);
+            let start = std::time::Instant::now();
+            while app.pack.is_some() {
+                assert!(start.elapsed().as_secs() < 10, "pack worker timed out");
+                app.tick_pack();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(dest.exists());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("완료")));
+
+            // Remote panel refused
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panel_action(Action::Pack);
+            assert!(app.dialog.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("원격")));
         }
     }
 

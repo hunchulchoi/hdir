@@ -1131,6 +1131,414 @@ fn tar_head(
     })
 }
 
+/// Summary of a completed archive creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackReport {
+    pub bytes: u64,
+    pub entries: usize,
+    pub skipped: usize,
+}
+
+/// One item collected for packing: its real path on disk and its POSIX archive name.
+struct PackItem {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+fn collect_pack_items(
+    path: &Path,
+    rel: &str,
+    cancel: &AtomicBool,
+    out: &mut Vec<PackItem>,
+    skipped: &mut usize,
+) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if out.len() >= MAX_ENTRIES {
+        return Err(crate::tr!(
+            "항목이 너무 많아 압축할 수 없음 (최대 {MAX_ENTRIES}개)",
+            "Too many items to archive (max {MAX_ENTRIES})"
+        ));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        *skipped += 1;
+        return Ok(true);
+    }
+    if ft.is_dir() {
+        out.push(PackItem {
+            path: path.to_path_buf(),
+            name: rel.to_string(),
+            is_dir: true,
+        });
+        let mut children: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                return Err(crate::i18n::t(
+                    "UTF-8이 아닌 파일 이름은 압축할 수 없음",
+                    "Cannot archive a non-UTF-8 file name",
+                )
+                .to_string());
+            };
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if !collect_pack_items(&child, &child_rel, cancel, out, skipped)? {
+                return Ok(false);
+            }
+        }
+    } else if ft.is_file() {
+        out.push(PackItem {
+            path: path.to_path_buf(),
+            name: rel.to_string(),
+            is_dir: false,
+        });
+    } else {
+        *skipped += 1;
+    }
+    Ok(true)
+}
+
+/// Check whether `dest_parent` is the same as or inside any source directory.
+/// Uses `dev + ino` on Unix (handles APFS case-insensitivity) and refuses when
+/// canonicalize/metadata fails.
+fn dest_inside_sources(dest_parent: &Path, sources: &[PathBuf]) -> Result<bool, String> {
+    let dest_canon = fs::canonicalize(dest_parent).map_err(|e| {
+        crate::tr!(
+            "대상 폴더를 확인할 수 없음: {e}",
+            "Cannot inspect destination folder: {e}"
+        )
+    })?;
+    for src in sources {
+        let src_canon = fs::canonicalize(src).map_err(|e| {
+            crate::tr!(
+                "원본 경로를 확인할 수 없음: {e}",
+                "Cannot inspect source path: {e}"
+            )
+        })?;
+        if !src_canon.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = fs::metadata(&src_canon).map_err(|e| e.to_string())?;
+            let (sdev, sino) = (src_meta.dev(), src_meta.ino());
+            for anc in dest_canon.ancestors() {
+                if let Ok(m) = fs::metadata(anc)
+                    && m.dev() == sdev
+                    && m.ino() == sino
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if dest_canon.starts_with(&src_canon) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn meta_unix_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+fn meta_unix_mtime(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+    cancelled: bool,
+    read_bytes: u64,
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.cancelled = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    self.read_bytes += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn copy_with_cancel<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: &AtomicBool,
+    total: &mut u64,
+    on_progress: &mut impl FnMut(u64),
+) -> Result<bool, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if n == 0 {
+            return Ok(true);
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        *total += n as u64;
+        on_progress(*total);
+    }
+}
+
+/// Create a `.zip` or `.tar.gz` archive at `dest` containing `sources`.
+///
+/// Writes into a temporary file beside `dest`, sets `0o644` permissions on Unix,
+/// and atomically renames it into place on completion. Returns `Ok(None)` if
+/// `cancel` is set before finishing, leaving no partial archive behind.
+/// Symlinks, FIFOs, sockets, and devices are skipped and counted in `PackReport::skipped`.
+pub fn create_archive(
+    dest: &Path,
+    sources: &[PathBuf],
+    kind: Kind,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&str, u64),
+) -> Result<Option<PackReport>, String> {
+    if !matches!(kind, Kind::Zip | Kind::TarGz) {
+        return Err(crate::i18n::t(
+            "지원하지 않는 압축 형식 (.zip 또는 .tar.gz만 가능)",
+            "Unsupported archive format (only .zip or .tar.gz)",
+        )
+        .to_string());
+    }
+    if sources.is_empty() {
+        return Err(crate::i18n::t("압축할 항목이 없음", "No items to archive").to_string());
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            crate::i18n::t("대상 폴더를 알 수 없음", "Destination folder is missing").to_string()
+        })?;
+    if dest_inside_sources(parent, sources)? {
+        return Err(crate::i18n::t(
+            "압축할 폴더 안에는 압축 파일을 만들 수 없음",
+            "Cannot create an archive inside a folder being archived",
+        )
+        .to_string());
+    }
+
+    let mut items = Vec::new();
+    let mut skipped = 0usize;
+    for src in sources {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            return Err(crate::i18n::t(
+                "UTF-8이 아닌 파일 이름은 압축할 수 없음",
+                "Cannot archive a non-UTF-8 file name",
+            )
+            .to_string());
+        };
+        if !collect_pack_items(src, name, cancel, &mut items, &mut skipped)? {
+            return Ok(None);
+        }
+    }
+    if items.is_empty() {
+        return Err(crate::tr!(
+            "압축할 일반 파일·폴더가 없음 (건너뜀: {skipped}개)",
+            "No regular files or folders to archive (skipped: {skipped})"
+        ));
+    }
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut written = 0u64;
+    let mut entries = 0usize;
+    match kind {
+        Kind::Zip => {
+            let mut zw = zip::ZipWriter::new(tmp.as_file_mut());
+            for item in &items {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if item.is_dir {
+                    let meta = fs::symlink_metadata(&item.path).map_err(|e| e.to_string())?;
+                    if !meta.file_type().is_dir() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let dir_name = if item.name.ends_with('/') {
+                        item.name.clone()
+                    } else {
+                        format!("{}/", item.name)
+                    };
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .large_file(true)
+                        .unix_permissions(meta_unix_mode(&meta));
+                    zw.add_directory(dir_name, opts)
+                        .map_err(|e| e.to_string())?;
+                    entries += 1;
+                } else {
+                    let Some(mut f) =
+                        crate::platform::open_source(&item.path).map_err(|e| e.to_string())?
+                    else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let meta = f.metadata().map_err(|e| e.to_string())?;
+                    if !meta.is_file() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .large_file(true)
+                        .unix_permissions(meta_unix_mode(&meta));
+                    zw.start_file(&item.name, opts).map_err(|e| e.to_string())?;
+                    let mut prog = |n| on_progress(&item.name, n);
+                    if !copy_with_cancel(&mut f, &mut zw, cancel, &mut written, &mut prog)? {
+                        return Ok(None);
+                    }
+                    entries += 1;
+                }
+            }
+            zw.finish().map_err(|e| e.to_string())?;
+        }
+        Kind::TarGz => {
+            let enc =
+                flate2::write::GzEncoder::new(tmp.as_file_mut(), flate2::Compression::default());
+            let mut tb = tar::Builder::new(enc);
+            for item in &items {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if item.is_dir {
+                    let meta = fs::symlink_metadata(&item.path).map_err(|e| e.to_string())?;
+                    if !meta.file_type().is_dir() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_size(0);
+                    header.set_mode(meta_unix_mode(&meta));
+                    header.set_mtime(meta_unix_mtime(&meta));
+                    header.set_cksum();
+                    tb.append_data(&mut header, &item.name, io::empty())
+                        .map_err(|e| e.to_string())?;
+                    entries += 1;
+                } else {
+                    let Some(f) =
+                        crate::platform::open_source(&item.path).map_err(|e| e.to_string())?
+                    else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let meta = f.metadata().map_err(|e| e.to_string())?;
+                    if !meta.is_file() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let size = meta.len();
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(size);
+                    header.set_mode(meta_unix_mode(&meta));
+                    header.set_mtime(meta_unix_mtime(&meta));
+                    header.set_cksum();
+                    let mut cr = CancelReader {
+                        inner: f.take(size),
+                        cancel,
+                        cancelled: false,
+                        read_bytes: 0,
+                    };
+                    let res = tb.append_data(&mut header, &item.name, &mut cr);
+                    if cr.cancelled {
+                        return Ok(None);
+                    }
+                    res.map_err(|e| e.to_string())?;
+                    if cr.read_bytes != size {
+                        return Err(crate::tr!(
+                            "압축 중 파일 크기가 바뀜: {}",
+                            "File changed size while archiving: {}",
+                            item.name
+                        ));
+                    }
+                    written += cr.read_bytes;
+                    entries += 1;
+                    on_progress(&item.name, written);
+                }
+            }
+            let enc = tb.into_inner().map_err(|e| e.to_string())?;
+            enc.finish().map_err(|e| e.to_string())?;
+        }
+        Kind::Tar => unreachable!(),
+    }
+
+    if entries == 0 {
+        return Err(crate::tr!(
+            "압축할 일반 파일·폴더가 없음 (건너뜀: {skipped}개)",
+            "No regular files or folders to archive (skipped: {skipped})"
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+    }
+    if overwrite {
+        tmp.persist(dest).map_err(|e| e.error.to_string())?;
+    } else {
+        tmp.persist_noclobber(dest)
+            .map_err(|e| e.error.to_string())?;
+    }
+    Ok(Some(PackReport {
+        bytes: written,
+        entries,
+        skipped,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2611,5 +3019,157 @@ mod tests {
                 assert_eq!(read("sub/a.txt.").as_deref(), Some("A-dot"), "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn create_archive_round_trips_zip_and_tar_gz() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let nested = src.join("dir").join("inner");
+        let empty = src.join("empty");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let f1 = src.join("one.txt");
+        let f2 = nested.join("two.bin");
+        std::fs::write(&f1, b"hello zip").unwrap();
+        std::fs::write(&f2, b"nested payload").unwrap();
+
+        let out_dir = t.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        for (ext, kind) in [("zip", Kind::Zip), ("tar.gz", Kind::TarGz)] {
+            let dest = out_dir.join(format!("bundle.{ext}"));
+            let report = create_archive(
+                &dest,
+                &[f1.clone(), src.join("dir"), empty.clone()],
+                kind,
+                false,
+                &cancel,
+                |_, _| {},
+            )
+            .unwrap()
+            .expect("not cancelled");
+            assert_eq!(
+                report.bytes,
+                (b"hello zip".len() + b"nested payload".len()) as u64
+            );
+            assert!(report.entries >= 3);
+            assert_eq!(report.skipped, 0);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o644, "{kind:?} mode should be 0644");
+            }
+
+            // Re-open with read_index and verify entries exist
+            let idx = read_index(&dest, kind, false, MAX_ENTRIES).unwrap();
+            let top = list_entries(&idx, &[], false).unwrap();
+            let names: Vec<_> = top.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"one.txt"), "{kind:?}: {names:?}");
+            assert!(names.contains(&"dir"), "{kind:?}: {names:?}");
+            assert!(names.contains(&"empty"), "{kind:?}: {names:?}");
+
+            // overwrite = false refuses existing file
+            assert!(
+                create_archive(
+                    &dest,
+                    std::slice::from_ref(&f1),
+                    kind,
+                    false,
+                    &cancel,
+                    |_, _| {}
+                )
+                .is_err()
+            );
+            assert!(
+                create_archive(
+                    &dest,
+                    std::slice::from_ref(&f1),
+                    kind,
+                    true,
+                    &cancel,
+                    |_, _| {}
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+
+        // Non-ASCII (Korean) filename round-trip
+        let ko = src.join("한글 파일.txt");
+        std::fs::write(&ko, b"ko").unwrap();
+        for (ext, kind) in [("zip", Kind::Zip), ("tar.gz", Kind::TarGz)] {
+            let dest = out_dir.join(format!("ko.{ext}"));
+            create_archive(
+                &dest,
+                std::slice::from_ref(&ko),
+                kind,
+                false,
+                &cancel,
+                |_, _| {},
+            )
+            .unwrap()
+            .unwrap();
+            let idx = read_index(&dest, kind, false, MAX_ENTRIES).unwrap();
+            let top = list_entries(&idx, &[], false).unwrap();
+            assert!(top.iter().any(|e| e.name == "한글 파일.txt"), "{kind:?}");
+        }
+
+        // Symlink-only source fails instead of producing an empty archive
+        #[cfg(unix)]
+        {
+            let link = src.join("sym");
+            std::os::unix::fs::symlink(&f1, &link).unwrap();
+            let sdest = out_dir.join("sym-only.zip");
+            assert!(
+                create_archive(
+                    &sdest,
+                    std::slice::from_ref(&link),
+                    Kind::Zip,
+                    false,
+                    &cancel,
+                    |_, _| {}
+                )
+                .is_err()
+            );
+            assert!(!sdest.exists());
+            let r = create_archive(
+                &out_dir.join("mixed.zip"),
+                &[f1.clone(), link],
+                Kind::Zip,
+                false,
+                &cancel,
+                |_, _| {},
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(r.skipped, 1);
+            assert_eq!(r.entries, 1);
+        }
+
+        // Creating inside a source folder is refused
+        assert!(
+            create_archive(
+                &nested.join("self.zip"),
+                std::slice::from_ref(&src),
+                Kind::Zip,
+                false,
+                &cancel,
+                |_, _| {}
+            )
+            .is_err()
+        );
+
+        // Cancellation leaves no destination file behind
+        let cancelled = AtomicBool::new(true);
+        let cdest = out_dir.join("cancelled.zip");
+        assert_eq!(
+            create_archive(&cdest, &[f1], Kind::Zip, false, &cancelled, |_, _| {}),
+            Ok(None)
+        );
+        assert!(!cdest.exists());
     }
 }
