@@ -1024,6 +1024,12 @@ pub struct App {
     probe_gen: u64,
     /// Results of background spawns, shown by `tick`.
     spawn_tx: Sender<String>,
+    /// What the clipboard can use here (SSH, tmux, OS command).
+    clip_env: crate::clipboard::ClipEnv,
+    /// Runs the OS clipboard command on a worker thread.
+    clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
+    /// An OSC 52 sequence waiting for the main loop to write it between frames.
+    osc_out: Option<Vec<u8>>,
     spawn_rx: Receiver<String>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
@@ -1241,6 +1247,19 @@ impl App {
             probe: None,
             probe_next: None,
             probe_gen: 0,
+            clip_env: if cfg!(test) {
+                crate::clipboard::ClipEnv {
+                    ssh: false,
+                    tmux: false,
+                    os: None,
+                }
+            } else {
+                crate::clipboard::ClipEnv::detect()
+            },
+            clip_runner: Arc::new(crate::clipboard::RealRunner {
+                timeout: crate::clipboard::OS_TIMEOUT,
+            }),
+            osc_out: None,
             spawn_tx,
             spawn_rx,
             cmd: Arc::new(SystemCmd),
@@ -4498,6 +4517,7 @@ impl App {
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
+            Action::CopyPath => self.copy_path(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),
@@ -4769,6 +4789,88 @@ impl App {
 
     pub fn has_pending_edit(&self) -> bool {
         self.pending_edit.is_some()
+    }
+
+    /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
+    /// write between frames (a frontend without a terminal just never calls it).
+    pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
+        self.osc_out.take()
+    }
+
+    /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
+    /// cursor entry) to the clipboard. A remote panel copies the remote path.
+    fn copy_path(&mut self) {
+        use crate::clipboard::{self as clip, BadPath, Method};
+        let names = self.selected_or_current();
+        if names.is_empty() {
+            return;
+        }
+        let panel = self.active_panel();
+        let remote = panel.location.is_remote();
+        let paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| clip::full_path(&panel.cwd, n, remote))
+            .collect();
+        let text = match clip::join_paths(&paths) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = match e {
+                    BadPath::NotUtf8 => crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8"),
+                    BadPath::Control => {
+                        crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
+                    }
+                };
+                self.status = Some(crate::tr!(
+                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                    "Not copied ({why}): pasting could split lines or run commands"
+                ));
+                return;
+            }
+        };
+        let n = paths.len();
+        match clip::decide(self.settings.clipboard, &self.clip_env) {
+            Method::Unavailable => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+            }
+            Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                Ok(bytes) => {
+                    self.osc_out = Some(bytes);
+                    self.status = Some(crate::tr!(
+                        "{n}개 경로 복사 (OSC 52)",
+                        "Copied {n} path(s) (OSC 52)"
+                    ));
+                }
+                Err(clip::TooLarge) => {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                            "Too much to copy (over the OSC 52 limit)",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            Method::Os(cmd) => {
+                let data = clip::encode_stdin(cmd.encoding, &text);
+                let runner = Arc::clone(&self.clip_runner);
+                let tx = self.spawn_tx.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = runner.run(&cmd, data) {
+                        let _ = tx.send(crate::tr!(
+                            "클립보드 복사 실패: {e}",
+                            "Clipboard copy failed: {e}"
+                        ));
+                    }
+                });
+                self.status = Some(crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"));
+            }
+        }
     }
 
     /// Ctrl+Q: show / hide the preview in the other panel's place.
@@ -13916,6 +14018,266 @@ mod tests {
             app.dircmp = None;
             assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
             app.tick();
+        }
+    }
+
+    mod copy_path {
+        use super::*;
+        use crate::clipboard::{ClipEnv, ClipRunner, Encoding, OsCommand};
+
+        #[derive(Default)]
+        struct FakeRunner {
+            calls: Mutex<Vec<(String, Vec<u8>)>>,
+            fail: bool,
+        }
+        impl ClipRunner for FakeRunner {
+            fn run(&self, cmd: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((cmd.program.to_string(), stdin));
+                if self.fail {
+                    Err("boom".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn env(ssh: bool, os: bool, toml: &str) -> (TempDir, TempDir, App, Arc<FakeRunner>) {
+            let (t, mut app) = fixture();
+            let cfg = config_with(toml);
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            app.clip_env = ClipEnv {
+                ssh,
+                tmux: false,
+                os: os.then_some(OsCommand {
+                    program: "fakeclip",
+                    args: &[],
+                    encoding: Encoding::Utf8,
+                }),
+            };
+            let fake = Arc::new(FakeRunner::default());
+            app.clip_runner = fake.clone();
+            (t, cfg, app, fake)
+        }
+
+        fn alt_c(app: &mut App) {
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+        }
+
+        fn wait_calls(f: &FakeRunner) -> Vec<(String, Vec<u8>)> {
+            let start = Instant::now();
+            loop {
+                let c = f.calls.lock().unwrap().clone();
+                if !c.is_empty() || start.elapsed() > Duration::from_secs(5) {
+                    return c;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn osc_text(bytes: &[u8]) -> String {
+            let s = String::from_utf8(bytes.to_vec()).unwrap();
+            let b = s
+                .strip_prefix("\x1b]52;c;")
+                .unwrap()
+                .strip_suffix('\x07')
+                .unwrap();
+            b.to_string()
+        }
+
+        #[test]
+        fn the_cursor_entry_goes_to_the_os_command_through_a_worker() {
+            let (t, _c, mut app, fake) = env(false, true, "");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let want = format!("{}", t.path().join("f.txt").display());
+            let calls = wait_calls(&fake);
+            assert_eq!(calls, vec![("fakeclip".to_string(), want.into_bytes())]);
+            assert!(app.take_osc52().is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains('1'),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn selected_entries_are_joined_by_newlines_and_win_over_the_cursor() {
+            let (t, _c, mut app, fake) = env(false, true, "");
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Char(' '));
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Char(' '));
+            cursor_to(&mut app, "bdir");
+            app.handle_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
+            let calls = wait_calls(&fake);
+            let r = t.path();
+            let want = format!(
+                "{}\n{}",
+                r.join("adir").display(),
+                r.join("f.txt").display()
+            );
+            assert_eq!(calls[0].1, want.into_bytes());
+            assert!(
+                app.status.as_deref().unwrap().contains('2'),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn the_parent_entry_alone_copies_nothing() {
+            let (_t, _c, mut app, fake) = env(false, true, "");
+            app.active_panel_mut().cursor = 0;
+            app.status = None;
+            alt_c(&mut app);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(app.take_osc52().is_none());
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn over_ssh_the_bytes_are_queued_for_the_main_loop_not_run() {
+            let (t, _c, mut app, fake) = env(true, true, "");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            let want =
+                crate::clipboard::base64(t.path().join("f.txt").display().to_string().as_bytes());
+            assert_eq!(osc_text(&bytes), want);
+            assert!(app.take_osc52().is_none(), "taken once");
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(
+                app.status.as_deref().unwrap().contains("OSC 52"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn the_clipboard_setting_picks_the_method() {
+            let (_t, _c, mut app, fake) = env(false, true, "clipboard = \"osc52\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_some());
+            assert!(fake.calls.lock().unwrap().is_empty());
+
+            let (_t, _c, mut app, fake) = env(true, true, "clipboard = \"off\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert_eq!(wait_calls(&fake).len(), 1);
+        }
+
+        #[test]
+        fn off_without_an_os_command_says_so_and_copies_nothing() {
+            let (_t, _c, mut app, fake) = env(false, false, "clipboard = \"off\"\n");
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(fake.calls.lock().unwrap().is_empty());
+            assert!(
+                app.status.as_deref().unwrap().contains("클립보드"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_failing_command_is_reported_on_the_status_line() {
+            let (_t, _c, mut app, _f) = env(false, true, "");
+            let fake = Arc::new(FakeRunner {
+                fail: true,
+                ..Default::default()
+            });
+            app.clip_runner = fake.clone();
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            wait_calls(&fake);
+            let start = Instant::now();
+            while !app.status.as_deref().is_some_and(|s| s.contains("boom")) {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "{:?}", app.status);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn names_with_control_characters_refuse_the_whole_copy() {
+            #[cfg(unix)]
+            {
+                let (t, _c, mut app, fake) = env(false, true, "");
+                fs::write(t.path().join("a\nb"), "x").unwrap();
+                app.active_panel_mut().reload();
+                cursor_to(&mut app, "adir");
+                press(&mut app, KeyCode::Char(' '));
+                cursor_to(&mut app, "a\nb");
+                press(&mut app, KeyCode::Char(' '));
+                alt_c(&mut app);
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(fake.calls.lock().unwrap().is_empty());
+                assert!(app.take_osc52().is_none());
+                assert!(
+                    app.status.as_deref().unwrap().contains("제어"),
+                    "{:?}",
+                    app.status
+                );
+            }
+        }
+
+        #[test]
+        fn too_much_text_for_osc52_is_refused_not_cut() {
+            let (t, _c, mut app, _f) = env(true, false, "");
+            let long = "x".repeat(200);
+            for i in 0..300 {
+                fs::write(t.path().join(format!("{long}{i:04}")), "").unwrap();
+            }
+            app.active_panel_mut().reload();
+            for e in app.active_panel().entries.clone() {
+                if e.kind != EntryKind::Parent {
+                    app.active_panel_mut().selected.insert(e.os_name.clone());
+                }
+            }
+            app.status = None;
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("너무"),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_remote_panel_copies_the_remote_path_string() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv/한 글");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "it's.txt".into(),
+                os_name: "it's.txt".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+            alt_c(&mut app);
+            let bytes = app.take_osc52().expect("queued");
+            assert_eq!(
+                osc_text(&bytes),
+                crate::clipboard::base64("/srv/한 글/it's.txt".as_bytes())
+            );
         }
     }
 
