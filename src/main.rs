@@ -51,10 +51,22 @@ fn main() -> ExitCode {
     // keys already on their way must not answer a question that opens by itself
     app.ask_guard = Duration::from_millis(400);
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
+    // the real zoxide (found on PATH when asked); tests keep the disabled one
+    app.zoxide = std::sync::Arc::new(hdir::zoxide::System);
     let result = run_app(&mut app);
     if result.is_err() {
         // an error ends the run too: stop the jobs before waiting for them
         app.abort_jobs();
+    }
+    app.finish_visits();
+    if !app.flush_visits(Duration::from_secs(2)) {
+        eprintln!(
+            "hdir: {}",
+            hdir::tr!(
+                "폴더 기록이 저장되지 않았을 수 있음",
+                "folder history may not have been saved"
+            )
+        );
     }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(

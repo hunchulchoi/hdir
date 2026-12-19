@@ -16,7 +16,10 @@ pub mod diff;
 pub mod dircmp;
 pub mod dircmp_fs;
 pub mod dircmp_view;
+pub mod dirjump;
+pub mod dirjump_view;
 pub mod editor;
+pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod i18n;
@@ -60,6 +63,7 @@ pub mod undo;
 pub mod untar;
 pub mod vfs;
 pub mod viewer;
+pub mod zoxide;
 
 pub const APP_NAME: &str = "hdir";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

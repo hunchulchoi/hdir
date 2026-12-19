@@ -70,6 +70,9 @@ pub enum Action {
     FindFiles,
     /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
     FileJump,
+    /// Jump the panel to a favorite or often-visited folder, found by a
+    /// fuzzy name (Alt+Z; hdir's own history and, if installed, zoxide).
+    DirJump,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -391,6 +394,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
     // jumps with Alt+P.
     (A::FileJump, &["Ctrl+P", "Alt+P"]),
+    (A::DirJump, &["Alt+Z", "Ctrl+N"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -1245,6 +1249,31 @@ mod tests {
             Some(Action::FileJump)
         );
         assert_eq!(p(&km, CTRL), None);
+    }
+
+    #[test]
+    fn dir_jump_is_on_alt_z_and_ctrl_n_in_every_preset_and_can_move() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let k = |c, m| look(&km, Context::Panel, KeyCode::Char(c), m);
+            assert_eq!(k('z', ALT), Some(Action::DirJump), "{name}");
+            assert_eq!(k('n', CTRL), Some(Action::DirJump), "{name}");
+            assert_eq!(k('z', NONE), None, "a bare z is not bound: {name}");
+            // none of the keys it took was bound to something else
+            assert!(k('p', CTRL).is_some(), "{name}: Ctrl+P untouched");
+            assert_eq!(k('z', CTRL), Some(Action::Undo), "{name}: Ctrl+Z is undo");
+        }
+        assert_eq!(Action::from_name("dir_jump"), Some(Action::DirJump));
+        let (km, warns) = build(&cfg("[keys.bind]\ndir_jump = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::DirJump)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Char('z'), ALT), None);
+        // and every key it uses is free in the default tables
+        let (_, warns) = build(&cfg("[keys]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
     }
 
     #[test]

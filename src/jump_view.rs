@@ -472,12 +472,24 @@ fn clean(s: &str) -> String {
 /// waits for an answer) and the keys. Enter and Esc always stay: the other
 /// keys are dropped first, then the message is cut; the note stays whole.
 pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
     let full = crate::i18n::t(
         "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
         "Enter go · F3 view · Tab .gitignore · Esc close",
     );
     let short = crate::i18n::t("Enter 이동 · Esc 닫기", "Enter go · Esc close");
+    fit_hint(full, short, msg, note, width)
+}
+
+/// [`hint_line`] for any popup: the `full` keys, or the `short` ones when
+/// they do not fit (the short text must hold Enter and Esc).
+pub(crate) fn fit_hint(
+    full: &str,
+    short: &str,
+    msg: Option<&str>,
+    note: Option<&str>,
+    width: usize,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
     let msg = msg.map(clean).filter(|m| !m.is_empty());
     let note = note.map(clean).filter(|m| !m.is_empty());
     // the title is drawn between the borders with a space on each side
@@ -502,6 +514,53 @@ pub fn hint_line(msg: Option<&str>, note: Option<&str>, width: usize) -> String 
     parts.extend(note);
     parts.push(short.to_string());
     parts.join(" · ")
+}
+
+/// The `> text` line of a popup in `row`: the text scrolls to keep the caret
+/// in view, and the terminal cursor goes to the caret.
+pub(crate) fn draw_query_line(
+    frame: &mut ratatui::Frame,
+    row: ratatui::layout::Rect,
+    query: &str,
+    caret: usize,
+    base: ratatui::style::Style,
+) {
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Paragraph;
+    use unicode_width::UnicodeWidthStr;
+
+    let w = row.width as usize;
+    let prompt = "> ";
+    let shown = clean(query);
+    frame.render_widget(
+        Paragraph::new(prompt).style(base),
+        Rect {
+            width: (prompt.width() as u16).min(row.width),
+            ..row
+        },
+    );
+    // the text scrolls to keep the caret in view
+    let room = w.saturating_sub(prompt.width());
+    if room > 0 {
+        let line = crate::dialog::input_line(&shown, caret, room, base);
+        frame.render_widget(
+            Paragraph::new(line).style(base),
+            Rect {
+                x: row.x + prompt.width() as u16,
+                width: room as u16,
+                ..row
+            },
+        );
+        let start = crate::dialog::input_window_start(&shown, caret, room);
+        let before: usize = shown
+            .chars()
+            .skip(start)
+            .take(caret.saturating_sub(start))
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum();
+        let x = (prompt.width() + before).min(w.saturating_sub(1)) as u16;
+        frame.set_cursor_position((row.x + x, row.y));
+    }
 }
 
 pub fn render(
@@ -543,37 +602,7 @@ pub fn render(
     let w = inner.width as usize;
     // the query line, the status line, then the list (and the preview)
     let query_row = Rect { height: 1, ..inner };
-    let prompt = "> ";
-    let shown = clean(&view.query);
-    frame.render_widget(
-        Paragraph::new(prompt).style(base),
-        Rect {
-            width: (prompt.width() as u16).min(inner.width),
-            ..query_row
-        },
-    );
-    // the text scrolls to keep the caret in view
-    let room = w.saturating_sub(prompt.width());
-    if room > 0 {
-        let line = crate::dialog::input_line(&shown, view.caret, room, base);
-        frame.render_widget(
-            Paragraph::new(line).style(base),
-            Rect {
-                x: inner.x + prompt.width() as u16,
-                width: room as u16,
-                ..query_row
-            },
-        );
-        let start = crate::dialog::input_window_start(&shown, view.caret, room);
-        let before: usize = shown
-            .chars()
-            .skip(start)
-            .take(view.caret.saturating_sub(start))
-            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-            .sum();
-        let x = (prompt.width() + before).min(w.saturating_sub(1)) as u16;
-        frame.set_cursor_position((inner.x + x, inner.y));
-    }
+    draw_query_line(frame, query_row, &view.query, view.caret, base);
     if inner.height < 2 {
         return;
     }
