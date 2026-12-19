@@ -119,12 +119,13 @@ fn fit_tail(s: &str, width: usize) -> String {
     format!("{t}{}", " ".repeat(width.saturating_sub(t.width())))
 }
 
-/// [`fit_tilde`] of `lead` + `s`; no copy when there is no lead.
-fn fit_lead(lead: &str, s: &str, width: usize) -> String {
-    if lead.is_empty() {
-        fit_tilde(s, width)
-    } else {
-        fit_tilde(&format!("{lead}{s}"), width)
+/// [`fit_tilde`] of optional `*` + `lead` + `s`; no copy when there is neither.
+fn fit_marked_lead(selected: bool, lead: &str, s: &str, width: usize) -> String {
+    match (selected, lead.is_empty()) {
+        (false, true) => fit_tilde(s, width),
+        (false, false) => fit_tilde(&format!("{lead}{s}"), width),
+        (true, true) => fit_tilde(&format!("*{s}"), width),
+        (true, false) => fit_tilde(&format!("*{lead}{s}"), width),
     }
 }
 
@@ -182,6 +183,16 @@ pub fn row_icons(
     icons: bool,
     local: impl Fn(SystemTime) -> Option<LocalTime>,
 ) -> String {
+    row_icons_marked(e, false, width, icons, local).0
+}
+
+fn row_icons_marked(
+    e: &Entry,
+    selected: bool,
+    width: usize,
+    icons: bool,
+    local: impl Fn(SystemTime) -> Option<LocalTime>,
+) -> (String, Option<usize>) {
     let c = cols(width);
     let lead = if icons {
         crate::icons::icon_for(&e.kind, &e.name, e.mode)
@@ -194,15 +205,16 @@ pub fn row_icons(
             let (stem, ext) = split_name(e);
             if ext.is_empty() {
                 // a folder or a name without extension may use both columns
-                out.push_str(&fit_lead(lead, stem, c.name + 1 + ext_w));
+                out.push_str(&fit_marked_lead(selected, lead, stem, c.name + 1 + ext_w));
             } else {
-                out.push_str(&fit_lead(lead, stem, c.name));
+                out.push_str(&fit_marked_lead(selected, lead, stem, c.name));
                 out.push(' ');
                 out.push_str(&fit_tilde(ext, ext_w));
             }
         }
-        None => out.push_str(&fit_lead(lead, &e.name, c.name)),
+        None => out.push_str(&fit_marked_lead(selected, lead, &e.name, c.name)),
     }
+    let mark = (selected && out.starts_with('*')).then_some(0);
     if c.size {
         out.push_str(&format!(" {:>SIZE_W$}", size_text(e)));
     }
@@ -218,7 +230,7 @@ pub fn row_icons(
         let t = when.map(|l| l.short_time()).unwrap_or_default();
         out.push_str(&format!(" {t:>TIME_W$}"));
     }
-    out
+    (out, mark)
 }
 
 /// A column of the Classic list.
@@ -416,16 +428,19 @@ pub fn perm_text(e: &Entry) -> String {
     }
 }
 
-/// [`row_icons`] for any column set.
-pub fn row_cols(
+/// [`row_icons`] for any column set, plus an optional `*` mark at the start of
+/// the name column when `selected` is true. Returns the formatted row and the
+/// byte offset of the `*` mark if it fit in the name column.
+pub fn row_cols_marked(
     e: &Entry,
+    selected: bool,
     width: usize,
     icons: bool,
     cols: &Columns,
     local: impl Fn(SystemTime) -> Option<LocalTime>,
-) -> String {
+) -> (String, Option<usize>) {
     if cols.is_default() {
-        return row_icons(e, width, icons, local);
+        return row_icons_marked(e, selected, width, icons, local);
     }
     let lay = layout(cols, width);
     let lead = if icons {
@@ -442,6 +457,7 @@ pub fn row_cols(
     let time = || when.map(|l| l.short_time()).unwrap_or_default();
     let (stem, ext) = split_name(e);
     let mut out = String::new();
+    let mut mark = None;
     let mut i = 0;
     while i < lay.len() {
         let (col, w) = lay[i];
@@ -450,15 +466,27 @@ pub fn row_cols(
         }
         i += 1;
         match col {
-            Column::Name if !has_ext => out.push_str(&fit_lead(lead, &e.name, w)),
-            Column::Name => match lay.get(i) {
-                // a name without extension may use both columns
-                Some(&(Column::Ext, ew)) if ext.is_empty() => {
-                    out.push_str(&fit_lead(lead, stem, w + 1 + ew));
-                    i += 1;
+            Column::Name if !has_ext => {
+                let start = out.len();
+                out.push_str(&fit_marked_lead(selected, lead, &e.name, w));
+                if selected && out.as_bytes().get(start) == Some(&b'*') {
+                    mark = Some(start);
                 }
-                _ => out.push_str(&fit_lead(lead, stem, w)),
-            },
+            }
+            Column::Name => {
+                let start = out.len();
+                match lay.get(i) {
+                    // a name without extension may use both columns
+                    Some(&(Column::Ext, ew)) if ext.is_empty() => {
+                        out.push_str(&fit_marked_lead(selected, lead, stem, w + 1 + ew));
+                        i += 1;
+                    }
+                    _ => out.push_str(&fit_marked_lead(selected, lead, stem, w)),
+                }
+                if selected && out.as_bytes().get(start) == Some(&b'*') {
+                    mark = Some(start);
+                }
+            }
             Column::Ext => out.push_str(&fit_tilde(ext, w)),
             Column::Size => out.push_str(&format!("{:>w$}", size_text(e))),
             Column::Date => out.push_str(&format!("{:>w$}", date())),
@@ -476,7 +504,18 @@ pub fn row_cols(
             Column::Link => out.push_str(&fit_tail(e.extra.link.as_deref().unwrap_or(""), w)),
         }
     }
-    out
+    (out, mark)
+}
+
+/// [`row_icons`] for any column set.
+pub fn row_cols(
+    e: &Entry,
+    width: usize,
+    icons: bool,
+    cols: &Columns,
+    local: impl Fn(SystemTime) -> Option<LocalTime>,
+) -> String {
+    row_cols_marked(e, false, width, icons, cols, local).0
 }
 
 #[cfg(test)]
@@ -951,5 +990,43 @@ mod tests {
         assert_eq!(perm_text(&e), "---------");
         e.extra.no_mode = true;
         assert_eq!(perm_text(&e), "");
+    }
+
+    #[test]
+    fn selected_row_prefixes_asterisk_before_name_and_keeps_columns_aligned() {
+        let e = entry("deploy.ps1", EntryKind::File, 42);
+        let def = Columns::default_set();
+        let (plain, plain_mark) = row_cols_marked(&e, false, 40, false, &def, fixed);
+        let (sel, sel_mark) = row_cols_marked(&e, true, 40, false, &def, fixed);
+        assert_eq!(plain_mark, None);
+        assert_eq!(sel_mark, Some(0));
+        assert_eq!(sel.width(), 40);
+        assert_eq!(plain.width(), 40);
+        assert!(sel.starts_with("*deploy"));
+        // ext and size columns remain at the exact same offsets
+        assert_eq!(plain.find("ps1"), sel.find("ps1"));
+        assert_eq!(plain.find("42B"), sel.find("42B"));
+
+        // With Nerd Font icons, `*` comes before the icon and ext stays at the same display column
+        let (sel_ic, sel_ic_mark) = row_cols_marked(&e, true, 40, true, &def, fixed);
+        assert_eq!(sel_ic_mark, Some(0));
+        assert_eq!(sel_ic.width(), 40);
+        assert!(sel_ic.starts_with('*'));
+        let col_of = |s: &str, needle: &str| s[..s.find(needle).unwrap()].width();
+        assert_eq!(col_of(&plain, "ps1"), col_of(&sel_ic, "ps1"));
+        assert_eq!(col_of(&plain, "42B"), col_of(&sel_ic, "42B"));
+
+        // Custom column order where perm precedes name
+        let custom = set(&["perm", "name", "size"]);
+        let (c_sel, c_mark) = row_cols_marked(&e, true, 40, false, &custom, fixed);
+        let pos = c_mark.expect("mark offset in custom layout");
+        assert_eq!(&c_sel[pos..pos + 1], "*");
+        assert!(c_sel[pos..].starts_with("*deploy.ps1"));
+        assert_eq!(c_sel.width(), 40);
+
+        // Width 1 cannot fit `*` + name (becomes `~`), so mark offset is None
+        let (tiny, tiny_mark) = row_cols_marked(&e, true, 1, false, &def, fixed);
+        assert_eq!(tiny, "~");
+        assert_eq!(tiny_mark, None);
     }
 }

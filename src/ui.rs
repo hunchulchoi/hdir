@@ -410,8 +410,43 @@ fn draw_panel(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Style for the leading `*` on selected rows: red (`theme.error`) and bold so
+/// selected entries stay distinct from file types that are already yellow (e.g.
+/// `.ps1`, `.sh`). When the cursor background itself matches `theme.error` (as
+/// in `mdir`), fall back to `theme.cursor_fg` so the mark stays readable.
+fn selected_mark_style(row_style: Style, is_cursor: bool, theme: &Theme) -> Style {
+    let fg = if is_cursor && theme.error == theme.cursor_bg {
+        theme.cursor_fg
+    } else {
+        theme.error
+    };
+    row_style.fg(fg).add_modifier(Modifier::BOLD)
+}
+
+fn styled_row_line(
+    text: String,
+    mark_pos: Option<usize>,
+    style: Style,
+    is_cursor: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let Some(pos) = mark_pos.filter(|&p| text.as_bytes().get(p) == Some(&b'*')) else {
+        return Line::from(Span::styled(text, style));
+    };
+    let mark_style = selected_mark_style(style, is_cursor, theme);
+    let mut spans = Vec::with_capacity(3);
+    if pos > 0 {
+        spans.push(Span::styled(text[..pos].to_string(), style));
+    }
+    spans.push(Span::styled("*".to_string(), mark_style));
+    if pos + 1 < text.len() {
+        spans.push(Span::styled(text[pos + 1..].to_string(), style));
+    }
+    Line::from(spans)
+}
+
 /// The visible entry rows of `panel` in `area`, plus its error on the last
-/// row. `classic`: Mdir columns (selection by color), else name + size.
+/// row. `classic`: Mdir columns, else name + size; selected rows prefix a red `*`.
 fn panel_lines(
     panel: &Panel,
     active: bool,
@@ -441,7 +476,8 @@ fn panel_lines(
             if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            if active && i == panel.cursor {
+            let is_cursor = active && i == panel.cursor;
+            if is_cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
             // a list shows each entry's folder after its name, to tell same
@@ -457,13 +493,13 @@ fn panel_lines(
             } else {
                 e
             };
-            let text = match classic {
-                Some(cols) => crate::classic::row_cols(e, w, icons, cols, |t| {
+            let (text, mark_pos) = match classic {
+                Some(cols) => crate::classic::row_cols_marked(e, sel, w, icons, cols, |t| {
                     crate::clock::local(crate::clock::unix_secs(t))
                 }),
-                None => row_text(e, sel, w, icons),
+                None => (row_text(e, sel, w, icons), sel.then_some(0)),
             };
-            Line::from(Span::styled(text, style))
+            styled_row_line(text, mark_pos, style, is_cursor, theme)
         })
         .collect();
     if let (true, Some(err)) = (err_row, &panel.error) {
@@ -584,10 +620,17 @@ fn trash_lines(
             if e.is_dir {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            if active && i == tv.cursor {
+            let is_cursor = active && i == tv.cursor;
+            if is_cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
-            Line::from(Span::styled(trash_row_text(e, sel, w, icons), style))
+            styled_row_line(
+                trash_row_text(e, sel, w, icons),
+                sel.then_some(0),
+                style,
+                is_cursor,
+                theme,
+            )
         })
         .collect();
     if let (true, Some(err)) = (err_row, &tv.error) {
@@ -1593,6 +1636,40 @@ mod tests {
         t.backend().buffer().clone()
     }
 
+    fn render_in_themed(
+        mode: Mode,
+        a: &Panel,
+        b: &Panel,
+        active: usize,
+        theme: &Theme,
+        w: u16,
+        h: u16,
+    ) -> Buffer {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let d = Columns::default_set();
+        let view = View {
+            columns: [&d, &d],
+            panels: [a, b],
+            active,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode,
+            preview: None,
+            quick: false,
+            trash: [None, None],
+            theme,
+            panel_themes: [theme, theme],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            cmdline: None,
+            now: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        t.backend().buffer().clone()
+    }
+
     fn render_cmdline(mode: Mode, text: &str, cursor: usize, w: u16) -> (Buffer, (u16, u16)) {
         render_input(mode, (text, cursor, None), w)
     }
@@ -1861,7 +1938,7 @@ mod tests {
             "..                  [ UpDir ]▲..                  [ UpDir ]▲",
             "src                [ SubDir ] docs               [ SubDir ]",
             "a              txt         5B",
-            "b              bin       1.5K",
+            "*b             bin       1.5K",
             "",
             "                             ▼                             ▼",
             &"─".repeat(60),
@@ -1871,13 +1948,16 @@ mod tests {
         .map(|l| fit_width(l, 60));
         assert_eq!(got.join("\n"), expected.join("\n"));
 
-        // cursor row, folder, selection and the scroll bar
+        // cursor row, folder, selection (red `*` + yellow name) and the scroll bar
         assert_eq!(buf[(2, 3)].bg, th().cursor_bg);
         assert_eq!(buf[(2, 3)].fg, th().cursor_fg);
         assert_eq!(buf[(2, 4)].fg, th().dir);
         assert_eq!(buf[(2, 4)].bg, th().bg);
-        assert_eq!(buf[(0, 6)].fg, th().selected);
+        assert_eq!(buf[(0, 6)].symbol(), "*");
+        assert_eq!(buf[(0, 6)].fg, th().error);
         assert!(buf[(0, 6)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(1, 6)].fg, th().selected);
+        assert!(buf[(1, 6)].modifier.contains(Modifier::BOLD));
         assert_eq!(buf[(29, 5)].bg, th().border, "scroll bar track");
         assert_eq!(buf[(29, 3)].fg, th().fkey_num_fg, "scroll bar arrow");
         // only the active panel has a cursor row
@@ -2038,6 +2118,66 @@ mod tests {
             assert_eq!(buf[(29, y)].symbol(), "│", "row {y}");
             assert_eq!(buf[(28, y)].symbol(), "B", "row {y}");
         }
+    }
+
+    #[test]
+    fn selected_ps1_shows_red_asterisk_in_classic_and_dev_modes() {
+        let theme = th();
+        let mut pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("plain.ps1", EntryKind::File, 10),
+                ("picked.ps1", EntryKind::File, 20),
+            ],
+        );
+        pa.selected.insert("picked.ps1".into());
+        let pb = fixed_panel("/tmp/b", &[]);
+
+        // Classic mode: both .ps1 files are yellow, so selected gets a red bold `*`
+        let cbuf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
+        let y_plain = row_with(&cbuf, "plain");
+        let y_picked = row_with(&cbuf, "picked");
+        assert_eq!(cbuf[(0, y_plain)].symbol(), "p");
+        assert_eq!(cbuf[(0, y_plain)].fg, theme.selected);
+        assert_eq!(cbuf[(0, y_picked)].symbol(), "*");
+        assert_eq!(cbuf[(0, y_picked)].fg, theme.error);
+        assert!(cbuf[(0, y_picked)].modifier.contains(Modifier::BOLD));
+        assert_eq!(cbuf[(1, y_picked)].symbol(), "p");
+        assert_eq!(cbuf[(1, y_picked)].fg, theme.selected);
+
+        // Dev mode: leading `*` is red bold, filename stays yellow
+        let dbuf = render_in(Mode::Dev, &pa, &pb, 0, None, 60, 12);
+        let dy = row_with(&dbuf, "picked.ps1");
+        assert_eq!(dbuf[(1, dy)].symbol(), "*");
+        assert_eq!(dbuf[(1, dy)].fg, theme.error);
+        assert!(dbuf[(1, dy)].modifier.contains(Modifier::BOLD));
+        assert_eq!(dbuf[(2, dy)].symbol(), "p");
+        assert_eq!(dbuf[(2, dy)].fg, theme.selected);
+    }
+
+    #[test]
+    fn selected_row_under_cursor_keeps_asterisk_readable() {
+        let mut pa = fixed_panel("/tmp/a", &[("picked.ps1", EntryKind::File, 20)]);
+        pa.selected.insert("picked.ps1".into());
+        pa.cursor = 1; // cursor on picked.ps1
+        let pb = fixed_panel("/tmp/b", &[]);
+
+        // In `mdir`, cursor_bg == error (#FF5555), so `*` uses cursor_fg to stay visible
+        let mdir = crate::theme::builtin("mdir").unwrap();
+        let buf = render_in_themed(Mode::Classic, &pa, &pb, 0, &mdir, 60, 12);
+        let y = row_with(&buf, "picked");
+        assert_eq!(buf[(0, y)].symbol(), "*");
+        assert_eq!(buf[(0, y)].bg, mdir.cursor_bg);
+        assert_eq!(buf[(0, y)].fg, mdir.cursor_fg);
+        assert_ne!(buf[(0, y)].fg, buf[(0, y)].bg);
+
+        // In `mdir-blue`, cursor_bg (#00AAAA) != error (#FF5555), so `*` stays red
+        let blue = crate::theme::builtin("mdir-blue").unwrap();
+        let buf_b = render_in_themed(Mode::Classic, &pa, &pb, 0, &blue, 60, 12);
+        let yb = row_with(&buf_b, "picked");
+        assert_eq!(buf_b[(0, yb)].symbol(), "*");
+        assert_eq!(buf_b[(0, yb)].bg, blue.cursor_bg);
+        assert_eq!(buf_b[(0, yb)].fg, blue.error);
     }
 
     #[test]
