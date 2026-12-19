@@ -190,7 +190,10 @@ impl Dialog {
                     KeyCode::Char(_) if *danger && combo => {}
                     KeyCode::Char('y' | 'Y') if *danger => *selected = 0,
                     KeyCode::Char('n' | 'N') if *danger => return DialogResult::Cancelled,
-                    KeyCode::Char(_) if *danger => {}
+                    // anything else typed (a letter, a space, a digit) puts the
+                    // highlight back on Cancel: pasted text must not leave it
+                    // on Delete for the Enter that ends the paste
+                    KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
                     KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
@@ -429,7 +432,8 @@ fn middle(s: &str, width: usize) -> String {
 }
 
 /// Box width and body of a red two-button question in `area`: the first
-/// message line is the warning and stays; the lines after it go from the end
+/// message line is the warning and stays (at least one line after it too,
+/// else the answer is not offered); the lines after go from the end
 /// when the terminal is short; the buttons and the hint always stay. `None`
 /// when even those do not fit (the dialog must not be confirmed then).
 fn danger_plan(
@@ -461,7 +465,8 @@ fn danger_plan(
     // body = message + blank + buttons + blank + hint, inside a border
     let fixed = 1 + button_lines.len() + 1 + 1;
     let room = (area.height as usize).checked_sub(2 + fixed)?;
-    if room < message.len().min(1) {
+    // the warning (it carries the total) and at least one name
+    if room < message.len().min(2) {
         return None;
     }
     let keep = message.len().min(room);
@@ -1182,19 +1187,36 @@ mod tests {
     }
 
     #[test]
-    fn pasted_text_cannot_delete() {
-        // a paste arrives as plain key presses: "y\n" would be y + Enter, so
-        // the first Enter after a lone `y` is the only thing that can delete,
-        // and a paste of anything without a y then Enter just cancels or idles
+    fn any_other_typed_key_puts_the_highlight_back_on_cancel() {
+        for c in ['m', ' ', '7', 'D', '.'] {
+            let mut d = delete_dialog();
+            d.handle_key(ch('y'));
+            assert_eq!(selected(&d), 0);
+            assert_eq!(d.handle_key(ch(c)), DialogResult::Pending, "{c:?}");
+            assert_eq!(selected(&d), 1, "{c:?}");
+            assert_eq!(d.handle_key(key(KeyCode::Enter)), DialogResult::Chosen(1));
+        }
+        // Left/Right still move it for a person
         let mut d = delete_dialog();
-        for c in "delete everything".chars() {
-            let r = d.handle_key(ch(c));
-            assert_ne!(r, DialogResult::Chosen(0), "{c}");
-            if r != DialogResult::Pending {
-                return; // `n` in "everything" cancelled
+        d.handle_key(key(KeyCode::Left));
+        assert_eq!(selected(&d), 0);
+    }
+
+    #[test]
+    fn pasted_text_with_no_n_in_it_cannot_delete() {
+        // a paste arrives as plain key presses, a newline as Enter
+        for text in ["my file.txt\n", "report y 2024\n", "ok\n123 \n"] {
+            let mut d = delete_dialog();
+            for c in text.chars() {
+                let k = if c == '\n' {
+                    key(KeyCode::Enter)
+                } else {
+                    ch(c)
+                };
+                let r = d.handle_key(k);
+                assert_ne!(r, DialogResult::Chosen(0), "{text:?} at {c:?}");
             }
         }
-        panic!("the paste contains an n and must have cancelled");
     }
 
     #[test]
@@ -1285,12 +1307,10 @@ mod tests {
     }
 
     fn many() -> Dialog {
-        let mut msg = vec![
-            "되돌릴 수 없습니다".to_string(),
-            "폴더 2개 포함".to_string(),
-        ];
+        let mut msg = vec!["8개를 영구 삭제합니다 · 되돌릴 수 없습니다".to_string()];
         msg.extend((0..5).map(|i| format!("name{i}.txt")));
         msg.push("외 3개".to_string());
+        msg.push("폴더 2개 포함".to_string());
         Dialog::danger_choice("영구 삭제", msg, "삭제", "취소")
     }
 
@@ -1325,7 +1345,7 @@ mod tests {
     fn the_warning_is_the_first_line_of_the_box() {
         let text = plan_text(&many(), 80, 24).unwrap();
         let rows: Vec<&str> = text.lines().filter(|l| l.contains('│')).collect();
-        assert!(rows[0].contains("되돌릴 수 없습니다"), "{rows:?}");
+        assert!(rows[0].contains("8개를 영구 삭제합니다"), "{rows:?}");
     }
 
     #[test]
@@ -1335,7 +1355,7 @@ mod tests {
         let mut last_names = usize::MAX;
         for h in (9..=14).rev() {
             let text = plan_text(&many(), 80, h).unwrap_or_else(|| panic!("h={h}"));
-            for must in ["되돌릴 수 없습니다", "[ 삭제 ]", "[ 취소 ]", "N/Esc"] {
+            for must in ["8개를 영구 삭제합니다", "[ 삭제 ]", "[ 취소 ]", "N/Esc"] {
                 assert!(text.contains(must), "h={h} lost {must}: {text}");
             }
             let names = (0..5)
@@ -1350,15 +1370,21 @@ mod tests {
                 }
             }
         }
-        // 9 rows: border, warning, blank, buttons, blank, hint, border = 7 fits
-        assert_eq!(
-            plan_text(&many(), 80, 7).map(|t| t.contains("name0.txt")),
-            Some(false)
+        // 8 rows: border, warning, one name, blank, buttons, blank, hint, border
+        let text = plan_text(&many(), 80, 8).unwrap();
+        assert!(
+            text.contains("name0.txt") && !text.contains("name1.txt"),
+            "{text}"
+        );
+        assert!(
+            text.contains("8개를 영구 삭제합니다"),
+            "the total stays: {text}"
         );
     }
 
     #[test]
     fn a_terminal_too_small_for_the_buttons_and_hint_cannot_confirm() {
+        assert!(plan_text(&many(), 80, 7).is_none(), "no room for a name");
         assert!(plan_text(&many(), 80, 6).is_none());
         assert!(plan_text(&many(), 80, 3).is_none());
         // too narrow for the buttons

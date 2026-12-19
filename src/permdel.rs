@@ -271,8 +271,9 @@ pub struct FileId(pub u64, pub u64);
 
 /// The questions put to the filesystem that a test may want to answer itself.
 pub struct Probe<'a> {
-    /// Device number of what a path itself is (`None`: unknown, no check).
-    pub dev_of: &'a dyn Fn(&Path) -> Option<u64>,
+    /// Device and inode of what a path itself is, in one lookup (`None`:
+    /// unknown, no check). The mount scan uses it on every folder.
+    pub stat: &'a dyn Fn(&Path) -> Option<FileId>,
     /// Identity of a path; the flag says whether a final link is followed.
     pub id_of: &'a dyn Fn(&Path, bool) -> io::Result<FileId>,
 }
@@ -280,7 +281,7 @@ pub struct Probe<'a> {
 impl Probe<'static> {
     pub fn real() -> Self {
         Probe {
-            dev_of: &device_of,
+            stat: &stat_of,
             id_of: &file_id,
         }
     }
@@ -389,7 +390,7 @@ fn delete_one(
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
-    let dev_of = probe.dev_of;
+    let stat = probe.stat;
     let Some(homes) = homes else {
         return failed(crate::tr!(
             "삭제 거부: 홈 폴더를 알 수 없음",
@@ -425,28 +426,43 @@ fn delete_one(
     let listed = exact(&t.path).map_err(io_failed)?;
     match ((probe.id_of)(&listed, false), (probe.id_of)(&at, false)) {
         (Ok(a), Ok(b)) if a == b => {}
-        (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => {
+        (Ok(_), Ok(_)) => {
             return failed(crate::tr!(
                 "삭제 거부: 목록의 경로와 지울 경로가 같은 항목이 아님",
                 "Refused: the listed path and the path to delete are not the same item"
             ));
         }
+        (Err(e), _) | (_, Err(e)) => {
+            return failed(crate::tr!(
+                "삭제 거부: 같은 항목인지 확인할 수 없음: {e}",
+                "Refused: cannot tell whether it is the same item: {e}"
+            ));
+        }
     }
     // the same object as home or a folder above it, under any name
+    let mut danger_ids: Vec<FileId> = Vec::new();
     if let Ok(me) = (probe.id_of)(&at, false) {
         for h in homes {
             for up in h.ancestors() {
-                if up.parent().is_none() {
-                    continue; // a root is refused by name already
-                }
-                if (probe.id_of)(up, true).is_ok_and(|id| id == me) {
-                    return failed(Refusal::AboveHome.message());
+                // a root counts too: a bind mount of `/` has its identity
+                if let Ok(id) = (probe.id_of)(up, true) {
+                    if id == me {
+                        let why = if up.parent().is_none() {
+                            Refusal::Root
+                        } else if up == h.as_path() {
+                            Refusal::Home
+                        } else {
+                            Refusal::AboveHome
+                        };
+                        return failed(why.message());
+                    }
+                    danger_ids.push(id);
                 }
             }
         }
     }
     if t.kind == Kind::Dir {
-        no_mounts(&at, dev_of, cancel)?;
+        no_mounts(&at, stat, &danger_ids, cancel)?;
     }
     remove_item(t.kind, &at).map_err(|e| {
         // a file or a link goes in one step; a folder goes piece by piece
@@ -464,13 +480,14 @@ fn delete_one(
 /// Refuse a folder that is a mount point or holds one.
 fn no_mounts(
     at: &Path,
-    dev_of: &dyn Fn(&Path) -> Option<u64>,
+    stat: &dyn Fn(&Path) -> Option<FileId>,
+    danger: &[FileId],
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
-    let Some(own) = dev_of(at) else {
+    let Some(own) = stat(at).map(|id| id.0) else {
         return Ok(());
     };
-    if let Some(up) = at.parent().and_then(dev_of)
+    if let Some(up) = at.parent().and_then(stat).map(|id| id.0)
         && up != own
     {
         return failed(crate::tr!(
@@ -478,7 +495,7 @@ fn no_mounts(
             "Refused: a mount point of another filesystem"
         ));
     }
-    match other_filesystem_in(at, own, dev_of, cancel) {
+    match other_filesystem_in(at, own, stat, danger, cancel) {
         MountScan::Clean => Ok(()),
         MountScan::Cancelled => Err(Stop::Cancelled),
         MountScan::Found(inner) => failed(crate::tr!(
@@ -499,16 +516,18 @@ fn remove_item(kind: Kind, path: &Path) -> io::Result<()> {
     })
 }
 
-/// Device number of what `path` itself is (a link is not followed).
+/// Device and inode of what `path` itself is (a link is not followed).
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+fn stat_of(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path).ok().map(|m| m.dev())
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|m| FileId(m.dev(), m.ino()))
 }
 
 /// Windows has no device number to compare; see the module docs.
 #[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
+fn stat_of(_path: &Path) -> Option<FileId> {
     None
 }
 
@@ -523,12 +542,15 @@ pub enum MountScan {
 }
 
 /// Look for a folder inside `root` that is on another filesystem than
-/// `root_dev`. Reads only; never follows links; a folder that cannot be read
-/// is skipped (the delete will fail on it by itself).
+/// `root_dev`, or that is the same folder as one of `danger` (home, what is
+/// above it, a root: a bind mount of those shares the device but not the
+/// way out). Reads only; never follows links; a folder that cannot be read
+/// is skipped (the delete will fail on it by itself). One lookup per folder.
 pub fn other_filesystem_in(
     root: &Path,
     root_dev: u64,
-    dev_of: &dyn Fn(&Path) -> Option<u64>,
+    stat: &dyn Fn(&Path) -> Option<FileId>,
+    danger: &[FileId],
     cancel: &dyn Fn() -> bool,
 ) -> MountScan {
     let mut stack = vec![root.to_path_buf()];
@@ -545,8 +567,10 @@ pub fn other_filesystem_in(
                 continue;
             }
             let path = e.path();
-            match dev_of(&path) {
-                Some(d) if d != root_dev => return MountScan::Found(path),
+            match stat(&path) {
+                Some(id) if id.0 != root_dev || danger.contains(&id) => {
+                    return MountScan::Found(path);
+                }
                 _ => stack.push(path),
             }
         }
@@ -1121,6 +1145,10 @@ mod tests {
         })
     }
 
+    fn fake_stat(path: &Path) -> Option<FileId> {
+        fake_dev(path).map(|d| FileId(d, u64::MAX))
+    }
+
     #[test]
     fn a_folder_holding_another_filesystem_is_left_whole() {
         let t = tempdir().unwrap();
@@ -1133,7 +1161,7 @@ mod tests {
             &[dir(&d)],
             Some(home.path()),
             &Probe {
-                dev_of: &fake_dev,
+                stat: &fake_stat,
                 id_of: &file_id,
             },
             &|| false,
@@ -1161,7 +1189,7 @@ mod tests {
             &[dir(&m)],
             Some(home.path()),
             &Probe {
-                dev_of: &fake_dev,
+                stat: &fake_stat,
                 id_of: &file_id,
             },
             &|| false,
@@ -1178,7 +1206,7 @@ mod tests {
         let d = t.path().join("d");
         fs::create_dir_all(d.join("x").join("mnt")).unwrap();
         assert_eq!(
-            other_filesystem_in(&d, 1, &fake_dev, &|| false),
+            other_filesystem_in(&d, 1, &fake_stat, &[], &|| false),
             MountScan::Found(d.join("x").join("mnt"))
         );
         // a link to a folder with a mount in it is not entered
@@ -1186,7 +1214,7 @@ mod tests {
         fs::create_dir(&e).unwrap();
         make_dir_link(&e.join("l"), &d);
         assert_eq!(
-            other_filesystem_in(&e, 1, &fake_dev, &|| false),
+            other_filesystem_in(&e, 1, &fake_stat, &[], &|| false),
             MountScan::Clean
         );
     }
@@ -1196,7 +1224,7 @@ mod tests {
         let t = tempdir().unwrap();
         fs::create_dir_all(t.path().join("a").join("b")).unwrap();
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &fake_dev, &|| true),
+            other_filesystem_in(t.path(), 1, &fake_stat, &[], &|| true),
             MountScan::Cancelled
         );
     }
@@ -1206,7 +1234,7 @@ mod tests {
         let t = tempdir().unwrap();
         fs::create_dir_all(t.path().join("a")).unwrap();
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &|_| None, &|| false),
+            other_filesystem_in(t.path(), 1, &|_| None, &[], &|| false),
             MountScan::Clean
         );
     }
@@ -1217,9 +1245,9 @@ mod tests {
         let t = tempdir().unwrap();
         let d = t.path().join("d");
         tree(&d);
-        let dev = device_of(&d).expect("device of a folder");
+        let dev = stat_of(&d).expect("device of a folder").0;
         assert_eq!(
-            other_filesystem_in(&d, dev, &device_of, &|| false),
+            other_filesystem_in(&d, dev, &stat_of, &[], &|| false),
             MountScan::Clean
         );
         let (r, _h) = run(&[dir(&d)]);
@@ -1465,7 +1493,7 @@ mod tests {
             &[dir(&m)],
             Some(home.path()),
             &Probe {
-                dev_of: &fake_dev,
+                stat: &fake_stat,
                 id_of: &file_id,
             },
             &|| false,
@@ -1576,7 +1604,7 @@ mod tests {
             &[file(&f)],
             Some(home.path()),
             &Probe {
-                dev_of: &device_of,
+                stat: &stat_of,
                 id_of: &ids,
             },
             &|| false,
@@ -1608,7 +1636,7 @@ mod tests {
             &[dir(&alias)],
             Some(home.path()),
             &Probe {
-                dev_of: &device_of,
+                stat: &stat_of,
                 id_of: &ids,
             },
             &|| false,
@@ -1639,7 +1667,7 @@ mod tests {
             &[dir(&other)],
             Some(&home),
             &Probe {
-                dev_of: &device_of,
+                stat: &stat_of,
                 id_of: &ids,
             },
             &|| false,
@@ -1671,7 +1699,7 @@ mod tests {
             &[dir(&above)],
             Some(&home),
             &Probe {
-                dev_of: &device_of,
+                stat: &stat_of,
                 id_of: &ids_fail,
             },
             &|| false,
@@ -1695,5 +1723,138 @@ mod tests {
         );
         assert_ne!(file_id(&a, false).unwrap(), file_id(&b, false).unwrap());
         assert!(file_id(&t.path().join("none"), false).is_err());
+    }
+
+    // ---- bind mounts of home, what is above it, and a root ----
+
+    /// A probe where every path named `bind` is the folder `same_as`.
+    fn bind_probe<'a>(
+        same_as: &'a Path,
+    ) -> (
+        impl Fn(&Path) -> Option<FileId> + 'a,
+        impl Fn(&Path, bool) -> io::Result<FileId> + 'a,
+    ) {
+        let me = same_as.to_path_buf();
+        let m2 = me.clone();
+        let is_bind = |p: &Path| p.file_name() == Some(OsStr::new("bind"));
+        (
+            move |p: &Path| {
+                if is_bind(p) {
+                    return file_id(&me, true).ok();
+                }
+                file_id(p, false).ok()
+            },
+            move |p: &Path, follow: bool| {
+                if is_bind(p) {
+                    return file_id(&m2, true);
+                }
+                file_id(p, follow)
+            },
+        )
+    }
+
+    #[test]
+    fn a_bind_mount_of_a_root_is_not_deleted() {
+        let t = tempdir().unwrap();
+        let home = t.path().join("a").join("b");
+        fs::create_dir_all(&home).unwrap();
+        let bind = t.path().join("bind");
+        fs::create_dir(&bind).unwrap();
+        fs::write(bind.join("keep.txt"), "x").unwrap();
+        // the root of home's path is the folder "bind" under another name
+        let root = home.ancestors().last().unwrap().to_path_buf();
+        let (stat, ids) = bind_probe(&root);
+        let r = delete_all_with(
+            &[dir(&bind)],
+            Some(&home),
+            &Probe {
+                stat: &stat,
+                id_of: &ids,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        assert_eq!(r.failed.len(), 1);
+        assert!(bind.join("keep.txt").exists());
+        assert!(
+            r.failed[0].1 == Refusal::Root.message(),
+            "{:?}",
+            r.failed[0].1
+        );
+    }
+
+    #[test]
+    fn a_folder_holding_a_bind_mount_of_home_or_above_it_is_refused_whole() {
+        let t = tempdir().unwrap();
+        let home = t.path().join("h");
+        fs::create_dir(&home).unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(d.join("x").join("bind")).unwrap();
+        fs::write(d.join("keep.txt"), "x").unwrap();
+        for same_as in [home.clone(), t.path().to_path_buf()] {
+            let (stat, ids) = bind_probe(&same_as);
+            let r = delete_all_with(
+                &[dir(&d)],
+                Some(&home),
+                &Probe {
+                    stat: &stat,
+                    id_of: &ids,
+                },
+                &|| false,
+                &mut |_, _| {},
+            );
+            assert!(r.deleted.is_empty(), "{same_as:?}");
+            assert_eq!(r.failed.len(), 1, "{same_as:?}");
+            assert!(d.join("keep.txt").exists() && d.join("x").join("bind").exists());
+        }
+    }
+
+    #[test]
+    fn the_scan_compares_with_the_danger_ids_using_the_one_lookup_per_folder() {
+        let t = tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a").join("bind")).unwrap();
+        fs::create_dir_all(t.path().join("b")).unwrap();
+        let calls = Cell::new(0);
+        let stat = |p: &Path| {
+            calls.set(calls.get() + 1);
+            Some(if p.file_name() == Some(OsStr::new("bind")) {
+                FileId(1, 77)
+            } else {
+                FileId(1, 5)
+            })
+        };
+        assert_eq!(
+            other_filesystem_in(t.path(), 1, &stat, &[FileId(1, 77)], &|| false),
+            MountScan::Found(t.path().join("a").join("bind"))
+        );
+        calls.set(0);
+        assert_eq!(
+            other_filesystem_in(t.path(), 1, &stat, &[FileId(1, 78)], &|| false),
+            MountScan::Clean
+        );
+        assert_eq!(calls.get(), 3, "a, a/bind and b: one lookup each");
+    }
+    #[test]
+    fn an_identity_that_cannot_be_read_is_refused_with_the_io_error() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let home = tempdir().unwrap();
+        let ids = |_: &Path, _: bool| -> io::Result<FileId> {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "no way in"))
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(home.path()),
+            &Probe {
+                stat: &stat_of,
+                id_of: &ids,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && f.exists());
+        assert!(r.failed[0].1.contains("no way in"), "{:?}", r.failed);
     }
 }

@@ -7614,27 +7614,14 @@ fn delete_summary_core(report: &OpReport) -> String {
 /// `/`, links say so), how many more, what the folders and links mean, and
 /// that it cannot be undone.
 fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
-    // the warning first (a short terminal drops lines from the end), then
-    // what is special about the selection, then the names
+    // the warning first with the total (a short terminal drops lines from
+    // the end, and the user must always see how many), then the names, then
+    // what is special about the selection
     let mut lines = vec![crate::tr!(
-        "휴지통을 거치지 않아 되돌릴 수 없습니다",
-        "Skips the trash: this cannot be undone"
+        "{}개를 영구 삭제합니다 · 휴지통을 거치지 않아 되돌릴 수 없습니다",
+        "Permanently deleting {} · skips the trash, cannot be undone",
+        targets.len()
     )];
-    let count = |k: PermKind| targets.iter().filter(|t| t.kind == k).count();
-    let dirs = count(PermKind::Dir);
-    if dirs > 0 {
-        lines.push(crate::tr!(
-            "폴더 {dirs}개 포함 (안의 파일도 모두 지워짐)",
-            "{dirs} folders included (everything inside goes too)"
-        ));
-    }
-    let links = count(PermKind::Link);
-    if links > 0 {
-        lines.push(crate::tr!(
-            "링크 {links}개 (링크만 지우고 대상은 그대로)",
-            "{links} links (only the link goes, not its target)"
-        ));
-    }
     lines.extend(targets.iter().take(5).map(|t| {
         let name = t
             .path
@@ -7649,6 +7636,21 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     }));
     if targets.len() > 5 {
         lines.push(crate::tr!("외 {}개", "and {} more", targets.len() - 5));
+    }
+    let count = |k: PermKind| targets.iter().filter(|t| t.kind == k).count();
+    let dirs = count(PermKind::Dir);
+    if dirs > 0 {
+        lines.push(crate::tr!(
+            "폴더 {dirs}개 포함 (안의 파일도 모두 지워짐)",
+            "{dirs} folders included (everything inside goes too)"
+        ));
+    }
+    let links = count(PermKind::Link);
+    if links > 0 {
+        lines.push(crate::tr!(
+            "링크 {links}개 (링크만 지우고 대상은 그대로)",
+            "{links} links (only the link goes, not its target)"
+        ));
     }
     lines
 }
@@ -21941,12 +21943,13 @@ mod tests {
             );
             shift(&mut app, KeyCode::F(8));
             let (_, message, _) = confirm_parts(&app);
-            // warning, folder note, then the names and the rest
+            // the warning with the total, the names, the rest, the folder note
+            assert!(message[0].contains("8개를 영구 삭제"), "{message:?}");
             assert_eq!(
-                &message[2..7],
+                &message[1..6],
                 ["n1.txt", "n2.txt", "n3.txt", "n4.txt", "n5.txt"]
             );
-            assert_eq!(message[7], "외 3개");
+            assert_eq!(message[6], "외 3개");
             assert!(
                 message.iter().any(|l| l.contains("폴더 1개")),
                 "the folder is out of the first five but still announced: {message:?}"
@@ -21961,10 +21964,11 @@ mod tests {
             shift(&mut app, KeyCode::F(8));
             let (_, message, _) = confirm_parts(&app);
             assert!(
-                message[2].starts_with("adir") && message[2].ends_with('/'),
+                message[1].starts_with("adir") && message[1].ends_with('/'),
                 "{message:?}"
             );
-            assert_eq!(message[3], "f.txt");
+            assert_eq!(message[2], "f.txt");
+            assert!(message[0].contains("2개를 영구 삭제"), "{message:?}");
             assert!(
                 message.iter().any(|l| l.contains("폴더 1개")),
                 "{message:?}"
