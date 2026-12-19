@@ -717,9 +717,10 @@ impl Props {
         let Some(e) = panel.current().filter(|e| e.kind != EntryKind::Parent) else {
             return false;
         };
-        let local = matches!(panel.location, Location::Local);
+        // a list of found files holds local files, each read by its own path
+        let local = matches!(panel.location, Location::Local | Location::List(_));
         let origin = match &panel.location {
-            Location::Local => Origin::Local,
+            Location::Local | Location::List(_) => Origin::Local,
             Location::Remote(_) => Origin::Remote,
             Location::Archive(_) => Origin::Archive,
         };

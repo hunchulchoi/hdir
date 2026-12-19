@@ -72,6 +72,11 @@ pub enum Action {
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
+    /// Search results: show them in the active panel as one list.
+    FeedPanel,
+    /// Panel list of found files: go to the folder of the entry under the
+    /// cursor.
+    ShowFolder,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -399,6 +404,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
     (A::FindFiles, &["Alt+F7", "Alt+G"]),
+    (A::ShowFolder, &["Alt+O"]),
     // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
     // jumps with Alt+P.
     (A::FileJump, &["Ctrl+P", "Alt+P"]),
@@ -543,6 +549,7 @@ const MDIR_SEARCH: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::View, &["F3"]),
     (A::Edit, &["F4"]),
+    (A::FeedPanel, &["Tab", "Alt+L"]),
     (A::Cancel, &["Esc"]),
 ];
 
@@ -1211,6 +1218,33 @@ mod tests {
             assert_eq!(keys.len(), 1);
             assert_eq!(keys[0].to_string(), "Alt+=");
         }
+    }
+
+    #[test]
+    fn the_results_page_sends_to_the_panel_and_a_list_shows_the_entrys_folder() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            for (code, mods) in [(KeyCode::Tab, NONE), (KeyCode::Char('l'), ALT)] {
+                assert_eq!(
+                    look(&km, Context::Search, code, mods),
+                    Some(Action::FeedPanel),
+                    "{name} {code:?}"
+                );
+            }
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('o'), ALT),
+                Some(Action::ShowFolder),
+                "{name}"
+            );
+            // Alt+L stays the column sets on the panel itself
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('l'), ALT),
+                Some(Action::CycleColumns),
+                "{name}"
+            );
+        }
+        assert_eq!(Action::from_name("feed_panel"), Some(Action::FeedPanel));
+        assert_eq!(Action::from_name("show_folder"), Some(Action::ShowFolder));
     }
 
     #[test]

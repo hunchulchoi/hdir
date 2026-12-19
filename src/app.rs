@@ -1477,6 +1477,9 @@ pub struct FilterInput {
 pub struct PanelsAt {
     active: usize,
     at: [(Option<usize>, PathBuf); 2],
+    /// The list of found files each panel shows (by identity), if any: a
+    /// list and the folder it was searched are not the same place.
+    lists: [Option<usize>; 2],
 }
 
 impl Default for App {
@@ -3236,6 +3239,10 @@ impl App {
         let Some(action) = self.settings.keymap.lookup(Context::Search, &key) else {
             return;
         };
+        if action == Action::FeedPanel {
+            self.feed_panel();
+            return;
+        }
         let page = self.page_height.max(1) as isize;
         let Some(view) = self.search.as_mut() else {
             return;
@@ -3270,6 +3277,68 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Tab on the search results: show them in the active panel as a list
+    /// of files from many folders, and close the page. The files are looked
+    /// at again on a worker (sizes, times); nothing is searched again.
+    fn feed_panel(&mut self) {
+        use crate::search_view::State;
+        let say = |app: &mut App, ko: &'static str, en: &'static str| {
+            app.status = Some(crate::i18n::t(ko, en).into());
+        };
+        let Some(view) = self.search.as_ref() else {
+            return;
+        };
+        if matches!(view.state, State::Waiting | State::Running) {
+            say(
+                self,
+                "검색이 끝난 뒤에 보낼 수 있음 (Esc로 멈춤)",
+                "Wait for the search to end (Esc stops it) before sending",
+            );
+            return;
+        }
+        if view.hits.is_empty() {
+            say(self, "보낼 결과가 없음", "No results to send");
+            return;
+        }
+        let idx = self.active;
+        let panel = &self.panels[idx];
+        // only the folder that was searched: a panel that has moved on, a
+        // server or an archive would show paths that are not its own
+        let here = matches!(panel.location, Location::Local | Location::List(_))
+            && panel.cwd == view.root
+            && self.trash_views[idx].is_none();
+        if !here {
+            say(
+                self,
+                "패널이 검색한 폴더에 있지 않아 보낼 수 없음",
+                "The panel is not in the folder that was searched",
+            );
+            return;
+        }
+        let back_focus = match &panel.location {
+            // a list fed from a list goes back to the same folder place
+            Location::List(old) => old.back_focus.clone(),
+            _ => panel.current().map(|e| e.os_name.clone()),
+        };
+        let query = match &view.text {
+            Some(t) => format!("{} \"{t}\"", view.pattern),
+            None => view.pattern.clone(),
+        };
+        let capped = !matches!(view.state, State::Done(s) if !s.capped);
+        let session = Arc::new(crate::feed::ListSession {
+            root: view.root.clone(),
+            query,
+            capped,
+            back_focus,
+        });
+        let entries = crate::feed::entries_from_hits(&view.hits);
+        self.search = None;
+        self.invalidate_probe();
+        self.status = None;
+        self.panels[idx].feed_list(session, entries);
+        self.reload_panel(idx, None);
     }
 
     /// Queue these tree folders; at most [`TREE_READERS`] are read at
@@ -5306,6 +5375,25 @@ impl App {
             });
             return;
         }
+        if let Some(block) = crate::feed::list_block(
+            action,
+            self.active_panel().is_list(),
+            self.other_panel().is_list(),
+        ) {
+            self.status = Some(match block {
+                crate::feed::ListBlock::NotAFolder => crate::i18n::t(
+                    "찾기 목록은 폴더가 아님: 여기에 만들거나 복사해 넣을 수 없음",
+                    "A found-files list is not a folder: nothing can be made or put in it",
+                )
+                .into(),
+                crate::feed::ListBlock::Unsupported => crate::i18n::t(
+                    "찾기 목록에서는 지원하지 않음",
+                    "Not supported on a found-files list",
+                )
+                .into(),
+            });
+            return;
+        }
         let remote_here = self.active_panel().location.is_remote();
         if action == Action::TrashView && remote_here {
             self.status = Some(crate::i18n::t("원격: 휴지통 없음", "Remote: no trash").into());
@@ -5317,6 +5405,9 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if self.active_panel().is_list() {
+                    // no job to stop: Esc leaves the list, as Backspace does
+                    self.panel_action(Action::Parent);
                 }
             }
             Action::JobList => self.open_job_list(),
@@ -5422,6 +5513,7 @@ impl App {
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
             Action::FileJump => self.open_file_jump(),
+            Action::ShowFolder => self.show_entry_folder(),
             Action::CommandPalette => self.open_command_palette(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
@@ -5470,8 +5562,30 @@ impl App {
             | Action::AddPair
             | Action::AddPairLabeled
             | Action::Search
-            | Action::SearchNext => {}
+            | Action::SearchNext
+            | Action::FeedPanel => {}
         }
+    }
+
+    /// Alt+O on a list of found files: go to the folder of the entry under
+    /// the cursor, the cursor on it.
+    fn show_entry_folder(&mut self) {
+        let panel = self.active_panel();
+        if !panel.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "찾기 목록에서만 쓸 수 있음",
+                    "Only for a list of found files",
+                )
+                .into(),
+            );
+            return;
+        }
+        let Some(e) = panel.current() else {
+            return;
+        };
+        let path = panel.cwd.join(&e.os_name);
+        self.go_to_found(&path);
     }
 
     /// F4: queue an edit of the current file; the main loop runs it through
@@ -5550,7 +5664,13 @@ impl App {
 
     /// Queue an edit of `path` (a file in the active panel's directory).
     fn queue_edit(&mut self, path: &std::path::Path) {
-        let Some(name) = path.file_name().map(OsString::from) else {
+        // the cursor goes back to the entry by its key: in a list that is
+        // the path below the searched folder, not the bare name
+        let Some(name) = self
+            .active_panel()
+            .key_of(path)
+            .or_else(|| path.file_name().map(OsString::from))
+        else {
             return;
         };
         let (visual, editor) = &self.editor_vars;
@@ -6658,7 +6778,37 @@ impl App {
             return;
         }
         let cwd = self.active_panel().cwd.clone();
-        let sources: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let mut sources: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let mut names = names;
+        if self.active_panel().is_list() {
+            // files of many folders land in one: only a plain local folder
+            // takes them, a folder and what is in it go once, and two files
+            // of one name would land on each other
+            if !matches!(self.other_panel().location, Location::Local) {
+                self.status = Some(
+                    crate::i18n::t(
+                        "찾기 목록은 로컬 폴더로만 복사·이동할 수 있음",
+                        "A found-files list can only be copied or moved to a local folder",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            sources = crate::feed::drop_nested(sources);
+            if let Some(name) = crate::feed::same_name_clash(&sources) {
+                let name = crate::search_view::clean(&name.to_string_lossy());
+                self.status = Some(crate::tr!(
+                    "이름이 같은 항목이 둘 이상이라 한 폴더로 보낼 수 없음: {name} (하나씩 보내세요)",
+                    "Two items are named {name} and would land on each other: send them one at a time"
+                ));
+                return;
+            }
+            // the prompt names the files, not their paths
+            names = sources
+                .iter()
+                .filter_map(|p| p.file_name().map(OsString::from))
+                .collect();
+        }
         let title = match kind {
             JobKind::Copy => crate::i18n::t("복사", "Copy"),
             JobKind::Move => crate::i18n::t("이동", "Move"),
@@ -6692,9 +6842,14 @@ impl App {
             let server = p.location.session().map(|s| Arc::as_ptr(s) as usize);
             (server, p.cwd.clone())
         };
+        let list = |p: &Panel| match &p.location {
+            Location::List(s) => Some(Arc::as_ptr(s) as usize),
+            _ => None,
+        };
         PanelsAt {
             active: self.active,
             at: [one(&self.panels[0]), one(&self.panels[1])],
+            lists: [list(&self.panels[0]), list(&self.panels[1])],
         }
     }
 
@@ -6717,12 +6872,14 @@ impl App {
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
             let dest_dir = match dst_loc {
-                Location::Local | Location::Archive(_) => resolve_dest(input, other),
+                Location::Local | Location::Archive(_) | Location::List(_) => {
+                    resolve_dest(input, other)
+                }
                 Location::Remote(_) => other.join(input),
             };
             let local_source = !src_loc.is_remote();
             let side = |l: Location| match l {
-                Location::Local | Location::Archive(_) => transfer::Side::Local,
+                Location::Local | Location::Archive(_) | Location::List(_) => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
             let to = dest_dir.to_string_lossy().into_owned();
@@ -6772,6 +6929,18 @@ impl App {
         } else {
             &panel.all
         };
+        if panel.is_list() {
+            // entries of many folders: told apart by their whole path
+            let mut by_path: HashMap<PathBuf, &crate::panel::Entry> =
+                HashMap::with_capacity(listing.len());
+            for e in listing {
+                by_path.entry(panel.cwd.join(&e.os_name)).or_insert(e);
+            }
+            return sources
+                .iter()
+                .filter_map(|p| Some((p, *by_path.get(p)?)))
+                .collect();
+        }
         let mut by_name: HashMap<&OsStr, &crate::panel::Entry> =
             HashMap::with_capacity(listing.len());
         for e in listing {
@@ -6992,12 +7161,11 @@ impl App {
         paths: &[PathBuf],
     ) -> Option<tasks::SelectionBack> {
         let p = &mut self.panels[panel];
+        let list = p.is_list();
         let names: Vec<OsString> = paths
             .iter()
-            .filter(|q| q.parent() == Some(at.1.as_path()))
-            .filter_map(|q| q.file_name())
-            .filter(|n| p.selected.remove(*n))
-            .map(OsString::from)
+            .filter_map(|q| crate::panel::selection_key(list, &at.1, q))
+            .filter(|k| p.selected.remove(k))
             .collect();
         (!names.is_empty()).then(|| tasks::SelectionBack {
             panel,
@@ -7021,10 +7189,19 @@ impl App {
         if !panel.selected.is_empty() {
             return;
         }
+        let list = panel.is_list();
         let finished: std::collections::HashSet<&OsStr> =
             done.iter().filter_map(|p| p.file_name()).collect();
+        // by the whole path: a name alone is not one file in a list
+        let finished_paths: std::collections::HashSet<&Path> =
+            done.iter().map(PathBuf::as_path).collect();
         for n in sel.names {
-            if !finished.contains(n.as_os_str()) {
+            let is_done = if list {
+                finished_paths.contains(sel.cwd.join(&n).as_path())
+            } else {
+                finished.contains(n.as_os_str())
+            };
+            if !is_done {
                 panel.selected.insert(n);
             }
         }
@@ -7071,6 +7248,23 @@ impl App {
         }
         let cut = ui::fit_width(msg, room);
         Some(format!("{} · {notice}", cut.trim_end()))
+    }
+
+    /// The keys that send the search results to the panel, for the hint.
+    fn search_feed_keys(&self) -> String {
+        let keys: Vec<String> = self
+            .settings
+            .keymap
+            .keys_for(Context::Search, Action::FeedPanel)
+            .iter()
+            .take(1)
+            .map(|k| k.to_string())
+            .collect();
+        if keys.is_empty() {
+            "(Tab)".to_string()
+        } else {
+            keys.join("/")
+        }
     }
 
     /// The keys that open the job list, for messages.
@@ -7320,7 +7514,12 @@ impl App {
             .location
             .clone()
             .unwrap_or_else(|| self.panels[idx].location.clone());
-        let vfs = (!matches!(from, Location::Local)).then(|| from.vfs());
+        let vfs: Option<Arc<dyn crate::vfs::Vfs>> = match &from {
+            Location::Local => None,
+            // a list reads its own files again, never the searched folder
+            Location::List(_) => Some(Arc::new(self.panels[idx].list_vfs())),
+            other => Some(other.vfs()),
+        };
         self.loader.request_vfs(idx, req.id, req.dir, hidden, vfs);
     }
 
@@ -7537,6 +7736,12 @@ impl App {
             (BgKind::Rename { panel, from, name }, Some(BgResult::Rename(res))) => match res {
                 Ok(to) => {
                     let parent = from.parent().map(PathBuf::from).unwrap_or_default();
+                    // a list names its entries by path: the entry takes the
+                    // new one (and the cursor follows it), or it would
+                    // vanish from the next look at the files
+                    let name = self.panels[panel]
+                        .list_renamed(&from, &to)
+                        .map_or(name, |k| k.to_string_lossy().into_owned());
                     self.undo.push(UndoOp::Rename { from, to });
                     self.after_fs_op(
                         panel,
@@ -7918,8 +8123,8 @@ impl App {
             return;
         }
         for p in paths {
-            if let Some(name) = p.file_name() {
-                panel.selected.remove(name);
+            if let Some(key) = panel.key_of(p) {
+                panel.selected.remove(&key);
             }
         }
     }
@@ -8169,7 +8374,12 @@ impl App {
             return;
         };
         let from = panel.cwd.join(&e.os_name);
-        let name = e.os_name.to_string_lossy().into_owned();
+        // a list's entries are named by their paths: the name is the file's
+        let name = if panel.is_list() {
+            e.name.clone()
+        } else {
+            e.os_name.to_string_lossy().into_owned()
+        };
         self.status = None;
         let at = self.panels_at();
         self.dialog = Some((
@@ -8215,7 +8425,18 @@ impl App {
             ));
             return;
         }
-        let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let mut paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let mut names = names;
+        if self.active_panel().is_list() {
+            // a folder takes what is in it along: the file would be gone
+            // when its turn came
+            paths = crate::feed::drop_nested(paths);
+            names = paths
+                .iter()
+                .filter_map(|p| p.strip_prefix(&cwd).ok())
+                .map(|r| r.as_os_str().to_os_string())
+                .collect();
+        }
         let mut msg: Vec<String> = names
             .iter()
             .take(5)
@@ -8853,6 +9074,13 @@ impl App {
             self.status = Some(crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into());
             return;
         };
+        if let UndoOp::Rename { from, to } = &op {
+            // a list names its entries by path: the one renamed goes back
+            // to its old path, or it would drop out of the list
+            for p in &mut self.panels {
+                p.list_renamed(to, from);
+            }
+        }
         let runner = Arc::clone(&self.undo_runner);
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
             BgResult::Undo(runner(op))
@@ -8989,6 +9217,7 @@ impl App {
                 self.settings.columns.get(self.panels[1].col_set),
             ],
         };
+        let feed = self.search_feed_keys();
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -9085,9 +9314,9 @@ impl App {
             let hint = &viewer_hint;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
-            let hint = crate::i18n::t(
-                "Enter 이동 · F3 보기 · F4 편집 · Esc 중단/닫기",
-                "Enter go · F3 view · F4 edit · Esc stop/close",
+            let hint = crate::tr!(
+                "Enter 이동 · F3 보기 · F4 편집 · {feed} 패널 목록으로 · Esc 중단/닫기",
+                "Enter go · F3 view · F4 edit · {feed} to panel · Esc stop/close"
             );
             // a message set here (an editor that cannot start) shows too
             let hint = match status_text.as_ref() {
@@ -27533,6 +27762,872 @@ mod tests {
             assert!(!listed(&app).contains(&Action::CancelJob));
             assert!(!listed(&app).contains(&Action::CommandPalette));
             assert!(!listed(&app).contains(&Action::CursorUp));
+        }
+    }
+
+    // ---- HDIR-173: search results as a panel list ----
+
+    mod feed_list {
+        use super::*;
+        use crate::clipboard::{ClipEnv, ClipRunner, Encoding, OsCommand};
+        use std::sync::Mutex;
+
+        struct Fx {
+            tmp: TempDir,
+            app: App,
+            fake: Fake,
+            /// The folder the left panel is in (canonical).
+            root: PathBuf,
+            dst: PathBuf,
+        }
+
+        /// Left: `x/a.txt` ("XX"), `y y/a.txt` ("Y"), `d/in.txt`, `top.txt`.
+        /// Right: an empty `dst`.
+        fn fx() -> Fx {
+            let tmp = tempfile::tempdir().unwrap();
+            let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+            for d in [src.join("x"), src.join("y y"), src.join("d"), dst.clone()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(src.join("x").join("a.txt"), "XX").unwrap();
+            fs::write(src.join("y y").join("a.txt"), "Y").unwrap();
+            fs::write(src.join("d").join("in.txt"), "I").unwrap();
+            fs::write(src.join("top.txt"), "T").unwrap();
+            let fake: Fake = Arc::new(FakeTrash::new());
+            let mut app = App::with_trash(src, dst, fake.clone());
+            settle(&mut app);
+            let root = app.panels[0].cwd.clone();
+            let dst = app.panels[1].cwd.clone();
+            Fx {
+                tmp,
+                app,
+                fake,
+                root,
+                dst,
+            }
+        }
+
+        fn alt(app: &mut App, c: char) {
+            press_mods(app, KeyCode::Char(c), KeyModifiers::ALT);
+        }
+
+        fn settle_search(app: &mut App) {
+            let start = Instant::now();
+            while app.search.as_ref().is_some_and(|s| s.running()) {
+                assert!(start.elapsed() < Duration::from_secs(5), "search timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// Alt+F7, the name pattern, no text, then the feed key.
+        fn find(app: &mut App, pattern: &str) {
+            press_mods(app, KeyCode::F(7), KeyModifiers::ALT);
+            type_str(app, pattern);
+            press(app, KeyCode::Enter);
+            press(app, KeyCode::Enter);
+            settle_search(app);
+        }
+
+        fn feed(f: &mut Fx, pattern: &str) {
+            find(&mut f.app, pattern);
+            press(&mut f.app, KeyCode::Tab);
+            settle(&mut f.app);
+        }
+
+        fn rel(parts: &[&str]) -> PathBuf {
+            parts.iter().collect()
+        }
+
+        fn cursor_to(app: &mut App, idx: usize, rel: &Path) {
+            let p = &mut app.panels[idx];
+            p.cursor = p
+                .entries
+                .iter()
+                .position(|e| e.os_name == rel.as_os_str())
+                .unwrap_or_else(|| panic!("{} not in the list", rel.display()));
+        }
+
+        fn keys(app: &App, idx: usize) -> Vec<PathBuf> {
+            app.panels[idx]
+                .entries
+                .iter()
+                .map(|e| PathBuf::from(&e.os_name))
+                .collect()
+        }
+
+        fn read(p: &Path) -> String {
+            fs::read_to_string(p).unwrap()
+        }
+
+        /// The effect of every file: the same bytes as made.
+        fn untouched(f: &Fx) {
+            assert_eq!(read(&f.root.join("x").join("a.txt")), "XX");
+            assert_eq!(read(&f.root.join("y y").join("a.txt")), "Y");
+        }
+
+        #[test]
+        fn the_feed_key_sends_the_results_to_the_panel_and_closes_the_page() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            assert!(f.app.search.is_none());
+            let p = &f.app.panels[0];
+            assert!(p.is_list());
+            assert_eq!(p.cwd, f.root);
+            let mut got = keys(&f.app, 0);
+            got.sort();
+            let mut want = vec![
+                rel(&["d", "in.txt"]),
+                rel(&["top.txt"]),
+                rel(&["x", "a.txt"]),
+                rel(&["y y", "a.txt"]),
+            ];
+            want.sort();
+            assert_eq!(got, want);
+            assert!(
+                f.app.panels[1].location == Location::Local,
+                "the other stays"
+            );
+        }
+
+        #[test]
+        fn the_hint_names_the_feed_key_and_the_title_the_list() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("Tab"), "{text}");
+            press(&mut f.app, KeyCode::Tab);
+            settle(&mut f.app);
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("*.txt"), "{text}");
+            assert!(text.contains("4개"), "{text}");
+            let sep = std::path::MAIN_SEPARATOR;
+            assert!(
+                text.contains(&format!("x{sep}a.txt")),
+                "the status row has the cursor entry's path: {text}"
+            );
+        }
+
+        #[test]
+        fn a_row_shows_the_file_name_first_in_both_screens_even_three_folders_deep() {
+            let mut f = fx();
+            let deep = f.root.join("my.dir").join("src").join("components");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("Button.tsx"), "b").unwrap();
+            fs::write(deep.join("LongComponentName.tsx"), "b").unwrap();
+            feed(&mut f, "*.tsx");
+            // Classic: the name and extension columns, the path in the status row
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("Button"), "{text}");
+            assert!(text.contains("LongCom"), "{text}");
+            assert!(!text.contains("my.dir  ("), "{text}");
+            let sep = std::path::MAIN_SEPARATOR;
+            let shown = format!("my.dir{sep}src{sep}components{sep}Button.tsx");
+            assert!(text.contains(&shown), "the cursor entry's path: {text}");
+            // Dev screen: the name, then the folder
+            press_mods(&mut f.app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            let text = draw_text(&mut f.app, 100, 14);
+            assert!(text.contains("Button.tsx  (my.dir"), "{text}");
+            assert!(text.contains("LongComponentName.tsx"), "{text}");
+        }
+
+        #[test]
+        fn a_search_cut_at_its_limit_says_it_is_partial() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            if let Some(sv) = f.app.search.as_mut() {
+                sv.state = crate::search_view::State::Done(crate::search::Summary {
+                    found: 4,
+                    capped: true,
+                    ..Default::default()
+                });
+            }
+            press(&mut f.app, KeyCode::Tab);
+            settle(&mut f.app);
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("일부만"), "{text}");
+        }
+
+        #[test]
+        fn a_search_still_running_is_not_fed() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            f.app.search.as_mut().unwrap().state = crate::search_view::State::Running;
+            press(&mut f.app, KeyCode::Tab);
+            assert!(f.app.search.is_some() && !f.app.panels[0].is_list());
+            assert!(f.app.status.is_some());
+        }
+
+        #[test]
+        fn nothing_found_is_not_fed() {
+            let mut f = fx();
+            find(&mut f.app, "*.nothing");
+            press(&mut f.app, KeyCode::Tab);
+            assert!(!f.app.panels[0].is_list());
+        }
+
+        #[test]
+        fn a_panel_that_moved_since_the_search_is_not_fed() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            f.app.panels[0].cwd = f.root.join("x");
+            press(&mut f.app, KeyCode::Tab);
+            assert!(!f.app.panels[0].is_list());
+            assert!(f.app.search.is_some());
+        }
+
+        #[test]
+        fn view_opens_the_file_of_the_entry_under_the_cursor() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(3));
+            assert_eq!(
+                f.app.viewer.as_ref().unwrap().path,
+                f.root.join("y y").join("a.txt")
+            );
+            untouched(&f);
+        }
+
+        #[test]
+        fn edit_opens_the_file_of_the_entry_under_the_cursor() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            f.app.editor_vars = (None, Some("ed".into()));
+            press(&mut f.app, KeyCode::F(4));
+            let job = f.app.pending_edit.as_ref().expect("edit queued");
+            assert_eq!(
+                job.argv.last(),
+                Some(&f.root.join("x").join("a.txt").into_os_string())
+            );
+            untouched(&f);
+        }
+
+        #[test]
+        fn properties_read_the_file_of_the_entry_under_the_cursor() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let seen = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+            let log = Arc::clone(&seen);
+            f.app.props.collector = Arc::new(move |p: &Path| {
+                log.lock().unwrap().push(p.to_path_buf());
+                Ok(crate::props::Facts::default())
+            });
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press_mods(&mut f.app, KeyCode::Char('i'), KeyModifiers::ALT);
+            assert!(f.app.props.open.is_some());
+            wait_for("properties read", || {
+                f.app.tick();
+                !seen.lock().unwrap().is_empty()
+            });
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![f.root.join("y y").join("a.txt")]
+            );
+        }
+
+        #[derive(Default)]
+        struct Clip {
+            calls: Mutex<Vec<Vec<u8>>>,
+        }
+        impl ClipRunner for Clip {
+            fn run(&self, _: &OsCommand, stdin: Vec<u8>) -> Result<(), String> {
+                self.calls.lock().unwrap().push(stdin);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn copy_path_copies_the_real_path_of_each_entry() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            f.app.clip_env = ClipEnv {
+                ssh: false,
+                tmux: false,
+                os: Some(OsCommand {
+                    program: "fakeclip",
+                    args: &[],
+                    encoding: Encoding::Utf8,
+                    env: &[],
+                    unset: &[],
+                }),
+            };
+            let clip = Arc::new(Clip::default());
+            f.app.clip_runner = clip.clone();
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press_mods(&mut f.app, KeyCode::Char('c'), KeyModifiers::ALT);
+            wait_for("clipboard", || !clip.calls.lock().unwrap().is_empty());
+            let got = String::from_utf8(clip.calls.lock().unwrap()[0].clone()).unwrap();
+            assert_eq!(
+                got.trim_end(),
+                f.root.join("y y").join("a.txt").to_string_lossy()
+            );
+        }
+
+        #[test]
+        fn selecting_one_of_two_same_named_files_leaves_the_other_alone() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let (ax, ay) = (rel(&["x", "a.txt"]), rel(&["y y", "a.txt"]));
+            cursor_to(&mut f.app, 0, &ax);
+            press(&mut f.app, KeyCode::Char(' '));
+            let sel = &f.app.panels[0].selected;
+            assert!(
+                sel.contains(ax.as_os_str()) && !sel.contains(ay.as_os_str()),
+                "{sel:?}"
+            );
+            assert_eq!(sel.len(), 1);
+            assert_eq!(
+                f.app.selected_or_current(),
+                vec![ax.clone().into_os_string()]
+            );
+            // select by pattern and by extension work on the names
+            press(&mut f.app, KeyCode::Char('*')); // invert
+            assert_eq!(f.app.panels[0].selected.len(), 3);
+            assert!(!f.app.panels[0].selected.contains(ax.as_os_str()));
+        }
+
+        #[test]
+        fn delete_trashes_only_the_entry_chosen() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(8));
+            assert!(f.app.dialog.is_some());
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            assert_eq!(
+                *f.fake.trashed.lock().unwrap(),
+                vec![f.root.join("y y").join("a.txt")]
+            );
+            assert_eq!(read(&f.root.join("x").join("a.txt")), "XX", "the other one");
+        }
+
+        #[test]
+        fn a_folder_and_a_file_in_it_both_selected_are_deleted_once() {
+            let mut f = fx();
+            feed(&mut f, "*");
+            for r in [rel(&["d"]), rel(&["d", "in.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            press(&mut f.app, KeyCode::F(8));
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            assert_eq!(*f.fake.trashed.lock().unwrap(), vec![f.root.join("d")]);
+        }
+
+        #[test]
+        fn the_listing_stamps_are_found_for_files_in_other_folders() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let paths = vec![
+                f.root.join("x").join("a.txt"),
+                f.root.join("y y").join("a.txt"),
+            ];
+            let stamps = f.app.expected_stamps(&paths);
+            assert_eq!(stamps.len(), 2, "a delete that waits can check them");
+            assert_eq!(f.app.expected_kinds(&paths).len(), 2);
+        }
+
+        #[test]
+        fn copy_puts_the_entry_chosen_in_the_other_folder_and_only_it() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(5));
+            press(&mut f.app, KeyCode::Enter);
+            wait_job(&mut f.app);
+            assert_eq!(read(&f.dst.join("a.txt")), "Y");
+            assert_eq!(fs::read_dir(&f.dst).unwrap().count(), 1);
+            untouched(&f);
+            assert!(f.app.panels[0].is_list(), "the list stays");
+            assert_eq!(f.app.panels[0].entries.len(), 4);
+        }
+
+        #[test]
+        fn two_sources_with_one_name_are_refused_before_anything_is_copied() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            for r in [rel(&["x", "a.txt"]), rel(&["y y", "a.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            for key in [KeyCode::F(5), KeyCode::F(6)] {
+                press(&mut f.app, key);
+                assert!(f.app.dialog.is_none(), "no question to answer");
+                assert!(f.app.status.as_deref().unwrap().contains("a.txt"));
+            }
+            assert_eq!(fs::read_dir(&f.dst).unwrap().count(), 0);
+            untouched(&f);
+            assert_eq!(f.app.panels[0].selected.len(), 2, "the selection stays");
+        }
+
+        #[test]
+        fn a_folder_and_a_file_in_it_are_copied_once() {
+            let mut f = fx();
+            feed(&mut f, "*");
+            for r in [rel(&["d"]), rel(&["d", "in.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            press(&mut f.app, KeyCode::F(5));
+            press(&mut f.app, KeyCode::Enter);
+            wait_job(&mut f.app);
+            assert_eq!(read(&f.dst.join("d").join("in.txt")), "I");
+            assert!(!f.dst.join("in.txt").exists(), "not once more on its own");
+        }
+
+        #[test]
+        fn move_takes_only_the_entry_chosen_the_list_loses_it_and_undo_puts_it_back() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            press(&mut f.app, KeyCode::F(6));
+            press(&mut f.app, KeyCode::Enter);
+            wait_job(&mut f.app);
+            assert_eq!(read(&f.dst.join("a.txt")), "XX");
+            assert!(!f.root.join("x").join("a.txt").exists());
+            assert_eq!(read(&f.root.join("y y").join("a.txt")), "Y");
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].entries.len() == 3 && f.app.panels[0].loading.is_none()
+            });
+            assert!(f.app.panels[0].is_list(), "no new search, still the list");
+            assert!(!keys(&f.app, 0).contains(&rel(&["x", "a.txt"])));
+            ctrl_z(&mut f.app);
+            wait_idle(&mut f.app);
+            assert_eq!(read(&f.root.join("x").join("a.txt")), "XX");
+            assert!(!f.dst.join("a.txt").exists());
+        }
+
+        #[test]
+        fn rename_changes_the_name_in_its_own_folder_and_the_entry_keeps_its_place() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(2));
+            match &f.app.dialog {
+                Some((Dialog::Input { value, .. }, _)) => assert_eq!(value, "a.txt"),
+                other => panic!("{other:?}"),
+            }
+            for _ in 0..5 {
+                press(&mut f.app, KeyCode::Backspace);
+            }
+            type_str(&mut f.app, "b.txt");
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            assert_eq!(read(&f.root.join("y y").join("b.txt")), "Y");
+            assert!(!f.root.join("b.txt").exists(), "not moved to the top");
+            assert_eq!(read(&f.root.join("x").join("a.txt")), "XX");
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none()
+                    && keys(&f.app, 0).contains(&rel(&["y y", "b.txt"]))
+            });
+            assert_eq!(f.app.panels[0].entries.len(), 4);
+            assert_eq!(
+                f.app.panels[0].current().unwrap().os_name,
+                rel(&["y y", "b.txt"]).as_os_str(),
+                "the cursor follows"
+            );
+        }
+
+        #[test]
+        fn undo_of_a_rename_puts_the_entry_back_to_its_old_path_in_the_list() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(2));
+            for _ in 0..5 {
+                press(&mut f.app, KeyCode::Backspace);
+            }
+            type_str(&mut f.app, "b.txt");
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none()
+                    && keys(&f.app, 0).contains(&rel(&["y y", "b.txt"]))
+            });
+            ctrl_z(&mut f.app);
+            wait_idle(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none()
+            });
+            assert_eq!(read(&f.root.join("y y").join("a.txt")), "Y");
+            assert!(
+                keys(&f.app, 0).contains(&rel(&["y y", "a.txt"])),
+                "{:?}",
+                keys(&f.app, 0)
+            );
+            assert_eq!(f.app.panels[0].entries.len(), 4);
+        }
+
+        #[test]
+        fn compare_takes_the_two_selected_files_each_by_its_own_path() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            for r in [rel(&["x", "a.txt"]), rel(&["y y", "a.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            press_mods(&mut f.app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            let c = f.app.compare.as_ref().expect("compare opened");
+            let mut got = vec![c.left.clone(), c.right.clone()];
+            got.sort();
+            assert_eq!(
+                got,
+                vec![
+                    f.root.join("x").join("a.txt"),
+                    f.root.join("y y").join("a.txt")
+                ]
+            );
+        }
+
+        #[test]
+        fn quick_view_previews_the_file_of_the_entry_under_the_cursor() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press_mods(&mut f.app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            f.app.tick();
+            let want = f.app.preview.wanted.as_ref().expect("preview wanted");
+            assert_eq!(want.path, f.root.join("y y").join("a.txt"));
+        }
+
+        #[test]
+        fn a_question_asked_of_the_list_is_void_when_the_panel_is_not_the_list_any_more() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            press(&mut f.app, KeyCode::F(5));
+            assert!(f.app.dialog.is_some());
+            // the same folder, but no longer the list
+            f.app.panels[0].location = Location::Local;
+            press(&mut f.app, KeyCode::Enter);
+            assert!(f.app.job.is_none() && f.app.queue.rows().is_empty());
+            assert_eq!(fs::read_dir(&f.dst).unwrap().count(), 0);
+            assert!(f.app.status.is_some());
+        }
+
+        #[cfg(unix)]
+        struct Launch {
+            log: Mutex<Vec<(Vec<OsString>, PathBuf)>>,
+        }
+
+        #[cfg(unix)]
+        impl crate::launcher::Launcher for Launch {
+            fn run(&self, argv: &[OsString], cwd: &Path) -> Result<(), String> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((argv.to_vec(), cwd.to_path_buf()));
+                Ok(())
+            }
+            fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn spawn_watched(
+                &self,
+                _: &[OsString],
+                _: &Path,
+                _: Box<dyn FnOnce(Option<i32>) + Send>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait_key(&self) {}
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn enter_on_a_file_runs_its_rule_on_that_file_in_its_own_folder() {
+            let mut f = fx();
+            let cfg = config_with("[[assoc]]\next = [\"txt\"]\ncmd = \"cat {}\"\n");
+            f.app
+                .configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            let launch = Arc::new(Launch {
+                log: Mutex::new(Vec::new()),
+            });
+            f.app.launcher = launch.clone();
+            feed(&mut f, "*.txt");
+            let want = f.root.join("y y").join("a.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            assert_eq!(f.app.current_file(), Some(want.clone()), "open with too");
+            press(&mut f.app, KeyCode::Enter);
+            assert!(f.app.has_pending_run());
+            f.app.run_pending(|run| Ok(run()));
+            let log = launch.log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            let (argv, cwd) = &log[0];
+            assert!(argv.contains(&want.clone().into_os_string()), "{argv:?}");
+            assert_eq!(cwd, &f.root.join("y y"), "not the searched folder");
+            assert!(
+                !argv.contains(&f.root.join("a.txt").into_os_string()),
+                "never a file of the same name elsewhere"
+            );
+        }
+
+        #[test]
+        fn a_delete_takes_the_row_out_and_the_same_named_row_stays() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(8));
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none() && f.app.panels[0].entries.len() == 3
+            });
+            let got = keys(&f.app, 0);
+            assert!(got.contains(&rel(&["x", "a.txt"])), "{got:?}");
+            assert!(!got.contains(&rel(&["y y", "a.txt"])), "{got:?}");
+            assert!(f.app.panels[0].is_list());
+        }
+
+        #[test]
+        fn a_list_that_lost_its_last_entry_draws_and_still_goes_back() {
+            let mut f = fx();
+            feed(&mut f, "top*");
+            assert_eq!(keys(&f.app, 0), vec![rel(&["top.txt"])]);
+            press(&mut f.app, KeyCode::F(6));
+            press(&mut f.app, KeyCode::Enter);
+            wait_job(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none() && f.app.panels[0].entries.is_empty()
+            });
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("0개"), "{text}");
+            for key in [KeyCode::F(3), KeyCode::F(8), KeyCode::F(2), KeyCode::Enter] {
+                press(&mut f.app, key);
+                assert!(f.app.viewer.is_none() && f.app.dialog.is_none(), "{key:?}");
+            }
+            press(&mut f.app, KeyCode::Backspace);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root);
+        }
+
+        #[test]
+        fn the_command_line_cd_and_the_places_leave_the_list() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            press(&mut f.app, KeyCode::Char(':'));
+            type_str(&mut f.app, "cd d");
+            press(&mut f.app, KeyCode::Enter);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root.join("d"));
+            feed(&mut f, "*.txt");
+            f.app.go_to_place(f.dst.clone());
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list(), "{:?}", f.app.status);
+            assert_eq!(f.app.panels[0].cwd, f.dst);
+        }
+
+        #[test]
+        fn the_sort_and_filter_marks_do_not_push_what_was_searched_out_of_the_title() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            f.app.panels[0].set_sort(crate::panel::Sort {
+                key: crate::panel::SortKey::Size,
+                reverse: true,
+            });
+            f.app.panels[0].set_filter("a");
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("찾기 *.txt"), "{text}");
+            assert!(text.contains("필터: a"), "{text}");
+        }
+
+        #[test]
+        fn esc_and_backspace_go_back_to_the_folder_with_the_cursor_on_what_it_was() {
+            for back in [KeyCode::Esc, KeyCode::Backspace] {
+                let mut f = fx();
+                let at = f.app.panels[0]
+                    .entries
+                    .iter()
+                    .position(|e| e.name == "top.txt")
+                    .unwrap();
+                f.app.panels[0].cursor = at;
+                feed(&mut f, "*.txt");
+                press(&mut f.app, back);
+                settle(&mut f.app);
+                let p = &f.app.panels[0];
+                assert!(!p.is_list() && p.cwd == f.root, "{back:?}");
+                assert_eq!(p.current().unwrap().name, "top.txt", "{back:?}");
+                assert!(p.entries.iter().any(|e| e.name == "adir" || e.name == "x"));
+            }
+        }
+
+        #[test]
+        fn enter_on_a_folder_entry_leaves_the_list_and_goes_into_it() {
+            let mut f = fx();
+            feed(&mut f, "*");
+            cursor_to(&mut f.app, 0, &rel(&["d"]));
+            press(&mut f.app, KeyCode::Enter);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root.join("d"));
+        }
+
+        #[test]
+        fn show_folder_goes_to_the_entrys_own_folder_with_the_cursor_on_it() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            alt(&mut f.app, 'o');
+            settle(&mut f.app);
+            let p = &f.app.panels[0];
+            assert!(!p.is_list());
+            assert_eq!(p.cwd, f.root.join("y y"));
+            assert_eq!(p.current().unwrap().name, "a.txt");
+        }
+
+        #[test]
+        fn show_folder_outside_a_list_only_says_so() {
+            let mut f = fx();
+            alt(&mut f.app, 'o');
+            assert!(f.app.status.is_some());
+            assert_eq!(f.app.panels[0].cwd, f.root);
+        }
+
+        #[test]
+        fn any_other_way_to_another_folder_leaves_the_list() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let to = f.dst.clone();
+            f.app.go_local_dir(0, to.clone());
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, to);
+        }
+
+        #[test]
+        fn a_reload_looks_at_the_known_files_again_and_never_searches() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            fs::remove_file(f.root.join("x").join("a.txt")).unwrap();
+            fs::write(f.root.join("new.txt"), "n").unwrap();
+            fs::write(f.root.join("y y").join("a.txt"), "YYYY").unwrap();
+            f.app.reload_both();
+            settle(&mut f.app);
+            assert!(f.app.panels[0].is_list());
+            let got = keys(&f.app, 0);
+            assert!(!got.contains(&rel(&["x", "a.txt"])));
+            assert!(!got.contains(&rel(&["new.txt"])), "not searched again");
+            let e = f.app.panels[0]
+                .entries
+                .iter()
+                .find(|e| e.os_name == rel(&["y y", "a.txt"]).as_os_str())
+                .unwrap();
+            assert_eq!(e.size, 4, "stats are fresh");
+        }
+
+        #[test]
+        fn what_needs_a_folder_is_refused_with_a_message_and_changes_nothing() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            for a in [
+                Action::Mkdir,
+                Action::TrashView,
+                Action::CompareDirs,
+                Action::ToggleHidden,
+                Action::MultiRename,
+            ] {
+                f.app.status = None;
+                f.app.panel_action(a);
+                assert!(f.app.dialog.is_none() && f.app.rename.is_none(), "{a:?}");
+                assert!(f.app.status.is_some(), "{a:?} says why");
+                assert!(f.app.panels[0].is_list(), "{a:?}");
+            }
+            assert!(f.app.task.is_none() && f.app.compare.is_none() && f.app.dircmp.is_none());
+        }
+
+        #[test]
+        fn a_list_is_not_a_place_to_copy_move_or_compare_into() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            fs::write(f.dst.join("own.txt"), "o").unwrap();
+            f.app.panels[1].reload();
+            press(&mut f.app, KeyCode::Tab); // the list is now the other panel
+            assert_eq!(f.app.active, 1);
+            f.app.panels[1].cursor = 1;
+            for a in [Action::Copy, Action::Move, Action::CompareDirs] {
+                f.app.status = None;
+                f.app.panel_action(a);
+                assert!(f.app.dialog.is_none(), "{a:?}");
+                assert!(f.app.status.is_some(), "{a:?} says why");
+            }
+            assert_eq!(fs::read_dir(f.root.join("x")).unwrap().count(), 1);
+            assert!(f.dst.join("own.txt").exists());
+        }
+
+        #[test]
+        fn a_list_can_only_be_copied_to_a_plain_local_folder() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            f.app.panels[1].location = Location::List(Arc::new(crate::feed::ListSession {
+                root: f.dst.clone(),
+                query: "q".into(),
+                capped: false,
+                back_focus: None,
+            }));
+            press(&mut f.app, KeyCode::F(5));
+            assert!(f.app.dialog.is_none());
+            assert!(f.app.status.is_some());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_command_line_and_the_shell_work_in_the_folder_that_was_searched() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            assert_eq!(f.app.exit_cwd(), Some(f.root.as_path()));
+            press(&mut f.app, KeyCode::Char(':'));
+            type_str(&mut f.app, "ls");
+            press(&mut f.app, KeyCode::Enter);
+            let job = f.app.pending_shell.as_ref().expect("a command waits");
+            assert_eq!(job.cwd, f.root);
+        }
+
+        #[test]
+        fn the_filter_sort_and_columns_work_on_the_list_as_on_a_folder() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            f.app.panels[0].set_filter("top");
+            assert_eq!(keys(&f.app, 0), vec![rel(&["top.txt"])]);
+            f.app.panels[0].set_filter("");
+            f.app.panels[0].set_sort(crate::panel::Sort {
+                key: crate::panel::SortKey::Size,
+                reverse: false,
+            });
+            f.app.reload_both();
+            settle(&mut f.app);
+            assert!(f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].entries.len(), 4);
+            // the extension of a name in a folder with a dot is the file's
+            f.app.panels[0].select_same_extension(true);
+            assert_eq!(f.app.panels[0].selected.len(), 4);
+        }
+
+        #[test]
+        fn nothing_is_left_of_the_list_in_a_second_search() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            find(&mut f.app, "top*");
+            press(&mut f.app, KeyCode::Tab);
+            settle(&mut f.app);
+            assert_eq!(keys(&f.app, 0), vec![rel(&["top.txt"])]);
+            press(&mut f.app, KeyCode::Esc);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root);
+            let _ = &f.tmp;
         }
     }
 }

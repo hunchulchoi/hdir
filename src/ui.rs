@@ -260,8 +260,33 @@ fn tilde_with(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
 }
 
 fn title_for(panel: &Panel, width: usize) -> String {
-    let mut s = match &panel.location {
+    // what follows the place: the order, the filter, a load under way
+    let mut tail = String::new();
+    if panel.sort != crate::panel::Sort::default() {
+        tail.push_str(&format!(" [{}]", panel.sort.label()));
+    }
+    if let Some(f) = panel.filter() {
+        tail.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
+        if panel.filter_invalid() {
+            // a half-typed condition: nothing is hidden yet
+            tail.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
+        }
+    }
+    if panel.loading.is_some() {
+        tail.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
+    }
+    let place = match &panel.location {
         Location::Local | Location::Archive(_) => tilde(&panel.cwd),
+        Location::List(list) => {
+            // what was searched stays; the folder gives way to the rest
+            let shown = if panel.all.is_empty() {
+                panel.entries.len()
+            } else {
+                panel.all.len()
+            };
+            let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(tail.as_str()));
+            return format!("{}{tail}", crate::feed::title(list, shown, room));
+        }
         Location::Remote(sess) => {
             let mut t = format!("{}:{}", sess.name, panel.cwd.to_string_lossy());
             if !sess.is_alive() {
@@ -270,20 +295,7 @@ fn title_for(panel: &Panel, width: usize) -> String {
             t
         }
     };
-    if panel.sort != crate::panel::Sort::default() {
-        s.push_str(&format!(" [{}]", panel.sort.label()));
-    }
-    if let Some(f) = panel.filter() {
-        s.push_str(&format!(" [{}: {f}]", crate::i18n::t("필터", "filter")));
-        if panel.filter_invalid() {
-            // a half-typed condition: nothing is hidden yet
-            s.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
-        }
-    }
-    if panel.loading.is_some() {
-        s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
-    }
-    tail_width(&s, width)
+    tail_width(&format!("{place}{tail}"), width)
 }
 
 /// The Classic path line of a panel: its title and column-set marker, cut
@@ -415,7 +427,9 @@ fn panel_lines(
         .take(rows)
         .map(|(i, e)| {
             let sel = panel.selected.contains(&e.os_name);
-            let has_rule = e.kind == EntryKind::File && assoc.find(&e.os_name).is_some();
+            // the rule is of the file's own name, not of its path
+            let has_rule =
+                e.kind == EntryKind::File && assoc.find(std::ffi::OsStr::new(&e.name)).is_some();
             let mut style = entry_style(e, sel, has_rule, theme);
             if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
@@ -423,6 +437,19 @@ fn panel_lines(
             if active && i == panel.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
+            // a list shows each entry's folder after its name, to tell same
+            // names apart; the Classic name and extension columns would cut
+            // or split that text, so there the status row says the path
+            let shown;
+            let e = if panel.is_list() && classic.is_none() {
+                shown = Entry {
+                    name: crate::feed::row_name(e),
+                    ..e.clone()
+                };
+                &shown
+            } else {
+                e
+            };
             let text = match classic {
                 Some(cols) => crate::classic::row_cols(e, w, icons, cols, |t| {
                     crate::clock::local(crate::clock::unix_secs(t))
@@ -1014,6 +1041,12 @@ pub fn classic_status(panel: &Panel) -> String {
         let bytes: u64 = sel.iter().filter(|e| !is_dirlike(e)).map(|e| e.size).sum();
         format!("{} Selected  {}", sel.len(), human_size(bytes))
     };
+    if panel.is_list()
+        && let Some(e) = panel.current()
+    {
+        // the folder of the entry under the cursor, in full
+        s.push_str(&format!("  {}", crate::feed::path_text(e)));
+    }
     if let (Location::Local, Some((free, total))) = (&panel.location, panel.space) {
         let pct = (free as u128 * 100).checked_div(total as u128).unwrap_or(0);
         s.push_str(&format!("  {}({pct}%) free", human_size(free)));
