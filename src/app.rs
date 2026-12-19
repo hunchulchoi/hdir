@@ -401,6 +401,28 @@ const TREE_FIND_QUEUE: usize = 64;
 /// How many recent folders the directory tree lists above it.
 const TREE_RECENT: usize = 10;
 
+/// Saves visit changes into a config folder; `Err` is why it could not.
+pub type VisitCommit =
+    Arc<dyn Fn(&Path, &[crate::frecency::Change]) -> Result<(), String> + Send + Sync>;
+
+/// Runs a job on a new thread of its own.
+pub type ZoxSpawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+/// How long a folder has to stay shown to count as a visit.
+const VISIT_DWELL_SECS: u64 = 3;
+/// The most unsaved visit changes kept while writing keeps failing.
+const VISIT_CARRY_MAX: usize = 500;
+/// How many folders wait for zoxide's `add` at most.
+const ZOXIDE_ADD_QUEUE: usize = 16;
+
+/// A folder a panel shows and since when (unix seconds).
+#[derive(Debug, Clone)]
+struct VisitWatch {
+    path: PathBuf,
+    since: u64,
+    counted: bool,
+}
+
 /// The open popup menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenMenu {
@@ -426,8 +448,9 @@ const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
 const MENU_COLUMNS: usize = 15;
 const MENU_JUMP: usize = 16;
-const MENU_JOBS: usize = 17;
-const MENU_PALETTE: usize = 18;
+const MENU_DIRJUMP: usize = 17;
+const MENU_JOBS: usize = 18;
+const MENU_PALETTE: usize = 19;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -1089,9 +1112,11 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
         return match action {
             Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
-            FileJump | CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites
-            | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-            | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => Some(ArchiveBlock::Unsupported),
+            FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
+            | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => {
+                Some(ArchiveBlock::Unsupported)
+            }
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1456,6 +1481,33 @@ pub struct App {
     palette_ran_at: Option<Instant>,
     /// A `y` this soon after the run was pasted, not typed.
     pub palette_paste_gap: Duration,
+    /// The jump to a favorite or often-visited folder (Alt+Z), a popup.
+    pub dir_jump: Option<crate::dirjump_view::DirJumpView>,
+    /// hdir's own record of the folders visited (frecency), saved in
+    /// `visits.toml`.
+    visits: crate::frecency::Frecency,
+    /// Per panel: the folder being watched and since when (unix seconds):
+    /// it counts as a visit once the user stayed [`VISIT_DWELL_SECS`].
+    visit_watch: [Option<VisitWatch>; 2],
+    /// A folder chosen from the popup: counted as soon as the panel is there.
+    visit_now: Option<(usize, PathBuf)>,
+    /// The one worker that writes visits, in order (started on first use).
+    visit_saver: Option<Sender<Vec<crate::frecency::Change>>>,
+    visit_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The last write of visits failed (the changes wait for the next try).
+    visit_failed: Arc<AtomicBool>,
+    /// Writes the visits to the file (tests put another in).
+    pub visit_commit: VisitCommit,
+    /// Starts the thread that asks zoxide (tests put another in).
+    pub zox_spawn: ZoxSpawn,
+    /// zoxide (the real one is set by `main`; tests keep the disabled one).
+    pub zoxide: Arc<dyn crate::zoxide::Runner>,
+    zox_tx: Sender<Result<Vec<crate::zoxide::Row>, crate::zoxide::Failure>>,
+    zox_rx: Receiver<Result<Vec<crate::zoxide::Row>, crate::zoxide::Failure>>,
+    /// A zoxide query is running (at most one).
+    zox_inflight: bool,
+    /// The worker that tells zoxide about folders (when the option is on).
+    zox_add_tx: Option<mpsc::SyncSender<PathBuf>>,
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
@@ -1639,6 +1691,7 @@ impl App {
 
     pub fn with_trash(left: PathBuf, right: PathBuf, trash: Arc<dyn TrashBackend>) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        let (zox_tx, zox_rx) = mpsc::channel();
         let (place_tx, place_rx) = mpsc::channel();
         let (pair_tx, pair_rx) = mpsc::channel();
         let (tree_tx, tree_rx) = mpsc::channel();
@@ -1791,6 +1844,27 @@ impl App {
             palette_at: None,
             palette_ran_at: None,
             palette_paste_gap: PALETTE_PASTE_GAP,
+            dir_jump: None,
+            visits: crate::frecency::Frecency::default(),
+            visit_watch: [None, None],
+            visit_now: None,
+            visit_saver: None,
+            visit_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            visit_failed: Arc::new(AtomicBool::new(false)),
+            visit_commit: Arc::new(|dir, changes| {
+                crate::frecency::commit(dir, changes).map(|_| ())
+            }),
+            zox_spawn: |job| {
+                std::thread::Builder::new()
+                    .name("hdir-zoxide".into())
+                    .spawn(job)
+                    .map(|_| ())
+            },
+            zoxide: Arc::new(crate::zoxide::Disabled),
+            zox_tx,
+            zox_rx,
+            zox_inflight: false,
+            zox_add_tx: None,
             report_missing: None,
             compare: None,
             dircmp: None,
@@ -1862,6 +1936,11 @@ impl App {
         self.favorites = loaded.list;
         self.fav_backup.store(loaded.broken, Ordering::SeqCst);
         self.settings.warnings.extend(loaded.warnings);
+        if let Some(dir) = self.config_dir.as_deref()
+            && self.settings.dir_jump.history
+        {
+            self.visits = crate::frecency::load(dir).db;
+        }
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
@@ -1980,6 +2059,7 @@ impl App {
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
+        items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
         items.push(crate::i18n::t("작업 목록 (Alt+J)", "Job list (Alt+J)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         self.status = None;
@@ -3389,6 +3469,297 @@ impl App {
         }
     }
 
+    /// Alt+Z: the folder jump. It opens at once with favorites and hdir's own
+    /// record; zoxide's answer (a worker, time limited) is merged in when it
+    /// comes.
+    fn open_dir_jump(&mut self) {
+        use crate::dirjump_view::Zox;
+        self.status = None;
+        let now = self.now_secs();
+        let mut pool = crate::dirjump::Pool::new(crate::frecency::Rules::host());
+        pool.add_favorites(&self.favorites.places());
+        if self.settings.dir_jump.history {
+            pool.add_own(&self.visits, now);
+        }
+        let ask = self.settings.dir_jump.zoxide;
+        let mut view =
+            crate::dirjump_view::DirJumpView::open(pool, if ask { Zox::Loading } else { Zox::Off });
+        // Enter on the first row should go somewhere: not where the panel is
+        // (a found-files list is not its folder: going there leaves the list)
+        if !self.active_panel().location.is_remote() && !self.active_panel().is_list() {
+            view.hide_when_blank(crate::platform::shown_path(&self.active_panel().cwd));
+        }
+        self.dir_jump = Some(view);
+        if ask {
+            self.start_zoxide_query();
+        }
+    }
+
+    /// Ask zoxide for its list on a worker, unless one is already asked.
+    fn start_zoxide_query(&mut self) {
+        if self.zox_inflight {
+            return;
+        }
+        let (runner, tx) = (Arc::clone(&self.zoxide), self.zox_tx.clone());
+        let started = (self.zox_spawn)(Box::new(move || {
+            let _ = tx.send(runner.list());
+        }));
+        self.zox_inflight = started.is_ok();
+        if let Err(e) = started {
+            let why = e.to_string();
+            if let Some(v) = self.dir_jump.as_mut() {
+                v.merge_zoxide(Err(crate::zoxide::Failure::Failed(why)));
+            }
+        }
+    }
+
+    fn tick_dir_jump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(answer) = self.zox_rx.try_recv() {
+            self.zox_inflight = false;
+            if let Some(v) = self.dir_jump.as_mut() {
+                v.merge_zoxide(answer);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn handle_dir_jump_key(&mut self, key: KeyEvent) {
+        use crate::dirjump_view::Event;
+        let page = self.page_height;
+        let Some(view) = self.dir_jump.as_mut() else {
+            return;
+        };
+        match view.key(key, page) {
+            Event::None => {}
+            Event::Close => self.dir_jump = None,
+            Event::Forget(path) if !self.settings.dir_jump.history => {
+                let _ = path;
+            }
+            Event::Forget(path) => {
+                self.visits.forget(&path);
+                self.send_visit_changes(vec![crate::frecency::Change::Forget(path)]);
+            }
+            Event::Go(path) => {
+                self.dir_jump = None;
+                // the user chose it: counted as soon as the panel is there
+                self.visit_now = Some((self.active, path.clone()));
+                self.go_to_place(path);
+            }
+        }
+    }
+
+    fn now_secs(&self) -> u64 {
+        crate::clock::unix_secs((self.clock)()).max(0) as u64
+    }
+
+    /// Count a folder as visited when the user stayed in it: the same folder
+    /// shown [`VISIT_DWELL_SECS`] seconds (checked on each tick), or one
+    /// picked in the folder jump once it is shown. A folder only passed
+    /// through (Enter, Backspace, a fast walk up a tree) is not counted, a
+    /// reload of the same folder is not a new visit, and a folder counts once
+    /// per stay. Only local folders are counted (not a remote, archive or
+    /// trash panel, nor a path that is not UTF-8).
+    fn track_visits(&mut self) {
+        if !self.settings.dir_jump.history {
+            return;
+        }
+        let now = self.now_secs();
+        // both panels in one folder are one visit
+        let mut counted: Option<PathBuf> = None;
+        for i in 0..2 {
+            let p = &self.panels[i];
+            if p.location.is_remote()
+                || p.location.is_archive()
+                || p.loading.is_some()
+                || self.trash_views[i].is_some()
+            {
+                continue;
+            }
+            let cwd = p.cwd.clone();
+            let wanted = self
+                .visit_now
+                .as_ref()
+                .is_some_and(|(idx, path)| *idx == i && crate::platform::same_dir(path, &cwd));
+            let stays = self.visit_watch[i].as_ref().is_some_and(|w| w.path == cwd);
+            if !stays {
+                self.visit_watch[i] = Some(VisitWatch {
+                    path: cwd.clone(),
+                    since: now,
+                    counted: false,
+                });
+            }
+            let due = self.visit_watch[i].as_ref().is_some_and(|w| {
+                !w.counted && (wanted || now.saturating_sub(w.since) >= VISIT_DWELL_SECS)
+            });
+            if due {
+                if let Some(w) = self.visit_watch[i].as_mut() {
+                    w.counted = true;
+                }
+                if counted.as_ref() != Some(&cwd) {
+                    self.count_visit(&cwd, now);
+                    counted = Some(cwd);
+                }
+            }
+        }
+        // a chosen folder that did not come (missing): forget the choice. A
+        // remote panel's choice is checked first, on a worker.
+        if let Some((idx, path)) = &self.visit_now
+            && self.panels[*idx].loading.is_none()
+            && self.place_wanted.is_none()
+            && !crate::platform::same_dir(&self.panels[*idx].cwd, path)
+        {
+            self.visit_now = None;
+        }
+    }
+
+    /// Count the folder the active panel is in now (when hdir is leaving: a
+    /// stay shorter than the dwell time would not be counted otherwise, and
+    /// `--cwd-file` leaves the shell there).
+    pub fn finish_visits(&mut self) {
+        if !self.settings.dir_jump.history {
+            return;
+        }
+        let i = self.active;
+        let p = &self.panels[i];
+        if p.location.is_remote()
+            || p.location.is_archive()
+            || p.loading.is_some()
+            || self.trash_views[i].is_some()
+        {
+            return;
+        }
+        let cwd = p.cwd.clone();
+        let now = self.now_secs();
+        if self.visit_watch[i]
+            .as_ref()
+            .is_some_and(|w| w.path == cwd && !w.counted)
+        {
+            if let Some(w) = self.visit_watch[i].as_mut() {
+                w.counted = true;
+            }
+            self.count_visit(&cwd, now);
+        }
+    }
+
+    fn count_visit(&mut self, path: &Path, now: u64) {
+        // TOML (and zoxide's list) cannot hold what is not UTF-8
+        if path.to_str().is_none() || !self.settings.dir_jump.history {
+            return;
+        }
+        // kept without `\\?\`, like the history and the favorites
+        let path = &crate::platform::shown_path(path);
+        self.visits.visit(path, now);
+        self.send_visit_changes(vec![crate::frecency::Change::Visit {
+            path: path.to_path_buf(),
+            at: now,
+        }]);
+        let cfg = self.settings.dir_jump;
+        // zoxide (and the shell after it) reads plain paths: a part ending in
+        // a dot or space would be stored as another folder on Windows
+        if cfg.zoxide && cfg.update_zoxide && crate::platform::plain_only(path).is_ok() {
+            self.zoxide_add(path);
+        }
+    }
+
+    /// Tell zoxide about `path` on a worker; fire and forget, and a full line
+    /// drops the folder (it is only a hint for another program's database).
+    fn zoxide_add(&mut self, path: &Path) {
+        if self.zox_add_tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<PathBuf>(ZOXIDE_ADD_QUEUE);
+            let runner = Arc::clone(&self.zoxide);
+            let started = std::thread::Builder::new()
+                .name("hdir-zoxide-add".into())
+                .spawn(move || {
+                    while let Ok(p) = rx.recv() {
+                        let _ = runner.add(&p);
+                    }
+                });
+            if started.is_err() {
+                return;
+            }
+            self.zox_add_tx = Some(tx);
+        }
+        if let Some(tx) = &self.zox_add_tx {
+            let _ = tx.try_send(path.to_path_buf());
+        }
+    }
+
+    /// Write visits off the UI thread (one worker, in order, changes sent
+    /// meanwhile saved together); only a failure is reported.
+    fn send_visit_changes(&mut self, changes: Vec<crate::frecency::Change>) {
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        if self.visit_saver.is_none() {
+            let (tx, rx) = mpsc::channel::<Vec<crate::frecency::Change>>();
+            let report = self.spawn_tx.clone();
+            let pending = Arc::clone(&self.visit_pending);
+            let failed = Arc::clone(&self.visit_failed);
+            let commit = Arc::clone(&self.visit_commit);
+            let started = std::thread::Builder::new()
+                .name("hdir-visits".into())
+                .spawn(move || {
+                    // changes that could not be written wait for the next try
+                    let mut carry: Vec<crate::frecency::Change> = Vec::new();
+                    let mut said = false;
+                    while let Ok(first) = rx.recv() {
+                        let mut taken = 1;
+                        let mut batch = std::mem::take(&mut carry);
+                        batch.extend(first);
+                        while let Ok(more) = rx.try_recv() {
+                            batch.extend(more);
+                            taken += 1;
+                        }
+                        match commit(&dir, &batch) {
+                            Ok(()) => {
+                                failed.store(false, Ordering::SeqCst);
+                                said = false;
+                            }
+                            Err(e) => {
+                                failed.store(true, Ordering::SeqCst);
+                                // the first failure only: not at every try
+                                if !said {
+                                    said = true;
+                                    let _ = report.send(crate::tr!(
+                                        "폴더 기록 저장 실패: {e}",
+                                        "Folder history not saved: {e}"
+                                    ));
+                                }
+                                let keep = batch.len().saturating_sub(VISIT_CARRY_MAX);
+                                carry = batch.split_off(keep);
+                            }
+                        }
+                        pending.fetch_sub(taken, Ordering::SeqCst);
+                    }
+                });
+            if started.is_err() {
+                return;
+            }
+            self.visit_saver = Some(tx);
+        }
+        if let Some(tx) = &self.visit_saver {
+            self.visit_pending.fetch_add(1, Ordering::SeqCst);
+            if tx.send(changes).is_err() {
+                self.visit_pending.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Wait (at most `max`) until the visits sent are written; false if not,
+    /// or when the last write failed.
+    pub fn flush_visits(&self, max: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        while self.visit_pending.load(Ordering::SeqCst) > 0 {
+            if start.elapsed() >= max {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        !self.visit_failed.load(Ordering::SeqCst)
+    }
+
     fn tick_search(&mut self) -> bool {
         self.search.as_mut().is_some_and(|s| s.poll())
     }
@@ -4373,6 +4744,7 @@ impl App {
                     MENU_QUICK => self.panel_action(Action::QuickView),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     MENU_JUMP => self.panel_action(Action::FileJump),
+                    MENU_DIRJUMP => self.panel_action(Action::DirJump),
                     MENU_JOBS => self.panel_action(Action::JobList),
                     MENU_PALETTE => {
                         self.panel_action(Action::CommandPalette);
@@ -4492,6 +4864,7 @@ impl App {
             || self.search.is_some()
             || self.jump.is_some()
             || self.palette.is_some()
+            || self.dir_jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -4566,6 +4939,10 @@ impl App {
         }
         if self.jump.is_some() {
             self.handle_jump_key(key);
+            return;
+        }
+        if self.dir_jump.is_some() {
+            self.handle_dir_jump_key(key);
             return;
         }
         if self.compare.is_some() {
@@ -5134,6 +5511,7 @@ impl App {
             || self.search.is_some()
             || self.jump.is_some()
             || self.palette.is_some()
+            || self.dir_jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -5897,6 +6275,7 @@ impl App {
             Action::FileJump => self.open_file_jump(),
             Action::ShowFolder => self.show_entry_folder(),
             Action::CommandPalette => self.open_command_palette(),
+            Action::DirJump => self.open_dir_jump(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
@@ -7789,7 +8168,7 @@ impl App {
         if self.pending_conflict.is_none() && self.pending_large.is_none() {
             return None;
         }
-        if self.jump.is_some() || self.palette.is_some() {
+        if self.jump.is_some() || self.palette.is_some() || self.dir_jump.is_some() {
             // the popup takes every key: the list opens after it is closed
             return Some(crate::tr!(
                 "작업 #{} 답 대기: Esc 후 {}",
@@ -8223,6 +8602,7 @@ impl App {
             | self.tick_tree()
             | self.tick_search()
             | self.tick_jump()
+            | self.tick_dir_jump()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.props.tick()
@@ -8241,6 +8621,7 @@ impl App {
         self.pump_queue();
         let pumped = before != (self.queue.active(), self.job.is_some(), self.task.is_some());
         self.track_history();
+        self.track_visits();
         self.sync_filter();
         // the Classic clock: redraw once the minute it shows has passed
         let minute = self.mode == Mode::Classic
@@ -8956,6 +9337,7 @@ impl App {
             && self.search.is_none()
             && self.jump.is_none()
             && self.palette.is_none()
+            && self.dir_jump.is_none()
             && self.compare.is_none()
             && self.dircmp.is_none()
             && self.rename.is_none()
@@ -10133,6 +10515,14 @@ impl App {
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
         }
+        if let Some(dv) = self.dir_jump.as_mut() {
+            let hint = crate::dirjump_view::hint_line(
+                self.status.as_deref(),
+                notice.as_deref(),
+                crate::dirjump_view::popup_width(frame.area().width),
+            );
+            crate::dirjump_view::render(frame, dv, &self.theme, &hint);
+        }
         if self.job_list.is_some() {
             let cur = self.list_row();
             // what the popup has room for was seen
@@ -10729,6 +11119,7 @@ mod tests {
                 "빠른 보기 (Ctrl+Q)",
                 "열 구성 전환 (Ctrl+L)",
                 "파일 점프 (Ctrl+P)",
+                "폴더 점프 (Alt+Z)",
                 "작업 목록 (Alt+J)",
                 "명령 팔레트 (Ctrl+E)"
             ]
@@ -15801,6 +16192,644 @@ mod tests {
                     .current()
                     .map(|e| app.active_panel().cwd.join(&e.os_name))
             );
+        }
+    }
+
+    // ---- HDIR-176: jump to a favorite or often-visited folder ----
+
+    mod dir_jump {
+        use super::*;
+        use crate::zoxide::{Failure, Fake, Row};
+
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+
+        thread_local! {
+            static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(1_700_000_000) };
+        }
+
+        fn fake_clock() -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + Duration::from_secs(NOW.with(std::cell::Cell::get))
+        }
+
+        fn at(secs: u64) {
+            NOW.with(|n| n.set(1_700_000_000 + secs));
+        }
+
+        fn alt_z(app: &mut App) {
+            press_mods(app, KeyCode::Char('z'), ALT);
+        }
+
+        /// An app on the fixture folder with its own config folder, a clock
+        /// the test sets, and a zoxide that is the given fake (never real).
+        fn dj_app(config: &str, zox: Option<std::sync::Arc<Fake>>) -> (TempDir, TempDir, App) {
+            let (t, mut app) = fixture();
+            let cfg = tempfile::tempdir().unwrap();
+            fs::write(cfg.path().join("config.toml"), config).unwrap();
+            // what `configure` reads, without its language and colour changes
+            app.config_dir = Some(cfg.path().to_path_buf());
+            app.settings = crate::config::load_settings(Some(cfg.path()));
+            app.visits = crate::frecency::load(cfg.path()).db;
+            app.clock = fake_clock;
+            at(0);
+            if let Some(z) = zox {
+                app.zoxide = z;
+            }
+            (t, cfg, app)
+        }
+
+        fn tick_for(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "timed out: {what}"
+                );
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn settle_panel(app: &mut App) {
+            tick_for(app, "load", |a| a.panels[a.active].loading.is_none());
+        }
+
+        fn rows(app: &App) -> Vec<String> {
+            app.dir_jump
+                .as_ref()
+                .expect("the popup is open")
+                .rows()
+                .iter()
+                .map(|c| c.path.display().to_string())
+                .collect()
+        }
+
+        fn visited(app: &App, p: &Path) -> Option<f64> {
+            app.visits
+                .entries()
+                .iter()
+                .find(|e| e.path == p)
+                .map(|e| e.count)
+        }
+
+        #[test]
+        fn alt_z_opens_with_favorites_and_history_and_works_without_zoxide() {
+            let (t, _c, mut app) = dj_app("", None);
+            let (a, b) = (t.path().join("adir"), t.path().join("bdir"));
+            app.favorites =
+                crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::dir(
+                    &a,
+                    Some("라벨 폴더"),
+                )]);
+            app.visits.visit(&b, 1_700_000_000);
+            alt_z(&mut app);
+            assert!(app.dir_jump.is_some());
+            assert_eq!(rows(&app).len(), 2);
+            // the default runner is the disabled one: not found, quietly
+            tick_for(&mut app, "zoxide answer", |a| {
+                a.dir_jump.as_ref().unwrap().zox != crate::dirjump_view::Zox::Loading
+            });
+            assert_eq!(
+                app.dir_jump.as_ref().unwrap().zox,
+                crate::dirjump_view::Zox::Missing
+            );
+            assert_eq!(rows(&app).len(), 2, "own candidates stay");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dir_jump.is_none());
+        }
+
+        #[test]
+        fn ctrl_n_opens_it_too_and_the_menu_and_the_help_list_it() {
+            let (_t, _c, mut app) = dj_app("", None);
+            press_mods(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+            assert!(app.dir_jump.is_some());
+            app.dir_jump = None;
+            app.open_main_menu();
+            let items = menu_items(&app);
+            assert!(items[MENU_DIRJUMP].contains("Alt+Z"), "{items:?}");
+            assert!(items[MENU_JOBS].contains("Alt+J"), "{items:?}");
+            for _ in 0..MENU_DIRJUMP {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dir_jump.is_some());
+            app.dir_jump = None;
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("Alt+Z, Ctrl+N") && help.contains("자주 가는 폴더로 점프"),
+                "{help}"
+            );
+            assert!(help.contains("[폴더 점프 (Alt+Z)]"), "{help}");
+        }
+
+        #[test]
+        fn enter_takes_the_active_panel_there_and_counts_the_visit_at_once() {
+            let (t, _c, mut app) = dj_app("", None);
+            let b = t.path().join("bdir");
+            app.favorites =
+                crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::dir(&b, None)]);
+            alt_z(&mut app);
+            type_str(&mut app, "bdir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dir_jump.is_none());
+            settle_panel(&mut app);
+            app.tick();
+            assert_eq!(app.panels[0].cwd, b);
+            assert_eq!(visited(&app, &b), Some(1.0), "no dwell for a chosen folder");
+            at(1);
+            app.tick();
+            assert_eq!(visited(&app, &b), Some(1.0), "and not counted twice");
+        }
+
+        #[test]
+        fn a_missing_folder_is_reported_the_panel_stays_and_it_is_not_counted() {
+            let (t, _c, mut app) = dj_app("", None);
+            let gone = t.path().join("gone");
+            let before = app.panels[0].cwd.clone();
+            app.visits.visit(&gone, 1_700_000_000);
+            alt_z(&mut app);
+            press(&mut app, KeyCode::Enter);
+            settle_panel(&mut app);
+            app.tick();
+            assert_eq!(app.panels[0].cwd, before);
+            assert!(app.status.is_some(), "the load path says why");
+            assert_eq!(
+                visited(&app, &gone),
+                Some(1.0),
+                "still only the first visit"
+            );
+            // F8 in the popup takes it out of hdir's history, and the file
+            alt_z(&mut app);
+            assert_eq!(rows(&app), [gone.display().to_string()]);
+            press(&mut app, KeyCode::F(8));
+            assert!(rows(&app).is_empty());
+            assert!(visited(&app, &gone).is_none());
+        }
+
+        #[test]
+        fn visits_are_saved_in_their_own_file_and_forgetting_is_saved_too() {
+            let (t, cfg, mut app) = dj_app("", None);
+            let a = t.path().join("adir");
+            std::fs::write(cfg.path().join("favorites.toml"), "paths = [\"/fav\"]\n").unwrap();
+            app.count_visit(&a, 1_700_000_000);
+            assert!(app.flush_visits(Duration::from_secs(5)));
+            let on_disk = crate::frecency::load(cfg.path()).db;
+            assert_eq!(on_disk.len(), 1);
+            alt_z(&mut app);
+            press(&mut app, KeyCode::F(8));
+            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert!(crate::frecency::load(cfg.path()).db.is_empty());
+            assert_eq!(
+                fs::read_to_string(cfg.path().join("favorites.toml")).unwrap(),
+                "paths = [\"/fav\"]\n"
+            );
+        }
+
+        #[test]
+        fn staying_counts_a_visit_but_a_reload_or_passing_through_does_not() {
+            let (t, cfg, mut app) = dj_app("", None);
+            let root = app.panels[0].cwd.clone();
+            app.tick(); // the stay begins
+            at(2);
+            app.tick();
+            assert!(visited(&app, &root).is_none(), "not yet");
+            at(3);
+            app.tick();
+            assert_eq!(visited(&app, &root), Some(1.0));
+            // a reload of the same folder is no new visit
+            app.panels[0].reload();
+            at(100);
+            app.tick();
+            assert_eq!(visited(&app, &root), Some(1.0));
+            // into a folder and straight back: the folder passed is not counted
+            cursor_to(&mut app, "adir");
+            press(&mut app, KeyCode::Enter);
+            settle_panel(&mut app);
+            at(101);
+            app.tick();
+            press(&mut app, KeyCode::Backspace);
+            settle_panel(&mut app);
+            at(102);
+            app.tick();
+            assert_eq!(app.panels[0].cwd, root);
+            assert!(visited(&app, &t.path().join("adir")).is_none());
+            // a second stay in the folder counts again
+            at(105);
+            app.tick();
+            assert_eq!(visited(&app, &root), Some(2.0));
+            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert_eq!(crate::frecency::load(cfg.path()).db.len(), 1);
+        }
+
+        #[test]
+        fn leaving_counts_the_folder_even_after_a_short_stay() {
+            let (_t, cfg, mut app) = dj_app("", None);
+            let root = app.panels[0].cwd.clone();
+            app.tick();
+            at(1);
+            app.finish_visits();
+            assert_eq!(visited(&app, &root), Some(1.0));
+            app.finish_visits();
+            assert_eq!(visited(&app, &root), Some(1.0), "once");
+            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert_eq!(crate::frecency::load(cfg.path()).db.len(), 1);
+        }
+
+        #[test]
+        fn no_config_folder_means_visits_stay_in_memory_without_failing() {
+            let (_t, mut app) = fixture();
+            app.clock = fake_clock;
+            at(0);
+            app.tick();
+            at(5);
+            app.tick();
+            assert_eq!(app.visits.len(), 1);
+            assert!(app.flush_visits(Duration::from_secs(1)));
+        }
+
+        #[test]
+        fn zoxide_rows_arrive_later_and_the_cursor_stays_on_its_row() {
+            let mut fake = Fake::new(Ok(vec![
+                Row {
+                    path: PathBuf::from("/z/hot"),
+                    score: 900.0,
+                },
+                Row {
+                    path: PathBuf::from("/z/other"),
+                    score: 10.0,
+                },
+            ]));
+            std::sync::Arc::get_mut(&mut fake).unwrap().delay = Duration::from_millis(150);
+            let (t, _c, mut app) = dj_app("", Some(fake.clone()));
+            let (a, b) = (t.path().join("adir"), t.path().join("bdir"));
+            app.visits.visit(&a, 1_700_000_000);
+            app.visits.visit(&a, 1_700_000_000);
+            app.visits.visit(&b, 1_700_000_000);
+            alt_z(&mut app);
+            assert_eq!(
+                rows(&app),
+                [a.display().to_string(), b.display().to_string()]
+            );
+            press(&mut app, KeyCode::Down);
+            tick_for(&mut app, "zoxide", |a| {
+                a.dir_jump.as_ref().unwrap().zox != crate::dirjump_view::Zox::Loading
+            });
+            let v = app.dir_jump.as_ref().unwrap();
+            assert_eq!(v.len(), 4);
+            assert_eq!(v.current().unwrap().path, b, "the chosen row did not move");
+            assert_eq!(*fake.listed.lock().unwrap(), 1);
+            press(&mut app, KeyCode::Enter);
+            settle_panel(&mut app);
+            assert_eq!(app.panels[0].cwd, b);
+        }
+
+        #[test]
+        fn a_failing_or_missing_zoxide_is_a_note_in_the_popup_only() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                for (answer, note) in [
+                    (Err(Failure::Missing), "zoxide not found"),
+                    (
+                        Err(Failure::Failed("database locked".into())),
+                        "database locked",
+                    ),
+                ] {
+                    let (_t, _c, mut app) = dj_app("", Some(Fake::new(answer)));
+                    alt_z(&mut app);
+                    tick_for(&mut app, "zoxide", |a| {
+                        a.dir_jump.as_ref().unwrap().zox != crate::dirjump_view::Zox::Loading
+                    });
+                    let text = draw_text(&mut app, 100, 24);
+                    assert!(text.contains(note), "{text}");
+                    assert_eq!(app.status, None, "nothing outside the popup");
+                }
+            });
+        }
+
+        #[test]
+        fn turning_zoxide_off_in_the_config_never_runs_it() {
+            let fake = Fake::new(Ok(vec![]));
+            let (t, _c, mut app) = dj_app(
+                "[dir_jump]\nzoxide = false\nupdate_zoxide = true\n",
+                Some(fake.clone()),
+            );
+            alt_z(&mut app);
+            assert_eq!(
+                app.dir_jump.as_ref().unwrap().zox,
+                crate::dirjump_view::Zox::Off
+            );
+            app.tick();
+            at(5);
+            app.tick();
+            assert_eq!(app.visits.len(), 1, "hdir's own history still counts");
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(*fake.listed.lock().unwrap(), 0);
+            assert!(fake.added.lock().unwrap().is_empty());
+            drop(t);
+        }
+
+        #[test]
+        fn zoxide_is_only_written_to_when_the_option_is_on_and_one_path_per_visit() {
+            // default: never
+            let fake = Fake::new(Ok(vec![]));
+            let (_t, _c, mut app) = dj_app("", Some(fake.clone()));
+            app.tick();
+            at(5);
+            app.tick();
+            assert_eq!(app.visits.len(), 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(fake.added.lock().unwrap().is_empty(), "off by default");
+            // on: the stayed folder, once, as one path
+            let fake = Fake::new(Ok(vec![]));
+            let (t, _c, mut app) = dj_app("[dir_jump]\nupdate_zoxide = true\n", Some(fake.clone()));
+            let root = app.panels[0].cwd.clone();
+            app.tick();
+            at(5);
+            app.tick();
+            app.tick();
+            let start = Instant::now();
+            while fake.added.lock().unwrap().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(*fake.added.lock().unwrap(), [root]);
+            drop(t);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn zoxide_is_not_told_a_path_windows_would_read_as_another_folder() {
+            let fake = Fake::new(Ok(vec![]));
+            let (t, _c, mut app) = dj_app("[dir_jump]\nupdate_zoxide = true\n", Some(fake.clone()));
+            // `foo.` without `\\?\` is read as `foo` by zoxide and the shell
+            app.count_visit(Path::new(r"C:\hdir-test\foo."), 5);
+            app.count_visit(Path::new(r"C:\hdir-test\bar"), 5);
+            let start = Instant::now();
+            while fake.added.lock().unwrap().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                *fake.added.lock().unwrap(),
+                [PathBuf::from(r"C:\hdir-test\bar")]
+            );
+            drop(t);
+        }
+
+        #[test]
+        fn a_job_question_does_not_open_over_the_dir_jump_popup_and_waits_for_alt_j() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (tmp, mut app) = fixture_job();
+                fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+                app.panels[1].reload();
+                select_down(&mut app);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                alt_z(&mut app);
+                assert!(app.dir_jump.is_some());
+                // every answer letter is query text
+                let typed = "oOsSaAkKcC o";
+                type_str(&mut app, typed);
+                let start = Instant::now();
+                while app.pending_conflict.is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                    app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                app.tick();
+                assert!(app.dialog.is_none(), "the question opened over the popup");
+                assert_eq!(app.dir_jump.as_ref().expect("still open").query, typed);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+                let text = draw_text(&mut app, 100, 24);
+                assert!(text.contains("needs an answer"), "{text}");
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(!text.contains("F9 menu"), "{text}");
+                let bottom = text
+                    .lines()
+                    .find(|l| l.contains("needs an answer"))
+                    .unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                press(&mut app, KeyCode::Esc);
+                assert!(app.dir_jump.is_none());
+                press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(&mut app, KeyCode::Enter);
+                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                press(&mut app, KeyCode::Enter); // Skip
+                wait_job(&mut app);
+            });
+        }
+
+        #[test]
+        fn the_active_panels_own_folder_is_left_out_until_something_is_typed() {
+            let (t, _c, mut app) = dj_app("", None);
+            let root = app.panels[0].cwd.clone();
+            let a = t.path().join("adir");
+            app.visits.visit(&root, 1_700_000_000);
+            app.visits.visit(&root, 1_700_000_000);
+            app.visits.visit(&a, 1_700_000_000);
+            alt_z(&mut app);
+            assert_eq!(
+                rows(&app),
+                [a.display().to_string()],
+                "Enter goes somewhere"
+            );
+            let name = root.file_name().unwrap().to_string_lossy().into_owned();
+            type_str(&mut app, &name);
+            assert!(rows(&app).contains(&root.display().to_string()));
+        }
+
+        #[test]
+        fn a_failed_save_is_reported_once_kept_and_tried_again_and_flush_says_so() {
+            use std::sync::Mutex;
+            let (_t, _c, mut app) = dj_app("", None);
+            let calls: Arc<Mutex<Vec<usize>>> = Arc::default();
+            let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (c2, f2) = (Arc::clone(&calls), Arc::clone(&fail));
+            app.visit_commit = Arc::new(move |_, changes| {
+                c2.lock().unwrap().push(changes.len());
+                if f2.load(Ordering::SeqCst) {
+                    Err("disk full".into())
+                } else {
+                    Ok(())
+                }
+            });
+            for n in ["one", "two", "three"] {
+                app.count_visit(Path::new(&format!("/{n}")), 1_700_000_000);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert!(
+                !app.flush_visits(Duration::from_millis(300)) || !calls.lock().unwrap().is_empty()
+            );
+            assert!(
+                !app.flush_visits(Duration::from_millis(100)),
+                "a failed write is not a saved one"
+            );
+            let reports = app.spawn_rx.try_iter().count();
+            assert_eq!(reports, 1, "the error is said once, not at every try");
+            fail.store(false, Ordering::SeqCst);
+            app.count_visit(Path::new("/four"), 1_700_000_000);
+            let start = Instant::now();
+            while !app.flush_visits(Duration::from_millis(10)) {
+                assert!(start.elapsed() < Duration::from_secs(5), "never saved");
+            }
+            let last = *calls.lock().unwrap().last().unwrap();
+            assert_eq!(last, 4, "everything that waited went with the next try");
+        }
+
+        #[test]
+        fn letters_typed_in_the_popup_never_open_the_quit_question_or_answer_one() {
+            let (_t, _c, mut app) = dj_app("", None);
+            alt_z(&mut app);
+            type_str(&mut app, "qy");
+            assert!(app.dialog.is_none() && !app.quit_asking());
+            assert_eq!(app.dir_jump.as_ref().unwrap().query, "qy");
+            assert!(app.running);
+        }
+
+        #[test]
+        fn a_trash_view_panel_is_not_counted() {
+            let (_t, _c, mut app) = dj_app("", None);
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            app.trash_views[1] = Some(TrashView::new(app.panels[1].cwd.clone()));
+            app.tick();
+            at(10);
+            app.tick();
+            app.finish_visits();
+            assert!(app.visits.is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_that_is_not_utf8_is_not_recorded() {
+            use std::os::unix::ffi::OsStrExt;
+            let (_t, _c, mut app) = dj_app("", None);
+            app.count_visit(Path::new(std::ffi::OsStr::from_bytes(b"/bad\xff")), 1);
+            assert!(app.visits.is_empty());
+            app.count_visit(Path::new("/ok"), 1);
+            assert_eq!(app.visits.len(), 1);
+        }
+
+        #[test]
+        fn configure_loads_the_saved_visits_unless_history_is_off() {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut db = crate::frecency::Frecency::default();
+            db.visit(Path::new("/saved"), 1_700_000_000);
+            crate::frecency::save(cfg.path(), &db).unwrap();
+            let (_t, mut app) = fixture();
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            assert_eq!(app.visits.len(), 1);
+            fs::write(
+                cfg.path().join("config.toml"),
+                "[dir_jump]\nhistory = false\n",
+            )
+            .unwrap();
+            let (_t, mut app) = fixture();
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            assert!(app.visits.is_empty(), "not read");
+        }
+
+        #[test]
+        fn history_off_neither_records_nor_reads_nor_writes() {
+            let (_t, cfg, mut app) = dj_app("[dir_jump]\nhistory = false\n", None);
+            let a = app.panels[0].cwd.join("adir");
+            let mut db = crate::frecency::Frecency::default();
+            db.visit(&a, 1_700_000_000);
+            app.visits = db;
+            app.tick();
+            at(10);
+            app.tick();
+            app.finish_visits();
+            assert_eq!(app.visits.len(), 1, "nothing was added");
+            assert!(app.flush_visits(Duration::from_secs(2)));
+            assert!(!cfg.path().join("visits.toml").exists());
+            alt_z(&mut app);
+            assert!(rows(&app).is_empty(), "the old record is not listed");
+            press(&mut app, KeyCode::Esc);
+            alt_z(&mut app);
+            press(&mut app, KeyCode::F(8));
+            assert!(app.flush_visits(Duration::from_secs(2)));
+            assert!(!cfg.path().join("visits.toml").exists());
+        }
+
+        #[test]
+        fn only_one_zoxide_query_runs_at_a_time_and_the_second_popup_gets_the_answer() {
+            let mut fake = Fake::new(Ok(vec![Row {
+                path: PathBuf::from("/z/a"),
+                score: 5.0,
+            }]));
+            std::sync::Arc::get_mut(&mut fake).unwrap().delay = Duration::from_millis(200);
+            let (_t, _c, mut app) = dj_app("", Some(fake.clone()));
+            alt_z(&mut app);
+            press(&mut app, KeyCode::Esc);
+            alt_z(&mut app);
+            tick_for(&mut app, "zoxide", |a| {
+                a.dir_jump.as_ref().unwrap().zox != crate::dirjump_view::Zox::Loading
+            });
+            assert_eq!(*fake.listed.lock().unwrap(), 1);
+            assert_eq!(rows(&app), ["/z/a"]);
+        }
+
+        #[test]
+        fn a_thread_that_cannot_start_ends_the_loading_note() {
+            let (_t, _c, mut app) = dj_app("", Some(Fake::new(Ok(vec![]))));
+            app.zox_spawn = |_| Err(std::io::Error::other("no threads"));
+            alt_z(&mut app);
+            let v = app.dir_jump.as_ref().unwrap();
+            assert!(
+                matches!(&v.zox, crate::dirjump_view::Zox::Failed(m) if m.contains("no threads")),
+                "{:?}",
+                v.zox
+            );
+            assert!(!app.zox_inflight);
+        }
+
+        #[test]
+        fn an_archive_panel_does_not_open_it_like_favorites_and_history() {
+            for a in [Action::Favorites, Action::History, Action::DirJump] {
+                assert!(
+                    matches!(
+                        archive_block(a, true, false),
+                        Some(ArchiveBlock::Unsupported)
+                    ),
+                    "{a:?}"
+                );
+            }
+            assert!(archive_block(Action::DirJump, false, true).is_none());
+        }
+
+        #[test]
+        fn the_popup_is_drawn_over_the_panels_in_both_languages_and_in_a_small_window() {
+            for (lang, title, hint) in [
+                (crate::i18n::Lang::En, "Jump to folder", "Enter go"),
+                (crate::i18n::Lang::Ko, "폴더 점프", "Enter 이동"),
+            ] {
+                crate::i18n::with_lang(lang, || {
+                    let (t, _c, mut app) = dj_app("", None);
+                    app.visits.visit(&t.path().join("adir"), 1_700_000_000);
+                    alt_z(&mut app);
+                    let rows = draw_app(&mut app, 80, 24);
+                    assert!(rows[0].contains(title), "{}", rows[0]);
+                    assert!(rows[1].starts_with("│> "), "{}", rows[1]);
+                    assert!(rows.iter().any(|r| r.contains("adir") && r.contains("·H·")));
+                    assert!(rows[23].contains(hint), "{}", rows[23]);
+                    // wider than the popup: the panels show on both sides
+                    let wide = draw_app(&mut app, 140, 30);
+                    assert!(wide.iter().any(|r| r.contains(title)), "{wide:?}");
+                    assert!(!wide[0].contains(title), "the panels show around it");
+                    let small = draw_app(&mut app, 30, 6);
+                    assert!(small[5].contains("Esc"), "{}", small[5]);
+                    let tiny = draw_app(&mut app, 8, 2);
+                    assert_eq!(tiny.len(), 2);
+                });
+            }
         }
     }
 
@@ -25449,6 +26478,75 @@ mod tests {
         }
 
         #[test]
+        fn the_folder_jump_on_a_remote_panel_goes_to_the_local_folder_like_f11() {
+            let (t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert_eq!(app.active, 1);
+            let there = crate::platform::canonicalize(&t.path().join("adir")).unwrap();
+            app.visits.visit(&t.path().join("gone"), 1_700_000_000);
+            app.visits.visit(&there, 1_700_000_000);
+            app.visits.visit(&there, 1_700_000_000);
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
+            assert!(app.dir_jump.is_some(), "it opens on a remote panel");
+            // a folder that is not there: checked on a worker, the panel stays
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[1].location.is_remote());
+            let start = Instant::now();
+            while app.status.is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.panels[1].location.is_remote(), "the panel stays");
+            // a folder that is: the panel leaves the server for it
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            let start = Instant::now();
+            while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(app.panels[1].cwd, there);
+        }
+
+        #[test]
+        fn a_remote_panel_is_not_counted_and_a_folder_chosen_from_it_is_counted_at_once() {
+            let (t, mut app, _f) = env();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            connect_prod(&mut app);
+            let remote_cwd = app.panels[1].cwd.clone();
+            app.tick();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+            app.tick();
+            assert!(
+                !app.visits.entries().iter().any(|e| e.path == remote_cwd),
+                "a server's folder is never recorded"
+            );
+            let there = crate::platform::canonicalize(&t.path().join("adir")).unwrap();
+            for _ in 0..3 {
+                app.visits.visit(&there, 1_700_000_000);
+            }
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            let start = Instant::now();
+            while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.tick();
+            let n = app
+                .visits
+                .entries()
+                .iter()
+                .find(|e| e.path == there)
+                .map(|e| e.count);
+            assert_eq!(n, Some(4.0), "counted without the 3 second stay");
+        }
+
+        #[test]
         fn a_pair_cannot_be_saved_from_a_remote_panel_but_replaces_it_when_chosen() {
             let (t, mut app, _f) = env();
             let (l, r) = (t.path().join("adir"), t.path().join("bdir"));
@@ -26115,6 +27213,51 @@ mod tests {
             settle(&mut app);
             assert!(!app.panels[0].location.is_archive());
             assert_eq!(app.panels[0].cwd, home);
+        }
+
+        #[test]
+        fn an_archive_panel_is_not_counted_as_a_visit() {
+            let (_t, mut app) = env();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            open_zip(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            app.visit_watch = [None, None];
+            app.visits = crate::frecency::Frecency::default();
+            app.tick();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+            app.tick();
+            app.finish_visits();
+            let archived = app.panels[0].cwd.clone();
+            assert!(
+                !app.visits.entries().iter().any(|e| e.path == archived),
+                "{:?}",
+                app.visits.entries()
+            );
+        }
+
+        #[test]
+        fn leaving_from_an_archive_panel_does_not_count_its_pending_stay() {
+            let (_t, mut app) = env();
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            open_zip(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            app.visits = crate::frecency::Frecency::default();
+            let archived = app.panels[0].cwd.clone();
+            // a stay that would be counted if the panel were a local folder
+            app.visit_watch = [
+                Some(VisitWatch {
+                    path: archived.clone(),
+                    since: 1_700_000_000,
+                    counted: false,
+                }),
+                None,
+            ];
+            app.finish_visits();
+            assert!(
+                !app.visits.entries().iter().any(|e| e.path == archived),
+                "{:?}",
+                app.visits.entries()
+            );
         }
 
         #[test]
