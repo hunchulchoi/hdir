@@ -29,11 +29,17 @@ impl History {
 }
 
 /// One row of the hotlist (the F11 list): a folder with an optional label,
-/// or a separator line.
+/// a left + right folder pair (both panels move at once), or a separator
+/// line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotEntry {
     Dir {
         path: PathBuf,
+        label: Option<String>,
+    },
+    Pair {
+        left: PathBuf,
+        right: PathBuf,
         label: Option<String>,
     },
     Separator,
@@ -57,21 +63,59 @@ impl HotEntry {
         }
     }
 
+    pub fn pair(left: impl Into<PathBuf>, right: impl Into<PathBuf>, label: Option<&str>) -> Self {
+        HotEntry::Pair {
+            left: left.into(),
+            right: right.into(),
+            label: label.and_then(clean_label),
+        }
+    }
+
     pub fn is_separator(&self) -> bool {
         matches!(self, HotEntry::Separator)
     }
 
+    /// The folder of a [`HotEntry::Dir`] (`None` for a pair or a separator).
     pub fn path(&self) -> Option<&Path> {
         match self {
             HotEntry::Dir { path, .. } => Some(path),
-            HotEntry::Separator => None,
+            _ => None,
+        }
+    }
+
+    /// The (left, right) folders of a [`HotEntry::Pair`].
+    pub fn pair_paths(&self) -> Option<(&Path, &Path)> {
+        match self {
+            HotEntry::Pair { left, right, .. } => Some((left, right)),
+            _ => None,
         }
     }
 
     pub fn label(&self) -> Option<&str> {
         match self {
-            HotEntry::Dir { label, .. } => label.as_deref(),
+            HotEntry::Dir { label, .. } | HotEntry::Pair { label, .. } => label.as_deref(),
             HotEntry::Separator => None,
+        }
+    }
+
+    /// Both entries point at the same place(s), whatever their labels.
+    /// Separators are never "the same".
+    pub fn same_place(&self, other: &HotEntry) -> bool {
+        match (self, other) {
+            (HotEntry::Dir { path: a, .. }, HotEntry::Dir { path: b, .. }) => a == b,
+            (
+                HotEntry::Pair {
+                    left: l1,
+                    right: r1,
+                    ..
+                },
+                HotEntry::Pair {
+                    left: l2,
+                    right: r2,
+                    ..
+                },
+            ) => l1 == l2 && r1 == r2,
+            _ => false,
         }
     }
 }
@@ -95,6 +139,11 @@ impl Hotlist {
                 HotEntry::Dir { path, label } => {
                     if !out.contains(&path) {
                         out.entries.push(HotEntry::Dir { path, label });
+                    }
+                }
+                pair @ HotEntry::Pair { .. } => {
+                    if !out.entries.iter().any(|e| e.same_place(&pair)) {
+                        out.entries.push(pair);
                     }
                 }
                 HotEntry::Separator => out.entries.push(HotEntry::Separator),
@@ -141,6 +190,27 @@ impl Hotlist {
         self.entries.iter().any(|e| e.path() == Some(path))
     }
 
+    pub fn contains_pair(&self, left: &Path, right: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.pair_paths() == Some((left, right)))
+    }
+
+    /// Add a left + right pair at the end; `false` when that pair is
+    /// already there (a plain folder never counts as the same).
+    pub fn add_pair(&mut self, left: &Path, right: &Path, label: Option<&str>) -> bool {
+        if self.contains_pair(left, right) {
+            return false;
+        }
+        self.entries.push(HotEntry::pair(left, right, label));
+        true
+    }
+
+    /// The index of the entry that points where `like` does.
+    pub fn position_of(&self, like: &HotEntry) -> Option<usize> {
+        self.entries.iter().position(|e| e.same_place(like))
+    }
+
     /// Add a folder at the end; `false` when it is already there.
     pub fn add(&mut self, path: &Path, label: Option<&str>) -> bool {
         if self.contains(path) {
@@ -154,7 +224,7 @@ impl Hotlist {
     /// `index`. `false` for a separator or a bad index.
     pub fn set_label(&mut self, index: usize, label: Option<&str>) -> bool {
         match self.entries.get_mut(index) {
-            Some(HotEntry::Dir { label: l, .. }) => {
+            Some(HotEntry::Dir { label: l, .. } | HotEntry::Pair { label: l, .. }) => {
                 *l = label.and_then(clean_label);
                 true
             }
@@ -200,7 +270,7 @@ impl Hotlist {
     }
 
     /// The quick number (1-9) of the entry at `index`: the first nine
-    /// folders count, separators do not.
+    /// folders and pairs count, separators do not.
     pub fn number_of(&self, index: usize) -> Option<usize> {
         let e = self.entries.get(index)?;
         if e.is_separator() {
@@ -227,9 +297,14 @@ impl Hotlist {
             .map(|(i, _)| i)
     }
 
-    /// The folder with quick number `n`.
+    /// The folder with quick number `n` (`None` when that entry is a pair).
     pub fn numbered(&self, n: usize) -> Option<&Path> {
-        self.entries.get(self.index_of_number(n)?)?.path()
+        self.numbered_entry(n)?.path()
+    }
+
+    /// The entry (folder or pair) with quick number `n`.
+    pub fn numbered_entry(&self, n: usize) -> Option<&HotEntry> {
+        self.entries.get(self.index_of_number(n)?)
     }
 
     /// Folders with their labels, separators left out.
@@ -258,6 +333,8 @@ struct FavoritesFile {
 #[serde(default)]
 struct EntryFile {
     path: Option<String>,
+    left: Option<String>,
+    right: Option<String>,
     label: Option<String>,
     separator: bool,
 }
@@ -291,8 +368,32 @@ fn folders(l: &Hotlist) -> Vec<&Path> {
 
 /// Warn about a folder listed twice under different labels.
 fn duplicate_label_warnings(items: &[HotEntry], warnings: &mut Vec<String>) {
+    let mut seen_pairs: Vec<(&Path, &Path, Option<&str>)> = Vec::new();
     let mut seen: Vec<(&Path, Option<&str>)> = Vec::new();
     for e in items {
+        if let HotEntry::Pair { left, right, label } = e {
+            match seen_pairs
+                .iter()
+                .find(|(l, r, _)| *l == left.as_path() && *r == right.as_path())
+            {
+                Some((_, _, l)) if *l != label.as_deref() => {
+                    let one = |p: &Path| {
+                        let s = p.display().to_string();
+                        s.chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect::<String>()
+                    };
+                    let shown = format!("{} ⇄ {}", one(left), one(right));
+                    warnings.push(crate::tr!(
+                        "favorites.toml: 같은 폴더 쌍이 다른 이름으로 또 있어 첫 항목만 씀: {shown}",
+                        "favorites.toml: the pair has another label too, the first is used: {shown}"
+                    ));
+                }
+                Some(_) => {}
+                None => seen_pairs.push((left, right, label.as_deref())),
+            }
+            continue;
+        }
         let HotEntry::Dir { path, label } = e else {
             continue;
         };
@@ -351,14 +452,17 @@ fn merge_by_paths(full: &Hotlist, by_paths: &Hotlist, warnings: &mut Vec<String>
     if same_order {
         let mut anchor: Option<&Path> = None;
         for e in full.entries() {
-            match e.path() {
-                Some(p) if b.contains(&p) => anchor = Some(p),
-                Some(_) => {}
-                None => {
+            match e {
+                HotEntry::Dir { path, .. } if b.contains(&path.as_path()) => {
+                    anchor = Some(path);
+                }
+                HotEntry::Separator => {
                     if let Some(a) = anchor {
                         after.push(a.to_path_buf());
                     }
                 }
+                // a folder that is gone, or a pair (not in `paths` at all)
+                _ => {}
             }
         }
     }
@@ -374,6 +478,14 @@ fn merge_by_paths(full: &Hotlist, by_paths: &Hotlist, warnings: &mut Vec<String>
             out.push(HotEntry::Separator);
         }
     }
+    // `paths` knows nothing of pairs (an older hdir does not write them):
+    // they stay, at the end
+    out.extend(
+        full.entries()
+            .iter()
+            .filter(|e| e.pair_paths().is_some())
+            .cloned(),
+    );
     Hotlist::from_entries(out)
 }
 
@@ -410,10 +522,30 @@ pub fn parse_favorites_checked(text: &str) -> Loaded {
     let items: Option<Vec<HotEntry>> = f.entries.map(|entries| {
         entries
             .into_iter()
-            .filter_map(|e| match (e.separator, e.path) {
-                (true, _) => Some(HotEntry::Separator),
-                (false, Some(p)) => Some(HotEntry::dir(expand_tilde(&p), e.label.as_deref())),
-                (false, None) => {
+            .filter_map(|e| match (e.separator, e.path, e.left, e.right) {
+                (true, ..) => Some(HotEntry::Separator),
+                (false, Some(p), l, r) => {
+                    if l.is_some() || r.is_some() {
+                        warnings.push(crate::tr!(
+                            "favorites.toml: path와 left/right가 함께 있는 항목은 path만 씀",
+                            "favorites.toml: an entry with path and left/right uses only path"
+                        ));
+                    }
+                    Some(HotEntry::dir(expand_tilde(&p), e.label.as_deref()))
+                }
+                (false, None, Some(l), Some(r)) => Some(HotEntry::pair(
+                    expand_tilde(&l),
+                    expand_tilde(&r),
+                    e.label.as_deref(),
+                )),
+                (false, None, Some(_), None) | (false, None, None, Some(_)) => {
+                    warnings.push(crate::tr!(
+                        "favorites.toml: left·right 중 하나만 있는 항목은 건너뜀",
+                        "favorites.toml: an entry with only one of left/right is skipped"
+                    ));
+                    None
+                }
+                (false, None, None, None) => {
                     warnings.push(crate::tr!(
                         "favorites.toml: 경로 없는 항목은 건너뜀",
                         "favorites.toml: an entry without a path is skipped"
@@ -473,10 +605,25 @@ pub fn favorites_toml(list: &Hotlist) -> (String, usize) {
                     tables.push_str(&format!("label = {}\n", toml_str(l)));
                 }
             }
+            // pairs live only in `entries`: `paths` is the older hdir's list
+            HotEntry::Pair { left, right, label } => {
+                let (Some(l), Some(r)) = (left.to_str(), right.to_str()) else {
+                    skipped += 1;
+                    continue;
+                };
+                tables.push_str(&format!(
+                    "\n[[entries]]\nleft = {}\nright = {}\n",
+                    toml_str(l),
+                    toml_str(r)
+                ));
+                if let Some(l) = label {
+                    tables.push_str(&format!("label = {}\n", toml_str(l)));
+                }
+            }
         }
     }
     let mut out = String::from(
-        "# hdir favorites (F11)\n# `paths` decides which folders there are and their order (edit it by\n# hand if you like); `entries` adds labels and separators.\npaths = [\n",
+        "# hdir favorites (F11)\n# `paths` decides which folders there are and their order (edit it by\n# hand if you like); `entries` adds labels, separators and left/right pairs.\npaths = [\n",
     );
     for p in paths {
         out.push_str(&format!("  {p},\n"));
@@ -593,6 +740,9 @@ mod tests {
             .iter()
             .map(|e| match e {
                 HotEntry::Dir { path, .. } => path.display().to_string(),
+                HotEntry::Pair { left, right, .. } => {
+                    format!("{}+{}", left.display(), right.display())
+                }
                 HotEntry::Separator => "-".into(),
             })
             .collect()
@@ -958,5 +1108,223 @@ mod tests {
         std::fs::write(favorites_file(t.path()), "paths = [").unwrap();
         let l = load_favorites_checked(Some(t.path()));
         assert!(l.broken && l.list.is_empty() && l.warnings.len() == 1);
+    }
+
+    // ---- HDIR-161: left + right pairs ----
+
+    fn pair(l: &str, r: &str) -> HotEntry {
+        HotEntry::pair(l, r, None)
+    }
+
+    #[test]
+    fn a_pair_is_added_once_and_never_collides_with_a_folder() {
+        let mut l = list(vec![dir("/a")]);
+        assert!(l.add_pair(Path::new("/a"), Path::new("/b"), None));
+        assert!(!l.add_pair(Path::new("/a"), Path::new("/b"), Some("again")));
+        assert!(
+            l.add_pair(Path::new("/b"), Path::new("/a"), None),
+            "swapped sides are another pair"
+        );
+        assert!(l.add(Path::new("/b"), None), "a folder is not a pair");
+        assert_eq!(l.len(), 4);
+        assert!(l.contains_pair(Path::new("/a"), Path::new("/b")));
+        assert!(l.contains(Path::new("/b")), "the folder /b is not the pair");
+        let l = list(vec![pair("/a", "/b"), pair("/a", "/b"), dir("/a")]);
+        assert_eq!(paths(&l), ["/a+/b", "/a"], "doubles are dropped on load");
+    }
+
+    #[test]
+    fn pairs_take_quick_numbers_and_labels_like_folders() {
+        let mut l = list(vec![dir("/a"), HotEntry::Separator, pair("/b", "/c")]);
+        assert_eq!(l.number_of(2), Some(2));
+        assert_eq!(l.numbered_entry(2), Some(&pair("/b", "/c")));
+        assert_eq!(l.numbered(2), None, "not a plain folder");
+        assert!(l.set_label(2, Some(" 작업\n쌍 ")));
+        assert_eq!(l.entries()[2], HotEntry::pair("/b", "/c", Some("작업 쌍")));
+        assert_eq!(l.entries()[2].label(), Some("작업 쌍"));
+        assert!(l.set_label(2, None));
+        assert_eq!(l.position_of(&pair("/b", "/c")), Some(2));
+        assert_eq!(l.position_of(&pair("/c", "/b")), None);
+        assert_eq!(l.position_of(&dir("/b")), None);
+        assert_eq!(l.places().len(), 1, "the tree list has folders only");
+        assert_eq!(l.move_by(2, -1), Some(1));
+        assert_eq!(paths(&l), ["/a", "/b+/c"], "the separator went to the edge");
+    }
+
+    #[test]
+    fn pairs_round_trip_and_stay_out_of_paths() {
+        let l = list(vec![
+            dir("/a"),
+            HotEntry::pair("/홈/내 문서", "/srv/a \"q\" b", Some("쌍 \"1\"")),
+            HotEntry::Separator,
+            pair("C:\\Users\\me", "/줄\n바꿈"),
+            dir("/z"),
+        ]);
+        let text = favorites_toml(&l).0;
+        let (back, w) = parse_favorites(&text);
+        assert!(w.is_empty(), "{w:?}\n{text}");
+        assert_eq!(back, l, "{text}");
+        let old: toml::Table = toml::from_str(&text).unwrap();
+        let old_paths: Vec<&str> = old["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(old_paths, ["/a", "/z"], "an older hdir sees folders only");
+        // `entries` carries the pair; an older hdir ignores the unknown
+        // fields of such an entry (see the compatibility test below)
+        assert!(text.contains("left = ") && text.contains("right = "));
+    }
+
+    /// The file shape the previous release reads (copied from it).
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct OldFavoritesFile {
+        paths: Option<Vec<String>>,
+        entries: Option<Vec<OldEntryFile>>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct OldEntryFile {
+        path: Option<String>,
+        label: Option<String>,
+        separator: bool,
+    }
+
+    #[test]
+    fn the_file_with_pairs_still_parses_in_the_previous_shape() {
+        let l = list(vec![
+            labeled("/a", "A"),
+            HotEntry::pair("/l", "/r", Some("쌍")),
+            HotEntry::Separator,
+            dir("/b"),
+        ]);
+        let text = favorites_toml(&l).0;
+        let old: OldFavoritesFile = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert_eq!(old.paths.unwrap(), ["/a", "/b"], "folders intact");
+        let entries = old.entries.unwrap();
+        assert_eq!(entries.len(), 4);
+        let with_path: Vec<_> = entries.iter().filter_map(|e| e.path.as_deref()).collect();
+        assert_eq!(with_path, ["/a", "/b"]);
+        // the pair is an entry without a path there (it is skipped, with a notice)
+        assert!(entries[1].path.is_none() && !entries[1].separator);
+        assert_eq!(entries[1].label.as_deref(), Some("쌍"));
+    }
+
+    #[test]
+    fn a_pair_does_not_turn_into_a_separator_when_paths_is_edited() {
+        let entries = [
+            "path = \"/a\"",
+            "left = \"/l\"\nright = \"/r\"",
+            "path = \"/b\"",
+        ];
+        let (l, w) = parse_favorites(&file(&["/a", "/b", "/new"], &entries));
+        assert_eq!(
+            l.entries(),
+            [dir("/a"), dir("/b"), dir("/new"), pair("/l", "/r")],
+            "no separator appears"
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn a_path_with_left_and_right_and_two_labels_for_one_pair_are_reported() {
+        let (l, w) = parse_favorites("[[entries]]\npath = \"/a\"\nleft = \"/l\"\nright = \"/r\"\n");
+        assert_eq!(l.entries(), [dir("/a")]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (l, w) = parse_favorites(
+            "[[entries]]\nleft = \"/l\"\nright = \"/r\"\nlabel = \"1\"\n\n[[entries]]\nleft = \"/l\"\nright = \"/r\"\nlabel = \"2\"\n",
+        );
+        assert_eq!(l.entries(), [HotEntry::pair("/l", "/r", Some("1"))]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (_, w) = parse_favorites(
+            "[[entries]]\nleft = \"/l\"\nright = \"/r\"\n\n[[entries]]\nleft = \"/l\"\nright = \"/r\"\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn pairs_do_not_make_paths_look_edited() {
+        let text = file(
+            &["/a"],
+            &[
+                "path = \"/a\"",
+                "left = \"/l\"\nright = \"/r\"\nlabel = \"P\"",
+            ],
+        );
+        let (l, w) = parse_favorites(&text);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            l.entries(),
+            [dir("/a"), HotEntry::pair("/l", "/r", Some("P"))]
+        );
+        // only pairs, empty paths
+        let text = file(&[], &["left = \"/l\"\nright = \"/r\""]);
+        let (l, w) = parse_favorites(&text);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(l.entries(), [pair("/l", "/r")]);
+    }
+
+    #[test]
+    fn a_hand_edited_paths_keeps_the_pairs_at_the_end() {
+        let entries = [
+            "left = \"/l\"\nright = \"/r\"",
+            "path = \"/a\"\nlabel = \"A\"",
+            "path = \"/b\"",
+        ];
+        let (l, w) = parse_favorites(&file(&["/b", "/a", "/new"], &entries));
+        assert_eq!(
+            l.entries(),
+            [dir("/b"), labeled("/a", "A"), dir("/new"), pair("/l", "/r")]
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("paths"), "{w:?}");
+    }
+
+    #[test]
+    fn a_half_pair_is_skipped_with_a_warning() {
+        let (l, w) = parse_favorites("[[entries]]\nleft = \"/l\"\n\n[[entries]]\npath = \"/a\"\n");
+        assert_eq!(l.entries(), [dir("/a")]);
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pair_with_a_non_utf8_side_is_skipped_when_saving() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/x\xff"));
+        let l = list(vec![
+            pair("/a", "/b"),
+            HotEntry::pair("/ok", bad.clone(), None),
+            HotEntry::pair(bad, "/ok", None),
+            dir("/z"),
+        ]);
+        let (text, skipped) = favorites_toml(&l);
+        assert_eq!(skipped, 2);
+        let (back, w) = parse_favorites(&text);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(paths(&back), ["/a+/b", "/z"]);
+    }
+
+    #[test]
+    fn a_pair_saves_and_loads_through_the_config_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let l = list(vec![HotEntry::pair(
+            "/srv/공유 폴더",
+            "/tmp/o'k",
+            Some("공유"),
+        )]);
+        save_favorites(t.path(), &l).unwrap();
+        assert_eq!(load_favorites(Some(t.path())), (l, Vec::new()));
+    }
+
+    #[test]
+    fn the_duplicate_pair_warning_is_one_line() {
+        let (_, w) = parse_favorites(
+            "[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"1\"\n\n[[entries]]\nleft = \"/l\\n/x\"\nright = \"/r\"\nlabel = \"2\"\n",
+        );
+        assert!(w.len() == 1 && !w[0].contains('\n'), "{w:?}");
     }
 }

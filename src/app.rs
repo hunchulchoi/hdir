@@ -102,15 +102,22 @@ pub enum PendingAction {
         panel: usize,
         entries: Vec<TrashEntry>,
     },
-    /// Favorites list: the label of the folder `path` (empty clears it).
+    /// Favorites list: the label of the folder or pair `target` (empty
+    /// clears it).
     FavoriteLabel {
-        path: PathBuf,
+        target: crate::places::HotEntry,
         /// The list row to come back to.
         row: usize,
     },
     /// Favorites list: add the folder `path` under the typed label.
     FavoriteAdd {
         path: PathBuf,
+        row: usize,
+    },
+    /// Favorites list: add the left + right pair under the typed label.
+    FavoritePairAdd {
+        left: PathBuf,
+        right: PathBuf,
         row: usize,
     },
 }
@@ -202,6 +209,73 @@ struct PlaceChoice {
     /// The folder it showed, and the one it was loading.
     from: (PathBuf, Option<PathBuf>),
     dir: PathBuf,
+}
+
+/// A hotlist pair chosen and waiting for its folders to be checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairChoice {
+    id: u64,
+    left: PathBuf,
+    right: PathBuf,
+    /// The connection generation when it was chosen.
+    generation: u64,
+    /// Where each panel was then; the choice is void once one has moved on.
+    from: [PanelSpot; 2],
+    /// Its check has been started (it waits while too many are running).
+    asked: bool,
+}
+
+/// Where a panel was when a pair was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PanelSpot {
+    cwd: PathBuf,
+    loading: Option<PathBuf>,
+    remote: bool,
+    archive: bool,
+}
+
+/// Sends a failure answer when dropped before the real one was sent.
+struct PairGuard {
+    tx: Sender<PairAnswer>,
+    id: u64,
+    sent: bool,
+}
+
+impl Drop for PairGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send((self.id, false, false));
+        }
+    }
+}
+
+/// A worker's verdict on the two folders of the pair request `id`.
+type PairAnswer = (u64, bool, bool);
+
+/// Why a pair cannot be saved or used right now.
+fn pair_unsupported() -> String {
+    crate::i18n::t(
+        "원격·압축 파일·휴지통 패널의 좌우 폴더 쌍은 아직 지원하지 않음",
+        "Pairs of left+right folders are not supported yet for remote, archive or trash panels",
+    )
+    .into()
+}
+
+/// How wide one side of a pair may be in the list.
+const PAIR_SIDE_WIDTH: usize = 28;
+
+/// `s` with control characters turned into spaces.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `left ⇄ right` for the F11 list: one line, each side cut at the front so
+/// that the ends (the folder names) stay visible.
+fn pair_text(left: &Path, right: &Path) -> String {
+    let side = |p: &Path| ui::tail_width(&one_line(&ui::tilde_path(p)), PAIR_SIDE_WIDTH);
+    format!("{} ⇄ {}", side(left), side(right))
 }
 
 /// Status while a choice waits for its check to start.
@@ -939,6 +1013,14 @@ pub struct App {
     place_asked: Vec<PathBuf>,
     place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
+    /// Answers about a hotlist pair: (request id, left listable, right
+    /// listable). Only the latest request (`pair_wanted`) is acted on.
+    pair_tx: Sender<PairAnswer>,
+    pair_rx: Receiver<PairAnswer>,
+    pair_wanted: Option<PairChoice>,
+    pair_seq: u64,
+    /// Pair checks started and not answered yet.
+    pair_running: usize,
     /// The time source of the Classic clock (fixed in tests).
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
@@ -982,6 +1064,7 @@ impl App {
     pub fn with_trash(left: PathBuf, right: PathBuf, trash: Arc<dyn TrashBackend>) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel();
         let (place_tx, place_rx) = mpsc::channel();
+        let (pair_tx, pair_rx) = mpsc::channel();
         let (tree_tx, tree_rx) = mpsc::channel();
         let (connect_tx, connect_rx) = mpsc::channel();
         let shell = std::env::var("SHELL")
@@ -1104,6 +1187,11 @@ impl App {
             place_rx,
             place_asked: Vec::new(),
             place_wanted: None,
+            pair_tx,
+            pair_rx,
+            pair_wanted: None,
+            pair_seq: 0,
+            pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
@@ -1275,6 +1363,20 @@ impl App {
                     notes.push(String::new());
                     rules.push(true);
                 }
+                crate::places::HotEntry::Pair { left, right, label } => {
+                    let shown = pair_text(left, right);
+                    match label {
+                        Some(l) => {
+                            items.push(format!("{num}⇄ {l}"));
+                            notes.push(shown);
+                        }
+                        None => {
+                            items.push(format!("{num}{shown}"));
+                            notes.push(String::new());
+                        }
+                    }
+                    rules.push(false);
+                }
                 crate::places::HotEntry::Dir { path, label } => {
                     let shown = ui::tilde_path(path);
                     match label {
@@ -1303,8 +1405,8 @@ impl App {
 
     /// Ctrl+1..9: go to favorite number `n` without opening the list.
     fn jump_favorite(&mut self, n: usize) {
-        match self.favorites.numbered(n).map(Path::to_path_buf) {
-            Some(p) => self.go_to_place(p),
+        match self.favorites.numbered_entry(n).cloned() {
+            Some(e) => self.go_to_entry(e),
             None => {
                 self.status = Some(crate::tr!(
                     "즐겨찾기 {n}번이 없음",
@@ -1449,9 +1551,10 @@ impl App {
         else {
             return;
         };
-        let Some(path) = e.path().map(Path::to_path_buf) else {
+        if e.is_separator() {
             return;
-        };
+        }
+        let target = e.clone();
         let current = e.label().unwrap_or("").to_string();
         self.menu = None;
         self.dialog = Some((
@@ -1460,7 +1563,7 @@ impl App {
                 crate::i18n::t("표시 이름 (비우면 경로):", "Label (empty = show the path):"),
                 &current,
             ),
-            PendingAction::FavoriteLabel { path, row },
+            PendingAction::FavoriteLabel { target, row },
         ));
     }
 
@@ -1470,6 +1573,11 @@ impl App {
         match action {
             Action::Rename => self.ask_favorite_rename(row),
             Action::AddLabeled => self.ask_favorite_label(row),
+            Action::AddPair => {
+                self.menu = None;
+                self.add_favorite_pair();
+            }
+            Action::AddPairLabeled => self.ask_favorite_pair_label(row),
             Action::ItemUp | Action::ItemDown => {
                 let delta = if action == Action::ItemUp { -1 } else { 1 };
                 if let Some(to) = entry.and_then(|i| self.favorites.move_by(i, delta)) {
@@ -1488,12 +1596,235 @@ impl App {
         true
     }
 
-    /// A digit in the favorites list: go to that numbered folder.
+    /// A digit in the favorites list: go to that numbered folder or pair.
     fn favorites_digit(&mut self, n: usize) {
-        if let Some(p) = self.favorites.numbered(n).map(Path::to_path_buf) {
+        if let Some(e) = self.favorites.numbered_entry(n).cloned() {
             self.menu = None;
-            self.go_to_place(p);
+            self.go_to_entry(e);
         }
+    }
+
+    /// Go to a hotlist entry: a folder in the active panel, or both panels
+    /// at once for a pair. A separator is nothing to go to.
+    fn go_to_entry(&mut self, entry: crate::places::HotEntry) {
+        match entry {
+            crate::places::HotEntry::Dir { path, .. } => self.go_to_place(path),
+            crate::places::HotEntry::Pair { left, right, .. } => self.go_to_pair(left, right),
+            crate::places::HotEntry::Separator => {}
+        }
+    }
+
+    /// Move the left panel to `left` and the right one to `right`, but only
+    /// when both can be read (checked on a worker: a stat can hang on a dead
+    /// mount); otherwise neither moves and the status says which folder.
+    fn go_to_pair(&mut self, left: PathBuf, right: PathBuf) {
+        if self.trash_views.iter().any(Option::is_some) {
+            self.status = Some(pair_unsupported());
+            return;
+        }
+        // the later choice wins over a folder still being checked
+        self.place_wanted = None;
+        self.pair_seq += 1;
+        let spot = |p: &Panel| PanelSpot {
+            cwd: p.cwd.clone(),
+            loading: p.loading.as_ref().map(|l| l.dir.clone()),
+            remote: p.location.is_remote(),
+            archive: p.location.is_archive(),
+        };
+        self.pair_wanted = Some(PairChoice {
+            id: self.pair_seq,
+            left,
+            right,
+            generation: self.connect_gen,
+            from: [spot(&self.panels[0]), spot(&self.panels[1])],
+            asked: false,
+        });
+        self.status = None;
+        self.start_pair_check();
+        if self.pair_waits() {
+            self.status = Some(place_wait_msg().into());
+        }
+    }
+
+    /// Whether the latest pair choice is queued: no check started for it.
+    fn pair_waits(&self) -> bool {
+        self.pair_wanted.as_ref().is_some_and(|w| !w.asked)
+    }
+
+    /// Forget a pair still being checked (something else was chosen).
+    fn cancel_pair(&mut self) {
+        if self.pair_wanted.take().is_some() && self.status.as_deref() == Some(place_wait_msg()) {
+            self.status = None;
+        }
+    }
+
+    /// Ask about the latest pair on a worker, unless that is already under
+    /// way or too many checks are running.
+    fn start_pair_check(&mut self) {
+        if self.pair_running >= PLACE_CHECKS {
+            return;
+        }
+        let Some(w) = self.pair_wanted.as_mut().filter(|w| !w.asked) else {
+            return;
+        };
+        let (id, l, r) = (w.id, w.left.clone(), w.right.clone());
+        let (tx, check) = (self.pair_tx.clone(), Arc::clone(&self.place_check));
+        let started = std::thread::Builder::new()
+            .name("hdir-pair".into())
+            .spawn(move || {
+                // a check that panics still answers (as a failure)
+                let mut guard = PairGuard {
+                    tx,
+                    id,
+                    sent: false,
+                };
+                let answer = (id, check(&l), check(&r));
+                guard.sent = true;
+                let _ = guard.tx.send(answer);
+            });
+        match started {
+            Ok(_) => {
+                w.asked = true;
+                self.pair_running += 1;
+                if self.status.as_deref() == Some(place_wait_msg()) {
+                    self.status = None; // it was queued, now it runs
+                }
+            }
+            Err(e) => {
+                self.pair_wanted = None;
+                self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
+            }
+        }
+    }
+
+    /// The panels or the connections changed since `w` was chosen.
+    fn pair_void(&self, w: &PairChoice) -> bool {
+        let moved = |i: usize| {
+            let (p, from) = (&self.panels[i], &w.from[i]);
+            p.cwd != from.cwd && from.loading.as_ref() != Some(&p.cwd)
+                || p.location.is_remote() != from.remote
+                || p.location.is_archive() != from.archive
+        };
+        w.generation != self.connect_gen
+            || self.trash_views.iter().any(Option::is_some)
+            || moved(0)
+            || moved(1)
+    }
+
+    /// Apply the finished check of the latest pair choice.
+    fn tick_pair(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((id, left_ok, right_ok)) = self.pair_rx.try_recv() {
+            self.pair_running = self.pair_running.saturating_sub(1);
+            if self.pair_wanted.as_ref().is_some_and(|w| self.pair_void(w)) {
+                self.cancel_pair();
+                changed = true;
+            }
+            let Some(choice) = self.pair_wanted.take_if(|w| w.id == id) else {
+                self.start_pair_check(); // a slot is free for a waiting choice
+                continue; // an older choice: dropped
+            };
+            changed = true;
+            if self.status.as_deref() == Some(place_wait_msg()) {
+                self.status = None;
+            }
+            if left_ok && right_ok {
+                self.go_local_dir(0, choice.left);
+                self.go_local_dir(1, choice.right);
+            } else {
+                let bad: Vec<String> = [(left_ok, &choice.left), (right_ok, &choice.right)]
+                    .iter()
+                    .filter(|(ok, _)| !ok)
+                    .map(|(_, p)| ui::tilde_path(p))
+                    .collect();
+                let shown = bad.join(", ");
+                self.status = Some(crate::tr!(
+                    "폴더를 열 수 없음: {shown}",
+                    "Cannot open the folder: {shown}"
+                ));
+            }
+        }
+        changed
+    }
+
+    /// The pair "add" would add (left cwd, right cwd), or `None` with the
+    /// reason in the status line: a side that is not a plain local folder,
+    /// a path that is not UTF-8, or a pair already in the list.
+    fn pair_candidate(&mut self) -> Option<(PathBuf, PathBuf)> {
+        let plain = |app: &App, i: usize| {
+            let p = &app.panels[i];
+            !(p.location.is_remote() || p.location.is_archive() || app.trash_views[i].is_some())
+        };
+        if !plain(self, 0) || !plain(self, 1) {
+            self.status = Some(pair_unsupported());
+            return None;
+        }
+        let (left, right) = (self.panels[0].cwd.clone(), self.panels[1].cwd.clone());
+        for p in [&left, &right] {
+            if p.to_str().is_none() {
+                let shown = one_line(&p.to_string_lossy());
+                self.status = Some(crate::tr!(
+                    "UTF-8이 아닌 경로는 즐겨찾기에 넣을 수 없음: {shown}",
+                    "A path that is not UTF-8 cannot be a favorite: {shown}"
+                ));
+                return None;
+            }
+        }
+        if self.favorites.contains_pair(&left, &right) {
+            self.status = Some(crate::tr!(
+                "이미 즐겨찾기에 있음: {}",
+                "Already in favorites: {}",
+                pair_text(&left, &right)
+            ));
+            return None;
+        }
+        Some((left, right))
+    }
+
+    /// `p`: add the current pair.
+    fn add_favorite_pair(&mut self) {
+        if let Some((l, r)) = self.pair_candidate() {
+            self.add_favorite_pair_paths(&l, &r, None);
+        }
+    }
+
+    /// Add the pair; `false` when it was already there.
+    fn add_favorite_pair_paths(&mut self, left: &Path, right: &Path, label: Option<&str>) -> bool {
+        let shown = pair_text(left, right);
+        if !self.favorites.add_pair(left, right, label) {
+            self.status = Some(crate::tr!(
+                "이미 즐겨찾기에 있음: {shown}",
+                "Already in favorites: {shown}"
+            ));
+            return false;
+        }
+        self.status = Some(crate::tr!(
+            "즐겨찾기에 추가: {shown}",
+            "Added to favorites: {shown}"
+        ));
+        self.save_favorites();
+        true
+    }
+
+    /// `P`: ask for a label, then add the current pair (the refusals come
+    /// before the question).
+    fn ask_favorite_pair_label(&mut self, row: usize) {
+        let Some((left, right)) = self.pair_candidate() else {
+            self.menu = None;
+            return;
+        };
+        self.menu = None;
+        self.dialog = Some((
+            Dialog::input_optional(
+                crate::i18n::t("즐겨찾기 쌍 추가", "Add favorite pair"),
+                crate::i18n::t(
+                    "표시 이름 (비우면 경로):",
+                    "Label (empty = show the paths):",
+                ),
+                "",
+            ),
+            PendingAction::FavoritePairAdd { left, right, row },
+        ));
     }
 
     /// Delete the entry at menu row `row` and reopen the list there.
@@ -1502,14 +1833,16 @@ impl App {
             return;
         };
         self.open_favorites(row.min(self.favorites.len()));
-        self.status = Some(match e.path() {
-            Some(p) => {
-                let shown = ui::tilde_path(p);
-                crate::tr!(
-                    "즐겨찾기에서 지움: {shown}",
-                    "Removed from favorites: {shown}"
-                )
-            }
+        let shown = match &e {
+            crate::places::HotEntry::Dir { path, .. } => Some(ui::tilde_path(path)),
+            crate::places::HotEntry::Pair { left, right, .. } => Some(pair_text(left, right)),
+            crate::places::HotEntry::Separator => None,
+        };
+        self.status = Some(match shown {
+            Some(shown) => crate::tr!(
+                "즐겨찾기에서 지움: {shown}",
+                "Removed from favorites: {shown}"
+            ),
             None => crate::i18n::t("구분선을 지움", "Separator removed").to_string(),
         });
         self.save_favorites();
@@ -1633,6 +1966,7 @@ impl App {
     /// Take the active panel to the local folder `dir`. A missing folder is
     /// reported and the panel stays where it is.
     fn go_to_place(&mut self, dir: PathBuf) {
+        self.cancel_pair();
         let idx = self.active;
         if !self.panels[idx].location.is_remote() {
             // a local panel loads it on the loader and keeps its folder on error
@@ -2389,7 +2723,10 @@ impl App {
             let before = self.status.clone();
             self.check_place();
             changed |= self.status != before;
-            if !self.place_waits() && self.status.as_deref() == Some(place_wait_msg()) {
+            if !self.place_waits()
+                && !self.pair_waits()
+                && self.status.as_deref() == Some(place_wait_msg())
+            {
                 self.status = None;
                 changed = true;
             }
@@ -2515,11 +2852,10 @@ impl App {
                         self.add_favorite();
                     }
                     MenuEvent::Chosen(i) => {
-                        let path = self.favorites.entries().get(i - 1).and_then(|e| e.path());
-                        let path = path.map(Path::to_path_buf);
+                        let entry = self.favorites.entries().get(i - 1).cloned();
                         self.menu = None;
-                        if let Some(p) = path {
-                            self.go_to_place(p);
+                        if let Some(e) = entry {
+                            self.go_to_entry(e);
                         }
                     }
                     MenuEvent::Delete(i) if i > 0 => self.delete_favorite(i),
@@ -3629,6 +3965,8 @@ impl App {
             | Action::ItemDown
             | Action::Separator
             | Action::AddLabeled
+            | Action::AddPair
+            | Action::AddPairLabeled
             | Action::Search
             | Action::SearchNext => {}
         }
@@ -4946,6 +5284,7 @@ impl App {
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
         let spawned = self.tick_spawn()
             | self.tick_place()
+            | self.tick_pair()
             | self.tick_tree()
             | self.tick_search()
             | self.tick_compare()
@@ -5983,15 +6322,34 @@ impl App {
                 }
             }
             (
-                PendingAction::FavoriteAdd { row, .. } | PendingAction::FavoriteLabel { row, .. },
+                PendingAction::FavoritePairAdd { left, right, row },
+                DialogResult::Submitted(label),
+            ) => {
+                if self.add_favorite_pair_paths(&left, &right, Some(&label)) {
+                    let said = self.status.take();
+                    let row = self
+                        .favorites
+                        .entries()
+                        .iter()
+                        .position(|e| e.pair_paths() == Some((left.as_path(), right.as_path())))
+                        .map_or(0, |i| i + 1);
+                    self.open_favorites(row);
+                    self.status = said;
+                } else {
+                    // already there (added meanwhile): back to the list
+                    let said = self.status.take();
+                    self.open_favorites(row);
+                    self.status = said;
+                }
+            }
+            (
+                PendingAction::FavoriteAdd { row, .. }
+                | PendingAction::FavoritePairAdd { row, .. }
+                | PendingAction::FavoriteLabel { row, .. },
                 DialogResult::Cancelled,
             ) => self.open_favorites(row),
-            (PendingAction::FavoriteLabel { path, .. }, DialogResult::Submitted(label)) => {
-                let at = self
-                    .favorites
-                    .entries()
-                    .iter()
-                    .position(|e| e.path() == Some(path.as_path()));
+            (PendingAction::FavoriteLabel { target, .. }, DialogResult::Submitted(label)) => {
+                let at = self.favorites.position_of(&target);
                 match at {
                     Some(i) if self.favorites.set_label(i, Some(&label)) => {
                         self.open_favorites(i + 1);
@@ -8746,6 +9104,552 @@ mod tests {
         ] {
             assert!(readme.contains(want), "README lacks {want}");
         }
+    }
+
+    // ---- HDIR-161: left + right folder pairs in the hotlist ----
+
+    /// An app (with a config dir) whose left panel shows `a dir` and the
+    /// right panel `한글 dir`, both new folders under the start folder.
+    fn pair_app() -> (TempDir, TempDir, App, PathBuf, PathBuf) {
+        let (t, mut app) = fixture();
+        let cfg = tempfile::tempdir().unwrap();
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        let root = app.panels[0].cwd.clone();
+        let (l, r) = (root.join("a dir"), root.join("한글 it's"));
+        fs::create_dir(&l).unwrap();
+        fs::create_dir(&r).unwrap();
+        app.go_local_dir(0, l.clone());
+        app.go_local_dir(1, r.clone());
+        settle(&mut app);
+        (t, cfg, app, l, r)
+    }
+
+    /// Tick until the pair check and the loads it started are over.
+    fn settle_pair(app: &mut App) {
+        let start = Instant::now();
+        while app.pair_wanted.is_some() || app.panels.iter().any(|p| p.loading.is_some()) {
+            assert!(start.elapsed() < Duration::from_secs(5), "pair timed out");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.tick();
+    }
+
+    #[test]
+    fn p_in_the_list_adds_the_current_pair_and_saves_it() {
+        let (_t, cfg, mut app, l, r) = pair_app();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.favorites.entries(), [HotEntry::pair(&l, &r, None)]);
+        assert!(
+            app.status.as_deref().unwrap().contains("추가"),
+            "{:?}",
+            app.status
+        );
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // the same pair twice: said, not added
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.status.as_deref().unwrap().contains("이미"));
+        assert_eq!(app.favorites.len(), 1);
+        // the plain add is another thing: a pair does not block the folder
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.len(), 2);
+        // swapped sides are another pair (the sides are left and right, not
+        // active and other)
+        app.go_local_dir(0, r.clone());
+        app.go_local_dir(1, l.clone());
+        settle(&mut app);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.favorites.len(), 3);
+    }
+
+    #[test]
+    fn shift_p_asks_for_a_label_first() {
+        let (_t, cfg, mut app, l, r) = pair_app();
+        press(&mut app, KeyCode::F(11));
+        shift(&mut app, KeyCode::Char('P'));
+        assert!(app.menu.is_none());
+        assert!(matches!(
+            &app.dialog,
+            Some((Dialog::Input { .. }, PendingAction::FavoritePairAdd { left, right, .. }))
+                if *left == l && *right == r
+        ));
+        assert!(app.favorites.is_empty(), "nothing before the answer");
+        type_str(&mut app, "웹 \"작업\"");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.favorites.entries(),
+            [HotEntry::pair(&l, &r, Some("웹 \"작업\""))]
+        );
+        assert!(app.menu.is_some(), "back on the list");
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 1, "on the new row");
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        // the pair is there now: said before any question
+        press(&mut app, KeyCode::Char('P'));
+        assert!(app.dialog.is_none(), "already there: said before asking");
+        assert!(app.status.as_deref().unwrap().contains("이미"));
+    }
+
+    #[test]
+    fn a_pair_is_refused_when_a_side_is_not_a_plain_local_folder() {
+        let (_t, _cfg, mut app, _l, _r) = pair_app();
+        app.trash_views[1] = Some(TrashView::new(app.panels[1].cwd.clone()));
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.favorites.is_empty());
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap()
+                .contains("아직 지원하지 않음"),
+            "{:?}",
+            app.status
+        );
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('P'));
+        assert!(app.dialog.is_none() && app.favorites.is_empty());
+    }
+
+    #[test]
+    fn the_list_tells_pairs_from_folders() {
+        let (_t, mut app) = fixture();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::dir("/srv/web", None),
+            HotEntry::pair("/srv/a", "/srv/b", None),
+            HotEntry::pair("/srv/c", "/srv/d", Some("작업\n쌍")),
+        ]);
+        press(&mut app, KeyCode::F(11));
+        let m = &app.menu.as_ref().unwrap().menu;
+        assert_eq!(m.items[1], "1 /srv/web");
+        assert_eq!(m.items[2], "2 /srv/a ⇄ /srv/b");
+        assert_eq!(m.items[3], "3 ⇄ 작업 쌍");
+        assert_eq!(m.notes[3], "/srv/c ⇄ /srv/d");
+        // long sides are cut at the front so that both stay visible
+        let long = format!("/very/long/{}/left", "x".repeat(80));
+        app.favorites = Hotlist::from_entries(vec![HotEntry::pair(&long, "/r/ight\n", None)]);
+        app.open_favorites(0);
+        let item = &app.menu.as_ref().unwrap().menu.items[1];
+        assert!(
+            item.contains("…") && item.contains("left ⇄ /r/ight "),
+            "{item}"
+        );
+        assert!(!item.contains('\n'));
+        assert!(
+            unicode_width::UnicodeWidthStr::width(item.as_str()) < 80,
+            "{item}"
+        );
+    }
+
+    #[test]
+    fn the_list_with_a_pair_looks_like_this() {
+        let (_t, mut app) = fixture();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::dir("/srv/web", None),
+            HotEntry::pair("/srv/a", "/srv/b", None),
+            HotEntry::pair("/srv/c", "/srv/d", Some("작업")),
+        ]);
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            app.open_favorites(2);
+            let text = draw_text(&mut app, 60, 14);
+            for want in [
+                "│ + Add current folder",
+                "│ 1 /srv/web",
+                "│ 2 /srv/a ⇄ /srv/b",
+                "│ 3 ⇄ 작업  /srv/c ⇄ /srv/d",
+            ] {
+                assert!(text.contains(want), "{want}\n{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn choosing_a_pair_moves_both_panels_and_keeps_the_active_side() {
+        let (_t, _cfg, mut app, l, r) = pair_app();
+        let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+        app.favorites = Hotlist::from_entries(vec![HotEntry::pair(&l, &r, None)]);
+        // both panels somewhere else, the right one active
+        app.go_local_dir(0, root.clone());
+        app.go_local_dir(1, root.join("adir"));
+        settle(&mut app);
+        app.active = 1;
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.menu.is_none());
+        settle_pair(&mut app);
+        assert_eq!(
+            (app.panels[0].cwd.clone(), app.panels[1].cwd.clone()),
+            (l.clone(), r.clone())
+        );
+        assert_eq!(app.active, 1, "the active side stays");
+        // both visits are in the history
+        press(&mut app, KeyCode::F(12));
+        let items = menu_items(&app);
+        assert!(
+            items.iter().any(|i| i.ends_with("a dir"))
+                && items.iter().any(|i| i.ends_with("한글 it's")),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn a_pair_has_a_quick_number_and_a_hotlist_key() {
+        let (_t, _cfg, mut app, l, r) = pair_app();
+        let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::dir(root.join("adir"), None),
+            HotEntry::Separator,
+            HotEntry::pair(&l, &r, None),
+        ]);
+        let start = |app: &mut App| {
+            app.go_local_dir(0, root.clone());
+            app.go_local_dir(1, root.clone());
+            settle(app);
+        };
+        start(&mut app);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('2'));
+        settle_pair(&mut app);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&l, &r));
+        start(&mut app);
+        app.panel_action(Action::Hotlist2);
+        settle_pair(&mut app);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&l, &r));
+    }
+
+    #[test]
+    fn a_pair_with_a_missing_folder_moves_neither_panel() {
+        for gone_left in [true, false] {
+            let (_t, _cfg, mut app, l, r) = pair_app();
+            let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+            app.favorites = Hotlist::from_entries(vec![HotEntry::pair(&l, &r, None)]);
+            app.go_local_dir(0, root.clone());
+            app.go_local_dir(1, root.join("bdir"));
+            settle(&mut app);
+            fs::remove_dir(if gone_left { &l } else { &r }).unwrap();
+            press(&mut app, KeyCode::F(11));
+            press(&mut app, KeyCode::Char('1'));
+            settle_pair(&mut app);
+            assert_eq!(app.panels[0].cwd, root, "left stays");
+            assert_eq!(app.panels[1].cwd, root.join("bdir"), "right stays");
+            let said = app.status.clone().unwrap();
+            assert!(said.contains("열 수 없음"), "{said}");
+            let shown = ui::tilde_path(if gone_left { &l } else { &r });
+            assert!(said.contains(&shown), "names the folder: {said}");
+            assert_eq!(app.favorites.len(), 1, "the entry stays");
+        }
+    }
+
+    #[test]
+    fn the_pair_check_runs_off_the_ui_thread_and_only_the_latest_counts() {
+        let (_t, _cfg, mut app, l, r) = pair_app();
+        let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+        app.favorites = Hotlist::from_entries(vec![HotEntry::pair(&l, &r, None)]);
+        app.go_local_dir(0, root.clone());
+        app.go_local_dir(1, root.clone());
+        settle(&mut app);
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let g = Arc::clone(&gate);
+        app.place_check = Arc::new(move |_| {
+            let open = g.0.lock().unwrap();
+            drop(g.1.wait_timeout_while(open, Duration::from_secs(10), |o| !*o));
+            true
+        });
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert_eq!(app.panels[0].cwd, root, "not decided on the UI thread");
+        assert!(app.pair_wanted.is_some());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        settle_pair(&mut app);
+        assert_eq!(app.panels[0].cwd, l);
+        assert_eq!(app.panels[1].cwd, r);
+    }
+
+    #[test]
+    fn labels_move_and_delete_work_on_pairs_too() {
+        let (_t, cfg, mut app, l, r) = pair_app();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::dir(&l, None),
+            HotEntry::pair(&l, &r, None),
+            HotEntry::pair(&r, &l, Some("뒤집음")),
+        ]);
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(2));
+        assert!(matches!(
+            &app.dialog,
+            Some((Dialog::Input { .. }, PendingAction::FavoriteLabel { .. }))
+        ));
+        type_str(&mut app, "쌍");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.favorites.entries()[1].label(), Some("쌍"));
+        assert_eq!(
+            app.favorites.entries()[2],
+            HotEntry::pair(&r, &l, Some("뒤집음")),
+            "the other pair is not touched"
+        );
+        assert_eq!(app.menu.as_ref().unwrap().menu.cursor, 2);
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(
+            app.favorites.entries()[0].pair_paths(),
+            Some((l.as_path(), r.as_path()))
+        );
+        press(&mut app, KeyCode::Char('-'));
+        assert!(app.favorites.entries()[1].is_separator());
+        assert_eq!(saved(&app, &cfg), app.favorites);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Delete);
+        assert!(
+            app.favorites
+                .entries()
+                .iter()
+                .all(|e| e.pair_paths() != Some((l.as_path(), r.as_path())))
+        );
+        assert!(app.status.as_deref().unwrap().contains("지움"));
+        assert_eq!(saved(&app, &cfg), app.favorites);
+    }
+
+    #[test]
+    fn the_tree_leaves_pairs_out() {
+        let (t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        app.favorites = Hotlist::from_entries(vec![
+            HotEntry::pair(root.join("adir"), root.join("bdir"), None),
+            HotEntry::dir(root.join("adir"), None),
+        ]);
+        tree_inside(&mut app, t.path());
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        let n = app
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows()
+            .iter()
+            .filter(|r| r.kind == crate::tree::RowKind::Place && r.path == root.join("adir"))
+            .count();
+        assert_eq!(n, 1, "the folder, not the pair");
+    }
+
+    #[test]
+    fn the_readme_describes_pairs() {
+        let readme = include_str!("../README.md");
+        for want in ["left = ", "right = ", "add_pair", "add_pair_labeled", "⇄"] {
+            assert!(readme.contains(want), "README lacks {want}");
+        }
+    }
+
+    // ---- HDIR-161 review fixes ----
+
+    /// Make the folder checks wait until the returned opener is called;
+    /// the counter says how many checks have started.
+    fn hold_checks(app: &mut App) -> (impl Fn() + use<>, Arc<std::sync::atomic::AtomicUsize>) {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (g, s) = (Arc::clone(&gate), Arc::clone(&started));
+        app.place_check = Arc::new(move |_| {
+            s.fetch_add(1, Ordering::SeqCst);
+            let open = g.0.lock().unwrap();
+            drop(g.1.wait_timeout_while(open, Duration::from_secs(10), |o| !*o));
+            true
+        });
+        let open = move || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        };
+        (open, started)
+    }
+
+    /// Both panels in the start folder, `pair_app`'s pair in the list.
+    fn pair_ready() -> (TempDir, App, PathBuf, PathBuf, PathBuf) {
+        let (t, cfg, mut app, l, r) = pair_app();
+        let root = app.panels[0].cwd.parent().unwrap().to_path_buf();
+        app.favorites = Hotlist::from_entries(vec![HotEntry::pair(&l, &r, None)]);
+        app.go_local_dir(0, root.clone());
+        app.go_local_dir(1, root.clone());
+        settle(&mut app);
+        drop(cfg);
+        (t, app, root, l, r)
+    }
+
+    #[test]
+    fn a_pair_is_dropped_when_a_panel_moved_while_it_was_checked() {
+        let (_t, mut app, root, _l, _r) = pair_ready();
+        let (open, _) = hold_checks(&mut app);
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert!(app.pair_wanted.is_some());
+        app.go_local_dir(1, root.join("bdir"));
+        settle(&mut app);
+        open();
+        let start = Instant::now();
+        while app.pair_wanted.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, root, "left did not move");
+        assert_eq!(app.panels[1].cwd, root.join("bdir"));
+    }
+
+    #[test]
+    fn choosing_a_folder_cancels_a_pending_pair_and_a_pair_cancels_a_pending_folder() {
+        let (_t, mut app, root, _l, _r) = pair_ready();
+        let (open, _) = hold_checks(&mut app);
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        app.go_to_place(root.join("adir"));
+        assert!(app.pair_wanted.is_none(), "the later choice wins");
+        settle(&mut app);
+        open();
+        for _ in 0..30 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle(&mut app);
+        assert_eq!(app.panels[0].cwd, root.join("adir"));
+        assert_eq!(app.panels[1].cwd, root, "the pair never landed");
+        // and the other way round
+        app.place_wanted = Some(PlaceChoice {
+            panel: 0,
+            generation: app.connect_gen,
+            from: (app.panels[0].cwd.clone(), None),
+            dir: root.clone(),
+        });
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert!(app.place_wanted.is_none());
+    }
+
+    #[test]
+    fn only_a_queued_pair_says_it_waits() {
+        let (_t, mut app, _root, _l, _r) = pair_ready();
+        let (open, started) = hold_checks(&mut app);
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()), "started");
+        for _ in 1..PLACE_CHECKS {
+            app.go_to_entry(app.favorites.entries()[0].clone());
+        }
+        wait_for("checks start", || {
+            started.load(Ordering::SeqCst) >= PLACE_CHECKS
+        });
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()));
+        // every slot taken: this one queues
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        assert_eq!(app.status.as_deref(), Some(place_wait_msg()));
+        // a late answer for a folder choice that was dropped says nothing
+        app.place_tx.send((PathBuf::from("/gone"), true)).unwrap();
+        app.tick();
+        assert_eq!(app.status.as_deref(), Some(place_wait_msg()));
+        open();
+        settle_pair(&mut app);
+        assert_ne!(app.status.as_deref(), Some(place_wait_msg()));
+    }
+
+    #[test]
+    fn a_panicking_pair_check_still_answers_and_frees_its_slot() {
+        let (_t, mut app, root, _l, _r) = pair_ready();
+        app.place_check = Arc::new(|_| panic!("check blew up"));
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        settle_pair(&mut app);
+        assert_eq!(app.pair_running, 0);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&root, &root));
+        assert!(app.status.as_deref().unwrap().contains("열 수 없음"));
+    }
+
+    #[test]
+    fn a_trash_view_opened_while_the_pair_was_checked_drops_it() {
+        let (_t, mut app, root, _l, _r) = pair_ready();
+        let (open, _) = hold_checks(&mut app);
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        app.trash_views[0] = Some(TrashView::new(root.clone()));
+        open();
+        let start = Instant::now();
+        while app.pair_wanted.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        settle(&mut app);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&root, &root));
+    }
+
+    #[test]
+    fn pair_checks_never_pile_up_threads() {
+        let (_t, mut app, _root, l, r) = pair_ready();
+        let (open, started) = hold_checks(&mut app);
+        for _ in 0..PLACE_CHECKS + 3 {
+            app.go_to_entry(app.favorites.entries()[0].clone());
+        }
+        wait_for("checks start", || {
+            started.load(Ordering::SeqCst) >= PLACE_CHECKS
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(started.load(Ordering::SeqCst), PLACE_CHECKS, "capped");
+        open();
+        settle_pair(&mut app);
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&l, &r));
+    }
+
+    #[test]
+    fn a_pair_with_both_folders_missing_names_both() {
+        let (_t, mut app, _root, l, r) = pair_ready();
+        fs::remove_dir(&l).unwrap();
+        fs::remove_dir(&r).unwrap();
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        settle_pair(&mut app);
+        let said = app.status.clone().unwrap();
+        for p in [&l, &r] {
+            assert!(said.contains(&ui::tilde_path(p)), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_pair_replaces_an_archive_panel_like_a_normal_jump() {
+        let (_t, mut app, root, l, r) = pair_ready();
+        let zip = root.join("z.zip");
+        archive_app::make_zip(&zip);
+        app.go_local_dir(0, root.clone());
+        settle(&mut app);
+        cursor_to(&mut app, "z.zip");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert!(app.panels[0].location.is_archive());
+        app.active = 1;
+        app.go_to_entry(app.favorites.entries()[0].clone());
+        settle_pair(&mut app);
+        assert!(!app.panels[0].location.is_archive());
+        assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&l, &r));
+    }
+
+    #[test]
+    fn an_add_that_finds_the_pair_already_there_returns_to_the_list() {
+        let (_t, _cfg, mut app, l, r) = pair_app();
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('P'));
+        assert!(app.dialog.is_some());
+        app.favorites.add_pair(&l, &r, None);
+        type_str(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert!(app.menu.is_some(), "the list is back");
+        assert!(app.status.as_deref().unwrap().contains("이미"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_pair_path_is_shown_on_one_line_when_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_t, _cfg, mut app, _l, _r) = pair_app();
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/x\n\xff"));
+        app.panels[1].cwd = bad;
+        press(&mut app, KeyCode::F(11));
+        press(&mut app, KeyCode::Char('p'));
+        let said = app.status.clone().unwrap();
+        assert!(said.contains("UTF-8") && !said.contains('\n'), "{said:?}");
+        assert!(app.favorites.is_empty());
     }
 
     #[test]
@@ -14085,7 +14989,10 @@ mod tests {
 
         /// A probe that blocks for `f.txt` until `open` is set (text), and
         /// answers `Ok(false)` at once for any other file.
-        fn gated_probe(open: &Arc<AtomicBool>, calls: &Arc<AtomicUsize>) -> TextProbe {
+        fn gated_probe(
+            open: &Arc<AtomicBool>,
+            calls: &Arc<std::sync::atomic::AtomicUsize>,
+        ) -> TextProbe {
             let (open, calls) = (Arc::clone(open), Arc::clone(calls));
             Arc::new(move |p| {
                 calls.fetch_add(1, AO::SeqCst);
@@ -16766,6 +17673,93 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(app.panels[1].cwd, there);
+        }
+
+        #[test]
+        fn a_pair_cannot_be_saved_from_a_remote_panel_but_replaces_it_when_chosen() {
+            let (t, mut app, _f) = env();
+            let (l, r) = (t.path().join("adir"), t.path().join("bdir"));
+            let (l, r) = (
+                crate::platform::canonicalize(&l).unwrap(),
+                crate::platform::canonicalize(&r).unwrap(),
+            );
+            connect_prod(&mut app);
+            assert!(app.panels[1].location.is_remote());
+            press(&mut app, KeyCode::F(11));
+            press(&mut app, KeyCode::Char('p'));
+            assert!(app.favorites.is_empty());
+            assert!(
+                app.status
+                    .as_deref()
+                    .unwrap()
+                    .contains("아직 지원하지 않음"),
+                "{:?}",
+                app.status
+            );
+            // choosing one leaves the server, like a plain favorite does
+            app.favorites =
+                crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::pair(
+                    &l, &r, None,
+                )]);
+            press(&mut app, KeyCode::F(11));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            tick_until(&mut app, |a| {
+                a.pair_wanted.is_none()
+                    && !a.panels[1].location.is_remote()
+                    && a.panels.iter().all(|p| p.loading.is_none())
+            });
+            assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&l, &r));
+        }
+
+        #[test]
+        fn a_pair_check_that_ends_after_a_connect_moves_nothing() {
+            let (t, mut app, _f) = env();
+            let (l, r) = (t.path().join("adir"), t.path().join("bdir"));
+            app.favorites =
+                crate::places::Hotlist::from_entries(vec![crate::places::HotEntry::pair(
+                    &l, &r, None,
+                )]);
+            let (open, _) = hold_checks(&mut app);
+            app.go_to_entry(app.favorites.entries()[0].clone());
+            connect_prod(&mut app);
+            assert!(app.panels[1].location.is_remote());
+            open();
+            tick_until(&mut app, |a| a.pair_wanted.is_none());
+            wait_remote(&mut app);
+            assert!(app.panels[1].location.is_remote(), "the server stays");
+            assert_ne!(app.panels[0].cwd, l);
+        }
+
+        #[test]
+        fn only_the_latest_pair_chosen_is_applied() {
+            for first_late in [true, false] {
+                let (t, mut app, _f) = env();
+                let mk = |n: &str| {
+                    let d = t.path().join(n);
+                    fs::create_dir(&d).unwrap();
+                    crate::platform::canonicalize(&d).unwrap()
+                };
+                let (a1, a2, b1, b2) = (mk("a1"), mk("a2"), mk("b1"), mk("b2"));
+                app.favorites = crate::places::Hotlist::from_entries(vec![
+                    crate::places::HotEntry::pair(&a1, &a2, None),
+                    crate::places::HotEntry::pair(&b1, &b2, None),
+                ]);
+                let (go, _) = held_checks(&mut app);
+                app.go_to_entry(app.favorites.entries()[0].clone());
+                app.go_to_entry(app.favorites.entries()[1].clone());
+                let order = if first_late {
+                    ["b1", "b2", "a1", "a2"]
+                } else {
+                    ["a1", "a2", "b1", "b2"]
+                };
+                for n in order {
+                    go(n);
+                }
+                tick_until(&mut app, |a| a.pair_wanted.is_none());
+                tick_until(&mut app, |a| a.panels.iter().all(|p| p.loading.is_none()));
+                assert_eq!((&app.panels[0].cwd, &app.panels[1].cwd), (&b1, &b2));
+            }
         }
 
         /// A check that answers only when told to: `go(name)` lets the folder
