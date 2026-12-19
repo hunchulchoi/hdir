@@ -3242,6 +3242,8 @@ impl App {
                 if waiting {
                     start_now = self.find_due.is_some();
                 } else {
+                    // still gathering: the best hit so far is where it stays
+                    tree.search_fuzzy_land();
                     tree.search_accept();
                     self.stop_find();
                 }
@@ -13007,6 +13009,30 @@ mod tests {
         assert!(tree.cursor().ends_with("문서함"), "{:?}", tree.cursor());
         gate.release();
         settle_find(&mut app);
+        wait_until("the walkers are gone", || live(&app) == 0);
+    }
+
+    #[test]
+    fn fuzzy_enter_during_the_gathering_keeps_the_best_hit_so_far_not_the_start() {
+        let (_t, mut app, root, gate) = fuzzy_find_tree();
+        fs::create_dir_all(root.join("fz-h/x")).unwrap();
+        gate.hold(&root.join("fz-h/x"));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        ctrl_g(&mut app);
+        type_keys(&mut app, "문함");
+        start_find_now(&mut app);
+        gate.wait_stuck(1);
+        wait_until("the hits arrive", || {
+            app.tick();
+            app.tree.as_ref().unwrap().search_status().1 == 2
+        });
+        assert!(!app.tree.as_ref().unwrap().search_landed());
+        press(&mut app, KeyCode::Enter);
+        let tree = app.tree.as_ref().unwrap();
+        assert!(!tree.search_active(), "Enter ends the search");
+        assert!(tree.cursor().ends_with("문서함"), "{:?}", tree.cursor());
+        gate.release();
         wait_until("the walkers are gone", || live(&app) == 0);
     }
 
