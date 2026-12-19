@@ -11,7 +11,11 @@ use ratatui::crossterm::event;
 fn main() -> ExitCode {
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
-    let launch = match startup::prepare(std::env::args_os().skip(1), true) {
+    let launch = match startup::prepare_with(
+        std::env::args_os().skip(1),
+        true,
+        Some(startup::Program::Terminal),
+    ) {
         Prepared::Run(l) => l,
         Prepared::Exit(code) => return ExitCode::from(code),
     };
@@ -42,7 +46,7 @@ fn run(
     let mut dirty = true;
     while app.running {
         // Between frames, so the escape sequence never lands inside a draw.
-        if let Some(bytes) = app.take_osc52() {
+        while let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
         // keys that were already waiting before this frame was drawn were

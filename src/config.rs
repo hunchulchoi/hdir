@@ -80,6 +80,10 @@ pub struct Config {
     pub icons: Option<String>,
     /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
     pub clipboard: Option<String>,
+    /// Optional IDE command opened at the active panel's folder (e.g. `"code"`).
+    pub ide: Option<String>,
+    /// Optional terminal command opened at the active panel's folder.
+    pub terminal: Option<String>,
     /// `true` (default) or `false`: ask before quitting. Read leniently by
     /// [`resolve_confirm_quit`], so a wrong type never costs the rest.
     pub confirm_quit: Option<toml::Value>,
@@ -88,6 +92,9 @@ pub struct Config {
     pub auto_refresh: Option<bool>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
+    /// `"gui"` (default), `true` or `false`: go back to the last place at
+    /// start; see [`crate::restore`]. Read like `confirm_quit`.
+    pub restore: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -392,10 +399,16 @@ pub struct Settings {
     pub icons: IconMode,
     /// The `clipboard` setting.
     pub clipboard: crate::clipboard::Mode,
+    /// Configured IDE command (trimmed, non-empty).
+    pub ide: Option<String>,
+    /// Configured terminal command (trimmed, non-empty).
+    pub terminal: Option<String>,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
+    /// The `restore` setting: which program goes back to the last place.
+    pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
     /// The folder jump's zoxide settings (`[dir_jump]`).
@@ -468,6 +481,18 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
         None => crate::clipboard::Mode::Auto,
     };
+    let ide = config
+        .ide
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let terminal = config
+        .terminal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let confirm_quit = match resolve_confirm_quit(config.confirm_quit.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -480,6 +505,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         Err(w) => {
             warnings.push(w);
             true
+        }
+    };
+    let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
+        Ok(m) => m,
+        Err(w) => {
+            warnings.push(w);
+            crate::restore::Mode::default()
         }
     };
     let (keymap, w) = keymap::build(&config.keys);
@@ -513,8 +545,11 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         lang,
         icons,
         clipboard,
+        ide,
+        terminal,
         confirm_quit,
         splash,
+        restore,
         columns,
         dir_jump,
         warnings,
@@ -886,6 +921,23 @@ cmd = "x {}"
     }
 
     #[test]
+    fn ide_and_terminal_settings_are_trimmed_and_empty_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.ide, None);
+        assert_eq!(s.terminal, None);
+        write_cfg(tmp.path(), "ide = \"  cursor  \"\nterminal = \"   \"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.ide.as_deref(), Some("cursor"));
+        assert_eq!(s.terminal, None);
+        write_cfg(tmp.path(), "terminal = \"wezterm start --cwd {dir}\"\n");
+        assert_eq!(
+            load_settings(Some(tmp.path())).terminal.as_deref(),
+            Some("wezterm start --cwd {dir}")
+        );
+    }
+
+    #[test]
     fn icons_setting_defaults_to_auto_is_read_and_a_bad_one_warns() {
         use crate::icons::IconMode;
         let tmp = tempfile::tempdir().unwrap();
@@ -944,6 +996,31 @@ cmd = "x {}"
                 s.warnings
             );
             assert_eq!(s.icons, crate::icons::IconMode::Nerd, "{bad}: rest kept");
+        }
+    }
+
+    #[test]
+    fn restore_defaults_to_gui_is_read_and_a_bad_one_warns() {
+        use crate::restore::Mode;
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).restore, Mode::Gui);
+        assert_eq!(load_settings(None).restore, Mode::Gui);
+        for (text, want) in [
+            ("restore = true\n", Mode::All),
+            ("restore = false\n", Mode::Off),
+            ("restore = \"gui\"\n", Mode::Gui),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.restore, want, "{text}");
+            assert!(s.warnings.is_empty(), "{text}: {:?}", s.warnings);
+        }
+        for bad in ["\"maybe\"", "3", "[1]"] {
+            write_cfg(tmp.path(), &format!("restore = {bad}\nicons = \"nerd\"\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.restore, Mode::Gui, "{bad}: stays on the default");
+            assert!(s.warnings.iter().any(|w| w.contains("restore")), "{bad}");
+            assert_eq!(s.icons, IconMode::Nerd, "{bad}: the rest is read");
         }
     }
 
