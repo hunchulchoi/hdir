@@ -47,6 +47,7 @@ pub mod search;
 pub mod search_view;
 pub mod servers;
 pub mod session;
+pub mod tasks;
 pub mod term;
 #[cfg(test)]
 pub mod testutil;
