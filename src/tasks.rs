@@ -28,6 +28,9 @@ pub enum Kind {
     /// The copies planned in the folder compare.
     Sync,
     Trash,
+    /// Delete for good, skipping the trash (never waits in the line: it is
+    /// refused while anything else runs or waits).
+    Purge,
 }
 
 impl Kind {
@@ -39,6 +42,7 @@ impl Kind {
             Kind::Extract => t("압축 풀기", "Extract"),
             Kind::Sync => t("비교 복사", "Sync"),
             Kind::Trash => t("삭제", "Delete"),
+            Kind::Purge => t("영구 삭제", "Delete for good"),
         }
     }
 }

@@ -242,8 +242,9 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // or to compare
         Mkdir | TrashView | CompareDirs => Some(ListBlock::NotAFolder),
         // the files are from the search, not from a listing of hidden ones;
-        // renaming a whole selection is not done yet (it takes one folder)
-        ToggleHidden | MultiRename => Some(ListBlock::Unsupported),
+        // renaming a whole selection is not done yet (it takes one folder);
+        // a permanent delete checks against the folder's listing on screen
+        ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -253,13 +254,13 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
         | CompareFiles | QuickView | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse
-        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
-        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | GoHome | Confirm | Cancel => None,
+        | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel | CopyPathMenu => None,
     }
 }
 
@@ -270,19 +271,19 @@ fn when_other(action: Action) -> Option<ListBlock> {
         Copy | Move | CompareDirs => Some(ListBlock::NotAFolder),
         GoHome | CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent
         | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
-        | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit | QuitNoCd | Undo
-        | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
+        | Mkdir | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd
+        | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk
-        | ToggleEqual | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll
-        | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
-        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2
-        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Confirm
-        | Cancel => None,
+        | OpenIde | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
     }
 }
 
@@ -320,6 +321,7 @@ mod tests {
             rel: PathBuf::from(rel),
             is_dir,
             line: None,
+            ..Default::default()
         }
     }
 
@@ -343,6 +345,19 @@ mod tests {
         let decomposed = "\u{1112}\u{1161}\u{11ab}.txt";
         assert_ne!(composed, decomposed);
         assert!(same_name_clash(&[p("/r/x").join(composed), p("/r/y").join(decomposed)]).is_some());
+    }
+
+    #[test]
+    fn the_size_and_time_a_search_saw_never_reach_the_panel_as_facts() {
+        let seen = Hit {
+            size: Some(4096),
+            modified: Some(std::time::UNIX_EPOCH),
+            ..hit("a.txt", false)
+        };
+        let got = entries_from_hits(&[seen]);
+        assert_eq!(got[0].size, 0);
+        assert_eq!(got[0].modified, None);
+        assert!(got[0].extra.no_size, "still unread until the first re-read");
     }
 
     #[test]
@@ -545,7 +560,11 @@ mod tests {
                 "{a:?}"
             );
         }
-        for a in [Action::ToggleHidden, Action::MultiRename] {
+        for a in [
+            Action::ToggleHidden,
+            Action::MultiRename,
+            Action::DeletePermanent,
+        ] {
             assert_eq!(
                 list_block(a, true, false),
                 Some(ListBlock::Unsupported),
