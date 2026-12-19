@@ -952,11 +952,15 @@ mod app_tests {
 
     #[test]
     fn names_with_spaces_korean_and_quotes_are_read_ahead_by_their_real_path() {
-        let (_t, mut app, probe) = setup(&["a b.txt", "b한글'\".txt", "zz.txt"]);
+        // Windows names cannot hold `"`
+        let odd = if cfg!(windows) {
+            "b한글'.txt"
+        } else {
+            "b한글'\".txt"
+        };
+        let (_t, mut app, probe) = setup(&["a b.txt", odd, "zz.txt"]);
         show(&mut app, "a b.txt");
-        wait_until(&mut app, "neighbour read", |_| {
-            probe.count("b한글'\".txt") == 1
-        });
+        wait_until(&mut app, "neighbour read", |_| probe.count(odd) == 1);
     }
 
     #[test]
