@@ -55,6 +55,15 @@ pub struct Row {
     pub lasts: Vec<bool>,
 }
 
+/// Test seam: how much work the search did.
+#[derive(Debug, Clone, Default)]
+struct SearchCounts {
+    /// Passes over the rows to find matches.
+    scans: std::cell::Cell<usize>,
+    /// Names compared with the query.
+    folds: std::cell::Cell<usize>,
+}
+
 /// Where a search began, by identity (rows move while a walk adds them).
 #[derive(Debug, Clone)]
 enum Origin {
@@ -78,9 +87,15 @@ struct Search {
     /// the one the cursor is on.
     found: Vec<PathBuf>,
     current: Option<usize>,
-    /// The open folders from before a match first had its ancestors opened
-    /// (Esc puts them back).
-    saved_expanded: Option<HashSet<PathBuf>>,
+    /// The folders this search opened (to show a match): Esc closes just
+    /// those. A folder something else opens or reads later is not here.
+    opened: HashSet<PathBuf>,
+    /// Folders re-read because a match was missing from their listing.
+    reread: HashSet<PathBuf>,
+    /// Which names match the query (a name is compared once).
+    cache: HashMap<String, bool>,
+    /// The `rev` the matches were made for.
+    matches_rev: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +117,9 @@ pub struct TreeView {
     walk_skip: Option<HashSet<PathBuf>>,
     search: Option<Search>,
     scope: Scope,
+    counts: SearchCounts,
+    /// Counts the changes of the rows (a search keeps its matches per one).
+    rev: std::cell::Cell<u64>,
     /// Folders the tree must read (see [`TreeView::take_reads`]).
     reads: Vec<PathBuf>,
     /// [`TreeView::rows`], kept until the tree changes (cursor moves and
@@ -160,6 +178,8 @@ impl TreeView {
             walk_skip: None,
             search: None,
             scope: Scope::default(),
+            counts: SearchCounts::default(),
+            rev: Default::default(),
             reads: Vec::new(),
             cache: Default::default(),
             builds: Default::default(),
@@ -237,6 +257,7 @@ impl TreeView {
     /// The rows must be built again.
     fn changed(&self) {
         self.cache.borrow_mut().take();
+        self.rev.set(self.rev.get() + 1);
     }
 
     /// Test seam: how many times [`TreeView::rows`] built the rows.
@@ -302,7 +323,10 @@ impl TreeView {
         depth: usize,
         lasts: Vec<bool>,
     ) {
-        let expanded = !link && self.expanded.contains(path);
+        // a link never opens, except on the way to the folder the tree
+        // started on (finite: that path is a chain, not a loop)
+        let on_start_path = link && self.start.starts_with(path);
+        let expanded = (!link || on_start_path) && self.expanded.contains(path);
         let empty =
             expanded && matches!(self.children.get(path), Some(Children::Ready(s)) if s.is_empty());
         out.push(Row {
@@ -408,10 +432,16 @@ impl TreeView {
         }
         let rows = self.rows();
         let i = self.cursor_index(&rows);
-        let RowKind::Folder { link: false, .. } = rows[i].kind else {
+        let RowKind::Folder { link, .. } = rows[i].kind else {
             return Vec::new();
         };
         let p = rows[i].path.clone();
+        if link && !self.start.starts_with(&p) {
+            return Vec::new();
+        }
+        if let Some(search) = self.search.as_mut() {
+            search.opened.remove(&p);
+        }
         if let Some(skip) = self.walk_skip.as_mut() {
             skip.remove(&p);
         }
@@ -484,6 +514,10 @@ impl TreeView {
                 continue;
             }
             self.expanded.insert(dir.clone());
+            if let Some(search) = self.search.as_mut() {
+                // read by the walk now: not the search's to close
+                search.opened.remove(&dir);
+            }
             self.store(&dir, result);
             applied += 1;
         }
@@ -509,8 +543,21 @@ impl TreeView {
             matches: Vec::new(),
             found: Vec::new(),
             current: None,
-            saved_expanded: None,
+            opened: HashSet::new(),
+            reread: HashSet::new(),
+            cache: HashMap::new(),
+            matches_rev: None,
         });
+    }
+
+    /// Test seam: passes over the rows made to find matches.
+    pub fn search_scans(&self) -> usize {
+        self.counts.scans.get()
+    }
+
+    /// Test seam: names compared with the query.
+    pub fn search_folds(&self) -> usize {
+        self.counts.folds.get()
     }
 
     pub fn search_active(&self) -> bool {
@@ -528,16 +575,35 @@ impl TreeView {
 
     /// Row indexes of the rows `folded` is part of (folders and favorite /
     /// recent rows, by the name they show).
-    fn matching_rows(rows: &[Row], folded: &str) -> Vec<usize> {
+    fn matching_rows(
+        rows: &[Row],
+        folded: &str,
+        cache: &mut HashMap<String, bool>,
+        counts: &SearchCounts,
+    ) -> Vec<usize> {
         if folded.is_empty() {
             return Vec::new();
         }
-        rows.iter()
-            .enumerate()
-            .filter(|(_, r)| matches!(r.kind, RowKind::Folder { .. } | RowKind::Place))
-            .filter(|(_, r)| name_matches(&r.name, folded))
-            .map(|(i, _)| i)
-            .collect()
+        counts.scans.set(counts.scans.get() + 1);
+        let mut out = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if !matches!(r.kind, RowKind::Folder { .. } | RowKind::Place) {
+                continue;
+            }
+            let hit = match cache.get(&r.name) {
+                Some(h) => *h,
+                None => {
+                    counts.folds.set(counts.folds.get() + 1);
+                    let h = name_matches(&r.name, folded);
+                    cache.insert(r.name.clone(), h);
+                    h
+                }
+            };
+            if hit {
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// The row index a search began on.
@@ -565,10 +631,20 @@ impl TreeView {
             s.folded = crate::pattern::fold_text(&s.query);
             s.found.clear();
             s.current = None;
+            if s.folded.is_empty() {
+                // an empty query is no search: back to where it began
+                let rows = self.rows();
+                let origin = self.origin_index(&rows, &s.origin);
+                if origin < rows.len() {
+                    self.goto_row(&rows, origin);
+                }
+            }
         } else if changed {
             s.folded = crate::pattern::fold_text(&s.query);
             let rows = self.rows();
-            s.matches = Self::matching_rows(&rows, &s.folded);
+            s.cache.clear();
+            s.matches = Self::matching_rows(&rows, &s.folded, &mut s.cache, &self.counts);
+            s.matches_rev = Some(self.rev.get());
             let origin = self.origin_index(&rows, &s.origin);
             let target = if s.folded.is_empty() {
                 Some(origin)
@@ -644,9 +720,19 @@ impl TreeView {
     }
 
     fn search_refresh_matches(&mut self) {
+        let rev = self.rev.get();
+        // the same rows and query: the list stands
+        if self
+            .search
+            .as_ref()
+            .is_none_or(|s| s.matches_rev == Some(rev))
+        {
+            return;
+        }
         let rows = self.rows();
         if let Some(s) = self.search.as_mut() {
-            s.matches = Self::matching_rows(&rows, &s.folded);
+            s.matches = Self::matching_rows(&rows, &s.folded, &mut s.cache, &self.counts);
+            s.matches_rev = Some(rev);
         }
     }
 
@@ -691,10 +777,11 @@ impl TreeView {
             }
         }
         self.scroll = s.origin_scroll;
-        if let Some(before) = s.saved_expanded {
-            self.expanded = before;
-            let open = &self.expanded;
-            self.children.retain(|p, _| open.contains(p));
+        if !s.opened.is_empty() {
+            for dir in &s.opened {
+                self.expanded.remove(dir);
+                self.children.remove(dir);
+            }
             self.reads.clear();
             self.changed();
         }
@@ -723,13 +810,16 @@ impl TreeView {
         let (folded, origin) = (s.folded.clone(), s.origin.clone());
         if self.scope == Scope::Opened {
             let rows = self.rows();
-            let matches = Self::matching_rows(&rows, &folded);
+            let rev = self.rev.get();
+            let Some(s) = self.search.as_mut() else {
+                return;
+            };
+            let matches = Self::matching_rows(&rows, &folded, &mut s.cache, &self.counts);
+            s.matches = matches.clone();
+            s.matches_rev = Some(rev);
             let origin = self.origin_index(&rows, &origin);
             if let Some(i) = first_from(&matches, origin) {
                 self.goto_row(&rows, i);
-            }
-            if let Some(s) = self.search.as_mut() {
-                s.matches = matches;
             }
         }
     }
@@ -762,21 +852,42 @@ impl TreeView {
     /// Put the cursor on `path`, opening the folders above it so that it
     /// shows once they are read (what has to be read is in `take_reads`).
     fn land(&mut self, path: PathBuf) {
-        if let Some(s) = self.search.as_mut()
-            && s.saved_expanded.is_none()
-        {
-            s.saved_expanded = Some(self.expanded.clone());
-        }
+        let mut rows_changed = false;
+        let mut opened = Vec::new();
         for dir in path.ancestors().skip(1) {
-            self.expanded.insert(dir.to_path_buf());
+            if self.expanded.insert(dir.to_path_buf()) {
+                opened.push(dir.to_path_buf());
+                rows_changed = true;
+            }
             if !self.children.contains_key(dir) {
                 self.children.insert(dir.to_path_buf(), Children::Loading);
                 self.reads.push(dir.to_path_buf());
+                rows_changed = true;
             }
+        }
+        // a listing read before the match existed: read it again, once
+        if let Some(parent) = path.parent()
+            && let Some(Children::Ready(subs)) = self.children.get(parent)
+            && !subs.iter().any(|s| s.path == path)
+            && self
+                .search
+                .as_mut()
+                .is_some_and(|s| s.reread.insert(parent.to_path_buf()))
+        {
+            self.children
+                .insert(parent.to_path_buf(), Children::Loading);
+            self.reads.push(parent.to_path_buf());
+            rows_changed = true;
+        }
+        if let Some(s) = self.search.as_mut() {
+            s.opened.extend(opened);
         }
         self.on_place = None;
         self.cursor = path;
-        self.changed();
+        // moving the cursor alone changes no row
+        if rows_changed {
+            self.changed();
+        }
     }
 
     /// Reads the tree must start (the folders a match needed opened).
@@ -872,6 +983,9 @@ pub fn read_subdirs(dir: &Path, hidden: bool) -> Result<Vec<Sub>, String> {
 /// Most folders an expand-all reads.
 pub const WALK_CAP: usize = 10_000;
 
+/// Most subfolders an expand-all lets itself list in all.
+pub const WALK_LISTED_CAP: usize = 100_000;
+
 /// Listings sent together by a walk (and what a level may leave unsent).
 pub const WALK_BATCH: usize = 16;
 
@@ -889,6 +1003,29 @@ pub struct WalkEnv<'a> {
     /// The folder the tree started on: its device and its ancestors' are
     /// the ones a walk may enter (on macOS `/` and `/Users` differ).
     pub home: &'a Path,
+    /// A folder that is another way to a folder already covered (macOS's
+    /// `/System/Volumes/Data`): not entered from above. See [`volume_alias`].
+    pub alias: &'a dyn Fn(&Path) -> bool,
+    /// Most subfolders a walk lets itself list in all (memory is bounded by
+    /// what was listed, not only by the folders read).
+    pub max_listed: usize,
+}
+
+/// `/System/Volumes/Data`, the volume macOS also shows as `/`'s `/Users`,
+/// `/Library`...: the same folders (same inodes, same device) under a second
+/// path.
+pub fn is_data_volume_alias(path: &Path) -> bool {
+    path == Path::new("/System/Volumes/Data")
+}
+
+/// [`is_data_volume_alias`] where it applies (macOS only).
+pub fn volume_alias(path: &Path) -> bool {
+    cfg!(target_os = "macos") && is_data_volume_alias(path)
+}
+
+/// No folder is an alias of another.
+pub fn no_alias(_: &Path) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -944,10 +1081,11 @@ pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bo
         }
         true
     };
+    let mut listed = 0usize;
     while !level.is_empty() {
         let mut next = Vec::new();
         for dir in level {
-            if sum.folders >= env.cap {
+            if sum.folders >= env.cap || listed >= env.max_listed {
                 sum.capped = true;
                 flush(&mut batch, send, &mut sum);
                 return sum;
@@ -961,18 +1099,34 @@ pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bo
                 sum.cancelled = true;
                 return sum;
             }
-            if let Ok(subs) = &result {
-                next.extend(
+            // what may be entered, before the listing is handed over
+            let candidates: Vec<PathBuf> = match &result {
+                Ok(subs) => {
+                    listed += subs.len();
                     subs.iter()
                         .filter(|s| !s.link)
-                        .filter(|s| may_enter(&allowed, env.device, &s.path))
-                        .map(|s| s.path.clone()),
-                );
-            }
+                        .filter(|s| !((env.alias)(&s.path) && !root.starts_with(&s.path)))
+                        .map(|s| s.path.clone())
+                        .collect()
+                }
+                Err(_) => Vec::new(),
+            };
             sum.folders += 1;
             batch.push((dir, result));
-            if batch.len() >= WALK_BATCH && !flush(&mut batch, send, &mut sum) {
+            // The listing goes out before the children are statted: a
+            // child on a dead mount must not hold back what is finished.
+            let stats = !allowed.is_empty() && !candidates.is_empty();
+            if (batch.len() >= WALK_BATCH || stats) && !flush(&mut batch, send, &mut sum) {
                 return sum;
+            }
+            for path in candidates {
+                if env.cancel.load(Relaxed) {
+                    sum.cancelled = true;
+                    return sum;
+                }
+                if may_enter(&allowed, env.device, &path) {
+                    next.push(path);
+                }
             }
         }
         // a level's listings go out before the next one is read
@@ -1008,6 +1162,8 @@ pub struct FindEnv<'a> {
     /// The folder the tree started on: searched first, then its ancestors.
     pub home: &'a Path,
     pub cap: usize,
+    /// See [`WalkEnv::alias`].
+    pub alias: &'a dyn Fn(&Path) -> bool,
 }
 
 /// Matches found since the last batch, and the totals so far.
@@ -1092,6 +1248,11 @@ pub fn find(env: &FindEnv, send: &mut dyn FnMut(FindBatch) -> bool) -> FindSumma
                     Err(_) => sum.errors += 1,
                 }
             }
+            // wide folders: cancel is seen between children, too
+            if env.cancel.load(Relaxed) {
+                sum.cancelled = true;
+                return sum;
+            }
             let Some(top) = stack.last_mut() else {
                 break;
             };
@@ -1099,8 +1260,11 @@ pub fn find(env: &FindEnv, send: &mut dyn FnMut(FindBatch) -> bool) -> FindSumma
                 stack.pop();
                 continue;
             };
-            // the folder walked before (and matched as an ancestor) is done
-            if prev.as_deref() == Some(sub.path.as_path()) {
+            // the folder walked before (and matched as an ancestor) is done,
+            // and another path to a folder already covered is not walked
+            if prev.as_deref() == Some(sub.path.as_path())
+                || ((env.alias)(&sub.path) && !env.home.starts_with(&sub.path))
+            {
                 continue;
             }
             if name_matches(&sub.name, env.folded) && hit(&sub.path, &mut batch, &mut sum) {
@@ -1108,7 +1272,14 @@ pub fn find(env: &FindEnv, send: &mut dyn FnMut(FindBatch) -> bool) -> FindSumma
                 flush(&mut batch, &mut sum, send);
                 return sum;
             }
-            if !sub.link && may_enter(&allowed, env.device, &sub.path) {
+            if sub.link {
+                continue;
+            }
+            // the stat may block on a dead mount: what was found goes out first
+            if !allowed.is_empty() && !batch.hits.is_empty() && !flush(&mut batch, &mut sum, send) {
+                return sum;
+            }
+            if may_enter(&allowed, env.device, &sub.path) {
                 next_dir = Some(sub.path);
             }
         }
@@ -1256,12 +1427,12 @@ pub fn hint(km: &crate::keymap::Keymap, mode: HintMode) -> String {
 pub fn no_match_note(km: &crate::keymap::Keymap) -> String {
     match key_text(km, crate::keymap::Action::ExpandAll) {
         Some(k) => crate::tr!(
-            "일치하는 폴더 없음. 열려 있는 폴더만 검색합니다: Tab으로 전체 폴더 검색 (`{k}`로 모두 펼침)",
-            "No match. Only opened folders are searched: Tab searches all folders (`{k}` opens them all)"
+            "일치 없음. 열린 폴더만 검색 중 · Tab: 전체 폴더, `{k}`: 모두 펼침",
+            "No match; only opened folders are searched. Tab: all folders, `{k}`: open all"
         ),
         None => crate::i18n::t(
-            "일치하는 폴더 없음. 열려 있는 폴더만 검색합니다: Tab으로 전체 폴더 검색",
-            "No match. Only opened folders are searched: Tab searches all folders",
+            "일치 없음. 열린 폴더만 검색 중 · Tab: 전체 폴더",
+            "No match; only opened folders are searched. Tab: all folders",
         )
         .to_string(),
     }
@@ -1275,6 +1446,8 @@ pub struct FindProgress {
     pub scanned: usize,
     /// Folders that could not be read.
     pub skipped: usize,
+    /// The worker died before it finished.
+    pub failed: bool,
 }
 
 /// The right side of the search line: the scope, `3/12` (a `+` while the
@@ -1301,7 +1474,9 @@ pub fn search_count(
     });
     if scope == Scope::All {
         let n = find.scanned;
-        if find.searching {
+        if find.failed {
+            out.push_str(&crate::tr!(" · 중단됨 {n}", " · stopped {n}"));
+        } else if find.searching {
             out.push('+');
             out.push_str(&crate::tr!(" · 찾는 중 {n}", " · searching {n}"));
         } else {
@@ -1329,6 +1504,12 @@ pub struct SearchLine {
 pub struct Footer {
     pub note: Option<String>,
     pub search: Option<SearchLine>,
+}
+
+/// The most columns the count may take on a line `width` wide: half of it, or
+/// all but 21 columns (room for the query) when that is more.
+fn count_budget(width: usize) -> usize {
+    (width / 2).max(width.saturating_sub(21))
 }
 
 /// Full-screen tree with `hint` in the bottom border.
@@ -1365,7 +1546,8 @@ pub fn render(
         let count_w = if sl.count.is_empty() {
             0
         } else {
-            unicode_width::UnicodeWidthStr::width(count.as_str()).min(line.width as usize / 2)
+            unicode_width::UnicodeWidthStr::width(count.as_str())
+                .min(count_budget(line.width as usize))
         } as u16;
         let label = Rect::new(line.x, line.y, line.width.min(1), 1);
         let input_w = line.width.saturating_sub(1 + count_w);
@@ -1907,6 +2089,8 @@ mod tests {
             cancel: &cancel,
             cap,
             home: Path::new("/r"),
+            alias: &no_alias,
+            max_listed: usize::MAX,
         };
         let mut batches = Vec::new();
         let sum = walk(Path::new("/r"), &env, &mut |b| {
@@ -2032,6 +2216,8 @@ mod tests {
             cancel: &cancel,
             cap: 100,
             home: Path::new("/r"),
+            alias: &no_alias,
+            max_listed: usize::MAX,
         };
         let mut got = Vec::new();
         let sum = walk(Path::new("/r"), &env, &mut |b| {
@@ -2071,6 +2257,8 @@ mod tests {
             cancel: &cancel,
             cap: 5,
             home: Path::new("/r"),
+            alias: &no_alias,
+            max_listed: usize::MAX,
         };
         walk(Path::new("/r"), &env, &mut |_| true);
         assert_eq!(*seen.borrow(), [true]);
@@ -2394,6 +2582,8 @@ mod tests {
                 cancel: &cancel,
                 cap: WALK_CAP,
                 home: r,
+                alias: &no_alias,
+                max_listed: usize::MAX,
             };
             let mut got: Vec<PathBuf> = Vec::new();
             let sum = walk(r, &env, &mut |b| {
@@ -2463,6 +2653,8 @@ mod tests {
             cancel: &cancel,
             cap: 100,
             home: Path::new("/Users/me/proj"),
+            alias: &no_alias,
+            max_listed: usize::MAX,
         };
         let mut got = Vec::new();
         walk(Path::new("/Users/me/proj"), &env, &mut |b| {
@@ -2536,6 +2728,18 @@ mod tests {
         fail: &[&str],
         device: &dyn Fn(&Path) -> Option<u64>,
     ) -> Found {
+        run_find_with(disk, query, home, cap, fail, device, &no_alias)
+    }
+
+    fn run_find_with(
+        disk: &HashMap<PathBuf, Vec<Sub>>,
+        query: &str,
+        home: &str,
+        cap: usize,
+        fail: &[&str],
+        device: &dyn Fn(&Path) -> Option<u64>,
+        alias: &dyn Fn(&Path) -> bool,
+    ) -> Found {
         let reads = std::cell::RefCell::new(Vec::new());
         let reader = |p: &Path, _h: bool| {
             reads
@@ -2556,6 +2760,7 @@ mod tests {
             folded: &folded,
             home: Path::new(home),
             cap,
+            alias,
         };
         let mut hits = Vec::new();
         let sum = find(&env, &mut |b| {
@@ -2693,6 +2898,7 @@ mod tests {
             folded: "find",
             home: Path::new("/h/p"),
             cap: 100,
+            alias: &no_alias,
         };
         let mut hits = Vec::new();
         let sum = find(&env, &mut |b| {
@@ -2744,6 +2950,7 @@ mod tests {
             folded: "find",
             home: Path::new("/h/p"),
             cap: 100,
+            alias: &no_alias,
         };
         find(&env, &mut |b| {
             sent.borrow_mut().push(b);
@@ -2864,6 +3071,7 @@ mod tests {
                 searching: true,
                 scanned: 40,
                 skipped: 0,
+                failed: false,
             };
             assert_eq!(
                 c(Scope::All, false, 3, 12, busy),
@@ -2873,6 +3081,7 @@ mod tests {
                 searching: false,
                 scanned: 900,
                 skipped: 2,
+                failed: false,
             };
             assert_eq!(
                 c(Scope::All, false, 3, 12, done),
@@ -2885,12 +3094,451 @@ mod tests {
                 searching: true,
                 scanned: 1,
                 skipped: 0,
+                failed: false,
             };
             assert_eq!(
                 search_count(Scope::All, false, 1, 2, busy),
                 "[전체] 1/2+ · 찾는 중 1"
             );
         });
+    }
+
+    // ---- review fixes ----
+
+    fn data_disk() -> HashMap<PathBuf, Vec<Sub>> {
+        find_disk(&[
+            ("/", &["Users", "System"]),
+            ("/Users", &["joe"]),
+            ("/System", &["Volumes"]),
+            ("/System/Volumes", &["Data"]),
+            ("/System/Volumes/Data", &["Users"]),
+            ("/System/Volumes/Data/Users", &["joe"]),
+        ])
+    }
+
+    fn data_alias(p: &Path) -> bool {
+        p == Path::new("/System/Volumes/Data")
+    }
+
+    #[test]
+    fn the_data_volume_is_the_same_folders_so_it_is_not_entered_from_above() {
+        assert!(is_data_volume_alias(Path::new("/System/Volumes/Data")));
+        assert!(!is_data_volume_alias(Path::new(
+            "/System/Volumes/Data/Users"
+        )));
+        assert!(!is_data_volume_alias(Path::new("/System")));
+        assert_eq!(
+            volume_alias(Path::new("/System/Volumes/Data")),
+            cfg!(target_os = "macos")
+        );
+        let disk = data_disk();
+        let reader = |p: &Path, _h: bool| Ok(disk.get(p).cloned().unwrap_or_default());
+        let cancel = AtomicBool::new(false);
+        let walked = |root: &str, alias: &dyn Fn(&Path) -> bool| {
+            let env = WalkEnv {
+                hidden: false,
+                reader: &reader,
+                device: &|_| Some(1),
+                cancel: &cancel,
+                cap: 100,
+                home: Path::new(root),
+                alias,
+                max_listed: usize::MAX,
+            };
+            let mut got = Vec::new();
+            walk(Path::new(root), &env, &mut |b| {
+                got.extend(b.into_iter().map(|(d, _)| d.to_string_lossy().into_owned()));
+                true
+            });
+            got
+        };
+        // from `/`, `*` does not walk the data volume a second time
+        let got = walked("/", &data_alias);
+        assert!(got.contains(&"/Users/joe".to_string()), "{got:?}");
+        assert!(
+            !got.iter().any(|p| p.starts_with("/System/Volumes/Data")),
+            "{got:?}"
+        );
+        // a walk that starts at or inside it still works
+        let got = walked("/System/Volumes/Data", &data_alias);
+        assert!(
+            got.contains(&"/System/Volumes/Data/Users/joe".to_string()),
+            "{got:?}"
+        );
+        // the search outward from /Users/joe: no second copy of what it saw
+        let f = run_find_with(
+            &data_disk(),
+            "joe",
+            "/Users/joe",
+            100,
+            &[],
+            &|_| Some(1),
+            &data_alias,
+        );
+        assert_eq!(f.hits, ["/Users/joe"], "{:?}", f.hits);
+        let f = run_find_with(
+            &data_disk(),
+            "joe",
+            "/Users/joe",
+            100,
+            &[],
+            &|_| Some(1),
+            &no_alias,
+        );
+        assert!(f.hits.len() > 1, "without the rule it is found twice");
+        // a search that starts inside the data volume works
+        let f = run_find_with(
+            &data_disk(),
+            "joe",
+            "/System/Volumes/Data/Users/joe",
+            100,
+            &[],
+            &|_| Some(1),
+            &data_alias,
+        );
+        assert_eq!(f.hits, ["/System/Volumes/Data/Users/joe", "/Users/joe"]);
+    }
+
+    #[test]
+    fn esc_undoes_only_the_folders_the_search_opened() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(
+            Path::new("/"),
+            Ok(vec![sub("/", "a"), sub("/", "b"), sub("/", "c")]),
+        );
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "d");
+        t.walk_begin();
+        t.search_found_push(vec![PathBuf::from("/a/x/d")]); // opens /a, /a/x
+        t.take_reads();
+        // meanwhile an expand-all opens /c and (what the search had opened) /a
+        t.walk_apply(vec![
+            (PathBuf::from("/c"), Ok(vec![sub("/c", "k")])),
+            (PathBuf::from("/a"), Ok(vec![sub("/a", "x")])),
+        ]);
+        t.search_cancel();
+        assert!(
+            t.is_expanded(Path::new("/c")),
+            "the walk's, not the search's"
+        );
+        assert!(t.is_expanded(Path::new("/a")), "the walk read it since");
+        assert!(
+            !t.is_expanded(Path::new("/a/x")),
+            "only the search had opened it"
+        );
+        assert!(t.is_expanded(Path::new("/")));
+    }
+
+    #[test]
+    fn a_link_on_the_start_folders_own_path_opens_and_other_links_do_not() {
+        let mut link = sub("/h", "link");
+        link.link = true;
+        let mut other = sub("/h", "other");
+        other.link = true;
+        let mut t = TreeView::new(Path::new("/h/link"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "h")]));
+        t.loaded(Path::new("/h"), Ok(vec![link, other]));
+        t.loaded(Path::new("/h/link"), Ok(vec![sub("/h/link", "foo")]));
+        let names: Vec<String> = t.rows().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["/", "h", "link", "foo", "other"], "link is open");
+        // a hit below it lands on it, and Enter would go there
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "foo");
+        t.search_found_push(vec![PathBuf::from("/h/link/foo")]);
+        assert_eq!(t.shown(), Path::new("/h/link/foo"));
+        // another link stays closed
+        t.search_cancel();
+        t.cursor = PathBuf::from("/h/other");
+        assert!(t.expand().is_empty());
+    }
+
+    #[test]
+    fn arrow_keys_and_idle_ticks_do_not_scan_or_refold_names() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "b");
+        let (scans, folds) = (t.search_scans(), t.search_folds());
+        for _ in 0..20 {
+            t.search_step(1);
+        }
+        for _ in 0..5 {
+            t.search_refresh();
+        }
+        assert_eq!(t.search_scans(), scans, "the match list is kept");
+        assert_eq!(t.search_folds(), folds);
+        // rows come in: only the names not seen before are compared
+        let mut subs = vec![
+            sub("/alpha", "a-beta"),
+            sub("/alpha", "a.b"),
+            sub("/alpha", "axb"),
+        ];
+        subs.push(sub("/alpha", "brand-new"));
+        t.loaded(Path::new("/alpha"), Ok(subs));
+        t.search_refresh();
+        assert_eq!(t.search_folds(), folds + 1, "one new name");
+        assert_eq!(t.search_status().1, 5);
+    }
+
+    #[test]
+    fn landing_builds_no_rows_when_nothing_opened_and_clearing_goes_back_to_the_start() {
+        let mut t = searchable();
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "a");
+        let _ = t.rows();
+        let built = t.row_builds();
+        // both are open rows already: moving the cursor changes no rows
+        t.search_found_push(vec![PathBuf::from("/alpha/a-beta"), PathBuf::from("/beta")]);
+        t.search_step(1);
+        assert_eq!(t.cursor(), Path::new("/beta"));
+        let _ = t.rows();
+        assert_eq!(t.row_builds(), built, "no rebuild for a cursor move");
+        // clearing the query returns the cursor to where the search began
+        t.search_edit(|v, c| {
+            v.clear();
+            *c = 0;
+        });
+        assert_eq!(at(&t), "/");
+    }
+
+    #[test]
+    fn a_hit_missing_from_a_loaded_parent_makes_it_read_again_once() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "a")]));
+        t.loaded(Path::new("/a"), Ok(vec![sub("/a", "old")]));
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "new");
+        t.search_found_push(vec![PathBuf::from("/a/new")]);
+        assert_eq!(t.take_reads(), [PathBuf::from("/a")], "stale listing");
+        t.loaded(Path::new("/a"), Ok(vec![sub("/a", "old")])); // still not there
+        t.search_found_push(vec![PathBuf::from("/a/new2")]);
+        t.search_step(1);
+        t.search_step(-1);
+        assert!(t.take_reads().is_empty(), "only once per folder");
+    }
+
+    #[test]
+    fn a_walk_stops_once_it_has_listed_too_many_subfolders() {
+        let kids: Vec<String> = (0..50).map(|i| format!("k{i:02}")).collect();
+        let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        let mut spec: Vec<(&str, &[&str])> = vec![("/r", &refs)];
+        let paths: Vec<String> = kids.iter().map(|k| format!("/r/{k}")).collect();
+        let leaf: [&str; 3] = ["x", "y", "z"];
+        for p in &paths {
+            spec.push((p.as_str(), &leaf));
+        }
+        let d = disk(&spec);
+        let cancel = AtomicBool::new(false);
+        let reader = |p: &Path, _h: bool| Ok(d.get(p).cloned().unwrap_or_default());
+        let env = WalkEnv {
+            hidden: false,
+            reader: &reader,
+            device: &|_| Some(1),
+            cancel: &cancel,
+            cap: 10_000,
+            home: Path::new("/r"),
+            alias: &no_alias,
+            max_listed: 80,
+        };
+        let mut n = 0;
+        let sum = walk(Path::new("/r"), &env, &mut |b| {
+            n += b.len();
+            true
+        });
+        assert!(sum.capped, "{sum:?}");
+        assert!(n < 51, "stopped early: {n}");
+    }
+
+    #[test]
+    fn cancel_is_seen_between_the_children_of_a_wide_folder_and_listings_go_out_before_statting() {
+        let kids: Vec<String> = (0..500).map(|i| format!("k{i:03}")).collect();
+        let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        let d = disk(&[("/r", &refs)]);
+        let cancel = AtomicBool::new(false);
+        let sent = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let stats = std::cell::Cell::new(0);
+        let reader = |p: &Path, _h: bool| Ok(d.get(p).cloned().unwrap_or_default());
+        let device = |p: &Path| {
+            if p.parent() == Some(Path::new("/r")) {
+                stats.set(stats.get() + 1);
+                assert!(
+                    sent.borrow().contains(&PathBuf::from("/r")),
+                    "the parent's listing is sent before its children are statted"
+                );
+                if stats.get() == 3 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Some(1)
+        };
+        let env = WalkEnv {
+            hidden: false,
+            reader: &reader,
+            device: &device,
+            cancel: &cancel,
+            cap: 10_000,
+            home: Path::new("/r"),
+            alias: &no_alias,
+            max_listed: usize::MAX,
+        };
+        let sum = walk(Path::new("/r"), &env, &mut |b| {
+            sent.borrow_mut().extend(b.into_iter().map(|(d, _)| d));
+            true
+        });
+        assert!(sum.cancelled);
+        assert!(
+            stats.get() <= 4,
+            "{} children statted after cancel",
+            stats.get()
+        );
+    }
+
+    #[test]
+    fn find_sees_cancel_between_the_children_of_a_wide_folder_and_sends_hits_before_it_stats() {
+        // a wide folder of children on a foreign device: never entered, but
+        // each is statted; cancelled while going through them
+        let kids: Vec<String> = (0..300).map(|i| format!("l{i:03}")).collect();
+        let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        let d = find_disk(&[("/h", &refs)]);
+        let cancel = AtomicBool::new(false);
+        let stats = std::cell::Cell::new(0);
+        let reader = |p: &Path, _h: bool| {
+            cancel.store(true, Ordering::Relaxed); // while it was reading
+            Ok(d.get(p).cloned().unwrap_or_default())
+        };
+        let device = |p: &Path| {
+            if p.parent() == Some(Path::new("/h")) {
+                stats.set(stats.get() + 1);
+                return Some(9);
+            }
+            Some(1)
+        };
+        let env = FindEnv {
+            hidden: false,
+            reader: &reader,
+            device: &device,
+            cancel: &cancel,
+            folded: "zzz",
+            home: Path::new("/h"),
+            cap: 10,
+            alias: &no_alias,
+        };
+        let sum = find(&env, &mut |_| true);
+        assert!(sum.cancelled, "not reported as finished: {sum:?}");
+        assert!(
+            stats.get() <= 1,
+            "{} children statted after cancel",
+            stats.get()
+        );
+        // a hit is sent before the stat of the next child can block
+        let d = find_disk(&[
+            ("/h", &["find-1", "other"]),
+            ("/h/find-1", &[]),
+            ("/h/other", &[]),
+        ]);
+        let sent = std::cell::RefCell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let reader = |p: &Path, _h: bool| Ok(d.get(p).cloned().unwrap_or_default());
+        let device = |p: &Path| {
+            if p == Path::new("/h/other") {
+                assert!(*sent.borrow() > 0, "hit held back across a stat");
+            }
+            Some(1)
+        };
+        let env = FindEnv {
+            hidden: false,
+            reader: &reader,
+            device: &device,
+            cancel: &cancel,
+            folded: "find",
+            home: Path::new("/h"),
+            cap: 10,
+            alias: &no_alias,
+        };
+        find(&env, &mut |b| {
+            *sent.borrow_mut() += b.hits.len();
+            true
+        });
+    }
+
+    #[test]
+    fn the_search_line_and_the_no_match_note_fit_80_columns() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                let worst = [
+                    (
+                        FindProgress {
+                            searching: true,
+                            scanned: 123_456,
+                            skipped: 999,
+                            failed: false,
+                        },
+                        1000,
+                        1000,
+                    ),
+                    (
+                        FindProgress {
+                            searching: false,
+                            scanned: 123_456,
+                            skipped: 999,
+                            failed: false,
+                        },
+                        1000,
+                        1000,
+                    ),
+                    (
+                        FindProgress {
+                            searching: false,
+                            scanned: 123_456,
+                            skipped: 999,
+                            failed: true,
+                        },
+                        1000,
+                        1000,
+                    ),
+                ];
+                for (find, pos, total) in worst {
+                    let c = search_count(Scope::All, false, pos, total, find);
+                    // the inside of the border is 78 columns: leave 20 for the query
+                    assert!(
+                        UnicodeWidthStr::width(c.as_str()) <= 78 - 1 - 20,
+                        "{lang:?} {c}"
+                    );
+                    // and what is drawn keeps it whole
+                    let mut t = tree();
+                    let theme = crate::theme::builtin("mdir").unwrap();
+                    let footer = Footer {
+                        note: None,
+                        search: Some(SearchLine {
+                            query: "abc".into(),
+                            caret: 3,
+                            count: c.clone(),
+                        }),
+                    };
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
+                    term.draw(|f| render(f, &mut t, &theme, "Esc", false, &footer))
+                        .unwrap();
+                    let row = text_rows(term.backend().buffer())[6].clone();
+                    assert!(row.contains(&c), "{row} / {c}");
+                    assert!(row.contains("/abc"), "{row}");
+                }
+                let km = crate::keymap::Keymap::preset("mdir").unwrap();
+                let note = no_match_note(&km);
+                assert!(
+                    UnicodeWidthStr::width(note.as_str()) <= 78,
+                    "{lang:?} {note}"
+                );
+                assert!(note.contains("`*`") && note.contains("Tab"), "{note}");
+            });
+        }
     }
 
     fn draw(t: &mut TreeView, w: u16, h: u16) -> ratatui::buffer::Buffer {
