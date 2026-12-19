@@ -1449,7 +1449,7 @@ pub struct App {
     /// Favorite folders (`favorites.toml`).
     pub favorites: crate::places::Hotlist,
     /// Local folders visited in this run.
-    history: crate::places::History,
+    pub(crate) history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
@@ -1475,7 +1475,7 @@ pub struct App {
     pub dir_jump: Option<crate::dirjump_view::DirJumpView>,
     /// hdir's own record of the folders visited (frecency), saved in
     /// `visits.toml`.
-    visits: crate::frecency::Frecency,
+    pub(crate) visits: crate::frecency::Frecency,
     /// Per panel: the folder being watched and since when (unix seconds):
     /// it counts as a visit once the user stayed [`VISIT_DWELL_SECS`].
     visit_watch: [Option<VisitWatch>; 2],
@@ -2208,8 +2208,11 @@ impl App {
                 continue;
             }
             if self.seen[i].as_ref() != Some(&p.cwd) {
-                self.seen[i] = Some(p.cwd.clone());
-                self.history.visit(&crate::platform::shown_path(&p.cwd));
+                let cwd = p.cwd.clone();
+                self.seen[i] = Some(cwd.clone());
+                if !self.restored_here(i) {
+                    self.history.visit(&crate::platform::shown_path(&cwd));
+                }
             }
         }
     }
@@ -2760,6 +2763,16 @@ impl App {
     }
 
     fn tick_restore(&mut self) -> bool {
+        // a panel that moved once has made its choice, even if it comes back
+        for i in 0..2 {
+            let cwd = &self.panels[i].cwd;
+            if self.restore.from[i].as_ref().is_some_and(|f| f != cwd) {
+                self.restore.from[i] = None;
+            }
+            if self.restore.held[i].as_ref().is_some_and(|h| h.cwd != *cwd) {
+                self.restore.held[i] = None;
+            }
+        }
         // the folder must not change under a question or a command being
         // typed: the answer is taken when that is closed
         if self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some() {
@@ -2831,11 +2844,22 @@ impl App {
         // not `go_local_dir`: that clears the status (a config warning)
         let id = self.next_id();
         let req = self.panels[i].begin_change_dir(id, dir, name, LoadKind::Enter);
+        self.restore.landed[i] = Some(req.dir.clone());
         self.dispatch(i, req);
         if self.status.is_none() {
             self.status = note;
         }
         true
+    }
+
+    /// Whether panel `i`, done loading, shows the folder the program took it
+    /// back to: not a visit of the user's. Leaving it once ends that.
+    fn restored_here(&mut self, i: usize) -> bool {
+        let here = self.restore.landed[i].as_ref() == Some(&self.panels[i].cwd);
+        if !here {
+            self.restore.landed[i] = None;
+        }
+        here
     }
 
     /// The place to save at the end of the run: `None` when this program does
@@ -2873,8 +2897,12 @@ impl App {
             let current = place_of(&showing, cwd, focus);
             *slot = keep_unreached(
                 current,
-                &p.cwd,
-                self.restore.pending.as_ref().and_then(|x| x.waiting_for(i)),
+                cwd,
+                self.restore
+                    .pending
+                    .as_ref()
+                    .and_then(|x| x.waiting_for(i))
+                    .zip(self.restore.from[i].as_deref()),
                 self.restore.held[i].as_ref(),
             );
         }
@@ -3754,7 +3782,8 @@ impl App {
     /// picked in the folder jump once it is shown. A folder only passed
     /// through (Enter, Backspace, a fast walk up a tree) is not counted, a
     /// reload of the same folder is not a new visit, and a folder counts once
-    /// per stay. Only local folders are counted (not a remote, archive or
+    /// per stay. A folder the program went back to at start (`restore`) is not
+    /// counted until the user comes to it again. Only local folders are counted (not a remote, archive or
     /// trash panel, nor a path that is not UTF-8).
     fn track_visits(&mut self) {
         if !self.settings.dir_jump.history {
@@ -3779,10 +3808,11 @@ impl App {
                 .is_some_and(|(idx, path)| *idx == i && crate::platform::same_dir(path, &cwd));
             let stays = self.visit_watch[i].as_ref().is_some_and(|w| w.path == cwd);
             if !stays {
+                let counted = self.restored_here(i);
                 self.visit_watch[i] = Some(VisitWatch {
                     path: cwd.clone(),
                     since: now,
-                    counted: false,
+                    counted,
                 });
             }
             let due = self.visit_watch[i].as_ref().is_some_and(|w| {

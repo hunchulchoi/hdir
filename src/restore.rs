@@ -452,13 +452,17 @@ pub fn place_of(showing: &Showing, cwd: &Path, name: Option<&OsStr>) -> Option<P
 /// A panel whose saved place was not reached keeps that place in the file
 /// (the run may be over before the answer, or the drive may only be away
 /// for now) until the user moves the panel; otherwise `current` is saved.
+/// `cwd`: where the panel is or is going; `pending`: the place still waited
+/// for and the folder the panel was in when that began.
 pub fn keep_unreached(
     current: Option<Place>,
     cwd: &Path,
-    pending: Option<&Place>,
+    pending: Option<(&Place, &Path)>,
     held: Option<&Held>,
 ) -> Option<Place> {
-    if let Some(p) = pending {
+    if let Some((p, from)) = pending
+        && from == cwd
+    {
         return Some(p.clone());
     }
     match held {
@@ -494,6 +498,9 @@ pub struct Session {
     /// elsewhere by the time of the answer was moved by the user, and stays.
     pub from: [Option<PathBuf>; 2],
     pub held: [Option<Held>; 2],
+    /// The folder each panel was taken back to, while it is there: that was
+    /// not the user's visit.
+    pub landed: [Option<PathBuf>; 2],
     /// How long a saved folder may take.
     pub wait: Duration,
 }
@@ -505,6 +512,7 @@ impl Default for Session {
             pending: None,
             from: [None, None],
             held: [None, None],
+            landed: [None, None],
             wait: FIND_WAIT,
         }
     }
@@ -833,7 +841,7 @@ mod tests {
         };
         // still waiting for the answer: the saved place stays
         assert_eq!(
-            keep_unreached(cur.clone(), &cwd, Some(&saved_place), None),
+            keep_unreached(cur.clone(), &cwd, Some((&saved_place, &cwd)), None),
             Some(saved_place.clone())
         );
         // given up and the panel never moved: it stays
@@ -1115,6 +1123,94 @@ mod tests {
             });
             app.configure(Some(t.cfg.clone()), Some("truecolor"));
             (app, release)
+        }
+
+        /// Quitting before the answer keeps the saved place, but not for a
+        /// panel the user has moved (or is moving) by then.
+        #[test]
+        fn a_panel_moved_before_the_answer_saves_where_it_is() {
+            let t = tree();
+            let (mut app, _release) = held_app(&t);
+            app.panels[0].cwd = t.cfg.clone();
+            let _ = app.panels[1].begin_change_dir(
+                9_999_999,
+                t.cfg.clone(),
+                None,
+                crate::panel::LoadKind::Enter,
+            );
+            let (_, s) = app.place_to_save().unwrap();
+            for p in &s.panels {
+                let dir = &p.as_ref().unwrap().dir;
+                assert!(crate::platform::same_dir(dir, &t.cfg), "{dir:?}");
+            }
+            // nobody moved: what was saved stays
+            let (app, _release) = held_app(&t);
+            let (_, s) = app.place_to_save().unwrap();
+            assert_eq!(s.panels[0].as_ref().unwrap().dir, t.a);
+        }
+
+        /// Away and back to the start folder: that is a choice too.
+        #[test]
+        fn a_given_up_place_is_forgotten_once_the_panel_moves() {
+            let t = tree();
+            let mut far = two_places(&t, 0);
+            let gone = t.start.join("never");
+            far.panels[0] = Some(place(gone.clone(), None));
+            write_saved(&t.cfg, &far);
+            std::fs::write(t.cfg.join("config.toml"), "").unwrap();
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.place_check = Arc::new(|_| false);
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            settle(&mut app);
+            let start = app.panels[0].cwd.clone();
+            let saved_left = |app: &App| app.place_to_save().unwrap().1.panels[0].clone().unwrap();
+            assert_eq!(saved_left(&app).dir, gone, "kept while it stays");
+            app.panels[0].cwd = t.b.clone();
+            app.tick();
+            app.panels[0].cwd = start.clone();
+            app.tick();
+            assert_eq!(saved_left(&app).dir, start);
+        }
+
+        /// Going back by itself is not a visit; going there again is.
+        #[test]
+        fn the_way_back_does_not_count_as_a_visit() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 0));
+            let mut app = app_on(&t, Program::Gui, false, "");
+            // only this test reads it
+            static SECS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1_797_000_000);
+            app.clock = || {
+                let now = SECS.load(std::sync::atomic::Ordering::SeqCst);
+                std::time::UNIX_EPOCH + Duration::from_secs(now)
+            };
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a) && here(&app, 1, &t.b));
+            let stay = |app: &mut App| {
+                app.tick();
+                SECS.fetch_add(60, std::sync::atomic::Ordering::SeqCst);
+                app.tick();
+            };
+            let known = |app: &App, dir: &Path| {
+                let d = crate::platform::shown_path(dir);
+                (
+                    app.visits.entries().iter().any(|e| e.path == d),
+                    app.history.paths().contains(&d),
+                )
+            };
+            stay(&mut app);
+            app.finish_visits();
+            assert_eq!(known(&app, &t.a), (false, false));
+            assert_eq!(known(&app, &t.b), (false, false));
+            // the user leaves and comes back: that counts
+            let back = app.panels[0].cwd.clone();
+            app.panels[0].cwd = t.cfg.clone();
+            stay(&mut app);
+            app.panels[0].cwd = back;
+            stay(&mut app);
+            assert_eq!(known(&app, &t.a), (true, true));
         }
 
         /// The panel reading its own folder again is not the user moving it.
