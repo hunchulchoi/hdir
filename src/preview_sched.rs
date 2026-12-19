@@ -660,6 +660,67 @@ mod app_tests {
         probe.release();
     }
 
+    #[test]
+    fn a_found_files_list_previews_and_caches_each_file_by_its_real_path() {
+        let (t, mut app, _probe) = setup(&[]);
+        for (dir, body) in [("x", "X"), ("y", "Y")] {
+            fs::create_dir(t.path().join(dir)).unwrap();
+            fs::write(t.path().join(dir).join("a.txt"), body).unwrap();
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let r = Arc::clone(&reads);
+        app.preview_runner = Arc::new(move |p: &std::path::Path| {
+            r.lock().unwrap().push(p.to_path_buf());
+            Preview::Text {
+                lines: vec![fs::read_to_string(p).unwrap_or_default()],
+                truncated: false,
+            }
+        });
+        let hits: Vec<crate::search::Hit> = ["x", "y"]
+            .iter()
+            .map(|d| crate::search::Hit {
+                rel: std::path::Path::new(d).join("a.txt"),
+                is_dir: false,
+                line: None,
+            })
+            .collect();
+        let root = app.panels[0].cwd.clone();
+        let session = Arc::new(crate::feed::ListSession::new(
+            root.clone(),
+            "a.txt".into(),
+            false,
+            None,
+        ));
+        let mut entries = crate::feed::entries_from_hits(&hits);
+        for e in &mut entries {
+            e.size = 1;
+            e.modified = Some(std::time::UNIX_EPOCH + Duration::from_secs(1));
+        }
+        app.panels[0].feed_list(session, entries);
+        let at = |app: &App, d: &str| {
+            app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.os_name == std::path::Path::new(d).join("a.txt").as_os_str())
+                .unwrap()
+        };
+        let text = |app: &App| match app.preview_shown() {
+            Some(Preview::Text { lines, .. }) => lines[0].clone(),
+            _ => String::new(),
+        };
+        app.panels[0].cursor = at(&app, "y");
+        wait_until(&mut app, "y shown", |a| text(a) == "Y");
+        // the neighbour (same name, other folder) is read ahead by its path
+        let x = crate::platform::exact(&root.join("x").join("a.txt"));
+        wait_until(&mut app, "x read ahead", |_| {
+            reads.lock().unwrap().contains(&x)
+        });
+        let n = reads.lock().unwrap().len();
+        app.panels[0].cursor = at(&app, "x");
+        wait_until(&mut app, "x shown", |a| text(a) == "X");
+        assert_eq!(reads.lock().unwrap().len(), n, "x came from the cache");
+    }
+
     fn show_after_stuck(app: &mut App, probe: &Probe) {
         cursor_to(app, "a.txt");
         wait_until(app, "a started", |_| probe.count("a.txt") == 1);
