@@ -603,9 +603,17 @@ impl PartialEq for PreviewTarget {
     }
 }
 
+/// Which worker read a preview: a shown read or a read-ahead (never shown,
+/// only cached), with the id its scheduler handed out.
+#[derive(Debug, Clone, Copy)]
+enum PreviewRead {
+    Shown(u64),
+    Ahead(u64),
+}
+
 /// A worker's answer: request id, target, result, the cache key it was read
-/// under and whether it was a read-ahead (never shown, only cached).
-type PreviewDone = (u64, PreviewTarget, Preview, Option<CacheKey>, bool);
+/// under and which worker read it.
+type PreviewDone = (u64, PreviewTarget, Preview, Option<CacheKey>, PreviewRead);
 
 /// Dev-mode preview bookkeeping: debounce, latest-wins ids, last result.
 pub struct PreviewState {
@@ -616,7 +624,7 @@ pub struct PreviewState {
     requested: bool,
     /// Running workers, capped; a stuck one is not waited for. At the cap
     /// the newest wanted path waits for a slot.
-    workers: Workers,
+    pub(crate) workers: Workers,
     /// Finished previews of local files, keyed by path + size + time.
     cache: PreviewCache,
     /// Reads the neighbours of the cursor while the screen is idle.
@@ -624,6 +632,8 @@ pub struct PreviewState {
     /// The cursor must have rested this long before a read-ahead starts
     /// (holding an arrow key must not read every file passed).
     pub ahead_delay: Duration,
+    /// A read running this long is given up (its slot freed).
+    pub stuck_after: Duration,
     /// Results with another id are stale and dropped.
     latest_id: u64,
     shown: Option<(PreviewTarget, Preview)>,
@@ -648,10 +658,11 @@ impl PreviewState {
             wanted: None,
             wanted_at: Instant::now(),
             requested: false,
-            workers: Workers::new(preview_sched::MAX_WORKERS),
+            workers: Workers::new(preview_sched::MAX_WORKERS, preview_sched::MAX_ABANDONED),
             cache: PreviewCache::new(preview_sched::CACHE_ENTRIES, preview_sched::CACHE_BYTES),
             preloader: Preloader::default(),
             ahead_delay: Duration::from_millis(150),
+            stuck_after: preview_sched::STUCK_AFTER,
             latest_id: 0,
             shown: None,
             tx,
@@ -5986,12 +5997,17 @@ impl App {
             }
         }
         let mut changed = false;
-        while let Ok((id, path, result, key, ahead)) = st.rx.try_recv() {
-            if ahead {
-                st.preloader.finish();
-            } else {
-                st.workers.finish();
-            }
+        while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
+            let ahead = match read {
+                PreviewRead::Ahead(r) => {
+                    st.preloader.finish(r);
+                    true
+                }
+                PreviewRead::Shown(w) => {
+                    st.workers.finish(w);
+                    false
+                }
+            };
             if let Some(k) = key
                 && !matches!(result, Preview::Error(_))
             {
@@ -6008,11 +6024,15 @@ impl App {
         {
             let key = self.preview_key(&target);
             let st = &mut self.preview;
+            let now = Instant::now();
+            st.workers.expire(now, st.stuck_after);
             if let Some(hit) = key.as_ref().and_then(|k| st.cache.get(k)) {
                 st.shown = Some((target, hit));
                 st.requested = true;
                 changed = true;
-            } else if st.wanted_at.elapsed() >= self.preview_debounce && st.workers.try_start() {
+            } else if st.wanted_at.elapsed() >= self.preview_debounce
+                && let Some(w) = st.workers.try_start(now)
+            {
                 st.requested = true;
                 let (id, tx) = (st.latest_id, st.tx.clone());
                 let runner = Arc::clone(&self.preview_runner);
@@ -6036,7 +6056,7 @@ impl App {
                             }
                             (None, None) => runner(&target.path),
                         });
-                    let _ = tx.send((id, target, result, key, false));
+                    let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
             }
         }
@@ -6088,7 +6108,10 @@ impl App {
             .filter_map(|e| Self::local_file_candidate(panel, e))
             .collect();
         let st = &mut self.preview;
-        let Some(c) = st.preloader.next(&cands, &st.cache) else {
+        let Some((r, c)) = st
+            .preloader
+            .next(&cands, &st.cache, Instant::now(), st.stuck_after)
+        else {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
@@ -6100,7 +6123,7 @@ impl App {
                 session: None,
                 archive: None,
             };
-            let _ = tx.send((id, target, result, Some(c.key), true));
+            let _ = tx.send((id, target, result, Some(c.key), PreviewRead::Ahead(r)));
         });
     }
 
