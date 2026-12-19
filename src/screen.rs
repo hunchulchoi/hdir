@@ -165,6 +165,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::ExpandAll => t("하위 폴더 모두 펼치기", "Expand all folders below"),
         Action::CollapseAll => t("하위 폴더 모두 접기", "Collapse all folders below"),
         Action::CancelJob => t("작업 취소", "Cancel job"),
+        Action::JobList => t(
+            "작업 목록 (대기·진행·완료)",
+            "Job list (waiting, running, done)",
+        ),
         Action::ScrollLeft => t("왼쪽으로 스크롤", "Scroll left"),
         Action::ScrollRight => t("오른쪽으로 스크롤", "Scroll right"),
         Action::Search => t("검색", "Search"),

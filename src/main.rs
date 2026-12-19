@@ -59,6 +59,16 @@ fn main() -> ExitCode {
             )
         );
     }
+    // A job stopped by the quit removes its partial file first.
+    if !app.finish_jobs(Duration::from_secs(5)) {
+        eprintln!(
+            "hdir: {}",
+            hdir::tr!(
+                "작업이 끝나기 전에 종료함 (복사 중이던 파일이 남았을 수 있음)",
+                "quit before a job ended (a partly copied file may be left)"
+            )
+        );
+    }
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());

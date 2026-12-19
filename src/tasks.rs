@@ -1,0 +1,1043 @@
+//! The queue of big ("macro") jobs: copy, move, extract, folder-compare
+//! copies and deletes run one after another, in the order they were
+//! confirmed. Pure bookkeeping (no IO, no threads): the app starts the job
+//! this module hands out and reports how it ended.
+//!
+//! The spec type `P` is whatever the app needs to start a job later; it is
+//! built when the user confirms, from what was on screen then.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+pub type JobId = u64;
+
+/// Finished jobs kept for the list; the oldest go first (successful ones
+/// before the ones with problems).
+pub const HISTORY_CAP: usize = 20;
+/// Jobs waiting at most; more are refused.
+pub const WAITING_CAP: usize = 64;
+
+/// What a job does. Adding a kind: a variant here, its label, and the arm
+/// that starts it in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Copy,
+    Move,
+    Extract,
+    /// The copies planned in the folder compare.
+    Sync,
+    Trash,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Kind::Copy => t("복사", "Copy"),
+            Kind::Move => t("이동", "Move"),
+            Kind::Extract => t("압축 풀기", "Extract"),
+            Kind::Sync => t("비교 복사", "Sync"),
+            Kind::Trash => t("삭제", "Delete"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            State::Waiting => t("대기", "waiting"),
+            State::Running => t("실행 중", "running"),
+            State::Done => t("완료", "done"),
+            State::Failed => t("실패", "failed"),
+            State::Cancelled => t("취소", "cancelled"),
+        }
+    }
+
+    pub fn finished(self) -> bool {
+        matches!(self, State::Done | State::Failed | State::Cancelled)
+    }
+
+    /// Done well; anything else is a problem the list keeps showing.
+    pub fn problem(self) -> bool {
+        matches!(self, State::Failed | State::Cancelled)
+    }
+}
+
+/// What the list shows about a job (captured at confirmation).
+#[derive(Debug, Clone)]
+pub struct Meta {
+    pub kind: Kind,
+    pub from: String,
+    pub to: String,
+    /// The paths the job reads or removes, as confirmed: a failed job holds
+    /// waiting deletes of the same paths.
+    pub paths: Vec<PathBuf>,
+    /// Removes what it is given (a waiting one is held when an earlier job
+    /// on the same paths did not finish).
+    pub destructive: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    pub percent: u8,
+}
+
+#[derive(Debug)]
+pub struct Job<P> {
+    pub id: JobId,
+    pub meta: Meta,
+    pub state: State,
+    pub progress: Progress,
+    /// Why it failed or was stopped.
+    pub note: Option<String>,
+    /// It was confirmed while another job was ahead of it: what it works on
+    /// may have changed by the time it starts.
+    pub waited: bool,
+    /// Waiting for the user's answer to a question.
+    pub asking: bool,
+    spec: Option<P>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enqueued {
+    pub id: JobId,
+    /// Jobs ahead of it (running + waiting); 0 = it starts now.
+    pub ahead: usize,
+}
+
+#[derive(Debug)]
+pub struct Start<P> {
+    pub id: JobId,
+    pub spec: P,
+    pub waited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cancel {
+    /// It was waiting: gone from the line, nothing ran. The deletes held
+    /// because of it (see [`Queue::finish`]).
+    Removed(Vec<JobId>),
+    /// It is running: the caller stops the worker and reports the end.
+    Running,
+    /// Not live (finished or unknown).
+    NotLive,
+}
+
+#[derive(Debug)]
+pub struct Queue<P> {
+    live: VecDeque<Job<P>>,
+    past: VecDeque<Job<P>>,
+    next: JobId,
+}
+
+impl<P> Default for Queue<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P> Queue<P> {
+    pub fn new() -> Self {
+        Self {
+            live: VecDeque::new(),
+            past: VecDeque::new(),
+            next: 1,
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.waiting() >= WAITING_CAP
+    }
+
+    pub fn enqueue(&mut self, meta: Meta, spec: P) -> Enqueued {
+        let id = self.next;
+        self.next += 1;
+        let ahead = self.live.len();
+        self.live.push_back(Job {
+            id,
+            meta,
+            state: State::Waiting,
+            progress: Progress::default(),
+            note: None,
+            waited: ahead > 0,
+            asking: false,
+            spec: Some(spec),
+        });
+        Enqueued { id, ahead }
+    }
+
+    /// Hand out the next job when none is running.
+    pub fn next_start(&mut self) -> Option<Start<P>> {
+        if self.running().is_some() {
+            return None;
+        }
+        let job = self.live.iter_mut().find(|j| j.state == State::Waiting)?;
+        let spec = job.spec.take()?;
+        job.state = State::Running;
+        // the running job leads the line
+        let id = job.id;
+        let waited = job.waited;
+        let at = self.live.iter().position(|j| j.id == id)?;
+        if let Some(j) = self.live.remove(at) {
+            self.live.push_front(j);
+        }
+        Some(Start { id, spec, waited })
+    }
+
+    pub fn set_progress(&mut self, id: JobId, p: Progress) {
+        if let Some(j) = self.live.iter_mut().find(|j| j.id == id) {
+            j.progress = p;
+        }
+    }
+
+    /// The job did not start when it was confirmed (something else held the
+    /// slot): what it works on may change before it starts.
+    pub fn set_waited(&mut self, id: JobId) {
+        if let Some(j) = self.live.iter_mut().find(|j| j.id == id) {
+            j.waited = true;
+        }
+    }
+
+    pub fn set_asking(&mut self, id: JobId, asking: bool) {
+        if let Some(j) = self.live.iter_mut().find(|j| j.id == id) {
+            j.asking = asking;
+        }
+    }
+
+    /// The job ended. A failed or stopped one holds waiting deletes of the
+    /// same paths; their ids come back.
+    pub fn finish(&mut self, id: JobId, state: State, note: Option<String>) -> Vec<JobId> {
+        let Some(at) = self.live.iter().position(|j| j.id == id) else {
+            return Vec::new();
+        };
+        let Some(mut job) = self.live.remove(at) else {
+            return Vec::new();
+        };
+        job.state = state;
+        job.note = note;
+        job.asking = false;
+        job.spec = None;
+        let held = if state.problem() {
+            self.hold_after(&job)
+        } else {
+            Vec::new()
+        };
+        self.remember(job);
+        held
+    }
+
+    /// `job` ended badly (or never ran): the waiting deletes of the same
+    /// paths are not run, since what it was to do with them is not done.
+    fn hold_after(&mut self, job: &Job<P>) -> Vec<JobId> {
+        let why = crate::tr!(
+            "앞 작업(#{})이 끝나지 않아 삭제하지 않음",
+            "Not deleted: the job before it (#{}) did not finish",
+            job.id
+        );
+        let mut held = Vec::new();
+        let mut keep = VecDeque::new();
+        for mut w in std::mem::take(&mut self.live) {
+            let hit = w.state == State::Waiting
+                && w.meta.destructive
+                && w.meta
+                    .paths
+                    .iter()
+                    .any(|p| job.meta.paths.iter().any(|q| overlaps(p, q)));
+            if hit {
+                held.push(w.id);
+                w.state = State::Cancelled;
+                w.note = Some(why.clone());
+                w.spec = None;
+                self.remember(w);
+            } else {
+                keep.push_back(w);
+            }
+        }
+        self.live = keep;
+        held
+    }
+
+    /// Put a finished job in the list; the list stays bounded.
+    fn remember(&mut self, job: Job<P>) {
+        self.past.push_back(job);
+        while self.past.len() > HISTORY_CAP {
+            let at = self
+                .past
+                .iter()
+                .position(|j| j.state == State::Done)
+                .unwrap_or(0);
+            self.past.remove(at);
+        }
+    }
+
+    pub fn cancel(&mut self, id: JobId) -> Cancel {
+        let Some(at) = self.live.iter().position(|j| j.id == id) else {
+            return Cancel::NotLive;
+        };
+        if self.live[at].state == State::Running {
+            return Cancel::Running;
+        }
+        let mut held = Vec::new();
+        if let Some(mut j) = self.live.remove(at) {
+            j.state = State::Cancelled;
+            j.spec = None;
+            held = self.hold_after(&j);
+            self.remember(j);
+        }
+        Cancel::Removed(held)
+    }
+
+    /// Drop every waiting job (the app is quitting); how many.
+    pub fn drop_waiting(&mut self) -> usize {
+        let before = self.live.len();
+        self.live.retain(|j| j.state != State::Waiting);
+        before - self.live.len()
+    }
+
+    /// Fail the waiting jobs for which `why` gives a reason; the ids of
+    /// those, and of the deletes held because of them.
+    pub fn fail_waiting_where(
+        &mut self,
+        why: impl Fn(&P) -> Option<String>,
+    ) -> (Vec<JobId>, Vec<JobId>) {
+        let mut failed = Vec::new();
+        let mut gone = Vec::new();
+        for mut j in std::mem::take(&mut self.live) {
+            let reason = match (&j.state, &j.spec) {
+                (State::Waiting, Some(spec)) => why(spec),
+                _ => None,
+            };
+            match reason {
+                Some(r) => {
+                    failed.push(j.id);
+                    j.state = State::Failed;
+                    j.note = Some(r);
+                    j.spec = None;
+                    gone.push(j);
+                }
+                None => self.live.push_back(j),
+            }
+        }
+        let mut held = Vec::new();
+        for j in gone {
+            held.extend(self.hold_after(&j));
+            self.remember(j);
+        }
+        (failed, held)
+    }
+
+    pub fn running(&self) -> Option<&Job<P>> {
+        self.live.iter().find(|j| j.state == State::Running)
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.live
+            .iter()
+            .filter(|j| j.state == State::Waiting)
+            .count()
+    }
+
+    /// Running + waiting.
+    pub fn active(&self) -> usize {
+        self.live.len()
+    }
+
+    /// 1-based place among the waiting jobs.
+    pub fn position(&self, id: JobId) -> Option<usize> {
+        self.live
+            .iter()
+            .filter(|j| j.state == State::Waiting)
+            .position(|j| j.id == id)
+            .map(|i| i + 1)
+    }
+
+    pub fn get(&self, id: JobId) -> Option<&Job<P>> {
+        self.live
+            .iter()
+            .chain(self.past.iter())
+            .find(|j| j.id == id)
+    }
+
+    /// Running first, then waiting in order, then finished (newest first).
+    pub fn rows(&self) -> Vec<&Job<P>> {
+        self.live.iter().chain(self.past.iter().rev()).collect()
+    }
+
+    /// Forget the finished jobs; how many.
+    pub fn clear_finished(&mut self) -> usize {
+        let n = self.past.len();
+        self.past.clear();
+        n
+    }
+
+    pub fn has_finished(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    /// Any finished job ended badly.
+    pub fn has_problem(&self) -> bool {
+        self.problems() > 0
+    }
+
+    /// How many finished jobs ended badly (failed or stopped).
+    pub fn problems(&self) -> usize {
+        self.past.iter().filter(|j| j.state.problem()).count()
+    }
+}
+
+/// What a source was when the job was confirmed. Only the kind: a job that
+/// waits may legitimately find a file with new content (an earlier job wrote
+/// it, as it would by hand), but never a folder where a file was, or the
+/// other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrcKind {
+    File,
+    Dir,
+    Link,
+}
+
+impl SrcKind {
+    pub fn label(self) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            SrcKind::File => t("파일", "file"),
+            SrcKind::Dir => t("폴더", "folder"),
+            SrcKind::Link => t("링크", "link"),
+        }
+    }
+
+    /// What `path` is now (not following links); `None` when it is gone.
+    pub fn now(path: &Path) -> Option<SrcKind> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(if m.file_type().is_symlink() {
+            SrcKind::Link
+        } else if m.is_dir() {
+            SrcKind::Dir
+        } else {
+            SrcKind::File
+        })
+    }
+}
+
+/// The expected sources that are gone or became something else, with the
+/// reason to show. Reads the disk: call it on a worker, not the UI thread.
+pub fn changed_since(expect: &[(PathBuf, SrcKind)]) -> Vec<(PathBuf, String)> {
+    expect
+        .iter()
+        .filter_map(|(path, was)| {
+            let why = match SrcKind::now(path) {
+                Some(now) if now == *was => return None,
+                None => crate::tr!(
+                    "없어져서 건너뜀: {}",
+                    "Skipped, it is gone: {}",
+                    path.display()
+                ),
+                Some(now) => crate::tr!(
+                    "바뀌어서 건너뜀: {} ({} → {})",
+                    "Skipped, it changed: {} ({} → {})",
+                    path.display(),
+                    was.label(),
+                    now.label()
+                ),
+            };
+            Some((path.clone(), why))
+        })
+        .collect()
+}
+
+/// One line of the job list: `#3 running 45%  Copy   a.txt → /dst`.
+pub fn row_text<P>(j: &Job<P>) -> String {
+    use crate::ui::{fit_width, tail_width};
+    let state = match j.state {
+        State::Running if j.asking => crate::tr!("질문 대기", "asking"),
+        State::Running => format!("{} {}%", j.state.label(), j.progress.percent),
+        State::Waiting if j.asking => crate::tr!("질문 대기", "asking"),
+        s => s.label().to_string(),
+    };
+    format!(
+        "{} {} {} {} → {}",
+        fit_width(&format!("#{}", j.id), 4),
+        fit_width(&state, 12),
+        fit_width(j.meta.kind.label(), 10),
+        fit_width(&tail_width(&j.meta.from, 20), 20),
+        tail_width(&j.meta.to, 25)
+    )
+}
+
+/// The job list as a popup menu, the cursor on row `cursor`.
+pub fn list_menu<P>(q: &Queue<P>, cursor: usize) -> crate::menu::Menu {
+    let rows = q.rows();
+    let title = crate::tr!(
+        "작업 목록 ({}) · Del 취소 · c 지우기 · Esc 닫기",
+        "Jobs ({}) · Del cancel · c clear · Esc close",
+        rows.len()
+    );
+    let items = if rows.is_empty() {
+        vec![crate::i18n::t("작업 없음", "No jobs").to_string()]
+    } else {
+        rows.iter().map(|j| row_text(j)).collect()
+    };
+    crate::menu::Menu::new(&title, items, cursor)
+}
+
+/// Two paths where one is the other or inside it.
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(kind: Kind, paths: &[&str]) -> Meta {
+        Meta {
+            kind,
+            from: "a".into(),
+            to: "b".into(),
+            paths: paths.iter().map(PathBuf::from).collect(),
+            destructive: kind == Kind::Trash,
+        }
+    }
+
+    fn q() -> Queue<&'static str> {
+        Queue::new()
+    }
+
+    #[test]
+    fn first_job_starts_now_later_ones_report_their_place() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Move, &["/b"]), "B");
+        let c = q.enqueue(meta(Kind::Copy, &["/c"]), "C");
+        assert_eq!((a.ahead, b.ahead, c.ahead), (0, 1, 2));
+        assert_ne!(a.id, b.id);
+        assert_eq!(q.active(), 3);
+        assert_eq!(q.waiting(), 3, "nothing started yet");
+        let s = q.next_start().unwrap();
+        assert_eq!((s.id, s.spec, s.waited), (a.id, "A", false));
+        assert_eq!(q.waiting(), 2);
+        assert_eq!(q.position(b.id), Some(1));
+        assert_eq!(q.position(c.id), Some(2));
+        assert_eq!(q.running().unwrap().id, a.id);
+    }
+
+    #[test]
+    fn only_one_runs_and_order_is_kept() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        let c = q.enqueue(meta(Kind::Copy, &["/c"]), "C");
+        assert_eq!(q.next_start().unwrap().id, a.id);
+        assert!(q.next_start().is_none(), "A still runs");
+        q.finish(a.id, State::Done, None);
+        let s = q.next_start().unwrap();
+        assert_eq!((s.id, s.waited), (b.id, true));
+        assert!(q.next_start().is_none());
+        q.finish(b.id, State::Failed, Some("boom".into()));
+        assert_eq!(
+            q.next_start().unwrap().id,
+            c.id,
+            "a failure does not stop the line"
+        );
+    }
+
+    #[test]
+    fn finished_jobs_move_to_the_list_with_their_state() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        q.next_start();
+        q.set_progress(
+            a.id,
+            Progress {
+                done: 1,
+                total: 4,
+                percent: 25,
+            },
+        );
+        assert_eq!(q.running().unwrap().progress.percent, 25);
+        q.finish(a.id, State::Failed, Some("disk full".into()));
+        assert!(q.running().is_none());
+        assert_eq!(q.active(), 0);
+        let j = q.get(a.id).unwrap();
+        assert_eq!(j.state, State::Failed);
+        assert_eq!(j.note.as_deref(), Some("disk full"));
+        assert!(q.has_finished() && q.has_problem());
+    }
+
+    #[test]
+    fn rows_run_first_then_waiting_then_finished_newest_first() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        let c = q.enqueue(meta(Kind::Copy, &["/c"]), "C");
+        q.next_start();
+        q.finish(a.id, State::Done, None);
+        q.next_start();
+        q.finish(b.id, State::Done, None);
+        let d = q.enqueue(meta(Kind::Copy, &["/d"]), "D");
+        let ids: Vec<JobId> = q.rows().iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![c.id, d.id, b.id, a.id]);
+    }
+
+    #[test]
+    fn cancelling_a_waiting_job_leaves_the_others_alone() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        let c = q.enqueue(meta(Kind::Copy, &["/c"]), "C");
+        q.next_start();
+        assert_eq!(q.cancel(b.id), Cancel::Removed(vec![]));
+        assert_eq!(q.get(b.id).unwrap().state, State::Cancelled);
+        assert_eq!(q.running().unwrap().id, a.id);
+        assert_eq!(q.position(c.id), Some(1));
+        assert_eq!(q.cancel(b.id), Cancel::NotLive, "already gone");
+        assert_eq!(q.cancel(999), Cancel::NotLive);
+    }
+
+    #[test]
+    fn cancelling_the_running_job_is_left_to_the_caller() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        q.next_start();
+        assert_eq!(q.cancel(a.id), Cancel::Running);
+        assert_eq!(
+            q.running().unwrap().state,
+            State::Running,
+            "ends when the worker does"
+        );
+        q.finish(a.id, State::Cancelled, None);
+        assert_eq!(
+            q.next_start().unwrap().id,
+            b.id,
+            "the next job is not affected"
+        );
+    }
+
+    #[test]
+    fn history_is_bounded_and_keeps_problems_longest() {
+        let mut q = q();
+        let bad = q.enqueue(meta(Kind::Copy, &["/bad"]), "bad");
+        q.next_start();
+        q.finish(bad.id, State::Failed, Some("x".into()));
+        for i in 0..(HISTORY_CAP + 5) {
+            let j = q.enqueue(meta(Kind::Copy, &["/ok"]), "ok");
+            let s = q.next_start().unwrap();
+            q.finish(s.id, State::Done, None);
+            let _ = i;
+            let _ = j;
+        }
+        let rows = q.rows();
+        assert_eq!(rows.len(), HISTORY_CAP);
+        assert!(rows.iter().any(|j| j.id == bad.id), "the failed one stays");
+        // the newest successful ones are the ones kept
+        assert_eq!(rows[0].state, State::Done);
+    }
+
+    #[test]
+    fn history_of_only_problems_drops_the_oldest() {
+        let mut q = q();
+        let mut ids = Vec::new();
+        for _ in 0..(HISTORY_CAP + 2) {
+            let j = q.enqueue(meta(Kind::Copy, &["/p"]), "p");
+            q.next_start();
+            q.finish(j.id, State::Failed, None);
+            ids.push(j.id);
+        }
+        assert_eq!(q.rows().len(), HISTORY_CAP);
+        assert!(q.get(ids[0]).is_none() && q.get(ids[1]).is_none());
+        assert!(q.get(*ids.last().unwrap()).is_some());
+    }
+
+    #[test]
+    fn clear_finished_keeps_live_jobs() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        q.next_start();
+        q.finish(a.id, State::Failed, None);
+        assert_eq!(q.clear_finished(), 1);
+        assert!(!q.has_finished());
+        assert_eq!(q.position(b.id), Some(1));
+    }
+
+    #[test]
+    fn a_failed_copy_holds_waiting_deletes_of_the_same_paths_only() {
+        let mut q = q();
+        let copy = q.enqueue(meta(Kind::Copy, &["/data/x"]), "copy");
+        let del_same = q.enqueue(meta(Kind::Trash, &["/data/x"]), "del-same");
+        let del_inside = q.enqueue(meta(Kind::Trash, &["/data/x/deep"]), "del-inside");
+        let del_parent = q.enqueue(meta(Kind::Trash, &["/data"]), "del-parent");
+        let del_other = q.enqueue(meta(Kind::Trash, &["/other"]), "del-other");
+        let mv = q.enqueue(meta(Kind::Move, &["/data/x"]), "move");
+        q.next_start();
+        let held = q.finish(copy.id, State::Failed, Some("e".into()));
+        assert_eq!(held, vec![del_same.id, del_inside.id, del_parent.id]);
+        for id in &held {
+            let j = q.get(*id).unwrap();
+            assert_eq!(j.state, State::Cancelled);
+            assert!(j.note.is_some(), "says why");
+        }
+        assert_eq!(q.waiting(), 2);
+        assert_eq!(q.next_start().unwrap().id, del_other.id);
+        let _ = mv;
+    }
+
+    #[test]
+    fn a_job_failed_before_it_started_holds_waiting_deletes_too() {
+        // an upload of /x and a delete of /x wait; the server drops
+        let mut q = q();
+        let busy = q.enqueue(meta(Kind::Copy, &["/other"]), "busy");
+        let up = q.enqueue(meta(Kind::Copy, &["/x"]), "upload");
+        let del = q.enqueue(meta(Kind::Trash, &["/x"]), "delete");
+        let del_other = q.enqueue(meta(Kind::Trash, &["/y"]), "other delete");
+        q.next_start();
+        let (failed, held) = q.fail_waiting_where(|s| (*s == "upload").then(|| "down".to_string()));
+        assert_eq!((failed, held), (vec![up.id], vec![del.id]));
+        assert_eq!(q.get(del.id).unwrap().state, State::Cancelled);
+        assert!(
+            q.get(del.id)
+                .unwrap()
+                .note
+                .as_deref()
+                .unwrap()
+                .contains(&format!("#{}", up.id))
+        );
+        assert_eq!(q.waiting(), 1);
+        q.finish(busy.id, State::Done, None);
+        assert_eq!(q.next_start().unwrap().id, del_other.id);
+    }
+
+    #[test]
+    fn cancelling_a_waiting_job_holds_waiting_deletes_of_its_paths() {
+        let mut q = q();
+        q.enqueue(meta(Kind::Copy, &["/busy"]), "busy");
+        let copy = q.enqueue(meta(Kind::Copy, &["/x"]), "copy");
+        let del = q.enqueue(meta(Kind::Trash, &["/x/inner"]), "delete");
+        let keep = q.enqueue(meta(Kind::Trash, &["/z"]), "other");
+        q.next_start();
+        assert_eq!(q.cancel(copy.id), Cancel::Removed(vec![del.id]));
+        assert_eq!(q.get(del.id).unwrap().state, State::Cancelled);
+        assert_eq!(q.position(keep.id), Some(1));
+    }
+
+    #[test]
+    fn a_cancelled_job_holds_deletes_but_a_done_one_does_not() {
+        let mut q = q();
+        let c1 = q.enqueue(meta(Kind::Copy, &["/x"]), "c1");
+        let d1 = q.enqueue(meta(Kind::Trash, &["/x"]), "d1");
+        q.next_start();
+        assert_eq!(q.finish(c1.id, State::Cancelled, None), vec![d1.id]);
+        let c2 = q.enqueue(meta(Kind::Copy, &["/y"]), "c2");
+        let d2 = q.enqueue(meta(Kind::Trash, &["/y"]), "d2");
+        q.next_start();
+        assert!(q.finish(c2.id, State::Done, None).is_empty());
+        assert_eq!(q.next_start().unwrap().id, d2.id);
+    }
+
+    #[test]
+    fn dropping_the_waiting_jobs_for_quit() {
+        let mut q = q();
+        q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        q.enqueue(meta(Kind::Copy, &["/b"]), "B");
+        q.enqueue(meta(Kind::Copy, &["/c"]), "C");
+        q.next_start();
+        assert_eq!(q.drop_waiting(), 2);
+        assert_eq!(q.waiting(), 0);
+        assert_eq!(q.active(), 1, "the running one is the caller's to stop");
+    }
+
+    #[test]
+    fn waiting_jobs_can_be_failed_by_a_rule() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "keep");
+        let b = q.enqueue(meta(Kind::Copy, &["/b"]), "drop");
+        let c = q.enqueue(meta(Kind::Copy, &["/c"]), "drop");
+        q.next_start();
+        let (hit, held) = q.fail_waiting_where(|s| (*s == "drop").then(|| "host gone".to_string()));
+        assert_eq!(hit, vec![b.id, c.id]);
+        assert!(held.is_empty());
+        assert_eq!(q.get(b.id).unwrap().state, State::Failed);
+        assert_eq!(q.get(b.id).unwrap().note.as_deref(), Some("host gone"));
+        assert_eq!(
+            q.running().unwrap().id,
+            a.id,
+            "the running job is not judged here"
+        );
+    }
+
+    #[test]
+    fn the_line_has_a_limit() {
+        let mut q = q();
+        for _ in 0..WAITING_CAP {
+            assert!(!q.is_full());
+            q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        }
+        assert!(q.is_full());
+    }
+
+    #[test]
+    fn a_job_held_back_by_something_else_counts_as_having_waited() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        assert!(!q.get(a.id).unwrap().waited);
+        q.set_waited(a.id);
+        assert!(q.next_start().unwrap().waited);
+    }
+
+    #[test]
+    fn asking_is_shown_on_the_job() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        q.next_start();
+        q.set_asking(a.id, true);
+        assert!(q.running().unwrap().asking);
+        q.set_asking(a.id, false);
+        assert!(!q.running().unwrap().asking);
+    }
+
+    #[test]
+    fn labels_are_translated() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            assert_eq!(Kind::Copy.label(), "Copy");
+            assert_eq!(State::Waiting.label(), "waiting");
+        });
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            assert_eq!(Kind::Trash.label(), "삭제");
+            assert_eq!(State::Failed.label(), "실패");
+        });
+    }
+
+    #[test]
+    fn overlap_is_by_whole_path_components() {
+        assert!(overlaps(Path::new("/a/b"), Path::new("/a")));
+        assert!(overlaps(Path::new("/a"), Path::new("/a/b")));
+        assert!(overlaps(Path::new("/a"), Path::new("/a")));
+        assert!(!overlaps(Path::new("/ab"), Path::new("/a")));
+    }
+
+    #[test]
+    fn a_source_that_is_gone_or_became_something_else_is_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let same = d.join("same file.txt");
+        let gone = d.join("한글 'q' \"x\".txt");
+        let now_dir = d.join("was file");
+        let now_file = d.join("was dir");
+        std::fs::write(&same, "x").unwrap();
+        std::fs::create_dir(&now_dir).unwrap();
+        std::fs::write(&now_file, "x").unwrap();
+        let expect = vec![
+            (same.clone(), SrcKind::File),
+            (gone.clone(), SrcKind::File),
+            (now_dir.clone(), SrcKind::File),
+            (now_file.clone(), SrcKind::Dir),
+        ];
+        let bad = changed_since(&expect);
+        let paths: Vec<&PathBuf> = bad.iter().map(|(p, _)| p).collect();
+        assert_eq!(paths, vec![&gone, &now_dir, &now_file]);
+        assert!(bad.iter().all(|(_, why)| !why.is_empty()));
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let bad = changed_since(&expect);
+            assert!(bad[0].1.contains("gone"), "{}", bad[0].1);
+            assert!(
+                bad[1].1.contains("folder") && bad[1].1.contains("file"),
+                "{}",
+                bad[1].1
+            );
+        });
+    }
+
+    #[test]
+    fn rewritten_content_is_not_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f");
+        std::fs::write(&f, "short").unwrap();
+        let expect = vec![(f.clone(), SrcKind::File)];
+        std::fs::write(&f, "a much longer content now").unwrap();
+        assert!(changed_since(&expect).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_where_a_file_was_is_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f");
+        let target = t.path().join("target");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &f).unwrap();
+        assert_eq!(SrcKind::now(&f), Some(SrcKind::Link));
+        assert_eq!(changed_since(&[(f, SrcKind::File)]).len(), 1);
+    }
+
+    fn job_meta(kind: Kind, from: &str, to: &str) -> Meta {
+        Meta {
+            kind,
+            from: from.into(),
+            to: to.into(),
+            paths: Vec::new(),
+            destructive: false,
+        }
+    }
+
+    /// Every state once, Korean and long names, as the list shows them.
+    fn sample_queue() -> Queue<()> {
+        let mut q: Queue<()> = Queue::new();
+        let done = q.enqueue(job_meta(Kind::Copy, "report.txt", "/home/u/backup"), ());
+        q.next_start();
+        q.finish(done.id, State::Done, Some("복사 완료: 1개".into()));
+        let bad = q.enqueue(job_meta(Kind::Move, "a b.txt 외 3개", "/srv/한글 폴더"), ());
+        q.next_start();
+        q.finish(bad.id, State::Failed, Some("오류: 대상 폴더 없음".into()));
+        let stop = q.enqueue(job_meta(Kind::Trash, "old.log", "휴지통"), ());
+        q.next_start();
+        q.finish(stop.id, State::Cancelled, None);
+        let run = q.enqueue(
+            job_meta(
+                Kind::Copy,
+                "very-long-source-folder-name-here",
+                "/mnt/backup/disk/2026/12/19/snapshot",
+            ),
+            (),
+        );
+        q.next_start();
+        q.set_progress(
+            run.id,
+            Progress {
+                done: 3,
+                total: 10,
+                percent: 45,
+            },
+        );
+        q.enqueue(
+            job_meta(Kind::Extract, "개발 자료.zip · docs", "/tmp/out"),
+            (),
+        );
+        q.enqueue(job_meta(Kind::Sync, "/data/left", "/data/right"), ());
+        // the running job waits for an answer
+        q.set_asking(run.id, true);
+        q
+    }
+
+    fn draw_list(q: &Queue<()>, cursor: usize, w: u16, h: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let th = crate::theme::builtin("mdir").unwrap();
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| crate::menu::render(f, f.area(), &list_menu(q, cursor), &th))
+            .unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row.trim_end().to_string()
+            })
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_job_list_at_80_columns_korean() {
+        crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+            let rows = draw_list(&sample_queue(), 0, 80, 12);
+            assert_eq!(
+                rows,
+                EXPECT_KO.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "\n{}",
+                rows.join("\n")
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| unicode_width::UnicodeWidthStr::width(r.as_str()) <= 80)
+            );
+        });
+    }
+
+    #[test]
+    fn the_job_list_at_80_columns_english() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let rows = draw_list(&sample_queue(), 0, 80, 12);
+            assert_eq!(
+                rows,
+                EXPECT_EN.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "\n{}",
+                rows.join("\n")
+            );
+        });
+    }
+
+    #[test]
+    fn a_running_row_shows_its_percent_until_it_asks() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let mut q: Queue<()> = Queue::new();
+            let a = q.enqueue(job_meta(Kind::Copy, "a", "/b"), ());
+            q.next_start();
+            q.set_progress(
+                a.id,
+                Progress {
+                    done: 3,
+                    total: 10,
+                    percent: 45,
+                },
+            );
+            let rows = draw_list(&q, 0, 80, 6);
+            assert!(rows[1].contains("running 45%"), "{rows:?}");
+            q.set_asking(a.id, true);
+            let rows = draw_list(&q, 0, 80, 6);
+            assert!(
+                rows[1].contains("asking") && !rows[1].contains("45%"),
+                "{rows:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_empty_list_says_so_and_a_narrow_screen_does_not_panic() {
+        let q: Queue<()> = Queue::new();
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let rows = draw_list(&q, 0, 80, 8);
+            assert!(rows.iter().any(|r| r.contains("No jobs")), "{rows:?}");
+        });
+        draw_list(&sample_queue(), 3, 20, 5);
+        draw_list(&sample_queue(), 3, 4, 2);
+    }
+
+    const EXPECT_KO: &[&str] = &[
+        "┌ 작업 목록 (6) · Del 취소 · c 지우기 · Esc 닫기 ──────────────────────────────┐",
+        "│ #4   질문 대기    복사       …ce-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #5   대기         압축 풀기  개발 자료.zip · docs → /tmp/out                 │",
+        "│ #6   대기         비교 복사  /data/left           → /data/right              │",
+        "│ #3   취소         삭제       old.log              → 휴지통                   │",
+        "│ #2   실패         이동       a b.txt 외 3개       → /srv/한글 폴더           │",
+        "│ #1   완료         복사       report.txt           → /home/u/backup           │",
+        "└──────────────────────────────────────────────────────────────────────────────┘",
+    ];
+    const EXPECT_EN: &[&str] = &[
+        "┌ Jobs (6) · Del cancel · c clear · Esc close ─────────────────────────────────┐",
+        "│ #4   asking       Copy       …ce-folder-name-here → …disk/2026/12/19/snapshot│",
+        "│ #5   waiting      Extract    개발 자료.zip · docs → /tmp/out                 │",
+        "│ #6   waiting      Sync       /data/left           → /data/right              │",
+        "│ #3   cancelled    Delete     old.log              → 휴지통                   │",
+        "│ #2   failed       Move       a b.txt 외 3개       → /srv/한글 폴더           │",
+        "│ #1   done         Copy       report.txt           → /home/u/backup           │",
+        "└──────────────────────────────────────────────────────────────────────────────┘",
+    ];
+}
