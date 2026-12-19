@@ -96,6 +96,8 @@ pub fn action_label(a: Action) -> &'static str {
         Action::Enter => t("열기 / 실행", "Open / run"),
         Action::Parent => t("상위 디렉터리", "Parent directory"),
         Action::SwitchPanel => t("패널 전환", "Switch panel"),
+        Action::FocusLeft => t("왼쪽 패널로", "Go to the left panel"),
+        Action::FocusRight => t("오른쪽 패널로", "Go to the right panel"),
         Action::ToggleSelect => t("선택 토글", "Toggle selection"),
         Action::ToggleHidden => t("숨김 파일 토글", "Toggle hidden files"),
         Action::View => t("보기", "View"),
