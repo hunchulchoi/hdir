@@ -51,7 +51,7 @@ impl Slots {
         Slots { live, limit }
     }
 
-    fn take(&self) -> Option<Slot> {
+    pub(crate) fn take(&self) -> Option<Slot> {
         let mut n = self.live.load(Ordering::SeqCst);
         while n < self.limit {
             match self

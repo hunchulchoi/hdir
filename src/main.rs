@@ -105,6 +105,7 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
         config::default_config_dir(),
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),
     );
+    app.enable_auto_refresh();
 
     let result = run(&mut terminal, app);
     term::restore()?;

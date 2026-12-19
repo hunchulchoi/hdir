@@ -424,7 +424,13 @@ const MENU_COMPARE: usize = 12;
 const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
 const MENU_COLUMNS: usize = 15;
-const MENU_JOBS: usize = 16;
+const MENU_JUMP: usize = 16;
+const MENU_JOBS: usize = 17;
+const MENU_PALETTE: usize = 18;
+/// The default of `App::palette_settle`.
+const PALETTE_SETTLE: Duration = Duration::from_millis(700);
+/// The default of `App::palette_paste_gap`.
+const PALETTE_PASTE_GAP: Duration = Duration::from_millis(30);
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -1051,9 +1057,9 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
         return match action {
             Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
-            CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree
-            | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-            | Hotlist8 | Hotlist9 | CopyPath => Some(ArchiveBlock::Unsupported),
+            FileJump | CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites
+            | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+            | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1074,6 +1080,21 @@ fn archive_read_only() -> String {
         "Read-only inside an archive",
     )
     .into()
+}
+
+/// What to say when the entry a search found is not in the folder's
+/// listing. The listing may lack it for more reasons than that it is gone
+/// (items that could not be read): a read error already on the panel is
+/// the better answer and is kept.
+fn not_in_list_note(name: &str, read_error: Option<&str>) -> Option<String> {
+    if read_error.is_some() {
+        return None;
+    }
+    Some(crate::tr!(
+        "목록에 없음: {}",
+        "Not in the list: {}",
+        crate::search_view::clean(name)
+    ))
 }
 
 fn archive_unsupported() -> String {
@@ -1383,6 +1404,26 @@ pub struct App {
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
+    /// The jump to a file below the folder (Ctrl+P), full screen.
+    pub jump: Option<crate::jump_view::JumpView>,
+    /// The command palette (Ctrl+E), a popup.
+    pub palette: Option<crate::palette::Palette>,
+    /// What the palette ran lately, newest first (this run only).
+    palette_recent: Vec<Action>,
+    /// How long an Enter is dropped after the palette ran a command,
+    /// counted from the run and from each Enter dropped.
+    pub palette_settle: Duration,
+    /// Until then an Enter is dropped; any other key ends it.
+    palette_guard_until: Option<Instant>,
+    /// The panels as they were when the palette opened.
+    palette_at: Option<PanelsAt>,
+    /// When the palette last ran a command.
+    palette_ran_at: Option<Instant>,
+    /// A `y` this soon after the run was pasted, not typed.
+    pub palette_paste_gap: Duration,
+    /// The panel whose next load was asked to land on a found file: it says
+    /// so when the file is not in the listing.
+    report_missing: Option<usize>,
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -1453,6 +1494,9 @@ pub struct App {
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
     drawn_minute: Option<i64>,
+    /// Watches the local folders the panels show (`auto_refresh`). Off until
+    /// [`App::enable_auto_refresh`]; tests inject a fake.
+    pub watch: crate::watch::WatchState,
 }
 
 /// A prompt answered after its panels moved (a connect or a load landed).
@@ -1654,6 +1698,15 @@ impl App {
             seen: [None, None],
             tree: None,
             search: None,
+            jump: None,
+            palette: None,
+            palette_recent: Vec::new(),
+            palette_settle: PALETTE_SETTLE,
+            palette_guard_until: None,
+            palette_at: None,
+            palette_ran_at: None,
+            palette_paste_gap: PALETTE_PASTE_GAP,
+            report_missing: None,
             compare: None,
             dircmp: None,
             tree_gen: 0,
@@ -1692,7 +1745,14 @@ impl App {
             place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
+            watch: crate::watch::WatchState::off(),
         }
+    }
+
+    /// Use the OS file watcher for `auto_refresh` (the real program; `new`
+    /// leaves it off so tests never start one).
+    pub fn enable_auto_refresh(&mut self) {
+        self.watch = crate::watch::WatchState::real();
     }
 
     /// Load the config from `config_dir` (synchronous file IO, deliberately:
@@ -1834,7 +1894,9 @@ impl App {
         items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
+        items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("작업 목록 (Alt+J)", "Job list (Alt+J)").to_string());
+        items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -3079,6 +3141,165 @@ impl App {
         }
     }
 
+    /// Ctrl+P: the jump popup on the active panel's folder.
+    fn open_file_jump(&mut self) {
+        if self.active_panel().location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 파일 점프를 아직 지원하지 않음",
+                    "Jumping to a file is not available on remote panels yet",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (root, hidden) = (
+            self.active_panel().cwd.clone(),
+            self.active_panel().show_hidden,
+        );
+        self.status = None;
+        // the walker slots are shared with the searches and the tree's walks
+        let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
+        self.jump = Some(crate::jump_view::JumpView::open(
+            root,
+            hidden,
+            true,
+            slots,
+            crate::jump::Config::system(),
+        ));
+    }
+
+    /// Ctrl+E: the command palette over the panels.
+    fn open_command_palette(&mut self) {
+        self.status = None;
+        self.palette_at = Some(self.panels_at());
+        self.palette = Some(crate::palette::Palette::open(
+            &self.settings.keymap,
+            self.job.is_some(),
+            &self.palette_recent,
+        ));
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        use crate::palette::Event as E;
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        match palette.key(key) {
+            E::None => {}
+            E::Close => self.palette = None,
+            E::Run(action) => self.run_from_palette(action),
+        }
+    }
+
+    /// Close the palette, then do what the action's own key does (the same
+    /// `panel_action`, so the same guards). The key that chose it is spent:
+    /// when the action leaves a window that takes keys (a question, a menu),
+    /// an Enter within [`App::palette_settle`] is dropped, so a held Enter
+    /// cannot answer it.
+    fn run_from_palette(&mut self, action: Action) {
+        self.palette = None;
+        // a window that came up under the palette (a finished load) could
+        // not have been reached by the action's own key either
+        if self.takes_keys() {
+            self.status = Some(
+                crate::i18n::t(
+                    "다른 창이 열려 있어 명령을 실행하지 않음",
+                    "Another window is open: the command was not run",
+                )
+                .into(),
+            );
+            return;
+        }
+        // it runs where it was opened, not on panels that moved meanwhile
+        if self
+            .palette_at
+            .take()
+            .is_some_and(|at| at != self.panels_at())
+        {
+            self.status = Some(panels_changed_msg().into());
+            return;
+        }
+        crate::palette::remember(&mut self.palette_recent, action);
+        self.panel_action(action);
+        let now = Instant::now();
+        self.palette_guard_until = Some(now + self.palette_settle);
+        self.palette_ran_at = Some(now);
+    }
+
+    /// Whether a window other than the panels is on the screen and would
+    /// act on keys.
+    fn takes_keys(&self) -> bool {
+        self.dialog.is_some()
+            || self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.screen.is_some()
+            || self.viewer.is_some()
+            || self.menu.is_some()
+            || self.tree.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.job_list.is_some()
+            || self.props.open.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+            || self.rename.is_some()
+            || self.trash_views[self.active].is_some()
+    }
+
+    /// Drop an Enter that comes too soon after the palette ran a command
+    /// (Enter ran it; a held Enter repeats, a quick second one is a slip),
+    /// whatever has opened by then or opens later. Each dropped Enter pushes
+    /// the end out, so a held one stays dropped. Any other key is delivered
+    /// and ends the window: Enter was let go.
+    fn palette_guard_drops(&mut self, key: &KeyEvent) -> bool {
+        // "delete⏎y" pasted: no key within a few ms of the Enter that ran the
+        // command was typed by a person, so none answers its confirmation
+        if key.code != KeyCode::Esc
+            && matches!(self.dialog, Some((Dialog::Confirm { .. }, _)))
+            && self
+                .palette_ran_at
+                .is_some_and(|at| at.elapsed() < self.palette_paste_gap)
+        {
+            return true;
+        }
+        let Some(until) = self.palette_guard_until else {
+            return false;
+        };
+        let now = Instant::now();
+        if now >= until {
+            self.palette_guard_until = None;
+            return false;
+        }
+        if key.code == KeyCode::Enter {
+            self.palette_guard_until = Some(now + self.palette_settle);
+            return true;
+        }
+        self.palette_guard_until = None;
+        false
+    }
+
+    fn tick_jump(&mut self) -> bool {
+        self.jump.as_mut().is_some_and(|j| j.poll())
+    }
+
+    fn handle_jump_key(&mut self, key: KeyEvent) {
+        use crate::jump_view::Event;
+        let page = self.page_height;
+        let Some(view) = self.jump.as_mut() else {
+            return;
+        };
+        match view.key(key, page) {
+            Event::None => {}
+            Event::Close => self.jump = None,
+            Event::View(path) => self.view_path(path),
+            Event::Go(path) => {
+                self.jump = None;
+                self.go_to_found(&path);
+            }
+        }
+    }
+
     fn tick_search(&mut self) -> bool {
         self.search.as_mut().is_some_and(|s| s.poll())
     }
@@ -3106,13 +3327,7 @@ impl App {
                 };
                 let path = view.path_of(hit);
                 self.search = None;
-                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-                    self.go_local_dir_focus(
-                        self.active,
-                        dir.to_path_buf(),
-                        Some(name.to_os_string()),
-                    );
-                }
+                self.go_to_found(&path);
             }
             Action::View | Action::Edit => {
                 let Some(hit) = view.current().filter(|h| !h.is_dir) else {
@@ -4002,7 +4217,14 @@ impl App {
                     MENU_DIRCMP => self.panel_action(Action::CompareDirs),
                     MENU_QUICK => self.panel_action(Action::QuickView),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
+                    MENU_JUMP => self.panel_action(Action::FileJump),
                     MENU_JOBS => self.panel_action(Action::JobList),
+                    MENU_PALETTE => {
+                        self.panel_action(Action::CommandPalette);
+                        // the Enter that chose it may be held: it must not
+                        // run the first row
+                        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+                    }
                     _ => {}
                 }
             }
@@ -4113,6 +4335,8 @@ impl App {
             || self.viewer.is_some()
             || self.menu.is_some()
             || self.search.is_some()
+            || self.jump.is_some()
+            || self.palette.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -4139,6 +4363,9 @@ impl App {
         if self.dialog.is_none() {
             self.ask_fresh = None;
         }
+        if self.palette_guard_drops(&key) {
+            return;
+        }
         if self.cmdline.is_some() {
             self.handle_cmdline_key(key);
             return;
@@ -4149,6 +4376,11 @@ impl App {
         }
         if self.dialog.is_some() {
             self.handle_dialog_key(key);
+            return;
+        }
+        // drawn over everything but a dialog, so it takes keys before the rest
+        if self.palette.is_some() {
+            self.handle_palette_key(key);
             return;
         }
         if self.job_list.is_some() {
@@ -4175,6 +4407,10 @@ impl App {
         }
         if self.search.is_some() {
             self.handle_search_key(key);
+            return;
+        }
+        if self.jump.is_some() {
+            self.handle_jump_key(key);
             return;
         }
         if self.compare.is_some() {
@@ -4738,6 +4974,8 @@ impl App {
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
+            || self.jump.is_some()
+            || self.palette.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -4894,6 +5132,24 @@ impl App {
                 ));
                 self.status = Some(crate::i18n::t("이동 중…", "Moving…").into());
             }
+        }
+    }
+
+    /// `~`: the active panel goes to the home folder, like `:cd ~`. On a
+    /// server that is the server's own home; an archive is left for the
+    /// local one.
+    fn go_home(&mut self) {
+        self.status = None;
+        let cwd = self.active_panel().cwd.clone();
+        if let Some(session) = self.active_panel().location.session().cloned() {
+            self.run_remote_command_line(session, cwd, "cd ~");
+        } else if self.active_panel().location.is_archive()
+            && let Some(home) = self.home_dir.clone()
+        {
+            self.go_local_dir(self.active, home);
+        } else if self.home_dir.as_deref() != Some(cwd.as_path()) {
+            // (already there: the selection and the cursor stay)
+            self.change_dir_to(&cwd, &CdTarget::Home);
         }
     }
 
@@ -5187,8 +5443,19 @@ impl App {
         self.go_local_dir_focus(idx, dir, None);
     }
 
+    /// Go to a file a search found: its folder, the cursor on it (and a
+    /// note when the listing does not have it).
+    fn go_to_found(&mut self, path: &Path) {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            let idx = self.active;
+            self.go_local_dir_focus(idx, dir.to_path_buf(), Some(name.to_os_string()));
+            self.report_missing = Some(idx);
+        }
+    }
+
     /// [`go_local_dir`](Self::go_local_dir) with the cursor on `focus`.
     fn go_local_dir_focus(&mut self, idx: usize, dir: PathBuf, focus: Option<OsString>) {
+        self.report_missing = None;
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         self.invalidate_probe();
@@ -5338,6 +5605,7 @@ impl App {
                 }
             }
             Action::JobList => self.open_job_list(),
+            Action::GoHome => self.go_home(),
             Action::Properties => {
                 if self.props.open_entry(&self.panels[self.active]) {
                     self.invalidate_probe();
@@ -5441,6 +5709,8 @@ impl App {
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
+            Action::FileJump => self.open_file_jump(),
+            Action::CommandPalette => self.open_command_palette(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
@@ -5621,6 +5891,16 @@ impl App {
             // Keep the answer while the viewer covers the screen: closing it
             // on the same file needs no second read.
             return self.preview.wanted.clone();
+        }
+        if let Some(jump) = &self.jump
+            && self.quick_live()
+        {
+            // the popup covers the panels: the preview follows its cursor
+            return jump.current().map(|hit| PreviewTarget {
+                path: jump.path_of(hit),
+                session: None,
+                archive: None,
+            });
         }
         let panel = self.active_panel();
         if panel.location.is_archive() && self.mode == Mode::Dev {
@@ -7064,6 +7344,15 @@ impl App {
         if self.pending_conflict.is_none() && self.pending_large.is_none() {
             return None;
         }
+        if self.jump.is_some() || self.palette.is_some() {
+            // the popup takes every key: the list opens after it is closed
+            return Some(crate::tr!(
+                "작업 #{} 답 대기: Esc 후 {}",
+                "Job #{} needs an answer: Esc, then {}",
+                job.id,
+                self.job_list_keys()
+            ));
+        }
         Some(crate::tr!(
             "작업 #{} 답 대기: {} · F9 메뉴",
             "Job #{} needs an answer: {} · F9 menu",
@@ -7350,6 +7639,22 @@ impl App {
         self.dispatch(idx, req);
     }
 
+    /// What identifies the entry under panel `idx`'s cursor for a preview.
+    fn cursor_sig(
+        &self,
+        idx: usize,
+    ) -> Option<(OsString, EntryKind, u64, Option<std::time::SystemTime>)> {
+        let e = self.panels[idx].current()?;
+        Some((e.os_name.clone(), e.kind.clone(), e.size, e.modified))
+    }
+
+    /// Reload panel `idx` because its folder changed on disk.
+    fn reload_panel_quiet(&mut self, idx: usize) {
+        let id = self.next_id();
+        let req = self.panels[idx].begin_auto_reload(id);
+        self.dispatch(idx, req);
+    }
+
     /// Apply finished directory loads; returns true when anything changed.
     fn drain_loads(&mut self) -> bool {
         let mut changed = false;
@@ -7363,6 +7668,9 @@ impl App {
                 continue; // superseded
             };
             let kind = self.panels[idx].loading.as_ref().map(|r| r.kind);
+            let quiet = self.panels[idx].loading.as_ref().is_some_and(|r| r.quiet);
+            let cursor_before = self.cursor_sig(idx);
+            let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
@@ -7372,7 +7680,23 @@ impl App {
                 if self.panels[idx].real_cwd() != before_real {
                     self.prev_dirs[idx] = Some(before_real);
                 }
-                self.preview_refresh();
+                if !quiet {
+                    self.preview_refresh();
+                } else {
+                    // a folder watcher's reload: the preview only moves when
+                    // the file under the cursor is not the one it showed
+                    if idx == self.active && cursor_before != self.cursor_sig(idx) {
+                        self.preview_refresh();
+                    }
+                    let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
+                    // not while hdir's own job runs: those files are its work
+                    if lost > 0 && !self.busy() {
+                        self.status = Some(crate::tr!(
+                            "선택한 항목 {lost}개가 사라짐",
+                            "{lost} selected item(s) disappeared"
+                        ));
+                    }
+                }
                 if idx == self.active
                     && kind != Some(LoadKind::Reload)
                     && let Some(err) = self.panels[idx].error.clone()
@@ -7392,6 +7716,15 @@ impl App {
                         .is_some_and(|s| !s.is_alive())
                 {
                     self.status = Some(disconnected_msg().into());
+                }
+                let missed = self.panels[idx].focus_missed.take();
+                if self.report_missing == Some(idx) {
+                    self.report_missing = None;
+                    if let Some(note) = missed.and_then(|n| {
+                        not_in_list_note(&n.to_string_lossy(), self.panels[idx].error.as_deref())
+                    }) {
+                        self.status = Some(note);
+                    }
                 }
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
@@ -7418,9 +7751,11 @@ impl App {
             | self.tick_pair()
             | self.tick_tree()
             | self.tick_search()
+            | self.tick_jump()
             | self.tick_compare()
             | self.tick_dircmp()
-            | self.props.tick();
+            | self.props.tick()
+            | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         // a question held back by a prompt is asked once the prompt is over;
         // a freed slot (or a dropped connection) is seen to at once
@@ -7444,6 +7779,47 @@ impl App {
         let job = self.tick_job();
         let asking = self.refresh_quit_question();
         job || asking || loaded || task || preview || spawned || minute || asked || pumped
+    }
+
+    /// The local folder panel `idx` shows, when it should be watched: not a
+    /// remote or archive location, not the trash view.
+    fn watch_target(&self, idx: usize) -> Option<PathBuf> {
+        let p = &self.panels[idx];
+        (matches!(p.location, Location::Local) && self.trash_views[idx].is_none())
+            .then(|| p.cwd.clone())
+    }
+
+    /// Something is open that a reload under it would confuse: a question
+    /// about files, a form over names, text being typed, a full-screen page.
+    fn watch_deferred(&self) -> bool {
+        // A job's question nobody has opened does not count: it can wait
+        // for hours while the user works in the panels.
+        !self.calm() || self.viewer_load.is_some()
+    }
+
+    /// Keep the folder watches in line with the panels and reload the
+    /// panels whose folders changed on disk (debounced, see [`crate::watch`]).
+    fn tick_watch(&mut self) -> bool {
+        let on = self.settings.config.auto_refresh.unwrap_or(true);
+        let wanted = [self.watch_target(0), self.watch_target(1)];
+        self.watch.sync(on, &wanted);
+        let mut changed = false;
+        if let Some(msg) = self.watch.pump().pop() {
+            self.status = Some(msg);
+            changed = true;
+        }
+        if on && !self.watch_deferred() {
+            let ready = [
+                self.panels[0].loading.is_none(),
+                self.panels[1].loading.is_none(),
+            ];
+            let gap = self.busy().then_some(crate::watch::BUSY_GAP);
+            for idx in self.watch.take_due(ready, gap) {
+                self.reload_panel_quiet(idx);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Show the newest finished background-spawn result.
@@ -7844,7 +8220,8 @@ impl App {
         ));
     }
 
-    /// Show a rename-failure notice that had to wait.
+    /// The rename-failure notices that never got their turn, to print at
+    /// exit (names made safe for a terminal).
     pub fn leftover_notices(&self) -> Vec<String> {
         self.stranded_waiting
             .iter()
@@ -7855,6 +8232,7 @@ impl App {
             .collect()
     }
 
+    /// Show a rename-failure notice that had to wait.
     fn open_waiting_stranded(&mut self) {
         if self.stranded_waiting.is_empty() || !self.calm() || !self.running {
             return;
@@ -8092,6 +8470,8 @@ impl App {
             && self.screen.is_none()
             && self.viewer.is_none()
             && self.search.is_none()
+            && self.jump.is_none()
+            && self.palette.is_none()
             && self.compare.is_none()
             && self.dircmp.is_none()
             && self.rename.is_none()
@@ -8322,6 +8702,17 @@ impl App {
             // Already in the trash view.
             Action::TrashView => {}
             Action::JobList => self.open_job_list(),
+            // its commands are the panel's; here Copy restores and Delete
+            // purges, so the palette's labels would mislead
+            Action::CommandPalette => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통에서는 명령 팔레트를 쓸 수 없음 (Esc로 나간 뒤 사용)",
+                        "The command palette is not available in the trash (leave with Esc first)",
+                    )
+                    .into(),
+                );
+            }
             Action::QuickView => self.toggle_quick_view(),
             Action::Delete => self.open_trash_purge(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
@@ -9006,7 +9397,7 @@ impl App {
         );
         let in_trash = self.trash_views[self.active].is_some();
         // Quick View says so; Dev keeps what it had instead of flickering.
-        let loading = quick && self.active_panel().loading.is_some();
+        let loading = quick && self.active_panel().loading_visible();
         let preview_view = self.preview_enabled().then(|| {
             // Nothing to name while the answer is a note or "loading".
             let now = in_trash || loading;
@@ -9033,6 +9424,11 @@ impl App {
         });
         let notice = self.ask_notice();
         let status_text = self.status_with_notice(self.status.as_deref());
+        let jump_preview = if self.jump.is_some() && quick {
+            preview_view.clone()
+        } else {
+            None
+        };
         let themes = [self.panel_theme(0), self.panel_theme(1)];
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
@@ -9174,6 +9570,13 @@ impl App {
                 None => hint.to_string(),
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
+        } else if let Some(jv) = self.jump.as_mut() {
+            let hint = crate::jump_view::hint_line(
+                self.status.as_deref(),
+                notice.as_deref(),
+                frame.area().width.into(),
+            );
+            crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
         } else if let Some(cv) = self.compare.as_mut() {
             let hint = crate::i18n::t(
                 "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 닫기",
@@ -9213,6 +9616,19 @@ impl App {
         }
         if let Some(p) = self.props.open.as_mut() {
             crate::props_view::render(frame, p, &self.theme);
+        }
+        if let Some(p) = self.palette.as_mut() {
+            let keys = crate::i18n::t("Enter 실행 · Esc 닫기", "Enter run · Esc close");
+            // the popup is at most 76 wide
+            let width = usize::from(frame.area().width.min(76));
+            let hint = crate::jump_view::hint_line_with(
+                keys,
+                keys,
+                self.status.as_deref(),
+                notice.as_deref(),
+                width,
+            );
+            crate::palette::render(frame, p, &self.theme, &hint);
         }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
@@ -9781,7 +10197,9 @@ mod tests {
                 "폴더 비교 (Ctrl+Y)",
                 "빠른 보기 (Ctrl+Q)",
                 "열 구성 전환 (Ctrl+L)",
-                "작업 목록 (Alt+J)"
+                "파일 점프 (Ctrl+P)",
+                "작업 목록 (Alt+J)",
+                "명령 팔레트 (Ctrl+E)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -14350,6 +14768,18 @@ mod tests {
         }
 
         #[test]
+        fn enter_on_a_hit_that_has_vanished_says_so_too() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = find_app();
+                find(&mut app, "inner*", "");
+                fs::remove_file(app.panels[0].cwd.join("adir/inner.txt")).unwrap();
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(app.status.as_deref(), Some("Not in the list: inner.txt"));
+            });
+        }
+
+        #[test]
         fn find_files_is_in_the_help() {
             let (_t, mut app) = find_app();
             app.open_help();
@@ -14357,6 +14787,487 @@ mod tests {
             assert!(
                 help.contains("Alt+F7") && help.contains("파일 찾기"),
                 "{help}"
+            );
+        }
+    }
+
+    // ---- HDIR-172: jump to a file below the folder ----
+
+    mod file_jump {
+        use super::*;
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+        /// `adir/inner.txt`, `bdir/한글 폴더/내 파일.md`, `bdir/it's q.rs`,
+        /// `f.txt`, `.h`, and an ignored `build/` in a repository.
+        fn jump_app() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            let r = t.path();
+            fs::create_dir_all(r.join("bdir/한글 폴더")).unwrap();
+            fs::write(r.join("bdir/한글 폴더/내 파일.md"), "찾을 글자\n").unwrap();
+            fs::write(r.join("bdir/it's q.rs"), "fn q() {}\n").unwrap();
+            fs::create_dir_all(r.join("build/out")).unwrap();
+            fs::write(r.join("build/out/inner.o"), "").unwrap();
+            fs::create_dir(r.join(".git")).unwrap();
+            fs::write(r.join(".gitignore"), "build/\n").unwrap();
+            app.preview_debounce = Duration::ZERO;
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        fn ctrl_p(app: &mut App) {
+            press_mods(app, KeyCode::Char('p'), CTRL);
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        /// Tick until the results are for what was typed and the walk is over.
+        fn settle_jump(app: &mut App) {
+            let start = Instant::now();
+            while !app.jump.as_ref().is_some_and(|j| {
+                j.is_fresh() && matches!(j.state(), crate::jump_view::State::Done { .. })
+            }) {
+                assert!(start.elapsed() < Duration::from_secs(10), "jump timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// Tick until the running job holds a question (the popup stays open).
+        /// `ask_fresh` is set each time: the case where the job was just
+        /// confirmed and the question would open by itself.
+        fn tick_until_asked(app: &mut App) {
+            let start = Instant::now();
+            while app.pending_conflict.is_none() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.ask_fresh = app.job.as_ref().map(|j| j.id);
+            app.tick();
+        }
+
+        #[test]
+        fn a_job_question_does_not_open_over_the_popup_and_waits_for_alt_j() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (tmp, mut app) = fixture_job();
+                fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+                app.panels[1].reload();
+                select_down(&mut app);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                ctrl_p(&mut app);
+                assert!(app.jump.is_some());
+                // every answer letter is query text
+                let typed = "oOsSaAkKcC o";
+                type_text(&mut app, typed);
+                tick_until_asked(&mut app);
+                assert!(app.dialog.is_none(), "the question opened over the popup");
+                assert_eq!(app.jump.as_ref().expect("still open").query, typed);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+                // the popup says a job waits for an answer
+                let text = draw_text(&mut app, 80, 24);
+                assert!(text.contains("needs an answer"), "{text}");
+                // the keys that work here, and Enter and Esc still shown
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                assert!(!text.contains("F9 menu"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = bottom.unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                    let text = draw_text(&mut app, 80, 24);
+                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
+                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                    assert!(
+                        bottom.contains("Enter") && bottom.contains("Esc 닫기"),
+                        "{bottom}"
+                    );
+                });
+                press(&mut app, KeyCode::Esc);
+                assert!(app.jump.is_none());
+                press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(&mut app, KeyCode::Enter);
+                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                press(&mut app, KeyCode::Enter); // Skip
+                wait_job(&mut app);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+            });
+        }
+
+        #[test]
+        fn going_to_a_file_leaves_a_waiting_job_and_its_selection_restore_alone() {
+            let (tmp, mut app) = fixture_job();
+            let src = tmp.path().join("src");
+            let home = app.panels[0].cwd.clone();
+            fs::create_dir(src.join("sub")).unwrap();
+            fs::write(src.join("sub/deep.txt"), "D").unwrap();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.panels[0].current().unwrap().name, "a.txt");
+            press(&mut app, KeyCode::Char(' '));
+            assert!(app.panels[0].selected.contains(OsStr::new("a.txt")));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "taken by the job");
+            ctrl_p(&mut app);
+            type_text(&mut app, "deep");
+            settle_jump(&mut app);
+            tick_until_asked(&mut app);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_none());
+            let wait = Instant::now();
+            while !app.panels[0].cwd.ends_with("sub") {
+                assert!(wait.elapsed() < Duration::from_secs(10), "no move");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.job.is_some(), "the job goes on");
+            assert!(app.pending_conflict.is_some(), "its question waits");
+            assert!(app.dialog.is_none());
+            assert!(
+                app.panels[0].selected.is_empty(),
+                "not given back elsewhere"
+            );
+            // back in the folder, cancelling the job gives the selection back
+            press(&mut app, KeyCode::Backspace);
+            let start = Instant::now();
+            while app.panels[0].cwd != home {
+                assert!(start.elapsed() < Duration::from_secs(10), "no way back");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            press(&mut app, KeyCode::Esc); // Cancel
+            wait_job(&mut app);
+            assert!(
+                app.panels[0].selected.contains(OsStr::new("a.txt")),
+                "{:?}",
+                app.panels[0].selected
+            );
+        }
+
+        fn texts(app: &App) -> Vec<String> {
+            let jump = app.jump.as_ref().expect("the popup is open");
+            jump.hits.iter().map(|h| h.text.clone()).collect()
+        }
+
+        #[test]
+        fn ctrl_p_opens_the_popup_and_esc_leaves_the_panel_as_it_was() {
+            let (_t, mut app) = jump_app();
+            cursor_to(&mut app, "f.txt");
+            let (cwd, shown) = (app.panels[0].cwd.clone(), name_at(&app, 0));
+            ctrl_p(&mut app);
+            assert!(app.jump.is_some());
+            assert_eq!(
+                app.jump.as_ref().unwrap().root,
+                cwd,
+                "the active panel's folder"
+            );
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.jump.is_none());
+            settle(&mut app);
+            assert_eq!((app.panels[0].cwd.clone(), name_at(&app, 0)), (cwd, shown));
+            assert_eq!(app.active, 0);
+        }
+
+        #[test]
+        fn alt_p_opens_it_too_and_the_vim_menu_key_still_opens_the_menu() {
+            let (_t, mut app) = jump_app();
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+            assert!(app.jump.is_some());
+            press(&mut app, KeyCode::Esc);
+            app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+            ctrl_p(&mut app);
+            assert!(
+                app.jump.is_none() && app.menu.is_some(),
+                "Ctrl+P is the menu in vim"
+            );
+            app.menu = None;
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+            assert!(app.jump.is_some());
+        }
+
+        #[test]
+        fn enter_goes_to_the_folder_of_the_file_with_the_cursor_on_it() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app)[0], "adir/inner.txt", "{:?}", texts(&app));
+            let want = app.panels[0].cwd.join("adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_none());
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, want);
+            assert_eq!(name_at(&app, 0), "inner.txt");
+        }
+
+        #[test]
+        fn a_folder_hit_goes_to_its_parent_with_the_cursor_on_the_folder() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "한글");
+            settle_jump(&mut app);
+            assert!(app.jump.as_ref().unwrap().hits[0].is_dir);
+            let want = app.panels[0].cwd.join("bdir");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, want);
+            assert_eq!(name_at(&app, 0), "한글 폴더");
+        }
+
+        #[test]
+        fn a_name_with_a_quote_and_a_space_opens_the_right_file() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "it's q");
+            settle_jump(&mut app);
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(name_at(&app, 0), "it's q.rs");
+        }
+
+        #[test]
+        fn f3_views_the_hit_and_esc_comes_back_to_the_popup() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            let want = app.panels[0].cwd.join("adir").join("inner.txt");
+            press(&mut app, KeyCode::F(3));
+            assert_eq!(app.viewer.as_ref().unwrap().path, want);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_none() && app.jump.is_some());
+            assert_eq!(app.jump.as_ref().unwrap().query, "inner", "as it was left");
+        }
+
+        #[test]
+        fn hidden_files_follow_the_panel_and_ignored_ones_follow_the_toggle() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app), ["adir/inner.txt"], "build/ is ignored");
+            press(&mut app, KeyCode::Tab);
+            settle_jump(&mut app);
+            assert!(
+                texts(&app).contains(&"build/out/inner.o".to_string()),
+                "{:?}",
+                texts(&app)
+            );
+            press(&mut app, KeyCode::Esc);
+            // `.h` is hidden until the panel shows hidden files
+            ctrl_p(&mut app);
+            type_text(&mut app, "'.h");
+            settle_jump(&mut app);
+            assert!(texts(&app).is_empty(), "{:?}", texts(&app));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('.'));
+            ctrl_p(&mut app);
+            type_text(&mut app, "'.h");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app), [".h"]);
+        }
+
+        #[test]
+        fn a_remote_panel_and_an_archive_refuse_with_a_message() {
+            let (_t, mut app) = jump_app();
+            let a = |app: &mut App, loc: &str| {
+                ctrl_p(app);
+                assert!(app.jump.is_none(), "{loc}");
+                assert!(app.status.is_some(), "{loc}");
+            };
+            // an archive panel
+            let zip = app.panels[0].cwd.join("a.zip");
+            super::archive_app::make_zip(&zip);
+            app.panels[0].reload();
+            cursor_to(&mut app, "a.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.active_panel().location.is_archive());
+            app.status = None;
+            a(&mut app, "archive");
+            assert_eq!(app.status, Some(archive_unsupported()));
+        }
+
+        #[test]
+        fn enter_on_a_file_that_has_vanished_says_so_instead_of_landing_on_row_one() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = jump_app();
+                ctrl_p(&mut app);
+                type_text(&mut app, "inner");
+                settle_jump(&mut app);
+                let dir = app.panels[0].cwd.join("adir");
+                fs::write(dir.join("other.txt"), "x").unwrap();
+                fs::remove_file(dir.join("inner.txt")).unwrap();
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, dir, "it still goes to the folder");
+                assert_eq!(app.status.as_deref(), Some("Not in the list: inner.txt"));
+                // a file that is there says nothing
+                app.status = None;
+                ctrl_p(&mut app);
+                type_text(&mut app, "other");
+                settle_jump(&mut app);
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(name_at(&app, 0), "other.txt");
+                assert_eq!(app.status, None);
+            });
+        }
+
+        #[test]
+        fn the_note_is_for_searches_only_and_never_hides_a_read_error() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                assert_eq!(
+                    not_in_list_note("a\nb", None).as_deref(),
+                    Some("Not in the list: a?b")
+                );
+                assert_eq!(not_in_list_note("a", Some("Could not read 2 items")), None);
+            });
+            crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+                assert_eq!(
+                    not_in_list_note("a", None).as_deref(),
+                    Some("목록에 없음: a")
+                );
+            });
+            // any other way to a folder with a missing focus is silent
+            let (_t, mut app) = jump_app();
+            let dir = app.panels[0].cwd.join("adir");
+            app.go_local_dir_focus(0, dir, Some("nope".into()));
+            settle(&mut app);
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn an_engine_that_dies_between_ticks_redraws_the_popup() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            settle_jump(&mut app);
+            app.tick();
+            app.jump.as_ref().unwrap().kill_engine();
+            assert!(app.tick(), "the failure has to reach the screen");
+            assert!(!app.tick());
+        }
+
+        #[test]
+        fn the_walker_slots_are_shared_and_a_taken_set_makes_it_wait() {
+            use std::sync::atomic::Ordering::SeqCst;
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = jump_app();
+                app.walkers_live.store(TREE_WALKERS, SeqCst);
+                ctrl_p(&mut app);
+                let v = app.jump.as_ref().expect("the popup opens");
+                assert_eq!(v.state(), crate::jump_view::State::Waiting);
+                assert!(draw_text(&mut app, 80, 10).contains("Waiting"));
+                app.walkers_live.store(0, SeqCst);
+                type_text(&mut app, "inner");
+                settle_jump(&mut app);
+                assert_eq!(texts(&app), ["adir/inner.txt"]);
+                // and the walk's slot is back once it is over
+                let start = Instant::now();
+                while app.walkers_live.load(SeqCst) != 0 {
+                    assert!(start.elapsed() < Duration::from_secs(5), "slot kept");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+        }
+
+        #[test]
+        fn the_menu_and_the_help_list_it() {
+            let (_t, mut app) = jump_app();
+            app.open_main_menu();
+            let items = menu_items(&app);
+            assert!(items[MENU_JUMP].contains("Ctrl+P"), "{items:?}");
+            for _ in 0..MENU_JUMP {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_some());
+            app.jump = None;
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("Ctrl+P") && help.contains("하위 파일로 바로 이동"),
+                "{help}"
+            );
+        }
+
+        #[test]
+        fn the_popup_is_drawn_full_screen_at_80_columns_in_both_languages() {
+            for (lang, title, hint) in [
+                (crate::i18n::Lang::En, "Jump to file", "Enter go"),
+                (crate::i18n::Lang::Ko, "파일 점프", "Enter 이동"),
+            ] {
+                crate::i18n::with_lang(lang, || {
+                    let (_t, mut app) = jump_app();
+                    ctrl_p(&mut app);
+                    type_text(&mut app, "inner");
+                    settle_jump(&mut app);
+                    let rows = draw_app(&mut app, 80, 10);
+                    assert!(rows[0].contains(title), "{}", rows[0]);
+                    assert!(rows[1].starts_with("│> inner"), "{}", rows[1]);
+                    assert!(rows[3].contains("adir/inner.txt"), "{}", rows[3]);
+                    assert!(rows[9].contains(hint), "{}", rows[9]);
+                    assert!(
+                        !rows.iter().any(|r| r.contains("F10")),
+                        "the panels are covered"
+                    );
+                });
+            }
+        }
+
+        #[test]
+        fn quick_view_follows_the_popups_cursor() {
+            let (_t, mut app) = jump_app();
+            fs::write(app.panels[0].cwd.join("adir/inner.txt"), "zebra stripes\n").unwrap();
+            fs::write(
+                app.panels[0].cwd.join("adir/inner2.txt"),
+                "quagga stripes\n",
+            )
+            .unwrap();
+            cursor_to(&mut app, "f.txt");
+            press_mods(&mut app, KeyCode::Char('q'), CTRL);
+            ctrl_p(&mut app);
+            type_text(&mut app, "adir/inner");
+            settle_jump(&mut app);
+            settle_preview(&mut app);
+            let screen = draw_text(&mut app, 100, 12);
+            assert!(screen.contains("zebra stripes"), "{screen}");
+            press(&mut app, KeyCode::Down);
+            settle_preview(&mut app);
+            let screen = draw_text(&mut app, 100, 12);
+            assert!(screen.contains("quagga stripes"), "{screen}");
+            // closing the popup gives the preview back to the panel's cursor
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert_eq!(
+                app.preview.wanted.as_ref().map(|t| t.path.clone()),
+                app.active_panel()
+                    .current()
+                    .map(|e| app.active_panel().cwd.join(&e.os_name))
             );
         }
     }
@@ -16654,7 +17565,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_JOBS + 1);
+            assert_eq!(items.len(), MENU_PALETTE + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -16959,7 +17870,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_JOBS + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PALETTE + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -17100,7 +18011,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_JOBS + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PALETTE + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -21390,6 +22301,71 @@ mod tests {
         }
 
         #[test]
+        fn tilde_goes_to_the_home_folder_and_cd_dash_comes_back() {
+            for preset in ["mdir", "vim"] {
+                let (_t, mut app, _f) = env();
+                app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
+                let root = app.panels[0].cwd.clone();
+                press(&mut app, KeyCode::Char('~'));
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+                assert_eq!(app.panels[1].cwd, root, "{preset}: only this panel");
+                submit(&mut app, "cd -");
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root, "{preset}");
+                // Windows reports the Shift that typed it
+                press_mods(&mut app, KeyCode::Char('~'), KeyModifiers::SHIFT);
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+            }
+        }
+
+        #[test]
+        fn tilde_at_home_keeps_the_selection_and_the_cursor() {
+            let (_t, mut app, _f) = env();
+            let home = app.home_dir.clone().unwrap();
+            fs::write(home.join("a.txt"), "a").unwrap();
+            fs::write(home.join("b.txt"), "b").unwrap();
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char(' '));
+            let (cursor, selected) = (app.panels[0].cursor, app.panels[0].selected.clone());
+            assert_eq!(selected.len(), 1);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, home);
+            assert_eq!(app.panels[0].cursor, cursor);
+            assert_eq!(app.panels[0].selected, selected);
+        }
+
+        #[test]
+        fn tilde_without_a_known_home_says_so_and_stays() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.home_dir = None;
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.status.as_deref(), Some("홈 디렉터리를 알 수 없음"));
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
+        fn tilde_is_a_letter_on_the_command_line_and_in_the_filter() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char(':'));
+            press(&mut app, KeyCode::Char('~'));
+            assert!(app.cmdline.is_some());
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.filter_input.as_ref().unwrap().value, "~");
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
         fn cd_quoted_korean_name_with_space() {
             let (_t, mut app, _f) = env();
             let root = app.panels[0].cwd.clone();
@@ -21830,6 +22806,19 @@ mod tests {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn ctrl_p_on_a_remote_panel_says_it_is_not_available_yet() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            assert!(app.jump.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 파일 점프를 아직 지원하지 않음")
+            );
         }
 
         #[test]
@@ -23277,11 +24266,31 @@ mod tests {
         }
 
         #[test]
-        fn remote_cd_variants_build_the_right_targets() {
+        fn tilde_on_a_remote_panel_goes_to_the_servers_home() {
             let (_t, mut app, f) = env();
             script(&f, |a| {
                 crate::testutil::remote_cmd(a)
-                    .filter(|c| c.contains("&& cd -- "))
+                    .filter(|c| c.starts_with("cd -- \"$HOME\""))
+                    .map(|_| out(0, "/srv/data/sub\0"))
+            });
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            wait_idle(&mut app);
+            wait_remote(&mut app);
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert!(
+                all_cmds(&f).contains(&"cd -- \"$HOME\" && printf '%s\\0' \"$PWD\"".to_string())
+            );
+        }
+
+        #[test]
+        fn remote_cd_variants_build_the_right_targets() {
+            let (_t, mut app, f) = env();
+            let is_cd = |c: &str| c.contains("&& cd -- ") || c.starts_with("cd -- \"$HOME\"");
+            script(&f, move |a| {
+                crate::testutil::remote_cmd(a)
+                    .filter(|c| is_cd(c))
                     .map(|_| out(0, "/srv/data\0"))
             });
             connect_prod(&mut app);
@@ -23290,18 +24299,15 @@ mod tests {
                 wait_idle(&mut app);
                 wait_remote(&mut app);
             }
-            let cds: Vec<String> = all_cmds(&f)
-                .into_iter()
-                .filter(|c| c.contains("&& cd -- "))
-                .collect();
+            let cds: Vec<String> = all_cmds(&f).into_iter().filter(|c| is_cd(c)).collect();
             let tail = " && printf '%s\\0' \"$PWD\"";
             let pre = "cd -- '/srv/data' && cd -- ";
             assert_eq!(
                 cds,
                 vec![
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"'/ab'{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"'/ab'{tail}"),
                     format!("{pre}'/x y'{tail}"),
                     format!("{pre}'..'{tail}"),
                 ]
@@ -24568,6 +25574,18 @@ mod tests {
         }
 
         #[test]
+        fn tilde_leaves_the_archive_for_the_home_folder() {
+            let (_t, mut app) = env();
+            let home = app.panels[1].cwd.clone();
+            app.home_dir = Some(home.clone());
+            open_zip(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert!(!app.panels[0].location.is_archive());
+            assert_eq!(app.panels[0].cwd, home);
+        }
+
+        #[test]
         fn enter_opens_the_archive_and_the_title_shows_the_inner_path() {
             let (_t, mut app) = env();
             let src = app.panels[0].cwd.clone();
@@ -25274,6 +26292,862 @@ mod tests {
             settle_preview(&mut app);
             let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
             assert!(rows.contains("quote"), "{rows}");
+        }
+    }
+
+    // ---- HDIR-181: automatic refresh ----
+
+    mod auto_refresh {
+        use super::*;
+        use crate::watch::{FailKind, WatchMsg, WatchState, fake::FakeWatcher};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct Clock(Mutex<Instant>);
+
+        struct Env {
+            _tmp: TempDir,
+            app: App,
+            fake: FakeWatcher,
+            clock: Arc<Clock>,
+            left: PathBuf,
+            right: PathBuf,
+        }
+
+        /// Left: a.txt b.txt c.txt; right: x.txt. A fake watcher and clock.
+        fn env() -> Env {
+            let tmp = tempfile::tempdir().unwrap();
+            let left = tmp.path().join("left dir '한글'");
+            let right = tmp.path().join("right");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(left.join(n), "x").unwrap();
+            }
+            fs::write(right.join("x.txt"), "x").unwrap();
+            let mut app = App::new(left, right);
+            let left = app.panels[0].cwd.clone();
+            let right = app.panels[1].cwd.clone();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            Env {
+                _tmp: tmp,
+                app,
+                fake,
+                clock,
+                left,
+                right,
+            }
+        }
+
+        impl Env {
+            fn advance(&mut self, ms: u64) {
+                *self.clock.0.lock().unwrap() += Duration::from_millis(ms);
+            }
+            /// Tick, then wait for loads to land (ticking at the same time).
+            fn settle(&mut self) {
+                self.app.tick();
+                settle(&mut self.app);
+                self.app.tick();
+            }
+            /// An outside change in the left folder, then `ms` of quiet.
+            fn change_left(&mut self, ms: u64) {
+                self.app.tick();
+                self.fake.changed_in(&self.left);
+                self.app.tick();
+                self.advance(ms);
+            }
+            fn loads(&self) -> u64 {
+                self.app.next_load_id
+            }
+        }
+
+        #[test]
+        fn watch_app_registers_both_local_panels() {
+            let mut e = env();
+            e.app.tick();
+            let mut paths: Vec<_> = e.fake.active().into_iter().map(|(_, p)| p).collect();
+            paths.sort();
+            let mut want = vec![e.left.clone(), e.right.clone()];
+            want.sort();
+            assert_eq!(paths, want);
+        }
+
+        #[test]
+        fn watch_app_same_folder_in_both_panels_is_one_watch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = App::new(tmp.path().to_path_buf(), tmp.path().to_path_buf());
+            let fake = FakeWatcher::default();
+            app.watch = WatchState::with_watcher(Box::new(fake.clone()), Arc::new(Instant::now));
+            app.tick();
+            assert_eq!(fake.active().len(), 1);
+        }
+
+        #[test]
+        fn watch_app_a_folder_change_moves_the_watch() {
+            let mut e = env();
+            let sub = e.left.join("sub");
+            fs::create_dir(&sub).unwrap();
+            e.app.reload_panel(0, None);
+            e.settle();
+            e.fake.clear_calls();
+            cursor_to(&mut e.app, "sub");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert_eq!(e.app.panels[0].cwd, sub);
+            assert!(e.fake.active().iter().any(|(_, p)| *p == sub));
+            assert!(!e.fake.active().iter().any(|(_, p)| *p == e.left));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_remote_archive_and_trash_panels_are_not_watched() {
+            let mut e = env();
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            e.app.panels[0].location = Location::Remote(sess);
+            e.app.panels[0].cwd = PathBuf::from("/srv");
+            e.app.trash_views[1] = Some(TrashView::new(e.right.clone()));
+            e.app.tick();
+            assert!(e.fake.active().is_empty(), "{:?}", e.fake.active());
+        }
+
+        #[test]
+        fn watch_app_inside_an_archive_is_not_watched() {
+            let mut e = env();
+            archive_app::make_zip(&e.left.join("a.zip"));
+            e.app.reload_panel(0, None);
+            e.settle();
+            cursor_to(&mut e.app, "a.zip");
+            press(&mut e.app, KeyCode::Enter);
+            e.settle();
+            assert!(e.app.panels[0].location.is_archive());
+            assert!(!e.fake.active().iter().any(|(_, p)| p.starts_with(&e.left)));
+            assert!(e.fake.active().iter().any(|(_, p)| *p == e.right));
+        }
+
+        #[test]
+        fn watch_app_auto_refresh_false_registers_nothing() {
+            let cfg = config_with("auto_refresh = false\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+            assert!(e.fake.calls().is_empty());
+        }
+
+        #[test]
+        fn watch_app_turning_it_off_in_the_config_drops_the_watches() {
+            let cfg = config_with("auto_refresh = true\n");
+            let mut e = env();
+            e.app.configure(Some(cfg.path().to_path_buf()), None);
+            e.app.tick();
+            assert_eq!(e.fake.active().len(), 2);
+            fs::write(cfg.path().join("config.toml"), "auto_refresh = false\n").unwrap();
+            e.app.reload_config();
+            let start = Instant::now();
+            while e.app.task.is_some() {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            e.app.tick();
+            assert!(e.fake.active().is_empty());
+        }
+
+        #[test]
+        fn watch_app_an_event_reloads_the_panel_once_after_the_quiet_time() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.change_left(100);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "too early");
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.advance(150);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            e.advance(5000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "no more reloads");
+        }
+
+        #[test]
+        fn watch_app_idle_means_no_reloads_at_all() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            for _ in 0..20 {
+                e.advance(1000);
+                e.app.tick();
+            }
+            assert_eq!(e.loads(), before);
+        }
+
+        #[test]
+        fn watch_app_cursor_selection_and_filter_survive_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            cursor_to(&mut e.app, "b.txt");
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("c.txt".into());
+            e.app.panels[0].scroll = 1;
+            // a file appears before the cursor
+            fs::write(e.left.join("0first.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(
+                e.app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "0first.txt")
+            );
+            assert_eq!(name_at(&e.app, 0), "b.txt");
+            assert!(e.app.panels[0].scroll <= e.app.panels[0].cursor);
+            let mut sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            sel.sort();
+            assert_eq!(sel, vec![OsString::from("a.txt"), OsString::from("c.txt")]);
+        }
+
+        #[test]
+        fn watch_app_the_quick_filter_survives_a_refresh() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].set_filter("txt");
+            fs::write(e.left.join("n.txt"), "n").unwrap();
+            fs::write(e.left.join("n.dat"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            let names: Vec<_> = e.app.panels[0]
+                .entries
+                .iter()
+                .map(|x| x.name.clone())
+                .collect();
+            assert!(names.contains(&"n.txt".to_string()), "{names:?}");
+            assert!(!names.contains(&"n.dat".to_string()), "{names:?}");
+            assert_eq!(e.app.panels[0].filter(), Some("txt"));
+        }
+
+        #[test]
+        fn watch_app_a_load_in_progress_is_not_overlapped_and_one_follows() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None); // in flight, held back
+            let before = e.loads();
+            e.change_left(250);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some());
+            assert_eq!(e.loads(), before, "no second load while one runs");
+            drop(held);
+            e.settle();
+            assert_eq!(e.loads(), before + 1, "one follows");
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_a_burst_of_events_is_capped() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            // 10 s of events every 20 ms
+            for _ in 0..500 {
+                e.fake.changed_in(&e.left);
+                e.app.tick();
+                e.advance(20);
+                if e.app.panels[0].loading.is_some() {
+                    settle(&mut e.app);
+                }
+            }
+            settle(&mut e.app);
+            let n = e.loads() - before;
+            assert!(n >= 1, "never reloaded");
+            assert!(n <= 10, "{n} reloads in 10 s");
+        }
+
+        /// A copy of a.txt held at its overwrite question, with a fake
+        /// watcher and clock: (app, watcher, clock, the left folder).
+        fn held_job() -> (TempDir, App, FakeWatcher, Arc<Clock>, PathBuf) {
+            let (t, mut app) = fixture_job();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            app.tick();
+            start_conflict(&mut app, &t);
+            app.dialog = None;
+            assert!(app.job.is_some());
+            let src = app.panels[0].cwd.clone();
+            (t, app, fake, clock, src)
+        }
+
+        /// One change in `src`, then enough time for a reload even while busy.
+        fn change_and_wait(app: &mut App, fake: &FakeWatcher, clock: &Clock, src: &Path) {
+            fake.changed_in(src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(2500);
+            app.tick();
+        }
+
+        fn finish_held(app: &mut App) {
+            app.job_list = None;
+            app.dialog = None;
+            if let Some(j) = app.job.as_ref() {
+                j.handle.answer(ConflictAnswer::Skip);
+            }
+            wait_idle(app);
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_job_list_is_open() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            assert!(app.job_list.is_some());
+            let before = app.next_load_id;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert_eq!(app.next_load_id, before, "reloaded under the job list");
+            app.job_list = None;
+            app.tick();
+            assert_eq!(app.next_load_id, before + 1, "caught up once closed");
+            finish_held(&mut app);
+        }
+
+        /// A queued job takes the selection with it and gives it back when
+        /// it is cancelled: an auto reload in between must not lose it.
+        #[test]
+        fn watch_app_an_auto_reload_between_queueing_and_giving_back_keeps_the_selection() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            cursor_to(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "the job has it now");
+            // something outside hdir changes the folder while the job waits
+            fs::write(src.join("outside.txt"), "x").unwrap();
+            let before = app.next_load_id;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert_eq!(app.next_load_id, before + 1, "the auto reload ran");
+            settle(&mut app);
+            assert!(
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "outside.txt")
+            );
+            // cancel the waiting job from the list: its selection comes back
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            // and a later auto reload keeps it, without a "disappeared" notice
+            app.status = None;
+            change_and_wait(&mut app, &fake, &clock, &src);
+            settle(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            finish_held(&mut app);
+            // the job is over: nothing keeps the notice back any more
+            assert!(!app.busy());
+            settle(&mut app);
+            app.status = None;
+            *clock.0.lock().unwrap() += Duration::from_millis(3000);
+            change_and_wait(&mut app, &fake, &clock, &src);
+            settle(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            assert_eq!(app.status, None);
+        }
+
+        /// The selection comes back while an auto reload is still reading:
+        /// the result that lands afterwards must not drop it.
+        #[test]
+        fn watch_app_a_selection_given_back_during_an_auto_reload_survives_it() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            cursor_to(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "the job has it now");
+            let gate = gate_loader(&mut app);
+            let held = gate.lock().unwrap();
+            fs::write(src.join("outside.txt"), "x").unwrap();
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert!(app.panels[0].loading.is_some(), "the reload is running");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            drop(held);
+            settle(&mut app);
+            assert!(
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "outside.txt")
+            );
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            finish_held(&mut app);
+        }
+        #[test]
+        fn watch_app_a_running_job_stretches_the_gap() {
+            let (_t, mut app) = fixture_job();
+            let fake = FakeWatcher::default();
+            let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+            let c = Arc::clone(&clock);
+            app.watch = WatchState::with_watcher(
+                Box::new(fake.clone()),
+                Arc::new(move || *c.0.lock().unwrap()),
+            );
+            app.tick();
+            let src = app.panels[0].cwd.clone();
+            // the first event reloads the panel after the quiet time
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(250);
+            app.tick();
+            settle(&mut app);
+            let after_first = app.next_load_id;
+            // a background task keeps the app busy until it is released
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            fake.changed_in(&src);
+            app.tick();
+            *clock.0.lock().unwrap() += Duration::from_millis(700);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first, "busy: wait longer");
+            *clock.0.lock().unwrap() += Duration::from_millis(1500);
+            app.tick();
+            assert_eq!(app.next_load_id, after_first + 1);
+            drop(release); // the worker ends
+            app.task = None;
+        }
+
+        #[test]
+        fn watch_app_a_failure_is_shown_once() {
+            let mut e = env();
+            e.app.tick();
+            e.fake.fail_in(&e.left, FailKind::Limit);
+            e.app.tick();
+            let first = e.app.status.clone().expect("a message");
+            assert!(first.contains("inotify"), "{first}");
+            e.app.status = None;
+            e.fake.fail_in(&e.right, FailKind::Limit);
+            e.app.tick();
+            assert_eq!(e.app.status, None, "same kind: not repeated");
+        }
+
+        #[test]
+        fn watch_app_unknown_watch_ids_are_ignored() {
+            let mut e = env();
+            e.app.tick();
+            let before = e.loads();
+            e.fake.push(WatchMsg::Changed(9999));
+            e.app.tick();
+            e.advance(2000);
+            e.app.tick();
+            assert_eq!(e.loads(), before);
+        }
+
+        // ---- an automatic reload is quiet
+
+        fn shows_loading(app: &mut App) -> bool {
+            let rows = draw_app(app, 100, 20).join("\n");
+            rows.contains("읽는 중") || rows.contains("Loading")
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_shows_no_loading_text() {
+            let mut e = env();
+            e.app.tick();
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "auto reload must be quiet");
+            drop(held);
+            e.settle();
+            // the user's own reload still shows it
+            let held = gate.lock().unwrap();
+            e.app.reload_panel(0, None);
+            assert!(shows_loading(&mut e.app));
+            drop(held);
+            e.settle();
+        }
+
+        fn dev_env() -> Env {
+            let mut e = env();
+            e.app.set_mode(Mode::Dev);
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            settle_preview(&mut e.app);
+            e
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_keeps_the_preview_when_the_cursor_file_is_unchanged() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("new.txt"), "n").unwrap();
+            e.change_left(250);
+            e.settle();
+            settle_preview(&mut e.app);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "new.txt"));
+            assert_eq!(e.app.preview.latest_id, id, "preview was asked again");
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_refreshes_the_preview_when_the_cursor_file_changed() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.left.join("a.txt"), "now it is longer").unwrap();
+            e.change_left(250);
+            e.settle();
+            assert!(e.app.preview.latest_id > id);
+        }
+
+        #[test]
+        fn watch_app_the_other_panels_auto_reload_leaves_the_preview_alone() {
+            let mut e = dev_env();
+            let id = e.app.preview.latest_id;
+            fs::write(e.right.join("y.txt"), "y").unwrap();
+            e.app.tick();
+            e.fake.changed_in(&e.right);
+            e.app.tick();
+            e.advance(250);
+            e.settle();
+            assert!(e.app.panels[1].entries.iter().any(|x| x.name == "y.txt"));
+            assert_eq!(e.app.preview.latest_id, id);
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_an_auto_reload_is_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            e.app.panels[0].selected.insert("b.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.change_left(250);
+            e.settle();
+            let st = e.app.status.clone().expect("a message");
+            assert!(
+                st.contains("1") && (st.contains("사라짐") || st.contains("disappeared")),
+                "{st}"
+            );
+            let sel: Vec<_> = e.app.panels[0].selected.iter().cloned().collect();
+            assert_eq!(sel, vec![OsString::from("b.txt")]);
+            // nothing lost, nothing said
+            e.app.status = None;
+            e.advance(3000);
+            e.change_left(250);
+            e.settle();
+            assert_eq!(e.app.status, None);
+        }
+
+        /// While hdir's own job or task runs, files leaving the selection
+        /// are its own work (a delete, a move), not news.
+        #[test]
+        fn watch_app_a_selection_lost_while_hdir_itself_works_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            e.app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            e.app.status = None;
+            e.change_left(2000);
+            let start = Instant::now();
+            while e.app.panels[0].entries.iter().any(|x| x.name == "a.txt") {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no reload");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
+            release.send(()).unwrap();
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_keeps_quick_view_quiet() {
+            let mut e = env();
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            e.app.toggle_quick_view();
+            settle_preview(&mut e.app);
+            assert!(e.app.quick_view);
+            assert!(!shows_loading(&mut e.app), "settled");
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "quick view must stay as it was");
+            drop(held);
+            e.settle();
+        }
+
+        #[test]
+        fn watch_app_a_selection_lost_to_the_users_reload_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            e.app.status = None;
+            e.app.reload_panel(0, None);
+            settle(&mut e.app);
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
+        }
+
+        // ---- deferral while the user is in the middle of something
+
+        /// An event arrives and quiet passes while `open` holds; nothing
+        /// reloads until `close`, then exactly one.
+        fn defers(open: impl Fn(&mut App), close: impl Fn(&mut App)) {
+            let mut e = env();
+            e.app.tick();
+            open(&mut e.app);
+            let before = e.loads();
+            fs::write(e.left.join("late.txt"), "n").unwrap();
+            e.change_left(300);
+            e.app.tick();
+            e.advance(3000);
+            e.app.tick();
+            assert_eq!(e.loads(), before, "reloaded under an open window");
+            close(&mut e.app);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+            assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            e.advance(3000);
+            e.settle();
+            assert_eq!(e.loads(), before + 1);
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_dialog_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].cursor = 1;
+                    press(app, KeyCode::F(8));
+                    assert!(app.dialog.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.dialog.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_multi_rename_form_is_open() {
+            defers(
+                |app| {
+                    app.panels[0].selected.insert("a.txt".into());
+                    app.panels[0].selected.insert("b.txt".into());
+                    press_mods(app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+                    assert!(app.rename.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.rename.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_quick_filter_is_typed() {
+            defers(
+                |app| {
+                    app.filter_input = Some(FilterInput::default());
+                },
+                |app| {
+                    app.filter_input = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_command_line_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::Char(':'));
+                    assert!(app.cmdline.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.cmdline.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_menu_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(9));
+                    assert!(app.menu.is_some());
+                },
+                |app| {
+                    press(app, KeyCode::Esc);
+                    assert!(app.menu.is_none());
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    press(app, KeyCode::F(3));
+                    assert!(app.viewer.is_some() || app.viewer_load.is_some());
+                },
+                |app| {
+                    app.viewer = None;
+                    app.viewer_load = None;
+                },
+            );
+        }
+
+        /// A job's question that nobody has opened can wait for hours while
+        /// the user works in the panels: the panels still follow the disk.
+        #[test]
+        fn watch_app_does_not_wait_for_a_question_nobody_opened() {
+            for large in [false, true] {
+                let mut e = env();
+                e.app.tick();
+                if large {
+                    e.app.pending_large = Some(5 << 30);
+                } else {
+                    e.app.pending_conflict = Some(PathBuf::from("x"));
+                }
+                let before = e.loads();
+                fs::write(e.left.join("late.txt"), "n").unwrap();
+                e.change_left(300);
+                e.settle();
+                assert_eq!(e.loads(), before + 1, "large={large}");
+                assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            }
+        }
+
+        /// The properties popup names one entry: the list under it stays put.
+        #[test]
+        fn watch_app_waits_while_the_properties_popup_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    press_mods(app, KeyCode::Char('i'), KeyModifiers::ALT);
+                    assert!(app.props.open.is_some());
+                },
+                |app| app.props.close(),
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_tree_is_open() {
+            defers(
+                |app| {
+                    app.open_tree();
+                    assert!(app.tree.is_some());
+                },
+                |app| app.tree = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_search_results_are_open() {
+            defers(
+                |app| {
+                    press_mods(app, KeyCode::F(7), KeyModifiers::ALT);
+                    press(app, KeyCode::Enter);
+                    press(app, KeyCode::Enter);
+                    assert!(app.search.is_some(), "{:?}", app.dialog.is_some());
+                },
+                |app| app.search = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_file_compare_is_open() {
+            defers(
+                |app| {
+                    cursor_to(app, "a.txt");
+                    app.active = 1;
+                    cursor_to(app, "x.txt");
+                    app.active = 0;
+                    app.open_compare();
+                    assert!(app.compare.is_some());
+                },
+                |app| app.compare = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_folder_compare_is_open() {
+            defers(
+                |app| {
+                    app.open_dircmp();
+                    assert!(app.dircmp.is_some());
+                },
+                |app| app.dircmp = None,
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_the_viewer_is_still_loading() {
+            let held = Arc::new(Mutex::new(None));
+            let held2 = Arc::clone(&held);
+            defers(
+                {
+                    let held = Arc::clone(&held);
+                    move |app: &mut App| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *held.lock().unwrap() = Some(tx); // the load stays "running"
+                        app.viewer_load = Some(ViewerLoad { rx });
+                    }
+                },
+                |app| {
+                    app.viewer_load = None;
+                    *held2.lock().unwrap() = None;
+                },
+            );
+        }
+
+        #[test]
+        fn watch_app_waits_while_a_full_screen_page_is_open() {
+            defers(
+                |app| {
+                    press(app, KeyCode::F(1));
+                    assert!(app.screen.is_some());
+                },
+                |app| {
+                    app.screen = None;
+                },
+            );
         }
     }
 
@@ -26019,7 +27893,7 @@ mod tests {
             static NOW_MS: Cell<u64> = const { Cell::new(1_000_000) };
         }
 
-        fn advance(ms: u64) {
+        pub(super) fn advance(ms: u64) {
             NOW_MS.with(|n| n.set(n.get() + ms));
         }
 
@@ -26624,7 +28498,7 @@ mod tests {
         /// A copy of a.txt over an existing one: the question opens by itself
         /// right after the confirmation, with the real guard on the injected
         /// clock.
-        fn question_at_t0() -> (TempDir, App) {
+        pub(super) fn question_at_t0() -> (TempDir, App) {
             let (tmp, mut app) = fixture_job();
             fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
             app.panels[1].reload();
@@ -26636,11 +28510,11 @@ mod tests {
             (tmp, app)
         }
 
-        fn dst_a(tmp: &TempDir) -> String {
+        pub(super) fn dst_a(tmp: &TempDir) -> String {
             fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap()
         }
 
-        fn finish_by_skipping(app: &mut App) {
+        pub(super) fn finish_by_skipping(app: &mut App) {
             advance(GUARD + 1);
             if app.dialog.is_none() {
                 press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
@@ -26670,6 +28544,27 @@ mod tests {
                 assert!(app.pending_conflict.is_some(), "waiting, not lost");
                 assert!(app.job.is_some());
                 press(&mut app, KeyCode::Esc); // closes the find prompt
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn ctrl_p_pressed_as_the_question_opens_gets_the_typing_not_the_question() {
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                    app.tick();
+                }
+                let jump = app.jump.as_ref().expect("the jump popup opened");
+                assert_eq!(jump.query, "foo", "after {after} ms");
+                assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                press(&mut app, KeyCode::Esc);
                 finish_by_skipping(&mut app);
                 assert_eq!(dst_a(&tmp), "OLD");
             }
@@ -27050,6 +28945,19 @@ mod tests {
             press(&mut app, KeyCode::Esc);
             app.tick();
             assert!(app.leftover_notices().is_empty(), "shown: nothing is left");
+        }
+
+        #[test]
+        fn a_rename_notice_printed_at_quit_holds_no_terminal_codes() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':'));
+            app.notice_stranded(
+                "bo\nom",
+                &[("\u{1b}]0;x\u{7}a".into(), "b\r\nhdir: fake".into())],
+            );
+            let left = app.leftover_notices();
+            assert_eq!(left.len(), 1);
+            assert!(!left[0].chars().any(char::is_control), "{left:?}");
         }
 
         // N5: the notice does not hide a fresh message
@@ -28092,6 +30000,618 @@ mod tests {
             let text = String::from_utf8_lossy(&out).to_string();
             assert_eq!(text.matches("삭제가 일부만").count(), 1, "{text}");
             assert_eq!(text.lines().count(), 1, "{text}");
+        }
+    }
+
+    mod command_palette {
+        use super::*;
+        use crate::i18n::{Lang, with_lang};
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        fn open(app: &mut App) {
+            press_mods(app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_some(), "Ctrl+E opens the palette");
+        }
+
+        /// Open, type `query`, Enter.
+        fn run(app: &mut App, query: &str) {
+            open(app);
+            type_text(app, query);
+            press(app, KeyCode::Enter);
+        }
+
+        fn listed(app: &App) -> Vec<Action> {
+            let p = app.palette.as_ref().expect("the palette is open");
+            p.rows_shown().iter().map(|e| e.action).collect()
+        }
+
+        #[test]
+        fn ctrl_e_and_alt_x_open_it_and_esc_changes_nothing() {
+            let (_t, mut app, fake) = fixture_trash();
+            press(&mut app, KeyCode::Down);
+            let (cwd, shown, hidden) = (
+                app.panels[0].cwd.clone(),
+                name_at(&app, 0),
+                app.panels[0].show_hidden,
+            );
+            open(&mut app);
+            type_text(&mut app, "delete");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.palette.is_none());
+            assert!(app.dialog.is_none() && app.menu.is_none());
+            assert_eq!((app.panels[0].cwd.clone(), name_at(&app, 0)), (cwd, shown));
+            assert_eq!(app.panels[0].show_hidden, hidden);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(app.status, None);
+            press_mods(&mut app, KeyCode::Char('x'), ALT);
+            assert!(app.palette.is_some(), "Alt+X too");
+            // Esc leaves nothing to remember
+            press(&mut app, KeyCode::Esc);
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn the_open_key_is_set_in_keys_bind() {
+            let (_t, _c, mut app) = app_with_dir("[keys.bind]\ncommand_palette = [\"Ctrl+B\"]\n");
+            press_mods(&mut app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_none(), "Ctrl+E is replaced");
+            press_mods(&mut app, KeyCode::Char('b'), CTRL);
+            assert!(app.palette.is_some());
+        }
+
+        #[test]
+        fn enter_closes_it_and_runs_the_action_without_the_enter_reaching_the_panel() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down); // on adir: a plain Enter would go into it
+            let cwd = app.panels[0].cwd.clone();
+            assert!(!app.panels[0].show_hidden);
+            run(&mut app, "toggle_hidden");
+            assert!(app.palette.is_none());
+            settle(&mut app);
+            assert!(app.panels[0].show_hidden, "ran");
+            assert_eq!(app.panels[0].cwd, cwd, "the Enter was the palette's");
+        }
+
+        #[test]
+        fn keys_typed_in_it_never_reach_the_panel() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            for code in [
+                KeyCode::Char('q'),
+                KeyCode::F(8),
+                KeyCode::F(10),
+                KeyCode::Tab,
+            ] {
+                press(&mut app, code);
+            }
+            assert!(app.running && app.dialog.is_none());
+            assert_eq!(app.active, 0);
+            assert_eq!(app.palette.as_ref().unwrap().query, "q");
+        }
+
+        #[test]
+        fn a_korean_or_english_word_runs_the_same_action_in_either_language() {
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    for q in ["mkdir", "새 폴더"] {
+                        let (_t, mut app) = fixture();
+                        run(&mut app, q);
+                        assert!(
+                            matches!(&app.dialog, Some((_, PendingAction::Mkdir { .. }))),
+                            "{lang:?} {q}: {:?}",
+                            app.dialog
+                        );
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn delete_asks_as_f8_does_and_repeated_enters_cannot_answer() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down); // adir
+            run(&mut app, "delete");
+            assert!(
+                matches!(&app.dialog, Some((_, PendingAction::Trash { .. }))),
+                "{:?}",
+                app.dialog
+            );
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Press,
+            ] {
+                app.handle_key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    kind,
+                ));
+            }
+            assert!(app.dialog.is_some(), "still asking");
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty(), "nothing deleted");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn every_dropped_enter_pushes_the_end_of_the_window_out() {
+            let (_t, mut app, _f) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            let first = app.palette_guard_until.expect("armed");
+            app.palette_settle = Duration::from_secs(7200);
+            press(&mut app, KeyCode::Enter);
+            let second = app.palette_guard_until.expect("still armed");
+            assert!(second > first, "a held Enter keeps it shut");
+        }
+
+        #[test]
+        fn letters_typed_at_once_reach_the_dialog_and_then_enter_confirms() {
+            let (tmp, mut app, _f) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "mkdir");
+            type_text(&mut app, "새 dir");
+            match &app.dialog {
+                Some((Dialog::Input { value, .. }, _)) => assert_eq!(value, "새 dir"),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                app.palette_guard_until.is_none(),
+                "a letter ends the window"
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(tmp.path().join("새 dir").is_dir());
+        }
+
+        #[test]
+        fn after_the_quiet_the_enter_answers_as_usual() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            // the quiet is over now (no sleeping)
+            app.palette_guard_until = Some(std::time::Instant::now());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "answered");
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+            assert!(app.palette_guard_until.is_none());
+        }
+
+        #[test]
+        fn with_no_window_the_dialog_answers_at_once() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
+            app.palette_settle = Duration::ZERO;
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_dialog_that_opens_ticks_after_the_command_is_guarded_too() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "toggle_hidden"); // nothing opened yet
+            assert!(app.dialog.is_none());
+            // what a worker's result opens later (a stand-in question)
+            app.dialog = Some((
+                Dialog::confirm("t", vec!["m".into()]),
+                PendingAction::Trash { paths: Vec::new() },
+            ));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some(), "the held Enters did not answer");
+        }
+
+        #[test]
+        fn another_key_after_a_command_that_opened_nothing_is_not_eaten() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "toggle_hidden");
+            settle(&mut app);
+            let before = app.panels[0].cursor;
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.panels[0].cursor, before + 1, "not eaten");
+            assert!(app.palette_guard_until.is_none());
+        }
+
+        #[test]
+        fn a_running_job_lists_cancel_job_and_it_cancels() {
+            let (_t, mut app) = fixture();
+            let dest = tempfile::tempdir().unwrap();
+            app.job = Some(RunningJob {
+                handle: JobHandle::spawn(JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![],
+                    dest_dir: dest.path().to_path_buf(),
+                }),
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            });
+            open(&mut app);
+            assert!(listed(&app).contains(&Action::CancelJob));
+            type_text(&mut app, "cancel_job");
+            assert_eq!(listed(&app)[0], Action::CancelJob);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.as_ref().unwrap().cancelling);
+        }
+
+        #[test]
+        fn a_dialog_that_comes_up_over_the_open_palette_gets_the_keys() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            let dialog = || {
+                Some((
+                    Dialog::confirm("t", vec!["m".into()]),
+                    PendingAction::Trash { paths: Vec::new() },
+                ))
+            };
+            app.dialog = dialog();
+            press(&mut app, KeyCode::Char('n'));
+            assert!(app.dialog.is_none(), "answered");
+            assert_eq!(app.palette.as_ref().unwrap().query, "hidden", "not typed");
+            app.dialog = dialog();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "answered, not run");
+            assert!(!app.panels[0].show_hidden);
+            assert!(app.palette.is_some());
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn a_window_that_came_up_under_it_stops_the_run() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            app.screen = Some(TextScreen::new("t", vec!["x".into()], String::new()));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+            assert!(app.screen.is_some());
+            assert!(app.status.is_some(), "it says why nothing ran");
+            settle(&mut app);
+            assert!(!app.panels[0].show_hidden, "the key could not have run it");
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn windows_the_merge_added_count_as_taking_keys() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down);
+            assert!(!app.takes_keys());
+            app.panel_action(Action::Properties);
+            assert!(app.props.open.is_some() && app.takes_keys(), "properties");
+            app.props.open = None;
+            app.panel_action(Action::JobList);
+            assert!(app.job_list.is_some() && app.takes_keys(), "job list");
+            app.job_list = None;
+            press_mods(&mut app, KeyCode::Char('p'), CTRL);
+            assert!(app.jump.is_some() && app.takes_keys(), "jump popup");
+        }
+
+        #[test]
+        fn properties_and_the_job_list_run_from_it() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "properties");
+            assert!(app.props.open.is_some());
+            app.props.open = None;
+            app.palette_guard_until = None;
+            run(&mut app, "job list");
+            assert!(app.job_list.is_some());
+        }
+
+        #[test]
+        fn a_job_question_does_not_open_over_the_palette_and_waits_for_alt_j() {
+            with_lang(Lang::En, || {
+                let (tmp, mut app) = fixture_job();
+                fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+                app.panels[1].reload();
+                select_down(&mut app);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                open(&mut app);
+                let typed = "oOsSaAkKcC o";
+                type_text(&mut app, typed);
+                let start = Instant::now();
+                while app.pending_conflict.is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                    app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                app.ask_fresh = app.job.as_ref().map(|j| j.id);
+                app.tick();
+                assert!(app.dialog.is_none(), "the question opened over the palette");
+                assert_eq!(app.palette.as_ref().expect("still open").query, typed);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+                let text = draw_text(&mut app, 80, 24);
+                assert!(text.contains("needs an answer"), "{text}");
+                assert!(text.contains("Esc, then Alt+J"), "{text}");
+                let bottom = text.lines().find(|l| l.contains("needs an answer"));
+                let bottom = bottom.unwrap();
+                assert!(
+                    bottom.contains("Enter") && bottom.contains("Esc close"),
+                    "{bottom}"
+                );
+                with_lang(Lang::Ko, || {
+                    let text = draw_text(&mut app, 80, 24);
+                    let bottom = text.lines().find(|l| l.contains("답 대기")).unwrap();
+                    assert!(bottom.contains("Esc 후 Alt+J"), "{bottom}");
+                });
+                press(&mut app, KeyCode::Esc);
+                assert!(app.palette.is_none());
+                press_mods(&mut app, KeyCode::Char('j'), ALT);
+                press(&mut app, KeyCode::Enter);
+                assert!(app.dialog.is_some(), "reachable with Alt+J");
+                press(&mut app, KeyCode::Char('s'));
+                wait_job(&mut app);
+                assert_eq!(
+                    fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+                    "OLD"
+                );
+            });
+        }
+
+        #[test]
+        fn ctrl_e_pressed_as_the_question_opens_gets_the_typing_not_the_question() {
+            use super::queue::{advance, dst_a, finish_by_skipping, question_at_t0};
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::Char('e'), CTRL);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                    app.tick();
+                }
+                let p = app.palette.as_ref().expect("the palette opened");
+                assert_eq!(p.query, "foo", "after {after} ms");
+                assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                press(&mut app, KeyCode::Esc);
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn a_held_enter_that_chose_it_in_the_f9_menu_does_not_run_the_first_row() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::F(9));
+            for _ in 0..MENU_PALETTE {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_some());
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_some(), "the repeats ran nothing");
+            assert!(app.dialog.is_none() && app.palette_recent.is_empty());
+            // typing starts at once, and then Enter works
+            type_text(&mut app, "hidden");
+            assert_eq!(app.palette.as_ref().unwrap().query, "hidden");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+        }
+
+        #[test]
+        fn opened_with_its_own_key_the_first_enter_is_not_held_back() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            open(&mut app);
+            assert!(app.palette_guard_until.is_none());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none(), "ran the first row");
+        }
+
+        #[test]
+        fn it_runs_nothing_when_the_panels_changed_under_it() {
+            let (t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            app.panels[0].cwd = t.path().join("adir"); // a load landed
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+            assert!(!app.panels[0].show_hidden, "nothing ran");
+            assert_eq!(app.status.as_deref(), Some(panels_changed_msg()));
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn the_settle_default_is_700_ms_and_the_paste_gap_30_ms() {
+            let (_t, app) = fixture();
+            assert_eq!(app.palette_settle, Duration::from_millis(700));
+            assert_eq!(app.palette_paste_gap, Duration::from_millis(30));
+        }
+
+        #[test]
+        fn a_y_pasted_right_after_the_run_does_not_answer_a_confirmation() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            assert!(matches!(&app.dialog, Some((Dialog::Confirm { .. }, _))));
+            // whatever the paste holds between the two
+            press(&mut app, KeyCode::Char(' '));
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.dialog.is_some(), "pasted, not typed");
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            // after the gap a typed y answers
+            app.palette_paste_gap = Duration::ZERO;
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_pasted_letter_still_goes_into_a_text_dialog() {
+            let (_t, mut app) = fixture();
+            app.palette_paste_gap = Duration::from_secs(3600);
+            run(&mut app, "mkdir");
+            type_text(&mut app, "ab");
+            match &app.dialog {
+                Some((Dialog::Input { value, .. }, _)) => assert_eq!(value, "ab"),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn opening_it_clears_the_status() {
+            let (_t, mut app) = fixture();
+            app.status = Some("old message".into());
+            open(&mut app);
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn the_actions_guards_apply_as_for_the_key() {
+            let (t, mut app) = fixture();
+            let src = t.path().join("zsrc");
+            fs::create_dir(&src).unwrap();
+            super::archive_app::make_zip(&src.join("a.zip"));
+            app.panels[0].cwd = src;
+            app.panels[0].reload();
+            settle(&mut app);
+            cursor_to(&mut app, "a.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            press(&mut app, KeyCode::F(8));
+            let by_key = app.status.clone();
+            assert_eq!(by_key.as_deref(), Some("압축 파일 안에서는 읽기만 가능"));
+            app.status = None;
+            run(&mut app, "delete");
+            assert_eq!(app.status, by_key, "the very message of the key");
+            assert!(app.dialog.is_none());
+            app.status = None;
+            run(&mut app, "undo");
+            assert_eq!(app.status, by_key);
+        }
+
+        #[test]
+        fn what_it_ran_comes_first_next_time() {
+            let (_t, mut app) = fixture();
+            assert_eq!(app.palette_recent, []);
+            run(&mut app, "toggle_hidden");
+            settle(&mut app);
+            assert_eq!(app.palette_recent, [Action::ToggleHidden]);
+            open(&mut app);
+            assert_eq!(listed(&app)[0], Action::ToggleHidden);
+            press(&mut app, KeyCode::Esc);
+            run(&mut app, "sort");
+            assert_eq!(app.palette_recent, [Action::Sort, Action::ToggleHidden]);
+        }
+
+        #[test]
+        fn the_trash_view_refuses_with_a_message() {
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            press_mods(&mut app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("휴지통"),
+                "{:?}",
+                app.status
+            );
+            with_lang(Lang::En, || {
+                app.status = None;
+                press_mods(&mut app, KeyCode::Char('x'), ALT);
+                assert!(app.palette.is_none());
+                assert!(app.status.as_deref().unwrap().contains("trash"));
+            });
+        }
+
+        #[test]
+        fn the_f9_menu_lists_it_with_its_key_and_opens_it() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(9));
+            let items = menu_items(&app);
+            assert_eq!(items.len(), MENU_PALETTE + 1);
+            assert!(items[MENU_PALETTE].contains("Ctrl+E"), "{items:?}");
+            for _ in 0..MENU_PALETTE {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.menu.is_none());
+            assert!(app.palette.is_some());
+        }
+
+        #[test]
+        fn the_help_page_names_the_key() {
+            let (_t, mut app) = fixture();
+            app.open_help();
+            let text = page_text(&app);
+            let row = text
+                .lines()
+                .find(|l| l.contains("명령 팔레트"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(row.contains("Ctrl+E") && row.contains("Alt+X"), "{row}");
+        }
+
+        #[test]
+        fn it_draws_over_the_panels_at_80_columns_and_in_a_low_window() {
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    let (_t, mut app) = fixture();
+                    open(&mut app);
+                    type_text(&mut app, "hidden");
+                    let title = crate::i18n::t("명령 팔레트", "Command palette");
+                    for (w, h) in [(80, 24), (60, 12)] {
+                        let text = draw_text(&mut app, w, h);
+                        assert!(text.contains(title), "{lang:?} {w}x{h}\n{text}");
+                        assert!(text.contains("> hidden"), "{text}");
+                        let want = crate::i18n::t("숨김 파일 토글", "Toggle hidden files");
+                        assert!(text.contains(want), "{lang:?} {w}x{h}\n{text}");
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    let text = draw_text(&mut app, 80, 24);
+                    assert!(!text.contains(title));
+                });
+            }
+        }
+
+        #[test]
+        fn it_lists_no_cancel_job_without_a_job_and_never_itself_or_a_cursor_move() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            assert!(!listed(&app).contains(&Action::CancelJob));
+            assert!(!listed(&app).contains(&Action::CommandPalette));
+            assert!(!listed(&app).contains(&Action::CursorUp));
         }
     }
 }

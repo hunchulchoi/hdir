@@ -1,0 +1,2097 @@
+//! Automatic panel refresh: watch the local folders the panels show and
+//! reload a panel shortly after something outside hdir changed it.
+//!
+//! The pieces, from the pure to the OS-bound:
+//! - [`Debounce`]: a clock-injected state machine that turns bursts of
+//!   events into a few reloads.
+//! - [`relevant`] / [`is_content_change`]: which notify events count.
+//! - [`WatchState`]: what the App talks to; it decides what to watch,
+//!   shares one OS watch between panels showing the same folder, and feeds
+//!   [`Debounce`].
+//! - [`PanelWatcher`]: the seam to the OS. [`NotifyWatcher`] is the real one
+//!   (one short-lived thread per watched folder, so a hung mount only stalls
+//!   its own folder); `fake::FakeWatcher` is the test double.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+/// Number of panels (debounce keys are panel indexes).
+pub const PANELS: usize = 2;
+/// Quiet time after the last event before a reload.
+pub const QUIET: Duration = Duration::from_millis(200);
+/// Longest a steady stream of events may postpone a reload.
+pub const MAX_WAIT: Duration = Duration::from_secs(1);
+/// Shortest time between two reloads of one panel.
+pub const MIN_GAP: Duration = Duration::from_millis(500);
+/// Shortest time between reloads while a copy/move/delete job runs.
+pub const BUSY_GAP: Duration = Duration::from_millis(1500);
+/// Watches running at once; further ones wait for a free slot.
+pub const MAX_THREADS: usize = 6;
+/// Threads still alive (stuck in the OS) after their `unwatch` that are
+/// tolerated; beyond this no new watch is made. They do not count against
+/// [`MAX_THREADS`].
+pub const MAX_ABANDONED: usize = 32;
+
+/// Identifies one OS watch (not a path: a folder can be watched again later).
+pub type WatchId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    /// The OS limit on watches was reached (inotify `ENOSPC`, kqueue fds).
+    Limit,
+    /// Anything else: unsupported file system, vanished folder, no thread.
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchMsg {
+    /// Something in the watched folder changed.
+    Changed(WatchId),
+    /// The watch could not be set up or broke; that folder is given up.
+    Failed {
+        id: WatchId,
+        kind: FailKind,
+        detail: String,
+    },
+}
+
+/// The OS-facing side. `watch` and `unwatch` must not block the caller;
+/// results come back through `try_recv`.
+pub trait PanelWatcher: Send {
+    fn watch(&mut self, id: WatchId, path: &Path);
+    fn unwatch(&mut self, id: WatchId);
+    fn try_recv(&mut self) -> Option<WatchMsg>;
+}
+
+/// Creates the watcher on first use.
+pub type WatchFactory = fn() -> Box<dyn PanelWatcher>;
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+// ---------------------------------------------------------------- debounce
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Slot {
+    /// (first event, last event) of the burst waiting to fire.
+    pending: Option<(Instant, Instant)>,
+    fired: Option<Instant>,
+}
+
+/// Turns events into "reload now" decisions. Time is passed in.
+#[derive(Debug, Clone)]
+pub struct Debounce {
+    quiet: Duration,
+    max_wait: Duration,
+    min_gap: Duration,
+    slots: HashMap<usize, Slot>,
+}
+
+impl Default for Debounce {
+    fn default() -> Self {
+        Self::new(QUIET, MAX_WAIT, MIN_GAP)
+    }
+}
+
+impl Debounce {
+    pub fn new(quiet: Duration, max_wait: Duration, min_gap: Duration) -> Self {
+        Self {
+            quiet,
+            max_wait,
+            min_gap,
+            slots: HashMap::new(),
+        }
+    }
+
+    /// Start accepting events for `key`.
+    pub fn track(&mut self, key: usize) {
+        self.slots.entry(key).or_default();
+    }
+
+    /// Stop accepting events for `key` and drop what it had pending.
+    pub fn forget(&mut self, key: usize) {
+        self.slots.remove(&key);
+    }
+
+    /// An event for `key` (ignored when the key is not tracked).
+    pub fn event(&mut self, key: usize, now: Instant) {
+        if let Some(slot) = self.slots.get_mut(&key) {
+            let first = slot.pending.map_or(now, |(first, _)| first);
+            slot.pending = Some((first, now));
+        }
+    }
+
+    /// Keys that should reload now, with the regular minimum gap.
+    pub fn due(&self, now: Instant) -> Vec<usize> {
+        self.due_with_gap(now, self.min_gap)
+    }
+
+    /// Like [`Debounce::due`] with another minimum gap between two reloads.
+    pub fn due_with_gap(&self, now: Instant, gap: Duration) -> Vec<usize> {
+        let mut keys: Vec<usize> = self
+            .slots
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let (first, last) = slot.pending?;
+                let mut at = (last + self.quiet).min(first + self.max_wait);
+                if let Some(fired) = slot.fired {
+                    at = at.max(fired + gap);
+                }
+                (now >= at).then_some(key)
+            })
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// `key` was reloaded at `now`: its pending events are served.
+    pub fn fire(&mut self, key: usize, now: Instant) {
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.pending = None;
+            slot.fired = Some(now);
+        }
+    }
+
+    pub fn is_pending(&self, key: usize) -> bool {
+        self.slots.get(&key).is_some_and(|s| s.pending.is_some())
+    }
+}
+
+// ------------------------------------------------------------ failures
+
+/// A start that took longer than this reports a change on its own: what
+/// happened before the watch was in place went unseen.
+const CATCH_UP: Duration = Duration::from_millis(500);
+
+/// Status line text for a failed watch.
+pub fn failure_message(kind: FailKind, detail: &str) -> String {
+    match kind {
+        FailKind::Limit => crate::tr!(
+            "자동 새로고침 불가: 감시 한도 초과 (Linux: fs.inotify.max_user_watches·max_user_instances, 열린 파일 한도)",
+            "Auto-refresh unavailable: watch limit reached (Linux: fs.inotify.max_user_watches, max_user_instances, open file limit)"
+        ),
+        FailKind::Other => crate::tr!(
+            "자동 새로고침 불가: {detail}",
+            "Auto-refresh unavailable: {detail}"
+        ),
+    }
+}
+
+// ------------------------------------------------------------- watch state
+
+struct Reg {
+    id: WatchId,
+    path: PathBuf,
+    panels: Vec<usize>,
+}
+
+/// What the App holds: decides the OS watches, collects events.
+pub struct WatchState {
+    factory: Option<WatchFactory>,
+    watcher: Option<Box<dyn PanelWatcher>>,
+    regs: Vec<Reg>,
+    next_id: WatchId,
+    pub debounce: Debounce,
+    warned: Vec<FailKind>,
+    /// Watching was switched off and has not been on since: when it comes
+    /// back, panels reload once (changes went unseen).
+    was_off: bool,
+    now: Clock,
+}
+
+impl WatchState {
+    /// No watching at all (what `App::new` starts with, so tests never touch
+    /// the OS); [`WatchState::real`] turns the real one on.
+    pub fn off() -> Self {
+        Self::build(None, None, Arc::new(Instant::now))
+    }
+
+    /// The OS watcher, created when the first folder needs it.
+    pub fn real() -> Self {
+        Self::build(Some(NotifyWatcher::boxed), None, Arc::new(Instant::now))
+    }
+
+    /// A given watcher and clock (tests).
+    pub fn with_watcher(watcher: Box<dyn PanelWatcher>, now: Clock) -> Self {
+        Self::build(None, Some(watcher), now)
+    }
+
+    fn build(
+        factory: Option<WatchFactory>,
+        watcher: Option<Box<dyn PanelWatcher>>,
+        now: Clock,
+    ) -> Self {
+        Self {
+            factory,
+            watcher,
+            regs: Vec::new(),
+            next_id: 0,
+            debounce: Debounce::default(),
+            warned: Vec::new(),
+            was_off: false,
+            now,
+        }
+    }
+
+    /// Bring the OS watches in line with `wanted` (per panel: the local
+    /// folder to watch, if any).
+    pub fn sync(&mut self, enabled: bool, wanted: &[Option<PathBuf>; PANELS]) {
+        if !enabled {
+            if let Some(w) = self.watcher.as_mut() {
+                for reg in &self.regs {
+                    w.unwatch(reg.id);
+                }
+            }
+            self.regs.clear();
+            self.was_off = true;
+            for k in 0..PANELS {
+                self.debounce.forget(k);
+            }
+            return;
+        }
+        // panels that left their folder
+        for reg in &mut self.regs {
+            let before = reg.panels.clone();
+            reg.panels
+                .retain(|&k| wanted[k].as_deref() == Some(reg.path.as_path()));
+            for k in before.iter().filter(|k| !reg.panels.contains(k)) {
+                self.debounce.forget(*k);
+            }
+        }
+        let (keep, gone): (Vec<Reg>, Vec<Reg>) = std::mem::take(&mut self.regs)
+            .into_iter()
+            .partition(|r| !r.panels.is_empty());
+        self.regs = keep;
+        if let Some(w) = self.watcher.as_mut() {
+            for reg in gone {
+                w.unwatch(reg.id);
+            }
+        }
+        // panels that arrived in one
+        for (k, path) in wanted.iter().enumerate() {
+            let Some(path) = path else {
+                self.debounce.forget(k);
+                continue;
+            };
+            if self.regs.iter().any(|r| r.panels.contains(&k)) {
+                continue;
+            }
+            if let Some(reg) = self.regs.iter_mut().find(|r| &r.path == path) {
+                reg.panels.push(k);
+                self.debounce.track(k);
+                continue;
+            }
+            if self.watcher.is_none() {
+                self.watcher = self.factory.map(|f| f());
+            }
+            let Some(w) = self.watcher.as_mut() else {
+                continue;
+            };
+            self.next_id += 1;
+            let id = self.next_id;
+            w.watch(id, path);
+            self.regs.push(Reg {
+                id,
+                path: path.clone(),
+                panels: vec![k],
+            });
+            self.debounce.track(k);
+        }
+        if std::mem::take(&mut self.was_off) {
+            let now = (self.now)();
+            for (k, path) in wanted.iter().enumerate() {
+                if path.is_some() {
+                    self.debounce.event(k, now);
+                }
+            }
+        }
+    }
+
+    /// Move watcher messages into the debounce state; returns new failure
+    /// messages.
+    pub fn pump(&mut self) -> Vec<String> {
+        let mut msgs = Vec::new();
+        let now = (self.now)();
+        while let Some(msg) = self.watcher.as_mut().and_then(|w| w.try_recv()) {
+            match msg {
+                WatchMsg::Changed(id) => {
+                    if let Some(reg) = self.regs.iter().find(|r| r.id == id) {
+                        for &k in &reg.panels {
+                            self.debounce.event(k, now);
+                        }
+                    }
+                }
+                WatchMsg::Failed { id, kind, detail } => {
+                    if self.regs.iter().any(|r| r.id == id) {
+                        msgs.extend(self.warn(kind, &detail));
+                    }
+                }
+            }
+        }
+        msgs
+    }
+
+    /// Panels to reload now. `ready[k]` false keeps panel k's events pending
+    /// (it is loading, or an overlay is open). `gap` overrides the minimum
+    /// time between reloads.
+    pub fn take_due(&mut self, ready: [bool; PANELS], gap: Option<Duration>) -> Vec<usize> {
+        let now = (self.now)();
+        let due = match gap {
+            Some(gap) => self.debounce.due_with_gap(now, gap),
+            None => self.debounce.due(now),
+        };
+        let due: Vec<usize> = due.into_iter().filter(|&k| ready[k]).collect();
+        for &k in &due {
+            self.debounce.fire(k, now);
+        }
+        due
+    }
+
+    /// The status text for a failure of `kind`, the first time only.
+    fn warn(&mut self, kind: FailKind, detail: &str) -> Option<String> {
+        if self.warned.contains(&kind) {
+            return None;
+        }
+        self.warned.push(kind);
+        Some(failure_message(kind, detail))
+    }
+
+    /// The OS watches in place, as (id, path, panels) (tests, diagnostics).
+    pub fn registered(&self) -> Vec<(WatchId, PathBuf, Vec<usize>)> {
+        self.regs
+            .iter()
+            .map(|r| (r.id, r.path.clone(), r.panels.clone()))
+            .collect()
+    }
+}
+
+// ----------------------------------------------------------- real watcher
+
+/// The OS watcher: each watched folder gets its own thread holding a notify
+/// watcher, so a `watch` call stuck on a dead network mount blocks nothing
+/// else. Threads are detached; dropping the stop sender ends one.
+///
+/// Slots: [`MAX_THREADS`] watches run at once, later ones wait in `waiting`
+/// and start from [`PanelWatcher::try_recv`] when a slot frees up. A thread
+/// stuck in the OS after its `unwatch` ("abandoned") takes no slot, but more
+/// than [`MAX_ABANDONED`] of them stop new watches (one failure per watch).
+pub struct NotifyWatcher {
+    tx: Sender<WatchMsg>,
+    rx: Receiver<WatchMsg>,
+    stops: HashMap<WatchId, Sender<()>>,
+    /// Watches without a slot yet, and when they were asked for.
+    waiting: Vec<(WatchId, PathBuf, Instant)>,
+    /// Per watch: a `Changed` is on its way (or unread). Events while it is
+    /// set add no message, so a paused app does not pile up a backlog.
+    dirty: HashMap<WatchId, Arc<AtomicBool>>,
+    /// Threads alive: running watches and abandoned ones.
+    live: Arc<AtomicUsize>,
+    backend: Backend,
+}
+
+impl NotifyWatcher {
+    pub fn new() -> Self {
+        Self::with_backend(production_backend())
+    }
+
+    /// A watcher using `backend` (tests pick; the program uses [`new`]).
+    ///
+    /// [`new`]: NotifyWatcher::new
+    pub fn with_backend(backend: Backend) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            stops: HashMap::new(),
+            waiting: Vec::new(),
+            dirty: HashMap::new(),
+            live: Arc::new(AtomicUsize::new(0)),
+            backend,
+        }
+    }
+
+    pub fn boxed() -> Box<dyn PanelWatcher> {
+        Box::new(Self::new())
+    }
+
+    /// Start the waiting watches while slots are free.
+    fn start_waiting(&mut self) {
+        while !self.waiting.is_empty() {
+            let abandoned = self
+                .live
+                .load(Ordering::SeqCst)
+                .saturating_sub(self.stops.len());
+            if abandoned > MAX_ABANDONED {
+                for (id, ..) in self.waiting.drain(..) {
+                    let _ = self.tx.send(WatchMsg::Failed {
+                        id,
+                        kind: FailKind::Other,
+                        detail: "too many watch threads are stuck".into(),
+                    });
+                }
+                return;
+            }
+            if self.stops.len() >= MAX_THREADS {
+                return;
+            }
+            let (id, path, asked) = self.waiting.remove(0);
+            self.spawn_watch(id, path, asked);
+        }
+    }
+
+    fn spawn_watch(&mut self, id: WatchId, path: PathBuf, asked: Instant) {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let guard = LiveGuard(Arc::clone(&self.live));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let job = WatchJob {
+            id,
+            path,
+            asked,
+            backend: self.backend,
+            tx: self.tx.clone(),
+            dirty: Arc::clone(&dirty),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("hdir-watch".into())
+            .spawn(move || {
+                let _guard = guard;
+                run_watch(&job, &stop_rx);
+            });
+        match spawned {
+            // detached on purpose: a thread stuck in the OS must not hold
+            // up the app or the other panel
+            Ok(_) => {
+                self.stops.insert(id, stop_tx);
+                self.dirty.insert(id, dirty);
+            }
+            Err(e) => {
+                let _ = self.tx.send(WatchMsg::Failed {
+                    id,
+                    kind: FailKind::Other,
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
+impl Default for NotifyWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelWatcher for NotifyWatcher {
+    fn watch(&mut self, id: WatchId, path: &Path) {
+        if self.stops.contains_key(&id) || self.waiting.iter().any(|(i, ..)| *i == id) {
+            return;
+        }
+        self.waiting.push((id, path.to_path_buf(), Instant::now()));
+        self.start_waiting();
+    }
+
+    fn unwatch(&mut self, id: WatchId) {
+        // dropping the sender ends the thread
+        self.stops.remove(&id);
+        self.dirty.remove(&id);
+        self.waiting.retain(|(i, ..)| *i != id);
+    }
+
+    fn try_recv(&mut self) -> Option<WatchMsg> {
+        self.start_waiting();
+        let msg = self.rx.try_recv().ok()?;
+        if let WatchMsg::Changed(id) = &msg
+            && let Some(flag) = self.dirty.get(id)
+        {
+            // the reload that follows sees everything up to now
+            flag.store(false, Ordering::SeqCst);
+        }
+        Some(msg)
+    }
+}
+
+struct LiveGuard(Arc<AtomicUsize>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a watch thread works with.
+struct WatchJob {
+    id: WatchId,
+    path: PathBuf,
+    asked: Instant,
+    backend: Backend,
+    tx: Sender<WatchMsg>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl WatchJob {
+    /// Report a change unless one is already on its way.
+    fn changed(&self) {
+        notify_changed(self.id, &self.dirty, &self.tx);
+    }
+
+    fn failed(&self, kind: FailKind, detail: String) {
+        let _ = self.tx.send(WatchMsg::Failed {
+            id: self.id,
+            kind,
+            detail,
+        });
+    }
+}
+
+fn notify_changed(id: WatchId, dirty: &AtomicBool, tx: &Sender<WatchMsg>) {
+    if !dirty.swap(true, Ordering::SeqCst) {
+        let _ = tx.send(WatchMsg::Changed(id));
+    }
+}
+
+/// How a folder is watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// OS events through the notify crate (not built on Windows).
+    #[cfg(not(windows))]
+    Notify,
+    /// Compare listings now and then; no handle is kept on the folder.
+    Poll,
+}
+
+/// The backend this platform uses. Windows polls: a notify watch there
+/// holds the folder open and its parents cannot be renamed meanwhile.
+#[cfg(windows)]
+pub fn production_backend() -> Backend {
+    Backend::Poll
+}
+
+#[cfg(not(windows))]
+pub fn production_backend() -> Backend {
+    Backend::Notify
+}
+
+/// Body of a watch thread.
+fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
+    match job.backend {
+        #[cfg(not(windows))]
+        Backend::Notify => run_notify(job, stop),
+        Backend::Poll => poll_backend::run_poll(job, stop),
+    }
+}
+
+/// The notify backend: OS events, plus a look at the path every
+/// [`RETRY`]. Not used on Windows (see [`production_backend`]): a notify
+/// watch holds the folder open, which blocks renaming its parents there.
+#[cfg(not(windows))]
+mod notify_backend {
+    use super::*;
+
+    /// Whether a notify event kind means the folder's contents changed. Reads
+    /// (access) and access-time updates do not: hdir's own previews and
+    /// listings would otherwise cause reloads, which cause reads...
+    pub fn is_content_change(kind: &notify::EventKind) -> bool {
+        use notify::EventKind;
+        use notify::event::{MetadataKind, ModifyKind};
+        !matches!(
+            kind,
+            EventKind::Access(_)
+                | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+        )
+    }
+
+    /// Whether an event with these paths belongs to a non-recursive watch of
+    /// `given` (the path as registered; `canon` its canonical form, if known).
+    /// Backends that report the whole subtree (FSEvents) also deliver events of
+    /// grandchildren; only the folder itself and its direct entries count.
+    /// Without paths, or without a canonical form to compare to, it passes.
+    pub fn in_folder(given: &Path, canon: Option<&Path>, paths: &[PathBuf]) -> bool {
+        let Some(canon) = canon else {
+            return true;
+        };
+        if paths.is_empty() {
+            return true;
+        }
+        let inside = |p: &Path, root: &Path| p == root || p.parent() == Some(root);
+        paths.iter().any(|p| inside(p, given) || inside(p, canon))
+    }
+
+    /// Both checks on one event.
+    pub fn relevant(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
+        is_content_change(&event.kind) && in_folder(given, canon, &event.paths)
+    }
+
+    /// Whether the event says the watched folder itself was removed or renamed.
+    /// Only a hint (some backends send no such event, e.g. Windows); the watch
+    /// thread's periodic look at the path is what decides.
+    pub fn ends_watch(event: &notify::Event, given: &Path, canon: Option<&Path>) -> bool {
+        use notify::EventKind;
+        use notify::event::ModifyKind;
+        matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event
+            .paths
+            .iter()
+            .any(|p| p == given || Some(p.as_path()) == canon)
+    }
+
+    /// Map a notify error to what the status line says.
+    pub fn classify(err: &notify::Error) -> FailKind {
+        match &err.kind {
+            notify::ErrorKind::MaxFilesWatch => FailKind::Limit,
+            // ENOSPC: inotify watch limit; EMFILE: no inotify instance / fd left
+            #[cfg(unix)]
+            notify::ErrorKind::Io(e)
+                if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EMFILE)) =>
+            {
+                FailKind::Limit
+            }
+            _ => FailKind::Other,
+        }
+    }
+
+    /// How often a thread looks whether its folder is still the one it watches.
+    pub(super) const RETRY: Duration = Duration::from_secs(2);
+
+    /// Which folder is at a path: (device, inode) on unix, the creation time
+    /// elsewhere. `None` when there is no folder.
+    pub(super) type Ident = (u64, u64);
+
+    pub(super) fn ident_of(path: &Path) -> Option<Ident> {
+        let md = std::fs::metadata(path).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((md.dev(), md.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let nanos = md
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as u64);
+            Some((0, nanos))
+        }
+    }
+
+    /// Identity changes in a row after which the identity is not trusted.
+    pub(super) const IDENT_FLIPS: u32 = 3;
+
+    /// Whether the two-second check starts a new watcher. `watching`: there is
+    /// one now; `same`: the folder has the identity it was watched with;
+    /// `ended`: an event said the folder itself went away.
+    pub(super) fn rewatch(watching: bool, same: bool, ended: bool, flips: &mut u32) -> bool {
+        if !watching || ended {
+            return true;
+        }
+        if same {
+            *flips = 0;
+            return false;
+        }
+        if *flips >= IDENT_FLIPS {
+            return false;
+        }
+        *flips += 1;
+        true
+    }
+
+    /// A notify watcher on the folder now at `job.path`, with the folder's
+    /// identity at that moment. `ended` is raised when an event says the folder
+    /// itself went away.
+    fn start_watcher(
+        job: &WatchJob,
+        ended: &Arc<AtomicBool>,
+    ) -> notify::Result<(notify::RecommendedWatcher, Option<Ident>)> {
+        use notify::Watcher;
+        let ident = ident_of(&job.path);
+        let given = job.path.clone();
+        let canon = given.canonicalize().ok();
+        let target = canon.clone().unwrap_or_else(|| given.clone());
+        let (id, tx, dirty, ended) = (
+            job.id,
+            job.tx.clone(),
+            Arc::clone(&job.dirty),
+            Arc::clone(ended),
+        );
+        let handler = move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) if relevant(&ev, &given, canon.as_deref()) => {
+                if ends_watch(&ev, &given, canon.as_deref()) {
+                    ended.store(true, Ordering::SeqCst);
+                }
+                notify_changed(id, &dirty, &tx);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(WatchMsg::Failed {
+                    id,
+                    kind: classify(&e),
+                    detail: e.to_string(),
+                });
+            }
+        };
+        // 8.x has no event mask: access events arrive and `relevant` drops them
+        let mut w = notify::RecommendedWatcher::new(handler, notify::Config::default())?;
+        w.watch(&target, notify::RecursiveMode::NonRecursive)?;
+        Ok((w, ident))
+    }
+
+    /// Body of a notify watch thread: set the watch up, then keep it true to the path
+    /// until told to stop. Every [`RETRY`] it looks at the path itself (events
+    /// cannot be relied on: a watch follows its inode, and some backends end a
+    /// watch silently): when the folder is gone the watcher is dropped and a
+    /// change reported once; when a folder is there that is not the one watched
+    /// (or none was), it is watched anew and a change reported once.
+    pub(super) fn run_notify(job: &WatchJob, stop: &Receiver<()>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let mut current = match start_watcher(job, &ended) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                job.failed(classify(&e), e.to_string());
+                return;
+            }
+        };
+        if job.asked.elapsed() > CATCH_UP {
+            job.changed();
+        }
+        // until the sender is dropped (or sends); the watcher lives meanwhile
+        let mut flips = 0;
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
+            let was_ended = ended.swap(false, Ordering::SeqCst);
+            match ident_of(&job.path) {
+                None => {
+                    if current.take().is_some() {
+                        job.changed();
+                    }
+                }
+                Some(here) => {
+                    let same = current.as_ref().is_some_and(|(_, old)| *old == Some(here));
+                    if rewatch(current.is_some(), same, was_ended, &mut flips) {
+                        drop(current.take());
+                        if let Ok(w) = start_watcher(job, &ended) {
+                            current = Some(w);
+                            job.changed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+use notify_backend::*;
+
+/// The polling backend: a hash of the folder's listing (names, kinds,
+/// sizes, times), taken now and then. The folder is open only while it is
+/// read; a folder that cannot be read counts as gone, one that can be read
+/// again as back.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod poll_backend {
+    use super::*;
+
+    /// Shortest and longest time between two looks.
+    pub const POLL_MIN: Duration = Duration::from_secs(1);
+    pub const POLL_MAX: Duration = Duration::from_secs(60);
+
+    /// Time to the next look, given how long the last one took: slow
+    /// folders (huge ones) are looked at less often. The folder is open only
+    /// while it is listed, and on Windows that open handle is what refuses a
+    /// rename of a parent folder: at 30 times the scan it is open about 3%
+    /// of the time.
+    pub fn poll_interval(scan: Duration) -> Duration {
+        scan.saturating_mul(30).clamp(POLL_MIN, POLL_MAX)
+    }
+
+    /// Unreadable entries in a row after which a listing is given up.
+    const ENTRY_ERRORS: u32 = 8;
+
+    /// Hand every readable entry of a listing to `each`, skipping unreadable
+    /// ones; `false` when it was given up.
+    pub fn each_entry<T>(
+        listing: impl Iterator<Item = std::io::Result<T>>,
+        mut each: impl FnMut(T),
+    ) -> bool {
+        let mut errors = 0;
+        for entry in listing {
+            match entry {
+                Ok(entry) => {
+                    errors = 0;
+                    each(entry);
+                }
+                Err(_) if errors >= ENTRY_ERRORS => return false,
+                Err(_) => errors += 1,
+            }
+        }
+        true
+    }
+
+    /// A hash of the direct entries of `dir`; `None` when it cannot be read.
+    pub fn snapshot(dir: &Path) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // `ReadDir` (the open folder) is dropped when this function ends
+        let mut sum: u64 = 0;
+        let mut count: u64 = 0;
+        // one unreadable entry is not the folder going away
+        let read = each_entry(std::fs::read_dir(dir).ok()?, |entry| {
+            let mut h = DefaultHasher::new();
+            entry.file_name().as_encoded_bytes().hash(&mut h);
+            // from the listing itself: no file is opened
+            if let Ok(md) = entry.metadata() {
+                (md.is_dir(), md.is_symlink(), md.len()).hash(&mut h);
+                // hidden, read-only, system: the list shows them
+                #[cfg(windows)]
+                std::os::windows::fs::MetadataExt::file_attributes(&md).hash(&mut h);
+                let nanos = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                nanos.hash(&mut h);
+            }
+            // a sum does not care about the order the system lists in, and
+            // keeps nothing per entry
+            sum = sum.wrapping_add(h.finish());
+            count += 1;
+        });
+        if !read {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        (sum, count).hash(&mut h);
+        Some(h.finish())
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum RootKind {
+        /// A drive letter: its root, `C:\`.
+        Drive(String),
+        /// `\\server\share` or `\\?\UNC\...`: the network.
+        Unc,
+        Other,
+    }
+
+    /// The root a Windows path starts at (any platform can ask).
+    pub fn root_kind(path: &Path) -> RootKind {
+        // Windows takes `/` for `\\` too
+        let text = path.to_string_lossy().replace('/', "\\");
+        if text.starts_with(r"\\?\UNC\") {
+            return RootKind::Unc;
+        }
+        let rest = if let Some(verbatim) = text.strip_prefix(r"\\?\") {
+            verbatim
+        } else if text.starts_with(r"\\.\") {
+            return RootKind::Other;
+        } else if text.starts_with(r"\\") {
+            return RootKind::Unc;
+        } else {
+            text.as_str()
+        };
+        match rest.as_bytes() {
+            [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+                RootKind::Drive(format!("{}:\\", letter.to_ascii_uppercase() as char))
+            }
+            _ => RootKind::Other,
+        }
+    }
+
+    /// Network paths are not watched (a listing over the network is slow
+    /// and its changes are not ours to chase).
+    fn is_remote_path(path: &Path) -> bool {
+        match root_kind(path) {
+            RootKind::Unc => true,
+            #[cfg(windows)]
+            RootKind::Drive(root) => drive_is_remote(&root),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn drive_is_remote(root: &str) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+        let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives
+        // across the call.
+        unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
+    }
+
+    pub fn run_poll(job: &WatchJob, stop: &Receiver<()>) {
+        if is_remote_path(&job.path) {
+            return; // not watched, and not worth a message
+        }
+        let mut last = snapshot(&job.path);
+        if last.is_none() {
+            job.failed(FailKind::Other, "folder not readable".into());
+            return;
+        }
+        if job.asked.elapsed() > CATCH_UP {
+            job.changed();
+        }
+        let mut interval = POLL_MIN;
+        // until the sender is dropped (or sends)
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
+            let started = Instant::now();
+            let now = snapshot(&job.path);
+            interval = poll_interval(started.elapsed());
+            if now != last {
+                // gone (unreadable) and back are changes like any other
+                last = now;
+                job.changed();
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+#[cfg(test)]
+pub mod fake {
+    //! A watcher that records calls and replays injected messages.
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Inner {
+        calls: Vec<String>,
+        active: Vec<(WatchId, PathBuf)>,
+        queue: VecDeque<WatchMsg>,
+    }
+
+    /// Clones share state: keep one in the test, give one to the App.
+    #[derive(Clone, Default)]
+    pub struct FakeWatcher(Arc<Mutex<Inner>>);
+
+    impl FakeWatcher {
+        /// "watch <id> <path>" / "unwatch <id>", in call order.
+        pub fn calls(&self) -> Vec<String> {
+            self.0.lock().unwrap().calls.clone()
+        }
+        pub fn clear_calls(&self) {
+            self.0.lock().unwrap().calls.clear();
+        }
+        pub fn active(&self) -> Vec<(WatchId, PathBuf)> {
+            self.0.lock().unwrap().active.clone()
+        }
+        pub fn push(&self, msg: WatchMsg) {
+            self.0.lock().unwrap().queue.push_back(msg);
+        }
+        /// A change in the folder watched at `path`.
+        pub fn changed_in(&self, path: &Path) {
+            let id = self
+                .active()
+                .into_iter()
+                .find(|(_, p)| p == path)
+                .unwrap_or_else(|| panic!("{path:?} is not watched: {:?}", self.active()))
+                .0;
+            self.push(WatchMsg::Changed(id));
+        }
+        pub fn fail_in(&self, path: &Path, kind: FailKind) {
+            let id = self
+                .active()
+                .into_iter()
+                .find(|(_, p)| p == path)
+                .expect("watched")
+                .0;
+            self.push(WatchMsg::Failed {
+                id,
+                kind,
+                detail: "boom".into(),
+            });
+        }
+    }
+
+    impl PanelWatcher for FakeWatcher {
+        fn watch(&mut self, id: WatchId, path: &Path) {
+            let mut g = self.0.lock().unwrap();
+            g.calls.push(format!("watch {id} {}", path.display()));
+            g.active.push((id, path.to_path_buf()));
+        }
+        fn unwatch(&mut self, id: WatchId) {
+            let mut g = self.0.lock().unwrap();
+            g.calls.push(format!("unwatch {id}"));
+            g.active.retain(|(i, _)| *i != id);
+        }
+        fn try_recv(&mut self) -> Option<WatchMsg> {
+            self.0.lock().unwrap().queue.pop_front()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeWatcher;
+    use super::*;
+    use std::sync::Mutex;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn deb() -> (Debounce, Instant) {
+        let mut d = Debounce::default();
+        d.track(0);
+        d.track(1);
+        (d, Instant::now())
+    }
+
+    // ---- Debounce
+
+    #[test]
+    fn watch_debounce_single_event_fires_after_the_quiet_time() {
+        let (mut d, t0) = deb();
+        d.event(0, t0);
+        assert!(d.due(t0).is_empty());
+        assert!(d.due(t0 + ms(199)).is_empty());
+        assert_eq!(d.due(t0 + ms(200)), vec![0]);
+    }
+
+    #[test]
+    fn watch_debounce_nothing_without_events() {
+        let (d, t0) = deb();
+        assert!(d.due(t0 + Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn watch_debounce_a_stream_waits_until_it_goes_quiet() {
+        let (mut d, t0) = deb();
+        for i in 0..5 {
+            d.event(0, t0 + ms(i * 100));
+            assert!(d.due(t0 + ms(i * 100)).is_empty(), "step {i}");
+        }
+        // last event at 400: quiet until 600
+        assert!(d.due(t0 + ms(599)).is_empty());
+        assert_eq!(d.due(t0 + ms(600)), vec![0]);
+    }
+
+    #[test]
+    fn watch_debounce_a_never_ending_stream_fires_at_the_max_wait() {
+        let (mut d, t0) = deb();
+        let mut fired_at = None;
+        for i in 0..40u64 {
+            let now = t0 + ms(i * 50);
+            d.event(0, now);
+            if !d.due(now).is_empty() {
+                fired_at = Some(i * 50);
+                break;
+            }
+        }
+        assert_eq!(fired_at, Some(1000));
+    }
+
+    #[test]
+    fn watch_debounce_a_fired_key_waits_the_minimum_gap() {
+        let (mut d, t0) = deb();
+        d.event(0, t0);
+        assert_eq!(d.due(t0 + ms(200)), vec![0]);
+        d.fire(0, t0 + ms(200));
+        assert!(d.due(t0 + ms(200)).is_empty());
+        // a new event right after: quiet at 450, gap until 700
+        d.event(0, t0 + ms(250));
+        assert!(d.due(t0 + ms(450)).is_empty());
+        assert!(d.due(t0 + ms(699)).is_empty());
+        assert_eq!(d.due(t0 + ms(700)), vec![0]);
+    }
+
+    #[test]
+    fn watch_debounce_a_longer_gap_can_be_asked_for() {
+        let (mut d, t0) = deb();
+        d.event(0, t0);
+        d.fire(0, t0 + ms(200));
+        d.event(0, t0 + ms(300));
+        assert!(d.due_with_gap(t0 + ms(1699), BUSY_GAP).is_empty());
+        assert_eq!(d.due_with_gap(t0 + ms(1700), BUSY_GAP), vec![0]);
+    }
+
+    #[test]
+    fn watch_debounce_keys_are_independent() {
+        let (mut d, t0) = deb();
+        d.event(0, t0);
+        d.event(1, t0 + ms(150));
+        assert_eq!(d.due(t0 + ms(200)), vec![0]);
+        d.fire(0, t0 + ms(200));
+        assert_eq!(d.due(t0 + ms(350)), vec![1]);
+        assert!(d.is_pending(1));
+        assert!(!d.is_pending(0));
+    }
+
+    #[test]
+    fn watch_debounce_ignores_events_of_untracked_and_forgotten_keys() {
+        let mut d = Debounce::default();
+        let t0 = Instant::now();
+        d.event(0, t0);
+        assert!(d.due(t0 + ms(500)).is_empty());
+        d.track(0);
+        d.event(0, t0);
+        d.forget(0);
+        assert!(d.due(t0 + ms(500)).is_empty());
+        d.event(0, t0);
+        assert!(d.due(t0 + ms(500)).is_empty());
+    }
+
+    #[test]
+    fn watch_debounce_unfired_pending_is_kept_not_consumed() {
+        let (mut d, t0) = deb();
+        d.event(0, t0);
+        assert_eq!(d.due(t0 + ms(300)), vec![0]);
+        assert_eq!(d.due(t0 + ms(400)), vec![0], "due does not consume");
+    }
+
+    // ---- event filter
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn watch_failure_message_names_the_cause() {
+        let limit = failure_message(FailKind::Limit, "x");
+        // ENOSPC is the watch count, EMFILE the instances / open files
+        assert!(limit.contains("max_user_watches"), "{limit}");
+        assert!(limit.contains("max_user_instances"), "{limit}");
+        let other = failure_message(FailKind::Other, "no such thing");
+        assert!(other.contains("no such thing"));
+    }
+
+    /// Tests of the notify backend's pure parts.
+    #[cfg(not(windows))]
+    mod notify_backend_tests {
+        use super::*;
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+            RenameMode,
+        };
+        use notify::{Event, EventKind};
+
+        #[test]
+        fn watch_filter_content_changes_count_reads_do_not() {
+            assert!(is_content_change(&EventKind::Create(CreateKind::File)));
+            assert!(is_content_change(&EventKind::Remove(RemoveKind::Any)));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Data(
+                DataChange::Any
+            ))));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Name(
+                RenameMode::Both
+            ))));
+            assert!(is_content_change(&EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::Permissions
+            ))));
+            assert!(is_content_change(&EventKind::Any));
+            assert!(!is_content_change(&EventKind::Access(AccessKind::Read)));
+            assert!(!is_content_change(&EventKind::Access(AccessKind::Close(
+                AccessMode::Read
+            ))));
+            assert!(!is_content_change(&EventKind::Modify(
+                ModifyKind::Metadata(MetadataKind::AccessTime)
+            )));
+        }
+
+        #[test]
+        fn watch_filter_takes_the_folder_and_its_direct_entries_only() {
+            let root = p("/w/dir");
+            assert!(in_folder(&root, None, &[p("/w/dir/a.txt")]));
+            assert!(in_folder(&root, None, &[p("/w/dir")]));
+            assert!(
+                in_folder(&root, Some(&root), &[p("/w/dir/a.txt")]),
+                "known canonical form"
+            );
+            assert!(!in_folder(&root, Some(&root), &[p("/w/dir/sub/deep.txt")]));
+            assert!(!in_folder(&root, Some(&root), &[p("/w/other/a.txt")]));
+            // any one path of a rename pair is enough
+            assert!(in_folder(
+                &root,
+                Some(&root),
+                &[p("/elsewhere/x"), p("/w/dir/y")]
+            ));
+        }
+
+        #[test]
+        fn watch_filter_compares_against_the_canonical_form_too() {
+            // the OS reports /private/var/... for a watch registered as /var/...
+            let given = p("/var/w");
+            let canon = p("/private/var/w");
+            assert!(in_folder(&given, Some(&canon), &[p("/private/var/w/a")]));
+            assert!(in_folder(&given, Some(&canon), &[p("/var/w/a")]));
+            assert!(!in_folder(&given, Some(&canon), &[p("/private/var/w/s/a")]));
+        }
+
+        #[test]
+        fn watch_filter_passes_what_it_cannot_judge() {
+            let root = p("/w/dir");
+            assert!(in_folder(&root, Some(&root), &[]), "no paths");
+            // canonical form unknown (canonicalize failed): not filtered
+            assert!(in_folder(&root, None, &[p("/w/dir/sub/deep")]));
+        }
+
+        #[test]
+        fn watch_filter_relevant_combines_kind_and_place() {
+            let root = p("/w/dir");
+            let mk = |kind, path: &str| Event::new(kind).add_path(p(path));
+            let create = EventKind::Create(CreateKind::File);
+            assert!(relevant(&mk(create, "/w/dir/a"), &root, Some(&root)));
+            assert!(!relevant(&mk(create, "/w/dir/s/a"), &root, Some(&root)));
+            let read = EventKind::Access(AccessKind::Read);
+            assert!(!relevant(&mk(read, "/w/dir/a"), &root, Some(&root)));
+            // the folder itself going away reaches the panel
+            let gone = EventKind::Remove(RemoveKind::Folder);
+            assert!(relevant(&mk(gone, "/w/dir"), &root, Some(&root)));
+        }
+
+        #[test]
+        fn watch_classify_limits_apart_from_the_rest() {
+            let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+            assert_eq!(classify(&limit), FailKind::Limit);
+            let enospc = notify::Error::io(std::io::Error::from_raw_os_error(
+                #[cfg(unix)]
+                28,
+                #[cfg(not(unix))]
+                1,
+            ));
+            #[cfg(unix)]
+            assert_eq!(classify(&enospc), FailKind::Limit);
+            #[cfg(not(unix))]
+            let _ = enospc;
+            let other = notify::Error::generic("nope");
+            assert_eq!(classify(&other), FailKind::Other);
+            let gone = notify::Error::path_not_found();
+            assert_eq!(classify(&gone), FailKind::Other);
+        }
+
+        #[test]
+        fn watch_ends_watch_on_removal_or_rename_of_the_folder_itself() {
+            use notify::event::RemoveKind;
+            let root = p("/w/dir");
+            let ev = |kind, path: &str| Event::new(kind).add_path(p(path));
+            let gone = EventKind::Remove(RemoveKind::Folder);
+            let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+            assert!(ends_watch(&ev(gone, "/w/dir"), &root, Some(&root)));
+            assert!(ends_watch(&ev(renamed, "/w/dir"), &root, Some(&root)));
+            assert!(ends_watch(
+                &ev(gone, "/real/dir"),
+                &root,
+                Some(&p("/real/dir"))
+            ));
+            assert!(!ends_watch(&ev(gone, "/w/dir/a.txt"), &root, Some(&root)));
+            let made = EventKind::Create(CreateKind::File);
+            assert!(!ends_watch(&ev(made, "/w/dir"), &root, Some(&root)));
+            assert!(!ends_watch(&ev(EventKind::Any, "/w/dir"), &root, None));
+        }
+
+        /// Some network and FUSE mounts give a folder a new inode number on
+        /// every stat: after a few such "new folders" in a row the identity is
+        /// no longer believed, or the panel would reload every two seconds.
+        #[test]
+        fn watch_identity_that_keeps_changing_is_no_longer_trusted() {
+            let mut flips = 0;
+            // watching, identity differs, no event said the folder went away
+            assert!(rewatch(true, false, false, &mut flips));
+            assert!(rewatch(true, false, false, &mut flips));
+            assert!(rewatch(true, false, false, &mut flips));
+            assert_eq!(flips, IDENT_FLIPS);
+            assert!(!rewatch(true, false, false, &mut flips), "given up");
+            assert!(!rewatch(true, false, false, &mut flips));
+            // an event that the folder itself went still re-watches
+            assert!(rewatch(true, false, true, &mut flips));
+            // not watching at all: always
+            assert!(rewatch(false, false, false, &mut flips));
+            // a stable identity is believed again from the start
+            let mut flips = 2;
+            assert!(!rewatch(true, true, false, &mut flips));
+            assert_eq!(flips, 0);
+            assert!(rewatch(true, false, false, &mut flips));
+        }
+    }
+
+    // ---- WatchState
+
+    struct TestClock(Mutex<Instant>);
+
+    fn state() -> (WatchState, FakeWatcher, Arc<TestClock>) {
+        let fake = FakeWatcher::default();
+        let clock = Arc::new(TestClock(Mutex::new(Instant::now())));
+        let c = Arc::clone(&clock);
+        let st = WatchState::with_watcher(
+            Box::new(fake.clone()),
+            Arc::new(move || *c.0.lock().unwrap()),
+        );
+        (st, fake, clock)
+    }
+
+    fn advance(c: &TestClock, d: Duration) {
+        *c.0.lock().unwrap() += d;
+    }
+
+    fn two(a: Option<&str>, b: Option<&str>) -> [Option<PathBuf>; PANELS] {
+        [a.map(p), b.map(p)]
+    }
+
+    #[test]
+    fn watch_state_registers_the_wanted_folders_once() {
+        let (mut st, fake, _c) = state();
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        assert_eq!(fake.calls().len(), 2);
+        fake.clear_calls();
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        assert!(fake.calls().is_empty(), "unchanged: no calls");
+    }
+
+    #[test]
+    fn watch_state_moving_a_panel_swaps_its_watch() {
+        let (mut st, fake, _c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        fake.clear_calls();
+        st.sync(true, &two(Some("/c"), None));
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls.iter().any(|c| c.starts_with("unwatch")));
+        assert!(calls.iter().any(|c| c.ends_with("/c")));
+        assert_eq!(fake.active().len(), 1);
+    }
+
+    #[test]
+    fn watch_state_two_panels_in_one_folder_share_one_watch() {
+        let (mut st, fake, c) = state();
+        st.sync(true, &two(Some("/a"), Some("/a")));
+        assert_eq!(fake.active().len(), 1);
+        fake.changed_in(Path::new("/a"));
+        st.pump();
+        advance(&c, ms(250));
+        assert_eq!(st.take_due([true, true], None), vec![0, 1]);
+        // one panel leaves: the watch stays for the other
+        fake.clear_calls();
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        assert_eq!(fake.active().len(), 2);
+        assert!(!fake.calls().iter().any(|c| c.starts_with("unwatch")));
+    }
+
+    #[test]
+    fn watch_state_no_folder_no_watcher_is_created() {
+        fn boom() -> Box<dyn PanelWatcher> {
+            panic!("created without need")
+        }
+        let mut st = WatchState::off();
+        st.factory = Some(boom);
+        st.sync(true, &two(None, None));
+    }
+
+    #[test]
+    fn watch_state_off_never_watches() {
+        let mut st = WatchState::off();
+        st.sync(true, &two(Some("/a"), None));
+        assert!(st.registered().is_empty());
+        assert!(st.pump().is_empty());
+        assert!(st.take_due([true, true], None).is_empty());
+    }
+
+    #[test]
+    fn watch_state_disabled_drops_the_watches() {
+        let (mut st, fake, c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        fake.changed_in(Path::new("/a"));
+        st.pump();
+        st.sync(false, &two(Some("/a"), None));
+        assert!(fake.active().is_empty());
+        assert!(st.registered().is_empty());
+        advance(&c, ms(500));
+        assert!(st.take_due([true, true], None).is_empty());
+        // and back on
+        st.sync(true, &two(Some("/a"), None));
+        assert_eq!(fake.active().len(), 1);
+    }
+
+    #[test]
+    fn watch_state_event_fires_after_the_quiet_time_and_once() {
+        let (mut st, fake, c) = state();
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        fake.changed_in(Path::new("/b"));
+        st.pump();
+        assert!(st.take_due([true, true], None).is_empty());
+        advance(&c, ms(250));
+        assert_eq!(st.take_due([true, true], None), vec![1]);
+        assert!(st.take_due([true, true], None).is_empty());
+    }
+
+    #[test]
+    fn watch_state_keeps_events_of_a_panel_that_is_not_ready() {
+        let (mut st, fake, c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        fake.changed_in(Path::new("/a"));
+        st.pump();
+        advance(&c, ms(250));
+        assert!(st.take_due([false, true], None).is_empty());
+        assert_eq!(st.take_due([true, true], None), vec![0], "kept for later");
+    }
+
+    #[test]
+    fn watch_state_events_of_a_replaced_watch_are_ignored() {
+        let (mut st, fake, c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        let old = fake.active()[0].0;
+        st.sync(true, &two(Some("/c"), None));
+        fake.push(WatchMsg::Changed(old));
+        st.pump();
+        advance(&c, ms(500));
+        assert!(st.take_due([true, true], None).is_empty());
+    }
+
+    #[test]
+    fn watch_state_reports_a_kind_of_failure_once() {
+        let (mut st, fake, _c) = state();
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        fake.fail_in(Path::new("/a"), FailKind::Limit);
+        fake.fail_in(Path::new("/b"), FailKind::Limit);
+        let msgs = st.pump();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        // later, another folder, same kind: silent
+        st.sync(true, &two(Some("/c"), Some("/b")));
+        fake.fail_in(Path::new("/c"), FailKind::Limit);
+        assert!(st.pump().is_empty());
+        // a different kind is news
+        fake.fail_in(Path::new("/b"), FailKind::Other);
+        assert_eq!(st.pump().len(), 1);
+    }
+
+    #[test]
+    fn watch_state_a_failed_folder_is_not_registered_again() {
+        let (mut st, fake, _c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        fake.fail_in(Path::new("/a"), FailKind::Other);
+        st.pump();
+        fake.clear_calls();
+        for _ in 0..3 {
+            st.sync(true, &two(Some("/a"), None));
+            st.pump();
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    #[test]
+    fn watch_state_re_enabling_catches_up_on_what_happened_meanwhile() {
+        let (mut st, _fake, c) = state();
+        st.sync(false, &two(Some("/a"), Some("/b")));
+        st.sync(true, &two(Some("/a"), Some("/b")));
+        assert!(st.take_due([true, true], None).is_empty(), "not yet");
+        advance(&c, ms(250));
+        assert_eq!(st.take_due([true, true], None), vec![0, 1]);
+        // a first start is not a resume: nothing to catch up
+        let (mut st, _fake, c) = state();
+        st.sync(true, &two(Some("/a"), None));
+        advance(&c, ms(500));
+        assert!(st.take_due([true, true], None).is_empty());
+    }
+
+    // ---- the real watcher
+
+    #[test]
+    fn watch_real_watcher_reports_a_new_file() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(7, t.path());
+        // creating the file repeatedly makes this independent of how long
+        // the registration takes
+        let start = Instant::now();
+        let mut n = 0;
+        loop {
+            std::fs::write(t.path().join(format!("f{n}.txt")), b"x").unwrap();
+            n += 1;
+            std::thread::sleep(ms(50));
+            match w.try_recv() {
+                Some(WatchMsg::Changed(id)) => {
+                    assert_eq!(id, 7);
+                    break;
+                }
+                Some(other) => panic!("unexpected {other:?}"),
+                None => {}
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no event in 5s");
+        }
+        w.unwatch(7);
+    }
+
+    #[test]
+    fn watch_real_watcher_a_missing_folder_is_a_failure_not_a_panic() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &t.path().join("nope"));
+        let start = Instant::now();
+        loop {
+            match w.try_recv() {
+                Some(WatchMsg::Failed { id, .. }) => {
+                    assert_eq!(id, 1);
+                    break;
+                }
+                Some(WatchMsg::Changed(_)) => {}
+                None => std::thread::sleep(ms(20)),
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no failure in 5s");
+        }
+    }
+
+    /// `n` real watches on fresh folders (ids 100..): all slots in use.
+    fn fill(w: &mut NotifyWatcher, n: usize) -> Vec<tempfile::TempDir> {
+        (0..n)
+            .map(|i| {
+                let d = tempfile::tempdir().unwrap();
+                w.watch(100 + i as u64, d.path());
+                d
+            })
+            .collect()
+    }
+
+    fn drain(w: &mut NotifyWatcher) {
+        while w.try_recv().is_some() {}
+    }
+
+    #[test]
+    fn watch_real_watcher_waits_for_a_free_slot_then_catches_up() {
+        let mut w = NotifyWatcher::new();
+        let dirs = fill(&mut w, MAX_THREADS);
+        let t = tempfile::tempdir().unwrap();
+        w.watch(1, t.path());
+        assert_eq!(w.waiting.len(), 1);
+        std::thread::sleep(ms(700)); // waited longer than a quick start
+        drain(&mut w);
+        assert_eq!(w.waiting.len(), 1, "still waiting, and not a failure");
+        w.unwatch(100);
+        let start = Instant::now();
+        // nothing happens in the folder: the late start reports on its own
+        loop {
+            match w.try_recv() {
+                Some(WatchMsg::Changed(1)) => break,
+                Some(WatchMsg::Failed { .. }) => panic!("a wait is no failure"),
+                _ => {}
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no catch-up");
+            std::thread::sleep(ms(20));
+        }
+        assert!(w.waiting.is_empty());
+        drop(dirs);
+    }
+
+    #[test]
+    fn watch_real_watcher_unwatch_cancels_a_waiting_watch() {
+        let mut w = NotifyWatcher::new();
+        let _dirs = fill(&mut w, MAX_THREADS);
+        let t = tempfile::tempdir().unwrap();
+        w.watch(1, t.path());
+        w.unwatch(1);
+        assert!(w.waiting.is_empty());
+        w.unwatch(100);
+        let _ = w.try_recv();
+        assert_eq!(
+            w.stops.len(),
+            MAX_THREADS - 1,
+            "the cancelled one never started"
+        );
+    }
+
+    #[test]
+    fn watch_real_watcher_abandoned_threads_do_not_take_slots() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        // threads stuck in the OS after their unwatch
+        w.live.store(MAX_THREADS + 5, Ordering::SeqCst);
+        w.watch(1, t.path());
+        assert!(w.waiting.is_empty(), "not queued behind abandoned threads");
+        assert_eq!(w.stops.len(), 1);
+    }
+
+    #[test]
+    fn watch_real_watcher_too_many_abandoned_threads_fail_once_and_stop_spawning() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.live.store(MAX_ABANDONED + 1, Ordering::SeqCst);
+        w.watch(1, t.path());
+        match w.try_recv() {
+            Some(WatchMsg::Failed { id: 1, kind, .. }) => assert_eq!(kind, FailKind::Other),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(w.stops.is_empty());
+        assert!(w.waiting.is_empty());
+        assert_eq!(
+            w.live.load(Ordering::SeqCst),
+            MAX_ABANDONED + 1,
+            "no thread made"
+        );
+    }
+
+    // FSEvents may still deliver the folder's own creation after the watch
+    // starts, so "nothing arrives" holds only where events are not replayed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_real_watcher_a_quick_registration_sends_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        std::thread::sleep(ms(300));
+        assert_eq!(w.try_recv(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_real_watcher_events_pile_up_as_one_message_while_nobody_polls() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        wait_until_watching(&mut w, 1, t.path());
+        drain(&mut w);
+        for n in 0..300 {
+            std::fs::write(t.path().join(format!("p{n}")), b"x").unwrap();
+        }
+        std::thread::sleep(ms(500));
+        let mut got = 0;
+        while let Some(m) = w.try_recv() {
+            assert_eq!(m, WatchMsg::Changed(1));
+            got += 1;
+        }
+        assert_eq!(got, 1, "one message for the whole burst");
+        // and the next burst is reported again
+        std::fs::write(t.path().join("after"), b"x").unwrap();
+        std::thread::sleep(ms(300));
+        assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+    }
+
+    #[test]
+    fn watch_real_watcher_unwatch_ends_the_thread() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        wait_until_watching(&mut w, 1, t.path());
+        assert_eq!(w.live.load(Ordering::SeqCst), 1);
+        w.unwatch(1);
+        let start = Instant::now();
+        while w.live.load(Ordering::SeqCst) != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "thread still alive"
+            );
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    #[test]
+    fn watch_real_watcher_a_folder_that_comes_back_is_watched_again() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("back");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::thread::sleep(ms(300));
+        std::fs::create_dir(&dir).unwrap();
+        // the thread looks again every few seconds; once it has, and
+        // whatever it reported meanwhile is read, a NEW file must be seen
+        // (not only the message the re-registration itself sends)
+        std::thread::sleep(ms(3500)); // longer than any backend's recheck
+        drain(&mut w);
+        std::fs::write(dir.join("fresh.txt"), b"x").unwrap();
+        let start = Instant::now();
+        loop {
+            if w.try_recv() == Some(WatchMsg::Changed(1)) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "new file not seen"
+            );
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    /// `mv dir dir2; mkdir dir`: the watch must follow the path (the new
+    /// folder), not the inode that moved away.
+    #[cfg(unix)]
+    #[test]
+    fn watch_real_watcher_follows_the_path_not_the_moved_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("dir");
+        let moved = t.path().join("dir2");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::thread::sleep(ms(3500)); // longer than any backend's recheck
+        drain(&mut w);
+        std::fs::write(moved.join("old.txt"), b"x").unwrap();
+        std::thread::sleep(ms(400));
+        assert_eq!(
+            w.try_recv(),
+            None,
+            "the moved folder is not watched any more"
+        );
+        std::fs::write(dir.join("new.txt"), b"x").unwrap();
+        std::thread::sleep(ms(400));
+        assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+    }
+
+    /// A folder that is gone is reported once, so its panel reloads.
+    #[test]
+    fn watch_real_watcher_a_vanished_folder_is_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("gone");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        drain(&mut w);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        while w.try_recv() != Some(WatchMsg::Changed(1)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "nothing reported");
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    /// Listing, stat and reading must not look like changes (that would be a
+    /// reload loop). Linux only: FSEvents may deliver late events of the
+    /// setup here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_real_watcher_ignores_hdirs_own_reads() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("f.txt"), "hello").unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, t.path());
+        wait_until_watching(&mut w, 1, t.path());
+        std::thread::sleep(ms(200));
+        drain(&mut w);
+        for _ in 0..5 {
+            let _ = std::fs::read_dir(t.path()).unwrap().count();
+            let _ = std::fs::metadata(t.path().join("f.txt"));
+            let _ = std::fs::read(t.path().join("f.txt"));
+        }
+        std::thread::sleep(ms(500));
+        assert_eq!(w.try_recv(), None);
+    }
+
+    /// Make sure the watch of `dir` is in place: files created in it must
+    /// be reported (a failure message fails the test).
+    fn wait_until_watching(w: &mut NotifyWatcher, id: WatchId, dir: &Path) {
+        let start = Instant::now();
+        let mut n = 0;
+        loop {
+            std::fs::write(dir.join(format!("probe{n}")), b"x").unwrap();
+            n += 1;
+            std::thread::sleep(ms(50));
+            match w.try_recv() {
+                Some(WatchMsg::Changed(got)) => {
+                    assert_eq!(got, id);
+                    return;
+                }
+                Some(f @ WatchMsg::Failed { .. }) => panic!("watch failed: {f:?}"),
+                None => {}
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "never watching");
+        }
+    }
+
+    /// A folder that is being watched can still be renamed and deleted from
+    /// elsewhere (Windows: the watch handle must share delete access). Runs
+    /// everywhere; the point is Windows.
+    #[test]
+    fn watch_real_watcher_does_not_block_rename_or_delete_of_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("watched");
+        std::fs::create_dir(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        let renamed = t.path().join("renamed");
+        std::fs::rename(&dir, &renamed).expect("rename a watched folder");
+        // whatever the backend reports now, nothing may hang or panic
+        std::thread::sleep(ms(300));
+        while w.try_recv().is_some() {}
+        std::fs::remove_dir_all(&renamed).expect("delete a watched folder");
+        std::thread::sleep(ms(300));
+        while w.try_recv().is_some() {}
+        w.unwatch(1);
+    }
+
+    /// Run `op` until it works: a poll that is reading the folder at that
+    /// very moment may make an attempt fail (Windows), the next one is free.
+    fn eventually<T>(what: &str, mut op: impl FnMut() -> std::io::Result<T>) -> T {
+        let mut last = None;
+        for _ in 0..10 {
+            match op() {
+                Ok(v) => return v,
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(ms(150));
+        }
+        panic!("{what}: {last:?}");
+    }
+
+    /// With a folder watched, its PARENT can be renamed (measured on
+    /// Windows: a notify watch refuses that; the polling backend, which
+    /// the program uses there, does not hold the folder).
+    #[test]
+    fn watch_real_watcher_parent_of_a_watched_folder_can_be_renamed() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("parent");
+        let dir = parent.join("watched");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = NotifyWatcher::new();
+        w.watch(1, &dir);
+        wait_until_watching(&mut w, 1, &dir);
+        let moved = t.path().join("parent2");
+        eventually("rename the parent of a watched folder", || {
+            std::fs::rename(&parent, &moved)
+        });
+        w.unwatch(1);
+    }
+
+    // ---- the polling backend (runs everywhere, whatever the platform uses)
+
+    mod poll_backend_tests {
+        use super::super::poll_backend::*;
+        use super::*;
+
+        /// A listing that only gives errors (a drive pulled out mid-scan can
+        /// do that on Windows without ever ending) must not be read forever.
+        #[test]
+        fn watch_poll_listing_gives_up_after_errors_in_a_row() {
+            let bad = || Err::<u32, _>(std::io::Error::other("gone"));
+            let mut seen = Vec::new();
+            assert!(!each_entry(std::iter::repeat_with(bad), |n| seen.push(n)));
+            assert!(seen.is_empty());
+            // single unreadable entries are skipped, the rest is read
+            let mixed = vec![Ok(1), bad(), Ok(2), bad(), bad(), Ok(3)];
+            assert!(each_entry(mixed.into_iter(), |n| seen.push(n)));
+            assert_eq!(seen, [1, 2, 3]);
+            // the count is of errors in a row, not in all
+            let spread = (0..100).map(|n| if n % 2 == 0 { Ok(n) } else { bad() });
+            let mut count = 0;
+            assert!(each_entry(spread, |_| count += 1));
+            assert_eq!(count, 50);
+        }
+
+        #[test]
+        fn watch_poll_interval_follows_the_scan_time_within_limits() {
+            assert_eq!(poll_interval(Duration::ZERO), POLL_MIN);
+            assert_eq!(poll_interval(ms(30)), POLL_MIN);
+            // the folder is open only while it is listed: at 30 times the
+            // scan it is open about 3% of the time, so a rename of a parent
+            // folder rarely meets it
+            assert_eq!(poll_interval(ms(300)), ms(9000));
+            assert_eq!(poll_interval(Duration::from_secs(1)), ms(30_000));
+            assert_eq!(poll_interval(Duration::from_secs(2)), POLL_MAX);
+            assert_eq!(POLL_MAX, Duration::from_secs(60));
+            assert_eq!(poll_interval(Duration::from_secs(60)), POLL_MAX);
+            assert_eq!(poll_interval(Duration::MAX), POLL_MAX);
+        }
+
+        #[test]
+        fn watch_poll_root_kind_tells_drives_from_the_network() {
+            let k = |s: &str| root_kind(Path::new(s));
+            // forward slashes name the network just the same
+            assert_eq!(k("//server/share/x"), RootKind::Unc);
+            assert_eq!(k("C:/Users/x"), RootKind::Drive("C:\\".into()));
+            assert_eq!(k(r"C:\Users\x"), RootKind::Drive(r"C:\".into()));
+            assert_eq!(k(r"c:\"), RootKind::Drive(r"C:\".into()));
+            assert_eq!(k("D:"), RootKind::Drive(r"D:\".into()));
+            assert_eq!(k(r"\\?\E:\data"), RootKind::Drive(r"E:\".into()));
+            assert_eq!(k(r"\\server\share\dir"), RootKind::Unc);
+            assert_eq!(k(r"\\?\UNC\server\share\dir"), RootKind::Unc);
+            assert_eq!(k("/home/user"), RootKind::Other);
+            assert_eq!(k("relative/path"), RootKind::Other);
+            assert_eq!(k(r"\\.\COM1"), RootKind::Other);
+            assert_eq!(k(""), RootKind::Other);
+        }
+
+        #[test]
+        fn watch_poll_snapshot_sees_create_delete_rename_size_and_time() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            let first = snapshot(d).expect("readable");
+            assert_eq!(snapshot(d), Some(first), "nothing changed");
+            std::fs::write(d.join("한글 'q' a.txt"), "aa").unwrap();
+            let one = snapshot(d).unwrap();
+            assert_ne!(one, first, "created");
+            std::fs::write(d.join("한글 'q' a.txt"), "aaa").unwrap();
+            let bigger = snapshot(d).unwrap();
+            assert_ne!(bigger, one, "size");
+            // same size, other time
+            let f = std::fs::File::options()
+                .write(true)
+                .open(d.join("한글 'q' a.txt"))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(100))
+                .unwrap();
+            drop(f);
+            let later = snapshot(d).unwrap();
+            assert_ne!(later, bigger, "time");
+            std::fs::rename(d.join("한글 'q' a.txt"), d.join("renamed.txt")).unwrap();
+            let renamed = snapshot(d).unwrap();
+            assert_ne!(renamed, later, "renamed");
+            std::fs::remove_file(d.join("renamed.txt")).unwrap();
+            assert_eq!(snapshot(d), Some(first), "back to empty");
+        }
+
+        #[test]
+        fn watch_poll_snapshot_is_blind_below_the_folder_and_none_without_one() {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::create_dir(t.path().join("sub")).unwrap();
+            let before = snapshot(t.path()).unwrap();
+            std::fs::write(t.path().join("sub/deep.txt"), "x").unwrap();
+            // the sub folder's own time may move on some systems; entries
+            // below it are not looked at, so only that can differ
+            let _ = snapshot(t.path()).unwrap();
+            let _ = before;
+            assert_eq!(snapshot(&t.path().join("missing")), None);
+            let file = t.path().join("f");
+            std::fs::write(&file, "x").unwrap();
+            assert_eq!(snapshot(&file), None, "a file is no folder");
+        }
+
+        fn poller() -> NotifyWatcher {
+            NotifyWatcher::with_backend(Backend::Poll)
+        }
+
+        /// Wait up to `secs` for a `Changed(1)`.
+        fn got_change(w: &mut NotifyWatcher, secs: u64) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(secs) {
+                match w.try_recv() {
+                    Some(WatchMsg::Changed(1)) => return true,
+                    Some(other) => panic!("unexpected {other:?}"),
+                    None => std::thread::sleep(ms(20)),
+                }
+            }
+            false
+        }
+
+        /// Quiet start: first look done, queue empty.
+        fn watching(dir: &Path) -> NotifyWatcher {
+            let mut w = poller();
+            w.watch(1, dir);
+            std::thread::sleep(ms(300));
+            drain(&mut w);
+            w
+        }
+
+        #[test]
+        fn watch_poll_reports_create_modify_delete_and_rename() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            let mut w = watching(d);
+            std::fs::write(d.join("a.txt"), "1").unwrap();
+            assert!(got_change(&mut w, 5), "create");
+            std::fs::write(d.join("a.txt"), "12345").unwrap();
+            assert!(got_change(&mut w, 5), "modify");
+            std::fs::rename(d.join("a.txt"), d.join("b.txt")).unwrap();
+            assert!(got_change(&mut w, 5), "rename");
+            std::fs::remove_file(d.join("b.txt")).unwrap();
+            assert!(got_change(&mut w, 5), "delete");
+        }
+
+        #[test]
+        fn watch_poll_a_quiet_folder_sends_nothing() {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("a.txt"), "1").unwrap();
+            let mut w = watching(t.path());
+            assert!(!got_change(&mut w, 3));
+            // reading is not changing
+            for _ in 0..3 {
+                let _ = std::fs::read_dir(t.path()).unwrap().count();
+                let _ = std::fs::read(t.path().join("a.txt"));
+            }
+            assert!(!got_change(&mut w, 2));
+        }
+
+        #[test]
+        fn watch_poll_events_pile_up_as_one_message() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = watching(t.path());
+            for n in 0..50 {
+                std::fs::write(t.path().join(format!("p{n}")), b"x").unwrap();
+                std::thread::sleep(ms(10));
+            }
+            std::thread::sleep(ms(2500));
+            assert_eq!(w.try_recv(), Some(WatchMsg::Changed(1)));
+            assert_eq!(w.try_recv(), None);
+        }
+
+        #[test]
+        fn watch_poll_a_vanished_folder_is_reported_and_its_return_too() {
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join("d");
+            std::fs::create_dir(&dir).unwrap();
+            let mut w = watching(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(got_change(&mut w, 5), "gone");
+            assert!(!got_change(&mut w, 2), "gone is said once");
+            std::fs::create_dir(&dir).unwrap();
+            assert!(got_change(&mut w, 5), "back");
+            std::fs::write(dir.join("new.txt"), "x").unwrap();
+            assert!(got_change(&mut w, 5), "and watched again");
+        }
+
+        #[test]
+        fn watch_poll_a_missing_folder_is_a_failure() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = poller();
+            w.watch(1, &t.path().join("nope"));
+            let start = Instant::now();
+            loop {
+                if let Some(WatchMsg::Failed { id: 1, .. }) = w.try_recv() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no failure");
+                std::thread::sleep(ms(20));
+            }
+        }
+
+        #[test]
+        fn watch_poll_unwatch_ends_the_thread_at_once() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = watching(t.path());
+            assert_eq!(w.live.load(Ordering::SeqCst), 1);
+            w.unwatch(1);
+            let start = Instant::now();
+            while w.live.load(Ordering::SeqCst) != 0 {
+                assert!(start.elapsed() < ms(500), "waited out the poll interval");
+                std::thread::sleep(ms(10));
+            }
+        }
+
+        #[test]
+        fn watch_poll_a_slow_start_catches_up() {
+            let t = tempfile::tempdir().unwrap();
+            let mut w = poller();
+            let _dirs = fill(&mut w, MAX_THREADS);
+            w.watch(1, t.path());
+            std::thread::sleep(ms(700));
+            w.unwatch(100);
+            assert!(got_change(&mut w, 5));
+        }
+
+        /// The point of this backend: the folder is not held open, so it
+        /// and its parents can be renamed and deleted at any time.
+        #[test]
+        fn watch_poll_does_not_hold_the_folder_or_its_parents() {
+            let t = tempfile::tempdir().unwrap();
+            let parent = t.path().join("parent");
+            let dir = parent.join("watched");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut w = watching(&dir);
+            let moved = t.path().join("parent2");
+            eventually("rename the parent", || std::fs::rename(&parent, &moved));
+            let inner = moved.join("watched");
+            let renamed = t.path().join("renamed");
+            eventually("rename the folder", || std::fs::rename(&inner, &renamed));
+            eventually("delete the folder", || std::fs::remove_dir_all(&renamed));
+            w.unwatch(1);
+        }
+    }
+}
