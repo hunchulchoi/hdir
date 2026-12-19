@@ -80,6 +80,9 @@ pub struct Config {
     pub icons: Option<String>,
     /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
     pub clipboard: Option<String>,
+    /// Reload a panel when its folder changes on disk (default true); see
+    /// [`crate::watch`].
+    pub auto_refresh: Option<bool>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -722,6 +725,21 @@ cmd = "x {}"
         assert_eq!(
             s.keymap.lookup(keymap::Context::Panel, &ev),
             Some(keymap::Action::Copy)
+        );
+    }
+
+    #[test]
+    fn auto_refresh_setting_defaults_to_unset_and_reads_a_bool() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).config.auto_refresh, None);
+        write_cfg(tmp.path(), "auto_refresh = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.config.auto_refresh, Some(false));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        write_cfg(tmp.path(), "auto_refresh = true\n");
+        assert_eq!(
+            load_settings(Some(tmp.path())).config.auto_refresh,
+            Some(true)
         );
     }
 

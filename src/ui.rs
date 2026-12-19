@@ -280,7 +280,7 @@ fn title_for(panel: &Panel, width: usize) -> String {
             s.push_str(crate::i18n::t(" (조건 확인)", " (check condition)"));
         }
     }
-    if panel.loading.is_some() {
+    if panel.loading_visible() {
         s.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
     }
     tail_width(&s, width)
@@ -589,7 +589,7 @@ fn trash_status(tv: &TrashView) -> String {
 }
 
 fn default_status(panel: &Panel) -> String {
-    if panel.loading.is_some() {
+    if panel.loading_visible() {
         return crate::i18n::t("읽는 중…", "Loading…").to_string();
     }
     let dirs = panel.entries.iter().filter(|e| is_dirlike(e)).count();
@@ -998,7 +998,7 @@ pub fn kind_text(e: &Entry, theme: &Theme) -> &'static str {
 /// Status row: `16 File  5 Dir  19.0M` and, for a local panel, the free
 /// space (`188.7G(19%) free`); with a selection, its count and size instead.
 pub fn classic_status(panel: &Panel) -> String {
-    if panel.loading.is_some() {
+    if panel.loading_visible() {
         return crate::i18n::t("읽는 중…", "Loading…").to_string();
     }
     let real = || panel.entries.iter().filter(|e| e.kind != EntryKind::Parent);
@@ -2387,6 +2387,7 @@ mod tests {
             focus: None,
             kind: crate::panel::LoadKind::Enter,
             location: None,
+            quiet: false,
         });
         let pb = fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]);
         let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);

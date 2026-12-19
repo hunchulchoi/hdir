@@ -58,6 +58,7 @@ pub mod undo;
 pub mod untar;
 pub mod vfs;
 pub mod viewer;
+pub mod watch;
 
 pub const APP_NAME: &str = "hdir";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
