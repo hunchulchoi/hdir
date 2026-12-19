@@ -18,6 +18,18 @@ const POLL: Duration = Duration::from_millis(50);
 pub enum JobKind {
     Copy,
     Move,
+    /// Delete for good, skipping the trash ([`JobHandle::spawn_delete`]).
+    Delete,
+}
+
+/// What a delete job deletes: the exact items the user confirmed.
+#[derive(Debug, Clone)]
+pub struct DeleteSpec {
+    pub targets: Vec<crate::permdel::Target>,
+    /// The home folder, which (and what holds it) is never deleted.
+    pub home: Option<PathBuf>,
+    /// The system's folders ([`crate::permdel::system_folders`]), never deleted.
+    pub system: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +281,7 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
         ));
     }
     let totals = match spec.kind {
+        JobKind::Delete => return OpReport::failed("not a transfer"),
         // Moves are renames: progress by top-level item, no deep walk.
         JobKind::Move => fs_ops::Totals {
             files: spec.sources.len() as u64,
@@ -293,6 +306,7 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
     let report = match spec.kind {
         JobKind::Copy => fs_ops::copy_items(&spec.sources, &spec.dest_dir, w),
         JobKind::Move => fs_ops::move_items(&spec.sources, &spec.dest_dir, w),
+        JobKind::Delete => return OpReport::failed("not a transfer"),
     };
     match report.outcome {
         OpOutcome::Done => {
@@ -304,6 +318,65 @@ fn run(spec: &JobSpec, w: &mut Worker) -> OpReport {
         OpOutcome::Cancelled | OpOutcome::Failed(_) => w.send_progress(),
     }
     report
+}
+
+/// The delete job's report: `copied` deleted items, `done_sources` their
+/// paths, `skipped` items never started because of a cancel, and one
+/// `warnings` entry (`name: reason`) per item that was not deleted. The
+/// outcome is `Cancelled` or `Done`, which is also the case when some failed.
+fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> OpReport {
+    let _ = w.events.send(JobEvent::Started {
+        totals: fs_ops::Totals {
+            files: spec.targets.len() as u64,
+            bytes: 0,
+        },
+    });
+    let cancel = Arc::clone(&w.cancel);
+    let stop = move || cancel.load(Ordering::Relaxed);
+    let done = crate::permdel::delete_all(
+        &spec.targets,
+        spec.home.as_deref(),
+        &spec.system,
+        &stop,
+        &mut |i, path| {
+            if let Some(hook) = before {
+                hook(path);
+            }
+            w.files_done = i as u64;
+            w.current = path.to_path_buf();
+            w.send_progress_throttled();
+        },
+    );
+    w.files_done = (done.deleted.len() + done.failed.len()) as u64;
+    w.send_progress();
+    let mut report = OpReport::failed("");
+    report.outcome = if done.cancelled {
+        OpOutcome::Cancelled
+    } else {
+        OpOutcome::Done
+    };
+    report.copied = done.deleted.len();
+    report.skipped = done.untouched;
+    report.partial = done.partial;
+    // the items share one folder, so the name says which; the reason follows
+    report.warnings = done
+        .failed
+        .iter()
+        .map(|(path, why)| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            format!("{name}: {why}")
+        })
+        .collect();
+    report.done_sources = done.deleted;
+    report
+}
+
+/// `(deleted, failed, never started)` of a delete job's report.
+pub fn delete_counts(report: &OpReport) -> (usize, usize, usize) {
+    (report.copied, report.warnings.len(), report.skipped)
 }
 
 fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>) -> OpReport {
@@ -628,6 +701,19 @@ impl JobHandle {
         })
     }
 
+    /// Delete `spec.targets` for good ([`crate::permdel::delete_all`]) on a
+    /// worker. Progress is per top-level item; Esc ([`cancel`](Self::cancel))
+    /// stops before the next one. See [`run_delete`] for the report.
+    pub fn spawn_delete(spec: DeleteSpec) -> JobHandle {
+        Self::spawn_delete_with(spec, None)
+    }
+
+    /// [`spawn_delete`](Self::spawn_delete) with a hook called on the worker
+    /// with each item just before it is handled (for deterministic tests).
+    pub fn spawn_delete_with(spec: DeleteSpec, before: Option<ChunkHook>) -> JobHandle {
+        Self::spawn_worker(true, None, move |w| run_delete(&spec, w, before.as_ref()))
+    }
+
     /// Copy out of an archive ([`crate::archive_io::extract`]).
     pub fn spawn_extract(spec: ExtractSpec) -> JobHandle {
         Self::spawn_worker(false, None, move |w| run_extract(&spec, w))
@@ -744,6 +830,7 @@ impl ProgressView {
         let verb = match self.kind {
             JobKind::Copy => crate::i18n::t("복사 중", "Copying"),
             JobKind::Move => crate::i18n::t("이동 중", "Moving"),
+            JobKind::Delete => crate::i18n::t("영구 삭제 중", "Deleting permanently"),
         };
         let mut s = format!(
             "{verb} {}/{} · {}%",
@@ -1584,6 +1671,144 @@ mod tests {
             assert_eq!(outcome(&ev), OpOutcome::Failed("대상 폴더 없음".into()));
         }
         assert!(!d.join("nope").exists());
+    }
+
+    // ---- HDIR-166: delete for good ----
+
+    fn delete_spec(targets: Vec<crate::permdel::Target>, home: &Path) -> DeleteSpec {
+        DeleteSpec {
+            targets,
+            home: Some(home.to_path_buf()),
+            system: Vec::new(),
+        }
+    }
+
+    fn file_target(p: &Path) -> crate::permdel::Target {
+        crate::permdel::Target {
+            path: p.to_path_buf(),
+            kind: crate::permdel::Kind::File,
+            record: crate::permdel::record_of(p, &crate::permdel::Probe::real()).ok(),
+            listing_stale: false,
+        }
+    }
+
+    #[test]
+    fn delete_job_deletes_and_reports_end_to_end() {
+        let (t, s, _d) = dirs();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let sub = s.join("sub");
+        fs::create_dir_all(sub.join("deep")).unwrap();
+        fs::write(sub.join("deep").join("x"), "x").unwrap();
+        fs::write(s.join("a.txt"), "A").unwrap();
+        let targets = vec![
+            file_target(&s.join("a.txt")),
+            crate::permdel::Target {
+                path: sub.clone(),
+                kind: crate::permdel::Kind::Dir,
+                record: crate::permdel::record_of(&sub, &crate::permdel::Probe::real()).ok(),
+                listing_stale: false,
+            },
+        ];
+        let h = JobHandle::spawn_delete(delete_spec(targets, &home));
+        let ev = wait_events(&h, finished);
+        assert!(matches!(
+            ev.iter().find(|e| matches!(e, JobEvent::Started { .. })),
+            Some(JobEvent::Started { totals }) if totals.files == 2
+        ));
+        let r = report(&ev);
+        assert_eq!(r.outcome, JobOutcome::Done);
+        assert_eq!(delete_counts(&r), (2, 0, 0));
+        assert_eq!(r.done_sources, vec![s.join("a.txt"), sub.clone()]);
+        assert!(!s.join("a.txt").exists() && !sub.exists());
+        let last = ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                JobEvent::Progress { files_done, .. } => Some(*files_done),
+                _ => None,
+            })
+            .expect("a final progress event");
+        assert_eq!(last, 2);
+    }
+
+    #[test]
+    fn delete_job_keeps_going_after_a_failure_and_names_it() {
+        let (t, s, _d) = dirs();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        for n in ["a", "c"] {
+            fs::write(s.join(n), "x").unwrap();
+        }
+        let targets = ["a", "gone", "c"].map(|n| file_target(&s.join(n))).to_vec();
+        let h = JobHandle::spawn_delete(delete_spec(targets, &home));
+        let r = report(&wait_events(&h, finished));
+        assert_eq!(r.outcome, JobOutcome::Done);
+        assert_eq!(delete_counts(&r), (2, 1, 0));
+        assert!(r.warnings[0].contains("gone"), "{:?}", r.warnings);
+        assert_eq!(r.done_sources, vec![s.join("a"), s.join("c")]);
+    }
+
+    #[test]
+    fn delete_job_cancel_stops_before_the_next_item() {
+        use std::sync::atomic::AtomicBool;
+        let (t, s, _d) = dirs();
+        let home = t.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let paths: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| s.join(n)).collect();
+        for p in &paths {
+            fs::write(p, "x").unwrap();
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let second = paths[1].clone();
+        let (e2, r2) = (Arc::clone(&entered), Arc::clone(&release));
+        let hook: ChunkHook = Arc::new(move |p| {
+            if p == second {
+                e2.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !r2.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        let targets = paths.iter().map(|p| file_target(p)).collect();
+        let h = JobHandle::spawn_delete_with(delete_spec(targets, &home), Some(hook));
+        let start = Instant::now();
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "worker never reached item 2"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        h.cancel();
+        release.store(true, Ordering::SeqCst);
+        let r = report(&wait_events(&h, finished));
+        assert_eq!(r.outcome, JobOutcome::Cancelled);
+        // the item being handled finished, the next one never started
+        assert_eq!(delete_counts(&r), (2, 0, 1));
+        assert!(!paths[0].exists() && !paths[1].exists() && paths[2].exists());
+    }
+
+    #[test]
+    fn delete_status_line_says_what_it_is_in_both_languages() {
+        let mut v = ProgressView::new(JobKind::Delete);
+        v.apply(&JobEvent::Started {
+            totals: fs_ops::Totals { files: 4, bytes: 0 },
+        });
+        v.apply(&JobEvent::Progress {
+            files_done: 1,
+            bytes_done: 0,
+            current: PathBuf::from("/x/한글 파일.txt"),
+        });
+        assert_eq!(v.status_line(), "영구 삭제 중 1/4 · 25% · 한글 파일.txt");
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            assert_eq!(
+                v.status_line(),
+                "Deleting permanently 1/4 · 25% · 한글 파일.txt"
+            );
+        });
     }
 }
 

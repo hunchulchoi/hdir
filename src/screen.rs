@@ -107,6 +107,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Mkdir => ("새 폴더", "New folder"),
         Action::Rename => ("이름 변경", "Rename"),
         Action::Delete => ("삭제 (휴지통)", "Delete (to trash)"),
+        Action::DeletePermanent => (
+            "영구 삭제 (휴지통 안 거침)",
+            "Delete permanently (skips the trash)",
+        ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
@@ -378,7 +382,14 @@ pub fn tree_search_help_lines() -> Vec<String> {
         "[{}]",
         t("트리 검색줄 (/)", "Tree search line (/)")
     )];
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
+        (
+            "PageUp / PageDown",
+            t(
+                "일치 목록을 한 쪽씩 (트리 오른쪽 목록)",
+                "matches by a page (list beside the tree)",
+            ),
+        ),
         (
             "Tab",
             t(
