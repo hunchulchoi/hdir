@@ -1271,6 +1271,8 @@ pub struct App {
     /// Runs the editor argv; tests may swap in a fake.
     pub editor_runner: EditorRunner,
     pending_edit: Option<EditJob>,
+    /// The rename an undo in flight takes back, `(old, new)` path.
+    undone_rename: Option<(PathBuf, PathBuf)>,
     /// The downloaded copy behind `pending_edit` when the file is remote.
     pending_remote_edit: Option<RemoteEditCtx>,
     /// Uploads of edited remote files in flight.
@@ -1472,6 +1474,43 @@ pub struct FilterInput {
     pub cursor: usize,
 }
 
+/// The identity of the list of found files a panel shows, if it shows one.
+fn list_id(p: &Panel) -> Option<usize> {
+    match &p.location {
+        Location::List(s) => Some(Arc::as_ptr(s) as usize),
+        _ => None,
+    }
+}
+
+/// Select the names of `sel` in `panel` again, except those in `done`: only
+/// in the list or the plain folder they were selected in, nothing else
+/// being selected, and only what the listing still has.
+fn restore_selection(panel: &mut Panel, sel: tasks::SelectionBack, done: &[PathBuf]) {
+    if list_id(panel) != sel.list || !panel.selected.is_empty() {
+        return;
+    }
+    let finished: std::collections::HashSet<&OsStr> =
+        done.iter().filter_map(|p| p.file_name()).collect();
+    let present: std::collections::HashSet<OsString> = panel
+        .entries
+        .iter()
+        .chain(panel.all.iter())
+        .map(|e| e.os_name.clone())
+        .collect();
+    for n in sel.names {
+        // a list's names are paths: done when it or a folder above it is
+        let is_done = if sel.list.is_some() {
+            let full = sel.cwd.join(&n);
+            done.iter().any(|d| full.starts_with(d))
+        } else {
+            finished.contains(n.as_os_str())
+        };
+        if !is_done && present.contains(&n) {
+            panel.selected.insert(n);
+        }
+    }
+}
+
 /// Which panel was active and where each one was (server and folder).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelsAt {
@@ -1562,6 +1601,7 @@ impl App {
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
             editor_runner: editor::system_runner(),
             pending_edit: None,
+            undone_rename: None,
             pending_remote_edit: None,
             uploads: Vec::new(),
             uploader: Arc::new(remote_ops::upload_replace),
@@ -6016,7 +6056,7 @@ impl App {
         let remote = self.pending_remote_edit.take();
         let outcome = suspend(&mut || runner(&argv));
         let cwd = self.panels[job.panel].cwd.clone();
-        if self.panels[1 - job.panel].cwd == cwd {
+        if self.panels[1 - job.panel].cwd == cwd || self.panels[1 - job.panel].is_list() {
             self.reload_after_op(1 - job.panel, None);
         }
         let name = job.name.to_string_lossy().into_owned();
@@ -6701,7 +6741,9 @@ impl App {
             r
         });
         for i in 0..2 {
-            if self.panels[i].cwd == job.cwd {
+            // a list holds files of many folders: the program may have
+            // changed any of them
+            if self.panels[i].cwd == job.cwd || self.panels[i].is_list() {
                 let focus = (i == job.panel).then(|| job.name.clone());
                 self.reload_after_op(i, focus);
             }
@@ -6842,10 +6884,7 @@ impl App {
             let server = p.location.session().map(|s| Arc::as_ptr(s) as usize);
             (server, p.cwd.clone())
         };
-        let list = |p: &Panel| match &p.location {
-            Location::List(s) => Some(Arc::as_ptr(s) as usize),
-            _ => None,
-        };
+        let list = list_id;
         PanelsAt {
             active: self.active,
             at: [one(&self.panels[0]), one(&self.panels[1])],
@@ -6953,12 +6992,19 @@ impl App {
             .collect()
     }
 
+    /// An entry of a list that was made from a search hit and not read yet:
+    /// its kind, size and time are a guess, nothing to check a job against.
+    fn unread(&self, e: &crate::panel::Entry) -> bool {
+        self.active_panel().is_list() && e.extra.no_size
+    }
+
     /// What each of `sources` (paths in the active panel's folder) looked
     /// like in the listing: kind, size and time. A delete that waited
     /// compares it with the disk when it starts. Memory only, no disk access.
     fn expected_stamps(&self, sources: &[PathBuf]) -> Vec<(PathBuf, tasks::Stamp)> {
         self.listed(sources)
             .into_iter()
+            .filter(|(_, e)| !self.unread(e))
             .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
@@ -6982,6 +7028,7 @@ impl App {
     fn expected_kinds(&self, sources: &[PathBuf]) -> Vec<(PathBuf, SrcKind)> {
         self.listed(sources)
             .into_iter()
+            .filter(|(_, e)| !self.unread(e))
             .filter_map(|(p, e)| {
                 let kind = match e.kind {
                     EntryKind::Dir => SrcKind::Dir,
@@ -7162,15 +7209,30 @@ impl App {
     ) -> Option<tasks::SelectionBack> {
         let p = &mut self.panels[panel];
         let list = p.is_list();
-        let names: Vec<OsString> = paths
+        let mut names: Vec<OsString> = paths
             .iter()
             .filter_map(|q| crate::panel::selection_key(list, &at.1, q))
             .filter(|k| p.selected.remove(k))
             .collect();
+        if list {
+            // what lies inside a folder that is sent goes with it: out of the
+            // selection too, and back with the rest if the job fails
+            let inside: Vec<OsString> = p
+                .selected
+                .iter()
+                .filter(|k| paths.iter().any(|q| at.1.join(k).starts_with(q)))
+                .cloned()
+                .collect();
+            for k in inside {
+                p.selected.remove(&k);
+                names.push(k);
+            }
+        }
         (!names.is_empty()).then(|| tasks::SelectionBack {
             panel,
             server: at.0,
             cwd: at.1.clone(),
+            list: list_id(p),
             names,
         })
     }
@@ -7185,26 +7247,7 @@ impl App {
         if self.panels_at().at[sel.panel] != (sel.server, sel.cwd.clone()) {
             return;
         }
-        let panel = &mut self.panels[sel.panel];
-        if !panel.selected.is_empty() {
-            return;
-        }
-        let list = panel.is_list();
-        let finished: std::collections::HashSet<&OsStr> =
-            done.iter().filter_map(|p| p.file_name()).collect();
-        // by the whole path: a name alone is not one file in a list
-        let finished_paths: std::collections::HashSet<&Path> =
-            done.iter().map(PathBuf::as_path).collect();
-        for n in sel.names {
-            let is_done = if list {
-                finished_paths.contains(sel.cwd.join(&n).as_path())
-            } else {
-                finished.contains(n.as_os_str())
-            };
-            if !is_done {
-                panel.selected.insert(n);
-            }
-        }
+        restore_selection(&mut self.panels[sel.panel], sel, done);
     }
 
     /// The question of the running job waits for the user: say how to open it.
@@ -7739,14 +7782,14 @@ impl App {
                     // a list names its entries by path: the entry takes the
                     // new one (and the cursor follows it), or it would
                     // vanish from the next look at the files
-                    let name = self.panels[panel]
+                    let focus: OsString = self.panels[panel]
                         .list_renamed(&from, &to)
-                        .map_or(name, |k| k.to_string_lossy().into_owned());
+                        .unwrap_or_else(|| OsString::from(&name));
                     self.undo.push(UndoOp::Rename { from, to });
                     self.after_fs_op(
                         panel,
                         &parent,
-                        Some(&name),
+                        Some(&focus),
                         crate::tr!("이름 변경: {name}", "Renamed: {name}"),
                     );
                 }
@@ -7962,6 +8005,13 @@ impl App {
             (BgKind::Undo, Some(BgResult::Undo(done))) => {
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
+                }
+                // a list names its entries by path: after a rename was undone
+                // the entry takes its old path, or it would drop out
+                if let (Some((from, to)), Ok(_)) = (self.undone_rename.take(), &done.message) {
+                    for p in &mut self.panels {
+                        p.list_renamed(&to, &from);
+                    }
                 }
                 self.reload_both();
                 let msg = match done.message {
@@ -9074,13 +9124,10 @@ impl App {
             self.status = Some(crate::i18n::t("되돌릴 작업 없음", "Nothing to undo").into());
             return;
         };
-        if let UndoOp::Rename { from, to } = &op {
-            // a list names its entries by path: the one renamed goes back
-            // to its old path, or it would drop out of the list
-            for p in &mut self.panels {
-                p.list_renamed(to, from);
-            }
-        }
+        self.undone_rename = match &op {
+            UndoOp::Rename { from, to } => Some((from.clone(), to.clone())),
+            _ => None,
+        };
         let runner = Arc::clone(&self.undo_runner);
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
             BgResult::Undo(runner(op))
@@ -9094,15 +9141,15 @@ impl App {
         &mut self,
         idx: usize,
         dir: &std::path::Path,
-        focus: Option<&str>,
+        focus: Option<impl AsRef<OsStr>>,
         status: String,
     ) {
         let same_source = self.panels[idx].location.vfs().source_key()
             == self.panels[1 - idx].location.vfs().source_key();
-        if same_source && self.panels[1 - idx].cwd == dir {
+        if same_source && (self.panels[1 - idx].cwd == dir || self.panels[1 - idx].is_list()) {
             self.reload_after_op(1 - idx, None);
         }
-        self.reload_after_op(idx, focus.map(OsString::from));
+        self.reload_after_op(idx, focus.map(|f| f.as_ref().to_os_string()));
         self.status = Some(status);
     }
 
@@ -28359,6 +28406,7 @@ mod tests {
             press(&mut f.app, KeyCode::Enter);
             assert!(f.app.has_pending_run());
             f.app.run_pending(|run| Ok(run()));
+            assert!(f.app.panels[0].loading.is_some(), "the list is read again");
             let log = launch.log.lock().unwrap();
             assert_eq!(log.len(), 1);
             let (argv, cwd) = &log[0];
@@ -28441,6 +28489,195 @@ mod tests {
             let text = draw_text(&mut f.app, 80, 12);
             assert!(text.contains("찾기 *.txt"), "{text}");
             assert!(text.contains("필터: a"), "{text}");
+        }
+
+        #[test]
+        fn the_selection_goes_back_only_to_the_list_it_came_from_by_whole_paths() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let (ax, ay) = (rel(&["x", "a.txt"]), rel(&["y y", "a.txt"]));
+            for r in [&ax, &ay] {
+                cursor_to(&mut f.app, 0, r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            let at = f.app.panels_at().at[0].clone();
+            let paths = vec![f.root.join(&ax), f.root.join(&ay)];
+            let back = f.app.take_selection(0, &at, &paths).expect("taken");
+            assert!(f.app.panels[0].selected.is_empty());
+            assert_eq!(back.names.len(), 2, "keys are paths, not bare names");
+            assert!(back.list.is_some());
+            // one of the two finished: the other one, not both, comes back
+            let mut same = f.app.panels[0].clone();
+            restore_selection(&mut same, back.clone(), &[f.root.join(&ay)]);
+            assert_eq!(same.selected.len(), 1);
+            assert!(same.selected.contains(ax.as_os_str()));
+            // the same rows in a plain folder (the list is gone) are not it
+            let mut plain = f.app.panels[0].clone();
+            plain.location = Location::Local;
+            restore_selection(&mut plain, back.clone(), &[]);
+            assert!(plain.selected.is_empty(), "not into a folder");
+            // the folder it was searched in is another place than the list
+            press(&mut f.app, KeyCode::Backspace);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            restore_selection(&mut f.app.panels[0], back, &[]);
+            assert!(f.app.panels[0].selected.is_empty(), "invisible selection");
+        }
+
+        #[test]
+        fn a_folder_sent_takes_what_is_selected_inside_it_out_and_back_with_it() {
+            let mut f = fx();
+            feed(&mut f, "*");
+            for r in [rel(&["d"]), rel(&["d", "in.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            let at = f.app.panels_at().at[0].clone();
+            let back = f.app.take_selection(0, &at, &[f.root.join("d")]).unwrap();
+            assert!(f.app.panels[0].selected.is_empty());
+            assert_eq!(back.names.len(), 2);
+            // done: the folder is, so what was inside is not given back
+            let mut p = f.app.panels[0].clone();
+            restore_selection(&mut p, back.clone(), &[f.root.join("d")]);
+            assert!(p.selected.is_empty());
+            restore_selection(&mut f.app.panels[0], back, &[]);
+            assert_eq!(f.app.panels[0].selected.len(), 2, "failed: both again");
+        }
+
+        #[test]
+        fn after_a_copy_the_items_inside_a_sent_folder_are_not_left_selected() {
+            let mut f = fx();
+            feed(&mut f, "*");
+            for r in [rel(&["d"]), rel(&["d", "in.txt"])] {
+                cursor_to(&mut f.app, 0, &r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            press(&mut f.app, KeyCode::F(5));
+            press(&mut f.app, KeyCode::Enter);
+            wait_job(&mut f.app);
+            assert!(f.app.panels[0].selected.is_empty());
+        }
+
+        #[test]
+        fn clearing_the_selection_is_by_path_in_a_list() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            let (ax, ay) = (rel(&["x", "a.txt"]), rel(&["y y", "a.txt"]));
+            for r in [&ax, &ay] {
+                cursor_to(&mut f.app, 0, r);
+                press(&mut f.app, KeyCode::Char(' '));
+            }
+            let root = f.root.clone();
+            f.app.clear_selection(0, &root, &[root.join(&ax)]);
+            let sel = &f.app.panels[0].selected;
+            assert!(
+                sel.contains(ay.as_os_str()) && !sel.contains(ax.as_os_str()),
+                "{sel:?}"
+            );
+        }
+
+        #[test]
+        fn a_reload_under_a_filter_does_not_lose_the_rows_it_hides() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            f.app.panels[0].set_filter("top");
+            f.app.reload_both();
+            settle(&mut f.app);
+            f.app.panels[0].set_filter("");
+            assert_eq!(f.app.panels[0].entries.len(), 4);
+        }
+
+        #[test]
+        fn the_cursor_returns_to_an_edited_file_by_its_path() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            f.app.editor_vars = (None, Some("ed".into()));
+            press(&mut f.app, KeyCode::F(4));
+            let job = f.app.pending_edit.as_ref().unwrap();
+            assert_eq!(job.name, rel(&["y y", "a.txt"]).as_os_str());
+        }
+
+        #[test]
+        fn a_list_fed_from_a_list_still_goes_back_to_the_first_cursor() {
+            let mut f = fx();
+            let at = f.app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "top.txt")
+                .unwrap();
+            f.app.panels[0].cursor = at;
+            feed(&mut f, "*.txt");
+            feed(&mut f, "*");
+            press(&mut f.app, KeyCode::Esc);
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].current().unwrap().name, "top.txt");
+        }
+
+        #[test]
+        fn a_search_stopped_with_esc_is_sent_as_partial() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            f.app.search.as_mut().unwrap().state = crate::search_view::State::Running;
+            press(&mut f.app, KeyCode::Esc);
+            press(&mut f.app, KeyCode::Tab);
+            settle(&mut f.app);
+            assert!(f.app.panels[0].is_list());
+            let text = draw_text(&mut f.app, 80, 12);
+            assert!(text.contains("일부만"), "{text}");
+        }
+
+        #[test]
+        fn a_delete_right_after_feeding_has_no_placeholder_stamp_to_fail_on() {
+            let mut f = fx();
+            find(&mut f.app, "*.txt");
+            press(&mut f.app, KeyCode::Tab); // the first read has not landed
+            let path = f.root.join("x").join("a.txt");
+            assert!(
+                f.app
+                    .expected_stamps(std::slice::from_ref(&path))
+                    .is_empty()
+            );
+            assert!(f.app.expected_kinds(std::slice::from_ref(&path)).is_empty());
+            cursor_to(&mut f.app, 0, &rel(&["x", "a.txt"]));
+            press(&mut f.app, KeyCode::F(8));
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            assert_eq!(*f.fake.trashed.lock().unwrap(), vec![path]);
+        }
+
+        #[test]
+        fn undo_of_a_rename_that_failed_leaves_the_row_on_the_renamed_file() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            cursor_to(&mut f.app, 0, &rel(&["y y", "a.txt"]));
+            press(&mut f.app, KeyCode::F(2));
+            for _ in 0..5 {
+                press(&mut f.app, KeyCode::Backspace);
+            }
+            type_str(&mut f.app, "b.txt");
+            press(&mut f.app, KeyCode::Enter);
+            wait_idle(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none()
+                    && keys(&f.app, 0).contains(&rel(&["y y", "b.txt"]))
+            });
+            // the old name is taken again: the undo cannot put it back
+            fs::write(f.root.join("y y").join("a.txt"), "other").unwrap();
+            ctrl_z(&mut f.app);
+            wait_idle(&mut f.app);
+            wait_for("the list is read again", || {
+                f.app.tick();
+                f.app.panels[0].loading.is_none()
+            });
+            assert!(
+                keys(&f.app, 0).contains(&rel(&["y y", "b.txt"])),
+                "{:?}",
+                keys(&f.app, 0)
+            );
+            assert_eq!(read(&f.root.join("y y").join("b.txt")), "Y");
         }
 
         #[test]

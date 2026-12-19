@@ -323,6 +323,12 @@ fn is_dirlike(e: &Entry) -> bool {
     )
 }
 
+/// A file an association rule applies to: by the file's own name, not by
+/// its path in a list of found files.
+fn has_rule(e: &Entry, assoc: &AssocTable) -> bool {
+    e.kind == EntryKind::File && assoc.find(std::ffi::OsStr::new(&e.name)).is_some()
+}
+
 fn entry_style(e: &Entry, selected: bool, has_rule: bool, theme: &Theme) -> Style {
     let base = Style::default().bg(theme.bg);
     if selected {
@@ -427,9 +433,7 @@ fn panel_lines(
         .take(rows)
         .map(|(i, e)| {
             let sel = panel.selected.contains(&e.os_name);
-            // the rule is of the file's own name, not of its path
-            let has_rule =
-                e.kind == EntryKind::File && assoc.find(std::ffi::OsStr::new(&e.name)).is_some();
+            let has_rule = has_rule(e, assoc);
             let mut style = entry_style(e, sel, has_rule, theme);
             if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
@@ -1348,6 +1352,39 @@ fn cmdline_window(view: &View, width: usize, lead: usize, prompt: &str) -> (usiz
         (v.chars().skip(start).collect(), before)
     });
     (avail, line, col)
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_is_looked_up_by_the_file_name_not_the_path_of_a_found_entry() {
+        let rule = crate::assoc::AssocRule {
+            ext: None,
+            glob: Some("d*".into()),
+            cmd: "cat {}".into(),
+            wait: false,
+            background: false,
+            name: None,
+        };
+        let (table, _) = AssocTable::from_rules(vec![rule]);
+        let mk = |name: &str, os: &str| Entry {
+            name: name.into(),
+            os_name: os.into(),
+            kind: EntryKind::File,
+            size: 0,
+            modified: None,
+            mode: 0,
+            hidden: false,
+            extra: Default::default(),
+        };
+        assert!(has_rule(&mk("data.txt", "data.txt"), &table));
+        assert!(
+            !has_rule(&mk("README", "dir/README"), &table),
+            "the folder is not the file"
+        );
+    }
 }
 
 #[cfg(test)]

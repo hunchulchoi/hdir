@@ -96,7 +96,12 @@ pub fn entries_from_hits(hits: &[Hit]) -> Vec<Entry> {
                 size: 0,
                 modified: None,
                 mode: 0,
-                extra: Extra::default(),
+                // not read yet: no size to show or to check a job against
+                extra: Extra {
+                    no_size: true,
+                    no_mode: true,
+                    ..Extra::default()
+                },
             }
         })
         .collect();
@@ -135,10 +140,17 @@ pub fn drop_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// a case-blind file system sees them as one): they would land on each other
 /// in one destination folder.
 pub fn same_name_clash(paths: &[PathBuf]) -> Option<OsString> {
+    use unicode_normalization::UnicodeNormalization;
     let mut seen: HashSet<String> = HashSet::new();
     for p in paths {
         let name = p.file_name()?;
-        if !seen.insert(name.to_string_lossy().to_lowercase()) {
+        // composed first: a file system may keep one name decomposed (NFD)
+        let folded: String = name
+            .to_string_lossy()
+            .nfc()
+            .collect::<String>()
+            .to_lowercase();
+        if !seen.insert(folded) {
             return Some(name.to_os_string());
         }
     }
@@ -285,6 +297,21 @@ mod tests {
             p("/r/a"),
         ]);
         assert_eq!(got, vec![p("/r/a"), p("/r/ab"), p("/r/c")]);
+    }
+
+    #[test]
+    fn a_composed_and_a_decomposed_name_are_one_name() {
+        // Korean 한: one syllable, or its jamo
+        let composed = "\u{d55c}.txt";
+        let decomposed = "\u{1112}\u{1161}\u{11ab}.txt";
+        assert_ne!(composed, decomposed);
+        assert!(same_name_clash(&[p("/r/x").join(composed), p("/r/y").join(decomposed)]).is_some());
+    }
+
+    #[test]
+    fn hits_are_not_read_yet_so_no_size_is_there_to_check_against() {
+        let got = entries_from_hits(&[hit("a.txt", false)]);
+        assert!(got[0].extra.no_size);
     }
 
     #[test]

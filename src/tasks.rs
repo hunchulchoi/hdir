@@ -267,6 +267,9 @@ pub struct SelectionBack {
     pub panel: usize,
     pub server: Option<usize>,
     pub cwd: PathBuf,
+    /// The list of found files the names were selected in (its identity),
+    /// if it was one: the names are paths below `cwd` then.
+    pub list: Option<usize>,
     pub names: Vec<std::ffi::OsString>,
 }
 
