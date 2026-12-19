@@ -715,6 +715,19 @@ pub struct EditJob {
     pub name: OsString,
 }
 
+/// Whether icons are on for `mode`: a front end's own answer for `auto`,
+/// otherwise the terminal check.
+fn resolve_icons_with(
+    resolve: fn(crate::icons::IconMode) -> bool,
+    auto: Option<bool>,
+    mode: crate::icons::IconMode,
+) -> bool {
+    match (mode, auto) {
+        (crate::icons::IconMode::Auto, Some(on)) => on,
+        _ => resolve(mode),
+    }
+}
+
 /// The background job that runs now (the queue holds the ones that wait).
 pub struct RunningJob {
     pub handle: JobHandle,
@@ -1282,6 +1295,9 @@ pub struct App {
     pub status: Option<String>,
     pub shell: String,
     pub dialog: Option<(Dialog, PendingAction)>,
+    /// A close request found another dialog or an input open and only said
+    /// so; the next one (with no key in between) quits. See [`App::request_quit`].
+    close_again_quits: bool,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -1359,6 +1375,9 @@ pub struct App {
     icons_on: bool,
     /// Resolves the setting; the real terminal check, a stub in tests.
     icons_resolve: fn(crate::icons::IconMode) -> bool,
+    /// What `auto` means when the front end knows its font (see
+    /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
+    icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
     truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
@@ -1581,6 +1600,10 @@ pub struct App {
     pub clock: fn() -> std::time::SystemTime,
     /// Minute (since the epoch) the clock last showed.
     drawn_minute: Option<i64>,
+    /// The start screen asked for at startup; `configure` decides.
+    splash_wanted: bool,
+    /// The start screen while it is up.
+    splash: Option<crate::splash::State>,
     /// Watches the local folders the panels show (`auto_refresh`). Off until
     /// [`App::enable_auto_refresh`]; tests inject a fake.
     pub watch: crate::watch::WatchState,
@@ -1713,6 +1736,7 @@ impl App {
             status: None,
             shell,
             dialog: None,
+            close_again_quits: false,
             job: None,
             task: None,
             queue: tasks::Queue::new(),
@@ -1756,6 +1780,7 @@ impl App {
             } else {
                 crate::nerdfont::system_resolve
             },
+            icons_auto: None,
             truecolor: true,
             screen: None,
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
@@ -1904,8 +1929,27 @@ impl App {
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
+            splash_wanted: false,
+            splash: None,
             watch: crate::watch::WatchState::off(),
         }
+    }
+
+    /// Ask for the start screen. Whether it is shown is decided by
+    /// [`App::configure`], once it has read the `splash` setting and the
+    /// warnings; an `App` that never asks (tests) never shows one.
+    pub fn want_splash(&mut self) {
+        self.splash_wanted = true;
+    }
+
+    /// Put the start screen up now, for `timeout` after its first draw.
+    pub fn show_splash(&mut self, timeout: Duration) {
+        self.splash = Some(crate::splash::State::new(timeout));
+    }
+
+    /// Whether the start screen is up.
+    pub fn splash_active(&self) -> bool {
+        self.splash.is_some()
     }
 
     /// Use the OS file watcher for `auto_refresh` (the real program; `new`
@@ -1944,6 +1988,10 @@ impl App {
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
+        // a warning needs to be read: it wins over the start screen
+        if self.splash_wanted && self.settings.splash && self.settings.warnings.is_empty() {
+            self.show_splash(crate::splash::SHOW_FOR);
+        }
     }
 
     /// Re-read config, themes, keymap and assoc from `config_dir`.
@@ -1973,11 +2021,11 @@ impl App {
             return;
         }
         let dir = self.config_dir.clone();
-        let resolve_icons = self.icons_resolve;
+        let (resolve_icons, auto) = (self.icons_resolve, self.icons_auto);
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
             let settings = config::load_settings(dir.as_deref());
             // `auto` reads a file, so it is decided here, off the UI thread
-            let icons_on = resolve_icons(settings.icons);
+            let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
             BgResult::Settings(Box::new(settings), icons_on)
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
@@ -4776,12 +4824,39 @@ impl App {
         self.apply_theme();
     }
 
+    /// A front end that knows its font (the GUI) says what `icons = auto`
+    /// means: `Some(true)` on, `Some(false)` off. `None` (the default) asks the
+    /// terminal. Call before [`App::configure`].
+    pub fn set_auto_icons(&mut self, auto: Option<bool>) {
+        self.icons_auto = auto;
+    }
+
+    /// Drop a queued edit, shell, run or master connect without running it,
+    /// for a front end that cannot suspend into a terminal. Returns whether
+    /// anything was queued; the status line then says `why`.
+    pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
+        let mut any = self.pending_edit.take().is_some();
+        any |= self.osc_out.take().is_some(); // meant for a terminal
+        self.pending_remote_edit = None;
+        any |= self.pending_shell.take().is_some();
+        any |= self.pending_run.take().is_some();
+        for job in std::mem::take(&mut self.pending_master) {
+            self.connecting[job.idx] = None;
+            any = true;
+        }
+        if any {
+            self.status = Some(why.to_string());
+        }
+        any
+    }
+
     /// Decide whether the lists show icons for the current `icons` setting.
     /// `auto` reads Windows Terminal's settings file, so this is only for
     /// startup (before the first draw); a reload resolves it on the
     /// background runner and carries the result.
     fn apply_icons(&mut self) {
-        self.icons_on = (self.icons_resolve)(self.settings.icons);
+        self.icons_on =
+            resolve_icons_with(self.icons_resolve, self.icons_auto, self.settings.icons);
     }
 
     /// The config's `lang`, or the startup language when it has none.
@@ -4838,6 +4913,18 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.settle_splash();
+        if self.splash.is_some() {
+            match crate::splash::key_use(&key) {
+                crate::splash::KeyUse::Ignore => return,
+                crate::splash::KeyUse::Swallow => {
+                    self.splash = None;
+                    return;
+                }
+                crate::splash::KeyUse::Pass => self.splash = None,
+            }
+        }
+        self.close_again_quits = false;
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);
@@ -5417,6 +5504,69 @@ impl App {
                 self.status =
                     Some(crate::i18n::t("이미 끝난 작업", "That job is already over").into());
             }
+        }
+    }
+
+    /// The key table the quit question uses when the close button opens it.
+    fn close_context(&self) -> Context {
+        if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        }
+    }
+
+    /// The window's close button (GUI). Asks like the quit keys; the window
+    /// closes once `running` is false. Closing again while the question shows
+    /// answers it. Another dialog or text input is never replaced (its state
+    /// would be lost): the first request only says so. A second one in a row
+    /// quits, or, while jobs run or wait, puts the quit question in its place,
+    /// so the window can always be closed and no job is cut off unasked.
+    pub fn request_quit(&mut self) {
+        self.splash = None;
+        if let Some((_, PendingAction::Quit { cd, .. })) = &self.dialog {
+            let cd = *cd;
+            self.dialog = None;
+            self.quit(cd);
+            return;
+        }
+        let jobs = self.queue.running().is_some() || self.queue.waiting() > 0;
+        if !self.settings.confirm_quit && !jobs {
+            self.quit(self.cd_on_exit);
+            return;
+        }
+        let blocked =
+            self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some();
+        if !blocked {
+            self.quit_or_ask(self.cd_on_exit, self.close_context());
+        } else if self.close_again_quits {
+            // gone either way: what was typed here, but never a job's question
+            self.question_back_to_waiting();
+            self.cmdline = None;
+            self.filter_input = None;
+            self.sync_filter();
+            if jobs {
+                self.close_again_quits = false;
+                self.quit_or_ask(self.cd_on_exit, self.close_context());
+            } else {
+                self.quit(self.cd_on_exit);
+            }
+        } else {
+            self.close_again_quits = true;
+            self.status = Some(
+                if jobs {
+                    crate::i18n::t(
+                        "열린 창을 먼저 닫으세요. 닫기를 한 번 더 누르면 종료할지 묻습니다",
+                        "Close the open window first. Close again to be asked about quitting",
+                    )
+                } else {
+                    crate::i18n::t(
+                        "열린 창을 먼저 닫으세요. 닫기를 한 번 더 누르면 바로 종료합니다",
+                        "Close the open window first. Close again to quit right away",
+                    )
+                }
+                .into(),
+            );
         }
     }
 
@@ -8608,6 +8758,7 @@ impl App {
             | self.props.tick()
             | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
+        let splash = self.tick_splash();
         // a question held back by a prompt is asked once the prompt is over;
         // a freed slot (or a dropped connection) is seen to at once
         let asked = self.dialog.is_none() && self.job.is_some() && {
@@ -8630,7 +8781,33 @@ impl App {
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
         let job = self.tick_job();
         let asking = self.refresh_quit_question();
-        job || asking || loaded || task || preview || spawned || minute || asked || pumped
+        job || asking || loaded || task || preview || spawned || minute || asked || pumped || splash
+    }
+
+    /// Drop the start screen when something else is open: that wins, and the
+    /// start screen must not come back when it is closed. True when dropped.
+    fn settle_splash(&mut self) -> bool {
+        if self.splash.is_some() && !self.calm() {
+            self.splash = None;
+            return true;
+        }
+        false
+    }
+
+    /// Close the start screen when its time is up; true when it went.
+    fn tick_splash(&mut self) -> bool {
+        if self.splash.is_none() {
+            return false;
+        }
+        if self.settle_splash() {
+            return true;
+        }
+        let now = (self.clock)();
+        if self.splash.as_mut().is_some_and(|s| s.expired(now)) {
+            self.splash = None;
+            return true;
+        }
+        false
     }
 
     /// The local folder panel `idx` shows, when it should be watched: not a
@@ -10282,6 +10459,7 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
+        self.settle_splash();
         self.term_width = frame.area().width;
         let now_secs = crate::clock::unix_secs((self.clock)());
         self.drawn_minute = Some(now_secs.div_euclid(60));
@@ -10553,6 +10731,16 @@ impl App {
         }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
+        }
+        if let Some(state) = self.splash.as_mut() {
+            state.stamp((self.clock)());
+            let palette = crate::splash::Palette::dos(self.truecolor);
+            let area = frame.area();
+            let (lang, version, url) = (crate::i18n::lang(), crate::VERSION, crate::splash::URL);
+            // too small to show: nothing to see, so nothing to close either
+            if !crate::splash::render(frame, area, lang, version, url, &palette) {
+                self.splash = None;
+            }
         }
     }
 }
@@ -11315,6 +11503,148 @@ mod tests {
     }
 
     #[test]
+    fn the_front_end_decides_what_auto_icons_means() {
+        let (_t, mut app) = fixture();
+        app.set_auto_icons(Some(true));
+        let cfg = config_with("");
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(app.icons_on, "auto follows the front end");
+        // an explicit setting still wins
+        fs::write(cfg.path().join("config.toml"), "icons = \"none\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+        // and so does `auto` on a reload, resolved on the worker
+        fs::write(cfg.path().join("config.toml"), "icons = \"auto\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
+        app.set_auto_icons(Some(false));
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+    }
+
+    #[test]
+    fn without_a_front_end_decision_auto_asks_the_terminal_check() {
+        let (_t, mut app) = fixture();
+        app.icons_resolve = |m| m == crate::icons::IconMode::Auto;
+        let cfg = config_with("");
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        assert!(app.icons_on);
+    }
+
+    fn queue_every_pending_action(app: &mut App) {
+        let cwd = app.panels[0].cwd.clone();
+        app.pending_edit = Some(EditJob {
+            argv: vec!["vim".into(), "a b.txt".into()],
+            panel: 0,
+            name: "a b.txt".into(),
+        });
+        app.pending_shell = Some(ShellJob {
+            cmd: "ls".into(),
+            cwd: cwd.clone(),
+            session: None,
+        });
+        app.pending_run = Some(RunJob {
+            plan: assoc::Plan::from(vec![OsString::from("open")]),
+            cwd,
+            mode: assoc::RunMode::Wait,
+            panel: 0,
+            name: "한글.txt".into(),
+            key: "한글.txt".into(),
+            label: "open".into(),
+            temp: None,
+        });
+        app.connecting[1] = Some(7);
+        app.pending_master.push_back(ConnectJob {
+            idx: 1,
+            attempt: 7,
+            kind: ConnectKind::New {
+                server: Server {
+                    name: "prod".into(),
+                    host: "prod".into(),
+                    port: None,
+                    start_path: None,
+                    theme: None,
+                    from_ssh_config: false,
+                },
+                path: None,
+            },
+            target: SshTarget {
+                host: "prod".into(),
+                port: None,
+                control_path: PathBuf::new(),
+            },
+        });
+    }
+
+    #[test]
+    fn cancel_pending_actions_drops_every_queued_suspend_action() {
+        let (_t, mut app) = fixture();
+        queue_every_pending_action(&mut app);
+        assert!(app.cancel_pending_actions("GUI cannot do this yet"));
+        assert!(!app.has_pending_edit());
+        assert!(!app.has_pending_shell());
+        assert!(!app.has_pending_run());
+        assert!(!app.has_pending_master());
+        assert_eq!(app.connecting[1], None, "the panel is not left connecting");
+        assert_eq!(app.status.as_deref(), Some("GUI cannot do this yet"));
+    }
+
+    #[test]
+    fn cancel_pending_actions_removes_the_downloaded_temp_copies() {
+        let (_t, mut app) = fixture();
+        let edit_dir = tempfile::tempdir().unwrap();
+        let edit_local = edit_dir.path().join("a b.txt");
+        fs::write(&edit_local, "x").unwrap();
+        let edit_path = edit_dir.path().to_path_buf();
+        app.pending_edit = Some(EditJob {
+            argv: vec!["vim".into()],
+            panel: 0,
+            name: "a b.txt".into(),
+        });
+        app.pending_remote_edit = Some(RemoteEditCtx {
+            session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::fail(1, "")
+            })),
+            remote: PathBuf::from("/srv/a b.txt"),
+            copy: crate::remote_ops::EditCopy {
+                dir: edit_dir,
+                local: edit_local,
+                stamp: None,
+                remote: Vec::new(),
+            },
+        });
+        let run_dir = tempfile::tempdir().unwrap();
+        let run_path = run_dir.path().to_path_buf();
+        fs::write(run_path.join("한글.txt"), "x").unwrap();
+        app.pending_run = Some(RunJob {
+            plan: assoc::Plan::from(vec![OsString::from("open")]),
+            cwd: app.panels[0].cwd.clone(),
+            mode: assoc::RunMode::Wait,
+            panel: 0,
+            name: "한글.txt".into(),
+            key: "한글.txt".into(),
+            label: "open".into(),
+            temp: Some(run_dir),
+        });
+        assert!(edit_path.exists() && run_path.exists());
+        assert!(app.cancel_pending_actions("no"));
+        assert!(!edit_path.exists(), "the edit copy is gone");
+        assert!(!run_path.exists(), "the run copy is gone");
+        assert!(app.pending_remote_edit.is_none());
+    }
+
+    #[test]
+    fn cancel_pending_actions_with_nothing_queued_leaves_the_status() {
+        let (_t, mut app) = fixture();
+        app.status = Some("keep".into());
+        assert!(!app.cancel_pending_actions("x"));
+        assert_eq!(app.status.as_deref(), Some("keep"));
+    }
+
+    #[test]
     fn the_reload_result_carries_icons_resolved_off_the_ui_thread() {
         static RESOLVED_ON: std::sync::Mutex<Option<std::thread::ThreadId>> =
             std::sync::Mutex::new(None);
@@ -11853,6 +12183,147 @@ mod tests {
             app.set_mode(Mode::Dev);
             hit(&mut app, F10);
             assert!(app.running && asked(&app).is_some());
+        }
+
+        // ---- the window's close button ----
+
+        #[test]
+        fn a_close_request_asks_and_a_second_one_quits() {
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            assert!(app.running);
+            assert!(asked(&app).is_some());
+            app.request_quit();
+            assert!(!app.running, "the question is showing: close again = yes");
+        }
+
+        #[test]
+        fn a_close_request_answers_like_the_keys() {
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            press(&mut app, KeyCode::Esc);
+            assert!(app.running && app.dialog.is_none());
+            app.request_quit();
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            // F10 on a question the close button opened confirms too
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit);
+        }
+
+        #[test]
+        fn a_close_request_does_not_change_the_cd_choice() {
+            let (_t, mut app) = fixture();
+            app.cd_on_exit = false;
+            app.request_quit();
+            app.request_quit();
+            assert!(!app.running && !app.cd_on_exit);
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            app.request_quit();
+            assert!(!app.running && app.cd_on_exit, "default: follow the panel");
+        }
+
+        #[test]
+        fn a_close_request_with_confirm_quit_off_quits_at_once() {
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            app.request_quit();
+            assert!(!app.running && app.dialog.is_none());
+            // an open input does not hold it up either
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn what_only_a_terminal_can_do_is_dropped_with_the_reason() {
+            let (_t, mut app) = fixture();
+            app.osc_out = Some(b"x".to_vec());
+            assert!(app.cancel_pending_actions("no terminal"));
+            assert!(app.take_osc52().is_none());
+            assert_eq!(app.status.as_deref(), Some("no terminal"));
+        }
+
+        #[test]
+        fn a_close_request_in_the_viewer_asks_on_top_and_keeps_the_viewer() {
+            let (_t, mut app) = fixture();
+            open_view(&mut app, "f.txt");
+            settle_view(&mut app);
+            app.request_quit();
+            assert!(app.running && asked(&app).is_some());
+            assert!(app.viewer.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_some() && app.running, "back to the viewer");
+            app.request_quit();
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_never_replaces_another_dialog() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7)); // the new-folder input
+            for c in "새 폴더".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            let before = app.dialog.clone();
+            assert!(matches!(before, Some((_, PendingAction::Mkdir { .. }))));
+            app.request_quit();
+            assert!(app.running);
+            assert_eq!(app.dialog, before, "what was typed is still there");
+            assert!(app.status.is_some(), "the user is told why nothing closed");
+            // keys still go to that dialog
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none() && app.running);
+        }
+
+        #[test]
+        fn closing_twice_in_a_row_gets_out_of_another_dialog() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            assert!(app.running);
+            app.request_quit();
+            assert!(!app.running, "a window that cannot be closed is a trap");
+        }
+
+        #[test]
+        fn a_key_between_two_close_requests_starts_over() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            press(&mut app, KeyCode::Char('x'));
+            app.request_quit();
+            assert!(app.running, "not two in a row");
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_during_a_conflict_question_is_not_lost_and_not_answered() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            app.dialog = Some((conflict_dialog(Path::new("x"), ""), PendingAction::Conflict));
+            app.request_quit();
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            assert!(app.running);
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_with_the_command_line_open_can_still_close() {
+            let (_t, mut app) = fixture();
+            app.set_mode(Mode::Dev);
+            press(&mut app, KeyCode::Char(':'));
+            assert!(app.cmdline.is_some());
+            app.request_quit();
+            assert!(app.running && app.cmdline.is_some(), "typed text stays");
+            app.request_quit();
+            assert!(!app.running);
         }
 
         #[test]
@@ -27970,6 +28441,475 @@ mod tests {
         }
     }
 
+    /// HDIR-170: the start screen.
+    mod start_screen {
+        use super::*;
+        use crate::i18n::{Lang, with_lang};
+        use crate::splash;
+        use ratatui::crossterm::event::ModifierKeyCode;
+        use std::cell::Cell;
+        use std::time::SystemTime;
+
+        thread_local! {
+            static NOW: Cell<u64> = const { Cell::new(0) };
+        }
+
+        fn fake_now() -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + NOW.get())
+        }
+
+        fn at(secs: u64) {
+            NOW.set(secs);
+        }
+
+        /// The fixture with the cursor on `adir`, the start screen up and a
+        /// clock the test sets.
+        fn shown() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            press(&mut app, KeyCode::Down);
+            assert_eq!(name_at(&app, 0), "adir");
+            app.clock = fake_now;
+            at(0);
+            app.show_splash(splash::SHOW_FOR);
+            assert!(app.splash_active());
+            (t, app)
+        }
+
+        /// Whether the left panel went into a folder (entering loads on a worker).
+        fn went_in(app: &mut App, from: &Path) -> bool {
+            let start = Instant::now();
+            while app.panels[0].loading.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.panels[0].cwd != from
+        }
+
+        fn empty_cfg() -> TempDir {
+            tempfile::tempdir().unwrap()
+        }
+
+        fn flat(rows: &[String]) -> String {
+            rows.join("\n").replace(' ', "")
+        }
+
+        // ---- when it is on ----
+
+        #[test]
+        fn a_new_app_has_none_and_draws_none() {
+            let (_t, mut app) = fixture();
+            assert!(!app.splash_active());
+            assert!(!flat(&draw_app(&mut app, 100, 30)).contains('╔'));
+            // asking for it is not enough: the setting is read by `configure`
+            let (_t, mut app) = fixture();
+            app.want_splash();
+            assert!(!app.splash_active(), "before configure it is not decided");
+        }
+
+        #[test]
+        fn configure_turns_it_on_when_it_was_asked_for() {
+            let (_t, mut app) = fixture();
+            app.want_splash();
+            let cfg = empty_cfg();
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(app.splash_active());
+            // without the ask (every test that builds an App) it stays off
+            let (_t, mut app) = fixture();
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(!app.splash_active());
+        }
+
+        #[test]
+        fn splash_false_turns_it_off() {
+            let (_t, mut app) = fixture();
+            app.want_splash();
+            let cfg = config_with("splash = false\n");
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(!app.splash_active());
+            assert!(!app.settings.splash);
+            assert!(app.status.is_none(), "no warning for a plain false");
+        }
+
+        #[test]
+        fn config_warnings_win_over_it() {
+            for text in [
+                "[theme]\nclassic = \"nope\"\n",
+                "splash = \"yes\"\n",
+                "[keys.bind]\nfrob = \"F5\"\n",
+            ] {
+                let (_t, mut app) = fixture();
+                app.want_splash();
+                let cfg = config_with(text);
+                app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+                assert!(!app.settings.warnings.is_empty(), "{text}");
+                assert!(!app.splash_active(), "{text}");
+                let st = app.status.clone().unwrap_or_default();
+                assert!(st.starts_with("설정 경고"), "{text}: {st}");
+            }
+        }
+
+        #[test]
+        fn a_reload_does_not_bring_it_back() {
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::Down);
+            assert!(!app.splash_active());
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(!app.splash_active());
+        }
+
+        // ---- the picture ----
+
+        #[test]
+        fn it_is_drawn_over_the_panels_in_both_languages() {
+            for (lang, want) in [
+                (
+                    Lang::Ko,
+                    vec!["Mdir과함께했던시간들을추억하며", "최정한님께바칩니다"],
+                ),
+                (
+                    Lang::En,
+                    vec![
+                        "RememberingthedaysspentwithMdir,",
+                        "dedicatedtoChoiJung-han(최정한)",
+                    ],
+                ),
+            ] {
+                with_lang(lang, || {
+                    let (_t, mut app) = shown();
+                    let rows = draw_app(&mut app, 100, 30);
+                    let all = flat(&rows);
+                    for w in &want {
+                        assert!(all.contains(w), "{lang:?}: {w}\n{}", rows.join("\n"));
+                    }
+                    assert!(all.contains(&format!("Ver{}", crate::VERSION)));
+                    assert!(all.contains(env!("CARGO_PKG_REPOSITORY")));
+                    // the panels are still there around it
+                    let left: String = rows
+                        .iter()
+                        .map(|r| r.chars().take(20).collect::<String>())
+                        .collect();
+                    assert!(left.contains("adir"), "{left}");
+                });
+            }
+        }
+
+        #[test]
+        fn loading_is_not_held_up_by_it() {
+            let (_t, mut app) = shown();
+            app.reload_both();
+            let mut guard = 0;
+            while app.panels.iter().any(|p| p.loading.is_some()) {
+                guard += 1;
+                assert!(guard < 2000, "panels never finished loading behind it");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.splash_active(), "loading did not close it");
+            assert!(app.panels[0].entries.iter().any(|e| e.name == "f.txt"));
+            // and it draws while the panels were loading
+            app.reload_both();
+            assert!(flat(&draw_app(&mut app, 100, 30)).contains('╔'));
+        }
+
+        // ---- keys ----
+
+        #[test]
+        fn a_key_closes_it_and_does_its_work() {
+            // Down moves the cursor
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::Down);
+            assert!(!app.splash_active());
+            assert_eq!(name_at(&app, 0), "bdir");
+            // F8 opens its usual dialog
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::F(8));
+            assert!(!app.splash_active());
+            assert!(app.dialog.is_some(), "the delete question");
+            // F10 asks to quit
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.splash_active());
+            assert!(app.running);
+            assert!(matches!(&app.dialog, Some((_, PendingAction::Quit { .. }))));
+            // a letter is handled too (q asks to quit)
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::Char('q'));
+            assert!(matches!(&app.dialog, Some((_, PendingAction::Quit { .. }))));
+        }
+
+        #[test]
+        fn a_key_with_a_modifier_closes_it_and_works_as_always() {
+            let (_t, mut app) = shown();
+            press_mods(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+            assert!(!app.splash_active());
+            assert!(matches!(
+                &app.dialog,
+                Some((_, PendingAction::Quit { cd: false, .. }))
+            ));
+        }
+
+        #[test]
+        fn esc_enter_and_space_only_close_it() {
+            for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char(' ')] {
+                let (_t, mut app) = shown();
+                // the panel's own spelling: the temp folder may be behind a link
+                let from = app.panels[0].cwd.clone();
+                press(&mut app, code);
+                assert!(!app.splash_active(), "{code:?}");
+                assert!(!went_in(&mut app, &from), "{code:?} did not enter adir");
+                assert_eq!(name_at(&app, 0), "adir", "{code:?}");
+                assert!(
+                    app.panels[0].selected.is_empty(),
+                    "{code:?} selected nothing"
+                );
+                assert!(app.dialog.is_none() && app.running, "{code:?}");
+            }
+            // the same keys do their work once it is gone
+            let (_t, mut app) = shown();
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char(' '));
+            assert!(!app.panels[0].selected.is_empty());
+            let from = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Enter);
+            assert!(went_in(&mut app, &from), "Enter entered adir this time");
+        }
+
+        #[test]
+        fn a_release_and_a_lone_modifier_do_not_close_it() {
+            let (_t, mut app) = shown();
+            let up =
+                KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
+            assert!(!app.handle_event(Event::Key(up)), "nothing to redraw");
+            assert!(app.splash_active());
+            let shift = KeyEvent::new_with_kind(
+                KeyCode::Modifier(ModifierKeyCode::LeftShift),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            );
+            app.handle_event(Event::Key(shift));
+            assert!(app.splash_active());
+            assert_eq!(name_at(&app, 0), "adir", "no key was acted on");
+            // a press through handle_event closes it and asks for a redraw
+            let down =
+                KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Press);
+            assert!(app.handle_event(Event::Key(down)));
+            assert!(!app.splash_active());
+            assert_eq!(name_at(&app, 0), "bdir");
+        }
+
+        #[test]
+        fn a_resize_redraws_it_and_keeps_it() {
+            let (_t, mut app) = shown();
+            assert!(app.handle_event(Event::Resize(70, 20)));
+            assert!(app.splash_active());
+            assert!(flat(&draw_app(&mut app, 70, 20)).contains('╔'));
+            assert!(flat(&draw_app(&mut app, 120, 40)).contains('╔'));
+        }
+
+        // ---- the close button ----
+
+        #[test]
+        fn the_close_button_closes_it_and_asks_as_usual() {
+            let (_t, mut app) = shown();
+            app.request_quit();
+            assert!(!app.splash_active());
+            assert!(app.running);
+            assert!(matches!(&app.dialog, Some((_, PendingAction::Quit { .. }))));
+            app.request_quit();
+            assert!(!app.running, "a second one answers the question");
+        }
+
+        #[test]
+        fn the_close_button_with_confirm_quit_off_quits_at_once() {
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            app.show_splash(splash::SHOW_FOR);
+            app.request_quit();
+            assert!(!app.running && !app.splash_active());
+        }
+
+        // ---- time ----
+
+        #[test]
+        fn it_closes_by_itself_after_four_seconds_and_tick_says_to_redraw() {
+            let (_t, mut app) = shown();
+            // before the first draw the clock has not started
+            at(100);
+            app.tick();
+            assert!(app.splash_active(), "never drawn, never timed out");
+            at(0);
+            draw_app(&mut app, 100, 30);
+            while app.tick() {}
+            at(3);
+            assert!(!app.tick(), "nothing to show yet");
+            assert!(app.splash_active());
+            at(4);
+            assert!(app.tick(), "closing is a redraw");
+            assert!(!app.splash_active());
+            assert!(!app.tick(), "and only once");
+            assert!(!flat(&draw_app(&mut app, 100, 30)).contains('╔'));
+        }
+
+        #[test]
+        fn the_time_counts_from_the_first_draw() {
+            let (_t, mut app) = shown();
+            at(10);
+            draw_app(&mut app, 100, 30);
+            at(13);
+            draw_app(&mut app, 100, 30); // a redraw does not restart it
+            assert!(!app.tick() || app.splash_active());
+            at(14);
+            app.tick();
+            assert!(!app.splash_active());
+        }
+
+        #[test]
+        fn a_custom_time_is_used() {
+            let (_t, mut app) = fixture();
+            app.clock = fake_now;
+            at(0);
+            app.show_splash(Duration::from_secs(1));
+            draw_app(&mut app, 100, 30);
+            at(1);
+            assert!(app.tick());
+            assert!(!app.splash_active());
+        }
+
+        // ---- other screens win ----
+
+        #[test]
+        fn a_dialog_that_opens_meanwhile_wins() {
+            let (_t, mut app) = shown();
+            app.dialog = Some((
+                Dialog::confirm("t", vec!["m".into()]),
+                PendingAction::Notice,
+            ));
+            assert!(app.tick(), "redraw: the box must go");
+            assert!(!app.splash_active());
+            assert!(app.dialog.is_some(), "the dialog is untouched");
+            let all = flat(&draw_app(&mut app, 100, 30));
+            assert!(!all.contains("최정한"), "{all}");
+        }
+
+        #[test]
+        fn a_page_that_opens_meanwhile_wins_and_a_key_goes_to_it() {
+            let (_t, mut app) = shown();
+            app.open_help();
+            // no tick between: the key must still go to the help page
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.splash_active());
+            assert!(
+                app.screen.is_none(),
+                "Esc closed the help, it was not eaten"
+            );
+            // drawing alone also settles it
+            let (_t, mut app) = shown();
+            app.open_help();
+            let all = flat(&draw_app(&mut app, 100, 30));
+            assert!(!app.splash_active());
+            assert!(!all.contains("최정한"), "{all}");
+        }
+
+        #[test]
+        fn a_dialog_open_at_a_key_gets_the_key() {
+            let (_t, mut app) = shown();
+            app.dialog = Some((
+                Dialog::confirm("t", vec!["m".into()]),
+                PendingAction::Notice,
+            ));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "Enter answered the dialog");
+            assert!(!app.splash_active());
+        }
+
+        // ---- small terminals ----
+
+        #[test]
+        fn every_size_down_to_1x1_is_safe() {
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    for (w, h) in [
+                        (1, 1),
+                        (2, 1),
+                        (1, 2),
+                        (3, 3),
+                        (10, 3),
+                        (18, 3),
+                        (20, 5),
+                        (30, 8),
+                        (40, 12),
+                        (52, 15),
+                        (80, 24),
+                        (200, 60),
+                    ] {
+                        let (_t, mut app) = shown();
+                        draw_app(&mut app, w, h);
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn a_terminal_too_small_for_it_skips_it_and_eats_no_key() {
+            let (_t, mut app) = shown();
+            draw_app(&mut app, 10, 2);
+            assert!(!app.splash_active(), "nothing to see, so nothing to close");
+            let from = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Enter);
+            assert!(went_in(&mut app, &from), "Enter was not eaten");
+            // a size that fits keeps it
+            let (_t, mut app) = shown();
+            draw_app(&mut app, 80, 24);
+            assert!(app.splash_active());
+        }
+
+        #[test]
+        fn it_uses_the_dos_palette_with_the_default_theme() {
+            let (_t, mut app) = shown();
+            assert_eq!(app.theme.name, "mdir");
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer();
+            let r = splash::layout(
+                buf.area,
+                Lang::Ko,
+                crate::VERSION,
+                env!("CARGO_PKG_REPOSITORY"),
+            )
+            .unwrap()
+            .rect;
+            let c = &buf[(r.x, r.y)];
+            assert_eq!(c.symbol(), "╔");
+            assert_eq!(c.fg, ratatui::style::Color::Rgb(0xFF, 0xFF, 0xFF));
+            assert_eq!(c.bg, ratatui::style::Color::Rgb(0x00, 0x00, 0xAA));
+        }
+
+        #[test]
+        fn without_truecolor_the_palette_is_mapped_to_256() {
+            let (_t, mut app) = fixture();
+            app.want_splash();
+            let cfg = empty_cfg();
+            app.configure(Some(cfg.path().to_path_buf()), Some("256color"));
+            assert!(app.splash_active());
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer();
+            let r = splash::layout(
+                buf.area,
+                Lang::Ko,
+                crate::VERSION,
+                env!("CARGO_PKG_REPOSITORY"),
+            )
+            .unwrap()
+            .rect;
+            assert!(matches!(
+                buf[(r.x, r.y)].bg,
+                ratatui::style::Color::Indexed(_)
+            ));
+        }
+    }
+
     // ---- HDIR-181: automatic refresh ----
 
     mod auto_refresh {
@@ -28854,6 +29794,59 @@ mod tests {
             start_conflict(app, tmp);
             app.dialog = None;
             assert!(app.job.is_some());
+        }
+
+        #[test]
+        fn a_close_request_asks_while_jobs_run_even_with_confirm_quit_off() {
+            let (tmp, mut app) = fixture_job();
+            app.settings.confirm_quit = false;
+            hold_first(&mut app, &tmp);
+            app.request_quit();
+            assert!(app.running);
+            let (d, _) = app.dialog.as_ref().expect("the quit question");
+            let Dialog::Confirm { danger: true, .. } = d else {
+                panic!("not the red question: {d:?}");
+            };
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn closing_twice_over_an_open_input_still_asks_while_a_job_runs() {
+            for open in ["mkdir", "filter"] {
+                let (tmp, mut app) = fixture_job();
+                hold_first(&mut app, &tmp);
+                match open {
+                    "mkdir" => press(&mut app, KeyCode::F(7)),
+                    _ => app.open_filter(),
+                }
+                app.request_quit();
+                assert!(app.running, "{open}");
+                assert!(quit_text(&app).is_none(), "{open}: nothing is replaced yet");
+                app.request_quit();
+                assert!(app.running, "{open}: the copy is not cut off unasked");
+                assert!(quit_text(&app).is_some_and(|(red, ..)| red), "{open}");
+                assert!(app.job.as_ref().is_some_and(|j| !j.cancelling), "{open}");
+                // "no" goes back with the job alive; asking again and yes quits
+                press(&mut app, KeyCode::Esc);
+                assert!(app.running && app.job.is_some(), "{open}");
+                app.request_quit();
+                app.request_quit();
+                assert!(!app.running, "{open}");
+            }
+        }
+
+        #[test]
+        fn closing_twice_over_a_jobs_question_asks_and_keeps_that_question_waiting() {
+            let (tmp, mut app) = fixture_job();
+            start_conflict(&mut app, &tmp);
+            app.request_quit();
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            app.request_quit();
+            assert!(app.running && quit_text(&app).is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.running && app.job.is_some());
+            assert!(app.pending_conflict.is_some(), "it can be asked again");
         }
 
         /// Let job 1 go on: skip the held file.
