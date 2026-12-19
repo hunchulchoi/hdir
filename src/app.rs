@@ -399,6 +399,7 @@ const MENU_COMPARE: usize = 12;
 const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
 const MENU_COLUMNS: usize = 15;
+const MENU_JUMP: usize = 16;
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -789,9 +790,9 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
         return match action {
             Move | Mkdir | Rename | Delete | Edit | MultiRename | CompareDirs | CompareFiles
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
-            CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree
-            | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-            | Hotlist8 | Hotlist9 => Some(ArchiveBlock::Unsupported),
+            FileJump | CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites
+            | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+            | Hotlist7 | Hotlist8 | Hotlist9 => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1057,6 +1058,8 @@ pub struct App {
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
+    /// The jump to a file below the folder (Ctrl+P), full screen.
+    pub jump: Option<crate::jump_view::JumpView>,
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -1269,6 +1272,7 @@ impl App {
             seen: [None, None],
             tree: None,
             search: None,
+            jump: None,
             compare: None,
             dircmp: None,
             tree_gen: 0,
@@ -1447,6 +1451,7 @@ impl App {
         items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
+        items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -2689,6 +2694,61 @@ impl App {
         }
     }
 
+    /// Ctrl+P: the jump popup on the active panel's folder.
+    fn open_file_jump(&mut self) {
+        if self.active_panel().location.is_remote() {
+            self.status = Some(
+                crate::i18n::t(
+                    "원격 패널에서는 파일 점프를 아직 지원하지 않음",
+                    "Jumping to a file is not available on remote panels yet",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (root, hidden) = (
+            self.active_panel().cwd.clone(),
+            self.active_panel().show_hidden,
+        );
+        self.status = None;
+        // the walker slots are shared with the searches and the tree's walks
+        let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
+        self.jump = Some(crate::jump_view::JumpView::open(
+            root,
+            hidden,
+            true,
+            slots,
+            crate::jump::Config::system(),
+        ));
+    }
+
+    fn tick_jump(&mut self) -> bool {
+        self.jump.as_mut().is_some_and(|j| j.poll())
+    }
+
+    fn handle_jump_key(&mut self, key: KeyEvent) {
+        use crate::jump_view::Event;
+        let page = self.page_height;
+        let Some(view) = self.jump.as_mut() else {
+            return;
+        };
+        match view.key(key, page) {
+            Event::None => {}
+            Event::Close => self.jump = None,
+            Event::View(path) => self.view_path(path),
+            Event::Go(path) => {
+                self.jump = None;
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    self.go_local_dir_focus(
+                        self.active,
+                        dir.to_path_buf(),
+                        Some(name.to_os_string()),
+                    );
+                }
+            }
+        }
+    }
+
     fn tick_search(&mut self) -> bool {
         self.search.as_mut().is_some_and(|s| s.poll())
     }
@@ -3578,6 +3638,7 @@ impl App {
                     MENU_DIRCMP => self.panel_action(Action::CompareDirs),
                     MENU_QUICK => self.panel_action(Action::QuickView),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
+                    MENU_JUMP => self.panel_action(Action::FileJump),
                     _ => {}
                 }
             }
@@ -3674,6 +3735,7 @@ impl App {
             || self.viewer.is_some()
             || self.menu.is_some()
             || self.search.is_some()
+            || self.jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -3712,6 +3774,10 @@ impl App {
         }
         if self.search.is_some() {
             self.handle_search_key(key);
+            return;
+        }
+        if self.jump.is_some() {
+            self.handle_jump_key(key);
             return;
         }
         if self.compare.is_some() {
@@ -3832,6 +3898,7 @@ impl App {
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
+            || self.jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -4524,6 +4591,7 @@ impl App {
             Action::History => self.open_history(),
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
+            Action::FileJump => self.open_file_jump(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
@@ -4703,6 +4771,16 @@ impl App {
             // Keep the answer while the viewer covers the screen: closing it
             // on the same file needs no second read.
             return self.preview.wanted.clone();
+        }
+        if let Some(jump) = &self.jump
+            && self.quick_live()
+        {
+            // the popup covers the panels: the preview follows its cursor
+            return jump.current().map(|hit| PreviewTarget {
+                path: jump.path_of(hit),
+                session: None,
+                archive: None,
+            });
         }
         let panel = self.active_panel();
         if panel.location.is_archive() && self.mode == Mode::Dev {
@@ -5889,6 +5967,7 @@ impl App {
             | self.tick_pair()
             | self.tick_tree()
             | self.tick_search()
+            | self.tick_jump()
             | self.tick_compare()
             | self.tick_dircmp();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -7081,6 +7160,11 @@ impl App {
             };
             PreviewView { title, body }
         });
+        let jump_preview = if self.jump.is_some() && quick {
+            preview_view.clone()
+        } else {
+            None
+        };
         let themes = [self.panel_theme(0), self.panel_theme(1)];
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
@@ -7214,6 +7298,16 @@ impl App {
                 None => hint.to_string(),
             };
             crate::search_view::render(frame, sv, &self.theme, &hint);
+        } else if let Some(jv) = self.jump.as_mut() {
+            let hint = crate::i18n::t(
+                "Enter 이동 · F3 보기 · Tab .gitignore · Esc 닫기",
+                "Enter go · F3 view · Tab .gitignore · Esc close",
+            );
+            let hint = match &self.status {
+                Some(msg) => format!("{} · {hint}", crate::search_view::clean(msg)),
+                None => hint.to_string(),
+            };
+            crate::jump_view::render(frame, jv, &self.theme, &hint, jump_preview);
         } else if let Some(cv) = self.compare.as_mut() {
             let hint = crate::i18n::t(
                 "↑↓ 스크롤 · n/p 다음·이전 차이 · e 같은 줄 숨김 · Esc 닫기",
@@ -7786,7 +7880,8 @@ mod tests {
                 "파일 내용 비교 (Ctrl+K)",
                 "폴더 비교 (Ctrl+Y)",
                 "빠른 보기 (Ctrl+Q)",
-                "열 구성 전환 (Ctrl+L)"
+                "열 구성 전환 (Ctrl+L)",
+                "파일 점프 (Ctrl+P)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -11240,6 +11335,299 @@ mod tests {
         }
     }
 
+    // ---- HDIR-172: jump to a file below the folder ----
+
+    mod file_jump {
+        use super::*;
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+        /// `adir/inner.txt`, `bdir/한글 폴더/내 파일.md`, `bdir/it's q.rs`,
+        /// `f.txt`, `.h`, and an ignored `build/` in a repository.
+        fn jump_app() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            let r = t.path();
+            fs::create_dir_all(r.join("bdir/한글 폴더")).unwrap();
+            fs::write(r.join("bdir/한글 폴더/내 파일.md"), "찾을 글자\n").unwrap();
+            fs::write(r.join("bdir/it's q.rs"), "fn q() {}\n").unwrap();
+            fs::create_dir_all(r.join("build/out")).unwrap();
+            fs::write(r.join("build/out/inner.o"), "").unwrap();
+            fs::create_dir(r.join(".git")).unwrap();
+            fs::write(r.join(".gitignore"), "build/\n").unwrap();
+            app.preview_debounce = Duration::ZERO;
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        fn ctrl_p(app: &mut App) {
+            press_mods(app, KeyCode::Char('p'), CTRL);
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        /// Tick until the results are for what was typed and the walk is over.
+        fn settle_jump(app: &mut App) {
+            let start = Instant::now();
+            while !app.jump.as_ref().is_some_and(|j| {
+                j.is_fresh() && matches!(j.state(), crate::jump_view::State::Done { .. })
+            }) {
+                assert!(start.elapsed() < Duration::from_secs(10), "jump timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn texts(app: &App) -> Vec<String> {
+            let jump = app.jump.as_ref().expect("the popup is open");
+            jump.hits.iter().map(|h| h.text.clone()).collect()
+        }
+
+        #[test]
+        fn ctrl_p_opens_the_popup_and_esc_leaves_the_panel_as_it_was() {
+            let (_t, mut app) = jump_app();
+            cursor_to(&mut app, "f.txt");
+            let (cwd, shown) = (app.panels[0].cwd.clone(), name_at(&app, 0));
+            ctrl_p(&mut app);
+            assert!(app.jump.is_some());
+            assert_eq!(
+                app.jump.as_ref().unwrap().root,
+                cwd,
+                "the active panel's folder"
+            );
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.jump.is_none());
+            settle(&mut app);
+            assert_eq!((app.panels[0].cwd.clone(), name_at(&app, 0)), (cwd, shown));
+            assert_eq!(app.active, 0);
+        }
+
+        #[test]
+        fn alt_p_opens_it_too_and_the_vim_menu_key_still_opens_the_menu() {
+            let (_t, mut app) = jump_app();
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+            assert!(app.jump.is_some());
+            press(&mut app, KeyCode::Esc);
+            app.settings.keymap = crate::keymap::Keymap::preset("vim").unwrap();
+            ctrl_p(&mut app);
+            assert!(
+                app.jump.is_none() && app.menu.is_some(),
+                "Ctrl+P is the menu in vim"
+            );
+            app.menu = None;
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+            assert!(app.jump.is_some());
+        }
+
+        #[test]
+        fn enter_goes_to_the_folder_of_the_file_with_the_cursor_on_it() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app)[0], "adir/inner.txt", "{:?}", texts(&app));
+            let want = app.panels[0].cwd.join("adir");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_none());
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, want);
+            assert_eq!(name_at(&app, 0), "inner.txt");
+        }
+
+        #[test]
+        fn a_folder_hit_goes_to_its_parent_with_the_cursor_on_the_folder() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "한글");
+            settle_jump(&mut app);
+            assert!(app.jump.as_ref().unwrap().hits[0].is_dir);
+            let want = app.panels[0].cwd.join("bdir");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, want);
+            assert_eq!(name_at(&app, 0), "한글 폴더");
+        }
+
+        #[test]
+        fn a_name_with_a_quote_and_a_space_opens_the_right_file() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "it's q");
+            settle_jump(&mut app);
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(name_at(&app, 0), "it's q.rs");
+        }
+
+        #[test]
+        fn f3_views_the_hit_and_esc_comes_back_to_the_popup() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            let want = app.panels[0].cwd.join("adir").join("inner.txt");
+            press(&mut app, KeyCode::F(3));
+            assert_eq!(app.viewer.as_ref().unwrap().path, want);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_none() && app.jump.is_some());
+            assert_eq!(app.jump.as_ref().unwrap().query, "inner", "as it was left");
+        }
+
+        #[test]
+        fn hidden_files_follow_the_panel_and_ignored_ones_follow_the_toggle() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            type_text(&mut app, "inner");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app), ["adir/inner.txt"], "build/ is ignored");
+            press(&mut app, KeyCode::Tab);
+            settle_jump(&mut app);
+            assert!(
+                texts(&app).contains(&"build/out/inner.o".to_string()),
+                "{:?}",
+                texts(&app)
+            );
+            press(&mut app, KeyCode::Esc);
+            // `.h` is hidden until the panel shows hidden files
+            ctrl_p(&mut app);
+            type_text(&mut app, "'.h");
+            settle_jump(&mut app);
+            assert!(texts(&app).is_empty(), "{:?}", texts(&app));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('.'));
+            ctrl_p(&mut app);
+            type_text(&mut app, "'.h");
+            settle_jump(&mut app);
+            assert_eq!(texts(&app), [".h"]);
+        }
+
+        #[test]
+        fn a_remote_panel_and_an_archive_refuse_with_a_message() {
+            let (_t, mut app) = jump_app();
+            let a = |app: &mut App, loc: &str| {
+                ctrl_p(app);
+                assert!(app.jump.is_none(), "{loc}");
+                assert!(app.status.is_some(), "{loc}");
+            };
+            // an archive panel
+            let zip = app.panels[0].cwd.join("a.zip");
+            super::archive_app::make_zip(&zip);
+            app.panels[0].reload();
+            cursor_to(&mut app, "a.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.active_panel().location.is_archive());
+            app.status = None;
+            a(&mut app, "archive");
+            assert_eq!(app.status, Some(archive_unsupported()));
+        }
+
+        #[test]
+        fn the_walker_slots_are_shared_and_a_taken_set_makes_it_wait() {
+            use std::sync::atomic::Ordering::SeqCst;
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = jump_app();
+                app.walkers_live.store(TREE_WALKERS, SeqCst);
+                ctrl_p(&mut app);
+                let v = app.jump.as_ref().expect("the popup opens");
+                assert_eq!(v.state(), crate::jump_view::State::Waiting);
+                assert!(draw_text(&mut app, 80, 10).contains("Waiting"));
+                app.walkers_live.store(0, SeqCst);
+                type_text(&mut app, "inner");
+                settle_jump(&mut app);
+                assert_eq!(texts(&app), ["adir/inner.txt"]);
+                // and the walk's slot is back once it is over
+                let start = Instant::now();
+                while app.walkers_live.load(SeqCst) != 0 {
+                    assert!(start.elapsed() < Duration::from_secs(5), "slot kept");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+        }
+
+        #[test]
+        fn the_menu_and_the_help_list_it() {
+            let (_t, mut app) = jump_app();
+            app.open_main_menu();
+            let items = menu_items(&app);
+            assert!(items[MENU_JUMP].contains("Ctrl+P"), "{items:?}");
+            for _ in 0..MENU_JUMP {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.jump.is_some());
+            app.jump = None;
+            app.open_help();
+            let help = page_text(&app);
+            assert!(
+                help.contains("Ctrl+P") && help.contains("하위 파일로 바로 이동"),
+                "{help}"
+            );
+        }
+
+        #[test]
+        fn the_popup_is_drawn_full_screen_at_80_columns_in_both_languages() {
+            for (lang, title, hint) in [
+                (crate::i18n::Lang::En, "Jump to file", "Enter go"),
+                (crate::i18n::Lang::Ko, "파일 점프", "Enter 이동"),
+            ] {
+                crate::i18n::with_lang(lang, || {
+                    let (_t, mut app) = jump_app();
+                    ctrl_p(&mut app);
+                    type_text(&mut app, "inner");
+                    settle_jump(&mut app);
+                    let rows = draw_app(&mut app, 80, 10);
+                    assert!(rows[0].contains(title), "{}", rows[0]);
+                    assert!(rows[1].starts_with("│> inner"), "{}", rows[1]);
+                    assert!(rows[3].contains("adir/inner.txt"), "{}", rows[3]);
+                    assert!(rows[9].contains(hint), "{}", rows[9]);
+                    assert!(
+                        !rows.iter().any(|r| r.contains("F10")),
+                        "the panels are covered"
+                    );
+                });
+            }
+        }
+
+        #[test]
+        fn quick_view_follows_the_popups_cursor() {
+            let (_t, mut app) = jump_app();
+            fs::write(app.panels[0].cwd.join("adir/inner.txt"), "zebra stripes\n").unwrap();
+            fs::write(
+                app.panels[0].cwd.join("adir/inner2.txt"),
+                "quagga stripes\n",
+            )
+            .unwrap();
+            cursor_to(&mut app, "f.txt");
+            press_mods(&mut app, KeyCode::Char('q'), CTRL);
+            ctrl_p(&mut app);
+            type_text(&mut app, "adir/inner");
+            settle_jump(&mut app);
+            settle_preview(&mut app);
+            let screen = draw_text(&mut app, 100, 12);
+            assert!(screen.contains("zebra stripes"), "{screen}");
+            press(&mut app, KeyCode::Down);
+            settle_preview(&mut app);
+            let screen = draw_text(&mut app, 100, 12);
+            assert!(screen.contains("quagga stripes"), "{screen}");
+            // closing the popup gives the preview back to the panel's cursor
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert_eq!(
+                app.preview.wanted.as_ref().map(|t| t.path.clone()),
+                app.active_panel()
+                    .current()
+                    .map(|e| app.active_panel().cwd.join(&e.os_name))
+            );
+        }
+    }
+
     // ---- HDIR-97: directory tree ----
 
     fn settle_tree(app: &mut App) {
@@ -13386,7 +13774,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_COLUMNS + 1);
+            assert_eq!(items.len(), MENU_JUMP + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -13691,7 +14079,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_COLUMNS + 1);
+            assert_eq!(menu_items(&app).len(), MENU_JUMP + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -13832,7 +14220,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_COLUMNS + 1);
+            assert_eq!(menu_items(&app).len(), MENU_JUMP + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -18134,6 +18522,19 @@ mod tests {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn ctrl_p_on_a_remote_panel_says_it_is_not_available_yet() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            assert!(app.jump.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("원격 패널에서는 파일 점프를 아직 지원하지 않음")
+            );
         }
 
         #[test]

@@ -21,6 +21,8 @@ pub mod fuzzy;
 pub mod i18n;
 pub mod icons;
 pub mod job;
+pub mod jump;
+pub mod jump_view;
 pub mod keymap;
 pub mod launcher;
 pub mod loader;
