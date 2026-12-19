@@ -88,6 +88,8 @@ pub enum Action {
     QuickView,
     /// Switch the active panel to the next Classic column set.
     CycleColumns,
+    /// Copy the full paths of the selection (or cursor entry) to the clipboard.
+    CopyPath,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -383,6 +385,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
+    (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
     // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit
     // is taken. Bind them under [keys.bind] to a key your terminal sends.
@@ -1293,6 +1296,46 @@ mod tests {
             look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
             Some(Action::CycleColumns)
         );
+    }
+
+    #[test]
+    fn copy_path_has_ctrl_insert_and_alt_c_in_every_preset_only_in_the_panel() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Insert, CTRL),
+                Some(Action::CopyPath),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('c'), ALT),
+                Some(Action::CopyPath),
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::CopyPath).len(), 2);
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('c'), ALT),
+                None,
+                "{name}"
+            );
+            // plain Insert and c keep their meaning
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Insert, NONE),
+                Some(Action::ToggleSelect)
+            );
+        }
+        assert_eq!(
+            "Ctrl+Insert".parse::<KeySpec>().unwrap().to_string(),
+            "Ctrl+Insert"
+        );
+        assert_eq!(Action::from_name("copy_path"), Some(Action::CopyPath));
+        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+E\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            Some(Action::CopyPath)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Insert, CTRL), None);
     }
 
     #[test]

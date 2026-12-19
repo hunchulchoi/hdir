@@ -115,6 +115,7 @@ source /path/to/hdir/shell/hdir.fish
 | `*` | 선택 반전 (파일만) | Ctrl+K / Alt+K | 파일 내용 비교 |
 | Ctrl+Y / Alt+Y | 폴더 비교·선택 복사 | Ctrl+Q / Alt+Q | 빠른 보기 (반대편 패널에 미리보기) |
 | Ctrl+L / Alt+L | 열 구성 전환 (활성 패널, `[columns]`) | Alt+= / Alt+- | 커서 파일과 같은 확장자 선택 / 해제 |
+| Ctrl+Insert / Alt+C | 경로 복사 (선택 항목, 없으면 커서 항목, 클립보드) | | |
 
 즐겨찾기(F11 / Alt+D, Total Commander의 핫리스트 방식): 첫 줄 "+ 현재 폴더 추가"에서 Enter로 지금 폴더를 추가하고, 목록에서 Enter로 활성 패널을 그 폴더로 옮기며, Delete/F8로 지웁니다. 항목마다 이름(라벨)을 붙일 수 있어, 라벨이 있으면 라벨 뒤에 흐린 `~` 경로가 나오고 없으면 경로만 나옵니다. 목록 안의 키는 다음과 같습니다.
 
@@ -228,6 +229,8 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 `icons`는 패널 목록(Classic·Dev, 원격 패널, 휴지통 보기)에서 이름 앞에 붙는 파일 종류 아이콘을 정합니다. 값은 `"auto"`(기본), `"nerd"`(항상 켬), `"none"`(항상 끔)입니다. `auto`는 Windows Terminal에서 현재 프로필의 글꼴(`settings.json`의 `font.face`, 없으면 `profiles.defaults`)이 Nerd Font일 때만 켭니다. 글꼴 이름에 "Nerd Font"가 들어 있거나 ` NF`·` NFM`·` NFP`로 끝나는 경우입니다. 프로필을 찾지 못하는 경우(`WT_PROFILE_ID`가 없는 예전 버전, `settings.json`에 없는 프로필)에는 기본값(`profiles.defaults`)의 글꼴을 봅니다. Windows Terminal 안에서 실행한 프로그램은 `WT_SESSION`을 그대로 물려받으므로, 거기서 아이콘이 네모로 보이면 `icons = "none"`으로 끄세요. 그 밖의 터미널(conhost, macOS·Linux 터미널)은 글꼴을 알 수 없어 꺼진 채로 두므로, Nerd Font를 쓰고 있다면 `icons = "nerd"`로 직접 켜세요. 아이콘은 글리프 한 칸과 공백 한 칸, 모두 2칸을 차지하며 이름 칸에서 그만큼 줄어듭니다. 글꼴은 [Nerd Font](https://www.nerdfonts.com/) v3여야 하며, 아니면 깨져 보입니다. 모호한 폭 문자를 2칸으로 그리는 터미널에서는 열이 어긋날 수 있습니다. CJK 코드 페이지의 예전 Windows 콘솔, iTerm2의 "Ambiguous characters are double-width", VTE의 ambiguous-width=2가 그렇습니다. Windows Terminal이나 기본 설정을 권합니다. 디렉터리 트리(Alt+F10)에서는 파일 아이콘 대신 폴더의 열림·닫힘 표시(`[+]`·`[-]`)가 같은 설정을 따라 Nerd Font 네모로 바뀝니다.
 
+`clipboard`는 경로 복사(Ctrl+Insert / Alt+C)가 쓸 방법을 정합니다. `"auto"`(기본)는 hdir이 SSH 세션 안에서 돌면(`SSH_CONNECTION`·`SSH_TTY`) 터미널에 OSC 52 시퀀스를 보내고, 아니면 OS 명령(macOS `pbcopy`, Linux `wl-copy`·`xclip`·`xsel`, Windows `clip.exe`)을 쓰며, 명령이 없으면 OSC 52로 갑니다. `"osc52"`는 항상 OSC 52, `"off"`는 OS 명령만 씁니다. 선택한 항목(없으면 커서 항목, `..` 제외)의 전체 경로를 줄바꿈으로 이어 복사하며, 원격 패널에서는 원격 경로 문자열 그대로입니다. 이름에 제어 문자(개행 포함)가 있거나 UTF-8이 아니면 붙여 넣을 때 줄이 갈리거나 셸에서 실행될 수 있어 전체를 복사하지 않고 알립니다. OSC 52는 base64로 약 75000바이트까지이며 넘으면 자르지 않고 복사를 거부합니다. OSC 52를 쓰려면 터미널이 지원·허용해야 하고, tmux 안에서는 `set -g set-clipboard on`과 `set -g allow-passthrough on` 중 하나만 켜져 있으면 됩니다(두 형식을 모두 보냅니다). Linux에서 화면(`WAYLAND_DISPLAY`·`DISPLAY`)이 없으면 `xclip` 등이 설치돼 있어도 OS 명령이 없는 것으로 봅니다. OS 명령은 별도 스레드에서 3초 안에 끝나야 하며 실패하면 상태 줄에 알립니다.
+
 `[columns]`는 클래식 화면 목록에 보일 열과 그 순서를 정합니다. `classic`은 기본 열 구성이고 `sets`는 Ctrl+L(Alt+L, F9 메뉴)로 넘겨 보는 추가 구성들입니다. 설정이 없으면 지금까지와 똑같은 `["name", "ext", "size", "date", "time"]`입니다. 열 이름은 `name`(이름, 항상 있어야 하며 빠지면 맨 앞에 넣고 경고), `ext`(확장자), `size`(크기, 폴더는 `[ SubDir ]`), `date`, `time`, `mtime`(날짜+시간), `perm`(권한: 유닛스는 `rwxr-xr-x`, setuid/setgid/sticky는 `s`/`t`; Windows 로컬 폴더는 읽기 전용·숨김·시스템·보관 속성 `RHSA`), `owner`(소유자 이름, 유닛스 로컬 폴더만), `link`(심볼릭 링크가 가리키는 경로)입니다. 모르는 이름이나 중복은 경고하고 무시하며, 빈 목록이면 경고하고 기본값을 씁니다. `sets`는 목록의 목록이라 첫 번째가 구성 2, 두 번째가 구성 3이고, 키를 누를 때마다 기본 → 2 → 3 → 기본으로 돕니다. 구성은 패널마다 따로이며 이번 실행에서만 유지되고(설정을 다시 읽어 구성이 줄면 기본으로 돌아감), 기본이 아니면 경로 옆에 `[열 2]`처럼 표시됩니다. `name`은 남는 폭을 모두 쓰고 나머지 열은 제 폭을 가지며, 목록이 좁아지면 `name`을 뺀 열이 오른쪽부터 사라집니다. 기본 구성은 예전과 같은 규칙으로 좁아집니다. 소유자·링크 대상·속성은 폴더를 읽는 작업 스레드가 모으므로 화면을 그릴 때 따로 파일을 읽지 않습니다. 원격 패널은 권한만 보여 주고 소유자·링크 대상은 비워 두며, 압축 파일 안은 권한만 있으면 보여 줍니다. 휴지통 보기와 개발 모드(Ctrl+T) 목록은 이 설정을 따르지 않습니다. 키는 `[keys.bind]`의 `cycle_columns`로 바꿀 수 있습니다.
 
 전체 예시입니다(이 블록은 테스트에서 경고 없이 읽히는지 검사합니다).
@@ -239,6 +242,9 @@ lang = "ko"
 
 # 파일 아이콘: "auto"(기본, Windows Terminal의 글꼴이 Nerd Font일 때만 켬), "nerd"(항상), "none"(끔)
 icons = "auto"
+
+# 경로 복사(Ctrl+Insert / Alt+C): "auto"(기본, SSH 안이면 OSC 52, 아니면 OS 명령), "osc52", "off"
+clipboard = "auto"
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]
