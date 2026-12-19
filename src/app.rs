@@ -3172,6 +3172,16 @@ impl App {
     /// the end out, so a held one stays dropped. Any other key is delivered
     /// and ends the window: Enter was let go.
     fn palette_guard_drops(&mut self, key: &KeyEvent) -> bool {
+        // "delete⏎y" pasted: no key within a few ms of the Enter that ran the
+        // command was typed by a person, so none answers its confirmation
+        if key.code != KeyCode::Esc
+            && matches!(self.dialog, Some((Dialog::Confirm { .. }, _)))
+            && self
+                .palette_ran_at
+                .is_some_and(|at| at.elapsed() < self.palette_paste_gap)
+        {
+            return true;
+        }
         let Some(until) = self.palette_guard_until else {
             return false;
         };
@@ -3182,16 +3192,6 @@ impl App {
         }
         if key.code == KeyCode::Enter {
             self.palette_guard_until = Some(now + self.palette_settle);
-            return true;
-        }
-        // "delete⏎y" pasted: a confirmation key within a few ms of the
-        // Enter that ran the command was not typed by a person
-        let pasted = self
-            .palette_ran_at
-            .is_some_and(|at| now.saturating_duration_since(at) < self.palette_paste_gap);
-        let confirm = matches!(self.dialog, Some((Dialog::Confirm { .. }, _)))
-            && matches!(key.code, KeyCode::Char('y' | 'Y'));
-        if pasted && confirm {
             return true;
         }
         self.palette_guard_until = None;
@@ -26815,6 +26815,7 @@ mod tests {
         #[test]
         fn every_dropped_enter_pushes_the_end_of_the_window_out() {
             let (_t, mut app, _f) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
             app.palette_settle = Duration::from_secs(3600);
             press(&mut app, KeyCode::Down);
             run(&mut app, "delete");
@@ -26847,6 +26848,7 @@ mod tests {
         #[test]
         fn after_the_quiet_the_enter_answers_as_usual() {
             let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
             app.palette_settle = Duration::from_secs(3600);
             press(&mut app, KeyCode::Down);
             run(&mut app, "delete");
@@ -26864,6 +26866,7 @@ mod tests {
         #[test]
         fn with_no_window_the_dialog_answers_at_once() {
             let (_t, mut app, fake) = fixture_trash();
+            app.palette_paste_gap = Duration::ZERO;
             app.palette_settle = Duration::ZERO;
             press(&mut app, KeyCode::Down);
             run(&mut app, "delete");
@@ -27127,6 +27130,10 @@ mod tests {
             press(&mut app, KeyCode::Down);
             run(&mut app, "delete");
             assert!(matches!(&app.dialog, Some((Dialog::Confirm { .. }, _))));
+            // whatever the paste holds between the two
+            press(&mut app, KeyCode::Char(' '));
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Enter);
             press(&mut app, KeyCode::Char('y'));
             assert!(app.dialog.is_some(), "pasted, not typed");
             wait_idle(&mut app);

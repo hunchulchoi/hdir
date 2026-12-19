@@ -824,7 +824,8 @@ mod tests {
     fn all_lists_every_variant_of_the_enum() {
         // read the enum's own source: a variant added without a place in
         // `ALL` (and so without a decision in `offer`) fails here
-        let src = include_str!("keymap.rs");
+        // (a checkout may have CRLF line ends)
+        let src = include_str!("keymap.rs").replace("\r\n", "\n");
         let body = src.split("pub enum Action {").nth(1).unwrap();
         let body = body.split("\n}\n").next().unwrap();
         let names: Vec<&str> = body
