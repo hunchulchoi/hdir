@@ -913,6 +913,58 @@ impl RemoteEntry {
     }
 }
 
+/// Build `chmod [-R] <04o> -- <paths...>` for a remote Unix host.
+pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
+    let mut cmd = if recursive {
+        format!("chmod -R {:04o} --", mode & 0o7777).into_bytes()
+    } else {
+        format!("chmod {:04o} --", mode & 0o7777).into_bytes()
+    };
+    for p in paths {
+        cmd.push(b' ');
+        cmd.extend_from_slice(&sh_quote(p));
+    }
+    cmd
+}
+
+/// Toggle execute bits on remote non-symlink entries without following symlinks.
+pub fn toggle_exec_cmd(paths: &[&[u8]]) -> Vec<u8> {
+    let mut cmd = b"for p in".to_vec();
+    for p in paths {
+        cmd.push(b' ');
+        cmd.extend_from_slice(&sh_quote(p));
+    }
+    cmd.extend_from_slice(
+        b"; do if [ -L \"$p\" ]; then :; elif [ -x \"$p\" ]; then chmod a-x -- \"$p\" || exit $?; else chmod a+x -- \"$p\" || exit $?; fi; done",
+    );
+    cmd
+}
+
+/// Build `chown [-h] [-R] -- <spec> <paths...>` for a remote Unix host.
+/// Uses `-h` when not recursive so symlinks are not dereferenced.
+pub fn chown_cmd(spec: &str, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
+    let mut cmd = if recursive {
+        b"chown -R -h -- ".to_vec()
+    } else {
+        b"chown -h -- ".to_vec()
+    };
+    cmd.extend_from_slice(&sh_quote(spec.as_bytes()));
+    for p in paths {
+        cmd.push(b' ');
+        cmd.extend_from_slice(&sh_quote(p));
+    }
+    cmd
+}
+
+/// Build `ln -s -- <target> <link_path>` for a remote Unix host.
+pub fn symlink_cmd(target: &[u8], link_path: &[u8]) -> Vec<u8> {
+    let mut cmd = b"ln -s -- ".to_vec();
+    cmd.extend_from_slice(&sh_quote(target));
+    cmd.push(b' ');
+    cmd.extend_from_slice(&sh_quote(link_path));
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2019,5 +2071,28 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert_eq!(have, want);
         assert_eq!(std::fs::read_dir(back.path()).unwrap().count(), names.len());
         sh(&cat(&[b"rm -rf -- ", &sh_quote(base)]));
+    }
+
+    #[test]
+    fn chmod_chown_toggle_exec_and_symlink_cmds_escape_paths() {
+        let p1 = b"/srv/a b/it's.sh";
+        let p2 = b"/srv/-dash";
+        let c = String::from_utf8(chmod_cmd(0o755, false, &[p1, p2])).unwrap();
+        assert_eq!(c, "chmod 0755 -- '/srv/a b/it'\\''s.sh' '/srv/-dash'");
+
+        let cr = String::from_utf8(chmod_cmd(0o644, true, &[p1])).unwrap();
+        assert_eq!(cr, "chmod -R 0644 -- '/srv/a b/it'\\''s.sh'");
+
+        let te = String::from_utf8(toggle_exec_cmd(&[p1])).unwrap();
+        assert!(te.contains("'/srv/a b/it'\\''s.sh'"));
+        assert!(te.contains("[ -L \"$p\" ]"));
+        assert!(te.contains("chmod a-x -- \"$p\""));
+        assert!(te.contains("chmod a+x -- \"$p\""));
+
+        let co = String::from_utf8(chown_cmd("alice:staff", true, &[p1])).unwrap();
+        assert_eq!(co, "chown -R -h -- 'alice:staff' '/srv/a b/it'\\''s.sh'");
+
+        let ln = String::from_utf8(symlink_cmd(p1, b"/srv/link name")).unwrap();
+        assert_eq!(ln, "ln -s -- '/srv/a b/it'\\''s.sh' '/srv/link name'");
     }
 }

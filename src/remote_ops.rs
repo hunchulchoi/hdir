@@ -11,9 +11,9 @@ use crate::preview::{self, Limits, Preview};
 use crate::remote::{
     DELETE_NO_CWD, DELETE_NO_HOME, DELETE_PROTECTED, PREVIEW_BROKEN, PREVIEW_DIR, PREVIEW_MISSING,
     PREVIEW_SPECIAL, REMOTE_DIR_CAP, RENAME_EXISTS, REPLACE_BACKUP_KEPT, REPLACE_CHANGED,
-    REPLACE_GROUP, REPLACE_NOT_OWNER, REPLACE_RESTORED, REPLACE_SIZE, UNSAFE_DIR, delete_cmd,
-    mkdir_cmd, mktemp_cmd, preview_cmd, rename_cmd, replace_cmd, resolve_cmd, rm_file_cmd,
-    rmdir_cmd, stamp_cmd,
+    REPLACE_GROUP, REPLACE_NOT_OWNER, REPLACE_RESTORED, REPLACE_SIZE, UNSAFE_DIR, chmod_cmd,
+    chown_cmd, delete_cmd, mkdir_cmd, mktemp_cmd, preview_cmd, rename_cmd, replace_cmd,
+    resolve_cmd, rm_file_cmd, rmdir_cmd, stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
 use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line};
@@ -96,6 +96,67 @@ pub fn rename(s: &RemoteSession, from: &Path, new_name: &str) -> Result<PathBuf,
 /// `rmdir` (only an empty directory goes away).
 pub fn rmdir(s: &RemoteSession, path: &Path) -> Result<(), String> {
     run_ok(s, &rmdir_cmd(&remote_bytes(path.as_os_str()))).map(|_| ())
+}
+
+/// `chmod [-R] <mode> -- <paths...>` on a remote Unix host.
+pub fn chmod(
+    s: &RemoteSession,
+    mode: u32,
+    recursive: bool,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let raw: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|p| remote_bytes(p.as_os_str()).into_owned())
+        .collect();
+    let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+    run_ok(s, &chmod_cmd(mode, recursive, &refs)).map(|_| ())
+}
+
+/// Toggle execute bits on remote non-symlink entries.
+pub fn toggle_exec(s: &RemoteSession, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let raw: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|p| remote_bytes(p.as_os_str()).into_owned())
+        .collect();
+    let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+    run_ok(s, &toggle_exec_cmd(&refs)).map(|_| ())
+}
+
+/// `chown [-R] -h -- <spec> <paths...>` on a remote Unix host.
+pub fn chown(
+    s: &RemoteSession,
+    spec: &str,
+    recursive: bool,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let raw: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|p| remote_bytes(p.as_os_str()).into_owned())
+        .collect();
+    let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+    run_ok(s, &chown_cmd(spec, recursive, &refs)).map(|_| ())
+}
+
+/// `ln -s -- <target> <link_path>` on a remote Unix host.
+pub fn symlink(s: &RemoteSession, target: &Path, link_path: &Path) -> Result<(), String> {
+    run_ok(
+        s,
+        &symlink_cmd(
+            &remote_bytes(target.as_os_str()),
+            &remote_bytes(link_path.as_os_str()),
+        ),
+    )
+    .map(|_| ())
 }
 
 /// `cwd` as bytes and `names` as bytes, refusing anything that is not a
