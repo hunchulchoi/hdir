@@ -51,9 +51,11 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 - 리뷰 요약을 PR 본문과 Plane 이슈 코멘트에 기록.
 
 ## 6. Linux 테스트
-- 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 서버에서 검증한다.
-- 서버: `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone).
-- 절차: 브랜치를 push한 뒤 서버에서 같은 브랜치를 맞추고 게이트 실행.
+- 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 컴퓨터에서 검증한다.
+- 기본: 맥북의 리눅스 컨테이너 두 대(Ubuntu 24.04, Rocky 9, arm64). 접속 정보는 `.env`의 `TEST_UBUNTU_*`, `TEST_ROCKY_*`에 있다. 일반 사용자 `hdir`의 `~/hdir`에서 아래 stage와 같은 순서로 실행한다(root로 돌리면 권한 테스트가 틀린다).
+- x86_64는 Ubuntu 컴퓨터에서 개발하는 세션이 PR 전에 확인한다. 서버로도 쓰는 컴퓨터라 코어 2개까지만 쓴다(`taskset -c 0,1 nice -n 10`).
+- 예비: stage 서버. 컨테이너를 쓸 수 없을 때만 쓴다(2026-12-19 유선 랜 끊김이 잦았음). 실제 ssh 테스트의 접속 상대는 계속 stage다.
+  - `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone)
   ```sh
   git push
   ssh choi@stage.devfor.link 'cd /home/choi/workspace/project/hdir && git fetch -q origin && git checkout -q <branch> && git reset -q --hard origin/<branch> && source ~/.cargo/env && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test'

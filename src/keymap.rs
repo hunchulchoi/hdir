@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     CursorUp,
@@ -36,6 +36,10 @@ pub enum Action {
     Enter,
     Parent,
     SwitchPanel,
+    /// The left panel becomes the active one.
+    FocusLeft,
+    /// The right panel becomes the active one.
+    FocusRight,
     ToggleSelect,
     ToggleHidden,
     View,
@@ -64,6 +68,10 @@ pub enum Action {
     Tree,
     /// Find files by name / content under the panel's folder (Alt+F7).
     FindFiles,
+    /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
+    FileJump,
+    /// Search every command by name and run it (Ctrl+E).
+    CommandPalette,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -75,6 +83,8 @@ pub enum Action {
     /// Select / unselect the files with the cursor file's extension.
     SelectSameExt,
     UnselectSameExt,
+    /// Show the properties of the cursor entry in a popup.
+    Properties,
     /// Rename the selected items by a template, a counter and find / replace.
     MultiRename,
     /// Compare two files side by side.
@@ -86,6 +96,8 @@ pub enum Action {
     QuickView,
     /// Switch the active panel to the next Classic column set.
     CycleColumns,
+    /// Copy the full paths of the selection (or cursor entry) to the clipboard.
+    CopyPath,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,
@@ -112,7 +124,14 @@ pub enum Action {
     /// Tree: open / close the folder under the cursor.
     Expand,
     Collapse,
+    /// Tree: open / close every folder below the one under the cursor.
+    ExpandAll,
+    CollapseAll,
     CancelJob,
+    /// The list of copy / move / delete jobs: running, waiting, finished.
+    JobList,
+    /// Go to the home folder (the server's own on a remote panel).
+    GoHome,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -156,6 +175,15 @@ impl Action {
         .iter()
         .position(|a| *a == self)
         .map(|i| i + 1)
+    }
+
+    /// The snake_case name `config.toml` uses for this action (the inverse
+    /// of [`Action::from_name`]).
+    pub fn name(self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(s)) => s,
+            _ => String::new(),
+        }
     }
 
     /// Parse a snake_case action name (as used in config files).
@@ -347,6 +375,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::Parent, &["Backspace"]),
     (A::SwitchPanel, &["Tab"]),
+    (A::FocusLeft, &["Left"]),
+    (A::FocusRight, &["Right"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::ToggleHidden, &["."]),
     (A::View, &["F3", "Alt+3"]),
@@ -371,6 +401,13 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
     (A::FindFiles, &["Alt+F7", "Alt+G"]),
+    // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
+    // jumps with Alt+P.
+    (A::FileJump, &["Ctrl+P", "Alt+P"]),
+    // Ctrl+E reaches every terminal (Ctrl+Shift+P is Windows Terminal's own
+    // palette and is not told apart from Ctrl+P elsewhere); Alt+X is Emacs'
+    // M-x, for terminals that send Alt.
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -378,6 +415,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
+    (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     // Hotlist1..Hotlist9 have no default key: Ctrl+digit is not sent by
     // legacy terminals (Ctrl+3 is Esc, Ctrl+8 is Backspace) and Alt+digit
     // is taken. Bind them under [keys.bind] to a key your terminal sends.
@@ -387,7 +425,15 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectSameExt, &["Alt+="]),
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
+    (A::JobList, &["Alt+J"]),
 ];
+
+/// `~` goes home in every preset.
+const GO_HOME_KEYS: &[(Action, &[&str])] = &[(A::GoHome, &["~"])];
+
+/// The properties popup, the same in every preset: Alt+I first (Windows
+/// Terminal keeps Alt+Enter for full screen).
+const PROPERTIES_KEYS: &[(Action, &[&str])] = &[(A::Properties, &["Alt+I", "Alt+Enter"])];
 
 const MDIR_VIEWER: &[(Action, &[&str])] = &[
     (A::CursorUp, &["Up"]),
@@ -439,9 +485,14 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Parent, &["Backspace"]),
     (A::Cancel, &["Esc"]),
     (A::SwitchPanel, &["Tab"]),
+    (A::FocusLeft, &["Left"]),
+    (A::FocusRight, &["Right"]),
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    // the trash view says it cannot open the palette
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
+    (A::JobList, &["Alt+J"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -480,6 +531,9 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::End, &["End"]),
     (A::Expand, &["Right", "+"]),
     (A::Collapse, &["Left", "-", "Backspace"]),
+    (A::ExpandAll, &["*"]),
+    (A::CollapseAll, &["_"]),
+    (A::Search, &["/", "Ctrl+F"]),
     (A::Enter, &["Enter"]),
     (A::Cancel, &["Esc", "Alt+F10"]),
 ];
@@ -575,6 +629,8 @@ impl Keymap {
         km.add_table(Context::Search, MDIR_SEARCH);
         km.add_table(Context::Compare, MDIR_COMPARE);
         km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
+        km.add_table(Context::Panel, PROPERTIES_KEYS);
+        km.add_table(Context::Panel, GO_HOME_KEYS);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -681,6 +737,7 @@ fn apply_section(
 ) {
     let mut names: Vec<&String> = section.keys().collect();
     names.sort();
+    let mut wanted: Vec<(&String, Action, Vec<KeySpec>)> = Vec::new();
     for name in names {
         let Some(action) = Action::from_name(name) else {
             warns.push(format!("[{section_name}] unknown action '{name}' ignored"));
@@ -708,8 +765,13 @@ fn apply_section(
         if specs.is_empty() && bad > 0 {
             continue; // nothing usable: keep the preset binding
         }
-        let list = km.maps.entry(ctx).or_default();
-        list.retain(|(_, a)| *a != action);
+        wanted.push((name, action, specs));
+    }
+    let list = km.maps.entry(ctx).or_default();
+    // every configured action first gives up its default keys, so a key moved
+    // from one action to another is not a conflict whatever their names
+    list.retain(|(_, a)| !wanted.iter().any(|(_, w, _)| w == a));
+    for (name, action, specs) in wanted {
         for k in specs {
             if ctx == Context::Dialog
                 && let Some(locked) = locked_action(&k)
@@ -1188,6 +1250,27 @@ mod tests {
     }
 
     #[test]
+    fn file_jump_is_on_ctrl_p_and_alt_p_and_the_vim_menu_keeps_ctrl_p() {
+        let mdir = Keymap::preset("mdir").unwrap();
+        let p = |km: &Keymap, m| look(km, Context::Panel, KeyCode::Char('p'), m);
+        assert_eq!(p(&mdir, CTRL), Some(Action::FileJump));
+        assert_eq!(p(&mdir, ALT), Some(Action::FileJump));
+        assert_eq!(p(&mdir, NONE), None, "a bare p is not bound");
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(p(&vim, CTRL), Some(Action::Menu), "vim keeps its menu key");
+        assert_eq!(p(&vim, ALT), Some(Action::FileJump));
+        assert_eq!(Action::from_name("file_jump"), Some(Action::FileJump));
+        // the key can be moved like any other
+        let (km, warns) = build(&cfg("[keys.bind]\nfile_jump = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::FileJump)
+        );
+        assert_eq!(p(&km, CTRL), None);
+    }
+
+    #[test]
     fn multi_rename_has_keys_in_every_preset() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -1274,12 +1357,52 @@ mod tests {
             Action::from_name("cycle_columns"),
             Some(Action::CycleColumns)
         );
-        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+E\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+B\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
             Some(Action::CycleColumns)
         );
+    }
+
+    #[test]
+    fn copy_path_has_ctrl_insert_and_alt_c_in_every_preset_only_in_the_panel() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Insert, CTRL),
+                Some(Action::CopyPath),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('c'), ALT),
+                Some(Action::CopyPath),
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::CopyPath).len(), 2);
+            assert_eq!(
+                look(&km, Context::Viewer, KeyCode::Char('c'), ALT),
+                None,
+                "{name}"
+            );
+            // plain Insert and c keep their meaning
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Insert, NONE),
+                Some(Action::ToggleSelect)
+            );
+        }
+        assert_eq!(
+            "Ctrl+Insert".parse::<KeySpec>().unwrap().to_string(),
+            "Ctrl+Insert"
+        );
+        assert_eq!(Action::from_name("copy_path"), Some(Action::CopyPath));
+        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::CopyPath)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Insert, CTRL), None);
     }
 
     #[test]
@@ -1519,6 +1642,59 @@ mod tests {
     }
 
     #[test]
+    fn the_tree_binds_expand_all_collapse_all_and_search_in_both_presets() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            // a terminal may or may not report SHIFT for `*` and `_`
+            for mods in [NONE, SHIFT] {
+                for (c, a) in [
+                    ('*', Action::ExpandAll),
+                    ('_', Action::CollapseAll),
+                    ('/', Action::Search),
+                ] {
+                    assert_eq!(
+                        look(&km, Context::Tree, KeyCode::Char(c), mods),
+                        Some(a),
+                        "{name} {c} {mods:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('f'), CTRL),
+                Some(Action::Search),
+                "{name}"
+            );
+            // the old keys are still there
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('+'), NONE),
+                Some(Action::Expand)
+            );
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('-'), NONE),
+                Some(Action::Collapse)
+            );
+        }
+        // the panel's Ctrl+F (selection rule) is not touched
+        assert_ne!(
+            look(&mdir(), Context::Panel, KeyCode::Char('f'), CTRL),
+            Some(Action::Search)
+        );
+        assert_eq!(Action::from_name("expand_all"), Some(Action::ExpandAll));
+        assert_eq!(Action::from_name("collapse_all"), Some(Action::CollapseAll));
+    }
+
+    #[test]
+    fn the_tree_keys_can_be_remapped() {
+        let (km, warns) = build(&cfg("[keys.tree]\nexpand_all = [\"F4\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Tree, KeyCode::F(4), NONE),
+            Some(Action::ExpandAll)
+        );
+        assert_eq!(look(&km, Context::Tree, KeyCode::Char('*'), NONE), None);
+    }
+
+    #[test]
     fn vim_preset_selected_by_config() {
         let (km, warns) = build(&cfg("[keys]\npreset = \"vim\"\n"));
         assert!(warns.is_empty());
@@ -1526,6 +1702,55 @@ mod tests {
             look(&km, Context::Panel, KeyCode::Char('j'), NONE),
             Some(Action::CursorDown)
         );
+    }
+
+    #[test]
+    fn left_and_right_focus_a_panel_in_every_preset() {
+        for preset in ["mdir", "vim"] {
+            let km = Keymap::preset(preset).unwrap();
+            for ctx in [Context::Panel, Context::Trash] {
+                let at = |c| km.lookup(ctx, &KeyEvent::new(c, KeyModifiers::NONE));
+                assert_eq!(at(KeyCode::Left), Some(Action::FocusLeft), "{preset}");
+                assert_eq!(at(KeyCode::Right), Some(Action::FocusRight), "{preset}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_default_key_taken_away_and_given_to_another_action_is_no_conflict() {
+        let many = |v: &[&str]| StringOrVec::Many(v.iter().map(ToString::to_string).collect());
+        // `enter` sorts before `focus_right`, `parent` after `focus_left`
+        let cfg = KeysConfig {
+            bind: HashMap::from([
+                ("enter".to_string(), many(&["Enter", "Right"])),
+                ("focus_right".to_string(), many(&[])),
+                ("parent".to_string(), many(&["Backspace", "Left"])),
+                ("focus_left".to_string(), many(&[])),
+            ]),
+            ..Default::default()
+        };
+        let (km, warns) = build(&cfg);
+        assert!(warns.is_empty(), "{warns:?}");
+        let at = |c| km.lookup(Context::Panel, &KeyEvent::new(c, KeyModifiers::NONE));
+        assert_eq!(at(KeyCode::Right), Some(Action::Enter));
+        assert_eq!(at(KeyCode::Left), Some(Action::Parent));
+    }
+
+    #[test]
+    fn two_actions_that_swap_their_default_keys_are_no_conflict() {
+        let one = |s: &str| StringOrVec::One(s.into());
+        let cfg = KeysConfig {
+            bind: HashMap::from([
+                ("focus_left".to_string(), one("Right")),
+                ("focus_right".to_string(), one("Left")),
+            ]),
+            ..Default::default()
+        };
+        let (km, warns) = build(&cfg);
+        assert!(warns.is_empty(), "{warns:?}");
+        let at = |c| km.lookup(Context::Panel, &KeyEvent::new(c, KeyModifiers::NONE));
+        assert_eq!(at(KeyCode::Right), Some(Action::FocusLeft));
+        assert_eq!(at(KeyCode::Left), Some(Action::FocusRight));
     }
 
     #[test]
@@ -1811,6 +2036,63 @@ view        = []
         assert_eq!(
             Action::from_name("add_pair_labeled"),
             Some(Action::AddPairLabeled)
+        );
+    }
+
+    #[test]
+    fn properties_is_alt_i_first_and_alt_enter_in_both_presets() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('i'), ALT),
+                Some(Action::Properties),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, ALT),
+                Some(Action::Properties),
+                "{name}"
+            );
+            let keys: Vec<String> = km
+                .keys_for(Context::Panel, Action::Properties)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(keys, ["Alt+I", "Alt+Enter"], "{name}");
+            // the plain and Shift variants keep their meaning
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, NONE),
+                Some(Action::Enter),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Enter, SHIFT),
+                Some(Action::OpenWith),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn properties_can_be_rebound_under_keys_bind() {
+        assert_eq!(Action::from_name("properties"), Some(Action::Properties));
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"Alt+U\"\n"));
+        assert_eq!(w, Vec::<String>::new());
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('u'), ALT),
+            Some(Action::Properties)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::Char('i'), ALT), None);
+        assert_eq!(look(&km, Context::Panel, KeyCode::Enter, ALT), None);
+        // a key another action has: the new binding wins, with one warning
+        let (km, w) = build(&cfg("[keys.bind]\nproperties = \"F2\"\n"));
+        assert_eq!(
+            w,
+            ["[keys.bind] key 'F2' bound to both Rename and Properties; using Properties"]
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(2), NONE),
+            Some(Action::Properties)
         );
     }
 }

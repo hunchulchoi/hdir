@@ -26,9 +26,11 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
         config::default_config_dir(),
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),
     );
+    app.enable_auto_refresh();
 
     let result = run(&mut terminal, app);
     term::restore()?;
+    term::report_worker_panics();
     result
 }
 
@@ -38,6 +40,10 @@ fn run(
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     while app.running {
+        // Between frames, so the escape sequence never lands inside a draw.
+        if let Some(bytes) = app.take_osc52() {
+            let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
+        }
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;

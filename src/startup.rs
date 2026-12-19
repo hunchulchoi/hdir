@@ -63,6 +63,8 @@ pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) ->
     }
     let mut app = App::new(start.clone(), start);
     app.base_lang = lang;
+    // keys already on their way must not answer a question that opens by itself
+    app.ask_guard = Duration::from_millis(400);
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
@@ -72,9 +74,13 @@ pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) ->
     }))
 }
 
-/// After the loop: wait for favorites to be saved and edited remote files to
-/// upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
+/// After the loop: wait for favorites to be saved, stopped jobs to clean up and
+/// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
 pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
+    if result.is_err() {
+        // an error ends the run too: stop the jobs before waiting for them
+        app.abort_jobs();
+    }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(
             "hdir: {}",
@@ -84,10 +90,22 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
+    // One wait for everything the quit stopped: a cancelled copy removes its
+    // temporary files before it ends, a running delete is waited for within
+    // the same limit, and what could not finish is reported once. This
+    // comes before the uploads so the job is not still working during them.
+    let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
+    // Rename failures that never got their turn on screen.
+    for line in app.leftover_notices() {
+        eprintln!(
+            "hdir: {}: {line}",
+            crate::tr!("이름 변경 실패", "rename failed")
+        );
+    }
     // An edited remote file may still be uploading.
     // The UI is gone here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
-    let mut ok = uploaded;
+    let mut ok = uploaded && job_clean;
     if let Err(e) = result {
         eprintln!("hdir: {e}");
         ok = false;

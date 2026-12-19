@@ -84,11 +84,136 @@ fn run_hook(restore: impl FnOnce(), previous: impl FnOnce()) {
     previous();
 }
 
-/// Install a panic hook that restores the terminal before the previous hook runs.
+/// Does a panic on thread `current` end the app's screen? Only the UI
+/// thread's does. A worker's panic (a walker thread of a search, a folder
+/// read, a connect...) must not restore the terminal while the app keeps
+/// running, and the default hook would print over the UI. Some workers are
+/// joined and shown by the app (a search is `Failed`); the others leave only
+/// the note kept here, printed once the screen is back (see
+/// [`report_worker_panics`]).
+pub fn panic_ends_screen(ui: std::thread::ThreadId, current: std::thread::ThreadId) -> bool {
+    ui == current
+}
+
+/// Panics of worker threads kept at most.
+const KEEP: usize = 20;
+/// Longest message kept, in chars.
+const MESSAGE_CHARS: usize = 200;
+
+/// A panic of a worker thread: who, where, what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerPanic {
+    pub thread: String,
+    pub location: String,
+    pub message: String,
+}
+
+/// The first [`KEEP`] worker panics, and how many came after.
+#[derive(Debug, Default)]
+pub struct PanicLog {
+    kept: Vec<WorkerPanic>,
+    more: usize,
+}
+
+static LOG: std::sync::Mutex<PanicLog> = std::sync::Mutex::new(PanicLog {
+    kept: Vec::new(),
+    more: 0,
+});
+
+/// One line of text: control characters (and so a newline, an escape) become
+/// spaces, and it is cut to [`MESSAGE_CHARS`].
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MESSAGE_CHARS)
+        .collect()
+}
+
+/// Keep a worker's panic (never panics itself: a poisoned lock is used as
+/// it is).
+fn note_panic(log: &std::sync::Mutex<PanicLog>, thread: &str, location: &str, message: &str) {
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    if log.kept.len() < KEEP {
+        log.kept.push(WorkerPanic {
+            thread: one_line(thread),
+            location: one_line(location),
+            message: one_line(message),
+        });
+    } else {
+        log.more = log.more.saturating_add(1);
+    }
+}
+
+/// The lines to print for a log (none when it is empty).
+fn report_lines(log: &std::sync::Mutex<PanicLog>) -> Vec<String> {
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<String> = log
+        .kept
+        .iter()
+        .map(|p| {
+            format!(
+                "hdir: thread '{}' panicked at {}: {}",
+                p.thread, p.location, p.message
+            )
+        })
+        .collect();
+    if log.more > 0 {
+        out.push(format!("hdir: ... and {} more worker panics", log.more));
+    }
+    out
+}
+
+/// What the panic hook does: a panic on the UI thread restores the terminal,
+/// then lets the previous hook print; a panic anywhere else only has
+/// `record` called (no restore, no print).
+fn hook_body(
+    ui: std::thread::ThreadId,
+    current: std::thread::ThreadId,
+    record: impl FnOnce(),
+    restore: impl FnOnce(),
+    previous: impl FnOnce(),
+) {
+    if panic_ends_screen(ui, current) {
+        run_hook(restore, previous);
+    } else {
+        record();
+    }
+}
+
+/// Print the worker panics kept by the hook to stderr. Call it once the
+/// terminal is restored.
+pub fn report_worker_panics() {
+    for line in report_lines(&LOG) {
+        eprintln!("{line}");
+    }
+}
+
+fn payload_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let p = info.payload();
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string())
+}
+
+/// Install a panic hook that restores the terminal before the previous hook
+/// runs, for a panic on the calling thread (the UI thread). A panic on any
+/// other thread touches neither the terminal nor the screen; it is kept for
+/// [`report_worker_panics`].
 pub fn install_panic_hook() {
+    let ui = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        run_hook(
+        hook_body(
+            ui,
+            std::thread::current().id(),
+            || {
+                let me = std::thread::current();
+                let place = info
+                    .location()
+                    .map_or_else(|| "?".to_string(), |l| l.to_string());
+                note_panic(&LOG, me.name().unwrap_or("?"), &place, &payload_text(info));
+            },
             || {
                 let _ = restore();
             },
@@ -313,6 +438,83 @@ mod tests {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
         assert_eq!(*log.borrow(), ["disable_raw", "leave_screen"]);
+    }
+
+    #[test]
+    fn only_a_panic_on_the_ui_thread_ends_the_screen() {
+        let ui = std::thread::current().id();
+        assert!(panic_ends_screen(ui, ui));
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        assert!(!panic_ends_screen(ui, other));
+    }
+
+    fn other_thread_id() -> std::thread::ThreadId {
+        std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_worker_panic_is_recorded_and_neither_restores_nor_prints() {
+        let ui = std::thread::current().id();
+        let log = Log::default();
+        let (a, b, c) = (log.clone(), log.clone(), log.clone());
+        hook_body(
+            ui,
+            other_thread_id(),
+            move || a.borrow_mut().push("record"),
+            move || b.borrow_mut().push("restore"),
+            move || c.borrow_mut().push("previous"),
+        );
+        assert_eq!(*log.borrow(), ["record"]);
+        // the UI thread's panic restores, prints, and keeps no note
+        let log = Log::default();
+        let (a, b, c) = (log.clone(), log.clone(), log.clone());
+        hook_body(
+            ui,
+            ui,
+            move || a.borrow_mut().push("record"),
+            move || b.borrow_mut().push("restore"),
+            move || c.borrow_mut().push("previous"),
+        );
+        assert_eq!(*log.borrow(), ["restore", "previous"]);
+    }
+
+    #[test]
+    fn only_the_first_panics_are_kept_one_line_each() {
+        let log = std::sync::Mutex::new(PanicLog::default());
+        note_panic(&log, "hdir-x", "src/a.rs:1:2", "bad\n\x1b[31mred\tend");
+        assert_eq!(
+            report_lines(&log),
+            ["hdir: thread 'hdir-x' panicked at src/a.rs:1:2: bad  [31mred end"]
+        );
+        for i in 0..KEEP + 4 {
+            note_panic(&log, "t", "l", &format!("m{i}"));
+        }
+        let lines = report_lines(&log);
+        assert_eq!(lines.len(), KEEP + 1, "the first {KEEP} and a count");
+        assert_eq!(lines[KEEP], "hdir: ... and 5 more worker panics");
+        let long = "x".repeat(MESSAGE_CHARS * 3);
+        let fresh = std::sync::Mutex::new(PanicLog::default());
+        note_panic(&fresh, "t", "l", &long);
+        assert!(report_lines(&fresh)[0].len() < MESSAGE_CHARS + 60);
+        assert!(report_lines(&std::sync::Mutex::new(PanicLog::default())).is_empty());
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_stop_the_note() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(PanicLog::default()));
+        let l2 = std::sync::Arc::clone(&log);
+        let _ = std::thread::spawn(move || {
+            let _g = l2.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        assert!(log.is_poisoned());
+        note_panic(&log, "t", "l", "after");
+        assert_eq!(report_lines(&log).len(), 1);
     }
 
     #[test]

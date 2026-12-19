@@ -97,7 +97,7 @@ pub enum Side {
 }
 
 impl Side {
-    fn session(&self) -> Option<&RemoteSession> {
+    pub(crate) fn session(&self) -> Option<&RemoteSession> {
         match self {
             Side::Local => None,
             Side::Remote(s) => Some(s),
@@ -975,6 +975,74 @@ impl Every {
         }
         due
     }
+}
+
+/// The first item in the local folder `dir/name` (the item itself first) whose
+/// name Win32 would read as another (a trailing dot or space), as a path;
+/// `None` elsewhere, when there is none, or once `stop` says so. Links and
+/// reparse points are not looked into, and a folder of such a name is
+/// reported, never opened (a plain path would open its look-alike).
+pub fn first_alias_below(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    stop: &dyn Fn() -> bool,
+) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    // (path, whether it may be a folder to open): the listing already knows
+    // what each entry is, so a file is never stat'ed
+    let first = dir.join(name);
+    let mut todo = vec![(
+        first.clone(),
+        std::fs::symlink_metadata(&first).is_ok_and(|m| m.is_dir()),
+    )];
+    while let Some((p, is_dir)) = todo.pop() {
+        if stop() {
+            return None;
+        }
+        if p.file_name()
+            .is_some_and(|n| crate::platform::part_is_alias(&n.to_string_lossy()))
+        {
+            return Some(p);
+        }
+        if !is_dir || std::fs::symlink_metadata(&p).is_ok_and(|m| is_reparse(&m)) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&p) else {
+            continue;
+        };
+        todo.extend(rd.flatten().map(|e| {
+            let dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+            (p.join(e.file_name()), dir)
+        }));
+    }
+    None
+}
+
+/// Why a transfer must not start: a local side that a plain path (tar, ssh,
+/// the stage folder) would read as another item. Windows only. The names are
+/// checked before anything is sent.
+fn alias_refusal(spec: &TransferSpec, stop: &dyn Fn() -> bool) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if matches!(spec.src, Side::Local) {
+        if let Err(why) = crate::platform::plain_only(&spec.src_dir) {
+            return Some(why);
+        }
+        for name in &spec.names {
+            if let Some(p) = first_alias_below(&spec.src_dir, name, stop) {
+                return crate::platform::plain_only(&p).err();
+            }
+        }
+    }
+    if matches!(spec.dst, Side::Local)
+        && let Err(why) = crate::platform::plain_only(&spec.dest_dir)
+    {
+        return Some(why);
+    }
+    None
 }
 
 /// Windows: a junction or other reparse point, not looked into.
@@ -2779,6 +2847,15 @@ fn delete_source(spec: &TransferSpec, name: &OsString) -> Result<(), String> {
     match &spec.src {
         Side::Local => {
             let src = spec.src_dir.join(name);
+            // such a name may have appeared since the start: the trash reads
+            // plain paths, so the source stays, and the user is told
+            if let Some(p) = first_alias_below(&spec.src_dir, name, &|| false) {
+                return Err(crate::tr!(
+                    "원본을 지우지 않음, 이름이 점이나 공백으로 끝나는 항목이 생김: {}",
+                    "Source kept: an item whose name ends in a dot or space appeared: {}",
+                    crate::platform::shown(&p)
+                ));
+            }
             match spec.trash.delete(std::slice::from_ref(&src)).pop() {
                 Some((_, r)) => r,
                 None => Err(crate::tr!(
@@ -3363,6 +3440,9 @@ fn delete_remote_source(
 
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
+    if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
+        return OpReport::failed(why);
+    }
     let route = match route(spec) {
         Ok(r) => r,
         Err(e) => return OpReport::failed(e),
@@ -9534,5 +9614,134 @@ mod windows_place_tests {
         });
         // the default language is still Korean
         assert_eq!(left_behind("/t"), "임시 폴더가 남음: /t");
+    }
+}
+
+#[cfg(test)]
+mod alias_202_tests {
+    use super::*;
+    use crate::testutil::AliasDir;
+    // ---- HDIR-202: a local side Win32 would read as other items ----
+
+    #[test]
+    fn alias202_the_scan_names_the_first_misread_item_below_a_folder() {
+        let d = AliasDir::new();
+        d.nested("sub");
+        let got = first_alias_below(d.root(), std::ffi::OsStr::new("sub"), &|| false);
+        if cfg!(windows) {
+            let got = got.expect("found");
+            let n = got.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(n.ends_with('.'), "{got:?}");
+            assert!(got.starts_with(d.root().join("sub")));
+        } else {
+            assert_eq!(got, None, "ordinary names here");
+        }
+        assert_eq!(
+            first_alias_below(d.root(), std::ffi::OsStr::new("sub"), &|| true),
+            None,
+            "stopped"
+        );
+        let plain = AliasDir::new();
+        plain.dir("p");
+        plain.file("p/ok.txt", "x");
+        assert_eq!(
+            first_alias_below(plain.root(), std::ffi::OsStr::new("p"), &|| false),
+            None
+        );
+    }
+}
+
+/// What needs the Windows rule: a refusal that exists only there.
+#[cfg(all(test, windows))]
+mod alias_202_windows_tests {
+    use super::*;
+    use crate::fs_ops::{ConflictAction, OpControl, OpOutcome, Totals};
+    use crate::testutil::{AliasDir, FakeCmd, ok, session};
+
+    struct Quiet(AtomicBool);
+    impl OpControl for Quiet {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Cancel
+        }
+    }
+    impl TransferCtl for Quiet {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.0
+        }
+    }
+
+    fn spec(up: bool, local_dir: PathBuf, names: &[&str], cmd: &Arc<FakeCmd>) -> TransferSpec {
+        let (src, dst) = if up {
+            (Side::Local, Side::Remote(session(Arc::clone(cmd))))
+        } else {
+            (Side::Remote(session(Arc::clone(cmd))), Side::Local)
+        };
+        TransferSpec {
+            kind: JobKind::Copy,
+            src,
+            src_dir: if up { local_dir.clone() } else { "/srv".into() },
+            names: names.iter().map(OsString::from).collect(),
+            dst,
+            dest_dir: if up { "/srv/in".into() } else { local_dir },
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+        }
+    }
+
+    #[test]
+    fn alias202_an_upload_with_a_misread_name_anywhere_sends_nothing() {
+        let d = AliasDir::new();
+        d.nested("sub");
+        d.file("fine.txt", "ok");
+        let cmd = FakeCmd::new(|_| ok(""));
+        for names in [&["sub"][..], &["fine.txt", "sub"][..]] {
+            let s = spec(true, d.root().to_path_buf(), names, &cmd);
+            let r = run(&s, &mut Quiet(AtomicBool::new(false)));
+            let OpOutcome::Failed(msg) = &r.outcome else {
+                panic!("{r:?}");
+            };
+            assert!(msg.contains("foo.") || msg.contains("a.txt."), "{msg}");
+            assert_eq!(r.copied, 0);
+        }
+        assert!(cmd.log.lock().unwrap().is_empty(), "nothing was sent");
+        // the item itself
+        let s = spec(true, d.root().to_path_buf(), &["a.txt."], &cmd);
+        let r = run(&s, &mut Quiet(AtomicBool::new(false)));
+        assert!(matches!(r.outcome, OpOutcome::Failed(_)), "{r:?}");
+        assert!(cmd.log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn alias202_a_download_into_a_misread_folder_is_refused() {
+        let d = AliasDir::look_alikes();
+        let cmd = FakeCmd::new(|_| ok(""));
+        let s = spec(false, d.at("foo."), &["x"], &cmd);
+        let r = run(&s, &mut Quiet(AtomicBool::new(false)));
+        let OpOutcome::Failed(msg) = &r.outcome else {
+            panic!("{r:?}");
+        };
+        assert!(msg.contains("foo."), "{msg}");
+        assert!(cmd.log.lock().unwrap().is_empty());
+        assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
+        assert_eq!(d.read("foo./in_dot").as_deref(), Some("in_dot"));
+    }
+
+    #[test]
+    fn alias202_a_moved_source_with_a_new_misread_name_is_kept() {
+        let d = AliasDir::new();
+        d.nested("sub");
+        let cmd = FakeCmd::new(|_| ok(""));
+        let fake = Arc::new(crate::trash::FakeTrash::new());
+        let mut s = spec(true, d.root().to_path_buf(), &["sub"], &cmd);
+        s.kind = JobKind::Move;
+        s.trash = fake.clone();
+        let err = delete_source(&s, &OsString::from("sub")).unwrap_err();
+        assert!(err.contains("foo.") || err.contains("a.txt."), "{err}");
+        assert!(d.exists("sub/foo./x"), "the source stays");
+        assert_eq!(fake.count(), 0, "the trash was not asked");
     }
 }

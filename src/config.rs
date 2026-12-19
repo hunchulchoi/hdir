@@ -78,9 +78,14 @@ pub struct Config {
     pub lang: Option<String>,
     /// `auto` (default), `nerd` or `none`; see [`crate::icons`].
     pub icons: Option<String>,
+    /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
+    pub clipboard: Option<String>,
     /// `true` (default) or `false`: ask before quitting. Read leniently by
     /// [`resolve_confirm_quit`], so a wrong type never costs the rest.
     pub confirm_quit: Option<toml::Value>,
+    /// Reload a panel when its folder changes on disk (default true); see
+    /// [`crate::watch`].
+    pub auto_refresh: Option<bool>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
@@ -320,6 +325,8 @@ pub struct Settings {
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
     pub icons: IconMode,
+    /// The `clipboard` setting.
+    pub clipboard: crate::clipboard::Mode,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
     /// The `splash` setting: show the start screen at startup (default on).
@@ -382,6 +389,18 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
         None => IconMode::Auto,
     };
+    let clipboard = match config
+        .clipboard
+        .as_deref()
+        .map(crate::clipboard::parse_setting)
+    {
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
+            warnings.push(format!("config: {e}"));
+            crate::clipboard::Mode::Auto
+        }
+        None => crate::clipboard::Mode::Auto,
+    };
     let confirm_quit = match resolve_confirm_quit(config.confirm_quit.as_ref()) {
         Ok(on) => on,
         Err(w) => {
@@ -424,6 +443,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         assoc,
         lang,
         icons,
+        clipboard,
         confirm_quit,
         splash,
         columns,
@@ -755,6 +775,43 @@ cmd = "x {}"
         assert_eq!(
             s.keymap.lookup(keymap::Context::Panel, &ev),
             Some(keymap::Action::Copy)
+        );
+    }
+
+    #[test]
+    fn auto_refresh_setting_defaults_to_unset_and_reads_a_bool() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).config.auto_refresh, None);
+        write_cfg(tmp.path(), "auto_refresh = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.config.auto_refresh, Some(false));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        write_cfg(tmp.path(), "auto_refresh = true\n");
+        assert_eq!(
+            load_settings(Some(tmp.path())).config.auto_refresh,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn clipboard_setting_defaults_to_auto_is_read_and_a_bad_one_warns() {
+        use crate::clipboard::Mode;
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).clipboard, Mode::Auto);
+        assert_eq!(load_settings(None).clipboard, Mode::Auto);
+        write_cfg(tmp.path(), "clipboard = \"osc52\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(s.clipboard, Mode::Osc52);
+        write_cfg(tmp.path(), "clipboard = \"off\"\n");
+        assert_eq!(load_settings(Some(tmp.path())).clipboard, Mode::Off);
+        write_cfg(tmp.path(), "clipboard = \"yes\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.clipboard, Mode::Auto);
+        assert!(
+            s.warnings.iter().any(|w| w.contains("yes")),
+            "{:?}",
+            s.warnings
         );
     }
 
