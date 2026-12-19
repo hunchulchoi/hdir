@@ -52,7 +52,7 @@ pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 /// Background archive creation (`.zip` / `.tar.gz`) state.
 struct PackJob {
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<Option<u64>, String>>,
+    rx: Receiver<Result<Option<crate::archive_io::PackReport>, String>>,
     dest: PathBuf,
 }
 
@@ -5063,6 +5063,9 @@ impl App {
             job.handle.cancel();
             job.cancelling = true;
         }
+        if let Some(pk) = self.pack.as_ref() {
+            pk.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The quit question is open: nothing may take over the terminal now.
@@ -5086,6 +5089,11 @@ impl App {
     pub fn quit_jobs(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
         let end = Instant::now() + timeout;
         let clean = self.quit_job(timeout, err);
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(pk) = self.pack.take() {
+            pk.cancel.store(true, Ordering::Relaxed);
+            let _ = pk.rx.recv_timeout(left);
+        }
         let left = end.saturating_duration_since(Instant::now());
         let over = self.finish_jobs(left);
         let problems = std::mem::take(&mut self.quit_problems);
@@ -6753,6 +6761,16 @@ impl App {
 
     /// Alt+F5: prompt for destination `.zip` or `.tar.gz` and pack selected items.
     fn open_pack(&mut self) {
+        if self.pack.is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 압축 작업이 아직 진행 중",
+                    "An archive creation is already running",
+                )
+                .into(),
+            );
+            return;
+        }
         let active = self.active_panel();
         if active.location.is_remote() {
             self.status = Some(
@@ -6800,8 +6818,15 @@ impl App {
         kind: crate::archive::Kind,
         overwrite: bool,
     ) {
-        if let Some(prev) = self.pack.take() {
-            prev.cancel.store(true, Ordering::Relaxed);
+        if self.pack.is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 압축 작업이 아직 진행 중",
+                    "An archive creation is already running",
+                )
+                .into(),
+            );
+            return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -6846,23 +6871,39 @@ impl App {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 self.pack = None;
-                return false;
+                self.status = Some(
+                    crate::i18n::t(
+                        "압축 작업이 비정상 종료됨",
+                        "Archive worker stopped unexpectedly",
+                    )
+                    .into(),
+                );
+                return true;
             }
         };
         let dest = self.pack.take().unwrap().dest;
         match res {
-            Ok(Some(bytes)) => {
+            Ok(Some(report)) => {
                 let name = dest
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("archive");
-                let size = crate::ui::human_size(bytes);
-                self.status = Some(crate::tr!(
-                    "압축 완료: {name} ({size})",
-                    "Created archive: {name} ({size})"
-                ));
-                self.panels[0].reload();
-                self.panels[1].reload();
+                let size = crate::ui::human_size(report.bytes);
+                let entries = report.entries;
+                let skipped = report.skipped;
+                self.status = Some(if skipped > 0 {
+                    crate::tr!(
+                        "압축 완료: {name} ({size}, {entries}개, 건너뜀 {skipped}개)",
+                        "Created archive: {name} ({size}, {entries} items, skipped {skipped})"
+                    )
+                } else {
+                    crate::tr!(
+                        "압축 완료: {name} ({size}, {entries}개)",
+                        "Created archive: {name} ({size}, {entries} items)"
+                    )
+                });
+                self.reload_panel_quiet(0);
+                self.reload_panel_quiet(1);
             }
             Ok(None) => {
                 self.status =
@@ -10292,6 +10333,16 @@ impl App {
                     );
                     return;
                 };
+                if dest.is_dir() {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "대상 경로가 폴더임: 파일 이름을 지정하세요",
+                            "Destination is a folder: specify a file name",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
                 if dest.exists() {
                     self.dialog = Some((
                         Dialog::confirm(
