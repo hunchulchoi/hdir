@@ -707,6 +707,23 @@ struct ListPos {
     row: usize,
 }
 
+/// What a key means to the job question on screen.
+enum QuestionKey {
+    /// Taken as part of typing: nothing happens, the guard restarts.
+    Swallow,
+    /// For the question itself.
+    Dialog,
+    /// Not for the question: it waits and the key goes on underneath.
+    Elsewhere,
+}
+
+/// A job's question that is on screen (kept so it can go back to waiting).
+#[derive(Debug, Clone)]
+enum Asked {
+    Conflict(PathBuf),
+    Large(u64),
+}
+
 /// How a finished job ended for the queue.
 struct Ending {
     state: tasks::State,
@@ -1167,6 +1184,13 @@ pub struct App {
     /// A question that opened by itself ignores keys for this long.
     pub ask_guard: Duration,
     ask_ignore_until: Option<Instant>,
+    /// How long the guard of the question on screen lasts (it slides by this
+    /// much with every key it swallows).
+    ask_guard_len: Duration,
+    /// The question on screen, to put it back to waiting.
+    ask_open: Option<Asked>,
+    /// Rename failures to show once nothing else has the keyboard.
+    stranded_waiting: Vec<(String, Vec<(String, String)>)>,
     /// The job whose question was answered last (its next question follows
     /// at once, so the guard before it is short).
     ask_answered: Option<(JobId, Instant)>,
@@ -1444,6 +1468,9 @@ impl App {
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
             ask_ignore_until: None,
+            ask_guard_len: Duration::ZERO,
+            ask_open: None,
+            stranded_waiting: Vec::new(),
             ask_answered: None,
             mono: Instant::now,
             ask_fresh: None,
@@ -7044,6 +7071,7 @@ impl App {
             self.dialog.is_some() != before
         };
         self.take_resolved();
+        self.open_waiting_stranded();
         let before = (self.queue.active(), self.job.is_some(), self.task.is_some());
         self.pump_queue();
         let pumped = before != (self.queue.active(), self.job.is_some(), self.task.is_some());
@@ -7423,12 +7451,20 @@ impl App {
         if stranded.is_empty() {
             return;
         }
-        if self.dialog.is_some() {
+        if !self.calm() {
+            // something else has the keyboard (or a window is open): the
+            // names go to the status line now and the notice waits its turn
             let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
             let more = self.status.take().unwrap_or_default();
             self.status = Some(format!("{more} · {}", left.join(", ")));
+            self.stranded_waiting
+                .push((cause.to_string(), stranded.to_vec()));
             return;
         }
+        self.open_stranded(cause, stranded);
+    }
+
+    fn open_stranded(&mut self, cause: &str, stranded: &[(String, String)]) {
         self.dialog = Some((
             Dialog::danger(
                 crate::i18n::t("이름 변경 실패", "Rename failed"),
@@ -7436,6 +7472,15 @@ impl App {
             ),
             PendingAction::Notice,
         ));
+    }
+
+    /// Show a rename-failure notice that had to wait.
+    fn open_waiting_stranded(&mut self) {
+        if self.stranded_waiting.is_empty() || !self.calm() {
+            return;
+        }
+        let (cause, stranded) = self.stranded_waiting.remove(0);
+        self.open_stranded(&cause, &stranded);
     }
 
     /// A remote download finished: edit it, or run the program chosen for it.
@@ -7594,6 +7639,7 @@ impl App {
         self.pending_conflict = None;
         self.pending_large = None;
         self.ask_job = None;
+        self.ask_open = None;
         // Partial moves are undoable whatever the outcome.
         if job.kind == JobKind::Move
             && (!report.moved.is_empty() || !report.removed_dirs.is_empty())
@@ -7697,7 +7743,12 @@ impl App {
             } else {
                 self.ask_guard
             };
+            self.ask_guard_len = guard;
             self.ask_ignore_until = (!guard.is_zero()).then(|| (self.mono)() + guard);
+        } else {
+            // asked for: no guard, but typing signs start one of full length
+            self.ask_guard_len = self.ask_guard;
+            self.ask_ignore_until = None;
         }
         if wanted {
             // asked for: the job's next questions follow at once, as long as
@@ -7709,10 +7760,12 @@ impl App {
             let line = self.job_line(id);
             self.ask_job = Some(id);
             self.dialog = Some((conflict_dialog(&dest, &line), PendingAction::Conflict));
+            self.ask_open = Some(Asked::Conflict(dest));
         } else if let Some(bytes) = self.pending_large.take() {
             let line = self.job_line(id);
             self.ask_job = Some(id);
             self.dialog = Some(Self::large_dialog(bytes, &line));
+            self.ask_open = Some(Asked::Large(bytes));
         }
     }
 
@@ -7727,6 +7780,7 @@ impl App {
         }
         job.handle.answer(answer);
         let id = job.id;
+        self.ask_open = None;
         self.ask_answered = Some((id, (self.mono)()));
         self.queue.set_asking(id, false);
     }
@@ -8021,19 +8075,91 @@ impl App {
     }
 
     fn handle_dialog_key(&mut self, key: KeyEvent) {
-        if let Some(until) = self.ask_ignore_until {
-            if (self.mono)() < until
-                && matches!(
-                    self.dialog,
-                    Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
-                )
-            {
-                return;
+        if matches!(
+            self.dialog,
+            Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
+        ) {
+            match self.question_key(&key) {
+                QuestionKey::Swallow => return,
+                QuestionKey::Elsewhere => {
+                    // not for the question: it waits, and the key does what
+                    // it does on whatever is underneath
+                    self.question_back_to_waiting();
+                    self.handle_key_inner(key);
+                    return;
+                }
+                QuestionKey::Dialog => {}
             }
-            self.ask_ignore_until = None;
         }
         self.dispatch_dialog_key(key);
         self.open_pending_conflict();
+    }
+
+    /// What a key does to the job question on screen.
+    ///
+    /// Only the keys the question has use for count: Esc, Enter, Tab and the
+    /// arrows, and plain letters. Anything else (Ctrl/Alt chords, F-keys,
+    /// Backspace, ...) is no answer and no part of answering: it sends the
+    /// question back to waiting. The guard slides: every key it swallows
+    /// restarts it, so typing (even into a window the key opened) never gets
+    /// to answer. After the guard a plain letter that is not an answer is
+    /// taken for typing as well and restarts it, so "foo" cannot end in the
+    /// `o` of Overwrite; a letter that is an answer, after a pause, answers.
+    fn question_key(&mut self, key: &KeyEvent) -> QuestionKey {
+        let now = (self.mono)();
+        let mapped = self.dialog_key(*key);
+        let chord = mapped
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let for_question = !chord
+            && matches!(
+                mapped.code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Char(_)
+            );
+        if !for_question {
+            return QuestionKey::Elsewhere;
+        }
+        let guarded = self.ask_ignore_until.is_some_and(|u| now < u);
+        let answer_letter = matches!(mapped.code, KeyCode::Char(_))
+            && self.dialog.as_mut().is_some_and(|(d, _)| {
+                // a trial on a copy: does this letter pick an option?
+                !matches!(d.clone().handle_key(mapped), DialogResult::Pending)
+            });
+        let typing = matches!(mapped.code, KeyCode::Char(_)) && !answer_letter;
+        if guarded || typing {
+            let len = if self.ask_guard_len.is_zero() {
+                self.ask_guard
+            } else {
+                self.ask_guard_len
+            };
+            self.ask_ignore_until = (!len.is_zero()).then(|| now + len);
+            return QuestionKey::Swallow;
+        }
+        self.ask_ignore_until = None;
+        QuestionKey::Dialog
+    }
+
+    /// Take the job question off the screen without answering it: the job
+    /// stays blocked (and can be cancelled), the question is listed as
+    /// waiting and opens again from the job list.
+    fn question_back_to_waiting(&mut self) {
+        if let Some(asked) = self.ask_open.take() {
+            match asked {
+                Asked::Conflict(dest) => self.pending_conflict = Some(dest),
+                Asked::Large(bytes) => self.pending_large = Some(bytes),
+            }
+        }
+        self.dialog = None;
+        self.ask_job = None;
+        self.ask_fresh = None;
+        self.ask_wanted = None;
+        self.ask_ignore_until = None;
     }
 
     /// Map a key through the dialog context: bound confirm/cancel keys become
@@ -24205,7 +24331,14 @@ mod tests {
             let (tmp, mut app) = fixture_job();
             start_conflict(&mut app, &tmp);
             press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+            // not an answer: the question goes back to waiting
+            assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
             press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+            assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter);
             assert!(app.dialog.is_some());
             press(&mut app, KeyCode::Char('s'));
             wait_idle(&mut app);
@@ -24493,7 +24626,7 @@ mod tests {
             advance(150);
             press(&mut app, KeyCode::Char('s')); // a key in flight: swallowed
             assert!(app.dialog.is_some(), "still asking");
-            advance(300);
+            advance(401); // the swallowed key restarted the guard
             press(&mut app, KeyCode::Char('s'));
             wait_idle(&mut app);
         }
@@ -24521,6 +24654,250 @@ mod tests {
                     }
                 });
             }
+        }
+
+        // ---- the guard slides; keys that are no answer put the question back ----
+
+        const GUARD: u64 = 400;
+
+        /// A copy of a.txt over an existing one: the question opens by itself
+        /// right after the confirmation, with the real guard on the injected
+        /// clock.
+        fn question_at_t0() -> (TempDir, App) {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            confirm(&mut app, KeyCode::F(5), "a.txt");
+            wait_dialog(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            (tmp, app)
+        }
+
+        fn dst_a(tmp: &TempDir) -> String {
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap()
+        }
+
+        fn finish_by_skipping(app: &mut App) {
+            advance(GUARD + 1);
+            if app.dialog.is_none() {
+                press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
+                press(app, KeyCode::Enter);
+            }
+            press(app, KeyCode::Char('s'));
+            wait_idle(app);
+        }
+
+        #[test]
+        fn typing_into_a_window_a_key_opened_never_answers_the_question() {
+            // Alt+F7 (find files) is not an answer: wherever in the guard it
+            // is pressed, the question goes back and the find prompt gets "foo"
+            for after in [0u64, 150, 300, 500] {
+                let (tmp, mut app) = question_at_t0();
+                advance(after);
+                press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+                for c in ['f', 'o', 'o'] {
+                    advance(120);
+                    press(&mut app, KeyCode::Char(c));
+                }
+                match &app.dialog.as_ref().expect("the find prompt").0 {
+                    Dialog::Input { value, .. } => assert_eq!(value, "foo", "after {after}"),
+                    d => panic!("after {after} ms: {d:?}"),
+                }
+                assert_eq!(dst_a(&tmp), "OLD", "after {after} ms");
+                assert!(app.pending_conflict.is_some(), "waiting, not lost");
+                assert!(app.job.is_some());
+                press(&mut app, KeyCode::Esc); // closes the find prompt
+                finish_by_skipping(&mut app);
+                assert_eq!(dst_a(&tmp), "OLD");
+            }
+        }
+
+        #[test]
+        fn a_function_key_or_ctrl_chord_puts_the_question_back_and_does_its_own_thing() {
+            for (code, mods) in [
+                (KeyCode::F(3), KeyModifiers::NONE),
+                (KeyCode::Char('f'), KeyModifiers::CONTROL),
+                (KeyCode::F(10), KeyModifiers::NONE),
+            ] {
+                let (tmp, mut app) = question_at_t0();
+                assert!(app.ask_fresh.is_some());
+                press_mods(&mut app, code, mods);
+                assert!(
+                    !matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                    "{code:?}"
+                );
+                assert!(app.pending_conflict.is_some(), "{code:?}: still waiting");
+                assert!(app.ask_fresh.is_none() && app.ask_wanted.is_none());
+                assert!(
+                    app.queue.running().is_some_and(|j| j.asking),
+                    "still listed"
+                );
+                assert!(
+                    app.ask_notice().is_some_and(|n| n.contains("Alt+J")),
+                    "notice"
+                );
+                assert_eq!(dst_a(&tmp), "OLD");
+                // whatever the key opened is closed again
+                app.dialog = None;
+                app.viewer = None;
+                app.screen = None;
+                app.menu = None;
+                app.cmdline = None;
+                app.search = None;
+                app.tree = None;
+                app.filter_input = None;
+                app.compare = None;
+                app.dircmp = None;
+                app.rename = None;
+                app.job_list = None;
+                app.running = true;
+                // the job is still blocked and can be answered from the list
+                finish_by_skipping(&mut app);
+            }
+        }
+
+        #[test]
+        fn letters_every_120_ms_for_two_seconds_never_answer() {
+            let (tmp, mut app) = question_at_t0();
+            for i in 0..17 {
+                advance(120);
+                press(&mut app, KeyCode::Char(['o', 's', 'c'][i % 3]));
+                assert!(
+                    matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                    "key {i} answered"
+                );
+            }
+            assert_eq!(dst_a(&tmp), "OLD");
+            // a pause as long as the guard, then an answer letter works
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Char('o'));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "A");
+        }
+
+        #[test]
+        fn a_letter_that_is_no_answer_is_a_sign_of_typing_and_restarts_the_guard() {
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1); // the guard ran out
+            press(&mut app, KeyCode::Char('x')); // no answer: typing
+            advance(150);
+            press(&mut app, KeyCode::Char('o'));
+            assert!(app.dialog.is_some(), "swallowed");
+            assert_eq!(dst_a(&tmp), "OLD");
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Char('o'));
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "A");
+        }
+
+        #[test]
+        fn arrows_and_tab_after_the_guard_still_move_the_choice() {
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Left);
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Choice { selected, .. } => assert_eq!(*selected, 1),
+                d => panic!("{d:?}"),
+            }
+            press(&mut app, KeyCode::Enter); // the default: Skip
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "OLD");
+        }
+
+        #[test]
+        fn questions_answered_at_a_normal_pace_still_work() {
+            let (tmp, mut app) = fixture_job();
+            for n in ["a.txt", "b.txt", "c.txt"] {
+                fs::write(tmp.path().join("src").join(n), "NEW").unwrap();
+                fs::write(tmp.path().join("dst").join(n), "OLD").unwrap();
+            }
+            app.panels[0].reload();
+            app.panels[1].reload();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            select_names(&mut app, &["a.txt", "b.txt", "c.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_dialog(&mut app);
+            for letter in ['o', 'o', 's'] {
+                advance(700); // a person reading the question
+                press(&mut app, KeyCode::Char(letter));
+                let start = Instant::now();
+                while app.job.is_some() && app.dialog.is_none() {
+                    app.tick();
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                }
+            }
+            wait_idle(&mut app);
+            assert_eq!(dst_a(&tmp), "NEW");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/b.txt")).unwrap(),
+                "NEW"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("dst/c.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn mouse_paste_and_resize_events_do_not_answer() {
+            use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+            let (tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.handle_event(Event::Mouse(click));
+            app.handle_event(Event::Paste("o".into()));
+            app.handle_event(Event::Resize(100, 30));
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            assert_eq!(dst_a(&tmp), "OLD");
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_large_extraction_question_goes_back_the_same_way() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            let id = app.job.as_ref().unwrap().id;
+            app.pending_large = Some(5 << 30);
+            app.ask_fresh = Some(id);
+            app.open_pending_conflict();
+            assert!(matches!(app.dialog, Some((_, PendingAction::ExtractLarge))));
+            press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
+            assert!(!matches!(
+                app.dialog,
+                Some((_, PendingAction::ExtractLarge))
+            ));
+            assert_eq!(app.pending_large, Some(5 << 30), "waiting, not lost");
+            assert!(app.ask_fresh.is_none());
+            app.dialog = None;
+            app.job.as_mut().unwrap().handle.cancel();
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_rename_failure_notice_waits_for_a_calm_screen_and_is_not_lost() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':')); // the command line has the keys
+            assert!(app.cmdline.is_some());
+            app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
+            assert!(app.dialog.is_none(), "not over the command line");
+            assert!(app.status.as_deref().unwrap_or("").contains("a.tmp"));
+            press(&mut app, KeyCode::Esc);
+            app.tick();
+            assert!(
+                matches!(app.dialog, Some((_, PendingAction::Notice))),
+                "shown once the screen is calm"
+            );
         }
 
         // N5: the notice does not hide a fresh message
