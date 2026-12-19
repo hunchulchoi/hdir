@@ -512,6 +512,11 @@ pub struct BatchError {
     pub stranded: Vec<(String, String)>,
 }
 
+/// The item `name` in `dir`, spelled so that Win32 reads that very name.
+fn at(dir: &Path, name: &str) -> std::path::PathBuf {
+    crate::platform::join_exact(dir, std::ffi::OsStr::new(name))
+}
+
 /// Run `steps` in `dir` with `rename`; when one fails, undo the done ones in
 /// reverse.
 pub fn apply_steps(
@@ -520,12 +525,12 @@ pub fn apply_steps(
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), BatchError> {
     for (n, (from, to)) in steps.iter().enumerate() {
-        let Err(e) = rename(&dir.join(from), &dir.join(to)) else {
+        let Err(e) = rename(&at(dir, from), &at(dir, to)) else {
             continue;
         };
         let mut stranded = Vec::new();
         for (f, t) in steps[..n].iter().rev() {
-            if rename(&dir.join(t), &dir.join(f)).is_err() {
+            if rename(&at(dir, t), &at(dir, f)).is_err() {
                 stranded.push((t.clone(), f.clone()));
             }
         }
@@ -1396,5 +1401,19 @@ mod tests {
         assert_eq!(read(t.path(), "b"), "C");
         assert_eq!(read(t.path(), "c"), "B");
         assert_eq!(listing(t.path()), ["A.txt", "b", "c"]);
+    }
+
+    #[test]
+    fn alias202_a_batch_renames_the_listed_name_not_its_look_alike() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let pairs = vec![
+            ("a.txt.".to_string(), "b.txt".to_string()),
+            ("a.txt ".to_string(), "c.txt".to_string()),
+        ];
+        apply(d.root(), &pairs, false).unwrap();
+        assert_eq!(d.read("b.txt").as_deref(), Some("A-dot"));
+        assert_eq!(d.read("c.txt").as_deref(), Some("A-space"));
+        assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+        assert!(!d.exists("a.txt.") && !d.exists("a.txt "));
     }
 }

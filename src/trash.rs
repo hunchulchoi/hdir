@@ -348,6 +348,31 @@ fn item_key(i: &TrashItem) -> ItemKey {
     )
 }
 
+/// [`delete_tracked`] for a delete that waited in the job line: a path that
+/// is gone or became something else since it was picked is left alone and
+/// reported as failed (`expect` empty: nothing to check).
+pub fn delete_checked(
+    store: &dyn TrashBackend,
+    paths: &[PathBuf],
+    expect: &[(PathBuf, crate::tasks::Stamp)],
+) -> TrackedDelete {
+    if expect.is_empty() {
+        return delete_tracked(store, paths);
+    }
+    let bad = crate::tasks::stamps_changed_since(expect);
+    let bad_set: std::collections::HashSet<&PathBuf> = bad.iter().map(|(b, _)| b).collect();
+    let live: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !bad_set.contains(p))
+        .cloned()
+        .collect();
+    let mut done = delete_tracked(store, &live);
+    for (p, why) in bad {
+        done.results.push((p, Err(why)));
+    }
+    done
+}
+
 /// Trash `paths` and work out which trash entries that created: the entries
 /// listed after but not before, matched to the paths by original path.
 pub fn delete_tracked(store: &dyn TrashBackend, paths: &[PathBuf]) -> TrackedDelete {

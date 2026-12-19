@@ -2595,18 +2595,505 @@ pub fn simplify_verbatim(p: &str) -> String {
     } else {
         return p.to_string();
     };
-    const DEVICES: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    let odd = |c: &str| {
-        let stem = c.split('.').next().unwrap_or(c).trim_end();
-        c.ends_with('.') || c.ends_with(' ') || DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
-    };
+    let odd = |c: &str| c.ends_with('.') || c.ends_with(' ') || part_is_device(c);
     if plain.chars().count() >= 260 || rest.contains('/') || rest.split('\\').any(odd) {
         return p.to_string();
     }
     plain
+}
+
+/// A name Win32 reads as a device (`CON`, `nul.txt`, `COM1`) in a plain path.
+pub fn part_is_device(part: &str) -> bool {
+    const DEVICES: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = part.split('.').next().unwrap_or(part).trim_end();
+    DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
+}
+
+// ---- names Win32 would read as another item (HDIR-202) ----
+
+/// Whether one name part is read by Win32 as another name: a trailing dot or
+/// space is dropped from the last part of a plain path, and a trailing dot
+/// from a middle one too. `.` and `..` are not names.
+pub fn part_is_alias(part: &str) -> bool {
+    !matches!(part, "" | "." | "..") && part.ends_with(['.', ' '])
+}
+
+/// Whether some part of `path` ends in a dot or space ([`part_is_alias`]).
+pub fn has_alias_part(path: &Path) -> bool {
+    path.to_string_lossy().split(['\\', '/']).any(part_is_alias)
+}
+
+/// The spelling of a local `path` that names exactly that item. Windows:
+/// the `\\?\` form when some part ends in a dot or space (a plain path
+/// would reach `foo` for `foo.`) or is a device name, the plain form when a
+/// `\\?\` path needs none of it; any other path unchanged. Elsewhere always
+/// unchanged. A path that has no exact spelling (see [`try_exact`]) is
+/// returned as it is: whoever writes through it must use `try_exact`.
+pub fn exact(path: &Path) -> std::path::PathBuf {
+    try_exact(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` joined to the current folder when it is relative (no drive, no
+/// root), with no change to any name: Win32 itself would strip a trailing
+/// dot or space while making it absolute.
+pub fn absolute(path: &Path) -> std::path::PathBuf {
+    match std::env::current_dir() {
+        Ok(cwd) => absolute_in(path, &cwd),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// [`absolute`] against `base` (the folder the program was started in).
+pub fn absolute_in(path: &Path, base: &Path) -> std::path::PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    use std::path::Component;
+    let relative = !matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    );
+    if relative {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// [`exact`], but `Err(message)` when the path has a part Win32 would read
+/// as another item and no `\\?\` spelling can be made of it (`D:foo.`, a
+/// `\\.\` path, a rooted path with no drive). Make it absolute first
+/// (a relative path is joined to the current folder as it is).
+pub fn try_exact(path: &Path) -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        try_exact_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn try_exact_windows(path: &Path) -> Result<std::path::PathBuf, String> {
+    use std::path::PathBuf;
+    let verbatim = path.to_str().is_some_and(|t| t.starts_with(r"\\?\"));
+    let dotted = path
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .any(|p| matches!(p, "." | ".."));
+    let alias = has_alias_part(path);
+    // a relative path is made absolute here, never by Win32 (it strips)
+    let mut path = if alias {
+        absolute(path)
+    } else {
+        path.to_path_buf()
+    };
+    // `.` and `..` are resolved here, lexically, as Win32 does for a plain
+    // path; a `\\?\` path would take them as names
+    if dotted && (verbatim || alias) {
+        path = lexical(&path);
+    }
+    if has_alias_part(&path) {
+        return verbatim_form(&path).ok_or_else(|| {
+            crate::tr!(
+                "이름이 점이나 공백으로 끝나는 경로를 정확히 가리킬 수 없음, 중단함: {}",
+                "A path with a name ending in a dot or space cannot be addressed exactly, stopped: {}",
+                shown(&path)
+            )
+        });
+    }
+    let t = path.to_string_lossy();
+    if verbatim {
+        return Ok(PathBuf::from(simplify_verbatim(&t)));
+    }
+    Ok(path)
+}
+
+/// `path` without `.` parts, a `..` taking the part before it away.
+#[cfg(windows)]
+fn lexical(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    let mut names = 0usize;
+    for c in path.components() {
+        let name = match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        };
+        let is = |s: &str| name.is_some_and(|n| n == s);
+        if matches!(c, Component::CurDir) || is(".") {
+            continue;
+        }
+        let up = matches!(c, Component::ParentDir) || is("..");
+        if up && names > 0 {
+            out.pop();
+            names -= 1;
+        } else if up && out.has_root() {
+            // `C:\..` is `C:\`
+        } else {
+            out.push(c);
+            if name.is_some() {
+                names += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `dir` + `name` spelled by [`exact`]; `dir` is already in that spelling
+/// (a panel's `cwd`), so only a name of its own can need the change.
+pub fn join_exact(dir: &Path, name: &OsStr) -> std::path::PathBuf {
+    let p = dir.join(name);
+    if cfg!(windows) && part_is_alias(&name.to_string_lossy()) {
+        exact(&p)
+    } else {
+        p
+    }
+}
+
+/// The folder `dest` to put the items `sources` into: in the `\\?\` form when
+/// one of them is named with a trailing dot or space, so that the copy is
+/// made under that name and not under the one Win32 would read it as.
+pub fn dest_for(sources: &[std::path::PathBuf], dest: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if sources
+        .iter()
+        .filter_map(|s| s.file_name())
+        .any(|n| part_is_alias(&n.to_string_lossy()))
+    {
+        let d = exact(&dest);
+        return verbatim_form(&d).unwrap_or(dest);
+    }
+    let _ = sources;
+    dest
+}
+
+/// The root to start a walk from: in the `\\?\` form (Windows), so that
+/// every path below it names the item the walk read, whatever its name
+/// ends in, and none is cut at `MAX_PATH`. A path that has no such form
+/// (relative, with `..`) and every path elsewhere is left as it is.
+pub fn walk_root(root: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let e = exact(root);
+        verbatim_form(&e).unwrap_or(e)
+    }
+    #[cfg(not(windows))]
+    {
+        root.to_path_buf()
+    }
+}
+
+/// `path` for people and for saved lists: no `\\?\` prefix, the same name
+/// (a prefix a plain path could not do without, as for `aux`, stays).
+/// The prefix is taken off the path itself, so a name that is not UTF-8
+/// stays as it is; elsewhere the path is returned unchanged.
+pub fn shown_path(path: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(t) = path.to_str() {
+        let stripped = if let Some(r) = t.strip_prefix(r"\\?\UNC\") {
+            Some(format!(r"\\{r}"))
+        } else {
+            t.strip_prefix(r"\\?\")
+                .filter(|r| r.as_bytes().get(1) == Some(&b':'))
+                .map(str::to_string)
+        };
+        if let Some(r) = stripped {
+            // as it was before names like `aux` were looked at: without an
+            // alias part, the prefix goes where [`simplify_verbatim`] drops it
+            return std::path::PathBuf::from(if has_alias_part(Path::new(&r)) {
+                r
+            } else {
+                simplify_verbatim(t)
+            });
+        }
+    }
+    path.to_path_buf()
+}
+
+/// [`shown_path`] as text.
+pub fn shown(path: &Path) -> String {
+    shown_path(path).to_string_lossy().into_owned()
+}
+
+/// The folder above `path`, in the spelling of [`exact`] (the one a panel
+/// or the tree keys its folders by).
+pub fn parent_exact(path: &Path) -> Option<std::path::PathBuf> {
+    path.parent().map(exact)
+}
+
+/// Whether `path` is `dir` or below it, however each is spelled.
+pub fn within(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir) || (cfg!(windows) && shown_path(path).starts_with(shown_path(dir)))
+}
+
+/// Whether `path` is directly inside the folder `dir`, however each is spelled.
+pub fn is_in(path: &Path, dir: &Path) -> bool {
+    path.parent() == Some(dir) || parent_exact(path).is_some_and(|d| same_dir(&d, dir))
+}
+
+/// Whether `a` and `b` are the same folder, however each is spelled.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && exact(a) == exact(b))
+}
+
+/// Err when a plain path that Win32 would misread is going to be written or
+/// read: a part ending in a dot or space with no `\\?\` spelling.
+pub fn misread(path: &Path) -> Result<(), String> {
+    try_exact(path).map(|_| ())
+}
+
+/// Err(message) when `path` cannot be handed to something that reads plain
+/// paths (a shell, a program, the recycle bin) without reaching another item.
+pub fn plain_only(path: &Path) -> Result<(), String> {
+    if cfg!(windows) && has_alias_part(path) {
+        return Err(crate::tr!(
+            "이름이 점이나 공백으로 끝나 Windows가 다른 항목으로 읽음, 중단함: {}",
+            "The name ends in a dot or space and Windows would read another item, stopped: {}",
+            shown(path)
+        ));
+    }
+    Ok(())
+}
+
+/// The nearest folder of `path` (itself first) that a plain path names right.
+pub fn plain_ancestor(path: &Path) -> Option<&Path> {
+    if !cfg!(windows) {
+        return Some(path);
+    }
+    path.ancestors().find(|a| !has_alias_part(a))
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn alias_name_parts_are_the_ones_ending_in_dot_or_space() {
+        for yes in ["foo.", "foo ", "a.txt.", "한글.", "x. ", "..."] {
+            assert!(part_is_alias(yes), "{yes:?}");
+        }
+        for no in ["foo", ".hidden", "a.txt", "a b", "", ".", "..", "C:"] {
+            assert!(!part_is_alias(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn alias_in_any_part_of_a_path_is_found() {
+        assert!(has_alias_part(Path::new(r"C:\x\foo.")));
+        assert!(has_alias_part(Path::new(r"C:\x\foo.\sub")));
+        assert!(has_alias_part(Path::new(r"C:\x\foo \sub")));
+        assert!(has_alias_part(Path::new("C:/x/a.txt.")));
+        assert!(!has_alias_part(Path::new(r"C:\x\a b\한글 dir")));
+        assert!(!has_alias_part(Path::new(r"C:\x\..\y\.\z")));
+        assert!(!has_alias_part(Path::new(r"\\?\C:\x")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_spells_alias_paths_verbatim_and_leaves_the_rest() {
+        let e = |s: &str| exact(Path::new(s));
+        assert_eq!(e(r"C:\x\foo."), PathBuf::from(r"\\?\C:\x\foo."));
+        assert_eq!(e(r"C:\x\foo "), PathBuf::from(r"\\?\C:\x\foo "));
+        assert_eq!(e(r"C:\x\a.txt.\in"), PathBuf::from(r"\\?\C:\x\a.txt.\in"));
+        assert_eq!(e(r"C:\x\y\..\foo."), PathBuf::from(r"\\?\C:\x\foo."));
+        assert_eq!(e(r"C:\x\.\foo."), PathBuf::from(r"\\?\C:\x\foo."));
+        assert_eq!(
+            e(r"\\srv\share\한글 dir\foo."),
+            PathBuf::from(r"\\?\UNC\srv\share\한글 dir\foo.")
+        );
+        // ordinary paths do not change at all
+        for same in [
+            r"C:\x\foo",
+            r"C:\x\a b\한글",
+            r"C:\",
+            r"C:\x\..\y",
+            "rel\\foo",
+        ] {
+            assert_eq!(e(same), PathBuf::from(same), "{same}");
+        }
+        // idempotent, and a verbatim path that needs no verbatim goes back
+        assert_eq!(e(r"\\?\C:\x\foo."), PathBuf::from(r"\\?\C:\x\foo."));
+        assert_eq!(e(r"\\?\C:\x"), PathBuf::from(r"C:\x"));
+        assert_eq!(exact(&exact(Path::new(r"C:\x\foo."))), e(r"C:\x\foo."));
+        // `..` in a `\\?\` path is a name there: resolved before the change
+        assert_eq!(e(r"\\?\C:\x\foo.\.."), PathBuf::from(r"C:\x"));
+        assert_eq!(e(r"\\?\C:\x\foo.\..\bar."), PathBuf::from(r"\\?\C:\x\bar."));
+        // relative: nothing to do, the caller refuses it
+        assert!(e("foo.").is_absolute(), "made absolute, then exact");
+        assert!(e("foo.").to_string_lossy().ends_with(r"\foo."));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn exact_is_the_identity_where_these_names_are_ordinary() {
+        assert_eq!(exact(Path::new("/x/foo.")), PathBuf::from("/x/foo."));
+        assert_eq!(
+            join_exact(Path::new("/x"), OsStr::new("a.txt.")),
+            PathBuf::from("/x/a.txt.")
+        );
+        assert!(plain_only(Path::new("/x/foo.")).is_ok());
+        assert_eq!(
+            plain_ancestor(Path::new("/x/foo.")),
+            Some(Path::new("/x/foo."))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_exact_spells_the_item_not_a_look_alike() {
+        let j = |d: &str, n: &str| join_exact(Path::new(d), OsStr::new(n));
+        assert_eq!(j(r"C:\x", "a.txt."), PathBuf::from(r"\\?\C:\x\a.txt."));
+        assert_eq!(j(r"C:\x", "foo "), PathBuf::from(r"\\?\C:\x\foo "));
+        assert_eq!(
+            j(r"\\?\C:\x\foo.", "in"),
+            PathBuf::from(r"\\?\C:\x\foo.\in")
+        );
+        assert_eq!(j(r"C:\x", "a.txt"), PathBuf::from(r"C:\x\a.txt"));
+        assert_eq!(j(r"C:\x", ".hidden"), PathBuf::from(r"C:\x\.hidden"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dest_for_is_exact_only_when_a_source_name_needs_it() {
+        let src = |n: &str| vec![PathBuf::from(r"C:\x").join(n)];
+        let d = |n: &str, dest: &str| dest_for(&src(n), PathBuf::from(dest));
+        assert_eq!(d("a.txt.", r"C:\d"), PathBuf::from(r"\\?\C:\d"));
+        assert_eq!(d("a b ", r"C:\d\foo."), PathBuf::from(r"\\?\C:\d\foo."));
+        assert_eq!(d("a.txt", r"C:\d"), PathBuf::from(r"C:\d"));
+        assert_eq!(d("a.txt.", "rel"), PathBuf::from("rel"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_what_cannot_be_spelled_exactly_is_an_error_not_a_guess() {
+        let t = |s: &str| try_exact(Path::new(s));
+        // too many `..`: the root stays the root
+        assert_eq!(t(r"C:\x\..\..\foo."), Ok(PathBuf::from(r"\\?\C:\foo.")));
+        assert_eq!(t(r"C:\..\..\a b"), Ok(PathBuf::from(r"C:\..\..\a b")));
+        // no drive-relative, device or rooted-only spelling exists
+        for bad in [r"D:foo.", r"\\.\C:\foo.", r"\foo ", r"D:x\a.txt."] {
+            assert!(t(bad).is_err(), "{bad}");
+            assert_eq!(exact(Path::new(bad)), PathBuf::from(bad), "{bad}: as it is");
+            assert!(misread(Path::new(bad)).is_err());
+        }
+        // ordinary ones of the same kinds are fine
+        for ok in [r"D:foo", r"\foo"] {
+            assert!(t(ok).is_ok(), "{ok}");
+        }
+        // a relative name is made absolute as it is, then spelled exactly
+        let rel = t("foo.").unwrap();
+        assert!(
+            rel.is_absolute() && rel.to_string_lossy().ends_with(r"\foo."),
+            "{rel:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_device_names_are_left_as_they_were_before() {
+        // a plain path with such a name stays plain (it works on Windows 11)
+        for p in [r"C:\x\nul.txt", r"C:\x\CON", r"C:\x\aux\in"] {
+            assert_eq!(exact(Path::new(p)), PathBuf::from(p), "{p}");
+        }
+        assert_eq!(
+            join_exact(Path::new(r"C:\x"), OsStr::new("aux")),
+            PathBuf::from(r"C:\x\aux")
+        );
+        // a saved path keeps the prefix exactly where it always did ...
+        let v = PathBuf::from(r"\\?\C:\x\nul.txt");
+        assert_eq!(shown_path(&v), v);
+        assert_eq!(
+            shown_path(Path::new(r"\\?\C:\x\ok")),
+            PathBuf::from(r"C:\x\ok")
+        );
+        // ... and drops it for a name that needs the exact form
+        assert_eq!(
+            shown_path(Path::new(r"\\?\C:\x\foo.")),
+            PathBuf::from(r"C:\x\foo.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias202_shown_path_leaves_a_non_utf8_folder_exactly_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe dir"));
+        assert_eq!(shown_path(&p), p);
+        assert_eq!(exact(&p), p);
+        assert_eq!(try_exact(&p), Ok(p.clone()));
+        assert_eq!(parent_exact(&p), Some(PathBuf::from("/tmp")));
+        assert!(same_dir(&p, &p));
+        assert!(misread(Path::new("/x/foo.")).is_ok(), "fine off Windows");
+    }
+
+    #[test]
+    fn alias202_same_dir_compares_the_folder_not_its_spelling() {
+        assert!(same_dir(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(!same_dir(Path::new("/a/b"), Path::new("/a/c")));
+        #[cfg(windows)]
+        {
+            assert!(same_dir(Path::new(r"C:\x"), Path::new(r"\\?\C:\x")));
+            assert!(same_dir(
+                Path::new(r"C:\x\foo."),
+                Path::new(r"\\?\C:\x\foo.")
+            ));
+            assert!(!same_dir(Path::new(r"C:\x\foo."), Path::new(r"C:\x\foo")));
+            assert_eq!(
+                parent_exact(Path::new(r"\\?\C:\x\foo.")),
+                Some(PathBuf::from(r"C:\x"))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_root_is_always_verbatim_when_it_can_be() {
+        let w = |s: &str| walk_root(Path::new(s));
+        assert_eq!(w(r"C:\x"), PathBuf::from(r"\\?\C:\x"));
+        assert_eq!(w(r"C:\x\foo."), PathBuf::from(r"\\?\C:\x\foo."));
+        assert_eq!(
+            w(r"\\srv\share\a b"),
+            PathBuf::from(r"\\?\UNC\srv\share\a b")
+        );
+        assert_eq!(w("rel"), PathBuf::from("rel"));
+        assert_eq!(w(r"C:\a\..\b"), PathBuf::from(r"C:\a\..\b"));
+        assert_eq!(shown(&w(r"C:\x\foo.")), r"C:\x\foo.");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shown_drops_the_prefix_and_keeps_the_name() {
+        assert_eq!(shown(Path::new(r"\\?\C:\x\foo.")), r"C:\x\foo.");
+        assert_eq!(shown(Path::new(r"\\?\UNC\srv\share\a ")), r"\\srv\share\a ");
+        assert_eq!(shown(Path::new(r"C:\x\한글")), r"C:\x\한글");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_only_refuses_alias_paths_in_either_spelling() {
+        assert!(plain_only(Path::new(r"C:\x\foo")).is_ok());
+        assert!(plain_only(Path::new(r"\\?\C:\x\foo")).is_ok());
+        for bad in [r"C:\x\foo.", r"\\?\C:\x\foo.", r"C:\x\foo.\sub", r"C:\x\a "] {
+            let e = plain_only(Path::new(bad)).unwrap_err();
+            assert!(e.contains(bad.trim_start_matches(r"\\?\")), "{e}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_nearest_plain_ancestor_skips_alias_parts() {
+        let a = |s: &str| plain_ancestor(Path::new(s)).map(Path::to_path_buf);
+        assert_eq!(a(r"C:\x\y"), Some(PathBuf::from(r"C:\x\y")));
+        assert_eq!(a(r"\\?\C:\x\foo.\sub"), Some(PathBuf::from(r"\\?\C:\x")));
+        assert_eq!(a(r"C:\x\foo. \sub"), Some(PathBuf::from(r"C:\x")));
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,175 @@
+//! Reading the events that are already waiting as one burst.
+//!
+//! Keys read together with others are not a person's own decisions (a paste,
+//! a key held down), so the app is told which ones they are. The loop stops
+//! as soon as an event queued work for the terminal (editor, shell, ssh) or
+//! asked to quit, so that what was typed after it is not handled as panel
+//! keys, and after a limit, so drawing and ticking never starve. Whatever is
+//! left unread is seen by the next round as "queued before the draw".
+
+use std::io;
+use std::time::{Duration, Instant};
+
+/// Most events read in one burst.
+pub const MAX_EVENTS: usize = 64;
+/// Longest a burst may take.
+pub const MAX_TIME: Duration = Duration::from_millis(50);
+
+/// What handling one event led to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// The screen needs a redraw.
+    pub dirty: bool,
+    /// Work for the terminal is pending or the app is quitting: read nothing more.
+    pub stop: bool,
+}
+
+/// Reads and handles the events that are ready, starting with the one the
+/// caller already knows is there. `first_queued`: that one was waiting before
+/// the last draw. `handle(event, burst)` gets `burst = true` for every event
+/// after the first one, and for the first one when `first_queued`.
+/// Returns whether any event asked for a redraw.
+pub fn drain<E>(
+    first_queued: bool,
+    now: &mut dyn FnMut() -> Instant,
+    poll: &mut dyn FnMut() -> io::Result<bool>,
+    read: &mut dyn FnMut() -> io::Result<E>,
+    handle: &mut dyn FnMut(E, bool) -> Step,
+) -> io::Result<bool> {
+    let started = now();
+    let mut burst = first_queued;
+    let mut dirty = false;
+    let mut count = 0usize;
+    loop {
+        let step = handle(read()?, burst);
+        dirty |= step.dirty;
+        burst = true;
+        count += 1;
+        if step.stop
+            || count >= MAX_EVENTS
+            || now().saturating_duration_since(started) >= MAX_TIME
+            || !poll()?
+        {
+            return Ok(dirty);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    struct Fake {
+        queue: RefCell<VecDeque<u32>>,
+        clock: Cell<Instant>,
+        tick: Duration,
+        seen: RefCell<Vec<(u32, bool)>>,
+    }
+
+    impl Fake {
+        fn new(events: &[u32], tick: Duration) -> Fake {
+            Fake {
+                queue: RefCell::new(events.iter().copied().collect()),
+                clock: Cell::new(Instant::now()),
+                tick,
+                seen: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn run(&self, first_queued: bool, stop_at: impl Fn(u32) -> bool) -> bool {
+            drain(
+                first_queued,
+                &mut || {
+                    let t = self.clock.get();
+                    self.clock.set(t + self.tick);
+                    t
+                },
+                &mut || Ok(!self.queue.borrow().is_empty()),
+                &mut || Ok(self.queue.borrow_mut().pop_front().unwrap()),
+                &mut |e, burst| {
+                    self.seen.borrow_mut().push((e, burst));
+                    Step {
+                        dirty: e % 2 == 0,
+                        stop: stop_at(e),
+                    }
+                },
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn the_first_event_is_not_a_burst_event_but_the_later_ones_are() {
+        let f = Fake::new(&[1, 2, 3], Duration::ZERO);
+        f.run(false, |_| false);
+        assert_eq!(*f.seen.borrow(), vec![(1, false), (2, true), (3, true)]);
+        assert!(f.queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_first_event_is_a_burst_event_when_it_was_queued_before_the_draw() {
+        let f = Fake::new(&[1, 2], Duration::ZERO);
+        f.run(true, |_| false);
+        assert_eq!(*f.seen.borrow(), vec![(1, true), (2, true)]);
+    }
+
+    #[test]
+    fn it_stops_at_queued_terminal_work_and_leaves_the_next_event_unread() {
+        let f = Fake::new(&[1, 2, 3], Duration::ZERO);
+        f.run(false, |e| e == 2);
+        assert_eq!(*f.seen.borrow(), vec![(1, false), (2, true)]);
+        assert_eq!(f.queue.borrow().len(), 1, "the 3 stays for the editor");
+    }
+
+    #[test]
+    fn it_stops_at_quit_even_when_it_is_the_first_event() {
+        let f = Fake::new(&[1, 2], Duration::ZERO);
+        f.run(false, |_| true);
+        assert_eq!(*f.seen.borrow(), vec![(1, false)]);
+        assert_eq!(f.queue.borrow().len(), 1);
+    }
+
+    #[test]
+    fn it_stops_after_the_event_limit_and_leaves_the_rest() {
+        let all: Vec<u32> = (0..(MAX_EVENTS as u32 + 10)).map(|n| n * 2 + 1).collect();
+        let f = Fake::new(&all, Duration::ZERO);
+        f.run(false, |_| false);
+        assert_eq!(f.seen.borrow().len(), MAX_EVENTS);
+        assert_eq!(f.queue.borrow().len(), 10);
+    }
+
+    #[test]
+    fn it_stops_after_the_time_limit_and_leaves_the_rest() {
+        // every clock reading is 20 ms later than the one before
+        let f = Fake::new(&[1, 3, 5, 7, 9], Duration::from_millis(20));
+        f.run(false, |_| false);
+        let n = f.seen.borrow().len();
+        assert!(
+            (1..5).contains(&n),
+            "stopped part way, handled {n} events of 5"
+        );
+        assert_eq!(f.queue.borrow().len(), 5 - n);
+    }
+
+    #[test]
+    fn it_reports_whether_any_event_wants_a_redraw() {
+        let f = Fake::new(&[1, 3], Duration::ZERO);
+        assert!(!f.run(false, |_| false));
+        let f = Fake::new(&[1, 2, 3], Duration::ZERO);
+        assert!(f.run(false, |_| false));
+    }
+
+    #[test]
+    fn a_read_error_is_passed_on() {
+        let r = drain(
+            false,
+            &mut Instant::now,
+            &mut || Ok(true),
+            &mut || -> io::Result<u32> { Err(io::Error::other("gone")) },
+            &mut |_, _| Step::default(),
+        );
+        assert!(r.is_err());
+    }
+}

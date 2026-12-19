@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     CursorUp,
@@ -70,6 +70,15 @@ pub enum Action {
     Tree,
     /// Find files by name / content under the panel's folder (Alt+F7).
     FindFiles,
+    /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
+    FileJump,
+    /// Search every command by name and run it (Ctrl+E).
+    CommandPalette,
+    /// Search results: show them in the active panel as one list.
+    FeedPanel,
+    /// Panel list of found files: go to the folder of the entry under the
+    /// cursor.
+    ShowFolder,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -126,6 +135,10 @@ pub enum Action {
     ExpandAll,
     CollapseAll,
     CancelJob,
+    /// The list of copy / move / delete jobs: running, waiting, finished.
+    JobList,
+    /// Go to the home folder (the server's own on a remote panel).
+    GoHome,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -169,6 +182,15 @@ impl Action {
         .iter()
         .position(|a| *a == self)
         .map(|i| i + 1)
+    }
+
+    /// The snake_case name `config.toml` uses for this action (the inverse
+    /// of [`Action::from_name`]).
+    pub fn name(self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(s)) => s,
+            _ => String::new(),
+        }
     }
 
     /// Parse a snake_case action name (as used in config files).
@@ -387,6 +409,14 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
     (A::FindFiles, &["Alt+F7", "Alt+G"]),
+    (A::ShowFolder, &["Alt+O"]),
+    // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
+    // jumps with Alt+P.
+    (A::FileJump, &["Ctrl+P", "Alt+P"]),
+    // Ctrl+E reaches every terminal (Ctrl+Shift+P is Windows Terminal's own
+    // palette and is not told apart from Ctrl+P elsewhere); Alt+X is Emacs'
+    // M-x, for terminals that send Alt.
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -404,7 +434,11 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectSameExt, &["Alt+="]),
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
+    (A::JobList, &["Alt+J"]),
 ];
+
+/// `~` goes home in every preset.
+const GO_HOME_KEYS: &[(Action, &[&str])] = &[(A::GoHome, &["~"])];
 
 /// The properties popup, the same in every preset: Alt+I first (Windows
 /// Terminal keeps Alt+Enter for full screen).
@@ -467,6 +501,9 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    // the trash view says it cannot open the palette
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
+    (A::JobList, &["Alt+J"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -522,6 +559,7 @@ const MDIR_SEARCH: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::View, &["F3"]),
     (A::Edit, &["F4"]),
+    (A::FeedPanel, &["Tab", "Alt+L"]),
     (A::Cancel, &["Esc"]),
 ];
 
@@ -604,6 +642,7 @@ impl Keymap {
         km.add_table(Context::Compare, MDIR_COMPARE);
         km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
         km.add_table(Context::Panel, PROPERTIES_KEYS);
+        km.add_table(Context::Panel, GO_HOME_KEYS);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {
@@ -1193,6 +1232,33 @@ mod tests {
     }
 
     #[test]
+    fn the_results_page_sends_to_the_panel_and_a_list_shows_the_entrys_folder() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            for (code, mods) in [(KeyCode::Tab, NONE), (KeyCode::Char('l'), ALT)] {
+                assert_eq!(
+                    look(&km, Context::Search, code, mods),
+                    Some(Action::FeedPanel),
+                    "{name} {code:?}"
+                );
+            }
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('o'), ALT),
+                Some(Action::ShowFolder),
+                "{name}"
+            );
+            // Alt+L stays the column sets on the panel itself
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('l'), ALT),
+                Some(Action::CycleColumns),
+                "{name}"
+            );
+        }
+        assert_eq!(Action::from_name("feed_panel"), Some(Action::FeedPanel));
+        assert_eq!(Action::from_name("show_folder"), Some(Action::ShowFolder));
+    }
+
+    #[test]
     fn find_files_has_keys_in_every_preset_and_the_results_have_a_context() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -1220,6 +1286,27 @@ mod tests {
             look(&km, Context::Search, KeyCode::Char('q'), NONE),
             Some(Action::Cancel)
         );
+    }
+
+    #[test]
+    fn file_jump_is_on_ctrl_p_and_alt_p_and_the_vim_menu_keeps_ctrl_p() {
+        let mdir = Keymap::preset("mdir").unwrap();
+        let p = |km: &Keymap, m| look(km, Context::Panel, KeyCode::Char('p'), m);
+        assert_eq!(p(&mdir, CTRL), Some(Action::FileJump));
+        assert_eq!(p(&mdir, ALT), Some(Action::FileJump));
+        assert_eq!(p(&mdir, NONE), None, "a bare p is not bound");
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(p(&vim, CTRL), Some(Action::Menu), "vim keeps its menu key");
+        assert_eq!(p(&vim, ALT), Some(Action::FileJump));
+        assert_eq!(Action::from_name("file_jump"), Some(Action::FileJump));
+        // the key can be moved like any other
+        let (km, warns) = build(&cfg("[keys.bind]\nfile_jump = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::FileJump)
+        );
+        assert_eq!(p(&km, CTRL), None);
     }
 
     #[test]
@@ -1309,10 +1396,10 @@ mod tests {
             Action::from_name("cycle_columns"),
             Some(Action::CycleColumns)
         );
-        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+E\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+B\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
             Some(Action::CycleColumns)
         );
     }
@@ -1348,10 +1435,10 @@ mod tests {
             "Ctrl+Insert"
         );
         assert_eq!(Action::from_name("copy_path"), Some(Action::CopyPath));
-        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+E\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+B\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
             Some(Action::CopyPath)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::Insert, CTRL), None);
@@ -2067,11 +2154,11 @@ view        = []
             Some(Action::DeletePermanent)
         );
         let (km, warns) = build(&cfg(
-            "[keys.bind]\ndelete_permanent = [\"Alt+X\"]\n[keys.trash]\ndelete_permanent = \"Ctrl+P\"\n",
+            "[keys.bind]\ndelete_permanent = [\"Alt+Z\"]\n[keys.trash]\ndelete_permanent = \"Ctrl+P\"\n",
         ));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('x'), ALT),
+            look(&km, Context::Panel, KeyCode::Char('z'), ALT),
             Some(Action::DeletePermanent)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::F(8), SHIFT), None);

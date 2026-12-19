@@ -98,6 +98,23 @@ impl Sort {
     }
 }
 
+/// [`Panel::key_of`] for a panel in folder `cwd` (`list`: showing a list).
+pub fn selection_key(list: bool, cwd: &Path, path: &Path) -> Option<OsString> {
+    if list {
+        // (on Windows the path may be spelled `\\?\`, the folder not)
+        let shown = crate::platform::shown_path;
+        let rel = match path.strip_prefix(cwd) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => shown(path).strip_prefix(shown(cwd)).ok()?.to_path_buf(),
+        };
+        return (!rel.as_os_str().is_empty()).then(|| rel.into_os_string());
+    }
+    if !crate::platform::is_in(path, cwd) {
+        return None;
+    }
+    path.file_name().map(OsString::from)
+}
+
 /// What a selection rule sees of an entry: a folder has no usable size.
 pub(crate) fn subject(e: &Entry) -> crate::pattern::Subject<'_> {
     let dir = is_dirlike(e);
@@ -219,6 +236,9 @@ pub struct LoadRequest {
     /// (into or out of an archive); taken over once the load lands, so a
     /// failed load leaves the panel as it was.
     pub location: Option<Location>,
+    /// Started by the folder watcher, not by the user: nothing shows that
+    /// it is loading.
+    pub quiet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +267,9 @@ pub struct Panel {
     pub loading: Option<LoadRequest>,
     /// A task finished while a navigation load was in flight; reload once it lands.
     pub reload_after_load: bool,
+    /// The entry the last `Enter` load was to put the cursor on, when the
+    /// folder no longer has it (the app says so, once).
+    pub focus_missed: Option<OsString>,
     /// `(available, total)` bytes where a local listing came from.
     pub space: Option<(u64, u64)>,
     /// How the list is ordered; kept across folders.
@@ -266,6 +289,8 @@ pub struct Panel {
 impl Panel {
     pub fn new(path: impl Into<PathBuf>) -> Panel {
         let path = path.into();
+        // the exact spelling first: `foo.` canonicalized plainly is `foo`
+        let path = crate::platform::exact(&path);
         let cwd = crate::platform::canonicalize(&path).unwrap_or(path);
         let mut panel = Panel {
             location: Location::Local,
@@ -282,6 +307,7 @@ impl Panel {
             error: None,
             loading: None,
             reload_after_load: false,
+            focus_missed: None,
             space: None,
             shown_load: None,
             col_set: 0,
@@ -296,10 +322,17 @@ impl Panel {
     pub fn reload(&mut self) {
         self.loading = None;
         let keep = self.current().map(|e| e.os_name.clone());
-        match read_listing(&self.cwd, self.show_hidden) {
+        let read = if self.is_list() {
+            crate::vfs::Vfs::list(&self.list_vfs(), &self.cwd, self.show_hidden)
+        } else {
+            read_listing(&self.cwd, self.show_hidden)
+        };
+        match read {
             Ok(listing) => {
                 self.apply_listing(listing);
-                self.space = crate::platform::disk_space(&self.cwd);
+                if !self.is_list() {
+                    self.space = crate::platform::disk_space(&self.cwd);
+                }
             }
             Err(msg) => {
                 // Keep the last good listing and selection; only report the error.
@@ -339,8 +372,13 @@ impl Panel {
     /// Point the panel at another location: the old listing, selection and any
     /// pending load are dropped; the caller starts a reload.
     pub fn set_location(&mut self, location: Location, cwd: PathBuf) {
+        let local = matches!(location, Location::Local);
         self.location = location;
-        self.cwd = cwd;
+        self.cwd = if local {
+            crate::platform::exact(&cwd)
+        } else {
+            cwd
+        };
         self.entries.clear();
         self.all.clear();
         self.filter = None;
@@ -594,6 +632,22 @@ impl Panel {
         self.reload();
     }
 
+    /// The path of the item `name` in this panel's folder.
+    pub fn path_of(&self, name: &OsStr) -> PathBuf {
+        match self.location {
+            Location::Local => crate::platform::join_exact(&self.cwd, name),
+            // `name` is a path below the folder: any part may need it
+            Location::List(_) => crate::platform::exact(&self.cwd.join(name)),
+            // a remote or archive path is not read by Win32
+            _ => self.cwd.join(name),
+        }
+    }
+
+    /// The path of the listed entry `e`.
+    pub fn entry_path(&self, e: &Entry) -> PathBuf {
+        self.path_of(&e.os_name)
+    }
+
     pub fn current(&self) -> Option<&Entry> {
         self.entries.get(self.cursor)
     }
@@ -643,6 +697,11 @@ impl Panel {
     /// `error` is set.
     fn change_dir(&mut self, dir: PathBuf, focus: Option<&OsStr>) -> bool {
         self.loading = None;
+        let dir = if matches!(self.location, Location::Local) {
+            crate::platform::exact(&dir)
+        } else {
+            dir
+        };
         let listing = match read_listing(&dir, self.show_hidden) {
             Ok(l) => l,
             Err(msg) => {
@@ -650,6 +709,9 @@ impl Panel {
                 return false;
             }
         };
+        if self.is_list() {
+            self.location = Location::Local;
+        }
         self.cwd = dir;
         self.cursor = 0;
         self.scroll = 0;
@@ -663,6 +725,94 @@ impl Panel {
         true
     }
 
+    /// The filter text is being typed (the rows it hides stay selected).
+    pub(crate) fn is_editing_filter(&self) -> bool {
+        self.editing
+    }
+
+    /// Whether the panel shows a list of found files, not a folder.
+    pub fn is_list(&self) -> bool {
+        self.location.is_list()
+    }
+
+    /// Show `entries` (from [`crate::feed::entries_from_hits`]) as a list
+    /// of found files below `cwd`; what was shown before is dropped.
+    pub fn feed_list(&mut self, session: Arc<crate::feed::ListSession>, mut entries: Vec<Entry>) {
+        sort_entries(&mut entries, self.sort);
+        self.cwd = session.root.clone();
+        self.location = Location::List(session);
+        self.drop_filter();
+        self.entries = entries;
+        self.cursor = 0;
+        self.scroll = 0;
+        self.selected.clear();
+        self.error = None;
+        self.loading = None;
+        self.reload_after_load = false;
+        self.focus_missed = None;
+        self.space = None;
+        self.shown_load = None;
+    }
+
+    /// The selection key of `path` in this panel: its name in a folder, its
+    /// path below `cwd` in a list; `None` when it is not one of its entries.
+    pub fn key_of(&self, path: &Path) -> Option<OsString> {
+        selection_key(self.is_list(), &self.cwd, path)
+    }
+
+    /// A file of a list was renamed from `from` to `to`: its entry takes the
+    /// new path (and name), keeping its place and its selection. Returns the
+    /// entry's new key; `None` when it is no entry of this list.
+    pub fn list_renamed(&mut self, from: &Path, to: &Path) -> Option<OsString> {
+        if !self.is_list() {
+            return None;
+        }
+        let (old, new) = (self.key_of(from)?, self.key_of(to)?);
+        let name = Path::new(&new)
+            .file_name()
+            .unwrap_or(new.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let mut found = false;
+        for e in self.entries.iter_mut().chain(self.all.iter_mut()) {
+            if e.os_name == old {
+                e.os_name = new.clone();
+                e.name = name.clone();
+                found = true;
+            }
+        }
+        if self.selected.remove(&old) {
+            self.selected.insert(new.clone());
+        }
+        found.then_some(new)
+    }
+
+    /// The paths (below `cwd`) of the files of a list, the whole list even
+    /// while a filter hides some.
+    pub fn list_rels(&self) -> Vec<OsString> {
+        let all = if self.all.is_empty() {
+            &self.entries
+        } else {
+            &self.all
+        };
+        all.iter()
+            .filter(|e| e.kind != EntryKind::Parent)
+            .map(|e| e.os_name.clone())
+            .collect()
+    }
+
+    /// The listing source of a list panel: its own files, looked at again.
+    pub fn list_vfs(&self) -> crate::feed::ListVfs {
+        crate::feed::ListVfs {
+            // the folder that was searched, whatever `cwd` says
+            root: match &self.location {
+                Location::List(s) => s.root.clone(),
+                _ => self.cwd.clone(),
+            },
+            rels: self.list_rels(),
+        }
+    }
+
     /// Register a pending load; a newer request supersedes any older one.
     pub fn begin_change_dir(
         &mut self,
@@ -674,6 +824,8 @@ impl Panel {
         // a folder outside the archive file is read from the disk
         let location = match &self.location {
             Location::Archive(s) if !dir.starts_with(&s.path) => Some(Location::Local),
+            // any move but a re-read of the list itself leaves the list
+            Location::List(_) if kind != LoadKind::Reload => Some(Location::Local),
             _ => None,
         };
         self.begin_change_dir_in(id, dir, focus, kind, location)
@@ -688,12 +840,24 @@ impl Panel {
         kind: LoadKind,
         location: Option<Location>,
     ) -> LoadRequest {
+        // a folder read from the disk is spelled so that Win32 reads that very
+        // folder (`foo.` is not `foo`); archive and remote paths stay as they are
+        let local = match &location {
+            Some(l) => matches!(l, Location::Local),
+            None => matches!(self.location, Location::Local),
+        };
+        let dir = if local {
+            crate::platform::exact(&dir)
+        } else {
+            dir
+        };
         let req = LoadRequest {
             id,
             dir,
             focus,
             kind,
             location,
+            quiet: false,
         };
         self.loading = Some(req.clone());
         req
@@ -731,6 +895,12 @@ impl Panel {
 
     /// Async counterpart of `go_parent`; None at the filesystem root.
     pub fn begin_parent(&mut self, id: u64) -> Option<LoadRequest> {
+        if let Location::List(s) = &self.location {
+            // back to the searched folder, the cursor where it was
+            let focus = s.back_focus.clone();
+            let dir = self.cwd.clone();
+            return Some(self.begin_change_dir(id, dir, focus, LoadKind::Parent));
+        }
         let parent = self.cwd.parent().map(Path::to_path_buf)?;
         let from = self.cwd.file_name().map(OsStr::to_os_string);
         Some(self.begin_change_dir(id, parent, from, LoadKind::Parent))
@@ -742,6 +912,20 @@ impl Panel {
         let dir = self.cwd.clone();
         self.reload_after_load = false;
         self.begin_change_dir(id, dir, focus, LoadKind::Reload)
+    }
+
+    /// A reload the folder watcher asks for: like [`Panel::begin_reload`],
+    /// but it shows no "loading" and leaves the preview alone.
+    pub fn begin_auto_reload(&mut self, id: u64) -> LoadRequest {
+        let mut req = self.begin_reload(id, None);
+        req.quiet = true;
+        self.loading = Some(req.clone());
+        req
+    }
+
+    /// A load the user should see (the title and status say "Loading…").
+    pub fn loading_visible(&self) -> bool {
+        self.loading.as_ref().is_some_and(|r| !r.quiet)
     }
 
     pub fn begin_toggle_hidden(&mut self, id: u64) -> LoadRequest {
@@ -763,10 +947,10 @@ impl Panel {
             | EntryKind::Symlink {
                 target_is_dir: true,
             } => {
-                let dir = self.cwd.join(&entry.os_name);
+                let dir = self.path_of(&entry.os_name);
                 AsyncEnter::Load(self.begin_change_dir(id, dir, None, LoadKind::Enter))
             }
-            _ => AsyncEnter::Opened(self.cwd.join(&entry.os_name)),
+            _ => AsyncEnter::Opened(self.path_of(&entry.os_name)),
         }
     }
 
@@ -823,11 +1007,13 @@ impl Panel {
                 self.selected.clear();
                 self.drop_filter();
                 self.apply_listing_sorted(listing, sorted);
-                if let Some(i) = req
-                    .focus
-                    .and_then(|n| self.entries.iter().position(|e| e.os_name == n))
-                {
-                    self.cursor = i;
+                self.focus_missed = None;
+                if let Some(n) = req.focus {
+                    match self.entries.iter().position(|e| e.os_name == n) {
+                        Some(i) => self.cursor = i,
+                        None if req.kind == LoadKind::Enter => self.focus_missed = Some(n),
+                        None => {}
+                    }
                 }
             }
             LoadKind::Reload => {
@@ -871,14 +1057,14 @@ impl Panel {
             | EntryKind::Symlink {
                 target_is_dir: true,
             } => {
-                let dir = self.cwd.join(&entry.os_name);
+                let dir = self.path_of(&entry.os_name);
                 if self.change_dir(dir, None) {
                     EnterResult::Entered
                 } else {
                     EnterResult::Nothing
                 }
             }
-            _ => EnterResult::Opened(self.cwd.join(&entry.os_name)),
+            _ => EnterResult::Opened(self.path_of(&entry.os_name)),
         }
     }
 }
@@ -1078,9 +1264,10 @@ fn parent_only(cwd: &Path) -> Vec<Entry> {
 /// Entries (with `..` first) plus the number of items skipped due to errors,
 /// or an error message when the directory itself is unreadable.
 pub fn read_listing(cwd: &Path, show_hidden: bool) -> Result<(Vec<Entry>, usize), String> {
-    let rd = fs::read_dir(cwd).map_err(|e| format!("{}: {}", cwd.display(), e))?;
+    let at = crate::platform::exact(cwd);
+    let rd = fs::read_dir(&at).map_err(|e| format!("{}: {}", crate::platform::shown(cwd), e))?;
     let names = rd.map(|r| r.map(|de| de.file_name()));
-    Ok(build_listing(cwd, names, show_hidden))
+    Ok(build_listing(&at, names, show_hidden))
 }
 
 /// Build the sorted listing from directory item names; items that errored
@@ -1112,7 +1299,7 @@ fn build_listing_with(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let path = cwd.join(&os_name);
+        let path = crate::platform::join_exact(cwd, &os_name);
         let Ok(meta) = stat(&path) else {
             // Hidden entries stay out of the error count when hidden are not shown.
             if !name.starts_with('.') || show_hidden {
@@ -1124,27 +1311,38 @@ fn build_listing_with(
         if hidden && !show_hidden {
             continue;
         }
-        let kind = if meta.file_type().is_symlink() {
-            let target_is_dir = fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-            EntryKind::Symlink { target_is_dir }
-        } else if meta.is_dir() {
-            EntryKind::Dir
-        } else {
-            EntryKind::File
-        };
-        items.push(Entry {
-            name,
-            os_name,
-            kind,
-            size: meta.len(),
-            modified: meta.modified().ok(),
-            mode: mode_of(&meta),
-            hidden,
-            extra: extra_of(&path, &meta),
-        });
+        items.push(entry_from_meta(&path, name, os_name, &meta, hidden));
     }
 
     (finish_listing(cwd, items), skipped)
+}
+
+/// The entry for `path`, whose `lstat` is `meta`.
+pub(crate) fn entry_from_meta(
+    path: &Path,
+    name: String,
+    os_name: OsString,
+    meta: &fs::Metadata,
+    hidden: bool,
+) -> Entry {
+    let kind = if meta.file_type().is_symlink() {
+        let target_is_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+        EntryKind::Symlink { target_is_dir }
+    } else if meta.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    Entry {
+        name,
+        os_name,
+        kind,
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        mode: mode_of(meta),
+        hidden,
+        extra: extra_of(path, meta),
+    }
 }
 
 /// Sort entries (dirs first, then case-insensitive by name) and put `..`
@@ -1864,6 +2062,7 @@ mod tests {
             focus: None,
             kind: LoadKind::Enter,
             location: None,
+            quiet: false,
         };
         let old = p.cwd.clone();
         assert!(!p.finish_load(load_of(&req, false)));
@@ -2654,6 +2853,244 @@ mod tests {
             );
             p.select_matching("d*/", false, now()).unwrap();
             assert!(p.selected.is_empty());
+        }
+    }
+
+    mod list {
+        use super::*;
+        use crate::feed::{ListSession, entries_from_hits};
+        use crate::search::Hit;
+
+        fn hit(rel: &Path) -> Hit {
+            Hit {
+                rel: rel.to_path_buf(),
+                is_dir: false,
+                line: None,
+            }
+        }
+
+        /// A root with `x/a.txt`, `y/a.txt` (same name), `d/` and `top.txt`;
+        /// a panel on it with the cursor on `top.txt`, then fed those four.
+        fn fed() -> (tempfile::TempDir, Panel) {
+            let t = tempfile::tempdir().unwrap();
+            for d in ["x", "y", "d"] {
+                fs::create_dir(t.path().join(d)).unwrap();
+            }
+            fs::write(t.path().join("x/a.txt"), "XX").unwrap();
+            fs::write(t.path().join("y/a.txt"), "Y").unwrap();
+            fs::write(t.path().join("top.txt"), "T").unwrap();
+            let mut p = Panel::new(t.path());
+            let focus = p.entries.iter().position(|e| e.name == "top.txt").unwrap();
+            p.cursor = focus;
+            p.selected.insert("top.txt".into());
+            let hits = vec![
+                hit(&Path::new("x").join("a.txt")),
+                hit(&Path::new("y").join("a.txt")),
+                hit(Path::new("top.txt")),
+            ];
+            let session = Arc::new(ListSession::new(
+                p.cwd.clone(),
+                "*.txt".into(),
+                false,
+                Some("top.txt".into()),
+            ));
+            p.feed_list(session, entries_from_hits(&hits));
+            (t, p)
+        }
+
+        fn keys(p: &Panel) -> Vec<OsString> {
+            p.entries.iter().map(|e| e.os_name.clone()).collect()
+        }
+
+        #[test]
+        fn feeding_shows_the_files_by_their_paths_and_keeps_cwd() {
+            let (t, p) = fed();
+            assert!(p.is_list());
+            assert_eq!(p.cwd, crate::platform::canonicalize(t.path()).unwrap());
+            assert_eq!(p.entries.len(), 3);
+            let ax = Path::new("x").join("a.txt").into_os_string();
+            let ay = Path::new("y").join("a.txt").into_os_string();
+            assert!(keys(&p).contains(&ax) && keys(&p).contains(&ay));
+            assert!(p.entries.iter().all(|e| e.kind != EntryKind::Parent));
+            assert_eq!((p.cursor, p.scroll), (0, 0));
+            assert!(
+                p.selected.is_empty(),
+                "the folder's selection is not the list's"
+            );
+            assert!(p.loading.is_none() && p.error.is_none());
+            assert_eq!(p.list_rels().len(), 3);
+        }
+
+        #[test]
+        fn two_files_of_one_name_are_two_entries_with_their_own_paths() {
+            let (_t, mut p) = fed();
+            let at =
+                |p: &Panel, rel: &Path| p.entries.iter().position(|e| e.os_name == rel.as_os_str());
+            let (ax, ay) = (Path::new("x").join("a.txt"), Path::new("y").join("a.txt"));
+            p.cursor = at(&p, &ax).unwrap();
+            let first = p.cwd.join(&p.current().unwrap().os_name);
+            p.cursor = at(&p, &ay).unwrap();
+            let second = p.cwd.join(&p.current().unwrap().os_name);
+            assert_ne!(first, second);
+            assert_eq!(fs::read_to_string(&first).unwrap(), "XX");
+            assert_eq!(fs::read_to_string(&second).unwrap(), "Y");
+            // selecting one leaves the other alone
+            p.selected.insert(ax.clone().into_os_string());
+            p.cursor = at(&p, &ay).unwrap();
+            assert!(
+                !p.selected
+                    .contains(p.current().unwrap().os_name.as_os_str())
+            );
+        }
+
+        #[test]
+        fn enter_on_a_file_opens_its_own_path_and_on_a_folder_leaves_the_list() {
+            let (t, mut p) = fed();
+            let root = p.cwd.clone();
+            p.cursor = p
+                .entries
+                .iter()
+                .position(|e| e.os_name == Path::new("y").join("a.txt").as_os_str())
+                .unwrap();
+            assert_eq!(
+                p.begin_enter(1),
+                AsyncEnter::Opened(root.join("y").join("a.txt"))
+            );
+            fs::create_dir(t.path().join("d")).unwrap_or(());
+            let mut q = p.clone();
+            q.entries[0].kind = EntryKind::Dir;
+            q.entries[0].os_name = "d".into();
+            q.cursor = 0;
+            let req = started(q.begin_enter(2));
+            assert_eq!(req.dir, root.join("d"));
+            assert_eq!(req.location, Some(Location::Local));
+            assert_eq!(req.kind, LoadKind::Enter);
+        }
+
+        #[test]
+        fn parent_goes_back_to_the_folder_with_the_cursor_where_it_was() {
+            let (_t, mut p) = fed();
+            let root = p.cwd.clone();
+            let req = p.begin_parent(5).expect("a list always has a way back");
+            assert_eq!(req.dir, root, "the searched folder, not its parent");
+            assert_eq!(req.location, Some(Location::Local));
+            assert_eq!(req.focus, Some(OsString::from("top.txt")));
+            assert!(p.is_list(), "the list stays until the folder is read");
+            assert!(p.finish_load(load_of(&req, false)));
+            assert!(!p.is_list());
+            assert_eq!(p.current().unwrap().name, "top.txt");
+            assert_eq!(p.cwd, root);
+        }
+
+        #[test]
+        fn a_reload_stays_a_list_and_any_other_move_leaves_it() {
+            let (_t, mut p) = fed();
+            let dir = p.cwd.clone();
+            let req = p.begin_reload(3, None);
+            assert_eq!(req.location, None, "read as the list, not as the folder");
+            let other = p.begin_change_dir(4, dir.join("x"), None, LoadKind::Enter);
+            assert_eq!(other.location, Some(Location::Local));
+            let back = p.begin_change_dir(5, dir, None, LoadKind::Parent);
+            assert_eq!(back.location, Some(Location::Local));
+        }
+
+        #[test]
+        fn a_reload_result_replaces_the_list_with_the_files_still_there() {
+            let (t, mut p) = fed();
+            fs::remove_file(t.path().join("y/a.txt")).unwrap();
+            let req = p.begin_reload(9, None);
+            let vfs = crate::feed::ListVfs {
+                root: p.cwd.clone(),
+                rels: p.list_rels(),
+            };
+            let res = crate::loader::LoadResult {
+                id: req.id,
+                dir: req.dir.clone(),
+                result: crate::vfs::Vfs::list(&vfs, &req.dir, false),
+                sorted: Sort::default(),
+            };
+            assert!(p.finish_load(res));
+            assert!(p.is_list());
+            assert_eq!(p.entries.len(), 2);
+            assert!(p.entries.iter().all(|e| e.size > 0), "stats are filled in");
+        }
+
+        #[test]
+        fn the_whole_list_is_known_while_a_filter_hides_some() {
+            let (_t, mut p) = fed();
+            p.set_filter("top");
+            assert_eq!(p.entries.len(), 1);
+            assert_eq!(p.list_rels().len(), 3);
+        }
+    }
+
+    // ---- HDIR-202: names Win32 would read as another item ----
+
+    fn put(p: &mut Panel, name: &str) {
+        p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+    }
+
+    #[test]
+    fn alias202_enter_and_parent_use_the_listed_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        for (dir, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+            let mut p = Panel::new(d.at(""));
+            let root = p.cwd.clone();
+            put(&mut p, dir);
+            assert_eq!(p.enter(), EnterResult::Entered, "{dir:?}");
+            assert_eq!(names(&p), vec!["..", inner], "{dir:?}");
+            assert!(p.go_parent());
+            assert_eq!(p.cwd, root);
+            assert_eq!(p.current().unwrap().name, dir);
+        }
+    }
+
+    #[test]
+    fn alias202_listing_and_entry_paths_are_each_their_own_item() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let p = Panel::new(d.at(""));
+        for (name, size, text) in [
+            ("a.txt", 1, "A"),
+            ("a.txt.", 5, "A-dot"),
+            ("a.txt ", 7, "A-space"),
+        ] {
+            let e = p.entries.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(e.size, size, "{name:?}");
+            assert_eq!(
+                fs::read_to_string(p.entry_path(e)).unwrap(),
+                text,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias202_a_reload_inside_a_dot_folder_reads_that_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let mut p = Panel::new(d.at("foo."));
+        d.file("foo./later", "x");
+        p.reload();
+        assert_eq!(names(&p), vec!["..", "in_dot", "later"]);
+    }
+
+    #[test]
+    fn alias202_a_panel_opened_on_the_plain_spelling_shows_that_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        // as typed, as `hdir foo.` passes it (plain, not `\\?\`)
+        for (dir, inner) in [("foo.", "in_dot"), ("foo ", "in_space"), ("foo", "in_foo")] {
+            let p = Panel::new(d.root().join(dir));
+            let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["..", inner], "{dir:?}");
+        }
+        for start in [
+            crate::cmdline::canonical_dir(&d.root().join("foo.")).unwrap(),
+            crate::cli::start_dir(Some(&d.root().join("foo."))).unwrap(),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(start.join("in_dot")).unwrap(),
+                "in_dot",
+                "{start:?}"
+            );
         }
     }
 }

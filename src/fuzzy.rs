@@ -105,6 +105,33 @@ impl Scorer {
         Some((score, at))
     }
 
+    /// The score of a whole relative path (`/` separated) with the file
+    /// name counted twice: a query scores what it scores on the path plus
+    /// what each of its words scores on the last part alone, so `app`
+    /// puts `src/app.rs` before `application/x/y.txt` (nucleo's own path
+    /// bonus prefers a match at the very start of the text). A path that
+    /// matches only through its folders is still a match, with its path
+    /// score. None when the path does not match.
+    pub fn score_path(&mut self, q: &Query, path: &str) -> Option<u32> {
+        if q.is_empty() {
+            return None;
+        }
+        let whole = compose(path);
+        let hay = Utf32Str::new(&whole, &mut self.chars);
+        let score = q.pattern.score(hay, &mut self.matcher)?;
+        let name = whole.rsplit_once('/').map_or(&*whole, |(_, n)| n);
+        let name_hay = Utf32Str::new(name, &mut self.tail_chars);
+        // each word on its own: `src app` still credits `app` in `src/app.rs`
+        let in_name = q
+            .pattern
+            .atoms
+            .iter()
+            .filter(|a| !a.negative)
+            .filter_map(|a| a.score(name_hay, &mut self.matcher))
+            .fold(0u32, |sum, s| sum.saturating_add(u32::from(s)));
+        Some(score.saturating_add(in_name))
+    }
+
     /// The score of the candidate `head` + `tail`, where the match has to
     /// reach `tail`: a path whose last part is the thing picked (`head` is
     /// the part before it, with its separator). Without that, everything
@@ -410,6 +437,79 @@ mod tests {
         // a lone backslash is a backslash to look for
         assert!(!Query::parse("\\").is_empty());
         assert!(!hit("foo", "foo/bar"));
+    }
+
+    #[test]
+    fn path_score_prefers_a_match_in_the_file_name() {
+        let mut sc = Scorer::new();
+        let q = Query::parse("app");
+        let name = sc.score_path(&q, "src/app.rs").unwrap();
+        let folder = sc.score_path(&q, "application/x/y.txt").unwrap();
+        assert!(name > folder, "{name} vs {folder}");
+        // the same holds when the name match is deep and the other is a
+        // shorter path
+        let deep = sc.score_path(&q, "a/b/c/d/e/app.rs").unwrap();
+        assert!(deep > sc.score_path(&q, "app/x").unwrap());
+        // a name that matches better beats one that only contains it
+        let exact = sc.score_path(&q, "x/app").unwrap();
+        let loose = sc.score_path(&q, "x/a-p-p").unwrap();
+        assert!(exact > loose);
+    }
+
+    #[test]
+    fn path_score_counts_every_word_that_the_file_name_holds() {
+        let mut sc = Scorer::new();
+        let q = Query::parse("src app");
+        // `src` is in the folder, `app` in the name: the name still counts
+        let plain = sc.score(&q, "src/app.rs").unwrap();
+        let ranked = sc.score_path(&q, "src/app.rs").unwrap();
+        assert!(ranked > plain, "{ranked} vs {plain}");
+        // the bonus is the sum of what each word scores in the name
+        let app = sc.score_path(&Query::parse("app"), "app.rs").unwrap()
+            - sc.score(&Query::parse("app"), "app.rs").unwrap();
+        assert_eq!(ranked - plain, app);
+        // a word the name lacks adds nothing, one it has adds its own
+        let both =
+            sc.score_path(&q, "x/src_app.rs").unwrap() - sc.score(&q, "x/src_app.rs").unwrap();
+        assert!(both > ranked - plain, "{both}");
+        // negated words give no bonus
+        let q = Query::parse("app !zzz");
+        assert!(sc.score_path(&q, "a/app.rs").unwrap() > sc.score(&q, "a/app.rs").unwrap());
+    }
+
+    #[test]
+    fn path_score_without_a_name_match_is_the_path_score() {
+        let mut sc = Scorer::new();
+        let q = Query::parse("srcmain");
+        let path = "src/main.rs";
+        assert!(sc.score(&q, path).is_some(), "matches through the folder");
+        assert_eq!(sc.score_path(&q, path), sc.score(&q, path));
+        assert!(sc.score_path(&q, "src/other.rs").is_none());
+        // a path with no folder is all name
+        let q = Query::parse("main");
+        assert!(sc.score_path(&q, "main.rs") > sc.score(&q, "main.rs"));
+    }
+
+    #[test]
+    fn path_score_is_blind_to_composition_and_empty_queries_score_nothing() {
+        let mut sc = Scorer::new();
+        let nfd: String = "자료/월간 보고서.txt".nfd().collect();
+        let nfc: String = nfd.nfc().collect();
+        let q = Query::parse("보고서");
+        assert!(sc.score_path(&q, &nfd).is_some());
+        assert_eq!(sc.score_path(&q, &nfd), sc.score_path(&q, &nfc));
+        assert!(
+            sc.score_path(&q, &nfc) > sc.score(&q, &nfc),
+            "the name counts"
+        );
+        for q in ["", "!x", "^"] {
+            assert!(sc.score_path(&Query::parse(q), "a/b").is_none(), "{q:?}");
+        }
+        // a negated word excludes whole paths
+        let q = Query::parse("app !test");
+        assert!(sc.score_path(&q, "src/app.rs").is_some());
+        assert!(sc.score_path(&q, "test/app.rs").is_none());
+        assert!(sc.score_path(&q, "src/app_test.rs").is_none());
     }
 
     #[test]

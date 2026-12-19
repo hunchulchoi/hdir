@@ -18,7 +18,11 @@
 //!   resolved folder it is in are recorded when the dialog opens
 //!   ([`record_of`]) and compared again, so a folder replaced by another one,
 //!   or a link such as `current` pointed elsewhere, is refused. A target
-//!   without a record is refused.
+//!   without a record is refused. The creation time is recorded too where the
+//!   system gives one, since an inode number can be reused by a newer file;
+//!   where it does not, a reused number is not told apart. The record is of
+//!   the disk when the dialog opened: the app compares it with what the
+//!   panel's listing said ([`Target::listing_stale`]).
 //! - A filesystem or drive root, the home folder and every folder above it are
 //!   refused ([`protected`]), judged on the resolved paths as well as on the
 //!   written ones. Without a known home folder nothing is deleted.
@@ -98,6 +102,9 @@ pub struct Target {
     /// What the item was when the dialog opened (see [`record_of`]). Without
     /// it nothing is deleted: there is no way to know it is the same item.
     pub record: Option<Record>,
+    /// The panel's listing no longer matched the item when the records were
+    /// taken (see the app): refused with a request to refresh.
+    pub listing_stale: bool,
 }
 
 /// The identity of an item and the folder it was in, both taken when the
@@ -107,6 +114,9 @@ pub struct Record {
     pub id: FileId,
     /// The folder part of the path with every link resolved.
     pub parent: PathBuf,
+    /// When the item was created, where the system says (a recycled inode
+    /// number does not carry the old creation time along).
+    pub created: Option<std::time::SystemTime>,
 }
 
 /// What a folder holds, as far as [`Probe::list`] could tell.
@@ -264,17 +274,6 @@ fn exact(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// The home folder as written and as resolved.
-fn home_spellings(home: &Path) -> Vec<PathBuf> {
-    let mut v = vec![home.to_path_buf()];
-    if let Ok(real) = fs::canonicalize(home)
-        && real != home
-    {
-        v.push(real);
-    }
-    v
-}
-
 /// What happened to a batch of targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -319,6 +318,10 @@ pub struct Probe<'a> {
     pub list: &'a dyn Fn(&Path) -> io::Result<Vec<DirItem>>,
     /// The mount points of the system.
     pub mounts: &'a dyn Fn() -> Mounts,
+    /// When a path itself was created (`None`: the system does not say).
+    pub created: &'a dyn Fn(&Path) -> Option<std::time::SystemTime>,
+    /// `fs::canonicalize`.
+    pub canonical: &'a dyn Fn(&Path) -> io::Result<PathBuf>,
     /// The home folder the system itself names for this account, which may
     /// differ from `$HOME`.
     pub account_home: &'a dyn Fn() -> Option<PathBuf>,
@@ -333,6 +336,8 @@ impl Probe<'static> {
             id_of: &file_id,
             list: &list_dir,
             mounts: &read_mounts,
+            created: &created_of,
+            canonical: &|p| fs::canonicalize(p),
             account_home: &account_home,
         }
     }
@@ -391,15 +396,38 @@ pub fn delete_all_with(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
-    // `$HOME` may be missing or wrong, so the account's own home counts too;
-    // a folder that does not exist protects nothing and is not a home
-    let known: Vec<PathBuf> = [home.map(Path::to_path_buf), (probe.account_home)()]
+    // `$HOME` may be missing or wrong, so the account's own home counts too.
+    // A home that does not exist is still protected as written, but it is
+    // not a home the delete can lean on; one that cannot be examined at all
+    // (not just missing) stops the whole batch.
+    let mut known: Vec<PathBuf> = Vec::new();
+    let mut exists = false;
+    let mut broken: Option<String> = None;
+    for h in [home.map(Path::to_path_buf), (probe.account_home)()]
         .into_iter()
         .flatten()
-        .filter(|h| fs::canonicalize(h).is_ok())
-        .flat_map(|h| home_spellings(&h))
-        .collect();
-    let homes = (!known.is_empty()).then_some(known);
+    {
+        match (probe.canonical)(&h) {
+            Ok(real) => {
+                exists = true;
+                if real != h {
+                    known.push(real);
+                }
+                known.push(h);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => known.push(h),
+            Err(e) => {
+                broken = Some(crate::tr!(
+                    "삭제 거부: 홈 폴더를 확인할 수 없음: {}: {e}",
+                    "Refused: cannot examine the home folder: {}: {e}",
+                    h.display()
+                ));
+            }
+        }
+    }
+    let homes = (exists && broken.is_none()).then_some(known);
+    // who is home and what is above it, by identity, once for the batch
+    let danger = homes.as_deref().map(|hs| home_identities(hs, probe));
     let mut report = Report::default();
     for (i, t) in targets.iter().enumerate() {
         if cancel() {
@@ -408,7 +436,14 @@ pub fn delete_all_with(
             break;
         }
         progress(i, &t.path);
-        match delete_one(t, homes.as_deref(), probe, cancel) {
+        match delete_one(
+            t,
+            homes.as_deref(),
+            danger.as_ref(),
+            broken.as_deref(),
+            probe,
+            cancel,
+        ) {
             Ok(()) => report.deleted.push(t.path.clone()),
             Err(Stop::Failed(why)) => report.failed.push((t.path.clone(), why)),
             Err(Stop::FailedPartly(why)) => {
@@ -443,13 +478,54 @@ fn io_failed(e: io::Error) -> Stop {
 }
 
 /// The checks, then the removal, of one top-level item.
+/// Identity of the home folder and each folder above it, with what it is.
+type HomeIds = Result<Vec<(FileId, Refusal, PathBuf)>, String>;
+
+/// Identity of every spelling of home and of each folder above it. A folder
+/// that is not there is skipped; any other failure is the answer (nothing
+/// can be ruled out then).
+fn home_identities(homes: &[PathBuf], probe: &Probe<'_>) -> HomeIds {
+    let mut out = Vec::new();
+    for h in homes {
+        for up in h.ancestors() {
+            // a root counts too: a bind mount of `/` has its identity
+            match (probe.id_of)(up, true) {
+                Ok(id) => {
+                    let why = if up.parent().is_none() {
+                        Refusal::Root
+                    } else if up == h.as_path() {
+                        Refusal::Home
+                    } else {
+                        Refusal::AboveHome
+                    };
+                    out.push((id, why, up.to_path_buf()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(crate::tr!(
+                        "삭제 거부: 홈 쪽 폴더를 확인할 수 없음: {}: {e}",
+                        "Refused: cannot look at a folder of the home path: {}: {e}",
+                        up.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn delete_one(
     t: &Target,
     homes: Option<&[PathBuf]>,
+    danger: Option<&HomeIds>,
+    broken: Option<&str>,
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
-    let Some(homes) = homes else {
+    if let Some(why) = broken {
+        return failed(why);
+    }
+    let (Some(homes), Some(danger)) = (homes, danger) else {
         return failed(crate::tr!(
             "삭제 거부: 홈 폴더를 알 수 없음",
             "Refused: the home folder is unknown"
@@ -462,6 +538,12 @@ fn delete_one(
         return failed(crate::tr!(
             "삭제 거부: 끝이 점이나 공백인 폴더 안이라 다른 폴더와 혼동될 수 있음",
             "Refused: inside a folder whose name ends in a dot or a space, which Windows can mistake for another"
+        ));
+    }
+    if t.listing_stale {
+        return failed(crate::tr!(
+            "삭제 거부: 목록이 오래됨, 새로 고친 뒤 다시",
+            "Refused: the listing is out of date, refresh and try again"
         ));
     }
     // what the dialog recorded; without it there is no telling it is the same
@@ -519,35 +601,29 @@ fn delete_one(
             "Refused: it is not the item that was confirmed"
         ));
     }
+    // an inode number can come back on a newer file; a creation time that
+    // is known on both sides must match too
+    if let (Some(then), Some(now)) = (rec.created, (probe.created)(&at))
+        && then != now
+    {
+        return failed(crate::tr!(
+            "삭제 거부: 만들어진 시각이 다름 (같은 번호의 다른 항목)",
+            "Refused: it was created at another time (the same number, another item)"
+        ));
+    }
     let me = ids.1;
     // the same object as home or a folder above it, under any name; a
     // folder that cannot be looked at cannot be ruled out
-    let mut danger_ids: Vec<FileId> = Vec::new();
-    for h in homes {
-        for up in h.ancestors() {
-            // a root counts too: a bind mount of `/` has its identity
-            let id = (probe.id_of)(up, true).map_err(|e| {
-                Stop::Failed(crate::tr!(
-                    "삭제 거부: 홈 쪽 폴더를 확인할 수 없음: {}: {e}",
-                    "Refused: cannot look at a folder of the home path: {}: {e}",
-                    up.display()
-                ))
-            })?;
-            if id == me {
-                let why = if up.parent().is_none() {
-                    Refusal::Root
-                } else if up == h.as_path() {
-                    Refusal::Home
-                } else {
-                    Refusal::AboveHome
-                };
-                return failed(why.message());
-            }
-            danger_ids.push(id);
-        }
+    let danger = danger.as_ref().map_err(|why| Stop::Failed(why.clone()))?;
+    if let Some((_, why, _)) = danger.iter().find(|(id, _, _)| *id == me) {
+        return failed(why.message());
     }
     if t.kind == Kind::Dir {
-        no_mounts(&at, probe, &danger_ids, cancel)?;
+        let ids: Vec<FileId> = danger.iter().map(|(id, _, _)| *id).collect();
+        no_mounts(&at, probe, &ids, cancel)?;
+        // the table once more, right before the removal: a mount made since
+        // the scan is a mount of the folder about to be emptied
+        check_mounts(&at, probe).map_err(Stop::Failed)?;
     }
     remove_item(t.kind, &at).map_err(|e| {
         // a file or a link goes in one step; a folder goes piece by piece
@@ -774,24 +850,28 @@ pub fn read_mounts() -> Mounts {
 #[cfg(unix)]
 pub fn account_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
-    let mut buf = vec![0u8; 4096];
-    // SAFETY: `pwd` and `buf` outlive the call; `result` points into them.
-    unsafe {
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(
-            libc::getuid(),
-            &mut pwd,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut result,
-        );
-        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
-            return None;
+    grow_buffer(libc::ERANGE, |buf| {
+        // SAFETY: `pwd` and `buf` outlive the call; `result` points into them.
+        unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            if result.is_null() || pwd.pw_dir.is_null() {
+                return Ok(None);
+            }
+            let dir = std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec();
+            Ok((!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(dir))))
         }
-        let dir = std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec();
-        (!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(dir)))
-    }
+    })
 }
 
 /// The user profile folder the system names (`dirs` asks the shell, not the
@@ -799,6 +879,30 @@ pub fn account_home() -> Option<PathBuf> {
 #[cfg(windows)]
 pub fn account_home() -> Option<PathBuf> {
     dirs::home_dir()
+}
+
+/// Call `call` with a buffer, a bigger one each time it answers `Err(retry)`
+/// (`ERANGE`), until it answers or the buffer would pass 1 MiB. `Ok(None)` is
+/// an answer ("no such entry"), not a reason to retry.
+pub fn grow_buffer<T>(
+    retry: i32,
+    mut call: impl FnMut(&mut [u8]) -> Result<Option<T>, i32>,
+) -> Option<T> {
+    let mut size = 1024;
+    while size <= 1 << 20 {
+        let mut buf = vec![0u8; size];
+        match call(&mut buf) {
+            Ok(v) => return v,
+            Err(e) if e == retry => size *= 2,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// When `path` itself was created, if the system and the filesystem say.
+pub fn created_of(path: &Path) -> Option<std::time::SystemTime> {
+    fs::symlink_metadata(path).and_then(|m| m.created()).ok()
 }
 
 /// Take the identity of `path` and of its resolved parent now.
@@ -809,7 +913,12 @@ pub fn record_of(path: &Path, probe: &Probe<'_>) -> io::Result<Record> {
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
         .to_path_buf();
-    Ok(Record { id, parent })
+    let created = (probe.created)(&at);
+    Ok(Record {
+        id,
+        parent,
+        created,
+    })
 }
 
 /// How [`other_filesystem_in`] ended.
@@ -837,8 +946,13 @@ pub fn other_filesystem_in(
     danger: &[FileId],
     cancel: &dyn Fn() -> bool,
 ) -> MountScan {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // each folder is looked at when it is found and again once its listing
+    // is in: a folder swapped for another while it was read does not pass
+    let mut stack: Vec<(PathBuf, Option<FileId>)> = match (probe.stat)(root) {
+        Ok(id) => vec![(root.to_path_buf(), id)],
+        Err(e) => return MountScan::Unreadable(root.to_path_buf(), e.to_string()),
+    };
+    while let Some((dir, before)) = stack.pop() {
         if cancel() {
             return MountScan::Cancelled;
         }
@@ -846,6 +960,13 @@ pub fn other_filesystem_in(
             Ok(v) => v,
             Err(e) => return MountScan::Unreadable(dir, e.to_string()),
         };
+        match (probe.stat)(&dir) {
+            Ok(after) if after == before => {}
+            Ok(_) => {
+                return MountScan::Unreadable(dir, "it changed while it was read".to_string());
+            }
+            Err(e) => return MountScan::Unreadable(dir, e.to_string()),
+        }
         for e in entries {
             match e.is_dir {
                 Ok(false) => continue,
@@ -857,7 +978,7 @@ pub fn other_filesystem_in(
                 Ok(Some(id)) if id.0 != root_dev || danger.contains(&id) => {
                     return MountScan::Found(path);
                 }
-                Ok(_) => stack.push(path),
+                Ok(id) => stack.push((path, id)),
                 Err(err) => return MountScan::Unreadable(path, err.to_string()),
             }
         }
@@ -940,6 +1061,7 @@ mod tests {
             path: path.to_path_buf(),
             kind,
             record: record_of(path, &Probe::real()).ok(),
+            listing_stale: false,
         }
     }
 
@@ -2101,31 +2223,40 @@ mod tests {
         fs::write(d.join("keep.txt"), "x").unwrap();
         for same_as in [home.clone(), t.path().to_path_buf()] {
             let (stat, ids) = bind_probe(&same_as);
-            let r = delete_all_with(
-                &[dir(&d)],
-                Some(&home),
-                &Probe {
-                    stat: &stat,
-                    id_of: &ids,
-                    ..Probe::real()
-                },
-                &|| false,
-                &mut |_, _| {},
-            );
+            let probe = Probe {
+                stat: &stat,
+                id_of: &ids,
+                mounts: &|| Mounts::NotApplicable,
+                account_home: &|| None,
+                ..Probe::real()
+            };
+            // recorded through the same lens, as the dialog would see it
+            let target = Target {
+                record: record_of(&d, &probe).ok(),
+                ..dir(&d)
+            };
+            assert!(target.record.is_some());
+            let r = delete_all_with(&[target], Some(&home), &probe, &|| false, &mut |_, _| {});
             assert!(r.deleted.is_empty(), "{same_as:?}");
             assert_eq!(r.failed.len(), 1, "{same_as:?}");
+            // refused for the bind mount, not for some other reason
+            assert!(
+                r.failed[0].1.contains("(마운트)") && r.failed[0].1.contains("bind"),
+                "{same_as:?}: {:?}",
+                r.failed
+            );
             assert!(d.join("keep.txt").exists() && d.join("x").join("bind").exists());
         }
     }
 
     #[test]
-    fn the_scan_compares_with_the_danger_ids_using_the_one_lookup_per_folder() {
+    fn the_scan_compares_with_the_danger_ids_and_looks_at_each_folder_twice() {
         let t = tempdir().unwrap();
         fs::create_dir_all(t.path().join("a").join("bind")).unwrap();
         fs::create_dir_all(t.path().join("b")).unwrap();
-        let calls = Cell::new(0);
+        let calls: RefCell<std::collections::HashMap<PathBuf, u32>> = RefCell::default();
         let stat = |p: &Path| {
-            calls.set(calls.get() + 1);
+            *calls.borrow_mut().entry(p.to_path_buf()).or_default() += 1;
             Ok(Some(if p.file_name() == Some(OsStr::new("bind")) {
                 FileId(1, 77)
             } else {
@@ -2136,13 +2267,41 @@ mod tests {
             other_filesystem_in(t.path(), 1, &with_stat(&stat), &[FileId(1, 77)], &|| false),
             MountScan::Found(t.path().join("a").join("bind"))
         );
-        calls.set(0);
+        assert_eq!(calls.borrow()[&t.path().join("a").join("bind")], 1);
+        calls.borrow_mut().clear();
         assert_eq!(
             other_filesystem_in(t.path(), 1, &with_stat(&stat), &[FileId(1, 78)], &|| false),
             MountScan::Clean
         );
-        assert_eq!(calls.get(), 3, "a, a/bind and b: one lookup each");
+        // before it is entered and again once its listing is in: a folder
+        // swapped for another while it was read does not pass
+        let c = calls.borrow();
+        assert_eq!(c.len(), 4);
+        assert!(c.values().all(|&n| n == 2), "{c:?}");
     }
+
+    #[test]
+    fn a_folder_that_is_not_the_same_after_it_was_listed_stops_the_scan() {
+        let t = tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a")).unwrap();
+        let seen: Cell<u32> = Cell::new(0);
+        let stat = |p: &Path| {
+            if p.file_name() == Some(OsStr::new("a")) {
+                seen.set(seen.get() + 1);
+                // the second look finds another folder there
+                return Ok(Some(FileId(1, if seen.get() == 1 { 5 } else { 6 })));
+            }
+            Ok(Some(FileId(1, 1)))
+        };
+        match other_filesystem_in(t.path(), 1, &with_stat(&stat), &[], &|| false) {
+            MountScan::Unreadable(p, why) => {
+                assert_eq!(p, t.path().join("a"));
+                assert!(!why.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn an_identity_that_cannot_be_read_is_refused_with_the_io_error() {
         let t = tempdir().unwrap();
@@ -2152,8 +2311,11 @@ mod tests {
         let ids = |_: &Path, _: bool| -> io::Result<FileId> {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "no way in"))
         };
+        // the record exists (made before the identities went unreadable)
+        let tg = file(&f);
+        assert!(tg.record.is_some());
         let r = delete_all_with(
-            &[file(&f)],
+            &[tg],
             Some(home.path()),
             &Probe {
                 stat: &stat_of,
@@ -2602,7 +2764,270 @@ mod tests {
         assert!(table.contains(&b"/proc".to_vec()), "{table:?}");
         let r = check_mounts(Path::new("/proc"), &probe);
         assert!(r.is_err(), "the real check is not connected");
-        let r = check_mounts(Path::new("/proc/self"), &probe);
-        let _ = r;
+        // a folder with no mount point at or under it passes the real table
+        let t = tempdir().unwrap();
+        let at = fs::canonicalize(t.path()).unwrap();
+        assert_eq!(check_mounts(&at, &probe), Ok(()), "{at:?}");
+    }
+
+    // ---- round 3: creation time, stale listing, mounts again, homes ----
+
+    fn with_created(
+        created: &dyn Fn(&Path) -> Option<std::time::SystemTime>,
+        d: &Path,
+        targets: &[Target],
+    ) -> Report {
+        let home = tempdir().unwrap();
+        let _ = d;
+        delete_all_with(
+            targets,
+            Some(home.path()),
+            &Probe {
+                created,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn an_item_with_another_creation_time_is_not_the_one_recorded() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let (t1, t2) = (
+            UNIX_EPOCH + Duration::from_secs(1000),
+            UNIX_EPOCH + Duration::from_secs(2000),
+        );
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let mut tg = file(&f);
+        tg.record.as_mut().unwrap().created = Some(t1);
+        // the inode number came back on a newer file
+        let r = with_created(&|_| Some(t2), t.path(), &[tg.clone()]);
+        assert!(r.deleted.is_empty() && f.exists());
+        assert!(
+            r.failed[0].1.contains("만들어진 시각") || r.failed[0].1.contains("created"),
+            "{:?}",
+            r.failed
+        );
+        // the same creation time: deleted
+        let r = with_created(&|_| Some(t1), t.path(), &[tg.clone()]);
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        // a system that does not say: the identity alone decides
+        fs::write(&f, "x").unwrap();
+        let mut tg = file(&f);
+        tg.record.as_mut().unwrap().created = Some(t1);
+        let r = with_created(&|_| None, t.path(), &[tg]);
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        // and a record made without one
+        fs::write(&f, "x").unwrap();
+        let mut tg = file(&f);
+        tg.record.as_mut().unwrap().created = None;
+        let r = with_created(&|_| Some(t2), t.path(), &[tg]);
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+    }
+
+    #[test]
+    fn the_real_record_carries_a_creation_time_where_the_system_has_one() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let rec = record_of(&f, &Probe::real()).unwrap();
+        assert_eq!(rec.created, created_of(&physical(&f).unwrap()));
+        #[cfg(windows)]
+        assert!(rec.created.is_some());
+    }
+
+    #[test]
+    fn a_target_the_listing_no_longer_matches_is_refused_with_a_refresh_request() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let (r, _h) = run(&[Target {
+            listing_stale: true,
+            ..file(&f)
+        }]);
+        assert!(r.deleted.is_empty() && f.exists());
+        assert!(r.failed[0].1.contains("목록이 오래됨"), "{:?}", r.failed);
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let (r, _h) = run(&[Target {
+                listing_stale: true,
+                ..file(&f)
+            }]);
+            assert!(
+                r.failed[0].1.contains("listing is out of date"),
+                "{:?}",
+                r.failed
+            );
+        });
+    }
+
+    #[test]
+    fn the_mount_table_is_read_again_right_before_the_removal() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(d.join("work")).unwrap();
+        fs::write(d.join("work").join("keep.txt"), "x").unwrap();
+        let at = physical(&d).unwrap();
+        let reads = Cell::new(0u32);
+        let mounts = || {
+            reads.set(reads.get() + 1);
+            // a mount appears between the checks and the removal
+            if reads.get() >= 2 {
+                Mounts::Table(vec![path_bytes(&at.join("work"))])
+            } else {
+                Mounts::Table(vec![b"/elsewhere".to_vec()])
+            }
+        };
+        let home = tempdir().unwrap();
+        let r = delete_all_with(
+            &[dir(&d)],
+            Some(home.path()),
+            &Probe {
+                mounts: &mounts,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        assert!(d.join("work").join("keep.txt").exists());
+        assert!(reads.get() >= 2, "read {} time(s)", reads.get());
+        // with a quiet table: two reads, and it goes
+        reads.set(0);
+        let quiet = || {
+            reads.set(reads.get() + 1);
+            Mounts::Table(vec![b"/elsewhere".to_vec()])
+        };
+        let r = delete_all_with(
+            &[dir(&d)],
+            Some(home.path()),
+            &Probe {
+                mounts: &quiet,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_written_home_that_does_not_exist_still_protects_what_holds_it() {
+        let t = tempdir().unwrap();
+        let x = t.path().join("x");
+        fs::create_dir_all(x.join("y")).unwrap();
+        fs::write(x.join("y").join("keep.txt"), "x").unwrap();
+        let gone = x.join("y").join("gone"); // $HOME names a folder that is not there
+        let real = t.path().join("other");
+        fs::create_dir(&real).unwrap();
+        let acct = {
+            let real = real.clone();
+            move || Some(real.clone())
+        };
+        let probe = Probe {
+            account_home: &acct,
+            ..Probe::real()
+        };
+        let r = delete_all_with(&[dir(&x)], Some(&gone), &probe, &|| false, &mut |_, _| {});
+        assert!(r.deleted.is_empty() && x.join("y").join("keep.txt").exists());
+        assert!(r.failed[0].1.contains("홈"), "{:?}", r.failed);
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_examined_refuses_everything_but_a_missing_one_does_not() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let home = tempdir().unwrap();
+        let denied = |_: &Path| -> io::Result<PathBuf> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(home.path()),
+            &Probe {
+                canonical: &denied,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && f.exists(), "{:?}", r.deleted);
+        assert_eq!(r.failed.len(), 1);
+    }
+
+    #[test]
+    fn the_homes_identities_are_read_once_for_the_whole_batch() {
+        let t = tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|i| t.path().join(format!("f{i}"))).collect();
+        for f in &files {
+            fs::write(f, "x").unwrap();
+        }
+        let home = tempdir().unwrap();
+        let hp = home.path().to_path_buf();
+        let reads = Cell::new(0u32);
+        let ids = |p: &Path, follow: bool| {
+            if p == hp {
+                reads.set(reads.get() + 1);
+            }
+            file_id(p, follow)
+        };
+        let targets: Vec<Target> = files.iter().map(|f| file(f)).collect();
+        let r = delete_all_with(
+            &targets,
+            Some(home.path()),
+            &Probe {
+                id_of: &ids,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(r.deleted.len(), 3, "{:?}", r.failed);
+        assert_eq!(reads.get(), 1, "once, not once per item");
+    }
+
+    #[test]
+    fn a_too_small_buffer_is_retried_bigger_and_the_retries_stop() {
+        let tries = Cell::new(0);
+        let got = grow_buffer(34, |buf| {
+            tries.set(tries.get() + 1);
+            if buf.len() < 5000 {
+                Err(34)
+            } else {
+                Ok(Some(buf.len()))
+            }
+        });
+        assert!(got.is_some_and(|n| n >= 5000), "{got:?}");
+        assert!(tries.get() >= 2);
+        // another error is not retried; a never-big-enough buffer gives up
+        let tries = Cell::new(0);
+        assert_eq!(
+            grow_buffer(34, |_| {
+                tries.set(tries.get() + 1);
+                Err::<Option<u8>, i32>(2)
+            }),
+            None
+        );
+        assert_eq!(tries.get(), 1);
+        let tries = Cell::new(0);
+        assert_eq!(
+            grow_buffer(34, |_| {
+                tries.set(tries.get() + 1);
+                Err::<Option<u8>, i32>(34)
+            }),
+            None
+        );
+        assert!(tries.get() < 30);
+        // "no such user" is an answer, not a retry
+        assert_eq!(grow_buffer(34, |_| Ok::<Option<u8>, i32>(None)), None);
     }
 }

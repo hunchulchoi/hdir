@@ -289,9 +289,11 @@ type BatchFn<'a> = &'a dyn Fn(&Path, &[(String, String)]) -> Result<(), crate::r
 fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: BatchFn) -> UndoApplied {
     let total = pairs.len();
     // (old, new) of the renamed files that are still there
-    let (here, gone): (Vec<_>, Vec<_>) = pairs
-        .into_iter()
-        .partition(|(_, new)| dir.join(new).symlink_metadata().is_ok());
+    let (here, gone): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(_, new)| {
+        crate::platform::join_exact(&dir, std::ffi::OsStr::new(new))
+            .symlink_metadata()
+            .is_ok()
+    });
     let back = |ps: &[(String, String)]| -> Vec<(String, String)> {
         ps.iter().map(|(o, n)| (n.clone(), o.clone())).collect()
     };
@@ -501,7 +503,7 @@ fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
         return Err(fail(crate::tr!(
             "되돌릴 수 없음: {} 이미 존재",
             "Cannot undo: {} already exists",
-            target.to_string_lossy()
+            crate::platform::shown(target)
         )));
     }
     // A merged-away source directory may be gone; recreate its parent chain.
@@ -518,7 +520,7 @@ fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
             Some(c) => Restore::Dirty(crate::tr!(
                 "되돌림: 복사는 됐지만 원래 위치 정리 실패: {}",
                 "Undone: copied back, but cleaning up the old location failed: {}",
-                c.0.to_string_lossy()
+                crate::platform::shown(&c.0)
             )),
             None => fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         }
@@ -1270,6 +1272,28 @@ mod tests {
                 "{e}"
             );
         });
+    }
+
+    #[test]
+    fn alias202_undo_of_a_batch_rename_checks_the_renamed_name_itself() {
+        // `a.txt` is there, `a.txt.` (the renamed item) is not
+        let d = crate::testutil::AliasDir::new();
+        d.file("a.txt", "A");
+        let pairs = vec![("old".to_string(), "a.txt.".to_string())];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let run = |_: &Path, ps: &[(String, String)]| {
+            seen.borrow_mut().extend_from_slice(ps);
+            Ok(())
+        };
+        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &run);
+        assert!(
+            seen.borrow().is_empty(),
+            "put back the look-alike: {seen:?}"
+        );
+        d.file("a.txt.", "A-dot");
+        let pairs = vec![("old".to_string(), "a.txt.".to_string())];
+        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &run);
+        assert_eq!(*seen.borrow(), [("a.txt.".to_string(), "old".to_string())]);
     }
 
     // ---- HDIR-166: permanent delete is not undoable ----

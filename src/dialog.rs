@@ -51,18 +51,24 @@ pub enum Dialog {
         message: Vec<String>,
         /// Red style, used for permanent delete.
         danger: bool,
+        /// Long lines wrap to the box (see [`Dialog::wrapped`]).
+        wrap: bool,
     },
     Choice {
         title: String,
         message: Vec<String>,
         options: Vec<String>,
         selected: usize,
-        /// Red style, and `y` / `n` instead of first-letter shortcuts: option
-        /// 0 is the destructive one ([`Dialog::danger_choice`]).
+        /// Red style: option 0 is the destructive one. `y` only highlights
+        /// it, `n` cancels, other letters put the highlight back on Cancel
+        /// ([`Dialog::danger_choice`]).
         danger: bool,
         /// When (ms) the last key reached a red question; Enter on Delete is
         /// ignored for [`SETTLE_MS`] after any key.
         last_key_ms: Option<u64>,
+        /// Left/Right/Tab go round from the last option to the first (and
+        /// back); off, they stop at the ends.
+        wrap: bool,
     },
 }
 
@@ -103,6 +109,7 @@ impl Dialog {
             title: title.to_string(),
             message,
             danger: false,
+            wrap: false,
         }
     }
 
@@ -111,7 +118,18 @@ impl Dialog {
             title: title.to_string(),
             message,
             danger: true,
+            wrap: false,
         }
+    }
+
+    /// A Confirm whose long lines wrap to the box instead of being cut off.
+    /// Only for texts of our own (the quit question): a list of file names
+    /// must not lose its tail on a short screen.
+    pub fn wrapped(mut self) -> Self {
+        if let Dialog::Confirm { wrap, .. } = &mut self {
+            *wrap = true;
+        }
+        self
     }
 
     pub fn choice(title: &str, message: Vec<String>, options: Vec<String>) -> Self {
@@ -133,6 +151,7 @@ impl Dialog {
             selected,
             danger: false,
             last_key_ms: None,
+            wrap: true,
         }
     }
 
@@ -146,7 +165,16 @@ impl Dialog {
             selected: 1,
             danger: true,
             last_key_ms: None,
+            wrap: true,
         }
+    }
+
+    /// The choice stops at its first and last option instead of going round.
+    pub fn no_wrap(mut self) -> Self {
+        if let Dialog::Choice { wrap, .. } = &mut self {
+            *wrap = false;
+        }
+        self
     }
 
     /// Feed a key event. `Release` events are ignored.
@@ -158,13 +186,26 @@ impl Dialog {
         self.handle_key_at(key, None)
     }
 
+    /// Count a key that was read together with others as one more key at
+    /// `now` (ms) for the settle time: an Enter in a burst is not a decision.
+    pub fn note_key(&mut self, now: u64) {
+        if let Dialog::Choice {
+            danger: true,
+            last_key_ms,
+            ..
+        } = self
+        {
+            *last_key_ms = Some(now);
+        }
+    }
+
     /// [`handle_key`](Self::handle_key) with the time of the key in ms. A red
     /// question ignores Enter on `Delete` until [`SETTLE_MS`] have passed
-    /// since the previous key of any kind (also a key release or repeat), so
+    /// since the previous key (a release counts, a repeat of a held key
+    /// does not: it would restart the wait for as long as it is held), so
     /// text pasted as a burst of keys cannot confirm it. `None`: no timing.
     pub fn handle_key_at(&mut self, key: KeyEvent, now: Option<u64>) -> DialogResult {
-        // Every key event counts, releases and repeats too. A clock that
-        // went backwards counts as time passed.
+        // A clock that went backwards counts as time passed.
         let mut settled = true;
         if let (
             Some(n),
@@ -176,7 +217,9 @@ impl Dialog {
         ) = (now, &mut *self)
         {
             settled = last_key_ms.is_none_or(|l| n < l || n - l >= SETTLE_MS);
-            *last_key_ms = Some(n);
+            if key.kind != KeyEventKind::Repeat {
+                *last_key_ms = Some(n);
+            }
         }
         if key.kind == KeyEventKind::Release {
             return DialogResult::Pending;
@@ -205,6 +248,7 @@ impl Dialog {
                 options,
                 selected,
                 danger,
+                wrap,
                 ..
             } => {
                 let n = options.len();
@@ -229,9 +273,18 @@ impl Dialog {
                     // held key, not a decision: it changes nothing
                     KeyCode::Enter if *danger && *selected == 0 && !settled => {}
                     _ if n == 0 => {}
-                    KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
-                    KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
+                    KeyCode::Right | KeyCode::Tab if *wrap => *selected = (*selected + 1) % n,
+                    KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1).min(n - 1),
+                    KeyCode::Left | KeyCode::BackTab if *wrap => {
+                        *selected = (*selected + n - 1) % n
+                    }
+                    KeyCode::Left | KeyCode::BackTab => *selected = selected.saturating_sub(1),
                     KeyCode::Enter => return DialogResult::Chosen(*selected),
+                    // Ctrl/Alt chords are not answers (a stray Ctrl+O is not "Overwrite")
+                    KeyCode::Char(_)
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
                     KeyCode::Char(c) => {
                         let hit = options.iter().position(|o| {
                             o.chars()
@@ -309,6 +362,41 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 fn cw(c: char) -> usize {
     c.width().unwrap_or(0)
+}
+
+/// `s` cut into lines of at most `width` columns (display width): at the last
+/// space that fits, else anywhere (Korean runs, long names).
+fn wrap_line(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if s.width() <= width {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let c = cw(ch);
+        while w + c > width && !cur.is_empty() {
+            match cur.rfind(' ').filter(|&i| i > 0 && ch != ' ') {
+                Some(i) => {
+                    let rest = cur[i + 1..].to_string();
+                    cur.truncate(i);
+                    out.push(std::mem::replace(&mut cur, rest));
+                }
+                None => out.push(std::mem::take(&mut cur)),
+            }
+            w = cur.width();
+        }
+        if ch == ' ' && cur.is_empty() && !out.is_empty() {
+            continue; // the break swallows the space
+        }
+        cur.push(ch);
+        w += c;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// First char index to display so that the cursor cell fits in `width` columns.
@@ -432,6 +520,9 @@ fn cell_unsafe(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{206F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{2800}'
                 | '\u{3164}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
@@ -643,14 +734,29 @@ fn plain_plan(
             Line::styled(prompt.clone(), base),
             input_line(value, *cursor, inner_w, base),
         ],
-        Dialog::Confirm { message, .. } => message
-            .iter()
-            .map(|m| Line::styled(m.clone(), base))
-            .chain([
-                Line::styled("", base),
-                Line::styled("Enter: Yes   N/Esc: No", base),
-            ])
-            .collect(),
+        Dialog::Confirm { message, wrap, .. } => {
+            let mut text: Vec<String> = if *wrap {
+                message.iter().flat_map(|m| wrap_line(m, inner_w)).collect()
+            } else {
+                message.clone()
+            };
+            // a wrapped text gives way on a short screen, never the hint
+            let room = (area.height as usize).saturating_sub(4);
+            if *wrap && text.len() > room {
+                text.truncate(room);
+                if let Some(last) = text.last_mut() {
+                    while last.width() + 1 > inner_w && last.pop().is_some() {}
+                    last.push('…');
+                }
+            }
+            text.into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain([
+                    Line::styled("", base),
+                    Line::styled("Enter: Yes   N/Esc: No", base),
+                ])
+                .collect()
+        }
         Dialog::Choice {
             message,
             options,
@@ -741,6 +847,18 @@ mod tests {
     const RED: Color = Color::Rgb(0xAA, 0x00, 0x00);
     /// The highlighted button: the theme's cursor color.
     const HIGHLIGHT: Color = Color::Rgb(0xFF, 0x55, 0x55);
+
+    #[test]
+    fn a_no_wrap_choice_stops_at_both_ends() {
+        let mut d =
+            Dialog::choice_with_default("t", vec![], vec!["a".into(), "b".into()], 0).no_wrap();
+        d.handle_key(key(KeyCode::Left));
+        d.handle_key(key(KeyCode::BackTab));
+        assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+        d.handle_key(key(KeyCode::Right));
+        d.handle_key(key(KeyCode::Tab));
+        assert!(matches!(d, Dialog::Choice { selected: 1, .. }));
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1525,6 +1643,36 @@ mod tests {
     }
 
     #[test]
+    fn a_repeating_key_does_not_hold_the_wait_back_forever() {
+        let mut d = delete_dialog();
+        at(&mut d, key(KeyCode::Left), 1000);
+        // a held key repeats; the repeats answer nothing and restart nothing
+        for t in [1100, 1200, 1250, 1290] {
+            assert_eq!(
+                at(&mut d, repeat(key(KeyCode::Left)), t),
+                DialogResult::Pending
+            );
+        }
+        assert_eq!(
+            at(&mut d, key(KeyCode::Enter), 1310),
+            DialogResult::Chosen(0)
+        );
+    }
+
+    #[test]
+    fn a_key_read_together_with_others_counts_as_a_key_now() {
+        let mut d = delete_dialog();
+        at(&mut d, key(KeyCode::Left), 1000);
+        d.note_key(1500);
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1500), DialogResult::Pending);
+        assert_eq!(selected(&d), 0);
+        assert_eq!(
+            at(&mut d, key(KeyCode::Enter), 1800),
+            DialogResult::Chosen(0)
+        );
+    }
+
+    #[test]
     fn a_key_release_restarts_the_wait_too() {
         let mut d = delete_dialog();
         at(&mut d, key(KeyCode::Left), 1000);
@@ -1668,6 +1816,9 @@ mod tests {
             '\u{3164}',
             '\u{FFA0}',
             '\u{E0041}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{2800}',
             '\u{2028}',
             '\u{FFF9}',
         ] {
@@ -1708,5 +1859,143 @@ mod en_tests {
         assert!(rows[top + 1].contains("│ Move 3 items to the trash?"));
         assert!(rows[top + 3].contains("Enter: Yes   N/Esc: No"));
         assert!(rows[top + 4].contains("└"));
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    const LONG_KO: &str = "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 잠시 기다립니다. 이미 처리한 파일은 되돌아가지 않습니다.";
+    const LONG_EN: &str = "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.";
+
+    #[test]
+    fn wrap_line_breaks_at_spaces_and_anywhere_when_it_must() {
+        assert_eq!(wrap_line("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(wrap_line("short", 40), ["short"]);
+        assert_eq!(wrap_line("", 10), [""]);
+        assert_eq!(wrap_line("  indented", 40), ["  indented"]);
+        // no space: cut anywhere, a wide glyph never straddles the edge
+        assert_eq!(wrap_line("가나다라마바", 6), ["가나다", "라마바"]);
+        assert_eq!(wrap_line("가나다", 5), ["가나", "다"]);
+        assert_eq!(wrap_line("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        // a word longer than the line is cut, the text before it stays whole
+        assert_eq!(wrap_line("ab cdefghij", 4), ["ab", "cdef", "ghij"]);
+        // nothing is lost and nothing is wider than the line
+        for w in [1, 2, 3, 7, 13, 22] {
+            for s in [LONG_KO, LONG_EN, "a 가 b나  c"] {
+                let lines = wrap_line(s, w);
+                assert!(lines.iter().all(|l| l.width() <= w.max(2)), "{w} {lines:?}");
+                let squash = |t: &str| t.chars().filter(|c| *c != ' ').collect::<String>();
+                assert_eq!(squash(&lines.join(" ")), squash(s), "{w}");
+            }
+        }
+    }
+
+    fn rows(d: &Dialog, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, f.area(), d)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// The text between the box's side borders, spaces removed.
+    fn boxed(rows: &[String]) -> String {
+        rows.iter()
+            .filter(|r| r.contains('│'))
+            .flat_map(|r| r.chars().filter(|c| !matches!(c, '│' | ' ')))
+            .collect()
+    }
+
+    #[test]
+    fn a_long_confirm_line_wraps_in_the_box_and_the_hint_stays() {
+        for (w, h) in [(80u16, 24u16), (60, 24), (40, 24), (30, 24), (40, 12)] {
+            for text in [LONG_KO, LONG_EN] {
+                let d = Dialog::danger("T", vec!["Quit?".into(), text.into()]).wrapped();
+                let r = rows(&d, w, h);
+                let squash = |t: &str| t.chars().filter(|c| *c != ' ').collect::<String>();
+                let body = boxed(&r);
+                assert!(
+                    body.contains(&squash(text)),
+                    "{w}x{h}: cut off\n{}",
+                    r.join("\n")
+                );
+                let top = r.iter().position(|l| l.contains('┌')).unwrap();
+                let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+                assert!(
+                    r[bottom - 1].contains("Enter: Yes"),
+                    "{w}x{h}\n{}",
+                    r.join("\n")
+                );
+                assert!(top < bottom);
+                // the right border is on screen on every row of the box
+                for l in &r[top + 1..bottom] {
+                    assert!(l.trim_end().ends_with('│'), "{w}x{h}\n{}", r.join("\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_hint_survives_a_screen_too_short_for_the_text() {
+        let d =
+            Dialog::confirm("T", vec![LONG_EN.into(), LONG_EN.into(), LONG_EN.into()]).wrapped();
+        let r = rows(&d, 40, 8);
+        let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+        assert!(r[bottom - 1].contains("Enter: Yes"), "{}", r.join("\n"));
+        assert!(r.iter().any(|l| l.contains('┌')), "{}", r.join("\n"));
+    }
+
+    #[test]
+    fn confirm_lines_that_fit_look_as_before() {
+        let d = Dialog::confirm(
+            "Delete",
+            vec!["Move 3 items to the trash?".into(), "a b".into()],
+        );
+        let r = rows(&d, 50, 12);
+        let top = r.iter().position(|l| l.contains('┌')).unwrap();
+        assert!(r[top + 1].contains("│ Move 3 items to the trash?"), "{r:?}");
+        assert!(r[top + 2].contains("│ a b"));
+        assert!(r[top + 3].trim_matches(|c| c == ' ' || c == '│').is_empty());
+        assert!(r[top + 4].contains("Enter: Yes   N/Esc: No"));
+        assert!(r[top + 5].contains('└'));
+    }
+
+    #[test]
+    fn other_confirms_keep_their_long_lines_and_every_line() {
+        // a delete dialog: one long name, and a tail that must stay visible
+        let d = Dialog::danger(
+            "Delete",
+            vec![
+                "Delete 100 items permanently?".into(),
+                LONG_EN.into(),
+                "and 95 more".into(),
+            ],
+        );
+        let r = rows(&d, 80, 24);
+        let top = r.iter().position(|l| l.contains('┌')).unwrap();
+        // as without wrapping: one row per message line, then blank and hint
+        assert!(r[top + 1].contains("Delete 100 items"), "{r:?}");
+        assert!(r[top + 2].contains("Edited remote files"), "{r:?}");
+        assert!(!r[top + 3].contains("arrive"), "cut, not wrapped\n{r:?}");
+        assert!(r[top + 3].contains("and 95 more"), "{r:?}");
+        assert!(r[top + 5].contains("Enter: Yes"), "{r:?}");
+    }
+
+    #[test]
+    fn a_wrapped_question_cut_for_a_tiny_screen_ends_with_an_ellipsis() {
+        let d =
+            Dialog::confirm("T", vec![LONG_EN.into(), LONG_EN.into(), LONG_EN.into()]).wrapped();
+        let r = rows(&d, 40, 8);
+        let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+        assert!(r[bottom - 1].contains("Enter: Yes"), "{}", r.join("\n"));
+        assert!(r[bottom - 3].contains('…'), "{}", r.join("\n"));
+        // when it all fits there is no ellipsis
+        let r = rows(&d, 40, 40);
+        assert!(!r.iter().any(|l| l.contains('…')));
     }
 }

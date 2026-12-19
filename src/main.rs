@@ -1,9 +1,10 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use hdir::app::App;
+use hdir::burst::Step;
 use hdir::cli::{self, Cli};
 use hdir::config;
 use hdir::i18n;
@@ -48,8 +49,14 @@ fn main() -> ExitCode {
 
     let mut app = App::new(start.clone(), start);
     app.base_lang = lang;
+    // keys already on their way must not answer a question that opens by itself
+    app.ask_guard = Duration::from_millis(400);
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
     let result = run_app(&mut app);
+    if result.is_err() {
+        // an error ends the run too: stop the jobs before waiting for them
+        app.abort_jobs();
+    }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(
             "hdir: {}",
@@ -59,10 +66,22 @@ fn main() -> ExitCode {
             )
         );
     }
+    // One wait for everything the quit stopped: a cancelled copy removes its
+    // temporary files before it ends, a running delete is waited for within
+    // the same limit, and what could not finish is reported once. This
+    // comes before the uploads so the job is not still working during them.
+    let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
+    // Rename failures that never got their turn on screen.
+    for line in app.leftover_notices() {
+        eprintln!(
+            "hdir: {}: {line}",
+            hdir::tr!("이름 변경 실패", "rename failed")
+        );
+    }
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
-    let mut code = if uploaded {
+    let mut code = if uploaded && job_clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -87,6 +106,7 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
         config::default_config_dir(),
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),
     );
+    app.enable_auto_refresh();
 
     let result = run(&mut terminal, app);
     term::restore()?;
@@ -104,12 +124,37 @@ fn run(
         if let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
+        // keys that were already waiting before this frame was drawn were
+        // not answers to it (a paste, a key held down)
+        let queued_before_draw = dirty && event::poll(Duration::ZERO)?;
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
         }
         if event::poll(Duration::from_millis(50))? {
-            dirty |= app.handle_event(event::read()?);
+            // Everything that is already there is read as one burst (see
+            // `hdir::burst`): only its first key can be a person's own
+            // decision, and it stops at work for the terminal or at quit.
+            let r = hdir::burst::drain(
+                queued_before_draw,
+                &mut Instant::now,
+                &mut || event::poll(Duration::ZERO),
+                &mut event::read,
+                &mut |ev, burst| {
+                    app.burst = burst;
+                    let dirty = app.handle_event(ev);
+                    Step {
+                        dirty,
+                        stop: !app.running
+                            || app.has_pending_edit()
+                            || app.has_pending_shell()
+                            || app.has_pending_master()
+                            || app.has_pending_run(),
+                    }
+                },
+            );
+            app.burst = false;
+            dirty |= r?;
         }
         if app.has_pending_edit() {
             app.run_edit(|f| term::suspend(terminal, f));

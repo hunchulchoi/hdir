@@ -1,6 +1,7 @@
 //! Background copy/move worker so the UI thread never blocks.
 
 use crate::fs_ops::{self, ConflictAction, OpControl, OpOutcome, OpReport};
+use crate::tasks;
 use crate::transfer::{self, TransferCtl, TransferSpec};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -431,7 +432,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                     own.push(t);
                 }
                 Ok(None) => return stopped(changed),
-                Err(e) => unmeasured.push(format!("{}: {e}", src.display())),
+                Err(e) => unmeasured.push(format!("{}: {e}", crate::platform::shown(src))),
             }
         }
         sizes.push(own);
@@ -458,7 +459,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             failures.push(crate::tr!(
                 "대상 폴더 없음: {}",
                 "Destination folder missing: {}",
-                b.dest_dir.display()
+                crate::platform::shown(&b.dest_dir)
             ));
             continue;
         }
@@ -593,6 +594,32 @@ fn run_extract(spec: &ExtractSpec, w: &mut Worker) -> OpReport {
     report
 }
 
+/// `spec` without the sources that are not what they were (see
+/// [`tasks::changed_since`]), and those with the reason.
+fn drop_changed(
+    mut spec: JobSpec,
+    expect: &[(PathBuf, tasks::SrcKind)],
+) -> (JobSpec, Vec<(PathBuf, String)>) {
+    let gone = tasks::changed_since(expect);
+    let gone_set: std::collections::HashSet<&PathBuf> = gone.iter().map(|(p, _)| p).collect();
+    spec.sources.retain(|s| !gone_set.contains(s));
+    (spec, gone)
+}
+
+/// Every source changed: nothing runs.
+fn all_changed(gone: &[(PathBuf, String)]) -> OpReport {
+    let first = gone
+        .first()
+        .map_or_else(String::new, |(_, why)| why.clone());
+    OpReport::failed(first)
+}
+
+/// Say what was left out, so a job that ends "done" does not hide it.
+fn note_changed(report: &mut OpReport, gone: Vec<(PathBuf, String)>) {
+    report.skipped += gone.len();
+    report.warnings.extend(gone.into_iter().map(|(_, why)| why));
+}
+
 pub struct JobHandle {
     events: Receiver<JobEvent>,
     answers: Sender<ConflictAnswer>,
@@ -609,6 +636,44 @@ impl JobHandle {
     pub fn spawn_with(spec: JobSpec, on_chunk: Option<ChunkHook>) -> JobHandle {
         let by_items = spec.kind == JobKind::Move;
         Self::spawn_worker(by_items, on_chunk, move |w| run(&spec, w))
+    }
+
+    /// [`spawn`](Self::spawn) for a job that waited in the line: first looks
+    /// again at what each source is. One that is gone or became something
+    /// else (a folder where a file was) is left alone and reported; the rest
+    /// go on.
+    pub fn spawn_checked(spec: JobSpec, expect: Vec<(PathBuf, tasks::SrcKind)>) -> JobHandle {
+        let by_items = spec.kind == JobKind::Move;
+        Self::spawn_worker(by_items, None, move |w| {
+            let (spec, gone) = drop_changed(spec, &expect);
+            if spec.sources.is_empty() {
+                return all_changed(&gone);
+            }
+            let mut report = run(&spec, w);
+            note_changed(&mut report, gone);
+            report
+        })
+    }
+
+    /// [`spawn_transfer`](Self::spawn_transfer) that first checks the local
+    /// sources like [`spawn_checked`](Self::spawn_checked).
+    pub fn spawn_transfer_checked(
+        spec: TransferSpec,
+        expect: Vec<(PathBuf, tasks::SrcKind)>,
+    ) -> JobHandle {
+        Self::spawn_worker(true, None, move |w| {
+            let gone = tasks::changed_since(&expect);
+            let mut spec = spec;
+            spec.names
+                .retain(|n| !gone.iter().any(|(p, _)| p == &spec.src_dir.join(n)));
+            if spec.names.is_empty() {
+                return all_changed(&gone);
+            }
+            let mut report = transfer::run(&spec, w);
+            w.send_progress();
+            note_changed(&mut report, gone);
+            report
+        })
     }
 
     /// Copy every batch into its own folder as one job. Stops at the first
@@ -1619,6 +1684,7 @@ mod tests {
             path: p.to_path_buf(),
             kind: crate::permdel::Kind::File,
             record: crate::permdel::record_of(p, &crate::permdel::Probe::real()).ok(),
+            listing_stale: false,
         }
     }
 
@@ -1637,6 +1703,7 @@ mod tests {
                 path: sub.clone(),
                 kind: crate::permdel::Kind::Dir,
                 record: crate::permdel::record_of(&sub, &crate::permdel::Probe::real()).ok(),
+                listing_stale: false,
             },
         ];
         let h = JobHandle::spawn_delete(delete_spec(targets, &home));
@@ -1863,5 +1930,77 @@ mod transfer_tests {
             let mv = ProgressView::new(JobKind::Move);
             assert!(mv.status_line().starts_with("Moving "));
         });
+    }
+
+    fn finish(h: &JobHandle) -> OpReport {
+        let start = Instant::now();
+        loop {
+            for ev in h.try_events() {
+                if let JobEvent::Finished { report } = ev {
+                    return report;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "job timeout");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_checked_move_leaves_a_changed_source_alone_and_reports_it() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        let ok = src.join("한글 'q'.txt");
+        let swapped = src.join("a b.txt");
+        let gone = src.join("gone.txt");
+        for p in [&ok, &swapped, &gone] {
+            std::fs::write(p, "x").unwrap();
+        }
+        let expect = [&ok, &swapped, &gone]
+            .map(|p| (p.clone(), tasks::SrcKind::File))
+            .to_vec();
+        std::fs::remove_file(&swapped).unwrap();
+        std::fs::create_dir(&swapped).unwrap();
+        std::fs::write(swapped.join("keep"), "precious").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let h = JobHandle::spawn_checked(
+            JobSpec {
+                kind: JobKind::Move,
+                sources: vec![ok.clone(), swapped.clone(), gone.clone()],
+                dest_dir: dst.clone(),
+            },
+            expect,
+        );
+        let r = finish(&h);
+        assert_eq!(r.outcome, OpOutcome::Done);
+        assert!(dst.join("한글 'q'.txt").exists());
+        assert!(!dst.join("a b.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(swapped.join("keep")).unwrap(),
+            "precious"
+        );
+        assert_eq!(r.skipped, 2);
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn a_checked_job_with_nothing_left_fails_with_the_reason() {
+        let t = tempfile::tempdir().unwrap();
+        let dst = t.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let gone = t.path().join("gone.txt");
+        let h = JobHandle::spawn_checked(
+            JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![gone.clone()],
+                dest_dir: dst,
+            },
+            vec![(gone, tasks::SrcKind::File)],
+        );
+        match finish(&h).outcome {
+            OpOutcome::Failed(m) => assert!(m.contains("없어져서 건너뜀"), "{m}"),
+            o => panic!("{o:?}"),
+        }
     }
 }

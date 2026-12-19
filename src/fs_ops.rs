@@ -240,7 +240,7 @@ pub fn measure_cancellable(
         let m = fs::symlink_metadata(p)?;
         if m.is_dir() {
             for e in fs::read_dir(p)? {
-                if !walk(&e?.path(), t, stop)? {
+                if !walk(&crate::platform::join_exact(p, &e?.file_name()), t, stop)? {
                     return Ok(false);
                 }
             }
@@ -287,7 +287,7 @@ fn check_target(src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
     if src_meta.is_dir() && dest_c.starts_with(&src_c) {
         return Err(invalid("cannot copy a directory into itself"));
     }
-    Ok(dest_dir.join(name))
+    Ok(crate::platform::join_exact(dest_dir, name))
 }
 
 fn check_all(sources: &[PathBuf], dest_dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -443,7 +443,7 @@ fn note_meta(dest: &Path, m: &crate::platform::MetaCopy, acc: &mut Acc) {
         acc.warnings.push(crate::tr!(
             "{}: 대상이 담지 못한 확장 속성: {}",
             "{}: extended attributes the destination cannot hold: {}",
-            dest.display(),
+            crate::platform::shown(dest),
             m.lost.join(", ")
         ));
     } else if let Some(e) = &m.err {
@@ -453,7 +453,7 @@ fn note_meta(dest: &Path, m: &crate::platform::MetaCopy, acc: &mut Acc) {
         acc.warnings.push(crate::tr!(
             "{}: ACL을 옮기지 못해 그룹·기타 권한을 뺐음",
             "{}: the ACL could not follow, group and other permissions removed",
-            dest.display()
+            crate::platform::shown(dest)
         ));
     }
 }
@@ -462,7 +462,7 @@ fn xattr_warning(dest: &Path, e: &io::Error) -> String {
     crate::tr!(
         "{}: 확장 속성·접근 권한 일부를 복사하지 못함 ({e})",
         "{}: could not copy some extended attributes or permissions ({e})",
-        dest.display()
+        crate::platform::shown(dest)
     )
 }
 
@@ -471,7 +471,7 @@ fn skip_changed(src: &Path, acc: &mut Acc) -> io::Result<Step> {
     acc.warnings.push(crate::tr!(
         "{}: 복사 중 파일 종류가 바뀌어 건너뜀",
         "{}: skipped, file type changed during copy",
-        src.display()
+        crate::platform::shown(src)
     ));
     Ok(Step::Skipped)
 }
@@ -555,7 +555,7 @@ fn copy_symlink_with(
             acc.warnings.push(crate::tr!(
                 "{}: symlink 생성 권한 없음 (개발자 모드 필요)",
                 "{}: no permission to create symlinks (Developer Mode required)",
-                src.display()
+                crate::platform::shown(src)
             ));
             return Ok(Step::Skipped);
         }
@@ -579,7 +579,7 @@ fn restore_backup(backup: &Path, dest: &Path, acc: &mut Acc) -> io::Result<()> {
             return Err(io::Error::other(crate::tr!(
                 "대상에 다른 항목이 있어 원본을 복원하지 못함. 원본 백업: {}",
                 "Could not restore the original: another item is in the way. Original backup: {}",
-                backup.display()
+                crate::platform::shown(backup)
             )));
         }
         let _ = remove_source(dest);
@@ -588,7 +588,7 @@ fn restore_backup(backup: &Path, dest: &Path, acc: &mut Acc) -> io::Result<()> {
         io::Error::other(crate::tr!(
             "원본 복원 실패: {e}. 원본 백업: {}",
             "Could not restore the original: {e}. Original backup: {}",
-            backup.display()
+            crate::platform::shown(backup)
         ))
     })
 }
@@ -655,8 +655,8 @@ fn copy_dir(
         for name in names {
             if copy_entry_in(
                 dir,
-                &src.join(&name),
-                &dest.join(&name),
+                &crate::platform::join_exact(src, &name),
+                &crate::platform::join_exact(dest, &name),
                 ctl,
                 true,
                 false,
@@ -702,7 +702,7 @@ fn copy_dir(
             acc.warnings.push(crate::tr!(
                 "{}: 일부 항목을 건너뛰어 복사하지 않고 원본 파일을 유지함",
                 "{}: some items were skipped, so the original was kept and not replaced",
-                dest.display()
+                crate::platform::shown(dest)
             ));
             res = Ok(Step::Partial);
         } else if matches!(res, Ok(Step::Done)) {
@@ -956,7 +956,10 @@ fn move_entry(
             };
             let mut complete = true;
             for name in children {
-                let (cs, cd) = (src.join(&name), dest.join(&name));
+                let (cs, cd) = (
+                    crate::platform::join_exact(src, &name),
+                    crate::platform::join_exact(dest, &name),
+                );
                 match move_entry(&cs, &cd, ctl, r, acc)? {
                     Step::Cancelled => return Ok(Step::Cancelled),
                     Step::Done => {}
@@ -973,8 +976,10 @@ fn move_entry(
                     Step::Done
                 }
                 Err(e) => {
-                    acc.warnings
-                        .push(format!("{}: 빈 원본 폴더 삭제 실패: {e}", src.display()));
+                    acc.warnings.push(format!(
+                        "{}: 빈 원본 폴더 삭제 실패: {e}",
+                        crate::platform::shown(src)
+                    ));
                     Step::Partial
                 }
             });
@@ -1050,7 +1055,7 @@ fn relocate(
                         acc.warnings.push(crate::tr!(
                             "{}: 확장 속성·ACL을 다 옮기지 못해 원본을 지우지 않음",
                             "{}: source kept, not all extended attributes or ACLs could follow",
-                            src.display()
+                            crate::platform::shown(src)
                         ));
                         return Ok(Step::Partial);
                     }
@@ -1059,8 +1064,10 @@ fn relocate(
                         // Source cleanup has started: the destination copy may be the
                         // only complete one, so it is kept and the leftovers stay.
                         // No undo pair is recorded: the source is no longer whole.
-                        acc.warnings
-                            .push(format!("원본 일부 정리 실패: {}", src.display()));
+                        acc.warnings.push(format!(
+                            "원본 일부 정리 실패: {}",
+                            crate::platform::shown(src)
+                        ));
                         return Ok(Step::SourceLeft);
                     }
                     acc.moved.push((src.to_path_buf(), dest.to_path_buf()));
@@ -3881,6 +3888,141 @@ mod tests {
             let t = temp_sibling(Path::new(&format!("C:\\x\\{long}")));
             let n = t.file_name().unwrap().to_string_lossy().into_owned();
             assert!(n.chars().count() < 160, "{}", n.chars().count());
+        }
+    }
+
+    // ---- HDIR-202: nested names Win32 would read as another item ----
+
+    mod alias_202 {
+        use super::*;
+        use crate::testutil::{AliasDir, NESTED};
+
+        /// The sources and destinations are plain paths, as a panel makes
+        /// them: only the names inside the folder need the exact spelling.
+        fn setup() -> AliasDir {
+            let d = AliasDir::new();
+            d.nested("sub");
+            d.dir("dest");
+            d
+        }
+
+        #[test]
+        fn alias202_copy_of_a_folder_keeps_every_nested_item_apart() {
+            let d = setup();
+            let r = copy_items(&[d.root().join("sub")], &d.root().join("dest"), &mut ctl());
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            d.assert_nested("dest/sub");
+            d.assert_nested("sub");
+        }
+
+        #[test]
+        fn alias202_move_renames_the_folder_whole() {
+            let d = setup();
+            let r = move_items(&[d.root().join("sub")], &d.root().join("dest"), &mut ctl());
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            d.assert_nested("dest/sub");
+            assert!(!d.exists("sub"));
+        }
+
+        #[test]
+        fn alias202_move_by_copy_then_delete_removes_exactly_the_source() {
+            let d = setup();
+            let r = move_items_with(
+                &[d.root().join("sub")],
+                &d.root().join("dest"),
+                &mut ctl(),
+                &|_, _| Err(crate::platform::test_exdev()),
+            );
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            d.assert_nested("dest/sub");
+            assert!(!d.exists("sub"), "the source is gone");
+        }
+
+        #[test]
+        fn alias202_move_merging_into_an_existing_folder() {
+            let d = setup();
+            d.nested("dest/sub");
+            for (rel, _) in NESTED {
+                d.file(&format!("dest/sub/{rel}"), &format!("old {rel}"));
+            }
+            let r = move_items(
+                &[d.root().join("sub")],
+                &d.root().join("dest"),
+                &mut Ctl::new(ConflictAction::Overwrite),
+            );
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            d.assert_nested("dest/sub");
+            assert!(!d.exists("sub"));
+        }
+
+        #[test]
+        fn alias202_copy_over_an_existing_folder_overwrites_item_by_item() {
+            let d = setup();
+            d.nested("dest/sub");
+            for (rel, _) in NESTED {
+                d.file(&format!("dest/sub/{rel}"), &format!("old {rel}"));
+            }
+            let r = copy_items(
+                &[d.root().join("sub")],
+                &d.root().join("dest"),
+                &mut Ctl::new(ConflictAction::Overwrite),
+            );
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            d.assert_nested("dest/sub");
+            d.assert_nested("sub");
+        }
+
+        #[test]
+        fn alias202_size_scan_counts_each_item_once_with_its_own_size() {
+            let d = setup();
+            let t = measure(&[d.root().join("sub")]).unwrap();
+            let bytes: u64 = NESTED.iter().map(|(_, s)| s.len() as u64).sum();
+            assert_eq!((t.files, t.bytes), (4, bytes));
+        }
+
+        #[test]
+        fn alias202_undo_of_a_move_puts_each_item_back() {
+            use crate::undo::{UndoOp, UndoStack};
+            for by_copy in [false, true] {
+                let d = setup();
+                let r = if by_copy {
+                    move_items_with(
+                        &[d.root().join("sub")],
+                        &d.root().join("dest"),
+                        &mut ctl(),
+                        &|_, _| Err(crate::platform::test_exdev()),
+                    )
+                } else {
+                    move_items(&[d.root().join("sub")], &d.root().join("dest"), &mut ctl())
+                };
+                assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+                let back = UndoStack::apply(UndoOp::Move {
+                    pairs: r.moved,
+                    removed_dirs: r.removed_dirs,
+                });
+                assert!(back.message.is_ok(), "{back:?}");
+                d.assert_nested("sub");
+                assert!(!d.exists("dest/sub"), "by_copy {by_copy}");
+            }
+        }
+
+        #[test]
+        fn alias202_a_top_level_dot_folder_moved_by_copy_leaves_its_neighbour() {
+            let d = AliasDir::look_alikes();
+            d.dir("dest");
+            let r = move_items_with(
+                &[d.at("foo.")],
+                &d.root().join("dest"),
+                &mut ctl(),
+                &|_, _| Err(crate::platform::test_exdev()),
+            );
+            assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+            assert_eq!(d.read("dest/foo./in_dot").as_deref(), Some("in_dot"));
+            assert!(!d.exists("dest/foo"), "never the look-alike");
+            assert!(!d.exists("foo."), "the source is gone");
+            assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
+            assert_eq!(d.read("foo /in_space").as_deref(), Some("in_space"));
         }
     }
 }
