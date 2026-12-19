@@ -16393,7 +16393,10 @@ mod tests {
             find(&mut app, "bdir", "");
             let text = draw_text(&mut app, 80, 12);
             assert!(text.contains("bdir"), "{text}");
-            assert!(!text.contains(":1"), "no line for a name hit: {text}");
+            // (the time column has a colon of its own)
+            for name in ["bdir:", "bdir/:", "bdir\\:"] {
+                assert!(!text.contains(name), "no line for a name hit: {text}");
+            }
         }
 
         #[test]
@@ -16554,6 +16557,7 @@ mod tests {
                     rel: rel.into(),
                     is_dir: false,
                     line: None,
+                    ..Default::default()
                 };
                 tx.send(Msg::Hit(hit)).unwrap();
             }
@@ -34810,6 +34814,7 @@ mod tests {
                     rel: Path::new(&format!("d{i}")).join("f.txt"),
                     is_dir: false,
                     line: None,
+                    ..Default::default()
                 })
                 .collect();
             let session = Arc::new(crate::feed::ListSession::new(

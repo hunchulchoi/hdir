@@ -319,6 +319,7 @@ mod tests {
             rel: PathBuf::from(rel),
             is_dir,
             line: None,
+            ..Default::default()
         }
     }
 
@@ -342,6 +343,19 @@ mod tests {
         let decomposed = "\u{1112}\u{1161}\u{11ab}.txt";
         assert_ne!(composed, decomposed);
         assert!(same_name_clash(&[p("/r/x").join(composed), p("/r/y").join(decomposed)]).is_some());
+    }
+
+    #[test]
+    fn the_size_and_time_a_search_saw_never_reach_the_panel_as_facts() {
+        let seen = Hit {
+            size: Some(4096),
+            modified: Some(std::time::UNIX_EPOCH),
+            ..hit("a.txt", false)
+        };
+        let got = entries_from_hits(&[seen]);
+        assert_eq!(got[0].size, 0);
+        assert_eq!(got[0].modified, None);
+        assert!(got[0].extra.no_size, "still unread until the first re-read");
     }
 
     #[test]
