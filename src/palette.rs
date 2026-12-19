@@ -44,8 +44,9 @@ pub fn offer(action: Action) -> Offer {
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
         | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | Properties | JobList | ShowFolder | GoHome => Offer::Yes,
+        | OpenIde | OpenTerminal | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
+        | GoHome => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -74,6 +75,8 @@ pub const ORDER: &[Action] = &{
         TrashView,
         OpenWith,
         CopyPath,
+        OpenIde,
+        OpenTerminal,
         MultiRename,
         // selecting
         ToggleSelect,
@@ -494,6 +497,8 @@ mod tests {
             QuickView,
             CycleColumns,
             CopyPath,
+            OpenIde,
+            OpenTerminal,
             DirToRight,
             DirToLeft,
             DirSkip,

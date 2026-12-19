@@ -7,6 +7,147 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+/// Operating system used to pick a default terminal command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOs {
+    Mac,
+    Linux,
+    Windows,
+}
+
+impl TargetOs {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            TargetOs::Windows
+        } else if cfg!(target_os = "macos") {
+            TargetOs::Mac
+        } else {
+            TargetOs::Linux
+        }
+    }
+}
+
+/// First GUI IDE found on `PATH`.
+pub fn find_default_ide(have: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["code", "cursor", "zed", "subl"]
+        .into_iter()
+        .find(|p| have(p))
+}
+
+fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    let tokens: Vec<&str> = cmd.split_ascii_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(crate::i18n::t("빈 명령", "Empty command").to_string());
+    }
+    let mut replaced = false;
+    let mut argv: Vec<OsString> = tokens
+        .into_iter()
+        .map(|tok| {
+            if tok == "{dir}" {
+                replaced = true;
+                dir.as_os_str().to_owned()
+            } else {
+                OsString::from(tok)
+            }
+        })
+        .collect();
+    if !replaced {
+        argv.push(dir.as_os_str().to_owned());
+    }
+    Ok(argv)
+}
+
+/// Build argv to open `dir` in `program` (e.g. `"code"` or `"cursor --reuse-window"`).
+pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    split_program_with_dir(program, dir)
+}
+
+/// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
+pub fn terminal_argv(
+    os: TargetOs,
+    custom: Option<&str>,
+    dir: &Path,
+    have: impl Fn(&str) -> bool,
+) -> Result<Vec<OsString>, String> {
+    if let Some(cmd) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        return split_program_with_dir(cmd, dir);
+    }
+    match os {
+        TargetOs::Mac => Ok(vec![
+            OsString::from("open"),
+            OsString::from("-a"),
+            OsString::from("Terminal"),
+            dir.as_os_str().to_owned(),
+        ]),
+        TargetOs::Windows => {
+            if have("wt.exe") {
+                Ok(vec![
+                    OsString::from("wt.exe"),
+                    OsString::from("-d"),
+                    dir.as_os_str().to_owned(),
+                ])
+            } else {
+                Ok(vec![
+                    OsString::from("cmd.exe"),
+                    OsString::from("/c"),
+                    OsString::from("start"),
+                    OsString::from(""),
+                    OsString::from("/D"),
+                    dir.as_os_str().to_owned(),
+                    OsString::from("cmd.exe"),
+                ])
+            }
+        }
+        TargetOs::Linux => {
+            let eq_arg = |prog: &str, prefix: &str| {
+                let mut arg = OsString::from(prefix);
+                arg.push(dir.as_os_str());
+                vec![OsString::from(prog), arg]
+            };
+            if have("x-terminal-emulator") {
+                Ok(vec![OsString::from("x-terminal-emulator")])
+            } else if have("gnome-terminal") {
+                Ok(eq_arg("gnome-terminal", "--working-directory="))
+            } else if have("konsole") {
+                Ok(vec![
+                    OsString::from("konsole"),
+                    OsString::from("--workdir"),
+                    dir.as_os_str().to_owned(),
+                ])
+            } else if have("xfce4-terminal") {
+                Ok(eq_arg("xfce4-terminal", "--working-directory="))
+            } else if have("kitty") {
+                Ok(vec![
+                    OsString::from("kitty"),
+                    OsString::from("--directory"),
+                    dir.as_os_str().to_owned(),
+                ])
+            } else if have("alacritty") {
+                Ok(vec![
+                    OsString::from("alacritty"),
+                    OsString::from("--working-directory"),
+                    dir.as_os_str().to_owned(),
+                ])
+            } else if have("wezterm") {
+                Ok(vec![
+                    OsString::from("wezterm"),
+                    OsString::from("start"),
+                    OsString::from("--cwd"),
+                    dir.as_os_str().to_owned(),
+                ])
+            } else if have("xterm") {
+                Ok(vec![OsString::from("xterm")])
+            } else {
+                Err(crate::i18n::t(
+                    "설치된 터미널 에뮬레이터를 찾을 수 없음 (config.toml의 terminal 설정 참고)",
+                    "No terminal emulator found (see terminal setting in config.toml)",
+                )
+                .to_string())
+            }
+        }
+    }
+}
+
 /// Prompt shown after a `wait` association finished.
 pub fn press_any_key() -> &'static str {
     crate::i18n::t("계속하려면 아무 키나 누르세요", "Press any key to continue")
@@ -262,5 +403,133 @@ mod tests {
             let got = rx.recv_timeout(std::time::Duration::from_secs(20)).ok();
             assert_eq!(got, want.map(Some), "{argv:?}");
         }
+    }
+
+    fn os_vec(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn ide_argv_builds_direct_args_and_rejects_empty() {
+        let dir = Path::new("/tmp/한 글's \"dir\"");
+        assert_eq!(
+            ide_argv("code", dir),
+            Ok(vec![OsString::from("code"), dir.as_os_str().to_owned()])
+        );
+        assert_eq!(
+            ide_argv("cursor --reuse-window", dir),
+            Ok(vec![
+                OsString::from("cursor"),
+                OsString::from("--reuse-window"),
+                dir.as_os_str().to_owned()
+            ])
+        );
+        assert!(ide_argv("", dir).is_err());
+        assert!(ide_argv("   \t  ", dir).is_err());
+    }
+
+    #[test]
+    fn find_default_ide_picks_first_installed() {
+        assert_eq!(find_default_ide(|_| true), Some("code"));
+        assert_eq!(
+            find_default_ide(|p| p == "cursor" || p == "zed"),
+            Some("cursor")
+        );
+        assert_eq!(find_default_ide(|p| p == "zed"), Some("zed"));
+        assert_eq!(find_default_ide(|p| p == "subl"), Some("subl"));
+        assert_eq!(find_default_ide(|_| false), None);
+    }
+
+    #[test]
+    fn terminal_argv_per_os_and_custom() {
+        let dir = Path::new("/work/my app");
+
+        // Custom command appends dir or substitutes {dir}
+        assert_eq!(
+            terminal_argv(TargetOs::Mac, Some("kitty --single-instance"), dir, |_| {
+                false
+            }),
+            Ok(vec![
+                OsString::from("kitty"),
+                OsString::from("--single-instance"),
+                dir.as_os_str().to_owned()
+            ])
+        );
+        assert_eq!(
+            terminal_argv(
+                TargetOs::Linux,
+                Some("wezterm start --cwd {dir}"),
+                dir,
+                |_| false
+            ),
+            Ok(vec![
+                OsString::from("wezterm"),
+                OsString::from("start"),
+                OsString::from("--cwd"),
+                dir.as_os_str().to_owned()
+            ])
+        );
+
+        // macOS default
+        assert_eq!(
+            terminal_argv(TargetOs::Mac, None, dir, |_| false),
+            Ok(os_vec(&["open", "-a", "Terminal", "/work/my app"]))
+        );
+
+        // Windows: wt.exe preferred, cmd.exe fallback
+        assert_eq!(
+            terminal_argv(TargetOs::Windows, None, dir, |p| p == "wt.exe"),
+            Ok(os_vec(&["wt.exe", "-d", "/work/my app"]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Windows, None, dir, |_| false),
+            Ok(os_vec(&[
+                "cmd.exe",
+                "/c",
+                "start",
+                "",
+                "/D",
+                "/work/my app",
+                "cmd.exe"
+            ]))
+        );
+
+        // Linux fallbacks
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "x-terminal-emulator"),
+            Ok(os_vec(&["x-terminal-emulator"]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "gnome-terminal"),
+            Ok(os_vec(&[
+                "gnome-terminal",
+                "--working-directory=/work/my app"
+            ]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "konsole"),
+            Ok(os_vec(&["konsole", "--workdir", "/work/my app"]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "kitty"),
+            Ok(os_vec(&["kitty", "--directory", "/work/my app"]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "alacritty"),
+            Ok(os_vec(&[
+                "alacritty",
+                "--working-directory",
+                "/work/my app"
+            ]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "wezterm"),
+            Ok(os_vec(&["wezterm", "start", "--cwd", "/work/my app"]))
+        );
+        assert_eq!(
+            terminal_argv(TargetOs::Linux, None, dir, |p| p == "xterm"),
+            Ok(os_vec(&["xterm"]))
+        );
+        assert!(terminal_argv(TargetOs::Linux, None, dir, |_| false).is_err());
     }
 }
