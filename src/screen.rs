@@ -130,6 +130,14 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "명령 팔레트 (명령 검색)",
             "Command palette (search commands)",
         ),
+        Action::FeedPanel => (
+            "결과를 패널 목록으로 보내기",
+            "Send the results to the panel as a list",
+        ),
+        Action::ShowFolder => (
+            "항목이 든 폴더로 이동 (찾기 목록)",
+            "Go to the entry's folder (found list)",
+        ),
         Action::Sort => ("정렬", "Sort"),
         Action::Filter => ("빠른 필터", "Quick filter"),
         Action::SelectPattern => ("패턴으로 선택", "Select by pattern"),

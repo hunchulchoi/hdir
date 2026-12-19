@@ -48,6 +48,11 @@ pub enum Location {
     /// file's path followed by the folders in it, so `..` at the top of the
     /// archive is the folder that holds the file.
     Archive(Arc<ArchiveSession>),
+    /// Search results shown as a list of files from many folders (see
+    /// [`crate::feed`]). The panel's `cwd` is the folder that was searched, so
+    /// the path of an entry is still `cwd` joined with its name; this is not
+    /// a folder, though, and nothing may be made in it.
+    List(Arc<crate::feed::ListSession>),
 }
 
 impl PartialEq for Location {
@@ -56,6 +61,7 @@ impl PartialEq for Location {
             (Location::Local, Location::Local) => true,
             (Location::Remote(a), Location::Remote(b)) => Arc::ptr_eq(a, b),
             (Location::Archive(a), Location::Archive(b)) => Arc::ptr_eq(a, b),
+            (Location::List(a), Location::List(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -73,7 +79,17 @@ impl Location {
             Location::Archive(s) => Arc::new(ArchiveVfs {
                 session: Arc::clone(s),
             }),
+            // the files of a list are the panel's own (see `App::dispatch`):
+            // asked here, a list has none, and never the root's listing
+            Location::List(s) => Arc::new(crate::feed::ListVfs {
+                root: s.root.clone(),
+                rels: Vec::new(),
+            }),
         }
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Location::List(_))
     }
 
     pub fn is_archive(&self) -> bool {
@@ -94,7 +110,7 @@ impl Location {
     pub fn session(&self) -> Option<&Arc<RemoteSession>> {
         match self {
             Location::Remote(s) => Some(s),
-            Location::Local | Location::Archive(_) => None,
+            Location::Local | Location::Archive(_) | Location::List(_) => None,
         }
     }
 }

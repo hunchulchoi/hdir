@@ -17,6 +17,7 @@ pub mod dircmp;
 pub mod dircmp_fs;
 pub mod dircmp_view;
 pub mod editor;
+pub mod feed;
 pub mod fs_ops;
 pub mod fuzzy;
 pub mod i18n;
