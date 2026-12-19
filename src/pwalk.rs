@@ -77,6 +77,27 @@ pub struct Folder<'a> {
     pub link: bool,
 }
 
+/// What a non-folder entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafKind {
+    /// A regular file (or a link to one).
+    File,
+    /// A FIFO, a socket, a device, a link to such, or to anything else
+    /// that is not a folder.
+    Other,
+    /// A link whose target is gone.
+    Dangling,
+}
+
+/// A non-folder entry below the start folder (a plain file, a link to a
+/// file, a dangling link, a FIFO...), seen before it would be queued.
+pub struct Leaf<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub link: bool,
+    pub kind: LeafKind,
+}
+
 pub enum Flow {
     Continue,
     /// Not entered (and not asked about again).
@@ -92,6 +113,21 @@ pub trait Visit: Send + Sync {
     /// that is not entered because of its device, and links, are asked
     /// about like the rest.
     fn folder(&self, folder: &Folder) -> Flow;
+    /// Could a link named `name` matter at all? Asked first, before the
+    /// link's target is looked at (that may block: a dead mount), and a
+    /// link that cannot matter is dropped unlooked at. A name that matters
+    /// as a folder or as a file both has to say yes.
+    fn link_named(&self, _name: &str) -> bool {
+        true
+    }
+    /// A non-folder entry (only with [`Rules::files`]), decided where the
+    /// entry is found, before it is queued: `Continue` queues it for
+    /// [`Visit::file`], `Skip` drops it (a hit that needs nothing more is
+    /// taken here, and a folder of a million files that cannot match queues
+    /// nothing), `Quit` ends the walk.
+    fn leaf(&self, _leaf: &Leaf) -> Flow {
+        Flow::Continue
+    }
     /// A look at the disk that may block is next (a device, a link's
     /// target, the read of a folder): send what is ready. False ends the
     /// walk.
@@ -100,7 +136,7 @@ pub trait Visit: Send + Sync {
     }
     /// A folder was read (the start folder too).
     fn entered(&self, _path: &Path) {}
-    /// A plain file (only with [`Rules::files`]).
+    /// A queued entry (see [`Visit::leaf`]; only with [`Rules::files`]).
     fn file(&self, _path: &Path) -> Flow {
         Flow::Continue
     }
@@ -185,7 +221,15 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
     let name = item.file_name().to_string_lossy();
     let path = item.path();
     if !ty.is_dir() && !link {
-        return rules.files && !hidden(rules, &name, item);
+        if !rules.files || hidden(rules, &name, item) {
+            return false;
+        }
+        let kind = if ty.is_file() {
+            LeafKind::File
+        } else {
+            LeafKind::Other
+        };
+        return queue_leaf(w, path, &name, false, kind);
     }
     if hidden(rules, &name, item) || ((rules.alias)(path) && !rules.keep.starts_with(path)) {
         return false;
@@ -203,15 +247,31 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
         }
     };
     if link {
-        // a link is named when it leads to a folder, and never followed
-        if !ready() || !path.is_dir() {
+        // The name first: the target is looked at only for a link that
+        // could matter (a dead mount stalls that look, and the folder).
+        if !w.visit.link_named(&name) || !ready() {
             return false;
         }
-        if matches!(w.visit.folder(&folder), Flow::Quit) {
-            w.stop();
+        // a link is named when it leads to a folder, and never followed
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() => {
+                if matches!(w.visit.folder(&folder), Flow::Quit) {
+                    w.stop();
+                }
+                ready();
+                return false;
+            }
+            _ if !rules.files => return false,
+            Ok(m) => {
+                let kind = if m.is_file() {
+                    LeafKind::File
+                } else {
+                    LeafKind::Other
+                };
+                return queue_leaf(w, path, &name, true, kind);
+            }
+            Err(_) => return queue_leaf(w, path, &name, true, LeafKind::Dangling),
         }
-        ready();
-        return false;
     }
     match w.visit.folder(&folder) {
         Flow::Continue => {}
@@ -224,6 +284,23 @@ fn accept(w: &Walk, item: &ignore::DirEntry) -> bool {
     // The device is looked at (and the folder read, once it is queued) next:
     // both may block. Named already, so a folder on another device is found.
     ready() && may_enter(&w.rules.allowed, w.rules.device.as_ref(), path)
+}
+
+/// Ask the visitor about a non-folder: is it queued.
+fn queue_leaf(w: &Walk, path: &Path, name: &str, link: bool, kind: LeafKind) -> bool {
+    match w.visit.leaf(&Leaf {
+        path,
+        name,
+        link,
+        kind,
+    }) {
+        Flow::Continue => true,
+        Flow::Skip => false,
+        Flow::Quit => {
+            w.stop();
+            false
+        }
+    }
 }
 
 /// A folder that was read (or a file), as the walker's thread sees it.
@@ -272,6 +349,12 @@ mod tests {
         folder_calls: AtomicUsize,
         /// One of them is about to panic.
         broke: AtomicBool,
+        /// Link names `link_named` refuses.
+        refuse: Vec<String>,
+        /// Names `leaf` drops (answers `Skip`).
+        leaf_skip: Vec<String>,
+        /// `leaf` calls: `name:kind` and `:link` for a link.
+        leaves: Mutex<Vec<String>>,
     }
 
     impl Rec {
@@ -321,6 +404,24 @@ mod tests {
             }
         }
 
+        fn link_named(&self, name: &str) -> bool {
+            self.log(format!("named:{name}"));
+            !self.refuse.iter().any(|r| r == name)
+        }
+
+        fn leaf(&self, leaf: &Leaf) -> Flow {
+            let link = if leaf.link { ":link" } else { "" };
+            self.leaves
+                .lock()
+                .unwrap()
+                .push(format!("{}:{:?}{link}", leaf.name, leaf.kind));
+            if self.leaf_skip.iter().any(|s| s == leaf.name) {
+                Flow::Skip
+            } else {
+                Flow::Continue
+            }
+        }
+
         fn before_blocking(&self) -> bool {
             self.log("blocking".into());
             true
@@ -345,6 +446,18 @@ mod tests {
         fn failed(&self) {
             self.failed.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn leaves(rec: &Rec) -> Vec<String> {
+        let mut v = rec.leaves.lock().unwrap().clone();
+        v.sort();
+        v
+    }
+
+    fn files(rec: &Rec) -> Vec<String> {
+        let mut v = rec.files.lock().unwrap().clone();
+        v.sort();
+        v
     }
 
     fn tree(dirs: &[&str]) -> tempfile::TempDir {
@@ -578,6 +691,130 @@ mod tests {
         go(root, &r, &rec);
         assert_eq!(rec.files.lock().unwrap().len(), 50);
         assert_eq!(rec.failed.load(Ordering::SeqCst), 0);
+    }
+
+    /// A folder `real` with a file, a link to a file, a dangling link, a
+    /// link to a folder, and (unix) a FIFO.
+    #[cfg(unix)]
+    fn odd_entries(root: &Path) {
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("file"), root.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("to-dir")).unwrap();
+        let fifo = std::ffi::CString::new(root.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_of_every_kind_are_seen_and_queued() {
+        let t = tree(&[]);
+        let root = t.path();
+        odd_entries(root);
+        let rec = Arc::new(Rec::default());
+        let mut r = rules(root, one_device());
+        r.files = true;
+        assert!(go(root, &r, &rec));
+        assert_eq!(
+            leaves(&rec),
+            [
+                "dangling:Dangling:link",
+                "file:File",
+                "pipe:Other",
+                "to-file:File:link",
+            ],
+            "a link to a folder is a folder, not a leaf"
+        );
+        // all of them reach `file`, links to files included
+        assert_eq!(files(&rec), ["dangling", "file", "pipe", "to-file"]);
+        assert_eq!(rec.of("folder:"), ["real", "to-dir"]);
+    }
+
+    #[test]
+    fn a_leaf_the_visitor_drops_is_not_queued() {
+        let t = tree(&["d"]);
+        let root = t.path();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("d/skip{i}")), "x").unwrap();
+        }
+        std::fs::write(root.join("d/keep"), "x").unwrap();
+        let rec = Arc::new(Rec {
+            leaf_skip: (0..20).map(|i| format!("skip{i}")).collect(),
+            ..Rec::default()
+        });
+        let mut r = rules(root, one_device());
+        r.files = true;
+        assert!(go(root, &r, &rec));
+        assert_eq!(leaves(&rec).len(), 21, "every one was looked at");
+        assert_eq!(files(&rec), ["keep"], "only the kept one was queued");
+    }
+
+    #[test]
+    fn leaves_are_not_looked_at_without_files() {
+        let t = tree(&["d"]);
+        std::fs::write(t.path().join("d/f"), "x").unwrap();
+        let rec = Arc::new(Rec::default());
+        go(t.path(), &rules(t.path(), one_device()), &rec);
+        assert!(leaves(&rec).is_empty());
+    }
+
+    #[test]
+    fn hidden_leaves_are_not_looked_at() {
+        let t = tree(&[]);
+        std::fs::write(t.path().join(".dot"), "x").unwrap();
+        std::fs::write(t.path().join("vis"), "x").unwrap();
+        let rec = Arc::new(Rec::default());
+        let mut r = rules(t.path(), one_device());
+        r.files = true;
+        go(t.path(), &r, &rec);
+        assert_eq!(leaves(&rec), ["vis:File"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_whose_name_cannot_matter_is_not_looked_at() {
+        let t = tree(&[]);
+        let elsewhere = tree(&["real"]);
+        let root = t.path();
+        std::os::unix::fs::symlink(elsewhere.path().join("real"), root.join("nope")).unwrap();
+        let r = Rules {
+            threads: 1,
+            ..rules(root, one_device())
+        };
+        // refused: no look at the disk (no `blocking`), not named as a folder
+        let rec = Arc::new(Rec {
+            refuse: vec!["nope".into()],
+            ..Rec::default()
+        });
+        go(root, &r, &rec);
+        let events = rec.events();
+        assert!(events.contains(&"named:nope".to_string()), "{events:?}");
+        assert!(!events.contains(&"blocking".to_string()), "{events:?}");
+        assert!(!events.contains(&"folder:nope".to_string()), "{events:?}");
+        // not refused: looked at and named
+        let rec = Arc::new(Rec::default());
+        go(root, &r, &rec);
+        let events = rec.events();
+        assert!(events.contains(&"blocking".to_string()), "{events:?}");
+        assert!(events.contains(&"folder:nope".to_string()), "{events:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_link_to_a_file_is_not_a_leaf_either() {
+        let t = tree(&[]);
+        let root = t.path();
+        std::fs::write(root.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("file"), root.join("nope")).unwrap();
+        let rec = Arc::new(Rec {
+            refuse: vec!["nope".into()],
+            ..Rec::default()
+        });
+        let mut r = rules(root, one_device());
+        r.files = true;
+        go(root, &r, &rec);
+        assert_eq!(leaves(&rec), ["file:File"]);
     }
 
     #[test]

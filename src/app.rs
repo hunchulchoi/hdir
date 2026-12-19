@@ -353,8 +353,9 @@ const PLACE_CHECKS: usize = 4;
 /// Tree folders read at once; the rest wait (a slow mount never piles up
 /// threads).
 const TREE_READERS: usize = 4;
-/// Expand-all workers alive at once, abandoned ones (stuck in a read of a
-/// dead mount) included: further `*` waits until one is gone.
+/// Expand-all, whole-disk-search and file-search (Alt+F7) workers alive at
+/// once, abandoned ones (stuck in a read of a dead mount) included: further
+/// `*` is refused, and a file search waits, until one is gone.
 const TREE_WALKERS: usize = 2;
 /// Folders of an expand-all applied per tick (the UI never gets a flood).
 /// Counted in folders: a walker may send one folder per batch.
@@ -2200,8 +2201,11 @@ impl App {
         let hidden = self.active_panel().show_hidden;
         let text = (!text.is_empty()).then_some(text);
         self.status = None;
+        // the walker slots are the tree walks' too: a search that finds
+        // them taken (a worker stuck on a dead mount) waits, and says so
+        let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
         self.search = Some(crate::search_view::SearchView::spawn(
-            root, pattern, text, hidden,
+            root, pattern, text, hidden, slots,
         ));
     }
 
@@ -11091,6 +11095,35 @@ mod tests {
             assert_eq!(v.hits.len(), 2);
             press(&mut app, KeyCode::Esc);
             assert!(app.search.is_none());
+        }
+
+        #[test]
+        fn a_search_waits_while_the_walkers_are_taken_and_says_so() {
+            use std::sync::atomic::Ordering::SeqCst;
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_t, mut app) = find_app();
+            // walkers stuck on a dead mount hold every slot
+            app.walkers_live.store(TREE_WALKERS, SeqCst);
+            alt_f7(&mut app);
+            type_text(&mut app, "*.txt");
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            let v = app.search.as_ref().expect("the page opens");
+            assert_eq!(v.state, crate::search_view::State::Waiting);
+            app.tick();
+            assert!(app.search.as_ref().unwrap().running(), "still waiting");
+            let text = draw_text(&mut app, 80, 8);
+            assert!(text.contains("Waiting"), "{text}");
+            assert_eq!(app.walkers_live.load(SeqCst), TREE_WALKERS, "none started");
+            // one is gone: it starts by itself
+            app.walkers_live.store(0, SeqCst);
+            settle_search(&mut app);
+            assert_eq!(rels(&app), ["adir/inner.txt", "f.txt"]);
+            let start = Instant::now();
+            while app.walkers_live.load(SeqCst) != 0 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
 
         #[test]
