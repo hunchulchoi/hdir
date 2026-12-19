@@ -94,6 +94,12 @@ pub enum PendingAction {
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
     },
+    /// "Really quit?"; `cd` = the shell follows the active panel when it
+    /// ends (the key that opened the question decides, a second quit key
+    /// overrides it).
+    Quit {
+        cd: bool,
+    },
     /// Answer to a worker's overwrite question.
     Conflict,
     /// The extraction job asks "it is big, go on?".
@@ -869,6 +875,9 @@ pub struct App {
     pub status: Option<String>,
     pub shell: String,
     pub dialog: Option<(Dialog, PendingAction)>,
+    /// A close request found another dialog or an input open and only said
+    /// so; the next one (with no key in between) quits. See [`App::request_quit`].
+    close_again_quits: bool,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -1100,6 +1109,7 @@ impl App {
             status: None,
             shell,
             dialog: None,
+            close_again_quits: false,
             job: None,
             task: None,
             pending_conflict: None,
@@ -3107,6 +3117,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.close_again_quits = false;
         self.sync_filter();
         self.handle_key_inner(key);
         self.sync_filter();
@@ -3187,6 +3198,97 @@ impl App {
     fn quit(&mut self, cd: bool) {
         self.cd_on_exit = cd;
         self.running = false;
+    }
+
+    /// A quit key: stop at once when `confirm_quit` is off, else ask.
+    fn quit_or_ask(&mut self, cd: bool) {
+        if self.settings.confirm_quit {
+            self.dialog = Some(self.quit_dialog(cd));
+        } else {
+            self.quit(cd);
+        }
+    }
+
+    /// "Quit hdir?"; red and naming what is still running when quitting
+    /// would cut something short. The wording follows what really happens:
+    /// `startup::finish` waits only for uploads (up to 120 s) and keeps the
+    /// edited copy of what did not arrive; a job or background task is not
+    /// waited for, the process ends under it.
+    fn quit_dialog(&self, cd: bool) -> (Dialog, PendingAction) {
+        let mut lines = vec![crate::i18n::t("hdir를 끝낼까요?", "Quit hdir?").to_string()];
+        let mut danger = false;
+        if self.job.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "복사·이동·압축 풀기 작업이 진행 중입니다. 끝내면 작업이 중간에 멈추고, 이미 끝난 파일은 그대로 남습니다.",
+                    "A copy, move or extract job is running. Quitting stops it half way; files already done stay.",
+                )
+                .into(),
+            );
+        }
+        if self.task.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "백그라운드 작업이 진행 중입니다. 끝내면 끝까지 실행되지 않을 수 있습니다.",
+                    "A background task is running. Quitting may stop it before it is done.",
+                )
+                .into(),
+            );
+        }
+        if self.has_uploads() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 2분 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
+                    "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.",
+                )
+                .into(),
+            );
+        }
+        let title = crate::i18n::t("종료", "Quit");
+        let dialog = if danger {
+            Dialog::danger(title, lines)
+        } else {
+            Dialog::confirm(title, lines)
+        };
+        (dialog, PendingAction::Quit { cd })
+    }
+
+    /// The window's close button (GUI). Asks like the quit keys; the window
+    /// closes once `running` is false. Closing again while the question shows
+    /// answers it. Another dialog or text input is never replaced (its state
+    /// would be lost): the first request only says so, a second one in a row
+    /// quits anyway so the window can always be closed.
+    pub fn request_quit(&mut self) {
+        if let Some((_, PendingAction::Quit { cd })) = &self.dialog {
+            let cd = *cd;
+            self.dialog = None;
+            self.quit(cd);
+            return;
+        }
+        if !self.settings.confirm_quit {
+            self.quit(self.cd_on_exit);
+            return;
+        }
+        let blocked =
+            self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some();
+        if !blocked {
+            self.dialog = Some(self.quit_dialog(self.cd_on_exit));
+        } else if self.close_again_quits {
+            self.dialog = None;
+            self.quit(self.cd_on_exit);
+        } else {
+            self.close_again_quits = true;
+            self.status = Some(
+                crate::i18n::t(
+                    "열린 창을 먼저 닫으세요. 닫기를 한 번 더 누르면 바로 종료합니다",
+                    "Close the open window first. Close again to quit right away",
+                )
+                .into(),
+            );
+        }
     }
 
     /// Directory the shell should `cd` to on exit, or `None` (quit without cd).
@@ -3881,7 +3983,7 @@ impl App {
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
             Action::Delete => self.open_trash(),
-            Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
+            Action::Quit | Action::QuitNoCd => self.quit_or_ask(action == Action::Quit),
             Action::SwitchPanel => {
                 self.invalidate_probe();
                 self.active = 1 - self.active;
@@ -5997,7 +6099,7 @@ impl App {
         match action {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
             Action::SwitchPanel => self.active = 1 - self.active,
-            Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
+            Action::Quit | Action::QuitNoCd => self.quit_or_ask(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
             Action::QuickView => self.toggle_quick_view(),
@@ -6164,7 +6266,34 @@ impl App {
         KeyEvent::new_with_kind(code, KeyModifiers::NONE, key.kind)
     }
 
+    /// While the quit question shows, a quit key (as bound in the panel
+    /// context) answers yes and its own cd choice wins: it is the latest thing
+    /// the user said. A held key (Repeat) does not count, and the keys that
+    /// already mean yes/no keep that meaning.
+    fn quit_key_answers_yes(&mut self, key: &KeyEvent) -> bool {
+        if !matches!(self.dialog, Some((_, PendingAction::Quit { .. })))
+            || key.kind != KeyEventKind::Press
+            || matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('y' | 'Y' | 'n' | 'N')
+            )
+        {
+            return false;
+        }
+        match self.settings.keymap.lookup(Context::Panel, key) {
+            Some(a @ (Action::Quit | Action::QuitNoCd)) => {
+                self.dialog = None;
+                self.quit(a == Action::Quit);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn dispatch_dialog_key(&mut self, key: KeyEvent) {
+        if self.quit_key_answers_yes(&key) {
+            return;
+        }
         let key = self.dialog_key(key);
         let Some((dlg, _)) = self.dialog.as_mut() else {
             return;
@@ -6341,6 +6470,7 @@ impl App {
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
             }
+            (PendingAction::Quit { cd }, DialogResult::Confirmed) => self.quit(cd),
             (PendingAction::ExtractLarge, result) => {
                 if let Some(job) = &self.job {
                     job.handle.answer(if result == DialogResult::Confirmed {
@@ -6907,7 +7037,8 @@ mod tests {
         press_mods(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(app.mode, Mode::Classic);
         press_mods(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
-        assert!(!app.running);
+        press(&mut app, KeyCode::Enter); // the quit question
+        assert!(!app.running && !app.cd_on_exit);
     }
 
     #[test]
@@ -7611,6 +7742,8 @@ mod tests {
     fn f10_quits() {
         let (_t, mut app) = fixture();
         press(&mut app, KeyCode::F(10));
+        assert!(app.running, "it asks first");
+        press(&mut app, KeyCode::Enter);
         assert!(!app.running);
     }
 
@@ -7618,14 +7751,19 @@ mod tests {
     fn q_quits() {
         let (_t, mut app) = fixture();
         press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('y'));
         assert!(!app.running);
     }
 
     #[test]
     fn repeat_is_handled() {
-        let (_t, mut app) = fixture();
+        let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
         app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
         assert!(!app.running);
+        // with the question on, a Repeat opens it like a press does
+        let (_t, mut app) = fixture();
+        app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
+        assert!(app.running && app.dialog.is_some());
     }
 
     #[test]
@@ -7635,6 +7773,499 @@ mod tests {
         press(&mut app, KeyCode::F(1));
         press(&mut app, KeyCode::Enter);
         assert!(app.running);
+    }
+
+    /// HDIR-162: quitting asks first.
+    mod confirm_quit {
+        use super::*;
+        use crate::config::Mode;
+
+        const F10: (KeyCode, KeyModifiers) = (KeyCode::F(10), KeyModifiers::NONE);
+        const SHIFT_F10: (KeyCode, KeyModifiers) = (KeyCode::F(10), KeyModifiers::SHIFT);
+        const Q: (KeyCode, KeyModifiers) = (KeyCode::Char('q'), KeyModifiers::NONE);
+        const ALT_0: (KeyCode, KeyModifiers) = (KeyCode::Char('0'), KeyModifiers::ALT);
+        const CTRL_X: (KeyCode, KeyModifiers) = (KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        fn hit(app: &mut App, k: (KeyCode, KeyModifiers)) {
+            press_mods(app, k.0, k.1);
+        }
+
+        /// (cd, danger, text) of the quit question, if it is what is showing.
+        fn asked(app: &App) -> Option<(bool, bool, String)> {
+            match &app.dialog {
+                Some((
+                    Dialog::Confirm {
+                        danger, message, ..
+                    },
+                    PendingAction::Quit { cd },
+                )) => Some((*cd, *danger, message.join("\n"))),
+                _ => None,
+            }
+        }
+
+        fn running_job(app: &mut App) -> TempDir {
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![],
+                dest_dir: t.path().to_path_buf(),
+            });
+            app.job = Some(RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+            });
+            t
+        }
+
+        fn running_task(app: &mut App) -> mpsc::Sender<BgResult> {
+            let (tx, rx) = mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::OpenOsTrash,
+            });
+            tx
+        }
+
+        fn running_upload(app: &mut App) -> mpsc::Sender<UploadDone> {
+            let (tx, rx) = mpsc::channel();
+            app.uploads.push(Upload {
+                rx,
+                name: "a b.txt".into(),
+                session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                    crate::testutil::fail(1, "")
+                })),
+                remote: PathBuf::from("/srv/a b.txt"),
+                local: PathBuf::from("a b.txt"),
+                abandon: Arc::new(AtomicBool::new(false)),
+                edited: true,
+                editor_status: String::new(),
+            });
+            tx
+        }
+
+        #[test]
+        fn every_quit_key_asks_first_and_enter_keeps_that_keys_cd_choice() {
+            for (k, cd) in [
+                (F10, true),
+                (Q, true),
+                (ALT_0, true),
+                (SHIFT_F10, false),
+                (CTRL_X, false),
+            ] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, k);
+                assert!(app.running, "{k:?}: asks, does not stop");
+                assert_eq!(asked(&app).map(|a| a.0), Some(cd), "{k:?}");
+                press(&mut app, KeyCode::Enter);
+                assert!(!app.running, "{k:?}");
+                assert_eq!(app.cd_on_exit, cd, "{k:?}");
+                assert!(app.dialog.is_none());
+            }
+        }
+
+        #[test]
+        fn y_confirms_and_n_and_esc_cancel() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(!app.running);
+            for k in [KeyCode::Char('n'), KeyCode::Esc] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, SHIFT_F10);
+                press(&mut app, k);
+                assert!(app.running && app.dialog.is_none(), "{k:?}");
+                assert!(app.cd_on_exit, "a cancelled question changes nothing");
+            }
+        }
+
+        #[test]
+        fn an_idle_app_gets_a_plain_question() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(!danger, "{text}");
+            assert!(
+                !text.contains("진행") && !text.contains("업로드"),
+                "nothing to warn about: {text}"
+            );
+        }
+
+        #[test]
+        fn a_second_quit_key_confirms_and_its_own_cd_choice_wins() {
+            for (first, second, cd) in [
+                (F10, F10, true),
+                (F10, Q, true),
+                (Q, ALT_0, true),
+                (SHIFT_F10, CTRL_X, false),
+                (F10, SHIFT_F10, false),
+                (SHIFT_F10, F10, true),
+            ] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, first);
+                hit(&mut app, second);
+                assert!(!app.running, "{first:?} {second:?}");
+                assert_eq!(app.cd_on_exit, cd, "{first:?} {second:?}");
+            }
+        }
+
+        #[test]
+        fn the_second_key_is_whatever_the_keymap_binds_to_quit() {
+            let (_t, mut app) = configured(
+                "[keys.bind]\nquit = [\"Ctrl+W\"]\nquit_no_cd = [\"Ctrl+E\"]\n",
+                Some("truecolor"),
+            );
+            hit(&mut app, (KeyCode::F(10), KeyModifiers::NONE));
+            assert!(app.dialog.is_none(), "F10 is no quit key here");
+            hit(&mut app, (KeyCode::Char('w'), KeyModifiers::CONTROL));
+            assert!(asked(&app).is_some());
+            hit(&mut app, (KeyCode::F(10), KeyModifiers::NONE));
+            assert!(app.running, "F10 does not confirm: it is not bound to quit");
+            hit(&mut app, (KeyCode::Char('e'), KeyModifiers::CONTROL));
+            assert!(!app.running && !app.cd_on_exit);
+        }
+
+        #[test]
+        fn a_held_down_quit_key_does_not_confirm_by_itself() {
+            let (_t, mut app) = fixture();
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Press));
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Repeat));
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Repeat));
+            assert!(app.running && asked(&app).is_some());
+            // a Repeat is not an answer, Release is ignored as everywhere
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Release));
+            assert!(app.running);
+        }
+
+        #[test]
+        fn other_keys_leave_the_question_open() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            press(&mut app, KeyCode::Char('x'));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(5));
+            assert!(app.running && asked(&app).is_some());
+            assert_eq!(app.panels[0].cursor, 0, "the panel does not move behind it");
+        }
+
+        #[test]
+        fn quitting_from_the_trash_view_asks_too() {
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, SHIFT_F10);
+            assert!(app.running);
+            assert_eq!(asked(&app).map(|a| a.0), Some(false));
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit);
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, Q);
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.running && app.trash_views[0].is_some(),
+                "back in the trash"
+            );
+        }
+
+        #[test]
+        fn the_question_is_drawn_over_the_panels() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("hdir를 끝낼까요?"), "{text}");
+            assert!(text.contains("Enter: Yes"), "{text}");
+        }
+
+        #[test]
+        fn the_text_comes_in_english_too() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = fixture();
+                let _task = running_task(&mut app);
+                hit(&mut app, F10);
+                let (_, danger, text) = asked(&app).unwrap();
+                assert!(danger);
+                assert!(text.contains("Quit hdir?"), "{text}");
+                assert!(text.contains("background task"), "{text}");
+            });
+        }
+
+        #[test]
+        fn a_running_job_makes_it_a_danger_question_that_says_so() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("복사·이동·압축 풀기 작업"), "{text}");
+            assert!(text.contains("중간에 멈추"), "{text}");
+            assert!(
+                !text.contains("업로드") && !text.contains("백그라운드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_running_background_task_makes_it_a_danger_question_that_says_so() {
+            let (_t, mut app) = fixture();
+            let _tx = running_task(&mut app);
+            hit(&mut app, Q);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("백그라운드 작업"), "{text}");
+            assert!(
+                !text.contains("복사·이동") && !text.contains("업로드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn edited_remote_files_still_uploading_are_named_with_what_quit_does() {
+            let (_t, mut app) = fixture();
+            let _tx = running_upload(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("올리는 중"), "{text}");
+            // finish_uploads: waits (startup::finish gives it 120 s) and keeps
+            // the edited copy of what did not arrive
+            assert!(text.contains("2분"), "{text}");
+            assert!(text.contains("복사본"), "{text}");
+            assert!(
+                !text.contains("복사·이동") && !text.contains("백그라운드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn everything_running_is_listed() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            let _tx = running_task(&mut app);
+            let _up = running_upload(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger);
+            for want in ["복사·이동·압축 풀기 작업", "백그라운드 작업", "올리는 중"]
+            {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+        }
+
+        #[test]
+        fn sub_screens_close_with_q_and_esc_without_asking() {
+            for close in [KeyCode::Char('q'), KeyCode::Esc] {
+                let (_t, mut app) = fixture();
+                press(&mut app, KeyCode::F(1));
+                assert!(app.screen.is_some());
+                press(&mut app, close);
+                assert!(
+                    app.screen.is_none() && app.dialog.is_none() && app.running,
+                    "help {close:?}"
+                );
+
+                open_view(&mut app, "f.txt");
+                settle_view(&mut app);
+                press(&mut app, close);
+                assert!(
+                    app.viewer.is_none() && app.dialog.is_none() && app.running,
+                    "viewer {close:?}"
+                );
+            }
+            let (_t, mut app) = fixture();
+            alt_f10(&mut app);
+            assert!(app.tree.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.tree.is_none() && app.dialog.is_none() && app.running,
+                "tree"
+            );
+        }
+
+        #[test]
+        fn confirm_quit_off_quits_at_once_with_every_key() {
+            for (k, cd) in [
+                (F10, true),
+                (Q, true),
+                (ALT_0, true),
+                (SHIFT_F10, false),
+                (CTRL_X, false),
+            ] {
+                let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+                hit(&mut app, k);
+                assert!(!app.running && app.dialog.is_none(), "{k:?}");
+                assert_eq!(app.cd_on_exit, cd, "{k:?}");
+            }
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit, "trash view too");
+        }
+
+        #[test]
+        fn a_reload_changes_whether_it_asks() {
+            let (_t, mut app) = fixture();
+            let cfg = config_with("confirm_quit = false\n");
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(!app.settings.confirm_quit);
+            fs::write(cfg.path().join("config.toml"), "# default\n").unwrap();
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(app.settings.confirm_quit);
+            hit(&mut app, F10);
+            assert!(app.running && asked(&app).is_some());
+        }
+
+        #[test]
+        fn dev_mode_asks_too() {
+            let (_t, mut app) = fixture();
+            app.set_mode(Mode::Dev);
+            hit(&mut app, F10);
+            assert!(app.running && asked(&app).is_some());
+        }
+
+        // ---- the window's close button ----
+
+        #[test]
+        fn a_close_request_asks_and_a_second_one_quits() {
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            assert!(app.running);
+            assert!(asked(&app).is_some());
+            app.request_quit();
+            assert!(!app.running, "the question is showing: close again = yes");
+        }
+
+        #[test]
+        fn a_close_request_answers_like_the_keys() {
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            press(&mut app, KeyCode::Esc);
+            assert!(app.running && app.dialog.is_none());
+            app.request_quit();
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            // F10 on a question the close button opened confirms too
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit);
+        }
+
+        #[test]
+        fn a_close_request_does_not_change_the_cd_choice() {
+            let (_t, mut app) = fixture();
+            app.cd_on_exit = false;
+            app.request_quit();
+            app.request_quit();
+            assert!(!app.running && !app.cd_on_exit);
+            let (_t, mut app) = fixture();
+            app.request_quit();
+            app.request_quit();
+            assert!(!app.running && app.cd_on_exit, "default: follow the panel");
+        }
+
+        #[test]
+        fn a_close_request_with_confirm_quit_off_quits_at_once() {
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            app.request_quit();
+            assert!(!app.running && app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_close_request_in_the_viewer_asks_on_top_and_keeps_the_viewer() {
+            let (_t, mut app) = fixture();
+            open_view(&mut app, "f.txt");
+            settle_view(&mut app);
+            app.request_quit();
+            assert!(app.running && asked(&app).is_some());
+            assert!(app.viewer.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_some() && app.running, "back to the viewer");
+            app.request_quit();
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_never_replaces_another_dialog() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7)); // the new-folder input
+            for c in "새 폴더".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            let before = app.dialog.clone();
+            assert!(matches!(before, Some((_, PendingAction::Mkdir { .. }))));
+            app.request_quit();
+            assert!(app.running);
+            assert_eq!(app.dialog, before, "what was typed is still there");
+            assert!(app.status.is_some(), "the user is told why nothing closed");
+            // keys still go to that dialog
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none() && app.running);
+        }
+
+        #[test]
+        fn closing_twice_in_a_row_gets_out_of_another_dialog() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            assert!(app.running);
+            app.request_quit();
+            assert!(!app.running, "a window that cannot be closed is a trap");
+        }
+
+        #[test]
+        fn a_key_between_two_close_requests_starts_over() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            press(&mut app, KeyCode::Char('x'));
+            app.request_quit();
+            assert!(app.running, "not two in a row");
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_during_a_conflict_question_is_not_lost_and_not_answered() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            app.dialog = Some((conflict_dialog(Path::new("x")), PendingAction::Conflict));
+            app.request_quit();
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            assert!(app.running);
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_close_request_with_the_command_line_open_can_still_close() {
+            let (_t, mut app) = fixture();
+            app.set_mode(Mode::Dev);
+            press(&mut app, KeyCode::Char(':'));
+            assert!(app.cmdline.is_some());
+            app.request_quit();
+            assert!(app.running && app.cmdline.is_some(), "typed text stays");
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_quit_question_stops_a_job_conflict_dialog_from_replacing_it() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            app.request_quit();
+            assert!(asked(&app).is_some());
+            app.pending_conflict = Some(PathBuf::from("x"));
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                matches!(app.dialog, Some((_, PendingAction::Conflict))),
+                "the queued conflict comes once the quit question is answered"
+            );
+        }
     }
 
     #[test]
@@ -13822,6 +14453,8 @@ mod tests {
         assert_eq!(app.panels[1].cursor, 1);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::F(10));
+        assert!(app.running, "it asks first");
+        press(&mut app, KeyCode::Enter);
         assert!(!app.running);
     }
 
@@ -15729,6 +16362,8 @@ mod tests {
             ] {
                 let (_t, mut app, _f) = env();
                 press_mods(&mut app, code, mods);
+                assert!(app.running, "{code:?}: asks first");
+                press(&mut app, KeyCode::Enter);
                 assert!(!app.running, "{code:?}");
                 assert_eq!(app.cd_on_exit, cd, "{code:?} {mods:?}");
             }
@@ -15739,6 +16374,8 @@ mod tests {
             let (_t, mut app, _f) = env();
             app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
             press_mods(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+            assert!(app.running, "asks first");
+            press(&mut app, KeyCode::Enter);
             assert!(!app.running && !app.cd_on_exit);
         }
     }

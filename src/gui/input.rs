@@ -62,18 +62,25 @@ fn press(code: KeyCode, mods: KeyModifiers) -> Event {
 }
 
 /// The crossterm key events for one window key event. Releases give none
-/// (hdir ignores them) and a repeat counts as a press.
+/// (hdir ignores them); a held key gives `Repeat` events, which hdir handles
+/// like presses except where holding a key must not count as an answer.
 pub fn key_events(key: &GuiKey, mods: GuiMods, state: KeyState) -> Vec<Event> {
     if state == KeyState::Released {
         return Vec::new();
     }
     let m = mods.to_crossterm();
+    let kind = if state == KeyState::Repeat {
+        KeyEventKind::Repeat
+    } else {
+        KeyEventKind::Press
+    };
+    let event = |code| Event::Key(KeyEvent::new_with_kind(code, m, kind));
     let code = match key {
         GuiKey::Text(text) => {
             return text
                 .chars()
                 .filter_map(|c| text_char(c, mods.ctrl))
-                .map(|c| press(KeyCode::Char(c), m))
+                .map(|c| event(KeyCode::Char(c)))
                 .collect();
         }
         GuiKey::Enter => KeyCode::Enter,
@@ -94,7 +101,7 @@ pub fn key_events(key: &GuiKey, mods: GuiMods, state: KeyState) -> Vec<Event> {
         GuiKey::F(n @ 1..=24) => KeyCode::F(*n),
         GuiKey::F(_) | GuiKey::Other => return Vec::new(),
     };
-    vec![press(code, m)]
+    vec![event(code)]
 }
 
 /// The char a typed character stands for. With Ctrl held some layouts report
@@ -278,11 +285,20 @@ mod tests {
     }
 
     #[test]
-    fn press_and_repeat_are_presses_release_is_nothing() {
+    fn a_held_key_is_a_repeat_and_a_release_is_nothing() {
         let k = GuiKey::Down;
         let want = vec![press(KeyCode::Down, KeyModifiers::NONE)];
         assert_eq!(key_events(&k, NONE, KeyState::Pressed), want);
-        assert_eq!(key_events(&k, NONE, KeyState::Repeat), want);
+        // told apart, so that holding F10 does not answer its own question
+        let held = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(key_events(&k, NONE, KeyState::Repeat), [Event::Key(held)]);
+        let typed = key_events(&text("ab"), NONE, KeyState::Repeat);
+        assert_eq!(typed.len(), 2);
+        assert!(
+            typed
+                .iter()
+                .all(|e| matches!(e, Event::Key(k) if k.kind == KeyEventKind::Repeat))
+        );
         assert!(key_events(&k, NONE, KeyState::Released).is_empty());
     }
 

@@ -151,6 +151,8 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(l.cwd_file.as_deref(), Some(out.as_path()));
+        // the start dir is resolved: macOS has its temp dir behind a link
+        let dir = crate::cmdline::canonical_dir(&dir).unwrap();
         assert_eq!(l.app.panels[0].cwd, dir);
     }
 

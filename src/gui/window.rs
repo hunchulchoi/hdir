@@ -474,7 +474,16 @@ impl ApplicationHandler for Gui<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.health.accepts_input() {
+                    // asks like F10; `about_to_wait` closes once it is answered
+                    self.app.request_quit();
+                    self.dirty = true;
+                } else {
+                    // no working picture: nobody can see a question
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 self.dirty = true;
                 if !grid::can_draw(size.width, size.height, self.cell) {
