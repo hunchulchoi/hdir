@@ -45,6 +45,8 @@ pub enum Action {
     Mkdir,
     Rename,
     Delete,
+    /// Delete for good, skipping the trash (Shift+F8).
+    DeletePermanent,
     TrashView,
     Menu,
     Help,
@@ -356,6 +358,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Mkdir, &["F7", "Alt+7"]),
     (A::Rename, &["F2", "Shift+F6", "Alt+2"]),
     (A::Delete, &["F8", "Alt+8"]),
+    (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::TrashView, &["Alt+F8"]),
     (A::Menu, &["F9", "Alt+9"]),
     (A::Help, &["F1", "Alt+1"]),
@@ -436,6 +439,8 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::Copy, &["F5"]),
     (A::Delete, &["F8"]),
+    // the trash view only has the permanent delete: the same as F8 there
+    (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::Parent, &["Backspace"]),
     (A::Cancel, &["Esc"]),
     (A::SwitchPanel, &["Tab"]),
@@ -1811,6 +1816,149 @@ view        = []
         assert_eq!(
             Action::from_name("add_pair_labeled"),
             Some(Action::AddPairLabeled)
+        );
+    }
+    // ---- HDIR-166: delete without the trash ----
+
+    #[test]
+    fn shift_f8_and_shift_delete_delete_for_good_in_the_panel_and_the_trash_view() {
+        for preset in ["mdir", "vim"] {
+            let km = Keymap::preset(preset).unwrap();
+            for ctx in [Context::Panel, Context::Trash] {
+                for code in [KeyCode::F(8), KeyCode::Delete] {
+                    assert_eq!(
+                        look(&km, ctx, code, SHIFT),
+                        Some(Action::DeletePermanent),
+                        "{preset} {ctx:?} {code:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_trash_delete_keys_keep_their_meaning() {
+        for preset in ["mdir", "vim"] {
+            let km = Keymap::preset(preset).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::F(8), NONE),
+                Some(Action::Delete)
+            );
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('8'), ALT),
+                Some(Action::Delete)
+            );
+            assert_eq!(
+                look(&km, Context::Trash, KeyCode::F(8), NONE),
+                Some(Action::Delete)
+            );
+            // a bare Delete is not bound in the panel: it is not the new key either
+            assert_eq!(look(&km, Context::Panel, KeyCode::Delete, NONE), None);
+            // other modifiers of the same keys are other keys
+            for mods in [CTRL, ALT, CTRL | SHIFT] {
+                assert_ne!(
+                    look(&km, Context::Panel, KeyCode::Delete, mods),
+                    Some(Action::DeletePermanent)
+                );
+            }
+            assert_ne!(
+                look(&km, Context::Panel, KeyCode::F(8), ALT),
+                Some(Action::DeletePermanent)
+            );
+        }
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(
+            look(&vim, Context::Panel, KeyCode::Char('d'), NONE),
+            Some(Action::Delete)
+        );
+    }
+
+    #[test]
+    fn a_user_binding_named_delete_with_a_plain_delete_key_does_not_catch_shift_delete() {
+        // README's example: delete = ["F8", "Delete"]
+        let (km, warns) = build(&cfg("[keys.bind]\ndelete = [\"F8\", \"Delete\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Delete, NONE),
+            Some(Action::Delete)
+        );
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Delete, SHIFT),
+            Some(Action::DeletePermanent)
+        );
+    }
+
+    #[test]
+    fn delete_permanent_can_be_remapped_like_the_other_actions() {
+        assert_eq!(
+            Action::from_name("delete_permanent"),
+            Some(Action::DeletePermanent)
+        );
+        let (km, warns) = build(&cfg(
+            "[keys.bind]\ndelete_permanent = [\"Alt+X\"]\n[keys.trash]\ndelete_permanent = \"Ctrl+P\"\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('x'), ALT),
+            Some(Action::DeletePermanent)
+        );
+        assert_eq!(look(&km, Context::Panel, KeyCode::F(8), SHIFT), None);
+        assert_eq!(look(&km, Context::Panel, KeyCode::Delete, SHIFT), None);
+        assert_eq!(
+            look(&km, Context::Trash, KeyCode::Char('p'), CTRL),
+            Some(Action::DeletePermanent)
+        );
+        assert_eq!(look(&km, Context::Trash, KeyCode::F(8), SHIFT), None);
+        // F8 is untouched
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::F(8), NONE),
+            Some(Action::Delete)
+        );
+        // off
+        let (km, warns) = build(&cfg("[keys.bind]\ndelete_permanent = []\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(look(&km, Context::Panel, KeyCode::F(8), SHIFT), None);
+    }
+
+    #[test]
+    fn no_default_key_is_shadowed_by_another_action_in_either_preset() {
+        type Table = &'static [(Action, &'static [&'static str])];
+        let tables: [(Context, Table); 9] = [
+            (Context::Panel, MDIR_PANEL),
+            (Context::Viewer, MDIR_VIEWER),
+            (Context::Dialog, MDIR_DIALOG),
+            (Context::Menu, MDIR_MENU),
+            (Context::Trash, MDIR_TRASH),
+            (Context::Tree, MDIR_TREE),
+            (Context::Search, MDIR_SEARCH),
+            (Context::Compare, MDIR_COMPARE),
+            (Context::DirCompare, MDIR_DIRCOMPARE),
+        ];
+        let km = mdir();
+        for (ctx, table) in tables {
+            for (action, keys) in table {
+                for k in *keys {
+                    let spec = ks(k);
+                    let got = km.maps[&ctx]
+                        .iter()
+                        .find(|(s, _)| *s == spec)
+                        .map(|(_, a)| *a);
+                    // MDIR_PANEL lists `:` and `q` twice for the same action
+                    assert_eq!(got, Some(*action), "{ctx:?} {k}");
+                }
+            }
+        }
+        // the vim keys layered on the panel do not take the new keys
+        let vim = Keymap::preset("vim").unwrap();
+        for (_, keys) in VIM_PANEL {
+            for k in *keys {
+                assert_ne!(ks(k), ks("Shift+F8"));
+                assert_ne!(ks(k), ks("Shift+Delete"));
+            }
+        }
+        assert_eq!(
+            vim.keys_for(Context::Panel, Action::DeletePermanent),
+            vec![ks("Shift+F8"), ks("Shift+Delete")]
         );
     }
 }

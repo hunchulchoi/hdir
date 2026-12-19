@@ -57,6 +57,9 @@ pub enum Dialog {
         message: Vec<String>,
         options: Vec<String>,
         selected: usize,
+        /// Red style, and `y` / `n` instead of first-letter shortcuts: option
+        /// 0 is the destructive one ([`Dialog::danger_choice`]).
+        danger: bool,
     },
 }
 
@@ -122,6 +125,19 @@ impl Dialog {
             message,
             options,
             selected,
+            danger: false,
+        }
+    }
+
+    /// A red question whose buttons are `delete` (option 0) and `cancel`
+    /// (option 1, highlighted at the start): a bare Enter cancels.
+    pub fn danger_choice(title: &str, message: Vec<String>, delete: &str, cancel: &str) -> Self {
+        Dialog::Choice {
+            title: title.to_string(),
+            message,
+            options: vec![delete.to_string(), cancel.to_string()],
+            selected: 1,
+            danger: true,
         }
     }
 
@@ -132,6 +148,10 @@ impl Dialog {
     /// "Overwrite all" after "Overwrite") are only reachable via Left/Right/Tab.
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
         if key.kind == KeyEventKind::Release {
+            return DialogResult::Pending;
+        }
+        // a held key must never answer a question that destroys data
+        if key.kind == KeyEventKind::Repeat && matches!(self, Dialog::Choice { danger: true, .. }) {
             return DialogResult::Pending;
         }
         if key.code == KeyCode::Esc {
@@ -150,10 +170,17 @@ impl Dialog {
                 _ => DialogResult::Pending,
             },
             Dialog::Choice {
-                options, selected, ..
+                options,
+                selected,
+                danger,
+                ..
             } => {
                 let n = options.len();
                 match key.code {
+                    // a red question: no first-letter shortcuts, only y / n
+                    KeyCode::Char('y' | 'Y') if *danger => return DialogResult::Chosen(0),
+                    KeyCode::Char('n' | 'N') if *danger => return DialogResult::Cancelled,
+                    KeyCode::Char(_) if *danger => {}
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
                     KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
@@ -338,8 +365,10 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &Dialog) {
 pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &Theme) {
     let colors = Colors::from_theme(theme);
     let (title, danger) = match dialog {
-        Dialog::Input { title, .. } | Dialog::Choice { title, .. } => (title, false),
-        Dialog::Confirm { title, danger, .. } => (title, *danger),
+        Dialog::Input { title, .. } => (title, false),
+        Dialog::Choice { title, danger, .. } | Dialog::Confirm { title, danger, .. } => {
+            (title, *danger)
+        }
     };
     let (bg, fg): (Color, Color) = if danger {
         (colors.danger_bg, colors.danger_fg)
@@ -348,6 +377,13 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
     };
     let base = Style::default().fg(fg).bg(bg);
 
+    // What the keys of a red two-button question do (the plain confirm has
+    // its own fixed line).
+    let hint = crate::tr!(
+        "←/→/Tab: 고르기   Enter: 고른 버튼   Y: 삭제   N/Esc: 취소",
+        "←/→/Tab: choose   Enter: highlighted button   Y: Delete   N/Esc: Cancel"
+    );
+    let danger_choice = matches!(dialog, Dialog::Choice { danger: true, .. });
     // Inner width is the box width minus border and one column of padding per side.
     let content_w = match dialog {
         Dialog::Input { prompt, .. } => prompt.width(),
@@ -363,6 +399,7 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
                 .max()
                 .unwrap_or(0)
                 .max(buttons)
+                .max(if danger_choice { hint.width() } else { 0 })
         }
     }
     .max(title.width());
@@ -398,6 +435,12 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             .map(|m| Line::styled(m.clone(), base))
             .chain([Line::styled("", base)])
             .chain(buttons_lines(options, *selected, base, inner_w, &colors))
+            .chain(
+                danger_choice
+                    .then(|| [Line::styled("", base), Line::styled(hint.clone(), base)])
+                    .into_iter()
+                    .flatten(),
+            )
             .collect(),
     };
 
@@ -918,6 +961,119 @@ mod tests {
             "                                                  ",
         ];
         assert_eq!(rows_50x12(&d), expected);
+    }
+
+    // ---- HDIR-166: a red question that defaults to cancel ----
+
+    fn delete_dialog() -> Dialog {
+        Dialog::danger_choice("영구 삭제", vec!["f.txt".into()], "삭제", "취소")
+    }
+    fn repeat(mut k: KeyEvent) -> KeyEvent {
+        k.kind = KeyEventKind::Repeat;
+        k
+    }
+    fn selected(d: &Dialog) -> usize {
+        match d {
+            Dialog::Choice { selected, .. } => *selected,
+            _ => panic!("not a choice"),
+        }
+    }
+
+    #[test]
+    fn the_danger_choice_starts_on_cancel_so_a_bare_enter_cancels() {
+        let mut d = delete_dialog();
+        assert_eq!(selected(&d), 1);
+        assert_eq!(d.handle_key(key(KeyCode::Enter)), DialogResult::Chosen(1));
+    }
+
+    #[test]
+    fn moving_to_delete_and_enter_deletes_and_the_ends_wrap() {
+        let mut d = delete_dialog();
+        assert_eq!(d.handle_key(key(KeyCode::Left)), DialogResult::Pending);
+        assert_eq!(selected(&d), 0);
+        assert_eq!(d.handle_key(key(KeyCode::Enter)), DialogResult::Chosen(0));
+        let mut d = delete_dialog();
+        d.handle_key(key(KeyCode::Tab));
+        assert_eq!(selected(&d), 0);
+        d.handle_key(key(KeyCode::Right));
+        assert_eq!(selected(&d), 1);
+        d.handle_key(key(KeyCode::BackTab));
+        assert_eq!(selected(&d), 0);
+    }
+
+    #[test]
+    fn y_deletes_n_and_esc_cancel_and_letters_are_not_shortcuts() {
+        for c in ['y', 'Y'] {
+            assert_eq!(delete_dialog().handle_key(ch(c)), DialogResult::Chosen(0));
+        }
+        for c in ['n', 'N'] {
+            assert_eq!(delete_dialog().handle_key(ch(c)), DialogResult::Cancelled);
+        }
+        assert_eq!(
+            delete_dialog().handle_key(key(KeyCode::Esc)),
+            DialogResult::Cancelled
+        );
+        // "Delete" must not become a one-key delete on `d` in English
+        let mut en = Dialog::danger_choice("t", vec![], "Delete", "Cancel");
+        assert_eq!(en.handle_key(ch('d')), DialogResult::Pending);
+        assert_eq!(en.handle_key(ch('c')), DialogResult::Pending);
+    }
+
+    #[test]
+    fn a_held_key_never_answers() {
+        for k in [
+            key(KeyCode::Enter),
+            ch('y'),
+            ch('n'),
+            key(KeyCode::Esc),
+            key(KeyCode::Left),
+        ] {
+            let mut d = delete_dialog();
+            d.handle_key(key(KeyCode::Left)); // on delete
+            assert_eq!(d.handle_key(repeat(k)), DialogResult::Pending, "{k:?}");
+            assert_eq!(selected(&d), 0, "{k:?} did not move it either");
+        }
+    }
+
+    #[test]
+    fn other_choices_keep_their_shortcuts_and_start() {
+        let mut d = Dialog::choice("충돌", vec![], opts());
+        assert_eq!(selected(&d), 0);
+        assert_eq!(d.handle_key(ch('s')), DialogResult::Chosen(1));
+        let mut d = Dialog::choice("t", vec![], opts());
+        assert_eq!(d.handle_key(ch('y')), DialogResult::Pending);
+    }
+
+    #[test]
+    fn render_the_danger_choice_is_red_with_cancel_highlighted_and_an_honest_hint() {
+        let d = delete_dialog();
+        let buf = draw(&d);
+        let r = box_rect(&buf, RED);
+        assert!(r.width >= 40);
+        assert!(!cells(&buf, buf.area).iter().any(|&p| buf[p].bg == GRAY));
+        let text = all_text(&buf);
+        assert!(
+            text.contains("[ 삭제 ]") && text.contains("[ 취소 ]"),
+            "{text}"
+        );
+        let hl: String = cells(&buf, buf.area)
+            .into_iter()
+            .filter(|&p| buf[p].bg == HIGHLIGHT)
+            .map(|p| buf[p].symbol().to_string())
+            .collect();
+        assert_eq!(hl.replace(' ', ""), "[취소]");
+        // the hint says what the keys do, and not "Enter: Yes"
+        assert!(!text.contains("Enter: Yes"), "{text}");
+        assert!(text.contains("Y") && text.contains("N/Esc"), "{text}");
+        // after Left the other button is lit
+        let mut d = delete_dialog();
+        d.handle_key(key(KeyCode::Left));
+        let hl: String = cells(&draw(&d), Rect::new(0, 0, 80, 24))
+            .into_iter()
+            .filter(|&p| draw(&d)[p].bg == HIGHLIGHT)
+            .map(|p| draw(&d)[p].symbol().to_string())
+            .collect();
+        assert_eq!(hl.replace(' ', ""), "[삭제]");
     }
 }
 
