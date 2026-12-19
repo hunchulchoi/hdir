@@ -20881,8 +20881,29 @@ mod tests {
 
             app.panel_action(Action::OpenIde);
             assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("목록")));
             app.panel_action(Action::OpenTerminal);
             assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("목록")));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn open_ide_and_terminal_refuse_windows_alias_folder() {
+            let (_t, mut app) =
+                configured("ide = \"code\"\nterminal = \"wt.exe\"\n", Some("truecolor"));
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            app.panels[0].cwd = PathBuf::from(r"\\?\C:\x\foo.");
+
+            app.panel_action(Action::OpenIde);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+            app.panel_action(Action::OpenTerminal);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
         }
     }
 

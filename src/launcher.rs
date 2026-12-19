@@ -56,8 +56,51 @@ fn substitute_dir_in_token(tok: &str, dir: &Path) -> (OsString, bool) {
     (out, replaced)
 }
 
+fn split_cmd_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            None if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_windows_shell_or_shim(prog: &str) -> bool {
+    let lower = prog.to_ascii_lowercase();
+    let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    matches!(
+        base,
+        "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    ) || base.ends_with(".cmd")
+        || base.ends_with(".bat")
+}
+
 fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String> {
-    let tokens: Vec<&str> = cmd.split_ascii_whitespace().collect();
+    let tokens = split_cmd_tokens(cmd);
     if tokens.is_empty() {
         return Err(crate::i18n::t("빈 명령", "Empty command").to_string());
     }
@@ -65,7 +108,7 @@ fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String
     let mut argv: Vec<OsString> = tokens
         .into_iter()
         .map(|tok| {
-            let (piece, did) = substitute_dir_in_token(tok, dir);
+            let (piece, did) = substitute_dir_in_token(&tok, dir);
             replaced |= did;
             piece
         })
@@ -76,17 +119,23 @@ fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String
     Ok(argv)
 }
 
-/// Build argv to open `dir` in `program` (e.g. `"code"` or `"cursor --reuse-window"`).
-/// For Windows `.cmd` shims, passes `.` so cmd.exe never re-parses metacharacters in `dir`;
-/// `spawn_detached` sets `current_dir` to `dir`.
-pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
-    let first = program.split_ascii_whitespace().next().unwrap_or("");
-    let is_cmd_shim = first.to_ascii_lowercase().ends_with(".cmd")
-        || first.to_ascii_lowercase().ends_with(".bat");
-    if is_cmd_shim {
+/// Build argv to open `dir` in `program` for `os` (e.g. `"code"` or `"cursor --reuse-window"`).
+/// On Windows, shells (`cmd`, `powershell`, `pwsh`) and `.cmd`/`.bat` shims receive `.` instead
+/// of `dir` so metacharacters in folder names can never be injected; `spawn_detached` sets `current_dir`.
+pub fn ide_argv_for(os: TargetOs, program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    let tokens = split_cmd_tokens(program);
+    let Some(first) = tokens.first() else {
+        return Err(crate::i18n::t("빈 명령", "Empty command").to_string());
+    };
+    if os == TargetOs::Windows && is_windows_shell_or_shim(first) {
         return split_program_with_dir(program, Path::new("."));
     }
     split_program_with_dir(program, dir)
+}
+
+/// Build argv to open `dir` in `program` for the current OS.
+pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    ide_argv_for(TargetOs::current(), program, dir)
 }
 
 /// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
@@ -449,6 +498,30 @@ mod tests {
         );
         assert!(ide_argv("", dir).is_err());
         assert!(ide_argv("   \t  ", dir).is_err());
+        let win_evil = Path::new(r"C:\work\a&calc;^%PATH%");
+        assert_eq!(
+            ide_argv_for(TargetOs::Windows, "code.cmd", win_evil),
+            Ok(os_vec(&["code.cmd", "."]))
+        );
+        assert_eq!(
+            ide_argv_for(TargetOs::Windows, "cmd /c code {dir}", win_evil),
+            Ok(os_vec(&["cmd", "/c", "code", "."]))
+        );
+        assert_eq!(
+            ide_argv_for(
+                TargetOs::Windows,
+                "\"C:\\Program Files\\VS Code\\bin\\code.cmd\"",
+                win_evil
+            ),
+            Ok(os_vec(&["C:\\Program Files\\VS Code\\bin\\code.cmd", "."]))
+        );
+        assert_eq!(
+            ide_argv_for(TargetOs::Linux, "code.cmd", win_evil),
+            Ok(vec![
+                OsString::from("code.cmd"),
+                win_evil.as_os_str().to_owned()
+            ])
+        );
     }
 
     #[test]
@@ -522,11 +595,6 @@ mod tests {
                 "gnome-terminal",
                 "--working-directory=/work/my app"
             ]))
-        );
-        // Windows .cmd IDE shim passes `.` instead of metacharacters
-        assert_eq!(
-            ide_argv("code.cmd", win_evil),
-            Ok(os_vec(&["code.cmd", "."]))
         );
         assert_eq!(
             find_default_ide_for(TargetOs::Windows, |p| p == "code.cmd"),

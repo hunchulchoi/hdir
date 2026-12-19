@@ -240,7 +240,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
     match action {
         // there is no folder to make something in, to read the trash into
         // or to compare
-        Mkdir | TrashView | CompareDirs | OpenIde | OpenTerminal => Some(ListBlock::NotAFolder),
+        Mkdir | TrashView | CompareDirs => Some(ListBlock::NotAFolder),
         // the files are from the search, not from a listing of hidden ones;
         // renaming a whole selection is not done yet (it takes one folder)
         ToggleHidden | MultiRename => Some(ListBlock::Unsupported),
@@ -252,13 +252,14 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
         | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
-        | CompareFiles | QuickView | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip
-        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
-        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
-        | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel => None,
+        | CompareFiles | QuickView | CycleColumns | CopyPath | OpenIde | OpenTerminal
+        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
+        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
+        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse
+        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
+        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | GoHome | Confirm | Cancel => None,
     }
 }
 
