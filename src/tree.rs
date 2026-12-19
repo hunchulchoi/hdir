@@ -1266,6 +1266,11 @@ impl crate::pwalk::Visit for FindPhase {
         Flow::Continue
     }
 
+    fn link_named(&self, name: &str) -> bool {
+        // a link only ever matters by its name (it is never entered)
+        name_matches(name, &self.shared.folded)
+    }
+
     fn before_blocking(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         // what was found goes out before a look at the disk that may block
@@ -2902,6 +2907,25 @@ mod tests {
                 chunk
             })
             .collect()
+    }
+
+    #[test]
+    fn a_link_is_looked_at_only_when_its_name_matches() {
+        use crate::pwalk::Visit;
+        let shared = Arc::new(FindShared {
+            folded: crate::pattern::fold_text("ZQ-F"),
+            cap: 10,
+            cancel: Arc::default(),
+            counts: Arc::default(),
+            send: Arc::new(|_| true),
+            hits: Default::default(),
+            pending: Default::default(),
+            found: Default::default(),
+            stopped: Default::default(),
+        });
+        let phase = FindPhase { shared, prev: None };
+        assert!(phase.link_named("my-zq-f-link"));
+        assert!(!phase.link_named("other-link"), "no stat of its target");
     }
 
     #[test]

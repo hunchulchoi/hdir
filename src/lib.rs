@@ -6,6 +6,7 @@ pub mod archive_io;
 pub mod assoc;
 pub mod classic;
 pub mod cli;
+pub mod clipboard;
 pub mod clock;
 pub mod cmdline;
 pub mod compare_view;
