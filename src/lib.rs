@@ -35,6 +35,8 @@ pub mod pattern;
 pub mod places;
 pub mod platform;
 pub mod preview;
+pub mod props;
+pub mod props_view;
 pub mod pwalk;
 pub mod remote;
 pub mod remote_ops;
