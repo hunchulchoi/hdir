@@ -41,6 +41,7 @@ pub mod pattern;
 pub mod places;
 pub mod platform;
 pub mod preview;
+pub mod preview_sched;
 pub mod props;
 pub mod props_view;
 pub mod pwalk;

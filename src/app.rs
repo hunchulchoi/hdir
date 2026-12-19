@@ -28,6 +28,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 
 use crate::preview::{self, Preview};
+use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
 use crate::remote_ops::{self, EditCopy};
 use crate::screen::{self, TextScreen};
@@ -628,6 +629,18 @@ impl PartialEq for PreviewTarget {
     }
 }
 
+/// Which worker read a preview: a shown read or a read-ahead (never shown,
+/// only cached), with the id its scheduler handed out.
+#[derive(Debug, Clone, Copy)]
+enum PreviewRead {
+    Shown(u64),
+    Ahead(u64),
+}
+
+/// A worker's answer: request id, target, result, the cache key it was read
+/// under and which worker read it.
+type PreviewDone = (u64, PreviewTarget, Preview, Option<CacheKey>, PreviewRead);
+
 /// Dev-mode preview bookkeeping: debounce, latest-wins ids, last result.
 pub struct PreviewState {
     /// Target under the cursor that the preview should show.
@@ -635,14 +648,25 @@ pub struct PreviewState {
     wanted_at: Instant,
     /// A request for `wanted` has been started (or is done).
     requested: bool,
-    /// A worker is running; at most one at a time. The newest wanted path
-    /// waits (as the single pending request) until its result arrives.
-    in_flight: bool,
+    /// Running workers, capped; a stuck one is not waited for. At the cap
+    /// the newest wanted path waits for a slot.
+    pub(crate) workers: Workers,
+    /// Finished previews of local files, keyed by path + size + time.
+    pub(crate) cache: PreviewCache,
+    /// Reads the neighbours of the cursor while the screen is idle.
+    preloader: Preloader,
+    /// The cursor must have rested this long before a read-ahead starts
+    /// (holding an arrow key must not read every file passed).
+    pub ahead_delay: Duration,
+    /// A local read running this long is given up (its slot freed).
+    pub stuck_after: Duration,
+    /// The worker reading `wanted`, while it runs.
+    wanted_worker: Option<u64>,
     /// Results with another id are stale and dropped.
     latest_id: u64,
     shown: Option<(PreviewTarget, Preview)>,
-    tx: Sender<(u64, PreviewTarget, Preview)>,
-    rx: Receiver<(u64, PreviewTarget, Preview)>,
+    tx: Sender<PreviewDone>,
+    rx: Receiver<PreviewDone>,
     /// Set when the worker's result is no longer wanted (an archive
     /// extraction gives up on it); each request gets a fresh one.
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -662,7 +686,12 @@ impl PreviewState {
             wanted: None,
             wanted_at: Instant::now(),
             requested: false,
-            in_flight: false,
+            workers: Workers::new(preview_sched::MAX_WORKERS, preview_sched::MAX_ABANDONED),
+            cache: PreviewCache::new(preview_sched::CACHE_ENTRIES, preview_sched::CACHE_BYTES),
+            preloader: Preloader::default(),
+            ahead_delay: Duration::from_millis(150),
+            stuck_after: preview_sched::STUCK_AFTER,
+            wanted_worker: None,
             latest_id: 0,
             shown: None,
             tx,
@@ -6658,62 +6687,176 @@ impl App {
     /// and apply fresh results; returns true when a result changed the screen.
     fn tick_preview(&mut self) -> bool {
         let target = self.preview_target();
+        let visible = target.is_some();
         let st = &mut self.preview;
         if target != st.wanted {
             st.wanted = target;
             st.wanted_at = Instant::now();
             st.requested = false;
+            st.wanted_worker = None;
             st.latest_id += 1; // anything in flight is now stale
             st.cancel_in_flight();
+            st.preloader.reset();
             if st.wanted.is_none() {
                 st.shown = None;
             }
         }
         let mut changed = false;
-        while let Ok((id, path, result)) = st.rx.try_recv() {
-            st.in_flight = false;
-            if id == st.latest_id {
+        while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
+            let ahead = match read {
+                PreviewRead::Ahead(r) => {
+                    st.preloader.finish(r);
+                    true
+                }
+                PreviewRead::Shown(w) => {
+                    st.workers.finish(w);
+                    false
+                }
+            };
+            if let Some(k) = key
+                && !matches!(result, Preview::Error(_))
+            {
+                st.cache.put(k, result.clone());
+            }
+            if !ahead && id == st.latest_id {
                 st.shown = Some((path, result));
                 changed = true;
             }
         }
-        if let Some(target) = st.wanted.clone()
-            && self.viewer.is_none()
-            && !st.requested
-            && !st.in_flight
-            && st.wanted_at.elapsed() >= self.preview_debounce
+        let now = Instant::now();
+        let gave_up = self.preview.workers.expire(now);
+        if let Some(w) = self.preview.wanted_worker
+            && gave_up.contains(&w)
         {
-            st.requested = true;
-            st.in_flight = true;
-            let (id, tx) = (st.latest_id, st.tx.clone());
-            let runner = Arc::clone(&self.preview_runner);
-            let cancel = Arc::clone(&st.cancel);
-            std::thread::spawn(move || {
-                // A panicking runner must still report back or the single
-                // slot would stay occupied forever.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match (&target.archive, &target.session) {
-                        (Some(a), _) if !a.file => Preview::Info(
-                            crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive").into(),
-                        ),
-                        (Some(a), _) => {
-                            // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
-                            let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
-                            archive_entry_preview(&a.sess, &a.inner, &a.name, &runner, max, &cancel)
-                        }
-                        (None, Some(sess)) => {
-                            remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
-                        }
-                        (None, None) => runner(&target.path),
-                    }
-                }))
-                .unwrap_or_else(|_| {
-                    Preview::Error(crate::i18n::t("미리보기 실패", "Preview failed").into())
+            // the read for this position is stuck: ask again on a free slot
+            self.preview.wanted_worker = None;
+            self.preview.requested = false;
+        }
+        if let Some(target) = self.preview.wanted.clone()
+            && self.viewer.is_none()
+            && !self.preview.requested
+        {
+            let key = self.preview_key(&target);
+            let st = &mut self.preview;
+            // remote and archive reads carry their own timeouts
+            let limit = if target.session.is_some() || target.archive.is_some() {
+                preview_sched::REMOTE_STUCK_AFTER
+            } else {
+                st.stuck_after
+            };
+            if let Some(hit) = key.as_ref().and_then(|k| st.cache.get(k)) {
+                st.shown = Some((target, hit));
+                st.requested = true;
+                changed = true;
+            } else if st.wanted_at.elapsed() >= self.preview_debounce
+                && let Some(w) = st.workers.try_start(now, limit)
+            {
+                st.requested = true;
+                st.wanted_worker = Some(w);
+                let (id, tx) = (st.latest_id, st.tx.clone());
+                let runner = Arc::clone(&self.preview_runner);
+                let cancel = Arc::clone(&st.cancel);
+                std::thread::spawn(move || {
+                    let result =
+                        preview_sched::guarded(|| match (&target.archive, &target.session) {
+                            (Some(a), _) if !a.file => Preview::Info(
+                                crate::i18n::t("압축 파일 안의 폴더", "Folder in an archive")
+                                    .into(),
+                            ),
+                            (Some(a), _) => {
+                                // 4 bytes past the shown part: a split 4-byte char still leaves the cut visible
+                                let max = preview::Limits::PREVIEW.max_bytes as u64 + 4;
+                                archive_entry_preview(
+                                    &a.sess, &a.inner, &a.name, &runner, max, &cancel,
+                                )
+                            }
+                            (None, Some(sess)) => {
+                                remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
+                            }
+                            (None, None) => runner(&target.path),
+                        });
+                    let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
-                let _ = tx.send((id, target, result));
-            });
+            } else if st.workers.locked() && st.shown_for_wanted().is_none() {
+                // say why nothing comes, instead of "reading" forever
+                st.shown = Some((
+                    target,
+                    Preview::Info(
+                        crate::i18n::t(
+                            "이전 미리보기 읽기가 끝나지 않아 기다리는 중 (느린 디스크·마운트)",
+                            "Waiting: earlier preview reads have not ended (slow disk or mount)",
+                        )
+                        .into(),
+                    ),
+                ));
+                changed = true;
+            }
+        }
+        if visible
+            && self.viewer.is_none()
+            && self.preview.shown_for_wanted().is_some()
+            && self.preview.wanted_at.elapsed() >= self.preview.ahead_delay
+        {
+            self.start_read_ahead();
         }
         changed
+    }
+
+    /// The cursor entry's cache key when it is a plain local file.
+    fn preview_key(&self, target: &PreviewTarget) -> Option<CacheKey> {
+        let panel = self.active_panel();
+        if panel.loading.is_some() {
+            return None;
+        }
+        let c = Self::local_file_candidate(panel, panel.current()?)?;
+        (c.path == target.path).then_some(c.key)
+    }
+
+    /// A local, plain-file entry as something to read and cache.
+    fn local_file_candidate(panel: &Panel, e: &crate::panel::Entry) -> Option<Candidate> {
+        if e.kind != EntryKind::File
+            || panel.location.session().is_some()
+            || panel.location.is_archive()
+        {
+            return None;
+        }
+        // the same path preview_target reads, so cache keys match it
+        let path = panel.entry_path(e);
+        let key = CacheKey::new(path.clone(), e.size, e.modified)?;
+        Some(Candidate { path, key })
+    }
+
+    /// The idle screen reads the file below the cursor, then the one above.
+    fn start_read_ahead(&mut self) {
+        let panel = self.active_panel();
+        if panel.loading.is_some() || self.trash_views[self.active].is_some() {
+            return;
+        }
+        let at = panel.cursor;
+        let cands: Vec<Candidate> = [at.checked_add(1), at.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| panel.entries.get(i))
+            .filter_map(|e| Self::local_file_candidate(panel, e))
+            .collect();
+        let st = &mut self.preview;
+        let Some((r, c)) = st
+            .preloader
+            .next(&cands, &st.cache, Instant::now(), st.stuck_after)
+        else {
+            return;
+        };
+        let (id, tx) = (st.latest_id, st.tx.clone());
+        let runner = Arc::clone(&self.preview_runner);
+        std::thread::spawn(move || {
+            let result = preview_sched::guarded(|| runner(&c.path));
+            let target = PreviewTarget {
+                path: c.path,
+                session: None,
+                archive: None,
+            };
+            let _ = tx.send((id, target, result, Some(c.key), PreviewRead::Ahead(r)));
+        });
     }
 
     pub fn has_pending_edit(&self) -> bool {
@@ -23286,7 +23429,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_cursor_moves_keep_one_read_in_flight_and_the_latest_pending() {
+    fn rapid_cursor_moves_cap_the_reads_in_flight_and_the_latest_waits() {
         let (_t, mut app) = dev_app();
         let gate = Arc::new(Mutex::new(()));
         let guard = gate.lock().unwrap();
@@ -23310,15 +23453,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         app.tick();
         assert!(
-            log.lock().unwrap().len() <= 1,
-            "one read in flight: {:?}",
+            log.lock().unwrap().len() <= preview_sched::MAX_WORKERS,
+            "reads in flight are capped: {:?}",
             log.lock().unwrap()
         );
         drop(guard);
         settle_preview(&mut app);
         assert!(
-            log.lock().unwrap().len() <= 2,
-            "in flight + latest pending only: {:?}",
+            log.lock().unwrap().len() <= preview_sched::MAX_WORKERS + 1,
+            "the capped ones + the latest pending only: {:?}",
             log.lock().unwrap()
         );
         assert_eq!(log.lock().unwrap().last().unwrap(), "adir");
