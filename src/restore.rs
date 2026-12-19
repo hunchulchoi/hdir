@@ -896,7 +896,12 @@ mod tests {
 
         fn tree() -> Tree {
             let t = tempfile::tempdir().unwrap();
-            let root = t.path().to_path_buf();
+            // the panels hold the real path (macOS: /var is /private/var)
+            let root = if cfg!(windows) {
+                t.path().to_path_buf()
+            } else {
+                t.path().canonicalize().unwrap()
+            };
             let (start, a, b, cfg) = (
                 root.join("start"),
                 root.join("한글 a"),

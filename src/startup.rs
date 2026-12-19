@@ -274,7 +274,12 @@ mod tests {
 
     fn dirs() -> Dirs {
         let t = tempfile::tempdir().unwrap();
-        let r = t.path().to_path_buf();
+        // the panels hold the real path (macOS: /var is /private/var)
+        let r = if cfg!(windows) {
+            t.path().to_path_buf()
+        } else {
+            t.path().canonicalize().unwrap()
+        };
         let (start, a, b, cfg) = (
             r.join("start"),
             r.join("한글 a 'q'"),
