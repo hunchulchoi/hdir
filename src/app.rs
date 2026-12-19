@@ -198,6 +198,8 @@ enum MenuKind {
     },
     /// How the active panel is sorted: [`crate::panel::SortKey::ALL`].
     Sort,
+    /// Alt+W: copy path format & separator choices.
+    CopyPath(Vec<(crate::clipboard::PathFormat, crate::clipboard::JoinSep)>),
     /// Alt+F1/F2 location picker for `panel`: item 0 is local, then the
     /// drive roots (Windows), then `servers`.
     Location {
@@ -1098,7 +1100,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
             FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
             | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath => {
+            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | CopyPathMenu => {
                 Some(ArchiveBlock::Unsupported)
             }
             Copy if other => Some(ArchiveBlock::ReadOnly),
@@ -1419,11 +1421,13 @@ pub struct App {
     clip_env: crate::clipboard::ClipEnv,
     /// Runs the OS clipboard command on a worker thread.
     clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
-    /// An OSC 52 sequence waiting for the main loop to write it between frames.
-    osc_out: Option<Vec<u8>>,
+    /// OSC 52 sequences waiting for the main loop to write between frames.
+    osc_out: std::collections::VecDeque<Vec<u8>>,
     /// An OS clipboard command is running: one at a time, so a held key
     /// cannot pile up processes and the newest copy is never overtaken.
     clip_busy: Arc<AtomicBool>,
+    clip_osc_rx: Receiver<(Vec<u8>, usize)>,
+    clip_osc_tx: Sender<(Vec<u8>, usize)>,
     spawn_rx: Receiver<String>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
@@ -1685,6 +1689,7 @@ impl App {
 
     pub fn with_trash(left: PathBuf, right: PathBuf, trash: Arc<dyn TrashBackend>) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        let (clip_osc_tx, clip_osc_rx) = mpsc::channel();
         let (zox_tx, zox_rx) = mpsc::channel();
         let (place_tx, place_rx) = mpsc::channel();
         let (pair_tx, pair_rx) = mpsc::channel();
@@ -1805,8 +1810,10 @@ impl App {
             clip_runner: Arc::new(crate::clipboard::RealRunner {
                 timeout: crate::clipboard::OS_TIMEOUT,
             }),
-            osc_out: None,
+            osc_out: std::collections::VecDeque::new(),
             clip_busy: Arc::new(AtomicBool::new(false)),
+            clip_osc_rx,
+            clip_osc_tx,
             spawn_tx,
             spawn_rx,
             cmd: Arc::new(SystemCmd),
@@ -4667,6 +4674,20 @@ impl App {
                 }
                 return;
             }
+            MenuKind::CopyPath(choices) => {
+                let choices = choices.clone();
+                match event {
+                    MenuEvent::Chosen(i) => {
+                        self.menu = None;
+                        if let Some(&(format, sep)) = choices.get(i) {
+                            self.copy_paths_as(format, sep);
+                        }
+                    }
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
             MenuKind::History(paths) => {
                 let paths = paths.clone();
                 match event {
@@ -4807,7 +4828,8 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
-        any |= self.osc_out.take().is_some(); // meant for a terminal
+        any |= !self.osc_out.is_empty(); // meant for a terminal
+        self.osc_out.clear();
         self.pending_remote_edit = None;
         any |= self.pending_shell.take().is_some();
         any |= self.pending_run.take().is_some();
@@ -6405,6 +6427,7 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
+            Action::CopyPathMenu => self.open_copy_path_menu(),
             Action::SelectPattern => self.open_select_pattern(true),
             Action::UnselectPattern => self.open_select_pattern(false),
             Action::SelectSameExt => self.select_same_extension(true),
@@ -6723,40 +6746,241 @@ impl App {
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
-        self.osc_out.take()
+        self.osc_out.pop_front()
     }
 
     /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
     /// cursor entry) to the clipboard. A remote panel copies the remote path.
     fn copy_path(&mut self) {
-        use crate::clipboard::{self as clip, BadPath, Method};
+        use crate::clipboard::{JoinSep, PathFormat};
+        self.copy_paths_as(PathFormat::Absolute, JoinSep::Newline);
+    }
+
+    /// Alt+W: open a menu to copy paths in another format and separator.
+    fn open_copy_path_menu(&mut self) {
+        use crate::clipboard::{JoinSep, PathFormat};
+        if self.selected_or_current().is_empty() {
+            return;
+        }
+        let remote_host = self
+            .active_panel()
+            .location
+            .session()
+            .map(|s| s.name.clone());
+        let mut choices = vec![
+            (PathFormat::Absolute, JoinSep::Newline),
+            (PathFormat::Absolute, JoinSep::Space),
+            (PathFormat::Relative, JoinSep::Newline),
+            (PathFormat::Relative, JoinSep::Space),
+            (PathFormat::Name, JoinSep::Newline),
+            (PathFormat::Name, JoinSep::Space),
+        ];
+        let mut items = vec![
+            crate::i18n::t("절대 경로 (줄바꿈)", "Absolute path (newline)").to_string(),
+            crate::i18n::t("절대 경로 (공백)", "Absolute path (space)").to_string(),
+            crate::i18n::t("상대 경로 (줄바꿈)", "Relative path (newline)").to_string(),
+            crate::i18n::t("상대 경로 (공백)", "Relative path (space)").to_string(),
+            crate::i18n::t("파일명만 (줄바꿈)", "File name only (newline)").to_string(),
+            crate::i18n::t("파일명만 (공백)", "File name only (space)").to_string(),
+        ];
+        if let Some(host) = remote_host {
+            choices.push((PathFormat::Remote, JoinSep::Newline));
+            choices.push((PathFormat::Remote, JoinSep::Space));
+            items.push(crate::tr!(
+                "원격 {host}:/경로 (줄바꿈)",
+                "Remote {host}:/path (newline)"
+            ));
+            items.push(crate::tr!(
+                "원격 {host}:/경로 (공백)",
+                "Remote {host}:/path (space)"
+            ));
+        }
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("경로 복사", "Copy path"), items, 0),
+            kind: MenuKind::CopyPath(choices),
+        });
+    }
+
+    fn copy_paths_as(
+        &mut self,
+        format: crate::clipboard::PathFormat,
+        sep: crate::clipboard::JoinSep,
+    ) {
+        use crate::clipboard::{self as clip, BadPath, Method, PathFormat};
         let names = self.selected_or_current();
         if names.is_empty() {
             return;
         }
         let panel = self.active_panel();
-        let remote = panel.location.is_remote();
-        let paths: Vec<PathBuf> = names
-            .iter()
-            .map(|n| clip::full_path(&panel.cwd, n, remote))
-            .collect();
-        let text = match clip::join_paths(&paths) {
-            Ok(t) => t,
-            Err(e) => {
-                let why = match e {
-                    BadPath::NotUtf8 => crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8"),
-                    BadPath::Control => {
-                        crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
+        let remote_host = panel.location.session().map(|s| s.name.clone());
+        let cwd = panel.cwd.clone();
+
+        // For local panels, refuse Windows alias paths (trailing dot/space or \\?\)
+        // so plain-text clipboard content never names a different item.
+        if remote_host.is_none() {
+            for n in &names {
+                let p = panel.path_of(n);
+                if let Err(msg) = crate::platform::plain_only(&p) {
+                    self.status = Some(msg);
+                    return;
+                }
+            }
+        }
+
+        // Local Relative needs project_root (.git walk), which calls stat(); run it
+        // off the UI thread so slow NFS/SMB mounts never freeze the UI.
+        if format == PathFormat::Relative && remote_host.is_none() {
+            let method = clip::decide(self.settings.clipboard, &self.clip_env);
+            if matches!(method, Method::Unavailable) {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if self.clip_busy.swap(true, Ordering::SeqCst) {
+                self.status = Some(
+                    crate::i18n::t(
+                        "이전 클립보드 복사가 아직 진행 중",
+                        "The previous clipboard copy is still running",
+                    )
+                    .into(),
+                );
+                return;
+            }
+            let runner = Arc::clone(&self.clip_runner);
+            let tx = self.spawn_tx.clone();
+            let osc_tx = self.clip_osc_tx.clone();
+            let busy_flag = Arc::clone(&self.clip_busy);
+            let n = names.len();
+            let started = std::thread::Builder::new()
+                .name("hdir-clipboard".into())
+                .spawn(move || {
+                    struct Busy(Arc<AtomicBool>);
+                    impl Drop for Busy {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
                     }
-                };
-                self.status = Some(crate::tr!(
-                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
-                    "Not copied ({why}): pasting could split lines or run commands"
-                ));
+                    let _busy = Busy(busy_flag);
+                    let base = clip::project_root(&cwd).unwrap_or_else(|| cwd.clone());
+                    let mut formatted = Vec::with_capacity(names.len());
+                    for name in &names {
+                        match clip::format_path(&cwd, name, PathFormat::Relative, Some(&base), None)
+                        {
+                            Ok(s) => formatted.push(s),
+                            Err(e) => {
+                                let why = match e {
+                                    BadPath::NotUtf8 => {
+                                        crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8")
+                                    }
+                                    BadPath::Control => crate::i18n::t(
+                                        "제어 문자가 든 이름",
+                                        "a name has control characters",
+                                    ),
+                                };
+                                let _ = tx.send(crate::tr!(
+                                    "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                                    "Not copied ({why}): pasting could split lines or run commands"
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    let text = match clip::format_many(&formatted, sep) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let _ = tx.send(
+                                crate::i18n::t(
+                                    "복사할 수 없음 (제어 문자가 든 이름): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                                    "Not copied (a name has control characters): pasting could split lines or run commands",
+                                )
+                                .into(),
+                            );
+                            return;
+                        }
+                    };
+                    match method {
+                        Method::Unavailable => {}
+                        Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                            Ok(bytes) => {
+                                let _ = osc_tx.send((bytes, formatted.len()));
+                            }
+                            Err(clip::TooLarge) => {
+                                let _ = tx.send(
+                                    crate::i18n::t(
+                                        "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                                        "Too much to copy (over the OSC 52 limit)",
+                                    )
+                                    .into(),
+                                );
+                            }
+                        },
+                        Method::Os(cmd) => {
+                            let data = clip::encode_stdin(cmd.encoding, &text);
+                            if let Err(e) = runner.run(&cmd, data) {
+                                let _ = tx.send(crate::tr!(
+                                    "클립보드 복사 실패: {e}",
+                                    "Clipboard copy failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                });
+            self.status = Some(match started {
+                Ok(_) => crate::tr!("{n}개 경로 복사 중…", "Copying {n} path(s)…"),
+                Err(e) => {
+                    self.clip_busy.store(false, Ordering::SeqCst);
+                    crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}")
+                }
+            });
+            return;
+        }
+
+        let base = (format == PathFormat::Relative).then_some(cwd.as_path());
+        let mut formatted = Vec::with_capacity(names.len());
+        for n in &names {
+            match clip::format_path(&cwd, n, format, base, remote_host.as_deref()) {
+                Ok(s) => formatted.push(s),
+                Err(e) => {
+                    let why = match e {
+                        BadPath::NotUtf8 => {
+                            crate::i18n::t("UTF-8이 아닌 이름", "a name is not UTF-8")
+                        }
+                        BadPath::Control => {
+                            crate::i18n::t("제어 문자가 든 이름", "a name has control characters")
+                        }
+                    };
+                    self.status = Some(crate::tr!(
+                        "복사할 수 없음 ({why}): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                        "Not copied ({why}): pasting could split lines or run commands"
+                    ));
+                    return;
+                }
+            }
+        }
+        let text = match clip::format_many(&formatted, sep) {
+            Ok(t) => t,
+            Err(_) => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "복사할 수 없음 (제어 문자가 든 이름): 붙여 넣을 때 줄이 갈리거나 실행될 수 있음",
+                        "Not copied (a name has control characters): pasting could split lines or run commands",
+                    )
+                    .into(),
+                );
                 return;
             }
         };
-        let n = paths.len();
+        self.send_to_clipboard(&text, formatted.len());
+    }
+
+    fn send_to_clipboard(&mut self, text: &str, n: usize) {
+        use crate::clipboard::{self as clip, Method};
         match clip::decide(self.settings.clipboard, &self.clip_env) {
             Method::Unavailable => {
                 self.status = Some(
@@ -6769,7 +6993,7 @@ impl App {
             }
             Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
                 Ok(bytes) => {
-                    self.osc_out = Some(bytes);
+                    self.osc_out.push_back(bytes);
                     self.status = Some(crate::tr!(
                         "{n}개 경로를 터미널로 보냄 (OSC 52)",
                         "Sent {n} path(s) to the terminal (OSC 52)"
@@ -6804,7 +7028,7 @@ impl App {
                     }
                 }
                 let busy = Busy(Arc::clone(&self.clip_busy));
-                let data = clip::encode_stdin(cmd.encoding, &text);
+                let data = clip::encode_stdin(cmd.encoding, text);
                 let runner = Arc::clone(&self.clip_runner);
                 let tx = self.spawn_tx.clone();
                 let started = std::thread::Builder::new()
@@ -8711,6 +8935,14 @@ impl App {
     /// Show the newest finished background-spawn result.
     fn tick_spawn(&mut self) -> bool {
         let mut changed = false;
+        while let Ok((bytes, n)) = self.clip_osc_rx.try_recv() {
+            self.osc_out.push_back(bytes);
+            self.status = Some(crate::tr!(
+                "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                "Sent {n} path(s) to the terminal (OSC 52)"
+            ));
+            changed = true;
+        }
         while let Ok(msg) = self.spawn_rx.try_recv() {
             self.status = Some(msg);
             changed = true;
@@ -11027,7 +11259,10 @@ mod tests {
         let (_t, mut app) = configured("[keys.bind]\ncopy = [\"c\"]\n", Some("truecolor"));
         press(&mut app, KeyCode::F(1));
         let text = page_text(&app);
-        let copy = text.lines().find(|l| l.contains("복사")).unwrap();
+        let copy = text
+            .lines()
+            .find(|l| l.trim_end().ends_with("  복사"))
+            .unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
     }
 
@@ -12098,7 +12333,7 @@ mod tests {
         #[test]
         fn what_only_a_terminal_can_do_is_dropped_with_the_reason() {
             let (_t, mut app) = fixture();
-            app.osc_out = Some(b"x".to_vec());
+            app.osc_out.push_back(b"x".to_vec());
             assert!(app.cancel_pending_actions("no terminal"));
             assert!(app.take_osc52().is_none());
             assert_eq!(app.status.as_deref(), Some("no terminal"));
@@ -20672,6 +20907,127 @@ mod tests {
                 osc_text(&bytes),
                 crate::clipboard::base64("/srv/한 글/it's.txt".as_bytes())
             );
+        }
+
+        #[test]
+        fn copy_path_menu_local_copies_relative_name_and_space_sep() {
+            let (t, _c, mut app, _f) = env(true, false, "");
+            fs::create_dir(t.path().join(".git")).unwrap();
+            let sub = t.path().join("src");
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("a.rs"), "1").unwrap();
+            fs::write(sub.join("b.rs"), "2").unwrap();
+            app.panels[0].cwd = sub;
+            app.panels[0].reload();
+            app.panels[0].selected.insert("a.rs".into());
+            app.panels[0].selected.insert("b.rs".into());
+
+            // Alt+W opens the menu with 6 local options
+            app.panel_action(Action::CopyPathMenu);
+            let menu = app.menu.as_ref().expect("copy path menu open");
+            assert_eq!(menu.menu.items.len(), 6);
+
+            // Option 3: Relative path (space)
+            let (fmt, sep) = match &menu.kind {
+                MenuKind::CopyPath(v) => v[3],
+                other => panic!("unexpected menu kind: {other:?}"),
+            };
+            assert_eq!(
+                (fmt, sep),
+                (
+                    crate::clipboard::PathFormat::Relative,
+                    crate::clipboard::JoinSep::Space
+                )
+            );
+            app.menu = None;
+            app.copy_paths_as(fmt, sep);
+            let start = std::time::Instant::now();
+            let got = loop {
+                app.tick_spawn();
+                if let Some(bytes) = app.take_osc52() {
+                    break bytes;
+                }
+                assert!(start.elapsed().as_secs() < 5, "osc52 worker timed out");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            let want = format!(
+                "{} {}",
+                Path::new("src").join("a.rs").to_string_lossy(),
+                Path::new("src").join("b.rs").to_string_lossy()
+            );
+            assert_eq!(osc_text(&got), crate::clipboard::base64(want.as_bytes()));
+
+            // Name only (newline)
+            app.copy_paths_as(
+                crate::clipboard::PathFormat::Name,
+                crate::clipboard::JoinSep::Newline,
+            );
+            let got = app.take_osc52().expect("osc52 queued");
+            assert_eq!(osc_text(&got), crate::clipboard::base64(b"a.rs\nb.rs"));
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("2")));
+        }
+
+        #[test]
+        fn copy_path_menu_remote_adds_host_prefix_options() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            let host = sess.name.clone();
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv/app");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "a.log".into(),
+                os_name: "a.log".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+
+            app.panel_action(Action::CopyPathMenu);
+            let menu = app.menu.as_ref().expect("copy path menu open");
+            assert_eq!(menu.menu.items.len(), 8);
+
+            // Option 6: Remote host:/path (newline)
+            let (fmt, sep) = match &menu.kind {
+                MenuKind::CopyPath(v) => v[6],
+                other => panic!("unexpected menu kind: {other:?}"),
+            };
+            app.menu = None;
+            app.copy_paths_as(fmt, sep);
+            let got = app.take_osc52().expect("osc52 queued");
+            let want = format!("{host}:/srv/app/a.log");
+            assert_eq!(osc_text(&got), crate::clipboard::base64(want.as_bytes()));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_alias_name_is_refused_for_copy_path_and_menu() {
+            let (_t, _c, mut app, _f) = env(true, false, "");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "foo.".into(),
+                os_name: "foo.".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+            alt_c(&mut app);
+            assert!(app.take_osc52().is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+            app.copy_paths_as(
+                crate::clipboard::PathFormat::Name,
+                crate::clipboard::JoinSep::Newline,
+            );
+            assert!(app.take_osc52().is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
         }
     }
 

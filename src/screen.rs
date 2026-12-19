@@ -168,6 +168,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
+        Action::CopyPathMenu => (
+            "경로 복사 메뉴 (절대·상대·이름·원격)",
+            "Copy path menu (absolute, relative, name, remote)",
+        ),
         Action::DirToRight => ("오른쪽으로 복사로 계획", "Plan copy to the right"),
         Action::DirToLeft => ("왼쪽으로 복사로 계획", "Plan copy to the left"),
         Action::DirSkip => ("건너뛰기 전환", "Toggle skip"),
@@ -689,7 +693,7 @@ mod tests {
     fn help_lists_default_bindings_with_labels() {
         let h = help_lines(&Keymap::preset("mdir").unwrap());
         assert_eq!(h[0], "[패널]");
-        let copy = find(&h, "복사").unwrap();
+        let copy = h.iter().find(|l| l.trim_end().ends_with("  복사")).unwrap();
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
@@ -756,7 +760,7 @@ mod tests {
     #[test]
     fn help_reflects_remaps() {
         let h = help_lines(&km("[bind]\ncopy = [\"c\"]\nview = []\n"));
-        let copy = find(&h, "복사").unwrap();
+        let copy = h.iter().find(|l| l.trim_end().ends_with("  복사")).unwrap();
         assert!(copy.contains('c') && !copy.contains("F5"), "{copy}");
         // the panel list only: the results page has its own F3 "보기"
         let panel = help_lines_for(
