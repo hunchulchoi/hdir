@@ -14,16 +14,24 @@
 //! - Before each top-level item is deleted it is looked at again
 //!   (`symlink_metadata`): if it is no longer the kind the user confirmed
 //!   (a file replaced by a folder, a folder by a link, ...) it is left alone.
-//!   Only the kind is compared, not the identity: a folder replaced by another
-//!   folder in the short time between the dialog and the delete is not noticed.
+//!   The identity (device and inode, or volume and file index) and the
+//!   resolved folder it is in are recorded when the dialog opens
+//!   ([`record_of`]) and compared again, so a folder replaced by another one,
+//!   or a link such as `current` pointed elsewhere, is refused. A target
+//!   without a record is refused.
 //! - A filesystem or drive root, the home folder and every folder above it are
 //!   refused ([`protected`]), judged on the resolved paths as well as on the
 //!   written ones. Without a known home folder nothing is deleted.
 //! - On Unix a folder that holds another filesystem (a mount point) anywhere
 //!   inside, or is one itself, is refused as a whole before anything is removed
 //!   from it, because `remove_dir_all` would otherwise empty the mounted disk.
-//!   The device number of each folder is compared with the top folder's; a bind
-//!   mount of the same filesystem has the same number and is not noticed.
+//!   The device number of each folder is compared with the top folder's. On
+//!   Linux the mount table (`/proc/self/mountinfo`) is read too, because a
+//!   bind mount of the same filesystem has the same number: a folder with a
+//!   mount point at or under it is refused, and so is every folder when the
+//!   table cannot be read. A folder that cannot be listed, or an entry whose
+//!   type or device cannot be read, refuses the target before anything is
+//!   removed.
 //!   Windows has no such check: a volume mount point is a reparse point that is
 //!   removed as a link.
 //! - Windows read-only files and folders are deleted too; when a delete fails
@@ -87,6 +95,38 @@ impl Kind {
 pub struct Target {
     pub path: PathBuf,
     pub kind: Kind,
+    /// What the item was when the dialog opened (see [`record_of`]). Without
+    /// it nothing is deleted: there is no way to know it is the same item.
+    pub record: Option<Record>,
+}
+
+/// The identity of an item and the folder it was in, both taken when the
+/// delete dialog opened. Deleting compares them again just before removing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub id: FileId,
+    /// The folder part of the path with every link resolved.
+    pub parent: PathBuf,
+}
+
+/// What a folder holds, as far as [`Probe::list`] could tell.
+#[derive(Debug)]
+pub struct DirItem {
+    pub path: PathBuf,
+    /// Whether it is a real folder (a link is not); `Err` when its type
+    /// could not be read.
+    pub is_dir: io::Result<bool>,
+}
+
+/// The mount points of the system, when it can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mounts {
+    /// This system has no such list to look at (not Linux).
+    NotApplicable,
+    /// The mount points as raw path bytes.
+    Table(Vec<Vec<u8>>),
+    /// The list exists but could not be read or understood.
+    Failed(String),
 }
 
 /// Why a path may never be deleted.
@@ -273,7 +313,15 @@ pub struct FileId(pub u64, pub u64);
 pub struct Probe<'a> {
     /// Device and inode of what a path itself is, in one lookup (`None`:
     /// unknown, no check). The mount scan uses it on every folder.
-    pub stat: &'a dyn Fn(&Path) -> Option<FileId>,
+    /// `Ok(None)`: this system has no device numbers (Windows).
+    pub stat: &'a dyn Fn(&Path) -> io::Result<Option<FileId>>,
+    /// What a folder holds.
+    pub list: &'a dyn Fn(&Path) -> io::Result<Vec<DirItem>>,
+    /// The mount points of the system.
+    pub mounts: &'a dyn Fn() -> Mounts,
+    /// The home folder the system itself names for this account, which may
+    /// differ from `$HOME`.
+    pub account_home: &'a dyn Fn() -> Option<PathBuf>,
     /// Identity of a path; the flag says whether a final link is followed.
     pub id_of: &'a dyn Fn(&Path, bool) -> io::Result<FileId>,
 }
@@ -283,6 +331,9 @@ impl Probe<'static> {
         Probe {
             stat: &stat_of,
             id_of: &file_id,
+            list: &list_dir,
+            mounts: &read_mounts,
+            account_home: &account_home,
         }
     }
 }
@@ -340,7 +391,15 @@ pub fn delete_all_with(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
-    let homes = home.map(home_spellings);
+    // `$HOME` may be missing or wrong, so the account's own home counts too;
+    // a folder that does not exist protects nothing and is not a home
+    let known: Vec<PathBuf> = [home.map(Path::to_path_buf), (probe.account_home)()]
+        .into_iter()
+        .flatten()
+        .filter(|h| fs::canonicalize(h).is_ok())
+        .flat_map(|h| home_spellings(&h))
+        .collect();
+    let homes = (!known.is_empty()).then_some(known);
     let mut report = Report::default();
     for (i, t) in targets.iter().enumerate() {
         if cancel() {
@@ -390,7 +449,6 @@ fn delete_one(
     probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
-    let stat = probe.stat;
     let Some(homes) = homes else {
         return failed(crate::tr!(
             "삭제 거부: 홈 폴더를 알 수 없음",
@@ -406,11 +464,26 @@ fn delete_one(
             "Refused: inside a folder whose name ends in a dot or a space, which Windows can mistake for another"
         ));
     }
+    // what the dialog recorded; without it there is no telling it is the same
+    let Some(rec) = &t.record else {
+        return failed(crate::tr!(
+            "삭제 거부: 항목을 확인한 기록이 없음",
+            "Refused: the item was not recorded when it was confirmed"
+        ));
+    };
     // where it really is: the folder that was listed (a folder reached
     // through a link may be home), spelled exactly
     let at = physical(&t.path).map_err(io_failed)?;
     if let Some(r) = protected(&at, homes) {
         return failed(r.message());
+    }
+    // the folder it is in now is the folder it was in at the dialog (a link
+    // such as `current` may have been pointed elsewhere since)
+    if at.parent() != Some(rec.parent.as_path()) {
+        return failed(crate::tr!(
+            "삭제 거부: 확인한 뒤 폴더가 바뀜 (링크가 다른 곳을 가리킴)",
+            "Refused: the folder changed after it was confirmed (a link now leads elsewhere)"
+        ));
     }
     // what it is right now, there, against what the user confirmed
     let now = Kind::of_meta(&fs::symlink_metadata(&at).map_err(io_failed)?);
@@ -422,47 +495,59 @@ fn delete_one(
             now.label()
         ));
     }
-    // the path as listed and the path that is deleted must be one object
+    // the path as listed, the path that is deleted and the item recorded
+    // must be one object
     let listed = exact(&t.path).map_err(io_failed)?;
-    match ((probe.id_of)(&listed, false), (probe.id_of)(&at, false)) {
-        (Ok(a), Ok(b)) if a == b => {}
-        (Ok(_), Ok(_)) => {
-            return failed(crate::tr!(
-                "삭제 거부: 목록의 경로와 지울 경로가 같은 항목이 아님",
-                "Refused: the listed path and the path to delete are not the same item"
-            ));
-        }
+    let ids = match ((probe.id_of)(&listed, false), (probe.id_of)(&at, false)) {
+        (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
             return failed(crate::tr!(
                 "삭제 거부: 같은 항목인지 확인할 수 없음: {e}",
                 "Refused: cannot tell whether it is the same item: {e}"
             ));
         }
+    };
+    if ids.0 != ids.1 {
+        return failed(crate::tr!(
+            "삭제 거부: 목록의 경로와 지울 경로가 같은 항목이 아님",
+            "Refused: the listed path and the path to delete are not the same item"
+        ));
     }
-    // the same object as home or a folder above it, under any name
+    if ids.1 != rec.id {
+        return failed(crate::tr!(
+            "삭제 거부: 확인한 뒤 다른 항목으로 바뀜",
+            "Refused: it is not the item that was confirmed"
+        ));
+    }
+    let me = ids.1;
+    // the same object as home or a folder above it, under any name; a
+    // folder that cannot be looked at cannot be ruled out
     let mut danger_ids: Vec<FileId> = Vec::new();
-    if let Ok(me) = (probe.id_of)(&at, false) {
-        for h in homes {
-            for up in h.ancestors() {
-                // a root counts too: a bind mount of `/` has its identity
-                if let Ok(id) = (probe.id_of)(up, true) {
-                    if id == me {
-                        let why = if up.parent().is_none() {
-                            Refusal::Root
-                        } else if up == h.as_path() {
-                            Refusal::Home
-                        } else {
-                            Refusal::AboveHome
-                        };
-                        return failed(why.message());
-                    }
-                    danger_ids.push(id);
-                }
+    for h in homes {
+        for up in h.ancestors() {
+            // a root counts too: a bind mount of `/` has its identity
+            let id = (probe.id_of)(up, true).map_err(|e| {
+                Stop::Failed(crate::tr!(
+                    "삭제 거부: 홈 쪽 폴더를 확인할 수 없음: {}: {e}",
+                    "Refused: cannot look at a folder of the home path: {}: {e}",
+                    up.display()
+                ))
+            })?;
+            if id == me {
+                let why = if up.parent().is_none() {
+                    Refusal::Root
+                } else if up == h.as_path() {
+                    Refusal::Home
+                } else {
+                    Refusal::AboveHome
+                };
+                return failed(why.message());
             }
+            danger_ids.push(id);
         }
     }
     if t.kind == Kind::Dir {
-        no_mounts(&at, stat, &danger_ids, cancel)?;
+        no_mounts(&at, probe, &danger_ids, cancel)?;
     }
     remove_item(t.kind, &at).map_err(|e| {
         // a file or a link goes in one step; a folder goes piece by piece
@@ -477,27 +562,50 @@ fn delete_one(
     })
 }
 
-/// Refuse a folder that is a mount point or holds one.
+/// Refuse a folder that is a mount point or holds one, or that could not be
+/// looked through.
 fn no_mounts(
     at: &Path,
-    stat: &dyn Fn(&Path) -> Option<FileId>,
+    probe: &Probe<'_>,
     danger: &[FileId],
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
-    let Some(own) = stat(at).map(|id| id.0) else {
-        return Ok(());
+    // the system's own list of mount points: bind mounts of the same
+    // filesystem share the device number and are only found here
+    check_mounts(at, probe).map_err(Stop::Failed)?;
+    let unreadable = |p: &Path, e: &dyn std::fmt::Display| {
+        Stop::Failed(crate::tr!(
+            "삭제 거부: 읽을 수 없는 폴더가 있어 안을 확인할 수 없음: {}: {e}",
+            "Refused: a folder could not be read, so what is inside is unknown: {}: {e}",
+            p.display()
+        ))
     };
-    if let Some(up) = at.parent().and_then(stat).map(|id| id.0)
-        && up != own
-    {
-        return failed(crate::tr!(
-            "삭제 거부: 다른 파일 시스템의 마운트 지점",
-            "Refused: a mount point of another filesystem"
-        ));
+    // `Ok(None)`: this system has no device numbers (Windows)
+    let own = match (probe.stat)(at) {
+        Ok(Some(id)) => id.0,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(unreadable(at, &e)),
+    };
+    if let Some(up) = at.parent() {
+        match (probe.stat)(up) {
+            Ok(Some(id)) if id.0 != own => {
+                return failed(crate::tr!(
+                    "삭제 거부: 다른 파일 시스템의 마운트 지점",
+                    "Refused: a mount point of another filesystem"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(unreadable(up, &e)),
+        }
     }
-    match other_filesystem_in(at, own, stat, danger, cancel) {
+    match other_filesystem_in(at, own, probe, danger, cancel) {
         MountScan::Clean => Ok(()),
         MountScan::Cancelled => Err(Stop::Cancelled),
+        MountScan::Unreadable(p, why) => Err(Stop::Failed(crate::tr!(
+            "삭제 거부: 읽을 수 없는 폴더가 있어 안을 확인할 수 없음: {}: {why}",
+            "Refused: a folder could not be read, so what is inside is unknown: {}: {why}",
+            p.display()
+        ))),
         MountScan::Found(inner) => failed(crate::tr!(
             "삭제 거부: 안에 다른 파일 시스템(마운트)이 있음: {}",
             "Refused: another filesystem (a mount) is inside: {}",
@@ -518,17 +626,190 @@ fn remove_item(kind: Kind, path: &Path) -> io::Result<()> {
 
 /// Device and inode of what `path` itself is (a link is not followed).
 #[cfg(unix)]
-fn stat_of(path: &Path) -> Option<FileId> {
+pub fn stat_of(path: &Path) -> io::Result<Option<FileId>> {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path)
-        .ok()
-        .map(|m| FileId(m.dev(), m.ino()))
+    fs::symlink_metadata(path).map(|m| Some(FileId(m.dev(), m.ino())))
 }
 
 /// Windows has no device number to compare; see the module docs.
 #[cfg(not(unix))]
-fn stat_of(_path: &Path) -> Option<FileId> {
-    None
+pub fn stat_of(_path: &Path) -> io::Result<Option<FileId>> {
+    Ok(None)
+}
+
+/// What `dir` holds; links are reported as not being folders.
+pub fn list_dir(dir: &Path) -> io::Result<Vec<DirItem>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        // `DirEntry::file_type` does not follow links
+        out.push(DirItem {
+            path: e.path(),
+            is_dir: e.file_type().map(|t| t.is_dir()),
+        });
+    }
+    Ok(out)
+}
+
+/// The path as bytes with `/` between the names, the form the mount table
+/// is compared in. Windows paths are only turned into this shape so the
+/// comparison can be tested everywhere.
+pub fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
+/// The mount points in the text of `/proc/self/mountinfo`: the fifth field
+/// of each line, with `\040`-style escapes undone. Anything that does not
+/// look like a mount table is an error, never a guess.
+pub fn parse_mountinfo(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.split(|&b| b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |why: &str| format!("mountinfo line {}: {why}", n + 1);
+        let mut fields = line.split(|&b| b == b' ');
+        let raw = fields.nth(4).ok_or_else(|| bad("too few fields"))?;
+        let mut point = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] != b'\\' {
+                point.push(raw[i]);
+                i += 1;
+                continue;
+            }
+            let oct = raw.get(i + 1..i + 4).ok_or_else(|| bad("cut escape"))?;
+            if !oct.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                return Err(bad("bad escape"));
+            }
+            let v = oct.iter().fold(0u32, |a, d| a * 8 + u32::from(d - b'0'));
+            point.push(u8::try_from(v).map_err(|_| bad("escape out of range"))?);
+            i += 4;
+        }
+        if point.first() != Some(&b'/') {
+            return Err(bad("the mount point is not a path"));
+        }
+        out.push(point);
+    }
+    if out.is_empty() {
+        return Err("no mount points listed".to_string());
+    }
+    Ok(out)
+}
+
+/// A mount point that is `target` or lies under it, by whole components
+/// (`/a/bc` is not under `/a/b`). A mount of `/` holds everything and is
+/// not "under" any other folder.
+pub fn mount_inside(target: &[u8], mounts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let trim = |p: &[u8]| -> Vec<u8> {
+        let mut v = p.to_vec();
+        while v.len() > 1 && v.last() == Some(&b'/') {
+            v.pop();
+        }
+        v
+    };
+    let target = trim(target);
+    let prefix = if target == b"/" {
+        b"/".to_vec()
+    } else {
+        let mut p = target.clone();
+        p.push(b'/');
+        p
+    };
+    mounts
+        .iter()
+        .find(|m| {
+            let m = trim(m);
+            m == target || (m.len() > prefix.len() && m.starts_with(&prefix))
+        })
+        .cloned()
+}
+
+/// Refuse when the mount table puts a mount point at or under `at`.
+pub fn check_mounts(at: &Path, probe: &Probe<'_>) -> Result<(), String> {
+    match (probe.mounts)() {
+        Mounts::NotApplicable => Ok(()),
+        Mounts::Failed(why) => Err(crate::tr!(
+            "삭제 거부: 마운트 목록을 읽을 수 없음: {why}",
+            "Refused: the list of mounts could not be read: {why}"
+        )),
+        Mounts::Table(table) => match mount_inside(&path_bytes(at), &table) {
+            Some(m) => Err(crate::tr!(
+                "삭제 거부: 마운트 지점이 이 폴더이거나 안에 있음: {}",
+                "Refused: a mount point is this folder or inside it: {}",
+                String::from_utf8_lossy(&m)
+            )),
+            None => Ok(()),
+        },
+    }
+}
+
+/// The mount points of this system, from `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
+pub fn read_mounts() -> Mounts {
+    match fs::read("/proc/self/mountinfo") {
+        Ok(text) => match parse_mountinfo(&text) {
+            Ok(t) => Mounts::Table(t),
+            Err(e) => Mounts::Failed(e),
+        },
+        Err(e) => Mounts::Failed(format!("/proc/self/mountinfo: {e}")),
+    }
+}
+
+/// Other systems have no table to read; the device numbers are compared.
+#[cfg(not(target_os = "linux"))]
+pub fn read_mounts() -> Mounts {
+    Mounts::NotApplicable
+}
+
+/// The account's home folder as the system names it, not `$HOME`.
+#[cfg(unix)]
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `pwd` and `buf` outlive the call; `result` points into them.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec();
+        (!dir.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(dir)))
+    }
+}
+
+/// The user profile folder the system names (`dirs` asks the shell, not the
+/// environment, on Windows).
+#[cfg(windows)]
+pub fn account_home() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// Take the identity of `path` and of its resolved parent now.
+pub fn record_of(path: &Path, probe: &Probe<'_>) -> io::Result<Record> {
+    let at = physical(path)?;
+    let id = (probe.id_of)(&at, false)?;
+    let parent = at
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_path_buf();
+    Ok(Record { id, parent })
 }
 
 /// How [`other_filesystem_in`] ended.
@@ -538,6 +819,9 @@ pub enum MountScan {
     Clean,
     /// This folder inside is on another one.
     Found(PathBuf),
+    /// A folder could not be read, so what is inside it is not known:
+    /// the folder and why.
+    Unreadable(PathBuf, String),
     Cancelled,
 }
 
@@ -549,7 +833,7 @@ pub enum MountScan {
 pub fn other_filesystem_in(
     root: &Path,
     root_dev: u64,
-    stat: &dyn Fn(&Path) -> Option<FileId>,
+    probe: &Probe<'_>,
     danger: &[FileId],
     cancel: &dyn Fn() -> bool,
 ) -> MountScan {
@@ -558,20 +842,23 @@ pub fn other_filesystem_in(
         if cancel() {
             return MountScan::Cancelled;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match (probe.list)(&dir) {
+            Ok(v) => v,
+            Err(e) => return MountScan::Unreadable(dir, e.to_string()),
         };
-        for e in entries.flatten() {
-            // `DirEntry::file_type` does not follow links
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
+        for e in entries {
+            match e.is_dir {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(err) => return MountScan::Unreadable(e.path, err.to_string()),
             }
-            let path = e.path();
-            match stat(&path) {
-                Some(id) if id.0 != root_dev || danger.contains(&id) => {
+            let path = e.path;
+            match (probe.stat)(&path) {
+                Ok(Some(id)) if id.0 != root_dev || danger.contains(&id) => {
                     return MountScan::Found(path);
                 }
-                _ => stack.push(path),
+                Ok(_) => stack.push(path),
+                Err(err) => return MountScan::Unreadable(path, err.to_string()),
             }
         }
     }
@@ -647,25 +934,25 @@ mod tests {
         (r, home)
     }
 
-    fn file(path: &Path) -> Target {
+    /// A target as the dialog would have recorded it.
+    fn target(path: &Path, kind: Kind) -> Target {
         Target {
             path: path.to_path_buf(),
-            kind: Kind::File,
+            kind,
+            record: record_of(path, &Probe::real()).ok(),
         }
+    }
+
+    fn file(path: &Path) -> Target {
+        target(path, Kind::File)
     }
 
     fn dir(path: &Path) -> Target {
-        Target {
-            path: path.to_path_buf(),
-            kind: Kind::Dir,
-        }
+        target(path, Kind::Dir)
     }
 
     fn link(path: &Path) -> Target {
-        Target {
-            path: path.to_path_buf(),
-            kind: Kind::Link,
-        }
+        target(path, Kind::Link)
     }
 
     /// A folder `d` with a file, a subfolder and a file in that.
@@ -1082,7 +1369,11 @@ mod tests {
         let t = tempdir().unwrap();
         let f = t.path().join("f");
         fs::write(&f, "x").unwrap();
-        let r = delete_all(&[file(&f)], None, &|| false, &mut |_, _| {});
+        let probe = Probe {
+            account_home: &|| None,
+            ..Probe::real()
+        };
+        let r = delete_all_with(&[file(&f)], None, &probe, &|| false, &mut |_, _| {});
         assert!(r.deleted.is_empty());
         assert_eq!(r.failed.len(), 1);
         assert!(f.exists());
@@ -1145,8 +1436,15 @@ mod tests {
         })
     }
 
-    fn fake_stat(path: &Path) -> Option<FileId> {
-        fake_dev(path).map(|d| FileId(d, u64::MAX))
+    fn fake_stat(path: &Path) -> io::Result<Option<FileId>> {
+        Ok(fake_dev(path).map(|d| FileId(d, u64::MAX)))
+    }
+
+    fn with_stat<'a>(stat: &'a dyn Fn(&Path) -> io::Result<Option<FileId>>) -> Probe<'a> {
+        Probe {
+            stat,
+            ..Probe::real()
+        }
     }
 
     #[test]
@@ -1163,6 +1461,7 @@ mod tests {
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1191,6 +1490,7 @@ mod tests {
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1206,7 +1506,7 @@ mod tests {
         let d = t.path().join("d");
         fs::create_dir_all(d.join("x").join("mnt")).unwrap();
         assert_eq!(
-            other_filesystem_in(&d, 1, &fake_stat, &[], &|| false),
+            other_filesystem_in(&d, 1, &with_stat(&fake_stat), &[], &|| false),
             MountScan::Found(d.join("x").join("mnt"))
         );
         // a link to a folder with a mount in it is not entered
@@ -1214,7 +1514,7 @@ mod tests {
         fs::create_dir(&e).unwrap();
         make_dir_link(&e.join("l"), &d);
         assert_eq!(
-            other_filesystem_in(&e, 1, &fake_stat, &[], &|| false),
+            other_filesystem_in(&e, 1, &with_stat(&fake_stat), &[], &|| false),
             MountScan::Clean
         );
     }
@@ -1224,7 +1524,7 @@ mod tests {
         let t = tempdir().unwrap();
         fs::create_dir_all(t.path().join("a").join("b")).unwrap();
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &fake_stat, &[], &|| true),
+            other_filesystem_in(t.path(), 1, &with_stat(&fake_stat), &[], &|| true),
             MountScan::Cancelled
         );
     }
@@ -1234,7 +1534,7 @@ mod tests {
         let t = tempdir().unwrap();
         fs::create_dir_all(t.path().join("a")).unwrap();
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &|_| None, &[], &|| false),
+            other_filesystem_in(t.path(), 1, &with_stat(&|_| Ok(None)), &[], &|| false),
             MountScan::Clean
         );
     }
@@ -1245,9 +1545,9 @@ mod tests {
         let t = tempdir().unwrap();
         let d = t.path().join("d");
         tree(&d);
-        let dev = stat_of(&d).expect("device of a folder").0;
+        let dev = stat_of(&d).unwrap().expect("device of a folder").0;
         assert_eq!(
-            other_filesystem_in(&d, dev, &stat_of, &[], &|| false),
+            other_filesystem_in(&d, dev, &with_stat(&stat_of), &[], &|| false),
             MountScan::Clean
         );
         let (r, _h) = run(&[dir(&d)]);
@@ -1495,6 +1795,7 @@ mod tests {
             &Probe {
                 stat: &fake_stat,
                 id_of: &file_id,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1606,6 +1907,7 @@ mod tests {
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1638,6 +1940,7 @@ mod tests {
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1669,6 +1972,7 @@ mod tests {
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1701,6 +2005,7 @@ mod tests {
             &Probe {
                 stat: &stat_of,
                 id_of: &ids_fail,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
@@ -1728,10 +2033,11 @@ mod tests {
     // ---- bind mounts of home, what is above it, and a root ----
 
     /// A probe where every path named `bind` is the folder `same_as`.
+    #[allow(clippy::type_complexity)] // two closures, returned together
     fn bind_probe<'a>(
         same_as: &'a Path,
     ) -> (
-        impl Fn(&Path) -> Option<FileId> + 'a,
+        impl Fn(&Path) -> io::Result<Option<FileId>> + 'a,
         impl Fn(&Path, bool) -> io::Result<FileId> + 'a,
     ) {
         let me = same_as.to_path_buf();
@@ -1740,9 +2046,9 @@ mod tests {
         (
             move |p: &Path| {
                 if is_bind(p) {
-                    return file_id(&me, true).ok();
+                    return file_id(&me, true).map(Some);
                 }
-                file_id(p, false).ok()
+                file_id(p, false).map(Some)
             },
             move |p: &Path, follow: bool| {
                 if is_bind(p) {
@@ -1764,16 +2070,17 @@ mod tests {
         // the root of home's path is the folder "bind" under another name
         let root = home.ancestors().last().unwrap().to_path_buf();
         let (stat, ids) = bind_probe(&root);
-        let r = delete_all_with(
-            &[dir(&bind)],
-            Some(&home),
-            &Probe {
-                stat: &stat,
-                id_of: &ids,
-            },
-            &|| false,
-            &mut |_, _| {},
-        );
+        let probe = Probe {
+            stat: &stat,
+            id_of: &ids,
+            ..Probe::real()
+        };
+        // recorded through the same lens, as the dialog would see it
+        let target = Target {
+            record: record_of(&bind, &probe).ok(),
+            ..dir(&bind)
+        };
+        let r = delete_all_with(&[target], Some(&home), &probe, &|| false, &mut |_, _| {});
         assert!(r.deleted.is_empty(), "{:?}", r.deleted);
         assert_eq!(r.failed.len(), 1);
         assert!(bind.join("keep.txt").exists());
@@ -1800,6 +2107,7 @@ mod tests {
                 &Probe {
                     stat: &stat,
                     id_of: &ids,
+                    ..Probe::real()
                 },
                 &|| false,
                 &mut |_, _| {},
@@ -1818,19 +2126,19 @@ mod tests {
         let calls = Cell::new(0);
         let stat = |p: &Path| {
             calls.set(calls.get() + 1);
-            Some(if p.file_name() == Some(OsStr::new("bind")) {
+            Ok(Some(if p.file_name() == Some(OsStr::new("bind")) {
                 FileId(1, 77)
             } else {
                 FileId(1, 5)
-            })
+            }))
         };
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &stat, &[FileId(1, 77)], &|| false),
+            other_filesystem_in(t.path(), 1, &with_stat(&stat), &[FileId(1, 77)], &|| false),
             MountScan::Found(t.path().join("a").join("bind"))
         );
         calls.set(0);
         assert_eq!(
-            other_filesystem_in(t.path(), 1, &stat, &[FileId(1, 78)], &|| false),
+            other_filesystem_in(t.path(), 1, &with_stat(&stat), &[FileId(1, 78)], &|| false),
             MountScan::Clean
         );
         assert_eq!(calls.get(), 3, "a, a/bind and b: one lookup each");
@@ -1850,11 +2158,451 @@ mod tests {
             &Probe {
                 stat: &stat_of,
                 id_of: &ids,
+                ..Probe::real()
             },
             &|| false,
             &mut |_, _| {},
         );
         assert!(r.deleted.is_empty() && f.exists());
         assert!(r.failed[0].1.contains("no way in"), "{:?}", r.failed);
+    }
+
+    // ---- H1: the mount table ----
+
+    #[test]
+    fn mountinfo_gives_the_mount_points_unescaped() {
+        let text = b"22 28 0:21 / /proc rw,nosuid - proc proc rw\n\
+36 35 98:0 /mnt1 /mnt/with\\040space\\011tab\\134back rw,noatime master:1 - ext3 /dev/root rw\n\
+37 35 0:5 / /mnt/new\\012line rw - tmpfs t rw\n\
+\n\
+38 35 0:6 /src /home/u/chroot/work rw shared:7 - ext4 /dev/sda1 rw\n";
+        let got = parse_mountinfo(text).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                b"/proc".to_vec(),
+                b"/mnt/with space\ttab\\back".to_vec(),
+                b"/mnt/new\nline".to_vec(),
+                b"/home/u/chroot/work".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn mountinfo_keeps_names_that_are_not_utf8_and_refuses_what_it_cannot_parse() {
+        let got = parse_mountinfo(b"1 2 0:1 / /mnt/\xff\xfe rw - ext4 d rw\n").unwrap();
+        assert_eq!(got, vec![b"/mnt/\xff\xfe".to_vec()]);
+        assert!(parse_mountinfo(b"1 2 0:1 /\n").is_err());
+        assert!(parse_mountinfo(b"garbage\n").is_err());
+        // a half-written escape is not guessed at
+        assert!(parse_mountinfo(b"1 2 0:1 / /mnt/a\\04 rw - ext4 d rw\n").is_err());
+        // nothing at all is not a table either
+        assert!(parse_mountinfo(b"").is_err());
+    }
+
+    #[test]
+    fn a_mount_point_is_inside_when_it_is_the_folder_or_under_it_by_whole_components() {
+        let m = |v: &[&[u8]]| v.iter().map(|s| s.to_vec()).collect::<Vec<_>>();
+        let table = m(&[b"/", b"/a/bc", b"/a/b/c", b"/x"]);
+        assert_eq!(
+            mount_inside(b"/a/b", &table),
+            Some(b"/a/b/c".to_vec()),
+            "under it"
+        );
+        assert_eq!(mount_inside(b"/a/b/c", &table), Some(b"/a/b/c".to_vec()));
+        assert_eq!(mount_inside(b"/a/b/", &table), Some(b"/a/b/c".to_vec()));
+        assert_eq!(mount_inside(b"/a/bc", &table), Some(b"/a/bc".to_vec()));
+        assert_eq!(mount_inside(b"/a/b/d", &table), None);
+        assert_eq!(mount_inside(b"/a", &table), Some(b"/a/bc".to_vec()));
+        assert_eq!(mount_inside(b"/y", &table), None, "`/` holds everything");
+        assert_eq!(mount_inside(b"/a/b", &m(&[b"/a/bcd"])), None);
+        assert_eq!(mount_inside(b"/a/b", &m(&[b"/a"])), None, "above it");
+        assert_eq!(
+            mount_inside(b"/mnt/\xff", &m(&[b"/mnt/\xff/x"])),
+            Some(b"/mnt/\xff/x".to_vec())
+        );
+    }
+
+    fn batch_with_mounts(d: &Path, mounts: Mounts) -> Report {
+        let home = tempdir().unwrap();
+        let m = move || mounts.clone();
+        delete_all_with(
+            &[dir(d)],
+            Some(home.path()),
+            &Probe {
+                mounts: &m,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn a_folder_with_a_mount_point_under_it_is_refused_even_on_the_same_device() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("chroot");
+        fs::create_dir_all(d.join("work")).unwrap();
+        fs::write(d.join("work").join("keep.txt"), "x").unwrap();
+        let at = physical(&d).unwrap();
+        let table = vec![path_bytes(&at.join("work"))];
+        let r = batch_with_mounts(&d, Mounts::Table(table));
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        assert_eq!(r.failed.len(), 1);
+        assert!(r.failed[0].1.contains("work"), "{:?}", r.failed);
+        assert!(d.join("work").join("keep.txt").exists());
+        // the folder itself being a mount point
+        let r = batch_with_mounts(&d, Mounts::Table(vec![path_bytes(&at)]));
+        assert!(r.deleted.is_empty());
+        assert!(d.exists());
+    }
+
+    #[test]
+    fn a_mount_table_that_cannot_be_read_refuses_folders_but_not_files() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        tree(&d);
+        let r = batch_with_mounts(&d, Mounts::Failed("denied".into()));
+        assert!(r.deleted.is_empty() && d.exists());
+        assert!(r.failed[0].1.contains("denied"), "{:?}", r.failed);
+        // systems without a table, and a table with nothing near it, delete
+        let r = batch_with_mounts(&d, Mounts::NotApplicable);
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        let e = t.path().join("e");
+        tree(&e);
+        let r = batch_with_mounts(&e, Mounts::Table(vec![b"/elsewhere".to_vec()]));
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        // a file is not a mount, whatever the table says
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let home = tempdir().unwrap();
+        let bad = || Mounts::Failed("denied".into());
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(home.path()),
+            &Probe {
+                mounts: &bad,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+    }
+
+    // ---- M1: the item is the one the dialog recorded ----
+
+    #[test]
+    fn a_target_without_a_record_is_not_deleted() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let (r, _h) = run(&[Target {
+            record: None,
+            ..file(&f)
+        }]);
+        assert!(r.deleted.is_empty() && f.exists());
+        assert_eq!(r.failed.len(), 1);
+    }
+
+    #[test]
+    fn an_item_that_is_not_the_one_recorded_is_not_deleted() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let mut tg = file(&f);
+        let rec = tg.record.take().unwrap();
+        tg.record = Some(Record {
+            id: FileId(rec.id.0, rec.id.1 ^ 0xff),
+            ..rec
+        });
+        let (r, _h) = run(&[tg]);
+        assert!(r.deleted.is_empty() && f.exists());
+        // the same, for a folder of the same kind
+        let d = t.path().join("d");
+        tree(&d);
+        let mut tg = dir(&d);
+        let rec = tg.record.take().unwrap();
+        tg.record = Some(Record {
+            id: FileId(rec.id.0 ^ 1, rec.id.1),
+            ..rec
+        });
+        let (r, _h) = run(&[tg]);
+        assert!(r.deleted.is_empty() && d.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_path_through_a_link_that_now_leads_elsewhere_is_not_deleted() {
+        let t = tempdir().unwrap();
+        let (r41, r42) = (t.path().join("r41"), t.path().join("r42"));
+        for r in [&r41, &r42] {
+            fs::create_dir(r).unwrap();
+            fs::write(
+                r.join("data"),
+                r.file_name().unwrap().to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+        }
+        let current = t.path().join("current");
+        make_dir_link(&current, &r41);
+        // the dialog opens on current/data
+        let target = file(&current.join("data"));
+        assert!(target.record.is_some());
+        // then `current` is switched to r42
+        crate::platform::remove_link(&current).unwrap();
+        make_dir_link(&current, &r42);
+        let (r, _h) = run(&[target]);
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        assert!(r41.join("data").exists() && r42.join("data").exists());
+        assert_eq!(r.failed.len(), 1);
+    }
+
+    #[test]
+    fn the_record_holds_the_resolved_parent_and_the_items_own_identity() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let rec = record_of(&f, &Probe::real()).unwrap();
+        assert_eq!(rec.parent, physical(&f).unwrap().parent().unwrap());
+        assert_eq!(rec.id, file_id(&physical(&f).unwrap(), false).unwrap());
+        assert!(record_of(&t.path().join("none"), &Probe::real()).is_err());
+    }
+
+    // ---- M4: a check that fails refuses ----
+
+    /// A probe whose folder listing, entry types and device lookups answer
+    /// from the test (the scan only runs where there is a device number).
+    fn scan_probe<'a>(
+        list: &'a dyn Fn(&Path) -> io::Result<Vec<DirItem>>,
+        stat: &'a dyn Fn(&Path) -> io::Result<Option<FileId>>,
+    ) -> Probe<'a> {
+        Probe {
+            list,
+            stat,
+            account_home: &|| None,
+            mounts: &|| Mounts::NotApplicable,
+            ..Probe::real()
+        }
+    }
+
+    fn deleted_with(d: &Path, probe: &Probe<'_>) -> Report {
+        let home = tempdir().unwrap();
+        delete_all_with(
+            &[dir(d)],
+            Some(home.path()),
+            probe,
+            &|| false,
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_refuses_the_whole_target_and_is_named() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(d.join("secret")).unwrap();
+        fs::write(d.join("keep.txt"), "x").unwrap();
+        let list = |p: &Path| -> io::Result<Vec<DirItem>> {
+            if p.file_name() == Some(OsStr::new("secret")) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "no read"));
+            }
+            list_dir(p)
+        };
+        let r = deleted_with(&d, &scan_probe(&list, &fake_stat));
+        assert!(r.deleted.is_empty(), "{:?}", r.deleted);
+        assert!(d.join("keep.txt").exists());
+        let why = &r.failed[0].1;
+        assert!(why.contains("secret") && why.contains("no read"), "{why}");
+        assert_eq!(r.partial, 0, "nothing was removed");
+    }
+
+    #[test]
+    fn an_entry_whose_type_or_device_cannot_be_read_refuses_the_whole_target() {
+        let t = tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(d.join("odd")).unwrap();
+        fs::write(d.join("keep.txt"), "x").unwrap();
+        let bad_type = |p: &Path| -> io::Result<Vec<DirItem>> {
+            let mut v = list_dir(p)?;
+            for e in &mut v {
+                if e.path.file_name() == Some(OsStr::new("odd")) {
+                    e.is_dir = Err(io::Error::other("type unknown"));
+                }
+            }
+            Ok(v)
+        };
+        let r = deleted_with(&d, &scan_probe(&bad_type, &fake_stat));
+        assert!(r.deleted.is_empty() && d.join("keep.txt").exists());
+        assert!(r.failed[0].1.contains("odd"), "{:?}", r.failed);
+        let bad_stat = |p: &Path| -> io::Result<Option<FileId>> {
+            if p.file_name() == Some(OsStr::new("odd")) {
+                return Err(io::Error::other("stat failed"));
+            }
+            fake_stat(p)
+        };
+        let r = deleted_with(&d, &scan_probe(&list_dir, &bad_stat));
+        assert!(r.deleted.is_empty() && d.join("keep.txt").exists());
+        assert!(r.failed[0].1.contains("odd"), "{:?}", r.failed);
+        // and with everything readable it goes
+        let r = deleted_with(&d, &scan_probe(&list_dir, &fake_stat));
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+    }
+
+    #[test]
+    fn the_scan_reports_the_folder_it_could_not_read() {
+        let t = tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a").join("b")).unwrap();
+        let list = |p: &Path| -> io::Result<Vec<DirItem>> {
+            if p.file_name() == Some(OsStr::new("b")) {
+                return Err(io::Error::other("boom"));
+            }
+            list_dir(p)
+        };
+        match other_filesystem_in(t.path(), 1, &scan_probe(&list, &fake_stat), &[], &|| false) {
+            MountScan::Unreadable(p, why) => {
+                assert_eq!(p, t.path().join("a").join("b"));
+                assert!(why.contains("boom"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn home_whose_identity_cannot_be_read_refuses_instead_of_going_on() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let home_path = home.path().to_path_buf();
+        let ids = |p: &Path, follow: bool| {
+            if p.starts_with(&home_path) || p == home_path {
+                return Err(io::Error::other("home unreadable"));
+            }
+            file_id(p, follow)
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(home.path()),
+            &Probe {
+                id_of: &ids,
+                account_home: &|| None,
+                ..Probe::real()
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && f.exists());
+        assert!(r.failed[0].1.contains("home unreadable"), "{:?}", r.failed);
+    }
+
+    // ---- L3: the account's own home ----
+
+    #[test]
+    fn the_account_home_is_protected_even_when_home_points_elsewhere() {
+        let t = tempdir().unwrap();
+        let real_home = t.path().join("real-home");
+        fs::create_dir_all(real_home.join("docs")).unwrap();
+        let wrong = tempdir().unwrap();
+        let account = real_home.clone();
+        let acct = move || Some(account.clone());
+        let probe = Probe {
+            account_home: &acct,
+            ..Probe::real()
+        };
+        let r = delete_all_with(
+            &[dir(&real_home)],
+            Some(wrong.path()),
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && real_home.join("docs").exists());
+        let r = delete_all_with(
+            &[dir(t.path())],
+            Some(wrong.path()),
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && t.path().exists(), "above it too");
+    }
+
+    #[test]
+    fn with_no_home_that_exists_nothing_is_deleted() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let missing = t.path().join("no-such-home");
+        let probe = Probe {
+            account_home: &|| None,
+            ..Probe::real()
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(&missing),
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty() && f.exists());
+        // $HOME gone but the account's home is known: that one is used
+        let known = t.path().join("known");
+        fs::create_dir(&known).unwrap();
+        let acct = move || Some(known.clone());
+        let probe = Probe {
+            account_home: &acct,
+            ..Probe::real()
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(&missing),
+            &probe,
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+    }
+
+    // ---- L4: the real probe is wired in ----
+
+    #[test]
+    fn the_real_probe_answers_for_a_real_folder() {
+        let t = tempdir().unwrap();
+        let probe = Probe::real();
+        let own = (probe.stat)(t.path());
+        #[cfg(unix)]
+        assert!(
+            matches!(own, Ok(Some(_))),
+            "an always-None stat would disable the mount scan: {own:?}"
+        );
+        #[cfg(not(unix))]
+        assert!(matches!(own, Ok(None)), "{own:?}");
+        let items = (probe.list)(t.path()).unwrap();
+        assert!(items.is_empty());
+        fs::create_dir(t.path().join("sub")).unwrap();
+        let items = (probe.list)(t.path()).unwrap();
+        assert!(items[0].is_dir.as_ref().is_ok_and(|d| *d));
+        assert_eq!(
+            (probe.id_of)(t.path(), true).unwrap(),
+            file_id(t.path(), true).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_mount_table_is_read_and_checked_for_a_real_mount() {
+        // /proc is a mount of its own on every Linux; nothing is deleted here,
+        // only the refusal is asked for
+        let probe = Probe::real();
+        let Mounts::Table(table) = (probe.mounts)() else {
+            panic!("a Linux system has /proc/self/mountinfo");
+        };
+        assert!(table.contains(&b"/proc".to_vec()), "{table:?}");
+        let r = check_mounts(Path::new("/proc"), &probe);
+        assert!(r.is_err(), "the real check is not connected");
+        let r = check_mounts(Path::new("/proc/self"), &probe);
+        let _ = r;
     }
 }

@@ -1618,6 +1618,7 @@ mod tests {
         crate::permdel::Target {
             path: p.to_path_buf(),
             kind: crate::permdel::Kind::File,
+            record: crate::permdel::record_of(p, &crate::permdel::Probe::real()).ok(),
         }
     }
 
@@ -1635,6 +1636,7 @@ mod tests {
             crate::permdel::Target {
                 path: sub.clone(),
                 kind: crate::permdel::Kind::Dir,
+                record: crate::permdel::record_of(&sub, &crate::permdel::Probe::real()).ok(),
             },
         ];
         let h = JobHandle::spawn_delete(delete_spec(targets, &home));

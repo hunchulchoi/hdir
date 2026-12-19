@@ -60,8 +60,14 @@ pub enum Dialog {
         /// Red style, and `y` / `n` instead of first-letter shortcuts: option
         /// 0 is the destructive one ([`Dialog::danger_choice`]).
         danger: bool,
+        /// When (ms) the last key reached a red question; Enter on Delete is
+        /// ignored for [`SETTLE_MS`] after any key.
+        last_key_ms: Option<u64>,
     },
 }
+
+/// How long Enter on a red `Delete` button is ignored after the last key.
+pub const SETTLE_MS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogResult {
@@ -126,6 +132,7 @@ impl Dialog {
             options,
             selected,
             danger: false,
+            last_key_ms: None,
         }
     }
 
@@ -138,6 +145,7 @@ impl Dialog {
             options: vec![delete.to_string(), cancel.to_string()],
             selected: 1,
             danger: true,
+            last_key_ms: None,
         }
     }
 
@@ -147,6 +155,29 @@ impl Dialog {
     /// matches case-insensitively; later options sharing that letter (e.g.
     /// "Overwrite all" after "Overwrite") are only reachable via Left/Right/Tab.
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult {
+        self.handle_key_at(key, None)
+    }
+
+    /// [`handle_key`](Self::handle_key) with the time of the key in ms. A red
+    /// question ignores Enter on `Delete` until [`SETTLE_MS`] have passed
+    /// since the previous key of any kind (also a key release or repeat), so
+    /// text pasted as a burst of keys cannot confirm it. `None`: no timing.
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Option<u64>) -> DialogResult {
+        // Every key event counts, releases and repeats too. A clock that
+        // went backwards counts as time passed.
+        let mut settled = true;
+        if let (
+            Some(n),
+            Dialog::Choice {
+                danger: true,
+                last_key_ms,
+                ..
+            },
+        ) = (now, &mut *self)
+        {
+            settled = last_key_ms.is_none_or(|l| n < l || n - l >= SETTLE_MS);
+            *last_key_ms = Some(n);
+        }
         if key.kind == KeyEventKind::Release {
             return DialogResult::Pending;
         }
@@ -194,6 +225,9 @@ impl Dialog {
                     // highlight back on Cancel: pasted text must not leave it
                     // on Delete for the Enter that ends the paste
                     KeyCode::Char(_) if *danger => *selected = n.saturating_sub(1),
+                    // Enter on Delete right after other keys is a paste or a
+                    // held key, not a decision: it changes nothing
+                    KeyCode::Enter if *danger && *selected == 0 && !settled => {}
                     _ if n == 0 => {}
                     KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
                     KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
@@ -382,9 +416,31 @@ fn danger_hints() -> [String; 2] {
     ]
 }
 
-/// `c` is a character a terminal or the width count would mishandle.
+/// `c` is a character a terminal or the width count would mishandle, or one
+/// that shows nothing (or blanks) in a name: controls, bidi overrides and
+/// isolates, zero-width and format characters, filler letters, language tags.
+/// Combining marks are not in this list: decomposed Hangul and accented
+/// letters must still read.
 fn cell_unsafe(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
 /// `s` with controls and bidi overrides / isolates turned into `?`.
@@ -431,6 +487,38 @@ fn middle(s: &str, width: usize) -> String {
     format!("{head}…{}", tail.into_iter().collect::<String>())
 }
 
+/// `s` broken into rows of at most `width` cells: at a space when there is
+/// one in the row, else in the middle of a word. Nothing is dropped.
+fn wrap(s: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = cw(c);
+        if used + w > width && !row.is_empty() {
+            if let Some(sp) = row.rfind(' ').filter(|&i| i > 0) {
+                let rest = row[sp + 1..].to_string();
+                row.truncate(sp);
+                rows.push(std::mem::take(&mut row));
+                used = rest.width();
+                row = rest;
+            } else {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+        }
+        if used == 0 && c == ' ' && !rows.is_empty() {
+            continue; // no space at the start of a continued row
+        }
+        row.push(c);
+        used += w;
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// Box width and body of a red two-button question in `area`: the first
 /// message line is the warning and stays (at least one line after it too,
 /// else the answer is not offered); the lines after go from the end
@@ -462,17 +550,29 @@ fn danger_plan(
         return None;
     }
     let button_lines = buttons_lines(options, selected, base, inner_w, colors);
-    // body = message + blank + buttons + blank + hint, inside a border
-    let fixed = 1 + button_lines.len() + 1 + 1;
+    // The first line carries the total: it is wrapped, never cut. The rest
+    // (names, notes) are cut in the middle and dropped from the end.
+    let first: Vec<String> = match message.first() {
+        Some(m) => wrap(&clean(m), inner_w),
+        None => Vec::new(),
+    };
+    let rest = message.get(1..).unwrap_or(&[]);
+    // body = warning + names + blank + buttons + blank + hint, in a border
+    let fixed = first.len() + 1 + button_lines.len() + 1 + 1;
     let room = (area.height as usize).checked_sub(2 + fixed)?;
-    // the warning (it carries the total) and at least one name
-    if room < message.len().min(2) {
+    // at least one name besides the warning
+    if room < rest.len().min(1) {
         return None;
     }
-    let keep = message.len().min(room);
-    let mut lines: Vec<Line<'static>> = message[..keep]
-        .iter()
-        .map(|m| Line::styled(middle(m, inner_w), base))
+    let keep = rest.len().min(room);
+    let mut lines: Vec<Line<'static>> = first
+        .into_iter()
+        .map(|m| Line::styled(m, base))
+        .chain(
+            rest[..keep]
+                .iter()
+                .map(|m| Line::styled(middle(m, inner_w), base)),
+        )
         .collect();
     lines.push(Line::styled("", base));
     lines.extend(button_lines);
@@ -1399,6 +1499,192 @@ mod tests {
         let text = plan_text(&delete_dialog(), 80, 24).unwrap();
         assert!(text.contains("Y: 삭제 고르기"), "{text}");
         assert!(!text.contains("Y: 삭제   "), "{text}");
+    }
+
+    // ---- the settle time, the total on the first line, hidden characters ----
+
+    fn at(d: &mut Dialog, k: KeyEvent, ms: u64) -> DialogResult {
+        d.handle_key_at(k, Some(ms))
+    }
+
+    #[test]
+    fn enter_on_delete_waits_until_the_keys_have_stopped_for_300_ms() {
+        let mut d = delete_dialog();
+        assert_eq!(at(&mut d, key(KeyCode::Left), 1000), DialogResult::Pending);
+        assert_eq!(selected(&d), 0);
+        // each ignored key restarts the wait, and changes nothing
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1100), DialogResult::Pending);
+        assert_eq!(selected(&d), 0);
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1399), DialogResult::Pending);
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1698), DialogResult::Pending);
+        assert_eq!(
+            at(&mut d, key(KeyCode::Enter), 1998),
+            DialogResult::Chosen(0),
+            "300 ms after the last key"
+        );
+    }
+
+    #[test]
+    fn a_key_release_restarts_the_wait_too() {
+        let mut d = delete_dialog();
+        at(&mut d, key(KeyCode::Left), 1000);
+        at(&mut d, release(key(KeyCode::Left)), 1250);
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1400), DialogResult::Pending);
+        assert_eq!(
+            at(&mut d, key(KeyCode::Enter), 1700),
+            DialogResult::Chosen(0)
+        );
+    }
+
+    #[test]
+    fn enter_on_cancel_and_n_and_esc_do_not_wait() {
+        let mut d = delete_dialog();
+        assert_eq!(at(&mut d, key(KeyCode::Enter), 1), DialogResult::Chosen(1));
+        let mut d = delete_dialog();
+        at(&mut d, ch('y'), 10);
+        assert_eq!(at(&mut d, ch('n'), 11), DialogResult::Cancelled);
+        let mut d = delete_dialog();
+        at(&mut d, ch('y'), 10);
+        assert_eq!(at(&mut d, key(KeyCode::Esc), 11), DialogResult::Cancelled);
+    }
+
+    #[test]
+    fn a_clock_that_went_backwards_does_not_hold_the_answer_back() {
+        let mut d = delete_dialog();
+        at(&mut d, key(KeyCode::Left), 5_000_000);
+        assert_eq!(
+            at(&mut d, key(KeyCode::Enter), 100),
+            DialogResult::Chosen(0)
+        );
+    }
+
+    #[test]
+    fn pasted_text_with_a_tab_or_a_y_before_the_newline_cannot_delete() {
+        for text in ["foo\t\n", "\t\n", "copy\n", "y\n", "rm -rf y\n", "a\tb\t\n"] {
+            let mut d = delete_dialog();
+            for (i, c) in text.chars().enumerate() {
+                let k = match c {
+                    '\n' => key(KeyCode::Enter),
+                    '\t' => key(KeyCode::Tab),
+                    c => ch(c),
+                };
+                let r = at(&mut d, k, 10_000 + i as u64 * 4);
+                assert_ne!(r, DialogResult::Chosen(0), "{text:?} at {c:?}");
+            }
+        }
+    }
+
+    fn first_line(n: u32) -> String {
+        crate::tr!(
+            "{n}개를 영구 삭제합니다 · 휴지통을 거치지 않아 되돌릴 수 없습니다",
+            "{n} item(s) will be permanently deleted · skips the trash, cannot be undone"
+        )
+    }
+
+    fn big(n: u32) -> Dialog {
+        let mut msg = vec![first_line(n)];
+        msg.extend((1..=5).map(|i| format!("name{i}.txt")));
+        msg.push("and more".into());
+        Dialog::danger_choice(
+            crate::i18n::t("영구 삭제", "Delete permanently"),
+            msg,
+            crate::i18n::t("삭제", "Delete"),
+            crate::i18n::t("취소", "Cancel"),
+        )
+    }
+
+    /// The text rows between the top border and the blank line before the
+    /// buttons, with borders and padding removed, joined without spaces.
+    fn warning_text(buf: &Buffer) -> Option<String> {
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let top = rows.iter().position(|r| r.contains('┌'))?;
+        let mut out = String::new();
+        for r in &rows[top + 1..] {
+            let inner = r.split('│').nth(1)?.trim();
+            if inner.is_empty() {
+                break;
+            }
+            // the names follow the warning with nothing between them: a
+            // name row is not part of the warning
+            if inner.starts_with("name") {
+                break;
+            }
+            out.push_str(&inner.replace(' ', ""));
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn the_total_is_never_cut_at_any_width_or_height_in_either_language() {
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            crate::i18n::with_lang(lang, || {
+                for n in [7, 347, 1347] {
+                    let d = big(n);
+                    let want = first_line(n).replace(' ', "");
+                    for w in 20..=120u16 {
+                        for h in [8u16, 9, 10, 12, 24] {
+                            let area = Rect::new(0, 0, w, h);
+                            if !can_answer_in(&d, area) {
+                                continue; // not offered: nothing to cut
+                            }
+                            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                            t.draw(|f| render(f, f.area(), &d)).unwrap();
+                            let got = warning_text(t.backend().buffer()).unwrap();
+                            assert_eq!(got, want, "{lang:?} n={n} {w}x{h}");
+                            assert!(
+                                got.starts_with(&n.to_string()),
+                                "{lang:?} n={n} {w}x{h}: {got}"
+                            );
+                        }
+                    }
+                    // the common sizes can always be answered
+                    assert!(can_answer_in(&d, Rect::new(0, 0, 60, 10)), "{lang:?} {n}");
+                    assert!(can_answer_in(&d, Rect::new(0, 0, 80, 24)), "{lang:?} {n}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn zero_width_and_invisible_characters_are_shown_as_question_marks() {
+        for c in [
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{061C}',
+            '\u{00AD}',
+            '\u{180E}',
+            '\u{3164}',
+            '\u{FFA0}',
+            '\u{E0041}',
+            '\u{2028}',
+            '\u{FFF9}',
+        ] {
+            assert_eq!(clean(&format!("a{c}b")), "a?b", "{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn combining_marks_and_decomposed_hangul_still_read_correctly() {
+        // "한글" written as conjoining jamo (NFD)
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        assert_eq!(clean(nfd), nfd);
+        assert_eq!(clean("e\u{0301}"), "e\u{0301}");
+        assert_eq!(clean("a\u{0308}\u{20DD}"), "a\u{0308}\u{20DD}");
+        assert_eq!(clean("plain 한글.txt"), "plain 한글.txt");
+        // a control stays a question mark
+        assert_eq!(clean("a\u{7}b"), "a?b");
     }
 }
 
