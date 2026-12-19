@@ -169,28 +169,49 @@ impl Raster {
         if x >= self.cols || y >= self.rows {
             return;
         }
-        let two = cell.cell_width() >= 2 && x + 1 < self.cols;
-        let want = if two { Part::Head } else { Part::Narrow };
+        // as many cells as the symbol is wide (two for most, more for odd
+        // sequences), as far as the row goes
+        let n = cell.cell_width().max(1).min(self.cols - x);
+        let want = if n > 1 { Part::Head } else { Part::Narrow };
         let i = usize::from(y) * usize::from(self.cols) + usize::from(x);
+        // ratatui also sends the blank behind an emoji with U+FE0F (some
+        // terminals fail to clear it); here it is part of the emoji
+        if self.parts[i] == Part::Tail && cell.symbol().trim().is_empty() {
+            return;
+        }
         if self.parts[i] == want && self.cells[i] == *cell {
             return;
         }
-        // a glyph this one lands on loses its other half: clear it
-        match self.parts[i] {
-            Part::Tail => self.blank(x - 1, y),
-            Part::Head if !two => self.blank(x + 1, y),
-            _ => {}
-        }
-        if two && self.parts[i + 1] == Part::Head && x + 2 < self.cols {
-            self.blank(x + 2, y);
+        // every glyph this one lands on is cleared whole
+        for cx in x..x + n {
+            self.clear_glyph(cx, y);
         }
         self.cells[i].clone_from(cell);
         self.parts[i] = want;
-        if two {
-            self.cells[i + 1] = Cell::default();
-            self.parts[i + 1] = Part::Tail;
+        for k in 1..usize::from(n) {
+            self.cells[i + k] = Cell::default();
+            self.parts[i + k] = Part::Tail;
         }
-        self.paint(x, y, if two { 2 } else { 1 });
+        self.paint(x, y, u32::from(n));
+    }
+
+    /// If the cell at (`x`, `y`) is part of a multi-cell glyph, blank all of it.
+    fn clear_glyph(&mut self, x: u16, y: u16) {
+        let row = usize::from(y) * usize::from(self.cols);
+        if self.parts[row + usize::from(x)] == Part::Narrow {
+            return;
+        }
+        let mut from = x;
+        while from > 0 && self.parts[row + usize::from(from)] == Part::Tail {
+            from -= 1;
+        }
+        let mut to = from + 1;
+        while to < self.cols && self.parts[row + usize::from(to)] == Part::Tail {
+            to += 1;
+        }
+        for cx in from..to {
+            self.blank(cx, y);
+        }
     }
 
     /// An empty default cell at (`x`, `y`).
@@ -955,13 +976,91 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_glyph_in_the_last_column_does_not_overflow() {
+    fn a_wide_glyph_in_the_last_column_stays_in_its_cell() {
         let (cw, ch) = (8, 16);
         let mut r = raster(cw, ch, 3, 1);
+        // a margin of 5 pixels right of the grid
+        r.resize(3 * cw + 5, ch);
         let mut cell = Cell::new("한");
         cell.set_style(Style::new().fg(FG).bg(BG));
         r.draw([(2u16, 0u16, &cell)].into_iter()).unwrap();
-        assert_eq!(r.pixels().len(), 3 * 8 * 16);
+        let (w, _) = r.px_size();
+        assert_eq!(r.pixels().len(), (3 * cw + 5) as usize * ch as usize);
+        assert!(
+            inked(&r, 2 * cw, 0, 3 * cw, ch, 0) > 0,
+            "drawn in the last cell"
+        );
+        assert_eq!(px(&r, 2 * cw, 0), BLUE);
+        assert_eq!(
+            inked(&r, 0, 0, 2 * cw, ch, 0),
+            0,
+            "cells before it untouched"
+        );
+        assert_eq!(inked(&r, 3 * cw, 0, w, ch, 0), 0, "the margin stays black");
+        assert_eq!(r.damage(), Damage::Full);
+        r.clear_damage();
+        r.draw([(2u16, 0u16, &cell)].into_iter()).unwrap();
+        assert_eq!(
+            r.damage(),
+            Damage::None,
+            "the same cell again changes nothing"
+        );
+    }
+
+    #[test]
+    fn an_emoji_with_vs16_is_not_erased_by_the_blank_after_it() {
+        // ratatui sends the blank cell behind such an emoji when something was
+        // there before; that blank must not wipe the emoji
+        for (cw, ch) in SIZES {
+            let mut t = term(cw, ch, 6, 1);
+            draw(&mut t, &vec![plain(0, 0, "xab.")]);
+            let frame: Frame = vec![plain(0, 0, "x"), plain(1, 0, "\u{2764}\u{FE0F}")];
+            draw(&mut t, &frame);
+            assert_eq!(
+                t.backend().pixels(),
+                fresh(cw, ch, 6, 1, &frame).as_slice(),
+                "{cw}x{ch}"
+            );
+            assert!(inked(t.backend(), cw, 0, 3 * cw, ch, 0) > 0);
+        }
+    }
+
+    #[test]
+    fn a_symbol_three_cells_wide_repaints_all_its_cells() {
+        for (cw, ch) in SIZES {
+            fn styled(s: &'static str) -> Cell {
+                let mut c = Cell::new(s);
+                c.set_style(Style::new().fg(FG).bg(BG));
+                c
+            }
+            let mut r = raster(cw, ch, 5, 1);
+            let old: Vec<Cell> = ["x", "y", "z", "w", "v"]
+                .iter()
+                .map(|s| styled(s))
+                .collect();
+            r.draw(old.iter().enumerate().map(|(i, c)| (i as u16, 0u16, c)))
+                .unwrap();
+            let wide = styled("abc");
+            r.draw([(0u16, 0u16, &wide)].into_iter()).unwrap();
+            // cells 3 and 4 keep what they had; 0..3 hold only the wide symbol
+            let mut fresh_r = raster(cw, ch, 5, 1);
+            fresh_r
+                .draw([(0u16, 0u16, &wide), (3, 0, &old[3]), (4, 0, &old[4])].into_iter())
+                .unwrap();
+            assert!(r.pixels() == fresh_r.pixels(), "{cw}x{ch}");
+            assert_eq!(r.text().trim_end(), "abcwv");
+            // and it can be overwritten by narrow text again
+            let blank = styled(" ");
+            r.draw([(0u16, 0u16, &blank)].into_iter()).unwrap();
+            let mut fresh_r = raster(cw, ch, 5, 1);
+            fresh_r
+                .draw([(0u16, 0u16, &blank), (3, 0, &old[3]), (4, 0, &old[4])].into_iter())
+                .unwrap();
+            assert!(
+                r.pixels() == fresh_r.pixels(),
+                "{cw}x{ch}: nothing of it is left"
+            );
+        }
     }
 
     #[test]
@@ -1045,8 +1144,22 @@ mod tests {
     }
 
     fn random_frame(rng: &mut Rng, cols: u16, rows: u16) -> Frame {
-        const SYMS: [&str; 14] = [
-            "a", "b", " ", "한", "글", "W", "─", "│", "█", "▀", "x\u{301}", "😀", "->", "\u{F115}",
+        const SYMS: [&str; 15] = [
+            "a",
+            "b",
+            " ",
+            "한",
+            "글",
+            "W",
+            "─",
+            "│",
+            "█",
+            "▀",
+            "x\u{301}",
+            "😀",
+            "->",
+            "\u{F115}",
+            "\u{2764}\u{FE0F}",
         ];
         const COLORS: [Color; 5] = [
             Color::Reset,

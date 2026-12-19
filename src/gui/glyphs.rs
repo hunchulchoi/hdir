@@ -29,11 +29,17 @@ pub trait GlyphSource {
     /// `ch` at `scale` (1.0 is the natural size for the cell) from the first
     /// font that has it; `None` when no font does.
     fn glyph(&self, ch: char, bold: bool, scale: f32) -> Option<Glyph>;
+    /// Whether some font has `ch`, without rasterizing it.
+    fn has(&self, ch: char) -> bool {
+        self.glyph(ch, false, 1.0).is_some()
+    }
 }
 
 const BOLD: u64 = 1;
 const ITALIC: u64 = 2;
 const MARK: u64 = 4;
+/// Drawn in the cell after the base (halfwidth voiced marks).
+const NEXT_CELL: u64 = 8;
 
 /// Slant of synthetic italics: pixels of shift per pixel of height (about 11
 /// degrees).
@@ -85,14 +91,23 @@ impl Glyphs {
                 let mut composed: Vec<char> = symbol.nfc().collect();
                 // unless no font has the composed character: then lay the parts
                 if composed.iter().any(|&c| {
-                    !symbol.contains(c)
-                        && boxdraw::mask(c, 1, 1).is_none()
-                        && self.src.glyph(c, false, 1.0).is_none()
+                    !symbol.contains(c) && boxdraw::mask(c, 1, 1).is_none() && !self.src.has(c)
                 }) {
                     composed = symbol.chars().collect();
                 }
+                // the cells taken by halfwidth voiced marks are not the base's
+                let voiced = composed
+                    .iter()
+                    .skip(1)
+                    .filter(|c| matches!(c, '\u{FF9E}' | '\u{FF9F}'))
+                    .count() as u32;
                 for (i, &ch) in composed.iter().enumerate() {
-                    self.part(ch, cells, flags, i > 0, f);
+                    let own = if i == 0 {
+                        cells.saturating_sub(voiced).max(1)
+                    } else {
+                        cells
+                    };
+                    self.part(ch, own, flags, i > 0, f);
                 }
             }
         }
@@ -100,8 +115,10 @@ impl Glyphs {
 
     fn part(&mut self, ch: char, cells: u32, flags: u64, later: bool, f: &mut dyn FnMut(&Mask)) {
         // a character without width (a combining mark) is laid over the one before
-        let mark = later || ch.width() == Some(0);
-        let flags = flags | (u64::from(mark) * MARK);
+        // except halfwidth katakana voiced marks: ratatui gives them a cell
+        let next_cell = later && matches!(ch, '\u{FF9E}' | '\u{FF9F}');
+        let mark = (later || ch.width() == Some(0)) && !next_cell;
+        let flags = flags | (u64::from(mark) * MARK) | (u64::from(next_cell) * NEXT_CELL);
         let key = u64::from(ch) | u64::from(cells) << 24 | flags << 40;
         if !self.map.contains_key(&key) {
             let m = self.build(ch, cells, flags);
@@ -138,6 +155,10 @@ impl Glyphs {
     /// The mask of one character, inside its box.
     fn build(&self, ch: char, cells: u32, flags: u64) -> Mask {
         let (bw, bh) = (cells * self.cell_w, self.cell_h);
+        if flags & NEXT_CELL != 0 {
+            let own = self.build(ch, 1, flags & !NEXT_CELL);
+            return own.moved(self.cell_w as i32, 0).cropped_to_box(bw, bh);
+        }
         let (bold, italic, mark) = (flags & BOLD != 0, flags & ITALIC != 0, flags & MARK != 0);
         if !mark && let Some(m) = boxdraw::mask(ch, bw, bh) {
             return m;
@@ -162,6 +183,10 @@ impl Glyphs {
                 placeholder(bw, bh)
             };
         };
+        if !mark && m.is_empty() && ch != '\u{2800}' {
+            // a glyph with nothing in it that is not blank: show that it is there
+            return placeholder(bw, bh);
+        }
         let slanted = |m: Mask| {
             if italic {
                 slant(&m, self.src.baseline())
@@ -427,6 +452,98 @@ mod tests {
                 "{w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn halfwidth_voiced_marks_get_a_cell_of_their_own() {
+        for (w, h) in SIZES {
+            let mut g = glyphs(w, h);
+            // a base in the first cell, then U+FF9E: two cells wide in all
+            let ms = masks(&mut g, "a\u{FF9E}", 2, false, false);
+            assert_eq!(ms.len(), 2, "{w}x{h}");
+            assert!(
+                ms[0].x + (ms[0].w as i32) <= w as i32,
+                "{w}x{h}: base in cell 0"
+            );
+            assert!(
+                ms[1].x >= w as i32,
+                "{w}x{h}: the mark in cell 1: {:?}",
+                ms[1]
+            );
+            assert!(inside(&ms[1], 2 * w, h));
+        }
+    }
+
+    #[test]
+    fn a_glyph_without_an_outline_that_is_not_blank_shows_the_box() {
+        let mut g = glyphs(10, 20);
+        let ms = masks(&mut g, "\u{E001}", 1, false, false);
+        assert_eq!(ms.len(), 1);
+        assert!(!ms[0].is_empty(), "a placeholder, not nothing");
+        // zero-width format characters stay invisible
+        assert!(
+            masks(&mut g, "\u{200B}", 1, false, false)
+                .iter()
+                .all(Mask::is_empty)
+        );
+        assert!(
+            masks(&mut g, " ", 1, false, false)
+                .iter()
+                .all(Mask::is_empty)
+        );
+    }
+
+    /// Counts how often the font is asked to rasterize.
+    struct Counting {
+        inner: FakeFont,
+        glyphs: std::cell::Cell<usize>,
+        has: std::cell::Cell<usize>,
+    }
+    impl GlyphSource for Counting {
+        fn baseline(&self) -> i32 {
+            self.inner.baseline()
+        }
+        fn glyph(&self, ch: char, bold: bool, scale: f32) -> Option<Glyph> {
+            self.glyphs.set(self.glyphs.get() + 1);
+            self.inner.glyph(ch, bold, scale)
+        }
+        fn has(&self, ch: char) -> bool {
+            self.has.set(self.has.get() + 1);
+            self.inner.glyph(ch, false, 1.0).is_some()
+        }
+    }
+
+    #[test]
+    fn decomposed_hangul_is_not_rasterized_again_on_every_paint() {
+        let src = std::rc::Rc::new(Counting {
+            inner: FakeFont::new(10, 20),
+            glyphs: Default::default(),
+            has: Default::default(),
+        });
+        struct Shared(std::rc::Rc<Counting>);
+        impl GlyphSource for Shared {
+            fn baseline(&self) -> i32 {
+                self.0.baseline()
+            }
+            fn glyph(&self, c: char, b: bool, s: f32) -> Option<Glyph> {
+                self.0.glyph(c, b, s)
+            }
+            fn has(&self, c: char) -> bool {
+                self.0.has(c)
+            }
+        }
+        let mut g = Glyphs::new(Box::new(Shared(src.clone())), 10, 20, 1 << 20);
+        masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
+        let rasterized = src.glyphs.get();
+        for _ in 0..5 {
+            masks(&mut g, "\u{1112}\u{1161}\u{11AB}", 2, false, false);
+        }
+        assert_eq!(
+            src.glyphs.get(),
+            rasterized,
+            "later paints only look the character up"
+        );
+        assert!(src.has.get() >= 6, "the cheap check ran each time");
     }
 
     #[test]

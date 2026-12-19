@@ -22,7 +22,7 @@ use super::font::{self, FONT_ENV, FontChoice};
 use super::fontset::FontSet;
 use super::grid::{self, CellSize};
 use super::input;
-use super::picture::{Action, Picture};
+use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects};
 use super::winit_keys;
 use crate::app::App;
@@ -39,6 +39,8 @@ type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
 pub struct LoadedFonts {
     regular: Vec<Vec<u8>>,
     bold: Vec<Vec<u8>>,
+    /// Read only when a character needs it (see [`FontSet::with_fallback`]).
+    lazy: Option<PathBuf>,
     /// The main font is a Nerd Font: `icons = auto` means on.
     pub nerd: bool,
 }
@@ -63,6 +65,7 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let FontChoice {
         regular,
         bold,
+        lazy,
         nerd,
     } = choice;
     let read = |paths: Vec<PathBuf>| -> Vec<Option<Vec<u8>>> {
@@ -83,6 +86,7 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     let loaded = LoadedFonts {
         regular: regular.into_iter().flatten().collect(),
         bold: read(bold).into_iter().flatten().collect(),
+        lazy,
         nerd: font::effective_nerd(nerd, main_loaded),
     };
     if loaded.regular.is_empty() {
@@ -103,10 +107,8 @@ pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
         terminal: None,
         surface_size: None,
         cell: CellSize { w: 0, h: 0 },
-        picture: Picture::default(),
-        retry_at: None,
+        redraws: Redraws::new(),
         mods: ModifiersState::empty(),
-        dirty: true,
         dumped: false,
         next_tick: Instant::now(),
         error: None,
@@ -125,11 +127,9 @@ struct Gui<'a> {
     /// The size the surface was last told, to resize it only when it changes.
     surface_size: Option<(u32, u32)>,
     cell: CellSize,
-    picture: Picture,
-    /// When to draw again after a frame that could not be shown.
-    retry_at: Option<Instant>,
+    /// Every decision about when and how to draw; this file carries them out.
+    redraws: Redraws,
     mods: ModifiersState,
-    dirty: bool,
     dumped: bool,
     next_tick: Instant,
     error: Option<anyhow::Error>,
@@ -150,11 +150,20 @@ impl Gui<'_> {
         );
         window.set_ime_allowed(true);
         let fonts = self.fonts.take().context("the fonts were already used")?;
-        let set = FontSet::new(
+        let mut set = FontSet::new(
             fonts.regular,
             fonts.bold,
             grid::font_px(window.scale_factor()),
         )?;
+        if let Some(path) = fonts.lazy {
+            set = set.with_fallback(Box::new(move || match std::fs::read(&path) {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    eprintln!("hdir-gui: {}: {e}", path.display());
+                    None
+                }
+            }));
+        }
         self.cell = set.cell_size();
         if self.cell.w == 0 {
             return Err(anyhow!("the font has no usable width"));
@@ -179,7 +188,9 @@ impl Gui<'_> {
 
     fn feed(&mut self, events: Vec<Event>) {
         for e in events {
-            self.dirty |= self.app.handle_event(e);
+            if self.app.handle_event(e) {
+                self.redraws.changed();
+            }
         }
     }
 
@@ -197,26 +208,23 @@ impl Gui<'_> {
             return;
         };
         let size = window.inner_size();
-        if !grid::can_draw(size.width, size.height, self.cell) {
-            return; // minimized: nothing to draw into, draw when it is back
-        }
+        let can_draw = grid::can_draw(size.width, size.height, self.cell);
+        let Plan::Draw { full } = self.redraws.begin(Instant::now(), can_draw) else {
+            return;
+        };
         let raster = terminal.backend_mut();
         if raster.px_size() != (size.width, size.height) {
             // the window changed since the last Resized event we handled
             raster.resize(size.width, size.height);
             let Ok(()) = terminal.clear();
-        } else if !self.dirty {
-            // nobody changed anything: the system wants the picture back
-            // (the window was uncovered), so send all of it
+        } else if full {
             raster.invalidate();
         }
         let app = &mut *self.app;
         let Ok(_) = terminal.draw(|f| app.draw(f));
         match present(surface, terminal.backend_mut(), &mut self.surface_size) {
             Ok(()) => {
-                self.picture.shown();
-                self.dirty = false;
-                self.retry_at = None;
+                self.redraws.shown();
                 self.dump_first_frame();
             }
             Err(e) => {
@@ -224,12 +232,11 @@ impl Gui<'_> {
                 // the screen may hold anything now: size and contents are suspect
                 self.surface_size = None;
                 terminal.backend_mut().invalidate();
-                match self.picture.failed() {
-                    Action::GiveUp => self.fail(
+                if self.redraws.failed(Instant::now()) == Action::GiveUp {
+                    self.fail(
                         event_loop,
                         e.context("the window cannot be drawn (it kept failing)"),
-                    ),
-                    _ => self.retry_at = Some(Instant::now() + self.picture.retry_delay()),
+                    );
                 }
             }
         }
@@ -262,7 +269,11 @@ fn sb_err(e: softbuffer::SoftBufferError) -> anyhow::Error {
     anyhow!("{e}")
 }
 
-/// Copy what changed to the surface and show it. The surface's buffer holds
+/// Copy what changed to the surface and show it. Only what softbuffer reports
+/// is detected: on Windows its `present` ignores a failed `BitBlt` and
+/// panics when it cannot allocate the buffer (the panic is turned into an
+/// error in `hdir-gui`'s `main`), so a picture that never reaches the screen
+/// there goes unnoticed. The surface's buffer holds
 /// the last picture shown only when it says its age is 1 (Win32 and X11 after
 /// a first present); on Wayland (two buffers) and macOS (a new buffer each
 /// time) it does not, and then the whole picture is copied.
@@ -335,19 +346,24 @@ impl ApplicationHandler for Gui<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => {
-                if self.picture.accepts_input() {
-                    // asks like F10; `about_to_wait` closes once it is answered
+            WindowEvent::CloseRequested => match self.redraws.close() {
+                // asks like F10; `about_to_wait` closes once it is answered
+                Close::Ask { restore } => {
                     self.app.request_quit();
-                    self.dirty = true;
-                } else {
-                    // no working picture: nobody can see a question
-                    event_loop.exit();
+                    if restore && let Some(w) = &self.window {
+                        // a minimized window cannot show the question
+                        w.set_minimized(false);
+                        w.focus_window();
+                    }
                 }
-            }
+                // no working picture: nobody can see a question
+                Close::Exit => event_loop.exit(),
+            },
+            WindowEvent::Occluded(false) => self.redraws.uncovered(),
             WindowEvent::Resized(size) => {
-                self.dirty = true;
-                if !grid::can_draw(size.width, size.height, self.cell) {
+                let can_draw = grid::can_draw(size.width, size.height, self.cell);
+                self.redraws.resized(can_draw);
+                if !can_draw {
                     return; // minimized: there is no grid to draw
                 }
                 if let Some(t) = self.terminal.as_mut() {
@@ -367,7 +383,7 @@ impl ApplicationHandler for Gui<'_> {
             } => {
                 let mods = winit_keys::gui_mods(self.mods);
                 if !winit_keys::is_real_key(is_synthetic)
-                    || !self.picture.accepts_input()
+                    || !self.redraws.accepts_input()
                     || winit_keys::is_alt_code_digit(&event.logical_key, event.location, mods)
                 {
                     return;
@@ -376,7 +392,7 @@ impl ApplicationHandler for Gui<'_> {
                 let state = winit_keys::key_state(event.state, event.repeat);
                 self.feed(input::key_events(&key, mods, state));
             }
-            WindowEvent::Ime(Ime::Commit(text)) if self.picture.accepts_input() => {
+            WindowEvent::Ime(Ime::Commit(text)) if self.redraws.accepts_input() => {
                 self.feed(input::ime_commit_events(&text));
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
@@ -390,7 +406,9 @@ impl ApplicationHandler for Gui<'_> {
         }
         let now = Instant::now();
         if now >= self.next_tick {
-            self.dirty |= self.app.tick();
+            if self.app.tick() {
+                self.redraws.changed();
+            }
             self.next_tick = now + TICK;
         }
         // edit / shell / master / run need a terminal to suspend into
@@ -398,22 +416,18 @@ impl ApplicationHandler for Gui<'_> {
             "GUI에서는 아직 지원하지 않음 (HDIR-159)",
             "Not supported in the GUI yet (HDIR-159)"
         )) {
-            self.dirty = true;
+            self.redraws.changed();
         }
         if !self.app.running {
             event_loop.exit();
             return;
         }
-        let retry_due = self.retry_at.is_none_or(|t| now >= t);
-        if self.dirty
-            && retry_due
+        if self.redraws.should_request(now)
             && let Some(w) = &self.window
         {
             w.request_redraw();
         }
-        let wake = self
-            .retry_at
-            .map_or(self.next_tick, |t| t.min(self.next_tick));
+        let wake = self.redraws.wake(now, self.next_tick);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }

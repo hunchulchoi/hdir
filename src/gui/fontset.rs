@@ -2,17 +2,37 @@
 //! is looked up by character and rasterized at its natural size from the font's
 //! own units, with the baseline of the main font.
 
+use std::cell::OnceCell;
+
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
 use anyhow::anyhow;
+use unicode_width::UnicodeWidthChar;
 
 use super::glyphs::{Glyph, GlyphSource};
 use super::grid::{CellSize, cell_width_px};
 use super::mask::Mask;
 
+/// A glyph bitmap is at most this many font heights on a side.
+const MAX_SIDE: u32 = 8;
+
+/// A font file read on first use (once; a failure is remembered too).
+struct Lazy {
+    load: Box<dyn Fn() -> Option<Vec<u8>>>,
+    font: OnceCell<Option<FontVec>>,
+}
+
+/// Whether `ch` puts anything on screen: controls, spaces and zero-width
+/// characters never need a fallback font.
+fn draws(ch: char) -> bool {
+    !ch.is_whitespace() && !ch.is_control() && ch.width().is_some_and(|w| w > 0)
+}
+
 pub struct FontSet {
     /// Fallback order; the first one sets the baseline.
     regular: Vec<FontVec>,
     bold: Vec<FontVec>,
+    /// The last resort, read when first needed.
+    lazy: Option<Lazy>,
     /// Font height in pixels: the height of a cell.
     px: u32,
     baseline: i32,
@@ -36,6 +56,7 @@ impl FontSet {
         Ok(Self {
             regular,
             bold,
+            lazy: None,
             px,
             baseline,
         })
@@ -57,6 +78,32 @@ impl FontSet {
         CellSize { w, h: self.px }
     }
 
+    /// Name a font to read when a character is missing from all the others
+    /// (Malgun Gothic is 13 MB and most text never needs it). `load` runs at
+    /// most once, on the window thread, in the middle of a paint: a one-time
+    /// stall of a few milliseconds is better than 13 MB resident all the time.
+    /// A failed load is remembered. It is not dropped again afterwards: that
+    /// would mean re-reading it whenever text needs it.
+    pub fn with_fallback(mut self, load: Box<dyn Fn() -> Option<Vec<u8>>>) -> Self {
+        self.lazy = Some(Lazy {
+            load,
+            font: OnceCell::new(),
+        });
+        self
+    }
+
+    /// `ch` from the lazy fallback, reading it if this is the first time a
+    /// visible character needs it.
+    fn lookup_fallback(&self, ch: char) -> Option<(&FontVec, GlyphId)> {
+        let lazy = self.lazy.as_ref().filter(|_| draws(ch))?;
+        let font = lazy
+            .font
+            .get_or_init(|| (lazy.load)().and_then(|d| FontVec::try_from_vec_and_index(d, 0).ok()))
+            .as_ref()?;
+        let id = font.glyph_id(ch);
+        (id.0 != 0).then_some((font, id))
+    }
+
     fn rasterize(&self, font: &FontVec, id: GlyphId, scale: f32, native_bold: bool) -> Glyph {
         let size = PxScale::from(self.px as f32 * scale);
         let advance = font.as_scaled(size).h_advance(id);
@@ -70,6 +117,11 @@ impl FontSet {
                     (b.max.x.ceil() as i32 - x0).max(0) as u32,
                     (b.max.y.ceil() as i32 - y0).max(0) as u32,
                 );
+                // an odd font (or a huge scale) must not cost megabytes
+                let cap = MAX_SIDE * self.px;
+                if w > cap || h > cap {
+                    return Mask::empty();
+                }
                 let mut mask = Mask::new(x0, y0, w, h);
                 outline.draw(|x, y, c| {
                     if x < w && y < h {
@@ -91,6 +143,10 @@ impl GlyphSource for FontSet {
         self.baseline
     }
 
+    fn has(&self, ch: char) -> bool {
+        self.regular.iter().any(|f| f.glyph_id(ch).0 != 0) || self.lookup_fallback(ch).is_some()
+    }
+
     fn glyph(&self, ch: char, bold: bool, scale: f32) -> Option<Glyph> {
         let has = |font: &FontVec| {
             let id = font.glyph_id(ch);
@@ -99,7 +155,11 @@ impl GlyphSource for FontSet {
         if bold && let Some((font, id)) = self.bold.iter().find_map(|f| Some((f, has(f)?))) {
             return Some(self.rasterize(font, id, scale, true));
         }
-        let (font, id) = self.regular.iter().find_map(|f| Some((f, has(f)?)))?;
+        let (font, id) = self
+            .regular
+            .iter()
+            .find_map(|f| Some((f, has(f)?)))
+            .or_else(|| self.lookup_fallback(ch))?;
         Some(self.rasterize(font, id, scale, false))
     }
 }
@@ -116,6 +176,12 @@ mod tests {
     /// is a 1100x700 rectangle that claims the same advance of 600 (the way
     /// D2Coding Nerd Font Mono lies about Hangul).
     fn tiny_font() -> Vec<u8> {
+        tiny_font_for('m')
+    }
+
+    /// The same font whose square glyph is for `first` instead of `m`.
+    fn tiny_font_for(first: char) -> Vec<u8> {
+        let first = first as i32;
         fn be16(v: &mut Vec<u8>, x: i32) {
             v.extend_from_slice(&(x as i16).to_be_bytes());
         }
@@ -179,14 +245,14 @@ mod tests {
         for v in [4, 16 + 8 * 3, 0, 3 * 2, 4, 1, 2] {
             be16(&mut sub, v);
         }
-        for end in [0x6D, 0xAC00, 0xFFFF] {
+        for end in [first, 0xAC00, 0xFFFF] {
             be16(&mut sub, end);
         }
         be16(&mut sub, 0);
-        for start in [0x6D, 0xAC00, 0xFFFF] {
+        for start in [first, 0xAC00, 0xFFFF] {
             be16(&mut sub, start);
         }
-        for delta in [1 - 0x6D, 2 - 0xAC00, 1] {
+        for delta in [1 - first, 2 - 0xAC00, 1] {
             be16(&mut sub, delta);
         }
         for _ in 0..3 {
@@ -273,6 +339,78 @@ mod tests {
         );
     }
 
+    /// A fallback font that has `x` (and Hangul) and counts how often it is read.
+    fn with_counting_fallback(ok: bool) -> (FontSet, std::rc::Rc<std::cell::Cell<usize>>) {
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = loads.clone();
+        let set = set(20).with_fallback(Box::new(move || {
+            counter.set(counter.get() + 1);
+            ok.then(|| tiny_font_for('x'))
+        }));
+        (set, loads)
+    }
+
+    #[test]
+    fn the_fallback_is_not_read_while_the_first_fonts_have_everything() {
+        let (s, loads) = with_counting_fallback(true);
+        for ch in ['m', '가'] {
+            assert!(s.has(ch));
+            assert!(s.glyph(ch, false, 1.0).is_some());
+            assert!(s.glyph(ch, true, 1.0).is_some());
+        }
+        assert_eq!(loads.get(), 0);
+    }
+
+    #[test]
+    fn characters_that_draw_nothing_do_not_load_the_fallback() {
+        let (s, loads) = with_counting_fallback(true);
+        for ch in [
+            ' ', '\n', '\t', '\u{200B}', '\u{301}', '\u{FE0F}', '\u{A0}', '\u{7}',
+        ] {
+            assert!(!s.has(ch), "{ch:?}");
+            assert!(s.glyph(ch, false, 1.0).is_none(), "{ch:?}");
+        }
+        assert_eq!(loads.get(), 0);
+    }
+
+    #[test]
+    fn a_character_only_the_fallback_has_loads_it_once() {
+        let (s, loads) = with_counting_fallback(true);
+        assert!(s.has('x'));
+        assert_eq!(loads.get(), 1);
+        for _ in 0..5 {
+            assert!(s.glyph('x', false, 1.0).is_some());
+            assert!(s.glyph('x', true, 1.0).is_some());
+            assert!(s.has('x'));
+        }
+        // a character nobody has asks again of the loaded font, not of the file
+        assert!(!s.has('q'));
+        assert_eq!(loads.get(), 1);
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_be_read_is_tried_once() {
+        let (s, loads) = with_counting_fallback(false);
+        for _ in 0..4 {
+            assert!(!s.has('x'));
+            assert!(s.glyph('x', false, 1.0).is_none());
+            assert!(s.glyph('q', true, 1.0).is_none());
+        }
+        assert_eq!(loads.get(), 1, "the failure is remembered");
+        // the fonts before it still work
+        assert!(s.glyph('m', false, 1.0).is_some());
+    }
+
+    #[test]
+    fn an_absurdly_large_glyph_is_not_rasterized() {
+        let s = set(20);
+        // 1100 units at a hundred times the size is far beyond any cell
+        let g = s.glyph('가', false, 100.0).expect("the font has it");
+        assert!(g.bitmap.is_empty(), "{}x{}", g.bitmap.w, g.bitmap.h);
+        assert!(!s.glyph('가', false, 2.0).unwrap().bitmap.is_empty());
+        assert!(s.has('가') && s.has('m') && !s.has('x'));
+    }
+
     #[test]
     fn bad_font_data_is_an_error_not_a_panic() {
         assert!(FontSet::new(vec![b"not a font".to_vec()], vec![], 20).is_err());
@@ -322,11 +460,13 @@ mod tests {
     fn installed_fonts_give_sane_cells() {
         let env = |k: &str| std::env::var(k).ok();
         let (local, system) = super::super::font::font_dirs(&env);
+        let mut checked = 0;
         for dir in [local, system].into_iter().flatten() {
             for name in ["D2KodingLigatureNerdFontMono-Regular.ttf", "consola.ttf"] {
                 let Ok(data) = std::fs::read(dir.join(name)) else {
                     continue;
                 };
+                checked += 1;
                 let s = FontSet::new(vec![data], vec![], 24).unwrap();
                 let cell = s.cell_size();
                 assert!(
@@ -337,6 +477,12 @@ mod tests {
                     assert!(g.bitmap.w <= 2 * cell.w + 2, "{name}: {}", g.bitmap.w);
                 }
             }
+        }
+        if checked == 0 {
+            // a test cannot be "skipped" in the report; say so where it shows (--nocapture)
+            eprintln!(
+                "SKIPPED installed_fonts_give_sane_cells: no D2Coding Nerd Font or Consolas here"
+            );
         }
     }
 }

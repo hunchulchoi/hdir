@@ -9,6 +9,9 @@ pub struct FontChoice {
     pub regular: Vec<PathBuf>,
     /// Bold faces, may be empty (bold is then faked).
     pub bold: Vec<PathBuf>,
+    /// The last fallback (Malgun Gothic) for a family that has Hangul itself.
+    /// 13 MB: read only when a character is missing from every font before it.
+    pub lazy: Option<PathBuf>,
     /// The main font is a Nerd Font, so `icons = auto` means on.
     pub nerd: bool,
 }
@@ -18,7 +21,8 @@ struct Family {
     regular: &'static [&'static str],
     bold: &'static [&'static str],
     nerd: bool,
-    /// Has Hangul glyphs itself; otherwise Malgun Gothic is added.
+    /// Has Hangul glyphs itself: Malgun Gothic is then only a lazy fallback;
+    /// otherwise it is loaded up front.
     hangul: bool,
 }
 
@@ -61,22 +65,29 @@ pub fn choose_fonts(
         .iter()
         .map(|d| d.join(HANGUL_FALLBACK))
         .find(|p| exists(p));
+    // Malgun Gothic comes last for everything (even D2Coding lacks some
+    // Hangul). Where the main font has none it is part of the list; otherwise
+    // it is only named, and read when a character needs it.
     let with_fallback = |main: PathBuf, hangul: bool| {
         let mut regular = vec![main];
-        if !hangul {
+        if hangul {
+            (regular, malgun.clone())
+        } else {
             regular.extend(malgun.clone());
+            (regular, None)
         }
-        regular
     };
 
     if let Some(file) = custom.filter(|f| exists(f)) {
         let nerd = file
             .file_name()
             .is_some_and(|n| n.to_string_lossy().to_lowercase().contains("nerd"));
+        // an unknown font may lack Hangul, Nerd or not
+        let (regular, lazy) = with_fallback(file.to_path_buf(), false);
         return Some(FontChoice {
-            // an unknown font may lack Hangul, Nerd or not
-            regular: with_fallback(file.to_path_buf(), false),
+            regular,
             bold: Vec::new(),
+            lazy,
             nerd,
         });
     }
@@ -91,9 +102,11 @@ pub fn choose_fonts(
                 .map(|n| dir.join(n))
                 .filter(|p| exists(p))
                 .collect();
+            let (regular, lazy) = with_fallback(regular, fam.hangul);
             return Some(FontChoice {
-                regular: with_fallback(regular, fam.hangul),
+                regular,
                 bold,
+                lazy,
                 nerd: fam.nerd,
             });
         }
@@ -207,8 +220,38 @@ mod tests {
             c.regular[0],
             p("L/Fonts/D2Coding-Ver1.3.2-20180524-all.ttc")
         );
-        // D2Coding has Hangul: no extra fallback needed
+        // D2Coding has Hangul, but Malgun Gothic still comes last for what it lacks
+        assert_eq!(c.regular.len(), 1, "no Malgun installed: nothing to add");
+        assert_eq!(c.lazy, None);
+        let c = choose(
+            &[
+                "L/Fonts/D2Coding-Ver1.3.2-20180524-all.ttc",
+                "C:/Windows/Fonts/malgun.ttf",
+            ],
+            None,
+        )
+        .unwrap();
+        // D2Coding has Hangul: Malgun is only a fallback read on demand
+        assert_eq!(
+            c.regular,
+            vec![p("L/Fonts/D2Coding-Ver1.3.2-20180524-all.ttc")]
+        );
+        assert_eq!(c.lazy, Some(p("C:/Windows/Fonts/malgun.ttf")));
+    }
+
+    #[test]
+    fn the_nerd_font_family_gets_malgun_last_too() {
+        let c = choose(
+            &[
+                "L/Fonts/D2KodingLigatureNerdFontMono-Regular.ttf",
+                "C:/Windows/Fonts/malgun.ttf",
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(c.nerd);
         assert_eq!(c.regular.len(), 1);
+        assert_eq!(c.lazy, Some(p("C:/Windows/Fonts/malgun.ttf")));
     }
 
     #[test]
@@ -223,6 +266,7 @@ mod tests {
         )
         .unwrap();
         assert!(!c.nerd);
+        // Consolas has no Hangul at all: Malgun is needed, so it is read up front
         assert_eq!(
             c.regular,
             vec![
@@ -230,6 +274,7 @@ mod tests {
                 p("C:/Windows/Fonts/malgun.ttf")
             ]
         );
+        assert_eq!(c.lazy, None);
         assert_eq!(c.bold, vec![p("C:/Windows/Fonts/consolab.ttf")]);
     }
 

@@ -25,5 +25,7 @@ fn run(app: &mut hdir::app::App) -> anyhow::Result<()> {
     app.set_auto_icons(Some(fonts.nerd));
     // the window draws 24-bit color
     app.configure(config::default_config_dir(), Some("truecolor"));
-    window::run(app, fonts)
+    // a panic in the window code is an error like any other, so `startup::finish`
+    // (favourites, uploads, the cwd file) still runs
+    hdir::gui::guard::guarded(|| window::run(app, fonts))
 }

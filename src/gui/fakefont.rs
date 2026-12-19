@@ -41,6 +41,7 @@ impl FakeFont {
             '\u{AC00}'..='\u{D7A3}' => (1, 3, 2 * cw - 1, h - 3, adv),
             'W' => (-cw, -5, 3 * cw, h + 5, adv),
             '\u{F115}' => (2, base - h / 2, cw + 1, base, adv),
+            '\u{E001}' => (0, 0, 0, 0, adv),
             '\u{3131}' => (1, base - h / 2, cw - 1, base, adv),
             '\u{301}' => (-cw + 2, 1, -2, 4, 0.0),
             c if c.is_ascii_graphic() => (1, base - h * 2 / 3, cw - 1, base, adv),
