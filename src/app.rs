@@ -1220,6 +1220,12 @@ pub struct App {
     /// The quit question opened by a plain letter over a job question:
     /// until then every key but Esc/n is taken for typing and restarts it.
     quit_guard: Option<Instant>,
+    /// Esc just closed the quit question: a held Esc must not go on to stop
+    /// the job (slides while Esc keeps coming, any other key ends it).
+    esc_guard: Option<Instant>,
+    /// Failures that came in after the quit (a delete in the exit wait),
+    /// printed once by `quit_jobs`.
+    quit_problems: Vec<String>,
     /// Paths of jobs being resolved on worker threads.
     resolving: Vec<(JobId, Receiver<tasks::Real>)>,
     /// A question that opened by itself ignores keys for this long.
@@ -1534,6 +1540,8 @@ impl App {
             ask_job: None,
             quitting: false,
             quit_guard: None,
+            esc_guard: None,
+            quit_problems: Vec::new(),
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
             ask_ignore_until: None,
@@ -4082,7 +4090,21 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.sync_filter();
+        let was_asking = self.quit_asking();
         self.handle_key_inner(key);
+        // a plain letter (`q`) opened the quit question while jobs run or
+        // wait: what is typed next must not answer it
+        if !was_asking
+            && self.quit_asking()
+            && matches!(key.code, KeyCode::Char(_))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && (self.queue.running().is_some() || self.queue.waiting() > 0)
+            && !self.ask_guard.is_zero()
+        {
+            self.quit_guard = Some((self.mono)() + self.ask_guard);
+        }
         self.sync_filter();
         self.track_history();
         // Any overlay opened by this key supersedes a pending text probe.
@@ -4102,6 +4124,17 @@ impl App {
     fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        if let Some(until) = self.esc_guard.take() {
+            let now = (self.mono)();
+            let esc = key.code == KeyCode::Esc
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if esc && self.dialog.is_none() && now < until {
+                self.esc_guard = Some(now + self.ask_guard);
+                return;
+            }
         }
         if self.dialog.is_none() {
             self.ask_fresh = None;
@@ -4208,7 +4241,17 @@ impl App {
         let end = Instant::now() + timeout;
         let clean = self.quit_job(timeout, err);
         let left = end.saturating_duration_since(Instant::now());
-        if self.finish_jobs(left) {
+        let over = self.finish_jobs(left);
+        let problems = std::mem::take(&mut self.quit_problems);
+        let clean = clean && problems.is_empty();
+        for p in &problems {
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::compare_view::sanitize(&p.replace('\n', " "))
+            );
+        }
+        if over {
             return clean;
         }
         // the file job's own timeout message is already out; a delete that
@@ -5996,11 +6039,13 @@ impl App {
                         .unwrap_or_default();
                     if let Some(k) = &d.kept {
                         self.failed_copies.push(crate::tr!(
-                            "업로드 실패: {name}: {e}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
-                            "Upload failed: {name}: {e}\n  Edited copy: {}\n  Remote target: {}:{}",
-                            k.display(),
-                            session.target.host,
-                            remote.display()
+                            "업로드 실패: {}: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
+                            "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
+                            crate::search_view::clean(&name),
+                            crate::search_view::clean(e),
+                            crate::search_view::clean(&k.display().to_string()),
+                            crate::search_view::clean(&session.target.host),
+                            crate::search_view::clean(&remote.display().to_string())
                         ));
                     }
                     crate::tr!(
@@ -6048,10 +6093,10 @@ impl App {
             notes.push(crate::tr!(
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}",
-                u.name,
-                u.local.display(),
-                u.session.target.host,
-                u.remote.display()
+                crate::search_view::clean(&u.name),
+                crate::search_view::clean(&u.local.display().to_string()),
+                crate::search_view::clean(&u.session.target.host),
+                crate::search_view::clean(&u.remote.display().to_string())
             ));
         }
         UploadReport {
@@ -7458,6 +7503,10 @@ impl App {
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
                 }
+                if !self.running && !failed.is_empty() {
+                    // nobody will see the status line: `quit_jobs` prints it
+                    self.quit_problems.push(status.clone());
+                }
                 let state = if failed.is_empty() {
                     tasks::State::Done
                 } else {
@@ -7767,8 +7816,9 @@ impl App {
         if stranded.is_empty() {
             return;
         }
-        if !self.calm() {
-            // something else has the keyboard (or a window is open): the
+        if !self.calm() || !self.running {
+            // something else has the keyboard (or a window is open), or the
+            // app is stopping (`leftover_notices` is printed at exit): the
             // names go to the status line now and the notice waits its turn
             let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
             let more = self.status.take().unwrap_or_default();
@@ -8418,21 +8468,14 @@ impl App {
                     // it does on whatever is underneath
                     self.question_back_to_waiting();
                     self.handle_key_inner(key);
-                    // a plain letter (`q`) may have opened the quit question:
-                    // what is typed next must not answer it
-                    if self.quit_asking()
-                        && matches!(key.code, KeyCode::Char(_))
-                        && !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !self.ask_guard.is_zero()
-                    {
-                        self.quit_guard = Some((self.mono)() + self.ask_guard);
-                    }
                     return;
                 }
                 QuestionKey::Dialog => {}
             }
+        }
+        // a held key repeats: it never answers the quit question
+        if self.quit_asking() && key.kind != KeyEventKind::Press {
+            return;
         }
         if self.quit_guarded(&key) {
             return;
@@ -8626,6 +8669,13 @@ impl App {
         let Some((_, action)) = self.dialog.take() else {
             return;
         };
+        if matches!(action, PendingAction::Quit { .. })
+            && result != DialogResult::Confirmed
+            && !self.ask_guard.is_zero()
+        {
+            // Esc / n closed it: a held Esc must not reach the job next
+            self.esc_guard = Some((self.mono)() + self.ask_guard);
+        }
         match (action, result) {
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))
@@ -10929,6 +10979,42 @@ mod tests {
             let mut out = Vec::new();
             assert!(app.quit_job(Duration::from_secs(5), &mut out));
             assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+        }
+
+        #[test]
+        fn a_name_with_a_newline_or_escape_cannot_fake_a_line_at_exit() {
+            let (_t, mut app) = fixture();
+            let _tx = running_upload(&mut app);
+            app.uploads[0].name = "a\n  원격 대상: evil\u{1b}[2J".into();
+            let mut out = Vec::new();
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            let starts = |what: &str| {
+                said.lines()
+                    .filter(|l| l.trim_start().starts_with(what))
+                    .count()
+            };
+            assert_eq!(starts("원격 대상:"), 1, "{said:?}");
+            assert_eq!(starts("편집한 복사본:"), 1, "{said:?}");
+        }
+
+        #[test]
+        fn every_line_of_a_note_is_made_safe_the_first_too() {
+            let (_t, mut app) = fixture();
+            app.failed_copies
+                .push("업로드 실패: \u{1b}[31mred\u{7}\n  원격 대상: \u{1b}]0;x".into());
+            let mut out = Vec::new();
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            assert!(said.starts_with("hdir: 업로드 실패: ?[31mred?"), "{said:?}");
         }
 
         #[test]
@@ -27564,6 +27650,256 @@ mod tests {
             assert!(!tmp.path().join("dst/b.txt").exists());
             let mut out = Vec::new();
             assert!(app.quit_jobs(Duration::from_secs(5), &mut out));
+        }
+
+        /// A running job (held at its question) with the real guard on the
+        /// injected clock.
+        fn running_with_guard() -> (TempDir, App) {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            (tmp, app)
+        }
+
+        #[test]
+        fn a_failed_file_job_fails_the_exit_and_says_so_once() {
+            let (_tmp, mut app) = fixture_job();
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![t.path().join("no such 한글 'file'")],
+                dest_dir: t.path().to_path_buf(),
+            });
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.job = Some(RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            });
+            app.quit(true);
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.matches("파일 작업 오류").count(), 1, "{said}");
+        }
+
+        #[test]
+        fn a_delete_that_fails_during_the_exit_wait_is_reported_and_fails_the_exit() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            tx.send(BgResult::Trash(crate::trash::TrackedDelete {
+                results: vec![(
+                    PathBuf::from("x"),
+                    Err("denied \u{1b}[2J 'x'\nfake line".into()),
+                )],
+                undo: vec![],
+                lost: 0,
+            }))
+            .unwrap();
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.contains("denied"), "{said}");
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            assert_eq!(said.lines().count(), 1, "one line, no forged one: {said:?}");
+            // said once: a second call has nothing to add
+            let mut again = Vec::new();
+            assert!(app.quit_jobs(Duration::from_millis(10), &mut again));
+            assert!(again.is_empty());
+        }
+
+        #[test]
+        fn the_delete_shares_the_one_exit_deadline_with_the_file_job() {
+            let (_tmp, mut app) = fixture_job();
+            let t = tempfile::tempdir().unwrap();
+            let (src, dst) = (t.path().join("s"), t.path().join("d"));
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("big.bin"), vec![7u8; 3 << 20]).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+            let rx = std::sync::Mutex::new(rx);
+            let hook: crate::job::ChunkHook = Arc::new(move |_| {
+                let _ = reached_tx.send(());
+                let _ = rx.lock().unwrap().recv();
+            });
+            let handle = JobHandle::spawn_with(
+                JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![src.join("big.bin")],
+                    dest_dir: dst,
+                },
+                Some(hook),
+            );
+            app.job = Some(RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            });
+            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            // a delete that never ends
+            let (_keep, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            // the file job lets go after 300 ms of the 500 ms there are
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(tx);
+            });
+            let start = Instant::now();
+            assert!(!app.quit_jobs(Duration::from_millis(500), &mut Vec::new()));
+            assert!(
+                start.elapsed() < Duration::from_millis(750),
+                "one deadline, not one per wait: {:?}",
+                start.elapsed()
+            );
+        }
+
+        #[test]
+        fn esc_esc_at_the_quit_question_does_not_cancel_the_running_job() {
+            let (_tmp, mut app) = running_with_guard();
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::Esc); // cancels the quit question
+            assert!(app.dialog.is_none());
+            // a held Esc keeps coming: each one slides the guard
+            for _ in 0..6 {
+                advance(300);
+                press(&mut app, KeyCode::Esc);
+                assert!(!app.job.as_ref().unwrap().cancelling, "job stays");
+            }
+            // another key ends the guard: the next Esc is a real Esc
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.job.as_ref().unwrap().cancelling);
+        }
+
+        #[test]
+        fn an_esc_after_a_pause_cancels_the_job_again_and_n_has_the_same_guard() {
+            for k in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::F(10));
+                press(&mut app, k);
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Esc);
+                assert!(app.job.as_ref().unwrap().cancelling, "{k:?}");
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::F(10));
+                press(&mut app, k);
+                advance(50);
+                press(&mut app, KeyCode::Esc);
+                assert!(!app.job.as_ref().unwrap().cancelling, "{k:?}");
+            }
+        }
+
+        #[test]
+        fn typing_q_y_fast_with_jobs_running_does_not_quit_and_f10_f10_still_does() {
+            for second in ['y', 'q'] {
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::Char('q'));
+                advance(100);
+                press(&mut app, KeyCode::Char(second));
+                assert!(app.running, "{second}: typed too fast to be an answer");
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Char(second));
+                assert!(!app.running, "{second}: after a pause it answers");
+                app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+            }
+            let (_tmp, mut app) = running_with_guard();
+            press(&mut app, KeyCode::F(10));
+            advance(10);
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running);
+            app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+            // nothing to lose: `q` `y` is as fast as ever
+            let (_tmp, mut app) = fixture_job();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::Char('y'));
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_held_y_or_enter_never_answers_the_quit_question() {
+            for code in [KeyCode::Char('y'), KeyCode::Enter] {
+                let (_tmp, mut app) = fixture_job();
+                press(&mut app, KeyCode::F(10));
+                app.handle_key(KeyEvent::new_with_kind(
+                    code,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ));
+                assert!(app.running && quit_text(&app).is_some(), "{code:?}");
+                press(&mut app, code);
+                assert!(!app.running, "{code:?}: a real press does");
+            }
+        }
+
+        #[test]
+        fn a_rename_notice_after_the_quit_is_kept_for_the_exit_not_opened() {
+            let (_tmp, mut app) = fixture_job();
+            app.quit(true);
+            app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
+            assert!(app.dialog.is_none());
+            assert_eq!(app.leftover_notices().len(), 1);
+            // one that was already waiting does not open either
+            let (_tmp, mut app) = fixture_job();
+            app.stranded_waiting
+                .push(("boom".into(), vec![("a.tmp".into(), "a.txt".into())]));
+            app.quit(true);
+            app.tick();
+            assert!(app.dialog.is_none());
+            assert_eq!(app.leftover_notices().len(), 1);
         }
 
         #[test]
