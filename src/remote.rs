@@ -913,55 +913,74 @@ impl RemoteEntry {
     }
 }
 
-/// Build `chmod [-R] <04o> -- <paths...>` for a remote Unix host.
+/// Build remote `chmod` skipping symlinks per item and continuing on per-item errors.
 pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
-    let mut cmd = if recursive {
-        format!("chmod -R {:04o} --", mode & 0o7777).into_bytes()
-    } else {
-        format!("chmod {:04o} --", mode & 0o7777).into_bytes()
-    };
+    let mut cmd = b"rc=0; for p in".to_vec();
     for p in paths {
         cmd.push(b' ');
         cmd.extend_from_slice(&sh_quote(p));
     }
+    let op = if recursive {
+        format!(
+            "; do if [ -L \"$p\" ]; then :; else chmod -R -- {:04o} \"$p\" || rc=1; fi; done; exit $rc",
+            mode & 0o7777
+        )
+    } else {
+        format!(
+            "; do if [ -L \"$p\" ]; then :; else chmod -- {:04o} \"$p\" || rc=1; fi; done; exit $rc",
+            mode & 0o7777
+        )
+    };
+    cmd.extend_from_slice(op.as_bytes());
     cmd
 }
 
-/// Toggle execute bits on remote non-symlink entries without following symlinks.
+/// Toggle execute bits on remote non-symlink entries based on mode bits (any x/s/t
+/// bit in the 9-char mode field, matching local `mode & 0o111 != 0`), continuing
+/// across per-item errors.
 pub fn toggle_exec_cmd(paths: &[&[u8]]) -> Vec<u8> {
-    let mut cmd = b"for p in".to_vec();
+    let mut cmd = b"rc=0; for p in".to_vec();
     for p in paths {
         cmd.push(b' ');
         cmd.extend_from_slice(&sh_quote(p));
     }
     cmd.extend_from_slice(
-        b"; do if [ -L \"$p\" ]; then :; elif [ -x \"$p\" ]; then chmod a-x -- \"$p\" || exit $?; else chmod a+x -- \"$p\" || exit $?; fi; done",
+        b"; do if [ -L \"$p\" ]; then :; else m=$(ls -ld -- \"$p\" 2>/dev/null | awk '{print substr($1,2,9)}'); case \"$m\" in '') rc=1;; *x*|*s*|*t*) chmod -- a-x \"$p\" || rc=1;; *) chmod -- a+x \"$p\" || rc=1;; esac; fi; done; exit $rc",
     );
     cmd
 }
 
-/// Build `chown [-h] [-R] -- <spec> <paths...>` for a remote Unix host.
-/// Uses `-h` when not recursive so symlinks are not dereferenced.
+/// Build `chown [-R] -h -- <spec> <paths...>` continuing across per-item errors.
 pub fn chown_cmd(spec: &str, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
-    let mut cmd = if recursive {
-        b"chown -R -h -- ".to_vec()
-    } else {
-        b"chown -h -- ".to_vec()
-    };
-    cmd.extend_from_slice(&sh_quote(spec.as_bytes()));
+    let mut cmd = b"rc=0; for p in".to_vec();
     for p in paths {
         cmd.push(b' ');
         cmd.extend_from_slice(&sh_quote(p));
     }
+    let flags = if recursive {
+        "chown -R -h -- "
+    } else {
+        "chown -h -- "
+    };
+    cmd.extend_from_slice(b"; do ");
+    cmd.extend_from_slice(flags.as_bytes());
+    cmd.extend_from_slice(&sh_quote(spec.as_bytes()));
+    cmd.extend_from_slice(b" \"$p\" || rc=1; done; exit $rc");
     cmd
 }
 
-/// Build `ln -s -- <target> <link_path>` for a remote Unix host.
+/// Build `ln -s -- <target> <link_path>`, refusing when `<link_path>` already exists
+/// (even as a directory or dangling symlink).
 pub fn symlink_cmd(target: &[u8], link_path: &[u8]) -> Vec<u8> {
-    let mut cmd = b"ln -s -- ".to_vec();
+    let q_link = sh_quote(link_path);
+    let mut cmd = b"if [ -e ".to_vec();
+    cmd.extend_from_slice(&q_link);
+    cmd.extend_from_slice(b" ] || [ -L ");
+    cmd.extend_from_slice(&q_link);
+    cmd.extend_from_slice(b" ]; then echo 'already exists' >&2; exit 1; fi; ln -s -- ");
     cmd.extend_from_slice(&sh_quote(target));
     cmd.push(b' ');
-    cmd.extend_from_slice(&sh_quote(link_path));
+    cmd.extend_from_slice(&q_link);
     cmd
 }
 
@@ -2078,21 +2097,83 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         let p1 = b"/srv/a b/it's.sh";
         let p2 = b"/srv/-dash";
         let c = String::from_utf8(chmod_cmd(0o755, false, &[p1, p2])).unwrap();
-        assert_eq!(c, "chmod 0755 -- '/srv/a b/it'\\''s.sh' '/srv/-dash'");
+        assert!(c.contains("'/srv/a b/it'\\''s.sh' '/srv/-dash'"), "{c}");
+        assert!(c.contains("[ -L \"$p\" ]"), "{c}");
+        assert!(c.contains("chmod -- 0755 \"$p\" || rc=1"), "{c}");
 
         let cr = String::from_utf8(chmod_cmd(0o644, true, &[p1])).unwrap();
-        assert_eq!(cr, "chmod -R 0644 -- '/srv/a b/it'\\''s.sh'");
+        assert!(cr.contains("chmod -R -- 0644 \"$p\" || rc=1"), "{cr}");
 
         let te = String::from_utf8(toggle_exec_cmd(&[p1])).unwrap();
-        assert!(te.contains("'/srv/a b/it'\\''s.sh'"));
-        assert!(te.contains("[ -L \"$p\" ]"));
-        assert!(te.contains("chmod a-x -- \"$p\""));
-        assert!(te.contains("chmod a+x -- \"$p\""));
+        assert!(te.contains("'/srv/a b/it'\\''s.sh'"), "{te}");
+        assert!(te.contains("[ -L \"$p\" ]"), "{te}");
+        assert!(te.contains("*x*|*s*|*t*) chmod -- a-x"), "{te}");
+        assert!(te.contains("*) chmod -- a+x"), "{te}");
 
         let co = String::from_utf8(chown_cmd("alice:staff", true, &[p1])).unwrap();
-        assert_eq!(co, "chown -R -h -- 'alice:staff' '/srv/a b/it'\\''s.sh'");
+        assert!(
+            co.contains("chown -R -h -- 'alice:staff' \"$p\" || rc=1"),
+            "{co}"
+        );
+        assert!(co.contains("'/srv/a b/it'\\''s.sh'"), "{co}");
 
         let ln = String::from_utf8(symlink_cmd(p1, b"/srv/link name")).unwrap();
-        assert_eq!(ln, "ln -s -- '/srv/a b/it'\\''s.sh' '/srv/link name'");
+        assert!(
+            ln.contains("[ -e '/srv/link name' ] || [ -L '/srv/link name' ]"),
+            "{ln}"
+        );
+        assert!(
+            ln.contains("ln -s -- '/srv/a b/it'\\''s.sh' '/srv/link name'"),
+            "{ln}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_perm_cmds_behave_correctly_under_posix_sh() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::Command;
+
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("f.sh");
+        std::fs::write(&f, "x").unwrap();
+        // 0654: owner has NO x, group has x -> toggle_exec_cmd must remove x (matching local)
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o654)).unwrap();
+        let cmd = toggle_exec_cmd(&[f.as_os_str().as_bytes()]);
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(std::str::from_utf8(&cmd).unwrap())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o111, 0);
+
+        // chmod_cmd skips a symlink target
+        let outside = t.path().join("out");
+        std::fs::write(&outside, "x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sym = t.path().join("sym");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        let ccmd = chmod_cmd(0o777, false, &[sym.as_os_str().as_bytes()]);
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(std::str::from_utf8(&ccmd).unwrap())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(std::fs::metadata(&outside).unwrap().mode() & 0o777, 0o600);
+
+        // symlink_cmd refuses an existing directory instead of placing a link inside it
+        let dir = t.path().join("existing_dir");
+        std::fs::create_dir(&dir).unwrap();
+        let lcmd = symlink_cmd(f.as_os_str().as_bytes(), dir.as_os_str().as_bytes());
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(std::str::from_utf8(&lcmd).unwrap())
+            .status()
+            .unwrap();
+        assert!(!st.success());
+        assert!(!dir.join("f.sh").exists());
     }
 }

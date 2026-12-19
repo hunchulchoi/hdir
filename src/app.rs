@@ -7411,11 +7411,8 @@ impl App {
                     ))
                 }
                 None => {
-                    let changed = crate::perms::local_toggle_exec(&paths)?;
-                    Ok(crate::tr!(
-                        "{changed}개 항목 실행 권한 전환 완료",
-                        "Toggled execute permission on {changed} item(s)"
-                    ))
+                    let report = crate::perms::local_toggle_exec(&paths)?;
+                    Ok(report.summary("실행 권한 전환", "Execute toggle"))
                 }
             },
         );
@@ -12026,12 +12023,8 @@ impl App {
                             ))
                         }
                         None => {
-                            let count = crate::perms::local_chmod(&paths, mode, rec, &cancel)?;
-                            Ok(crate::tr!(
-                                "권한 변경 완료 ({:04o}, {count}개)",
-                                "Changed permissions ({:04o}, {count} item(s))",
-                                mode
-                            ))
+                            let report = crate::perms::local_chmod(&paths, mode, rec, &cancel)?;
+                            Ok(report.summary("권한 변경", "chmod"))
                         }
                     },
                 );
@@ -12058,11 +12051,8 @@ impl App {
                             ))
                         }
                         None => {
-                            let count = crate::perms::local_chown(&paths, &spec, &cancel)?;
-                            Ok(crate::tr!(
-                                "소유자 변경 완료 ({arg}, {count}개)",
-                                "Changed owner ({arg}, {count} item(s))"
-                            ))
+                            let report = crate::perms::local_chown(&paths, &spec, &cancel)?;
+                            Ok(report.summary("소유자 변경", "chown"))
                         }
                     },
                 );
@@ -23536,15 +23526,17 @@ mod tests {
             wait_perm(&mut app);
 
             let cmds = seen.lock().unwrap();
-            assert!(cmds.iter().any(|c| c.contains("chmod a+x")), "{cmds:?}");
+            assert!(cmds.iter().any(|c| c.contains("chmod -- a+x")), "{cmds:?}");
             assert!(
                 cmds.iter()
-                    .any(|c| c.contains("chmod -R 0755 -- '/srv/app/a b.sh'")),
+                    .any(|c| c.contains("chmod -R -- 0755 \"$p\"")
+                        && c.contains("'/srv/app/a b.sh'")),
                 "{cmds:?}"
             );
             assert!(
                 cmds.iter()
-                    .any(|c| c.contains("chown -h -- 'www:www' '/srv/app/a b.sh'")),
+                    .any(|c| c.contains("chown -h -- 'www:www' \"$p\"")
+                        && c.contains("'/srv/app/a b.sh'")),
                 "{cmds:?}"
             );
             assert!(
@@ -23552,6 +23544,27 @@ mod tests {
                     .any(|c| c.contains("ln -s -- '/srv/app/a b.sh' '/srv/app/link.sh'")),
                 "{cmds:?}"
             );
+
+            // Refusal paths: invalid chown, recursive special bits, invalid link name
+            let before = cmds.len();
+            drop(cmds);
+
+            app.panel_action(Action::Chown);
+            submit_input(&mut app, "bad;user");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            app.panel_action(Action::Chmod);
+            submit_input(&mut app, "4755 -R");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            app.panel_action(Action::MakeSymlink);
+            submit_input(&mut app, "../escape");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            assert_eq!(seen.lock().unwrap().len(), before);
         }
     }
 

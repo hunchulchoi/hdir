@@ -52,8 +52,58 @@ pub fn capabilities(os: PanelTargetOs) -> TargetCaps {
 }
 
 /// Convenience helper for the current host and panel location.
+/// Archives are read-only (all false); search result lists cannot create symlinks.
 pub fn panel_caps(location: &crate::vfs::Location) -> TargetCaps {
-    capabilities(target_os(cfg!(windows), location.is_remote()))
+    if location.is_archive() {
+        return TargetCaps {
+            chmod: false,
+            chown: false,
+            symlink: false,
+        };
+    }
+    let mut caps = capabilities(target_os(cfg!(windows), location.is_remote()));
+    if location.is_list() {
+        caps.symlink = false;
+    }
+    caps
+}
+
+/// Result of a batch permission or ownership operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    pub changed: usize,
+    pub failed: Vec<(PathBuf, String)>,
+    pub cancelled: bool,
+}
+
+impl BatchReport {
+    /// Format a concise status-line summary.
+    pub fn summary(&self, verb_ko: &str, verb_en: &str) -> String {
+        let ok = self.changed;
+        let fail = self.failed.len();
+        if self.cancelled {
+            if fail > 0 {
+                let first = &self.failed[0].1;
+                crate::tr!(
+                    "{verb_ko} 취소됨 ({ok}개 변경, {fail}개 실패: {first})",
+                    "{verb_en} cancelled ({ok} changed, {fail} failed: {first})"
+                )
+            } else {
+                crate::tr!(
+                    "{verb_ko} 취소됨 ({ok}개 변경)",
+                    "{verb_en} cancelled after {ok} item(s)"
+                )
+            }
+        } else if fail > 0 {
+            let first = &self.failed[0].1;
+            crate::tr!(
+                "{verb_ko}: {ok}개 변경, {fail}개 실패: {first}",
+                "{verb_en}: {ok} changed, {fail} failed: {first}"
+            )
+        } else {
+            crate::tr!("{verb_ko} 완료 ({ok}개)", "{verb_en} done ({ok} item(s))")
+        }
+    }
 }
 
 /// Parsed `chmod` input: target permission bits and optional recursion.
@@ -142,6 +192,13 @@ pub fn parse_chmod_input(input: &str) -> Result<ChmodSpec, String> {
     }
     if (3..=4).contains(&tok.len()) && tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         let mode = u32::from_str_radix(tok, 8).map_err(|e| e.to_string())?;
+        if recursive && (mode & 0o7000) != 0 {
+            return Err(crate::i18n::t(
+                "재귀(-R) chmod에서는 특수 비트(setuid/setgid/sticky)를 설정할 수 없음",
+                "Special bits (setuid/setgid/sticky) are refused with recursive (-R) chmod",
+            )
+            .to_string());
+        }
         return Ok(ChmodSpec { mode, recursive });
     }
     Err(crate::tr!(
@@ -277,47 +334,81 @@ fn apply_chmod_one(
     mode: u32,
     recursive: bool,
     cancel: &AtomicBool,
-) -> Result<usize, String> {
+    report: &mut BatchReport,
+) {
     use std::os::unix::fs::PermissionsExt;
     if cancel.load(Ordering::Relaxed) {
-        return Ok(0);
+        report.cancelled = true;
+        return;
     }
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            report
+                .failed
+                .push((path.to_path_buf(), format!("{}: {e}", path.display())));
+            return;
+        }
+    };
     if meta.file_type().is_symlink() {
-        return Ok(0);
+        return;
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut count = 1usize;
+    // Post-order for directories: traverse children BEFORE changing the directory's
+    // own mode so removing execute bits (e.g. `644 -R`) does not lock out read_dir.
     if recursive && meta.file_type().is_dir() {
-        for entry in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(count);
+        match std::fs::read_dir(path) {
+            Ok(rd) => {
+                for entry in rd {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        return;
+                    }
+                    match entry {
+                        Ok(e) => apply_chmod_one(&e.path(), mode, true, cancel, report),
+                        Err(e) => report
+                            .failed
+                            .push((path.to_path_buf(), format!("{}: {e}", path.display()))),
+                    }
+                }
             }
-            let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
-            count += apply_chmod_one(&entry.path(), mode, true, cancel)?;
+            Err(e) => {
+                report
+                    .failed
+                    .push((path.to_path_buf(), format!("{}: {e}", path.display())));
+            }
         }
     }
-    Ok(count)
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return;
+    }
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        Ok(()) => report.changed += 1,
+        Err(e) => report
+            .failed
+            .push((path.to_path_buf(), format!("{}: {e}", path.display()))),
+    }
 }
 
-/// Change permissions on local paths (Unix). Skips symlinks without following them.
+/// Change permissions on local paths (Unix). Skips symlinks without following them,
+/// traverses directories post-order, and continues past per-item errors.
 pub fn local_chmod(
     paths: &[PathBuf],
     mode: u32,
     recursive: bool,
     cancel: &AtomicBool,
-) -> Result<usize, String> {
+) -> Result<BatchReport, String> {
     #[cfg(unix)]
     {
-        let mut total = 0usize;
+        let mut report = BatchReport::default();
         for p in paths {
             if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
                 break;
             }
-            total += apply_chmod_one(p, mode, recursive, cancel)?;
+            apply_chmod_one(p, mode, recursive, cancel, &mut report);
         }
-        Ok(total)
+        Ok(report)
     }
     #[cfg(not(unix))]
     {
@@ -330,23 +421,35 @@ pub fn local_chmod(
     }
 }
 
-/// Quick toggle of execute bits (`+x` / `-x`) on local paths (Unix). Skips symlinks.
-pub fn local_toggle_exec(paths: &[PathBuf]) -> Result<usize, String> {
+/// Quick toggle of execute bits (`+x` / `-x`) on local paths (Unix). Skips symlinks
+/// and continues past per-item errors.
+pub fn local_toggle_exec(paths: &[PathBuf]) -> Result<BatchReport, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mut count = 0usize;
+        let mut report = BatchReport::default();
         for p in paths {
-            let meta = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let meta = match std::fs::symlink_metadata(p) {
+                Ok(m) => m,
+                Err(e) => {
+                    report
+                        .failed
+                        .push((p.clone(), format!("{}: {e}", p.display())));
+                    continue;
+                }
+            };
             if meta.file_type().is_symlink() {
                 continue;
             }
             let next = toggle_exec_mode(meta.mode());
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(next))
-                .map_err(|e| format!("{}: {e}", p.display()))?;
-            count += 1;
+            match std::fs::set_permissions(p, std::fs::Permissions::from_mode(next)) {
+                Ok(()) => report.changed += 1,
+                Err(e) => report
+                    .failed
+                    .push((p.clone(), format!("{}: {e}", p.display()))),
+            }
         }
-        Ok(count)
+        Ok(report)
     }
     #[cfg(not(unix))]
     {
@@ -362,6 +465,12 @@ pub fn local_toggle_exec(paths: &[PathBuf]) -> Result<usize, String> {
 #[cfg(unix)]
 fn resolve_uid(user: &str) -> Result<libc::uid_t, String> {
     if let Ok(n) = user.parse::<libc::uid_t>() {
+        if n == libc::uid_t::MAX {
+            return Err(crate::tr!(
+                "잘못된 사용자 ID: {user}",
+                "Invalid user ID: {user}"
+            ));
+        }
         return Ok(n);
     }
     let c = std::ffi::CString::new(user)
@@ -409,6 +518,12 @@ fn resolve_uid(user: &str) -> Result<libc::uid_t, String> {
 #[cfg(unix)]
 fn resolve_gid(group: &str) -> Result<libc::gid_t, String> {
     if let Ok(n) = group.parse::<libc::gid_t>() {
+        if n == libc::gid_t::MAX {
+            return Err(crate::tr!(
+                "잘못된 그룹 ID: {group}",
+                "Invalid group ID: {group}"
+            ));
+        }
         return Ok(n);
     }
     let c = std::ffi::CString::new(group)
@@ -460,39 +575,72 @@ fn apply_chown_one(
     gid: libc::gid_t,
     recursive: bool,
     cancel: &AtomicBool,
-) -> Result<usize, String> {
+    report: &mut BatchReport,
+) {
     use std::os::unix::ffi::OsStrExt;
     if cancel.load(Ordering::Relaxed) {
-        return Ok(0);
+        report.cancelled = true;
+        return;
     }
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| crate::i18n::t("경로에 NUL 문자가 있음", "Path contains NUL").to_string())?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            report
+                .failed
+                .push((path.to_path_buf(), format!("{}: {e}", path.display())));
+            return;
+        }
+    };
+    let c = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            report.failed.push((
+                path.to_path_buf(),
+                crate::i18n::t("경로에 NUL 문자가 있음", "Path contains NUL").to_string(),
+            ));
+            return;
+        }
+    };
     // lchown never follows symlinks.
     let rc = unsafe { libc::lchown(c.as_ptr(), uid, gid) };
     if rc != 0 {
         let e = std::io::Error::last_os_error();
-        return Err(format!("{}: {e}", path.display()));
+        report
+            .failed
+            .push((path.to_path_buf(), format!("{}: {e}", path.display())));
+    } else {
+        report.changed += 1;
     }
-    let mut count = 1usize;
     if recursive && meta.file_type().is_dir() {
-        for entry in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(count);
+        match std::fs::read_dir(path) {
+            Ok(rd) => {
+                for entry in rd {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        return;
+                    }
+                    match entry {
+                        Ok(e) => apply_chown_one(&e.path(), uid, gid, true, cancel, report),
+                        Err(e) => report
+                            .failed
+                            .push((path.to_path_buf(), format!("{}: {e}", path.display()))),
+                    }
+                }
             }
-            let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
-            count += apply_chown_one(&entry.path(), uid, gid, true, cancel)?;
+            Err(e) => report
+                .failed
+                .push((path.to_path_buf(), format!("{}: {e}", path.display()))),
         }
     }
-    Ok(count)
 }
 
-/// Change owner/group on local paths (Unix). Uses `lchown` (never follows symlinks).
+/// Change owner/group on local paths (Unix). Uses `lchown` (never follows symlinks)
+/// and continues past per-item errors.
 pub fn local_chown(
     paths: &[PathBuf],
     spec: &ChownSpec,
     cancel: &AtomicBool,
-) -> Result<usize, String> {
+) -> Result<BatchReport, String> {
     #[cfg(unix)]
     {
         let uid = match &spec.user {
@@ -503,14 +651,15 @@ pub fn local_chown(
             Some(g) => resolve_gid(g)?,
             None => libc::gid_t::MAX,
         };
-        let mut total = 0usize;
+        let mut report = BatchReport::default();
         for p in paths {
             if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
                 break;
             }
-            total += apply_chown_one(p, uid, gid, spec.recursive, cancel)?;
+            apply_chown_one(p, uid, gid, spec.recursive, cancel, &mut report);
         }
-        Ok(total)
+        Ok(report)
     }
     #[cfg(not(unix))]
     {
@@ -599,13 +748,17 @@ mod tests {
                 recursive: true,
             })
         );
+        // Special bits (setuid/setgid/sticky) are allowed non-recursively, refused with -R
         assert_eq!(
-            parse_chmod_input("-R 4755"),
+            parse_chmod_input("4755"),
             Ok(ChmodSpec {
                 mode: 0o4755,
-                recursive: true,
+                recursive: false,
             })
         );
+        assert!(parse_chmod_input("-R 4755").is_err());
+        assert!(parse_chmod_input("2755 -R").is_err());
+        assert!(parse_chmod_input("1777 -R").is_err());
         assert_eq!(
             parse_chmod_input("rwxr-xr-x"),
             Ok(ChmodSpec {
@@ -677,7 +830,9 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         assert_eq!(
-            local_chmod(std::slice::from_ref(&outside), 0o600, false, &cancel).unwrap(),
+            local_chmod(std::slice::from_ref(&outside), 0o600, false, &cancel)
+                .unwrap()
+                .changed,
             1
         );
         let link = dir.join("link-out");
@@ -685,17 +840,49 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), outside);
 
         // Recursive chmod on `dir` changes dir & script.sh, never follows `link` to `outside`
-        assert_eq!(
-            local_chmod(std::slice::from_ref(&dir), 0o755, true, &cancel).unwrap(),
-            2
-        );
+        let r = local_chmod(std::slice::from_ref(&dir), 0o755, true, &cancel).unwrap();
+        assert_eq!(r.changed, 2);
+        assert!(r.failed.is_empty());
         assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o755);
         assert_eq!(std::fs::metadata(&outside).unwrap().mode() & 0o777, 0o600);
 
-        // Toggle exec flips 0755 -> 0644 -> 0755 and skips symlink
-        assert_eq!(local_toggle_exec(&[file.clone(), link]).unwrap(), 1);
+        // Post-order recursive chmod removing execute bit (644 -R) still updates children first
+        let r = local_chmod(std::slice::from_ref(&dir), 0o644, true, &cancel).unwrap();
+        assert_eq!(r.changed, 2);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        // Restore +x on dir so we can inspect/clean up the child
+        let _ = local_chmod(std::slice::from_ref(&dir), 0o755, false, &cancel);
         assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
-        assert_eq!(local_toggle_exec(std::slice::from_ref(&file)).unwrap(), 1);
+
+        // Per-item errors continue past missing files and report both counts
+        let missing = t.path().join("no-such-file");
+        let r = local_chmod(&[missing, file.clone()], 0o755, false, &cancel).unwrap();
+        assert_eq!(r.changed, 1);
+        assert_eq!(r.failed.len(), 1);
+        assert!(
+            r.summary("권한 변경", "chmod")
+                .contains("1개 변경, 1개 실패")
+        );
+
+        // Cancelled chmod reports cancelled
+        let stopped = AtomicBool::new(true);
+        let r = local_chmod(std::slice::from_ref(&file), 0o644, false, &stopped).unwrap();
+        assert!(r.cancelled);
+        assert!(r.summary("권한 변경", "chmod").contains("취소"));
+
+        // Toggle exec flips 0755 -> 0644 -> 0755 and skips symlink
+        assert_eq!(local_toggle_exec(&[file.clone(), link]).unwrap().changed, 1);
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(
+            local_toggle_exec(std::slice::from_ref(&file))
+                .unwrap()
+                .changed,
+            1
+        );
         assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o755);
+
+        // u32::MAX (4294967295) is refused as uid/gid
+        assert!(resolve_uid("4294967295").is_err());
+        assert!(resolve_gid("4294967295").is_err());
     }
 }
