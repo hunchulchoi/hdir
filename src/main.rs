@@ -100,6 +100,10 @@ fn run(
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     while app.running {
+        // Between frames, so the escape sequence never lands inside a draw.
+        if let Some(bytes) = app.take_osc52() {
+            let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
+        }
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
