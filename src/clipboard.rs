@@ -378,7 +378,15 @@ pub fn format_path(
             let p = full_path(cwd, name, is_remote);
             let rel = base.and_then(|b| p.strip_prefix(b).ok());
             match rel {
-                Some(r) if !r.as_os_str().is_empty() => check_os(r.as_os_str()),
+                Some(r) if !r.as_os_str().is_empty() => {
+                    if is_remote {
+                        check_os(r.as_os_str())
+                    } else {
+                        // Rebuild from components so mixed `/` and `\` normalize to the platform separator.
+                        let norm: PathBuf = r.components().collect();
+                        check_os(norm.as_os_str())
+                    }
+                }
                 _ => check_os(name),
             }
         }
