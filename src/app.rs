@@ -5983,7 +5983,8 @@ impl App {
                         self.preview_refresh();
                     }
                     let lost = selected_before.saturating_sub(self.panels[idx].selected.len());
-                    if lost > 0 {
+                    // not while hdir's own job runs: those files are its work
+                    if lost > 0 && !self.busy() {
                         self.status = Some(crate::tr!(
                             "선택한 항목 {lost}개가 사라짐",
                             "{lost} selected item(s) disappeared"
@@ -7254,7 +7255,7 @@ impl App {
         );
         let in_trash = self.trash_views[self.active].is_some();
         // Quick View says so; Dev keeps what it had instead of flickering.
-        let loading = quick && self.active_panel().loading.is_some();
+        let loading = quick && self.active_panel().loading_visible();
         let preview_view = self.preview_enabled().then(|| {
             // Nothing to name while the answer is a note or "loading".
             let now = in_trash || loading;
@@ -22087,6 +22088,52 @@ mod tests {
             e.change_left(250);
             e.settle();
             assert_eq!(e.app.status, None);
+        }
+
+        /// While hdir's own job or task runs, files leaving the selection
+        /// are its own work (a delete, a move), not news.
+        #[test]
+        fn watch_app_a_selection_lost_while_hdir_itself_works_is_not_reported() {
+            let mut e = env();
+            e.app.tick();
+            e.app.panels[0].selected.insert("a.txt".into());
+            fs::remove_file(e.left.join("a.txt")).unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            e.app.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
+                let _ = hold.recv();
+                BgResult::Settings(Box::new(config::load_settings(None)), false)
+            }));
+            e.app.status = None;
+            e.change_left(2000);
+            let start = Instant::now();
+            while e.app.panels[0].entries.iter().any(|x| x.name == "a.txt") {
+                e.app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "no reload");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(e.app.panels[0].selected.is_empty());
+            assert_eq!(e.app.status, None);
+            release.send(()).unwrap();
+        }
+
+        #[test]
+        fn watch_app_an_auto_reload_in_flight_keeps_quick_view_quiet() {
+            let mut e = env();
+            e.app.preview_debounce = Duration::ZERO;
+            e.app.tick();
+            cursor_to(&mut e.app, "a.txt");
+            e.app.toggle_quick_view();
+            settle_preview(&mut e.app);
+            assert!(e.app.quick_view);
+            assert!(!shows_loading(&mut e.app), "settled");
+            let gate = gate_loader(&mut e.app);
+            let held = gate.lock().unwrap();
+            e.change_left(250);
+            e.app.tick();
+            assert!(e.app.panels[0].loading.is_some(), "the reload is running");
+            assert!(!shows_loading(&mut e.app), "quick view must stay as it was");
+            drop(held);
+            e.settle();
         }
 
         #[test]

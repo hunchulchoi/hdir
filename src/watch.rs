@@ -632,6 +632,27 @@ fn ident_of(path: &Path) -> Option<Ident> {
     }
 }
 
+/// Identity changes in a row after which the identity is not trusted.
+const IDENT_FLIPS: u32 = 3;
+
+/// Whether the two-second check starts a new watcher. `watching`: there is
+/// one now; `same`: the folder has the identity it was watched with;
+/// `ended`: an event said the folder itself went away.
+fn rewatch(watching: bool, same: bool, ended: bool, flips: &mut u32) -> bool {
+    if !watching || ended {
+        return true;
+    }
+    if same {
+        *flips = 0;
+        return false;
+    }
+    if *flips >= IDENT_FLIPS {
+        return false;
+    }
+    *flips += 1;
+    true
+}
+
 /// A notify watcher on the folder now at `job.path`, with the folder's
 /// identity at that moment. `ended` is raised when an event says the folder
 /// itself went away.
@@ -691,6 +712,7 @@ fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
         job.changed();
     }
     // until the sender is dropped (or sends); the watcher lives meanwhile
+    let mut flips = 0;
     while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(RETRY) {
         let was_ended = ended.swap(false, Ordering::SeqCst);
         match ident_of(&job.path) {
@@ -701,7 +723,7 @@ fn run_watch(job: &WatchJob, stop: &Receiver<()>) {
             }
             Some(here) => {
                 let same = current.as_ref().is_some_and(|(_, old)| *old == Some(here));
-                if !same || was_ended {
+                if rewatch(current.is_some(), same, was_ended, &mut flips) {
                     drop(current.take());
                     if let Ok(w) = start_watcher(job, &ended) {
                         current = Some(w);
@@ -1336,6 +1358,33 @@ mod tests {
         );
     }
 
+    /// Some network and FUSE mounts give a folder a new inode number on
+    /// every stat: after a few such "new folders" in a row the identity is
+    /// no longer believed, or the panel would reload every two seconds.
+    #[test]
+    fn watch_identity_that_keeps_changing_is_no_longer_trusted() {
+        let mut flips = 0;
+        // watching, identity differs, no event said the folder went away
+        assert!(rewatch(true, false, false, &mut flips));
+        assert!(rewatch(true, false, false, &mut flips));
+        assert!(rewatch(true, false, false, &mut flips));
+        assert_eq!(flips, IDENT_FLIPS);
+        assert!(!rewatch(true, false, false, &mut flips), "given up");
+        assert!(!rewatch(true, false, false, &mut flips));
+        // an event that the folder itself went still re-watches
+        assert!(rewatch(true, false, true, &mut flips));
+        // not watching at all: always
+        assert!(rewatch(false, false, false, &mut flips));
+        // a stable identity is believed again from the start
+        let mut flips = 2;
+        assert!(!rewatch(true, true, false, &mut flips));
+        assert_eq!(flips, 0);
+        assert!(rewatch(true, false, false, &mut flips));
+    }
+
+    // FSEvents may still deliver the folder's own creation after the watch
+    // starts, so "nothing arrives" holds only where events are not replayed.
+    #[cfg(target_os = "linux")]
     #[test]
     fn watch_real_watcher_a_quick_registration_sends_nothing() {
         let t = tempfile::tempdir().unwrap();
@@ -1345,6 +1394,7 @@ mod tests {
         assert_eq!(w.try_recv(), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn watch_real_watcher_events_pile_up_as_one_message_while_nobody_polls() {
         let t = tempfile::tempdir().unwrap();
