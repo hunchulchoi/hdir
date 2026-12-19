@@ -18,6 +18,7 @@ pub mod dircmp_fs;
 pub mod dircmp_view;
 pub mod editor;
 pub mod fs_ops;
+pub mod fuzzy;
 pub mod i18n;
 pub mod icons;
 pub mod job;
@@ -44,6 +45,7 @@ pub mod search;
 pub mod search_view;
 pub mod servers;
 pub mod session;
+pub mod tasks;
 pub mod term;
 #[cfg(test)]
 pub mod testutil;

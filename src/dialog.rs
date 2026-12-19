@@ -59,6 +59,9 @@ pub enum Dialog {
         message: Vec<String>,
         options: Vec<String>,
         selected: usize,
+        /// Left/Right/Tab go round from the last option to the first (and
+        /// back); off, they stop at the ends.
+        wrap: bool,
     },
 }
 
@@ -136,7 +139,16 @@ impl Dialog {
             message,
             options,
             selected,
+            wrap: true,
         }
+    }
+
+    /// The choice stops at its first and last option instead of going round.
+    pub fn no_wrap(mut self) -> Self {
+        if let Dialog::Choice { wrap, .. } = &mut self {
+            *wrap = false;
+        }
+        self
     }
 
     /// Feed a key event. `Release` events are ignored.
@@ -164,14 +176,26 @@ impl Dialog {
                 _ => DialogResult::Pending,
             },
             Dialog::Choice {
-                options, selected, ..
+                options,
+                selected,
+                wrap,
+                ..
             } => {
                 let n = options.len();
                 match key.code {
                     _ if n == 0 => {}
-                    KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1) % n,
-                    KeyCode::Left | KeyCode::BackTab => *selected = (*selected + n - 1) % n,
+                    KeyCode::Right | KeyCode::Tab if *wrap => *selected = (*selected + 1) % n,
+                    KeyCode::Right | KeyCode::Tab => *selected = (*selected + 1).min(n - 1),
+                    KeyCode::Left | KeyCode::BackTab if *wrap => {
+                        *selected = (*selected + n - 1) % n
+                    }
+                    KeyCode::Left | KeyCode::BackTab => *selected = selected.saturating_sub(1),
                     KeyCode::Enter => return DialogResult::Chosen(*selected),
+                    // Ctrl/Alt chords are not answers (a stray Ctrl+O is not "Overwrite")
+                    KeyCode::Char(_)
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {}
                     KeyCode::Char(c) => {
                         let hit = options.iter().position(|o| {
                             o.chars()
@@ -499,6 +523,18 @@ mod tests {
     const RED: Color = Color::Rgb(0xAA, 0x00, 0x00);
     /// The highlighted button: the theme's cursor color.
     const HIGHLIGHT: Color = Color::Rgb(0xFF, 0x55, 0x55);
+
+    #[test]
+    fn a_no_wrap_choice_stops_at_both_ends() {
+        let mut d =
+            Dialog::choice_with_default("t", vec![], vec!["a".into(), "b".into()], 0).no_wrap();
+        d.handle_key(key(KeyCode::Left));
+        d.handle_key(key(KeyCode::BackTab));
+        assert!(matches!(d, Dialog::Choice { selected: 0, .. }));
+        d.handle_key(key(KeyCode::Right));
+        d.handle_key(key(KeyCode::Tab));
+        assert!(matches!(d, Dialog::Choice { selected: 1, .. }));
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

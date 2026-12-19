@@ -48,8 +48,14 @@ fn main() -> ExitCode {
 
     let mut app = App::new(start.clone(), start);
     app.base_lang = lang;
+    // keys already on their way must not answer a question that opens by itself
+    app.ask_guard = Duration::from_millis(400);
     app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
     let result = run_app(&mut app);
+    if result.is_err() {
+        // an error ends the run too: stop the jobs before waiting for them
+        app.abort_jobs();
+    }
     if !app.flush_favorites(Duration::from_secs(2)) {
         eprintln!(
             "hdir: {}",
@@ -59,9 +65,18 @@ fn main() -> ExitCode {
             )
         );
     }
-    // A cancelled copy removes its temporary files before it ends; the job
-    // must not still be working while the uploads are waited for.
-    let job_clean = app.quit_job(Duration::from_secs(5), &mut std::io::stderr());
+    // One wait for everything the quit stopped: a cancelled copy removes its
+    // temporary files before it ends, a running delete is waited for within
+    // the same limit, and what could not finish is reported once. This
+    // comes before the uploads so the job is not still working during them.
+    let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
+    // Rename failures that never got their turn on screen.
+    for line in app.leftover_notices() {
+        eprintln!(
+            "hdir: {}: {line}",
+            hdir::tr!("이름 변경 실패", "rename failed")
+        );
+    }
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
