@@ -824,12 +824,14 @@ mod tests {
     }
 
     /// A visitor that decides a link by its path.
+    #[cfg(unix)]
     struct ByPath {
         asked: Mutex<Vec<(PathBuf, String)>>,
         blocking: AtomicUsize,
         named: Mutex<Vec<String>>,
     }
 
+    #[cfg(unix)]
     impl Visit for ByPath {
         fn folder(&self, _f: &Folder) -> Flow {
             Flow::Continue
