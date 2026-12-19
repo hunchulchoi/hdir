@@ -144,7 +144,11 @@ pub fn canonical_dir(p: &Path) -> std::io::Result<PathBuf> {
 /// [`canonical_dir`] for a relative `p` taken from the folder `base`.
 pub fn canonical_dir_in(p: &Path, base: &Path) -> std::io::Result<PathBuf> {
     // a relative `foo.` is made absolute here, as it is (Win32 would strip it)
-    let p = &crate::platform::absolute_in(p, base);
+    let p = &if cfg!(windows) {
+        crate::platform::absolute_in(p, base)
+    } else {
+        base.join(p)
+    };
     // Windows resolves `..` lexically before touching the filesystem, which
     // would silently drop `missing/..`: require every folded component to exist.
     let mut acc = PathBuf::new();
