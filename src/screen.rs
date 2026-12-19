@@ -171,6 +171,14 @@ pub fn action_label(a: Action) -> &'static str {
         Action::ItemDown => t("항목 아래로 (즐겨찾기)", "Move item down (favorites)"),
         Action::Separator => t("구분선 넣기 (즐겨찾기)", "Insert separator (favorites)"),
         Action::AddLabeled => t("이름 붙여 추가 (즐겨찾기)", "Add with a label (favorites)"),
+        Action::AddPair => t(
+            "좌우 폴더 쌍 추가 (즐겨찾기)",
+            "Add left+right pair (favorites)",
+        ),
+        Action::AddPairLabeled => t(
+            "이름 붙여 쌍 추가 (즐겨찾기)",
+            "Add pair with a label (favorites)",
+        ),
         Action::Hotlist1 => t("즐겨찾기 1번으로", "Go to favorite 1"),
         Action::Hotlist2 => t("즐겨찾기 2번으로", "Go to favorite 2"),
         Action::Hotlist3 => t("즐겨찾기 3번으로", "Go to favorite 3"),

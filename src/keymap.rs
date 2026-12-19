@@ -125,6 +125,10 @@ pub enum Action {
     ItemDown,
     Separator,
     AddLabeled,
+    /// Favorites list: add the left + right folders as one pair (the
+    /// second asks for a label first).
+    AddPair,
+    AddPairLabeled,
     /// Panel: go to favorite number 1-9 without opening the list.
     Hotlist1,
     Hotlist2,
@@ -417,6 +421,8 @@ const MDIR_MENU: &[(Action, &[&str])] = &[
     (A::ItemDown, &["Shift+Down", "Alt+Down"]),
     (A::Separator, &["-"]),
     (A::AddLabeled, &["a", "Shift+Enter"]),
+    (A::AddPair, &["p"]),
+    (A::AddPairLabeled, &["P"]),
     (A::Cancel, &["Esc", "F9"]),
 ];
 
@@ -1787,6 +1793,24 @@ view        = []
         assert_eq!(
             look(&km, Context::Menu, KeyCode::Up, NONE),
             Some(Action::CursorUp)
+        );
+    }
+
+    #[test]
+    fn the_hotlist_list_has_keys_for_adding_a_pair() {
+        let km = mdir();
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('p'), NONE),
+            Some(Action::AddPair)
+        );
+        assert_eq!(
+            look(&km, Context::Menu, KeyCode::Char('P'), SHIFT),
+            Some(Action::AddPairLabeled)
+        );
+        assert_eq!(Action::from_name("add_pair"), Some(Action::AddPair));
+        assert_eq!(
+            Action::from_name("add_pair_labeled"),
+            Some(Action::AddPairLabeled)
         );
     }
 }
