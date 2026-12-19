@@ -114,6 +114,9 @@ pub enum Action {
     /// Tree: open / close the folder under the cursor.
     Expand,
     Collapse,
+    /// Tree: open / close every folder below the one under the cursor.
+    ExpandAll,
+    CollapseAll,
     CancelJob,
     /// Viewer: horizontal scroll.
     ScrollLeft,
@@ -485,6 +488,9 @@ const MDIR_TREE: &[(Action, &[&str])] = &[
     (A::End, &["End"]),
     (A::Expand, &["Right", "+"]),
     (A::Collapse, &["Left", "-", "Backspace"]),
+    (A::ExpandAll, &["*"]),
+    (A::CollapseAll, &["_"]),
+    (A::Search, &["/", "Ctrl+F"]),
     (A::Enter, &["Enter"]),
     (A::Cancel, &["Esc", "Alt+F10"]),
 ];
@@ -1521,6 +1527,59 @@ mod tests {
             look(&km, Context::Panel, KeyCode::F(5), NONE),
             Some(Action::Copy)
         );
+    }
+
+    #[test]
+    fn the_tree_binds_expand_all_collapse_all_and_search_in_both_presets() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            // a terminal may or may not report SHIFT for `*` and `_`
+            for mods in [NONE, SHIFT] {
+                for (c, a) in [
+                    ('*', Action::ExpandAll),
+                    ('_', Action::CollapseAll),
+                    ('/', Action::Search),
+                ] {
+                    assert_eq!(
+                        look(&km, Context::Tree, KeyCode::Char(c), mods),
+                        Some(a),
+                        "{name} {c} {mods:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('f'), CTRL),
+                Some(Action::Search),
+                "{name}"
+            );
+            // the old keys are still there
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('+'), NONE),
+                Some(Action::Expand)
+            );
+            assert_eq!(
+                look(&km, Context::Tree, KeyCode::Char('-'), NONE),
+                Some(Action::Collapse)
+            );
+        }
+        // the panel's Ctrl+F (selection rule) is not touched
+        assert_ne!(
+            look(&mdir(), Context::Panel, KeyCode::Char('f'), CTRL),
+            Some(Action::Search)
+        );
+        assert_eq!(Action::from_name("expand_all"), Some(Action::ExpandAll));
+        assert_eq!(Action::from_name("collapse_all"), Some(Action::CollapseAll));
+    }
+
+    #[test]
+    fn the_tree_keys_can_be_remapped() {
+        let (km, warns) = build(&cfg("[keys.tree]\nexpand_all = [\"F4\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Tree, KeyCode::F(4), NONE),
+            Some(Action::ExpandAll)
+        );
+        assert_eq!(look(&km, Context::Tree, KeyCode::Char('*'), NONE), None);
     }
 
     #[test]

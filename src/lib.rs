@@ -32,6 +32,7 @@ pub mod permdel;
 pub mod places;
 pub mod platform;
 pub mod preview;
+pub mod pwalk;
 pub mod remote;
 pub mod remote_ops;
 pub mod rename;

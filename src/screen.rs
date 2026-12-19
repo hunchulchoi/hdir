@@ -166,6 +166,8 @@ pub fn action_label(a: Action) -> &'static str {
         ),
         Action::Expand => t("펼치기", "Expand"),
         Action::Collapse => t("접기 / 상위", "Collapse / up"),
+        Action::ExpandAll => t("하위 폴더 모두 펼치기", "Expand all folders below"),
+        Action::CollapseAll => t("하위 폴더 모두 접기", "Collapse all folders below"),
         Action::CancelJob => t("작업 취소", "Cancel job"),
         Action::ScrollLeft => t("왼쪽으로 스크롤", "Scroll left"),
         Action::ScrollRight => t("오른쪽으로 스크롤", "Scroll right"),
@@ -497,6 +499,24 @@ mod tests {
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
+    }
+
+    #[test]
+    fn the_tree_help_lists_expand_all_collapse_all_and_search() {
+        for preset in ["mdir", "vim"] {
+            let h = help_lines_for(&Keymap::preset(preset).unwrap(), &[Context::Tree]);
+            let ko = find(&h, "하위 폴더 모두 펼치기").unwrap_or_else(|| panic!("{h:?}"));
+            assert!(ko.contains('*'), "{ko}");
+            let ko = find(&h, "하위 폴더 모두 접기").unwrap();
+            assert!(ko.contains('_'), "{ko}");
+            let ko = find(&h, "검색").unwrap();
+            assert!(ko.contains("/, Ctrl+F"), "{ko}");
+        }
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            help_lines_for(&km("[tree]\nexpand_all = [\"F4\"]\n"), &[Context::Tree])
+        });
+        let line = find(&en, "Expand all folders below").unwrap();
+        assert!(line.contains("F4") && !line.contains('*'), "{line}");
     }
 
     #[test]
