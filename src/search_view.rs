@@ -1342,6 +1342,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_the_columns_in_place() {
+        use std::os::unix::ffi::OsStrExt;
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let odd = Hit {
+            rel: std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xff.txt")),
+            ..sized("x", 7)
+        };
+        let mut v = view_with(
+            vec![odd, sized("plain", 7)],
+            State::Done(Summary::default()),
+        );
+        let rows = drawn(&mut v, 80, 6);
+        let (b, plain) = (body(&rows, 0), body(&rows, 1));
+        assert!(b.starts_with("bad") && b.contains(".txt "), "{b:?}");
+        assert!(b.ends_with("        7B 26-12-19  7:11p"), "{b:?}");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(b.as_str()), 78);
+        assert_eq!(col_of(&b, "26-12-19"), col_of(&plain, "26-12-19"));
+    }
+
     #[test]
     fn a_small_screen_still_draws_every_row_to_its_width() {
         crate::i18n::set_lang(crate::i18n::Lang::En);
