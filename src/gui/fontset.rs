@@ -95,11 +95,20 @@ impl FontSet {
     /// `ch` from the lazy fallback, reading it if this is the first time a
     /// visible character needs it.
     fn lookup_fallback(&self, ch: char) -> Option<(&FontVec, GlyphId)> {
-        let lazy = self.lazy.as_ref().filter(|_| draws(ch))?;
-        let font = lazy
-            .font
-            .get_or_init(|| (lazy.load)().and_then(|d| FontVec::try_from_vec_and_index(d, 0).ok()))
-            .as_ref()?;
+        let lazy = self.lazy.as_ref()?;
+        if ch.is_whitespace() || ch.is_control() {
+            return None;
+        }
+        let font = if draws(ch) {
+            lazy.font.get_or_init(|| {
+                (lazy.load)().and_then(|d| FontVec::try_from_vec_and_index(d, 0).ok())
+            })
+        } else {
+            // zero width: use the font if something else already loaded it, but
+            // never read 13 MB for a mark
+            lazy.font.get()?
+        }
+        .as_ref()?;
         let id = font.glyph_id(ch);
         (id.0 != 0).then_some((font, id))
     }
@@ -181,7 +190,12 @@ mod tests {
 
     /// The same font whose square glyph is for `first` instead of `m`.
     fn tiny_font_for(first: char) -> Vec<u8> {
-        let first = first as i32;
+        tiny_font_with(&[first])
+    }
+
+    /// The same font with the square glyph for each of `chars` (ascending,
+    /// all below U+AC00) and the Hangul rectangle for U+AC00.
+    fn tiny_font_with(chars: &[char]) -> Vec<u8> {
         fn be16(v: &mut Vec<u8>, x: i32) {
             v.extend_from_slice(&(x as i16).to_be_bytes());
         }
@@ -241,21 +255,37 @@ mod tests {
             be16(&mut hmtx, lsb);
         }
         // cmap format 4: 'm' -> 1, U+AC00 -> 2
+        // one segment per character, then Hangul, then the end marker
+        let mut starts: Vec<i32> = chars.iter().map(|&c| c as i32).collect();
+        starts.extend([0xAC00, 0xFFFF]);
+        let mut deltas: Vec<i32> = chars.iter().map(|&c| 1 - c as i32).collect();
+        deltas.extend([2 - 0xAC00, 1]);
+        let segs = starts.len() as i32;
+        let entry = segs.ilog2() as i32;
+        let search = 2 * (1 << entry);
         let mut sub = Vec::new();
-        for v in [4, 16 + 8 * 3, 0, 3 * 2, 4, 1, 2] {
+        for v in [
+            4,
+            16 + 8 * segs,
+            0,
+            2 * segs,
+            search,
+            entry,
+            2 * segs - search,
+        ] {
             be16(&mut sub, v);
         }
-        for end in [first, 0xAC00, 0xFFFF] {
+        for &end in &starts {
             be16(&mut sub, end);
         }
         be16(&mut sub, 0);
-        for start in [first, 0xAC00, 0xFFFF] {
+        for &start in &starts {
             be16(&mut sub, start);
         }
-        for delta in [1 - first, 2 - 0xAC00, 1] {
+        for &delta in &deltas {
             be16(&mut sub, delta);
         }
-        for _ in 0..3 {
+        for _ in 0..segs {
             be16(&mut sub, 0);
         }
         let mut cmap = Vec::new();
@@ -386,6 +416,29 @@ mod tests {
         // a character nobody has asks again of the loaded font, not of the file
         assert!(!s.has('q'));
         assert_eq!(loads.get(), 1);
+    }
+
+    #[test]
+    fn a_zero_width_character_may_use_the_fallback_once_it_is_loaded() {
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = loads.clone();
+        let s = set(20).with_fallback(Box::new(move || {
+            counter.set(counter.get() + 1);
+            Some(tiny_font_with(&['x', '\u{301}']))
+        }));
+        // not loaded yet: the mark does not load it, and is not found
+        assert!(!s.has('\u{301}'));
+        assert!(s.glyph('\u{301}', false, 1.0).is_none());
+        assert_eq!(loads.get(), 0);
+        // a visible character loads it ...
+        assert!(s.has('x'));
+        assert_eq!(loads.get(), 1);
+        // ... and then the mark comes from it too
+        assert!(s.has('\u{301}'));
+        assert!(s.glyph('\u{301}', false, 1.0).is_some());
+        assert_eq!(loads.get(), 1);
+        // spaces and controls are never drawn from it
+        assert!(!s.has(' ') && !s.has('\n'));
     }
 
     #[test]

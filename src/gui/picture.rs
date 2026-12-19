@@ -185,14 +185,15 @@ impl Redraws {
             .map_or(next_tick, |t| t.min(next_tick))
     }
 
-    /// The close button was pressed.
-    pub fn close(&mut self) -> Close {
+    /// The close button was pressed; `window_minimized` is what the window
+    /// system says (X11 and macOS may not send a resize when minimizing).
+    pub fn close(&mut self, window_minimized: bool) -> Close {
         if !self.picture.accepts_input() {
             return Close::Exit;
         }
         self.dirty = true;
         Close::Ask {
-            restore: self.minimized,
+            restore: self.minimized || window_minimized,
         }
     }
 
@@ -420,10 +421,13 @@ mod tests {
         fn closing_asks_and_brings_a_minimized_window_back() {
             let now = t0();
             let mut r = shown_once(now);
-            assert_eq!(r.close(), Close::Ask { restore: false });
+            assert_eq!(r.close(false), Close::Ask { restore: false });
             assert!(r.should_request(now), "the question needs drawing");
             r.resized(false);
-            assert_eq!(r.close(), Close::Ask { restore: true });
+            assert_eq!(r.close(false), Close::Ask { restore: true });
+            // the window system knows better than our own bookkeeping
+            let mut r = shown_once(now);
+            assert_eq!(r.close(true), Close::Ask { restore: true });
         }
 
         #[test]
@@ -434,7 +438,7 @@ mod tests {
             r2.should_request(now);
             r2.begin(now, true);
             r2.failed(now);
-            assert_eq!(r2.close(), Close::Exit);
+            assert_eq!(r2.close(false), Close::Exit);
         }
     }
 }

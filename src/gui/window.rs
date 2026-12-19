@@ -23,7 +23,7 @@ use super::fontset::FontSet;
 use super::grid::{self, CellSize};
 use super::input;
 use super::picture::{Action, Close, Plan, Redraws};
-use super::raster::{Damage, Raster, copy_rects};
+use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::winit_keys;
 use crate::app::App;
 
@@ -221,7 +221,7 @@ impl Gui<'_> {
             raster.invalidate();
         }
         let app = &mut *self.app;
-        let Ok(_) = terminal.draw(|f| app.draw(f));
+        draw_frame(terminal, |f| app.draw(f));
         match present(surface, terminal.backend_mut(), &mut self.surface_size) {
             Ok(()) => {
                 self.redraws.shown();
@@ -346,7 +346,11 @@ impl ApplicationHandler for Gui<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => match self.redraws.close() {
+            WindowEvent::CloseRequested => match self.redraws.close(
+                self.window
+                    .as_ref()
+                    .is_some_and(|w| w.is_minimized() == Some(true)),
+            ) {
                 // asks like F10; `about_to_wait` closes once it is answered
                 Close::Ask { restore } => {
                     self.app.request_quit();

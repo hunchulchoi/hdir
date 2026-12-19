@@ -2,10 +2,14 @@
 //! them into a `0RGB` pixel buffer. It knows nothing about windows; the window
 //! code copies the damaged rectangles to the screen.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
+use std::rc::Rc;
 
+use ratatui::Frame;
+use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, WindowSize};
-use ratatui::buffer::{Cell, CellWidth};
+use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 use ratatui::style::Modifier;
 
@@ -46,6 +50,31 @@ enum Part {
     Tail,
 }
 
+/// Draw one frame of `terminal`, then repaint the cells that clearing a wide
+/// glyph blanked and ratatui did not send again: it compares buffers, and a
+/// cell that is "a space in this style" in both the old and the new buffer
+/// is unchanged to it, however black this renderer made it. The new buffer is
+/// the truth for those cells.
+pub fn draw_frame(terminal: &mut Terminal<Raster>, render: impl FnOnce(&mut Frame)) {
+    let orphans = Rc::clone(&terminal.backend().orphans);
+    let Ok(frame) = terminal.draw(render);
+    if orphans.borrow().is_empty() {
+        return;
+    }
+    // a wide glyph went away (scrolling Hangul names does that): a copy of
+    // the frame is small next to drawing it
+    let shown = frame.buffer.clone();
+    // repairing can clear more glyphs (a repaired wide cell): a few rounds
+    for _ in 0..4 {
+        let todo = std::mem::take(&mut *orphans.borrow_mut());
+        if todo.is_empty() {
+            break;
+        }
+        terminal.backend_mut().repair(&shown, &todo);
+    }
+    orphans.borrow_mut().clear();
+}
+
 pub struct Raster {
     glyphs: Glyphs,
     cell: CellSize,
@@ -61,6 +90,8 @@ pub struct Raster {
     dirty: Vec<Option<(u16, u16)>>,
     /// Everything is damaged (after a resize, a clear or an invalidate).
     all_dirty: bool,
+    /// Cells blanked because a wide glyph over them went away; see [`draw_frame`].
+    orphans: Rc<RefCell<Vec<(u16, u16)>>>,
 }
 
 impl Raster {
@@ -81,6 +112,7 @@ impl Raster {
             parts: Vec::new(),
             dirty: Vec::new(),
             all_dirty: true,
+            orphans: Rc::default(),
         }
     }
 
@@ -211,6 +243,20 @@ impl Raster {
         }
         for cx in from..to {
             self.blank(cx, y);
+            self.orphans.borrow_mut().push((cx, y));
+        }
+    }
+
+    /// Show what `shown` holds at the `cells`, where it differs from the picture.
+    fn repair(&mut self, shown: &Buffer, cells: &[(u16, u16)]) {
+        for &(x, y) in cells {
+            let i = usize::from(y) * usize::from(self.cols) + usize::from(x);
+            // under the right half of a wide glyph drawn since: ratatui counts
+            // that cell as hidden, whatever its buffer holds (a box border)
+            if x < shown.area.width && y < shown.area.height && self.parts[i] != Part::Tail {
+                let cell = shown[(x, y)].clone();
+                self.put(x, y, &cell);
+            }
         }
     }
 
@@ -392,6 +438,7 @@ impl Backend for Raster {
 mod tests {
     use ratatui::Terminal;
     use ratatui::style::{Color, Modifier, Style};
+    use ratatui::widgets::Paragraph;
 
     use super::super::fakefont::FakeFont;
     use super::*;
@@ -417,12 +464,11 @@ mod tests {
     }
 
     fn draw(t: &mut Terminal<Raster>, frame: &Frame) {
-        t.draw(|f| {
+        draw_frame(t, |f| {
             for (x, y, s, style) in frame {
                 f.buffer_mut().set_string(*x, *y, s, *style);
             }
-        })
-        .unwrap();
+        });
     }
 
     fn plain(x: u16, y: u16, s: &str) -> (u16, u16, String, Style) {
@@ -1025,6 +1071,121 @@ mod tests {
         }
     }
 
+    /// Lines drawn the way the app draws a status line: a `Paragraph` whose
+    /// style also covers the cells behind wide characters.
+    fn paragraphs(t: &mut Terminal<Raster>, lines: &[String], style: Style) {
+        draw_frame(t, |f| {
+            for (y, line) in lines.iter().enumerate() {
+                let area = ratatui::layout::Rect::new(0, y as u16, f.area().width, 1);
+                f.render_widget(Paragraph::new(line.as_str()).style(style), area);
+            }
+        });
+    }
+
+    #[test]
+    fn a_wide_character_that_moves_left_leaves_no_black_cell() {
+        let style = Style::new().fg(Color::Gray).bg(BG);
+        for (cw, ch) in SIZES {
+            let mut t = term(cw, ch, 16, 1);
+            // what a window showing only the damaged rectangles would hold
+            let mut screen = t.backend().pixels().to_vec();
+            for text in [
+                "휴지통: 10개",
+                "휴지통: 9개",
+                "휴지통: 10개",
+                "휴지통: 1개",
+                "a",
+            ] {
+                let lines = vec![text.to_string()];
+                paragraphs(&mut t, &lines, style);
+                let r = t.backend_mut();
+                match r.damage() {
+                    Damage::Full => screen.copy_from_slice(r.pixels()),
+                    Damage::Rects(rects) => {
+                        let stride = r.px_size().0 as usize;
+                        copy_rects(&mut screen, r.pixels(), stride, &rects);
+                    }
+                    Damage::None => {}
+                }
+                r.clear_damage();
+                assert!(
+                    screen == r.pixels(),
+                    "{cw}x{ch}: {text}: damage missed a cell"
+                );
+                let mut scratch = term(cw, ch, 16, 1);
+                paragraphs(&mut scratch, &lines, style);
+                assert!(
+                    t.backend().pixels() == scratch.backend().pixels(),
+                    "{cw}x{ch}: {text}"
+                );
+            }
+        }
+    }
+
+    /// A box whose left border lies on the right half of a wide character,
+    /// opened, the text changing under it, and closed again.
+    #[test]
+    fn a_box_over_half_a_wide_character_leaves_nothing_behind() {
+        let style = Style::new().fg(Color::Gray).bg(BG);
+        let draw = |t: &mut Terminal<Raster>, text: &str, open: bool| {
+            draw_frame(t, |f| {
+                f.render_widget(Paragraph::new([text; 4].join("\n")).style(style), f.area());
+                if open {
+                    let at = ratatui::layout::Rect::new(3, 0, 6, 4);
+                    f.render_widget(ratatui::widgets::Clear, at);
+                    f.render_widget(ratatui::widgets::Block::bordered().style(style), at);
+                }
+            });
+        };
+        for (cw, ch) in SIZES {
+            let mut t = term(cw, ch, 14, 4);
+            for (text, open) in [
+                ("한글한글한글", false),
+                ("한글한글한글", true),
+                ("한한글글한글", true),
+                ("한한글글한글", false),
+                ("한글한글한글", true),
+                ("a한글한글", true),
+                ("a한글한글", false),
+            ] {
+                draw(&mut t, text, open);
+                let mut scratch = term(cw, ch, 14, 4);
+                draw(&mut scratch, text, open);
+                assert!(
+                    t.backend().pixels() == scratch.backend().pixels(),
+                    "{cw}x{ch}: {text} open={open}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hangul_status_lines_of_changing_lengths_equal_a_full_redraw() {
+        const POOL: [&str; 8] = ["한", "글", "개", "a", "1", " ", "─", "x\u{301}"];
+        let style = Style::new().fg(Color::Gray).bg(BG);
+        for (cw, ch) in [(8, 16), (11, 22)] {
+            let (cols, rows) = (18u16, 3usize);
+            let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+            let mut t = term(cw, ch, cols, rows as u16);
+            for step in 0..120 {
+                let lines: Vec<String> = (0..rows)
+                    .map(|_| {
+                        (0..rng.below(14))
+                            .map(|_| POOL[rng.below(POOL.len())])
+                            .collect()
+                    })
+                    .collect();
+                paragraphs(&mut t, &lines, style);
+                let mut scratch = term(cw, ch, cols, rows as u16);
+                paragraphs(&mut scratch, &lines, style);
+                assert!(
+                    t.backend().pixels() == scratch.backend().pixels(),
+                    "{cw}x{ch} step {step}: {lines:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_symbol_three_cells_wide_repaints_all_its_cells() {
         for (cw, ch) in SIZES {
@@ -1210,13 +1371,12 @@ mod tests {
                     frame.retain(|(x, y, _, _)| (x + y) % 2 == 0);
                 }
                 let mut shown = None;
-                t.draw(|f| {
+                draw_frame(&mut t, |f| {
                     for (x, y, s, style) in &frame {
                         f.buffer_mut().set_string(*x, *y, s, *style);
                     }
                     shown = Some(f.buffer_mut().clone());
-                })
-                .unwrap();
+                });
                 // what ratatui holds is what a fresh terminal must draw
                 let b = shown.unwrap();
                 let mut cells: Frame = Vec::new();

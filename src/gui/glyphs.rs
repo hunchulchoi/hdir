@@ -85,7 +85,7 @@ impl Glyphs {
         let mut chars = symbol.chars();
         match (chars.next(), chars.next()) {
             (None, _) => {}
-            (Some(ch), None) => self.part(ch, cells, flags, false, f),
+            (Some(ch), None) => self.part(ch, cells, 0, flags, false, f),
             _ => {
                 // decomposed Hangul (macOS file names) and accents compose first
                 let mut composed: Vec<char> = symbol.nfc().collect();
@@ -101,27 +101,42 @@ impl Glyphs {
                     .skip(1)
                     .filter(|c| matches!(c, '\u{FF9E}' | '\u{FF9F}'))
                     .count() as u32;
+                let base = cells.saturating_sub(voiced).max(1);
+                // each voiced mark takes the next cell after the base
+                let mut slot = base;
                 for (i, &ch) in composed.iter().enumerate() {
-                    let own = if i == 0 {
-                        cells.saturating_sub(voiced).max(1)
-                    } else {
-                        cells
-                    };
-                    self.part(ch, own, flags, i > 0, f);
+                    let own = if i == 0 { base } else { cells };
+                    self.part(ch, own, slot, flags, i > 0, f);
+                    if i > 0 && matches!(ch, '\u{FF9E}' | '\u{FF9F}') {
+                        slot += 1;
+                    }
                 }
             }
         }
     }
 
-    fn part(&mut self, ch: char, cells: u32, flags: u64, later: bool, f: &mut dyn FnMut(&Mask)) {
+    fn part(
+        &mut self,
+        ch: char,
+        cells: u32,
+        slot: u32,
+        flags: u64,
+        later: bool,
+        f: &mut dyn FnMut(&Mask),
+    ) {
         // a character without width (a combining mark) is laid over the one before
         // except halfwidth katakana voiced marks: ratatui gives them a cell
         let next_cell = later && matches!(ch, '\u{FF9E}' | '\u{FF9F}');
         let mark = (later || ch.width() == Some(0)) && !next_cell;
         let flags = flags | (u64::from(mark) * MARK) | (u64::from(next_cell) * NEXT_CELL);
-        let key = u64::from(ch) | u64::from(cells) << 24 | flags << 40;
+        let slot = if next_cell { slot } else { 0 };
+        let key = u64::from(ch) | u64::from(cells) << 24 | flags << 40 | u64::from(slot) << 48;
         if !self.map.contains_key(&key) {
-            let m = self.build(ch, cells, flags);
+            let m = self.build(ch, cells, slot, flags);
+            if mark && m.is_empty() && !self.src.has(ch) {
+                f(&m); // not kept: the fallback font may be read later
+                return;
+            }
             let size = m.bytes();
             if size > self.limit {
                 f(&m); // too big to keep: drawn once
@@ -153,17 +168,23 @@ impl Glyphs {
     }
 
     /// The mask of one character, inside its box.
-    fn build(&self, ch: char, cells: u32, flags: u64) -> Mask {
+    fn build(&self, ch: char, cells: u32, slot: u32, flags: u64) -> Mask {
         let (bw, bh) = (cells * self.cell_w, self.cell_h);
         if flags & NEXT_CELL != 0 {
-            let own = self.build(ch, 1, flags & !NEXT_CELL);
-            return own.moved(self.cell_w as i32, 0).cropped_to_box(bw, bh);
+            let own = self.build(ch, 1, 0, flags & !NEXT_CELL);
+            return own
+                .moved((slot * self.cell_w) as i32, 0)
+                .cropped_to_box(bw, bh);
         }
         let (bold, italic, mark) = (flags & BOLD != 0, flags & ITALIC != 0, flags & MARK != 0);
         if !mark && let Some(m) = boxdraw::mask(ch, bw, bh) {
             return m;
         }
-        if ch.is_whitespace() || ch.is_control() {
+        // blank by design: spaces, controls and the Hangul/Halfwidth fillers
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+        {
             return Mask::empty();
         }
         // the outline at `scale`, bolder if the font has no bold face
@@ -475,6 +496,34 @@ mod tests {
     }
 
     #[test]
+    fn voiced_marks_follow_the_whole_base_and_take_successive_cells() {
+        for (w, h) in SIZES {
+            let mut g = glyphs(w, h);
+            // a fullwidth base (two cells) and one mark: the mark is in cell 2
+            let ms = masks(&mut g, "한\u{FF9E}", 3, false, false);
+            assert_eq!(ms.len(), 2, "{w}x{h}");
+            assert!(ms[1].x >= 2 * w as i32, "{w}x{h}: {:?}", ms[1]);
+            assert!(inside(&ms[1], 3 * w, h));
+            // two marks after a narrow base: cells 1 and 2
+            let ms = masks(&mut g, "a\u{FF9E}\u{FF9F}", 3, false, false);
+            assert_eq!(ms.len(), 3, "{w}x{h}");
+            assert!(ms[1].x >= w as i32 && ms[1].x + ms[1].w as i32 <= 2 * w as i32);
+            assert!(ms[2].x >= 2 * w as i32, "{w}x{h}: {:?}", ms[2]);
+        }
+    }
+
+    #[test]
+    fn blank_filler_characters_show_nothing() {
+        let mut g = glyphs(10, 20);
+        for ch in ['\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}'] {
+            for cells in [1, 2] {
+                let ms = masks(&mut g, &ch.to_string(), cells, false, false);
+                assert!(ms.iter().all(Mask::is_empty), "{ch:?} in {cells} cells");
+            }
+        }
+    }
+
+    #[test]
     fn a_glyph_without_an_outline_that_is_not_blank_shows_the_box() {
         let mut g = glyphs(10, 20);
         let ms = masks(&mut g, "\u{E001}", 1, false, false);
@@ -544,6 +593,31 @@ mod tests {
             "later paints only look the character up"
         );
         assert!(src.has.get() >= 6, "the cheap check ran each time");
+    }
+
+    #[test]
+    fn a_mark_no_font_had_is_looked_up_again() {
+        // the fallback font may be loaded later
+        struct Later(std::rc::Rc<std::cell::Cell<bool>>, FakeFont);
+        impl GlyphSource for Later {
+            fn baseline(&self) -> i32 {
+                self.1.baseline()
+            }
+            fn glyph(&self, c: char, b: bool, s: f32) -> Option<Glyph> {
+                let known = c != '\u{302}' || self.0.get();
+                known.then(|| self.1.glyph('a', b, s)).flatten()
+            }
+        }
+        let loaded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let src = Later(loaded.clone(), FakeFont::new(10, 20));
+        let mut g = Glyphs::new(Box::new(src), 10, 20, 1 << 20);
+        let drawn = |g: &mut Glyphs| {
+            let ms = masks(g, "x\u{302}", 1, false, false);
+            ms.iter().filter(|m| !m.is_empty()).count()
+        };
+        assert_eq!(drawn(&mut g), 1, "only the base");
+        loaded.set(true);
+        assert_eq!(drawn(&mut g), 2, "the mark too, once a font has it");
     }
 
     #[test]
