@@ -1540,7 +1540,7 @@ pub struct App {
     /// Favorite folders (`favorites.toml`).
     pub favorites: crate::places::Hotlist,
     /// Local folders visited in this run.
-    history: crate::places::History,
+    pub(crate) history: crate::places::History,
     /// The open directory tree (Alt+F10).
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
@@ -1566,7 +1566,7 @@ pub struct App {
     pub dir_jump: Option<crate::dirjump_view::DirJumpView>,
     /// hdir's own record of the folders visited (frecency), saved in
     /// `visits.toml`.
-    visits: crate::frecency::Frecency,
+    pub(crate) visits: crate::frecency::Frecency,
     /// Per panel: the folder being watched and since when (unix seconds):
     /// it counts as a visit once the user stayed [`VISIT_DWELL_SECS`].
     visit_watch: [Option<VisitWatch>; 2],
@@ -1669,6 +1669,8 @@ pub struct App {
     /// Watches the local folders the panels show (`auto_refresh`). Off until
     /// [`App::enable_auto_refresh`]; tests inject a fake.
     pub watch: crate::watch::WatchState,
+    /// Going back to the last place (HDIR-215).
+    pub restore: crate::restore::Session,
 }
 
 /// A prompt answered after its panels moved (a connect or a load landed).
@@ -2013,6 +2015,7 @@ impl App {
             splash_wanted: false,
             splash: None,
             watch: crate::watch::WatchState::off(),
+            restore: crate::restore::Session::default(),
         }
     }
 
@@ -2066,6 +2069,7 @@ impl App {
         {
             self.visits = crate::frecency::load(dir).db;
         }
+        self.begin_restore();
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
@@ -2317,8 +2321,11 @@ impl App {
                 continue;
             }
             if self.seen[i].as_ref() != Some(&p.cwd) {
-                self.seen[i] = Some(p.cwd.clone());
-                self.history.visit(&crate::platform::shown_path(&p.cwd));
+                let cwd = p.cwd.clone();
+                self.seen[i] = Some(cwd.clone());
+                if !self.restored_here(i) {
+                    self.history.visit(&crate::platform::shown_path(&cwd));
+                }
             }
         }
     }
@@ -2822,6 +2829,203 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         true
+    }
+
+    // ---- HDIR-215: go back to the last place ----
+
+    /// Ask for the last place: which program this is, and whether a folder
+    /// was given on the command line. [`App::configure`] decides, once it
+    /// has read the `restore` setting. An `App` that never asks (tests)
+    /// restores nothing and saves nothing.
+    pub fn want_restore(&mut self, program: crate::restore::Program, arg_given: bool) {
+        self.restore.run = Some(crate::restore::Run { program, arg_given });
+    }
+
+    /// Read the saved place and look for its folders on workers; the window
+    /// is up on the start folder meanwhile. Synchronous file IO on the
+    /// config folder only, like the favorites: a saved folder is never
+    /// touched here.
+    fn begin_restore(&mut self) {
+        let Some(run) = self.restore.run else {
+            return;
+        };
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        if !self.settings.restore.applies(run.program) {
+            return;
+        }
+        let Some(saved) = crate::restore::load(&dir) else {
+            return;
+        };
+        let plan = crate::restore::plan(&saved, run.keeps_start());
+        if plan.places.iter().all(Option::is_none) {
+            return;
+        }
+        self.active = plan.active;
+        self.restore.from = [
+            Some(self.panels[0].cwd.clone()),
+            Some(self.panels[1].cwd.clone()),
+        ];
+        self.restore.pending = Some(crate::restore::Pending::start(
+            &plan.places,
+            Arc::clone(&self.place_check),
+            (self.mono)(),
+            self.restore.wait,
+        ));
+    }
+
+    fn tick_restore(&mut self) -> bool {
+        // a panel that moved once has made its choice, even if it comes back
+        for i in 0..2 {
+            let cwd = &self.panels[i].cwd;
+            if self.restore.from[i].as_ref().is_some_and(|f| f != cwd) {
+                self.restore.from[i] = None;
+            }
+            if self.restore.held[i].as_ref().is_some_and(|h| h.cwd != *cwd) {
+                self.restore.held[i] = None;
+            }
+        }
+        // the folder must not change under a question or a command being
+        // typed: the answer is taken when that is closed
+        if self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some() {
+            return false;
+        }
+        let Some(pending) = self.restore.pending.as_mut() else {
+            return false;
+        };
+        let outcomes = pending.poll((self.mono)());
+        if pending.is_done() {
+            self.restore.pending = None;
+        }
+        let mut changed = false;
+        for o in outcomes {
+            changed |= self.apply_restore(o);
+        }
+        changed
+    }
+
+    /// One saved place has an answer: go there, unless the user got to the
+    /// panel first.
+    fn apply_restore(&mut self, o: crate::restore::Outcome) -> bool {
+        use crate::restore::{Held, Kind};
+        let i = o.panel;
+        let p = &self.panels[i];
+        let untouched = self.restore.from[i].as_ref() == Some(&p.cwd)
+            // reading its own folder again is not a move
+            && p.loading
+                .as_ref()
+                .is_none_or(|r| r.quiet || r.kind == LoadKind::Reload)
+            && p.selected.is_empty()
+            && matches!(p.location, Location::Local)
+            && self.trash_views[i].is_none();
+        if !untouched {
+            return false;
+        }
+        let shown = ui::tilde_path(&o.wanted.dir);
+        let note = match &o.kind {
+            Kind::Exact => None,
+            Kind::Parent(_) => Some(crate::tr!(
+                "저장된 폴더가 없어 상위 폴더로 감: {shown}",
+                "The saved folder is gone, went to the folder above: {shown}"
+            )),
+            Kind::Missing => Some(crate::tr!(
+                "저장된 폴더를 찾을 수 없음: {shown}",
+                "Saved folder not found: {shown}"
+            )),
+            Kind::TimedOut => Some(crate::tr!(
+                "저장된 폴더가 응답하지 않아 현재 폴더에 머묾: {shown}",
+                "The saved folder did not answer, staying here: {shown}"
+            )),
+        };
+        let (dir, name) = match o.kind {
+            Kind::Exact => (o.wanted.dir.clone(), o.wanted.name.clone()),
+            // the name belongs to the folder that is gone
+            Kind::Parent(ref d) => (d.clone(), None),
+            Kind::Missing | Kind::TimedOut => {
+                // not forgotten: the file keeps it while the panel stays
+                self.restore.held[i] = Some(Held {
+                    cwd: self.panels[i].cwd.clone(),
+                    place: o.wanted,
+                });
+                if self.status.is_none() {
+                    self.status = note;
+                }
+                return true;
+            }
+        };
+        // not `go_local_dir`: that clears the status (a config warning)
+        let id = self.next_id();
+        let req = self.panels[i].begin_change_dir(id, dir, name, LoadKind::Enter);
+        self.restore.landed[i] = Some(req.dir.clone());
+        self.dispatch(i, req);
+        if self.status.is_none() {
+            self.status = note;
+        }
+        true
+    }
+
+    /// Whether panel `i`, done loading, shows the folder the program took it
+    /// back to: not a visit of the user's. Leaving it once ends that.
+    fn restored_here(&mut self, i: usize) -> bool {
+        let here = self.restore.landed[i].as_ref() == Some(&self.panels[i].cwd);
+        if !here {
+            self.restore.landed[i] = None;
+        }
+        here
+    }
+
+    /// The place to save at the end of the run: `None` when this program does
+    /// not restore (the `restore` setting), or there is nowhere to save.
+    pub fn place_to_save(&self) -> Option<(PathBuf, crate::restore::Saved)> {
+        use crate::restore::{Showing, keep_unreached, place_of};
+        let run = self.restore.run?;
+        if !self.settings.restore.applies(run.program) {
+            return None;
+        }
+        let dir = self.config_dir.clone()?;
+        let mut panels = [None, None];
+        for (i, slot) in panels.iter_mut().enumerate() {
+            let p = &self.panels[i];
+            let showing = match &p.location {
+                Location::Remote(_) => Showing::Remote {
+                    last_local: self.local_cwds[i].clone(),
+                },
+                Location::Archive(a) => Showing::Archive {
+                    file: a.path.clone(),
+                },
+                Location::List(_) => Showing::List,
+                _ if self.trash_views[i].is_some() => Showing::Trash,
+                _ => Showing::Folder,
+            };
+            // a folder still being entered is where the user is going
+            let (cwd, focus) = match (&showing, &p.loading) {
+                (Showing::Folder, Some(req))
+                    if !req.quiet && req.kind != LoadKind::Reload && req.location.is_none() =>
+                {
+                    (req.dir.as_path(), req.focus.as_deref())
+                }
+                _ => (p.cwd.as_path(), p.current().map(|e| e.os_name.as_os_str())),
+            };
+            let current = place_of(&showing, cwd, focus);
+            *slot = keep_unreached(
+                current,
+                cwd,
+                self.restore
+                    .pending
+                    .as_ref()
+                    .and_then(|x| x.waiting_for(i))
+                    .zip(self.restore.from[i].as_deref()),
+                self.restore.held[i].as_ref(),
+            );
+        }
+        Some((
+            dir,
+            crate::restore::Saved {
+                active: self.active.min(1),
+                panels,
+            },
+        ))
     }
 
     /// Take the active panel to the local folder `dir`. A missing folder is
@@ -3697,7 +3901,8 @@ impl App {
     /// picked in the folder jump once it is shown. A folder only passed
     /// through (Enter, Backspace, a fast walk up a tree) is not counted, a
     /// reload of the same folder is not a new visit, and a folder counts once
-    /// per stay. Only local folders are counted (not a remote, archive or
+    /// per stay. A folder the program went back to at start (`restore`) is not
+    /// counted until the user comes to it again. Only local folders are counted (not a remote, archive or
     /// trash panel, nor a path that is not UTF-8).
     fn track_visits(&mut self) {
         if !self.settings.dir_jump.history {
@@ -3722,10 +3927,11 @@ impl App {
                 .is_some_and(|(idx, path)| *idx == i && crate::platform::same_dir(path, &cwd));
             let stays = self.visit_watch[i].as_ref().is_some_and(|w| w.path == cwd);
             if !stays {
+                let counted = self.restored_here(i);
                 self.visit_watch[i] = Some(VisitWatch {
                     path: cwd.clone(),
                     since: now,
-                    counted: false,
+                    counted,
                 });
             }
             let due = self.visit_watch[i].as_ref().is_some_and(|w| {
@@ -9517,6 +9723,7 @@ impl App {
             | self.tick_search()
             | self.tick_jump()
             | self.tick_dir_jump()
+            | self.tick_restore()
             | self.tick_compare()
             | self.tick_dircmp()
             | self.tick_checksum()
