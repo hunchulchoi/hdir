@@ -52,8 +52,8 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 
 ## 6. Linux 테스트
 - 로컬은 macOS. Linux 동작(renameat2, non-UTF-8 파일명, FIFO, 대소문자 구분 FS, 원격 `find -printf` 등)은 Linux 컴퓨터에서 검증한다.
-- 기본: Ubuntu 컴퓨터 `choi-MINI-S`의 Claude 세션이 실행한다(ssh 접속은 열려 있지 않음). 브랜치를 push하고 커밋 SHA를 알려 주면, 그 세션이 별도 워크트리에서 게이트를 돌려 통과 수와 실패 원문을 알려 준다.
-- 예비: stage 서버. `choi-MINI-S`를 쓸 수 없을 때만 쓴다(2026-12-19 유선 랜 끊김이 잦았음). 실제 ssh 테스트의 접속 상대는 계속 stage다.
+- 기본: Ubuntu 컴퓨터의 게이트 전용 clone `/home/choi/workspace/project/hdir-gate-mac`에서 아래 stage와 같은 순서로 실행한다. 접속 주소는 공개 리포라 적지 않는다(모르면 사용자에게 묻는다). 그 컴퓨터의 다른 hdir 폴더는 다른 세션이 쓰므로 건드리지 않는다.
+- 예비: stage 서버. 기본 컴퓨터를 쓸 수 없을 때만 쓴다(2026-12-19 유선 랜 끊김이 잦았음). 실제 ssh 테스트의 접속 상대는 계속 stage다.
   - `ssh choi@stage.devfor.link`, 경로 `/home/choi/workspace/project/hdir` (origin = GitHub 리포 clone)
   ```sh
   git push

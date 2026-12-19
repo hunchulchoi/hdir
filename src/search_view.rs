@@ -310,12 +310,16 @@ impl SearchView {
         if self.running() {
             // what was found and is still queued stays (workers send no
             // more once the flag is up)
+            let mut ended = None;
             while let Ok(msg) = self.rx.try_recv() {
-                if let Msg::Hit(h) = msg {
-                    self.hits.push(h);
+                match msg {
+                    Msg::Hit(h) => self.hits.push(h),
+                    Msg::Done(s) => ended = Some(s),
                 }
             }
-            self.state = State::Cancelled;
+            // the search had finished already: it stays how it ended
+            // ("there are more", what was not read), not "stopped"
+            self.state = ended.map_or(State::Cancelled, State::Done);
             self.sort();
         }
     }
@@ -337,13 +341,13 @@ impl SearchView {
         self.cursor = self.hits.len().saturating_sub(1);
     }
 
-    /// "Searching… 3 found" / "5000 found · only the first 5000 found, there are more" ...
+    /// "Searching… 3 found" / "5000 found · first 5000 only, more exist" ...
     pub fn status(&self) -> String {
         let n = self.hits.len();
         match self.state {
             State::Waiting => crate::tr!(
-                "대기 중… 이전 탐색이 응답하지 않는 폴더에서 멈춰 있을 수 있음",
-                "Waiting… an earlier search may be stuck on a folder that does not respond"
+                "대기 중… 응답 없는 폴더에서 이전 탐색이 멈춘 듯",
+                "Waiting… earlier search stuck? (folder not answering)"
             ),
             State::Running => crate::tr!("검색 중… {n}개", "Searching… {n} found"),
             State::Cancelled => crate::tr!("{n}개 찾음 (중단됨)", "{n} found (stopped)"),
@@ -356,7 +360,7 @@ impl SearchView {
                 if s.capped {
                     out.push_str(&crate::tr!(
                         " · 처음 {}개만 표시 (더 있음)",
-                        " · only the first {} found, there are more",
+                        " · first {} only, more exist",
                         search::MAX_RESULTS
                     ));
                 }
@@ -582,7 +586,7 @@ mod tests {
         });
         assert_eq!(
             v.status(),
-            "1 found · only the first 5000 found, there are more · 2 not read"
+            "1 found · first 5000 only, more exist · 2 not read"
         );
         v.state = State::Done(Summary::default());
         assert_eq!(v.status(), "1 found");
@@ -816,7 +820,7 @@ mod tests {
         assert!(v.running(), "it can be stopped, and counts as busy");
         assert!(v.status().contains("Waiting"), "{}", v.status());
         assert!(
-            v.status().contains("not respond"),
+            v.status().contains("not answering"),
             "it says why: {}",
             v.status()
         );
@@ -952,10 +956,34 @@ mod tests {
             v.text = None;
             let rows = drawn(&mut v, 80, 5);
             let want = match lang {
-                crate::i18n::Lang::En => "only the first 5000 found, there are more",
+                crate::i18n::Lang::En => "first 5000 only, more exist",
                 crate::i18n::Lang::Ko => "처음 5000개만 표시 (더 있음)",
             };
             assert!(rows[0].contains(want), "{lang:?}: {rows:?}");
+            assert!(rows[0].contains("*.h @ /r"), "pattern and folder: {rows:?}");
+            // waiting: the pattern and the folder still show
+            v.state = State::Waiting;
+            let rows = drawn(&mut v, 80, 5);
+            assert!(rows[0].contains("*.h @ /r"), "{lang:?}: {rows:?}");
         }
+    }
+
+    #[test]
+    fn esc_with_the_end_already_queued_keeps_how_the_search_ended() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let (mut v, tx) = fed(vec![], State::Running);
+        send_hits(&tx, &["b", "a"]);
+        let sum = Summary {
+            found: 2,
+            capped: true,
+            skipped: 3,
+            cancelled: false,
+        };
+        tx.send(Msg::Done(sum)).unwrap();
+        v.cancel();
+        assert_eq!(v.state, State::Done(sum), "it had finished");
+        assert_eq!(rels(&v), ["a", "b"]);
+        assert!(v.status().contains("more exist"), "{}", v.status());
+        assert!(v.status().contains("3 not read"), "{}", v.status());
     }
 }
