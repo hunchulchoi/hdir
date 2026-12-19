@@ -413,6 +413,19 @@ pub struct EditJob {
     pub name: OsString,
 }
 
+/// Whether icons are on for `mode`: a front end's own answer for `auto`,
+/// otherwise the terminal check.
+fn resolve_icons_with(
+    resolve: fn(crate::icons::IconMode) -> bool,
+    auto: Option<bool>,
+    mode: crate::icons::IconMode,
+) -> bool {
+    match (mode, auto) {
+        (crate::icons::IconMode::Auto, Some(on)) => on,
+        _ => resolve(mode),
+    }
+}
+
 /// The single background copy/move job.
 pub struct RunningJob {
     pub handle: JobHandle,
@@ -616,6 +629,9 @@ pub struct App {
     icons_on: bool,
     /// Resolves the setting; the real terminal check, a stub in tests.
     icons_resolve: fn(crate::icons::IconMode) -> bool,
+    /// What `auto` means when the front end knows its font (see
+    /// [`App::set_auto_icons`]); `None` = ask `icons_resolve`.
+    icons_auto: Option<bool>,
     /// Terminal supports 24-bit color; otherwise themes are mapped to 256.
     truecolor: bool,
     /// A full-screen text page (help, key settings, warnings) over the panels.
@@ -808,6 +824,7 @@ impl App {
             } else {
                 crate::nerdfont::system_resolve
             },
+            icons_auto: None,
             truecolor: true,
             screen: None,
             editor_vars: (std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok()),
@@ -926,11 +943,11 @@ impl App {
             return;
         }
         let dir = self.config_dir.clone();
-        let resolve_icons = self.icons_resolve;
+        let (resolve_icons, auto) = (self.icons_resolve, self.icons_auto);
         self.task = Some(BgTask::spawn(BgKind::ConfigReload, move || {
             let settings = config::load_settings(dir.as_deref());
             // `auto` reads a file, so it is decided here, off the UI thread
-            let icons_on = resolve_icons(settings.icons);
+            let icons_on = resolve_icons_with(resolve_icons, auto, settings.icons);
             BgResult::Settings(Box::new(settings), icons_on)
         }));
         self.status = Some(crate::i18n::t("설정 읽는 중…", "Reloading config…").into());
@@ -1635,12 +1652,38 @@ impl App {
         self.apply_theme();
     }
 
+    /// A front end that knows its font (the GUI) says what `icons = auto`
+    /// means: `Some(true)` on, `Some(false)` off. `None` (the default) asks the
+    /// terminal. Call before [`App::configure`].
+    pub fn set_auto_icons(&mut self, auto: Option<bool>) {
+        self.icons_auto = auto;
+    }
+
+    /// Drop a queued edit, shell, run or master connect without running it,
+    /// for a front end that cannot suspend into a terminal. Returns whether
+    /// anything was queued; the status line then says `why`.
+    pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
+        let mut any = self.pending_edit.take().is_some();
+        self.pending_remote_edit = None;
+        any |= self.pending_shell.take().is_some();
+        any |= self.pending_run.take().is_some();
+        for job in std::mem::take(&mut self.pending_master) {
+            self.connecting[job.idx] = None;
+            any = true;
+        }
+        if any {
+            self.status = Some(why.to_string());
+        }
+        any
+    }
+
     /// Decide whether the lists show icons for the current `icons` setting.
     /// `auto` reads Windows Terminal's settings file, so this is only for
     /// startup (before the first draw); a reload resolves it on the
     /// background runner and carries the result.
     fn apply_icons(&mut self) {
-        self.icons_on = (self.icons_resolve)(self.settings.icons);
+        self.icons_on =
+            resolve_icons_with(self.icons_resolve, self.icons_auto, self.settings.icons);
     }
 
     /// The config's `lang`, or the startup language when it has none.
@@ -5277,6 +5320,146 @@ mod tests {
         app.reload_config();
         settle_task(&mut app);
         assert!(app.icons_on);
+    }
+
+    #[test]
+    fn the_front_end_decides_what_auto_icons_means() {
+        let (_t, mut app) = fixture();
+        app.set_auto_icons(Some(true));
+        let cfg = config_with("");
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        assert!(app.icons_on, "auto follows the front end");
+        // an explicit setting still wins
+        fs::write(cfg.path().join("config.toml"), "icons = \"none\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+        // and so does `auto` on a reload, resolved on the worker
+        fs::write(cfg.path().join("config.toml"), "icons = \"auto\"\n").unwrap();
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(app.icons_on);
+        app.set_auto_icons(Some(false));
+        app.reload_config();
+        settle_task(&mut app);
+        assert!(!app.icons_on);
+    }
+
+    #[test]
+    fn without_a_front_end_decision_auto_asks_the_terminal_check() {
+        let (_t, mut app) = fixture();
+        app.icons_resolve = |m| m == crate::icons::IconMode::Auto;
+        let cfg = config_with("");
+        app.configure(Some(cfg.path().to_path_buf()), None);
+        assert!(app.icons_on);
+    }
+
+    fn queue_every_pending_action(app: &mut App) {
+        let cwd = app.panels[0].cwd.clone();
+        app.pending_edit = Some(EditJob {
+            argv: vec!["vim".into(), "a b.txt".into()],
+            panel: 0,
+            name: "a b.txt".into(),
+        });
+        app.pending_shell = Some(ShellJob {
+            cmd: "ls".into(),
+            cwd: cwd.clone(),
+            session: None,
+        });
+        app.pending_run = Some(RunJob {
+            plan: assoc::Plan::from(vec![OsString::from("open")]),
+            cwd,
+            mode: assoc::RunMode::Wait,
+            panel: 0,
+            name: "한글.txt".into(),
+            label: "open".into(),
+            temp: None,
+        });
+        app.connecting[1] = Some(7);
+        app.pending_master.push_back(ConnectJob {
+            idx: 1,
+            attempt: 7,
+            kind: ConnectKind::New {
+                server: Server {
+                    name: "prod".into(),
+                    host: "prod".into(),
+                    port: None,
+                    start_path: None,
+                    theme: None,
+                    from_ssh_config: false,
+                },
+                path: None,
+            },
+            target: SshTarget {
+                host: "prod".into(),
+                port: None,
+                control_path: PathBuf::new(),
+            },
+        });
+    }
+
+    #[test]
+    fn cancel_pending_actions_drops_every_queued_suspend_action() {
+        let (_t, mut app) = fixture();
+        queue_every_pending_action(&mut app);
+        assert!(app.cancel_pending_actions("GUI cannot do this yet"));
+        assert!(!app.has_pending_edit());
+        assert!(!app.has_pending_shell());
+        assert!(!app.has_pending_run());
+        assert!(!app.has_pending_master());
+        assert_eq!(app.connecting[1], None, "the panel is not left connecting");
+        assert_eq!(app.status.as_deref(), Some("GUI cannot do this yet"));
+    }
+
+    #[test]
+    fn cancel_pending_actions_removes_the_downloaded_temp_copies() {
+        let (_t, mut app) = fixture();
+        let edit_dir = tempfile::tempdir().unwrap();
+        let edit_local = edit_dir.path().join("a b.txt");
+        fs::write(&edit_local, "x").unwrap();
+        let edit_path = edit_dir.path().to_path_buf();
+        app.pending_edit = Some(EditJob {
+            argv: vec!["vim".into()],
+            panel: 0,
+            name: "a b.txt".into(),
+        });
+        app.pending_remote_edit = Some(RemoteEditCtx {
+            session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::fail(1, "")
+            })),
+            remote: PathBuf::from("/srv/a b.txt"),
+            copy: crate::remote_ops::EditCopy {
+                dir: edit_dir,
+                local: edit_local,
+                stamp: None,
+                remote: Vec::new(),
+            },
+        });
+        let run_dir = tempfile::tempdir().unwrap();
+        let run_path = run_dir.path().to_path_buf();
+        fs::write(run_path.join("한글.txt"), "x").unwrap();
+        app.pending_run = Some(RunJob {
+            plan: assoc::Plan::from(vec![OsString::from("open")]),
+            cwd: app.panels[0].cwd.clone(),
+            mode: assoc::RunMode::Wait,
+            panel: 0,
+            name: "한글.txt".into(),
+            label: "open".into(),
+            temp: Some(run_dir),
+        });
+        assert!(edit_path.exists() && run_path.exists());
+        assert!(app.cancel_pending_actions("no"));
+        assert!(!edit_path.exists(), "the edit copy is gone");
+        assert!(!run_path.exists(), "the run copy is gone");
+        assert!(app.pending_remote_edit.is_none());
+    }
+
+    #[test]
+    fn cancel_pending_actions_with_nothing_queued_leaves_the_status() {
+        let (_t, mut app) = fixture();
+        app.status = Some("keep".into());
+        assert!(!app.cancel_pending_actions("x"));
+        assert_eq!(app.status.as_deref(), Some("keep"));
     }
 
     #[test]

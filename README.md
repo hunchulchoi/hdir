@@ -273,6 +273,24 @@ Windows에서 서버로 올린 항목은 서버의 기본 권한(umask)으로 �
 
 원격 서버는 POSIX `sh`와 기본 유틸리티(`tar`, `find`, `stat`, `du`, `mktemp`)가 있는 Linux·macOS·BSD를 가정합니다. Linux가 아닌 서버에서는 `/tmp` 같은 공유(sticky) 폴더로 보낼 수 없습니다.
 
+## GUI 창 (시제품)
+
+같은 화면을 터미널 대신 네이티브 창에 그리는 `hdir-gui`입니다. 아직 시제품이라 기본 빌드와 설치 스크립트에는 들어 있지 않고, `gui` 기능을 켜야 빌드됩니다 (wgpu를 쓰므로 처음 빌드가 오래 걸립니다).
+
+```sh
+cargo run --release --features gui --bin hdir-gui [폴더]
+```
+
+- 글꼴은 설치된 것을 찾아 씁니다. 순서는 `D2KodingLigature Nerd Font Mono`, `D2Coding`, `Consolas`(+ 한글은 맑은 고딕). 다른 글꼴은 `HDIR_GUI_FONT=C:\경로\글꼴.ttf`로 고릅니다. 글꼴 파일은 저장소에 넣지 않습니다. Nerd Font면 `icons = auto`가 켜집니다.
+- 색은 DOS 16색(VGA) 팔레트로 그립니다.
+- 아직 안 되는 것: 마우스, 편집기(F4)·셸 명령·확장자 연결 실행·SSH 비밀번호 입력처럼 터미널이 필요한 동작(상태줄에 안내하고 취소합니다), 글꼴 크기 바꾸기, 번들 글꼴, 한글 조합 중인 글자 표시, 입력 커서 표시. Windows만 확인했습니다.
+- 창과 함께 콘솔 창도 하나 열립니다(Windows). 콘솔 창을 닫으면 hdir도 끝납니다.
+- 배율이 다른 모니터로 창을 옮겨도 글자 크기는 아직 바뀌지 않습니다(시작할 때의 배율로 고정).
+- Linux·macOS에서는 SSH 서버 연결이 키 인증이어도 취소됩니다. 연결할 때 항상 터미널이 필요한 마스터 연결을 거치기 때문이며, HDIR-159에서 다룹니다.
+- 그래픽 API는 Windows에서 DX12를 먼저 쓰고 안 되면 나머지를 씁니다. `HDIR_GUI_BACKEND=dx12|vulkan|all`로 고를 수 있습니다. 그래픽 장치를 잃으면 화면을 다시 만들고, 계속 실패하면 오류로 끝납니다. 그림이 없는 동안은 키 입력을 받지 않습니다.
+- 창 크기는 40x10 칸보다 작게 줄일 수 없습니다.
+- `HDIR_GUI_DEBUG=1`이면 첫 화면의 글자를 stderr에 찍습니다.
+
 ## 개발
 
 ```sh
@@ -281,6 +299,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 HDIR_SSH_HOST=user@host cargo test --test ssh_real -- --ignored
 # 같은 테스트를 일회용 OpenSSH 컨테이너로 (Docker 필요)
 scripts/ssh-docker-test.sh
+# GUI 시제품까지 (wgpu 때문에 오래 걸림)
+cargo clippy --all-targets --features gui -- -D warnings && cargo test --features gui
 ```
 
 - [구현 계획](docs/plan.md) · [초기 구상](docs/mvp계획.md) · [개발 룰](CLAUDE.md) · [인수인계](docs/HANDOFF.md)

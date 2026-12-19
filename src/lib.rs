@@ -10,6 +10,7 @@ pub mod config;
 pub mod dialog;
 pub mod editor;
 pub mod fs_ops;
+pub mod gui;
 pub mod i18n;
 pub mod icons;
 pub mod job;
@@ -29,6 +30,7 @@ pub mod remote_ops;
 pub mod screen;
 pub mod servers;
 pub mod session;
+pub mod startup;
 pub mod term;
 #[cfg(test)]
 pub mod testutil;
