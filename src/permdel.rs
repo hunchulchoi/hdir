@@ -242,6 +242,10 @@ pub fn system_folders() -> Vec<PathBuf> {
         "/private",
         "/private/etc",
         "/private/var",
+        "/private/tmp",
+        "/tmp",
+        "/home",
+        "/Users",
         "/cores",
         "/Volumes",
     ]
@@ -545,14 +549,48 @@ pub fn delete_all_with(
     let homes = (exists && broken.is_none()).then_some(known);
     // who is home and what is above it, by identity, once for the batch
     let danger = homes.as_deref().map(|hs| home_identities(hs, probe));
-    // the system's folders too; one that is not there or cannot be looked at
-    // is still known by its path
-    let system_ids: Vec<FileId> = system
-        .iter()
-        .filter_map(|p| (probe.id_of)(p, true).ok())
-        .collect();
+    // the system's folders too: one that is not there cannot be meant, one
+    // that cannot be looked at could be any item under another name
+    let mut system_ids: Vec<FileId> = Vec::new();
+    for p in system {
+        match (probe.id_of)(p, true) {
+            Ok(id) => system_ids.push(id),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                broken = Some(crate::tr!(
+                    "삭제 거부: 시스템 폴더를 확인할 수 없음: {}: {e}",
+                    "Refused: cannot examine a system folder: {}: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
     let system = (system, &system_ids[..]);
     let mut report = Report::default();
+    // a selection with home or a system folder in it is a mistake: nothing
+    // of it is deleted. Each item is still checked again at its turn.
+    if let (Some(homes), Some(Ok(danger))) = (homes.as_deref(), danger.as_ref()) {
+        let (bad, rest): (Vec<_>, Vec<_>) = targets
+            .iter()
+            .map(|t| (t, never(&t.path, homes, danger, system, probe)))
+            .partition(|(_, why)| why.is_some());
+        if !bad.is_empty() {
+            report.failed = bad
+                .into_iter()
+                .chain(rest)
+                .map(|(t, why)| {
+                    let why = why.unwrap_or_else(|| {
+                        crate::tr!(
+                            "지울 수 없는 항목이 함께 선택되어 아무것도 지우지 않음",
+                            "nothing was deleted: the selection holds an item that must not be"
+                        )
+                    });
+                    (t.path.clone(), why)
+                })
+                .collect();
+            return report;
+        }
+    }
     for (i, t) in targets.iter().enumerate() {
         if cancel() {
             report.cancelled = true;
@@ -583,6 +621,36 @@ pub fn delete_all_with(
         }
     }
     report
+}
+
+/// Why `path` must never be deleted, by its spelling, by where it really is
+/// and by identity. `None` also when it cannot be found: [`delete_one`]
+/// refuses that itself.
+fn never(
+    path: &Path,
+    homes: &[PathBuf],
+    danger: &[(FileId, Refusal, PathBuf)],
+    (system, system_ids): (&[PathBuf], &[FileId]),
+    probe: &Probe<'_>,
+) -> Option<String> {
+    let by_path =
+        |p: &Path| protected(p, homes).or_else(|| is_system(p, system).then_some(Refusal::System));
+    let by_id = |p: &Path| {
+        let me = (probe.id_of)(p, false).ok()?;
+        danger
+            .iter()
+            .find(|(id, _, _)| *id == me)
+            .map(|(_, why, _)| *why)
+            .or_else(|| system_ids.contains(&me).then_some(Refusal::System))
+    };
+    let why = by_path(path).or_else(|| {
+        let at = physical(path).ok()?;
+        by_path(&at).or_else(|| by_id(&at))
+    })?;
+    Some(match why {
+        Refusal::System => format!("{}: {}", why.message(), path.display()),
+        _ => why.message(),
+    })
 }
 
 enum Stop {
@@ -1235,6 +1303,11 @@ mod tests {
         for yes in [
             "/bin",
             "/usr",
+            "/usr/.",
+            "/home",
+            "/Users",
+            "/tmp",
+            "/private/tmp",
             "/usr/",
             "/etc",
             "/usr/local",
@@ -1255,7 +1328,9 @@ mod tests {
             "/Volumes/USB",
             "/home/u/usr",
             "/usrx",
-            "/tmp",
+            "/tmp/x",
+            "/home/u",
+            "/Users/u",
         ] {
             assert!(!is_system(Path::new(no), &sys), "{no}");
         }
@@ -1341,6 +1416,127 @@ mod tests {
         );
         assert!(r.deleted.is_empty() && sys.join("a.txt").exists());
         assert!(r.failed[0].1.contains("시스템 폴더"), "{:?}", r.failed);
+    }
+
+    /// A batch with a refused folder in it deletes nothing at all.
+    #[test]
+    fn one_protected_item_refuses_the_whole_batch() {
+        let t = tempdir().unwrap();
+        let home = t.path().join("home");
+        let sys = t.path().join("sys");
+        let root = dir(t.path().ancestors().last().unwrap());
+        fs::create_dir(&home).unwrap();
+        tree(&sys);
+        for bad in [dir(&sys), dir(&home), root] {
+            let f = t.path().join("f.txt");
+            fs::write(&f, "x").unwrap();
+            let r = delete_all(
+                &[file(&f), bad.clone()],
+                Some(&home),
+                std::slice::from_ref(&sys),
+                &|| false,
+                &mut |_, _| {},
+            );
+            assert!(r.deleted.is_empty() && f.exists(), "{bad:?}");
+            assert_eq!(r.failed.len(), 2);
+            assert_eq!(r.failed[0].0, bad.path, "the reason comes first");
+            assert!(r.failed[1].1.contains("아무것도 지우지 않음"), "{r:?}");
+            assert!(sys.join("a.txt").exists() && home.exists());
+        }
+    }
+
+    /// What cannot be identified cannot be ruled out; what is not there can.
+    #[test]
+    fn a_system_folder_that_cannot_be_identified_refuses_everything() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        let sys = t.path().join("sys");
+        for (kind, gone) in [
+            (io::ErrorKind::PermissionDenied, false),
+            (io::ErrorKind::NotFound, true),
+        ] {
+            fs::write(&f, "x").unwrap();
+            let probe = Probe {
+                id_of: &|p, follow| {
+                    if p == sys {
+                        Err(io::Error::from(kind))
+                    } else {
+                        file_id(p, follow)
+                    }
+                },
+                ..Probe::real()
+            };
+            let r = delete_all_with(
+                &[file(&f)],
+                Some(home.path()),
+                std::slice::from_ref(&sys),
+                &probe,
+                &|| false,
+                &mut |_, _| {},
+            );
+            assert_eq!(!f.exists(), gone, "{kind:?}: {r:?}");
+            assert_eq!(r.deleted.len(), usize::from(gone));
+        }
+    }
+
+    /// A link of the user's that leads to a system folder is only a link.
+    #[test]
+    fn a_link_to_a_system_folder_can_go() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let sys = t.path().join("sys");
+        let l = t.path().join("link");
+        tree(&sys);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sys, &l).unwrap();
+        #[cfg(windows)]
+        {
+            // a junction needs no privilege
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&l)
+                .arg(&sys)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{ok:?}");
+        }
+        let r = delete_all(
+            &[link(&l)],
+            Some(home.path()),
+            std::slice::from_ref(&sys),
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert_eq!(r.deleted, std::slice::from_ref(&l), "{r:?}");
+        assert!(fs::symlink_metadata(&l).is_err() && sys.join("a.txt").exists());
+    }
+
+    /// Other spellings of the same folder: a short 8.3 name, a dot at the
+    /// end (Windows drops it), other letter case.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn other_spellings_of_a_system_folder_are_refused() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let sys = t.path().join("System Folder");
+        tree(&sys);
+        for name in [
+            "SYSTEM~1",
+            "System Folder.",
+            "SYSTEM FOLDER",
+            "System Folder",
+        ] {
+            let r = delete_all(
+                &[dir(&t.path().join(name))],
+                Some(home.path()),
+                std::slice::from_ref(&sys),
+                &|| false,
+                &mut |_, _| {},
+            );
+            assert!(r.deleted.is_empty(), "{name}: {r:?}");
+            assert!(sys.join("sub").join("b.txt").exists(), "{name}");
+        }
     }
 
     // ---- protected(): pure, paths only ----
@@ -2291,11 +2487,12 @@ mod tests {
         let f = t.path().join("f.txt");
         fs::write(&f, "x").unwrap();
         let home = tempdir().unwrap();
-        // the listed path reads as another object than the one to delete
-        let first = std::cell::Cell::new(true);
+        // the listed path reads as another object than the one to delete: two
+        // looks in a row never agree
+        let odd = std::cell::Cell::new(false);
         let ids = |p: &Path, follow: bool| {
             let real = file_id(p, follow)?;
-            if !follow && p.file_name() == Some(OsStr::new("f.txt")) && first.replace(false) {
+            if !follow && p.file_name() == Some(OsStr::new("f.txt")) && !odd.replace(!odd.get()) {
                 return Ok(FileId(real.0, real.1 ^ 1));
             }
             Ok(real)
@@ -2314,6 +2511,7 @@ mod tests {
         );
         assert!(r.deleted.is_empty());
         assert_eq!(r.failed.len(), 1);
+        assert!(r.failed[0].1.contains("같은 항목이 아님"), "{r:?}");
         assert!(f.exists());
     }
 

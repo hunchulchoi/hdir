@@ -36030,7 +36030,7 @@ mod tests {
             yes(&mut app);
             wait_job(&mut app);
             assert!(root.join("adir").join("inner.txt").exists());
-            assert!(!root.join("f.txt").exists(), "the rest goes on");
+            assert!(root.join("f.txt").exists(), "the whole batch is refused");
             let st = app.status.clone().unwrap();
             assert!(
                 st.contains("시스템 폴더는 영구 삭제할 수 없음: ") && st.contains("adir"),
