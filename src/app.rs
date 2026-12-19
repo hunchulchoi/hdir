@@ -6741,7 +6741,21 @@ impl App {
             );
             return;
         }
+        if panel.location.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "검색 결과 목록에서는 IDE를 열 수 없음",
+                    "Cannot open an IDE on a search result list",
+                )
+                .into(),
+            );
+            return;
+        }
         let cwd = panel.cwd.clone();
+        if let Err(msg) = crate::platform::plain_only(&cwd) {
+            self.status = Some(msg);
+            return;
+        }
         let path_env = std::env::var_os("PATH");
         let ide_cmd = self.settings.ide.clone().or_else(|| {
             launcher::find_default_ide(|p| crate::clipboard::on_path(p, path_env.as_deref()))
@@ -6783,7 +6797,21 @@ impl App {
             );
             return;
         }
+        if panel.location.is_list() {
+            self.status = Some(
+                crate::i18n::t(
+                    "검색 결과 목록에서는 새 터미널을 열 수 없음",
+                    "Cannot open a terminal on a search result list",
+                )
+                .into(),
+            );
+            return;
+        }
         let cwd = panel.cwd.clone();
+        if let Err(msg) = crate::platform::plain_only(&cwd) {
+            self.status = Some(msg);
+            return;
+        }
         let path_env = std::env::var_os("PATH");
         let argv = match launcher::terminal_argv(
             launcher::TargetOs::current(),
@@ -20832,6 +20860,28 @@ mod tests {
             assert!(app.status.as_deref().is_some_and(|s| s.contains("IDE")));
             app.panel_action(Action::OpenTerminal);
             assert!(app.status.as_deref().is_some_and(|s| s.contains("터미널")));
+            assert!(rec.calls.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn open_ide_and_terminal_refuse_list_panel() {
+            let (t, mut app) =
+                configured("ide = \"code\"\nterminal = \"kitty\"\n", Some("truecolor"));
+            let rec = Arc::new(RecordLauncher {
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            app.launcher = rec.clone();
+            app.panels[0].location = Location::List(Arc::new(crate::feed::ListSession {
+                id: 1,
+                root: t.path().to_path_buf(),
+                query: "find".into(),
+                capped: false,
+                back_focus: None,
+            }));
+
+            app.panel_action(Action::OpenIde);
+            assert!(rec.calls.lock().unwrap().is_empty());
+            app.panel_action(Action::OpenTerminal);
             assert!(rec.calls.lock().unwrap().is_empty());
         }
     }

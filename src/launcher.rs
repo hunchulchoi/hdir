@@ -27,11 +27,33 @@ impl TargetOs {
     }
 }
 
-/// First GUI IDE found on `PATH`.
+/// First GUI IDE found on `PATH` for `os` (checks `.cmd` shims on Windows).
+pub fn find_default_ide_for(os: TargetOs, have: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let candidates: &[&'static str] = match os {
+        TargetOs::Windows => &["code.cmd", "code", "cursor.cmd", "cursor", "zed", "subl"],
+        TargetOs::Mac | TargetOs::Linux => &["code", "cursor", "zed", "subl"],
+    };
+    candidates.iter().copied().find(|p| have(p))
+}
+
+/// First GUI IDE found on `PATH` for the current OS.
 pub fn find_default_ide(have: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["code", "cursor", "zed", "subl"]
-        .into_iter()
-        .find(|p| have(p))
+    find_default_ide_for(TargetOs::current(), have)
+}
+
+fn substitute_dir_in_token(tok: &str, dir: &Path) -> (OsString, bool) {
+    let mut parts = tok.split("{dir}");
+    let Some(first) = parts.next() else {
+        return (OsString::new(), false);
+    };
+    let mut out = OsString::from(first);
+    let mut replaced = false;
+    for part in parts {
+        out.push(dir.as_os_str());
+        out.push(part);
+        replaced = true;
+    }
+    (out, replaced)
 }
 
 fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String> {
@@ -43,12 +65,9 @@ fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String
     let mut argv: Vec<OsString> = tokens
         .into_iter()
         .map(|tok| {
-            if tok == "{dir}" {
-                replaced = true;
-                dir.as_os_str().to_owned()
-            } else {
-                OsString::from(tok)
-            }
+            let (piece, did) = substitute_dir_in_token(tok, dir);
+            replaced |= did;
+            piece
         })
         .collect();
     if !replaced {
@@ -58,11 +77,21 @@ fn split_program_with_dir(cmd: &str, dir: &Path) -> Result<Vec<OsString>, String
 }
 
 /// Build argv to open `dir` in `program` (e.g. `"code"` or `"cursor --reuse-window"`).
+/// For Windows `.cmd` shims, passes `.` so cmd.exe never re-parses metacharacters in `dir`;
+/// `spawn_detached` sets `current_dir` to `dir`.
 pub fn ide_argv(program: &str, dir: &Path) -> Result<Vec<OsString>, String> {
+    let first = program.split_ascii_whitespace().next().unwrap_or("");
+    let is_cmd_shim = first.to_ascii_lowercase().ends_with(".cmd")
+        || first.to_ascii_lowercase().ends_with(".bat");
+    if is_cmd_shim {
+        return split_program_with_dir(program, Path::new("."));
+    }
     split_program_with_dir(program, dir)
 }
 
 /// Build argv to open a new terminal window at `dir` (spawned with `current_dir = dir`).
+/// On Windows, neither `wt.exe` nor `cmd.exe /c start` receives `dir` as an argument so
+/// `;`, `&`, `^`, `%` in folder names can never split or inject commands.
 pub fn terminal_argv(
     os: TargetOs,
     custom: Option<&str>,
@@ -81,19 +110,13 @@ pub fn terminal_argv(
         ]),
         TargetOs::Windows => {
             if have("wt.exe") {
-                Ok(vec![
-                    OsString::from("wt.exe"),
-                    OsString::from("-d"),
-                    dir.as_os_str().to_owned(),
-                ])
+                Ok(vec![OsString::from("wt.exe")])
             } else {
                 Ok(vec![
                     OsString::from("cmd.exe"),
                     OsString::from("/c"),
                     OsString::from("start"),
                     OsString::from(""),
-                    OsString::from("/D"),
-                    dir.as_os_str().to_owned(),
                     OsString::from("cmd.exe"),
                 ])
             }
@@ -476,22 +499,38 @@ mod tests {
             Ok(os_vec(&["open", "-a", "Terminal", "/work/my app"]))
         );
 
-        // Windows: wt.exe preferred, cmd.exe fallback
+        // Windows: wt.exe preferred, cmd.exe fallback — neither receives dir as an arg
+        // so `;`, `&`, `^`, `%` cannot inject commands; spawn_detached sets current_dir.
+        let win_evil = Path::new(r"C:\work\a&calc;^%PATH%");
         assert_eq!(
-            terminal_argv(TargetOs::Windows, None, dir, |p| p == "wt.exe"),
-            Ok(os_vec(&["wt.exe", "-d", "/work/my app"]))
+            terminal_argv(TargetOs::Windows, None, win_evil, |p| p == "wt.exe"),
+            Ok(os_vec(&["wt.exe"]))
         );
         assert_eq!(
-            terminal_argv(TargetOs::Windows, None, dir, |_| false),
+            terminal_argv(TargetOs::Windows, None, win_evil, |_| false),
+            Ok(os_vec(&["cmd.exe", "/c", "start", "", "cmd.exe"]))
+        );
+        // Inline {dir} substitution inside a token
+        assert_eq!(
+            terminal_argv(
+                TargetOs::Linux,
+                Some("gnome-terminal --working-directory={dir}"),
+                dir,
+                |_| false
+            ),
             Ok(os_vec(&[
-                "cmd.exe",
-                "/c",
-                "start",
-                "",
-                "/D",
-                "/work/my app",
-                "cmd.exe"
+                "gnome-terminal",
+                "--working-directory=/work/my app"
             ]))
+        );
+        // Windows .cmd IDE shim passes `.` instead of metacharacters
+        assert_eq!(
+            ide_argv("code.cmd", win_evil),
+            Ok(os_vec(&["code.cmd", "."]))
+        );
+        assert_eq!(
+            find_default_ide_for(TargetOs::Windows, |p| p == "code.cmd"),
+            Some("code.cmd")
         );
 
         // Linux fallbacks
