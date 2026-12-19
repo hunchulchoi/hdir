@@ -108,6 +108,10 @@ pub enum Action {
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
     CopyPath,
+    /// Compute SHA-256 and MD5 checksums for the cursor file on a background worker.
+    Checksum,
+    /// Compare SHA-256 and MD5 checksums of the left and right cursor files.
+    CompareChecksum,
     /// Open the active panel's folder in the configured (or default) IDE.
     OpenIde,
     /// Open a new terminal window at the active panel's folder.

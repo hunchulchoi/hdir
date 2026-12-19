@@ -51,11 +51,34 @@ pub use crate::ui::panel_rows;
 /// Reverses one op off the UI thread.
 pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 
+/// Background SHA-256 / MD5 calculation state.
+struct ChecksumJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<ChecksumResult>,
+}
+
+enum ChecksumResult {
+    Single {
+        name: String,
+        result: Result<Option<crate::checksum::Digests>, String>,
+    },
+    Compare {
+        left_name: String,
+        right_name: String,
+        result: Result<Option<(crate::checksum::Digests, crate::checksum::Digests)>, String>,
+    },
+}
+
 /// What a currently open dialog will do once answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// Checksum dialog: copy SHA-256 (0), copy MD5 (1), or close (2).
+    Checksum {
+        sha256: String,
+        md5: String,
+    },
     Mkdir {
         at: PanelsAt,
     },
@@ -1147,8 +1170,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | CompareFiles | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
             FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
             | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | OpenIde | OpenTerminal
-            | CopyPathMenu => Some(ArchiveBlock::Unsupported),
+            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum | CompareChecksum
+            | OpenIde | OpenTerminal | CopyPathMenu => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1156,7 +1179,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if other {
         return match action {
             Copy | Move => Some(ArchiveBlock::ReadOnly),
-            CompareDirs | CompareFiles => Some(ArchiveBlock::Unsupported),
+            CompareDirs | CompareFiles | CompareChecksum => Some(ArchiveBlock::Unsupported),
             _ => None,
         };
     }
@@ -1491,6 +1514,8 @@ pub struct App {
     clip_osc_rx: Receiver<(Vec<u8>, usize)>,
     clip_osc_tx: Sender<(Vec<u8>, usize)>,
     spawn_rx: Receiver<String>,
+    checksum: Option<ChecksumJob>,
+    pending_checksum: Option<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
     /// ssh ControlPath template (`cm-%C` inside a private directory).
@@ -1892,6 +1917,8 @@ impl App {
             clip_osc_tx,
             spawn_tx,
             spawn_rx,
+            checksum: None,
+            pending_checksum: None,
             cmd: Arc::new(SystemCmd),
             // Windows OpenSSH has no ControlMaster: an empty path means
             // one connection per command (see remote::uses_master)
@@ -6415,6 +6442,10 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if let Some(cs) = self.checksum.as_ref() {
+                    cs.cancel.store(true, Ordering::Relaxed);
+                    self.status =
+                        Some(crate::i18n::t("체크섬 계산 취소 중…", "Cancelling checksum…").into());
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -6540,6 +6571,8 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
+            Action::Checksum => self.start_checksum_single(),
+            Action::CompareChecksum => self.start_checksum_compare(),
             Action::OpenIde => self.open_in_ide(),
             Action::OpenTerminal => self.open_in_terminal(),
             Action::CopyPathMenu => self.open_copy_path_menu(),
@@ -7080,6 +7113,313 @@ impl App {
             Ok(()) => crate::tr!("새 터미널 열기: {name}", "Opened terminal: {name}"),
             Err(e) => crate::tr!("터미널 실행 실패: {e}", "Failed to open terminal: {e}"),
         });
+    }
+
+    fn cursor_local_file(&self, idx: usize) -> Result<(String, PathBuf), String> {
+        let p = &self.panels[idx];
+        if p.location.is_remote() {
+            return Err(crate::i18n::t(
+                "원격 파일 체크섬은 아직 지원하지 않음",
+                "Remote file checksums are not supported yet",
+            )
+            .to_string());
+        }
+        if p.location.is_archive() {
+            return Err(crate::i18n::t(
+                "압축 파일 안의 항목은 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum inside an archive",
+            )
+            .to_string());
+        }
+        let Some(entry) = p.current() else {
+            return Err(crate::i18n::t("선택된 파일 없음", "No file selected").to_string());
+        };
+        if matches!(entry.kind, EntryKind::Dir | EntryKind::Parent) {
+            return Err(crate::i18n::t(
+                "폴더는 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum of a folder",
+            )
+            .to_string());
+        }
+        if matches!(entry.kind, EntryKind::Symlink { .. }) {
+            return Err(crate::i18n::t(
+                "심볼릭 링크는 체크섬을 계산할 수 없음",
+                "Cannot calculate checksum of a symlink",
+            )
+            .to_string());
+        }
+        let path = p.entry_path(entry);
+        Ok((entry.name.clone(), path))
+    }
+
+    fn start_checksum_single(&mut self) {
+        let (name, path) = match self.cursor_local_file(self.active) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        if let Some(prev) = self.checksum.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let name_bg = name.clone();
+        std::thread::Builder::new()
+            .name("hdir-checksum".into())
+            .spawn(move || {
+                let res = crate::checksum::hash_file(&path, &cancel_bg, |_| {})
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ChecksumResult::Single {
+                    name: name_bg,
+                    result: res,
+                });
+            })
+            .ok();
+        self.checksum = Some(ChecksumJob { cancel, rx });
+        self.status = Some(crate::tr!(
+            "체크섬 계산 중: {name}… (Esc 취소)",
+            "Calculating checksum: {name}… (Esc to cancel)"
+        ));
+    }
+
+    fn start_checksum_compare(&mut self) {
+        let (left_name, left_path) = match self.cursor_local_file(0) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        let (right_name, right_path) = match self.cursor_local_file(1) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status = Some(msg);
+                return;
+            }
+        };
+        if let Some(prev) = self.checksum.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("hdir-checksum".into())
+            .spawn(move || {
+                let both = (|| -> Result<Option<_>, String> {
+                    let Some(l) = crate::checksum::hash_file(&left_path, &cancel_bg, |_| {})
+                        .map_err(|e| e.to_string())?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(r) = crate::checksum::hash_file(&right_path, &cancel_bg, |_| {})
+                        .map_err(|e| e.to_string())?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((l, r)))
+                })();
+                let _ = tx.send(ChecksumResult::Compare {
+                    left_name,
+                    right_name,
+                    result: both,
+                });
+            })
+            .ok();
+        self.checksum = Some(ChecksumJob { cancel, rx });
+        self.status = Some(
+            crate::i18n::t(
+                "양쪽 파일 체크섬 비교 중… (Esc 취소)",
+                "Comparing file checksums… (Esc to cancel)",
+            )
+            .into(),
+        );
+    }
+
+    fn tick_checksum(&mut self) -> bool {
+        let mut changed = false;
+        if self.dialog.is_none()
+            && let Some((dlg, pending, status)) = self.pending_checksum.take()
+        {
+            self.dialog = Some((dlg, pending));
+            if status.is_some() {
+                self.status = status;
+            }
+            changed = true;
+        }
+        let Some(job) = self.checksum.as_ref() else {
+            return changed;
+        };
+        let msg = match job.rx.try_recv() {
+            Ok(m) => m,
+            Err(TryRecvError::Empty) => return changed,
+            Err(TryRecvError::Disconnected) => {
+                self.checksum = None;
+                self.status = None;
+                return true;
+            }
+        };
+        self.checksum = None;
+        let show = |app: &mut App, dlg: Dialog, pending: PendingAction, status: Option<String>| {
+            if app.dialog.is_none() {
+                app.dialog = Some((dlg, pending));
+                app.status = status;
+            } else {
+                app.pending_checksum = Some((dlg, pending, status));
+            }
+        };
+        match msg {
+            ChecksumResult::Single { name, result } => match result {
+                Ok(Some(d)) => {
+                    let lines = crate::checksum::single_lines(&name, &d);
+                    let opts = vec![
+                        crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
+                        crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
+                        crate::i18n::t("닫기", "Close").to_string(),
+                    ];
+                    show(
+                        self,
+                        Dialog::choice_with_default(
+                            crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
+                            lines,
+                            opts,
+                            0,
+                        ),
+                        PendingAction::Checksum {
+                            sha256: d.sha256,
+                            md5: d.md5,
+                        },
+                        None,
+                    );
+                }
+                Ok(None) => {
+                    self.status =
+                        Some(crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled").into());
+                }
+                Err(e) => {
+                    self.status = Some(crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"));
+                }
+            },
+            ChecksumResult::Compare {
+                left_name,
+                right_name,
+                result,
+            } => match result {
+                Ok(Some((l, r))) => {
+                    let (same, lines) =
+                        crate::checksum::compare_lines(&left_name, &l, &right_name, &r);
+                    let opts = vec![
+                        crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
+                        crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
+                        crate::i18n::t("닫기", "Close").to_string(),
+                    ];
+                    let status = Some(
+                        if same {
+                            crate::i18n::t("체크섬 일치", "Checksums match")
+                        } else {
+                            crate::i18n::t("체크섬 불일치", "Checksums differ")
+                        }
+                        .into(),
+                    );
+                    show(
+                        self,
+                        Dialog::choice_with_default(
+                            crate::i18n::t("체크섬 비교", "Compare checksums"),
+                            lines,
+                            opts,
+                            2,
+                        ),
+                        PendingAction::Checksum {
+                            sha256: l.sha256,
+                            md5: l.md5,
+                        },
+                        status,
+                    );
+                }
+                Ok(None) => {
+                    self.status = Some(
+                        crate::i18n::t("체크섬 비교 취소됨", "Checksum compare cancelled").into(),
+                    );
+                }
+                Err(e) => {
+                    self.status = Some(crate::tr!(
+                        "체크섬 비교 실패: {e}",
+                        "Checksum compare failed: {e}"
+                    ));
+                }
+            },
+        }
+        true
+    }
+
+    fn copy_raw_text(&mut self, text: &str, ok_status: String) {
+        use crate::clipboard::{self as clip, Method};
+        match clip::decide(self.settings.clipboard, &self.clip_env) {
+            Method::Unavailable => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "사용할 수 있는 클립보드 명령이 없음 (clipboard = \"osc52\" 참고)",
+                        "No clipboard command available (see clipboard = \"osc52\")",
+                    )
+                    .into(),
+                );
+            }
+            Method::Osc52(wrap) => match clip::emit(text.as_bytes(), wrap) {
+                Ok(bytes) => {
+                    self.osc_out.push_back(bytes);
+                    self.status = Some(ok_status);
+                }
+                Err(clip::TooLarge) => {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "너무 많아 복사하지 않음 (OSC 52 한도 초과)",
+                            "Too much to copy (over the OSC 52 limit)",
+                        )
+                        .into(),
+                    );
+                }
+            },
+            Method::Os(cmd) => {
+                if self.clip_busy.swap(true, Ordering::SeqCst) {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "이전 클립보드 복사가 아직 진행 중",
+                            "The previous clipboard copy is still running",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                struct Busy(Arc<AtomicBool>);
+                impl Drop for Busy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let busy = Busy(Arc::clone(&self.clip_busy));
+                let data = clip::encode_stdin(cmd.encoding, text);
+                let runner = Arc::clone(&self.clip_runner);
+                let tx = self.spawn_tx.clone();
+                let started = std::thread::Builder::new()
+                    .name("hdir-clipboard".into())
+                    .spawn(move || {
+                        let _busy = busy;
+                        if let Err(e) = runner.run(&cmd, data) {
+                            let _ = tx.send(crate::tr!(
+                                "클립보드 복사 실패: {e}",
+                                "Clipboard copy failed: {e}"
+                            ));
+                        }
+                    });
+                self.status = Some(match started {
+                    Ok(_) => ok_status,
+                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
+                });
+            }
+        }
     }
 
     /// Ctrl+Insert / Alt+C: copy the full paths of the selection (else the
@@ -9179,6 +9519,7 @@ impl App {
             | self.tick_dir_jump()
             | self.tick_compare()
             | self.tick_dircmp()
+            | self.tick_checksum()
             | self.props.tick()
             | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -10912,6 +11253,16 @@ impl App {
             (PendingAction::TrashAfterProblem { paths }, DialogResult::Chosen(1)) => {
                 self.queue_trash(paths, true);
             }
+            (PendingAction::Checksum { sha256, md5: _ }, DialogResult::Chosen(0)) => {
+                self.copy_raw_text(
+                    &sha256,
+                    crate::i18n::t("SHA-256 복사됨", "SHA-256 copied").into(),
+                );
+            }
+            (PendingAction::Checksum { sha256: _, md5 }, DialogResult::Chosen(1)) => {
+                self.copy_raw_text(&md5, crate::i18n::t("MD5 복사됨", "MD5 copied").into());
+            }
+            (PendingAction::Checksum { .. }, _) => {}
             (
                 PendingAction::RemoteDelete {
                     panel,
@@ -22058,6 +22409,130 @@ mod tests {
             app.panel_action(Action::OpenTerminal);
             assert!(rec.calls.lock().unwrap().is_empty());
             assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+        }
+    }
+
+    mod checksum_actions {
+        use super::*;
+
+        fn wait_checksum(app: &mut App) {
+            let start = std::time::Instant::now();
+            while app.checksum.is_some() {
+                assert!(start.elapsed().as_secs() < 10, "checksum worker timed out");
+                app.tick_checksum();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn checksum_single_and_compare_work_and_refuse_remote() {
+            let (t, mut app) = fixture();
+            let a = t.path().join("a.bin");
+            let b = t.path().join("b.bin");
+            fs::write(&a, b"abc").unwrap();
+            fs::write(&b, b"abc").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            let ia = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "a.bin")
+                .unwrap();
+            let ib = app.panels[1]
+                .entries
+                .iter()
+                .position(|e| e.name == "b.bin")
+                .unwrap();
+            app.panels[0].cursor = ia;
+            app.panels[1].cursor = ib;
+
+            // Single checksum
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            match app.dialog.take() {
+                Some((Dialog::Choice { message, .. }, PendingAction::Checksum { sha256, md5 })) => {
+                    assert_eq!(
+                        sha256,
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                    );
+                    assert_eq!(md5, "900150983cd24fb0d6963f7d28e17f72");
+                    assert!(message.iter().any(|l| l.contains(&sha256)));
+                }
+                other => panic!("unexpected dialog: {other:?}"),
+            }
+
+            // Compare matching files
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("일치")));
+            app.dialog = None;
+
+            // Compare differing files
+            fs::write(&b, b"xyz").unwrap();
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("불일치")));
+            app.dialog = None;
+
+            // Remote panel refused
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess);
+            app.panel_action(Action::Checksum);
+            assert!(app.checksum.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("원격")));
+
+            // Open dialog is never clobbered by a finishing checksum
+            let (t2, mut app2) = fixture();
+            let f = t2.path().join("x.bin");
+            fs::write(&f, b"abc").unwrap();
+            app2.panels[0].reload();
+            app2.panels[0].cursor = app2.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "x.bin")
+                .unwrap();
+            app2.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app2.panel_action(Action::Checksum);
+            wait_checksum(&mut app2);
+            assert!(matches!(
+                app2.dialog,
+                Some((Dialog::Input { .. }, PendingAction::Notice))
+            ));
+            assert!(app2.pending_checksum.is_some());
+            app2.dialog = None;
+            assert!(app2.tick_checksum());
+            assert!(matches!(
+                app2.dialog,
+                Some((Dialog::Choice { .. }, PendingAction::Checksum { .. }))
+            ));
+
+            // Parent (..) is refused
+            app2.dialog = None;
+            app2.panels[0].cursor = 0; // ".."
+            app2.panel_action(Action::Checksum);
+            assert!(app2.checksum.is_none());
+            assert!(app2.status.as_deref().is_some_and(|s| s.contains("폴더")));
+
+            // Esc cancels active checksum
+            app2.panels[0].cursor = app2.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "x.bin")
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app2.checksum = Some(ChecksumJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            app2.panel_action(Action::CancelJob);
+            assert!(cancel.load(Ordering::Relaxed));
+            drop(tx);
+            assert!(app2.tick_checksum());
+            assert!(app2.checksum.is_none());
+            assert!(app2.status.is_none());
         }
     }
 
