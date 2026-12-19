@@ -354,8 +354,14 @@ const TREE_READERS: usize = 4;
 /// Expand-all workers alive at once, abandoned ones (stuck in a read of a
 /// dead mount) included: further `*` waits until one is gone.
 const TREE_WALKERS: usize = 2;
-/// Batches of an expand-all applied per tick (the UI never gets a flood).
-const TREE_WALK_BATCHES: usize = 32;
+/// Folders of an expand-all applied per tick (the UI never gets a flood).
+/// Counted in folders: a walker may send one folder per batch.
+const TREE_WALK_FOLDERS: usize = 512;
+/// Listings of an expand-all waiting for the UI; the worker blocks when
+/// they pile up (and is freed when the receiver is dropped).
+const TREE_WALK_QUEUE: usize = 1024;
+/// Batches of a whole-disk search applied per tick.
+const TREE_FIND_BATCHES: usize = 32;
 /// Batches of a whole-disk search waiting for the UI; the worker blocks
 /// when they pile up.
 const TREE_FIND_QUEUE: usize = 64;
@@ -2794,7 +2800,7 @@ impl App {
         if f.done {
             return changed;
         }
-        for _ in 0..TREE_WALK_BATCHES {
+        for _ in 0..TREE_FIND_BATCHES {
             match f.rx.try_recv() {
                 Ok((generation, id, _)) if generation != f.generation || id != f.id => {}
                 Ok((_, _, FindMsg::Batch(b))) => {
@@ -2853,7 +2859,6 @@ impl App {
         let guard = WalkerGuard(Arc::clone(&self.walkers_live));
         self.walkers_live.fetch_add(1, SeqCst);
         let env = (
-            Arc::clone(&self.tree_reader),
             Arc::clone(&self.tree_device),
             Arc::clone(&cancel),
             self.active_panel().show_hidden,
@@ -2864,18 +2869,18 @@ impl App {
             .name("hdir-tree-find".into())
             .spawn(move || {
                 let _guard = guard;
-                let (reader, device, cancel, hidden, cap, home) = env;
+                let (device, cancel, hidden, cap, home) = env;
                 let env = crate::tree::FindEnv {
                     hidden,
-                    reader: &*reader,
                     device: &*device,
                     cancel: &cancel,
                     folded: &folded,
                     home: &home,
                     cap,
                     alias: &crate::tree::volume_alias,
+                    threads: crate::pwalk::MAX_THREADS,
                 };
-                let sum = crate::tree::find(&env, &mut |batch| {
+                let sum = crate::tree::find(&env, &|batch| {
                     tx.send((generation, id, FindMsg::Batch(batch))).is_ok()
                 });
                 let _ = tx.send((generation, id, FindMsg::Done(sum)));
@@ -2941,7 +2946,7 @@ impl App {
         self.tree_walk_id += 1;
         let (id, generation) = (self.tree_walk_id, self.tree_gen);
         // bounded: a worker ahead of the UI waits, and a dropped receiver frees it
-        let (tx, rx) = mpsc::sync_channel(TREE_FIND_QUEUE);
+        let (tx, rx) = mpsc::sync_channel(TREE_WALK_QUEUE);
         let cancel = Arc::new(AtomicBool::new(false));
         let guard = WalkerGuard(Arc::clone(&self.walkers_live));
         self.walkers_live.fetch_add(1, SeqCst);
@@ -3020,11 +3025,15 @@ impl App {
         let mut changed = false;
         let mut finished = None;
         let mut failed = false;
-        for _ in 0..TREE_WALK_BATCHES {
+        let mut applied = 0;
+        while applied < TREE_WALK_FOLDERS {
             match walk.rx.try_recv() {
                 Ok((generation, id, _)) if generation != walk.generation || id != walk.id => {}
                 Ok((_, _, WalkMsg::Batch(batch))) => {
-                    walk.folders += tree.walk_apply(batch);
+                    let n = tree.walk_apply(batch);
+                    walk.folders += n;
+                    // an empty (all closed) batch still counts, or it never ends
+                    applied += n.max(1);
                     changed = true;
                 }
                 Ok((_, _, WalkMsg::Done(sum))) => {
@@ -3049,6 +3058,12 @@ impl App {
                 crate::tr!(
                     "펼치기가 도중에 멈춤 ({n}개 폴더를 펼침)",
                     "The walk ended unexpectedly ({n} folders expanded)"
+                )
+            } else if sum.capped && sum.listed_limit {
+                let cap = self.tree_walk_listed_cap;
+                crate::tr!(
+                    "{n}개에서 멈춤 (나열한 하위 폴더 최대 {cap}개), 나머지는 닫힌 채로 둠",
+                    "Stopped at {n} folders (limit {cap} subfolders listed); the rest stay closed"
                 )
             } else if sum.capped {
                 crate::tr!(
@@ -7092,6 +7107,14 @@ impl App {
                         "앞의 {cap}개만 보여 줌 (한도)",
                         "Showing the first {cap} matches (limit)"
                     ));
+                } else if find.failed {
+                    footer.note = Some(
+                        crate::i18n::t(
+                            "검색이 도중에 멈춤 (결과가 모자랄 수 있음)",
+                            "The search ended unexpectedly (results may be missing)",
+                        )
+                        .to_string(),
+                    );
                 } else if scope == crate::tree::Scope::Opened && queried && total == 0 {
                     footer.note = Some(crate::tree::no_match_note(&self.settings.keymap));
                 } else if scope == crate::tree::Scope::All
@@ -11163,9 +11186,33 @@ mod tests {
     struct Gate {
         permits: Arc<AtomicUsize>,
         entered: Arc<AtomicUsize>,
+        /// Folders whose device lookup waits (a dead mount), and how many
+        /// lookups wait now.
+        held: Arc<Mutex<Vec<PathBuf>>>,
+        stuck: Arc<AtomicUsize>,
+        /// Device lookups made below the fake disk's root.
+        stats: Arc<AtomicUsize>,
     }
 
     impl Gate {
+        /// The device lookup of `dir` waits until [`Gate::release`].
+        fn hold(&self, dir: &Path) {
+            self.held.lock().unwrap().push(dir.to_path_buf());
+        }
+
+        fn release(&self) {
+            self.held.lock().unwrap().clear();
+        }
+
+        /// Wait until `n` lookups wait on held folders.
+        fn wait_stuck(&self, n: usize) {
+            wait_until("lookups held", || self.stuck.load(Ordering::SeqCst) >= n);
+        }
+
+        fn stats(&self) -> usize {
+            self.stats.load(Ordering::SeqCst)
+        }
+
         /// Reads allowed to finish from now on.
         fn set(&self, n: usize) {
             self.permits.store(n, Ordering::SeqCst);
@@ -11179,6 +11226,51 @@ mod tests {
         fn wait_entered(&self, n: usize) {
             wait_until("reads started", || self.entered.load(Ordering::SeqCst) >= n);
         }
+    }
+
+    /// The device lookup of a test tree: one device for the tree and the
+    /// folders above it (a search walks up to the root: nothing else is
+    /// entered), another for the rest; `gate` can hold a folder's lookup.
+    fn gated_device(app: &mut App, root: &Path, gate: &Gate) {
+        let root = root.to_path_buf();
+        let (held, stuck, stats) = (
+            Arc::clone(&gate.held),
+            Arc::clone(&gate.stuck),
+            Arc::clone(&gate.stats),
+        );
+        app.tree_device = Arc::new(move |p: &Path| {
+            if p.starts_with(&root) && p != root {
+                stats.fetch_add(1, Ordering::SeqCst);
+            }
+            if held.lock().unwrap().iter().any(|h| h == p) {
+                stuck.fetch_add(1, Ordering::SeqCst);
+                let start = Instant::now();
+                while held.lock().unwrap().iter().any(|h| h == p)
+                    && start.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stuck.fetch_sub(1, Ordering::SeqCst);
+            }
+            Some(if p.starts_with(&root) || root.starts_with(p) {
+                1
+            } else {
+                8
+            })
+        });
+    }
+
+    /// Real folders (read for real), with only the device lookup gated.
+    fn real_disk(app: &mut App, root: &Path) -> Gate {
+        let gate = Gate {
+            permits: Arc::new(AtomicUsize::new(usize::MAX / 2)),
+            entered: Arc::new(AtomicUsize::new(0)),
+            held: Arc::default(),
+            stuck: Arc::default(),
+            stats: Arc::default(),
+        };
+        gated_device(app, root, &gate);
+        gate
     }
 
     /// A fake disk under the panel's folder: `spec` is (folder relative to
@@ -11230,8 +11322,15 @@ mod tests {
             }
             Ok(disk.get(dir).cloned().unwrap_or_default())
         });
-        app.tree_device = Arc::new(|_| Some(1));
-        Gate { permits, entered }
+        let gate = Gate {
+            permits,
+            entered,
+            held: Arc::default(),
+            stuck: Arc::default(),
+            stats: Arc::default(),
+        };
+        gated_device(app, root, &gate);
+        gate
     }
 
     fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -11441,6 +11540,23 @@ mod tests {
     }
 
     #[test]
+    fn the_note_names_the_limit_that_stopped_the_walk() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let (_t, mut app, _root, _p) = open_walk_tree();
+            app.tree_walk_listed_cap = 2;
+            press(&mut app, KeyCode::Char('*'));
+            settle_walk(&mut app);
+            let text = draw_text(&mut app, 100, 24);
+            assert!(text.contains("subfolders listed"), "{text}");
+            assert!(
+                !text.contains(&format!("limit {}", app.tree_walk_cap)),
+                "{text}"
+            );
+            assert!(text.contains("limit 2"), "{text}");
+        });
+    }
+
+    #[test]
     fn an_unreadable_folder_shows_its_error_and_the_walk_goes_on() {
         let (t, mut app) = fixture();
         let root = app.panels[0].cwd.clone();
@@ -11591,7 +11707,7 @@ mod tests {
         assert!(app.tick(), "folders were applied");
         let w = app.tree_walk.as_ref().expect("more is waiting");
         assert!(
-            w.folders <= TREE_WALK_BATCHES * crate::tree::WALK_BATCH,
+            w.folders <= TREE_WALK_FOLDERS + crate::tree::WALK_BATCH,
             "{}",
             w.folders
         );
@@ -11605,6 +11721,31 @@ mod tests {
         assert_eq!(app.tree.as_ref().unwrap().row_builds(), builds + 1);
         settle_walk(&mut app);
         assert!(app.tree.as_ref().unwrap().rows().len() > 1200);
+    }
+
+    #[test]
+    fn a_tick_applies_folders_by_count_even_when_each_listing_goes_out_alone() {
+        let (_t, mut app) = fixture();
+        let root = app.panels[0].cwd.clone();
+        let names: Vec<String> = (0..1500).map(|i| format!("m{i:04}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // every folder has a child, so the walker sends each listing alone
+        let mut spec: Vec<(&str, &[&str])> = vec![("", &refs)];
+        spec.extend(refs.iter().map(|n| (*n, &["s"][..])));
+        fake_disk(&mut app, &root, &spec, &[]);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Char('*'));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(app.tick());
+        let n = app.tree_walk.as_ref().expect("more is waiting").folders;
+        assert!(n > 32, "{n} folders in a tick: too few");
+        assert!(
+            n <= TREE_WALK_FOLDERS + crate::tree::WALK_BATCH,
+            "{n}: too many"
+        );
+        settle_walk(&mut app);
+        assert!(app.tree.as_ref().unwrap().rows().len() > 3000);
     }
 
     #[test]
@@ -11873,7 +12014,12 @@ mod tests {
         app.configure(Some(cfg.path().to_path_buf()), None);
         app.clock = fake_now;
         let root = app.panels[0].cwd.clone();
-        let gate = fake_disk(&mut app, &root, FIND_DISK, &[]);
+        for (rel, names) in FIND_DISK {
+            for n in *names {
+                fs::create_dir_all(root.join(rel).join(n)).unwrap();
+            }
+        }
+        let gate = real_disk(&mut app, &root);
         alt_f10(&mut app);
         settle_tree(&mut app);
         (t, app, root, gate)
@@ -11927,18 +12073,17 @@ mod tests {
         let (_t, mut app, root, gate) = find_tree("");
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Tab);
-        gate.set(0);
+        gate.hold(&root.join("beta"));
         type_keys(&mut app, "d-");
         advance(300);
-        let n = gate.entered();
         app.tick();
-        gate.wait_entered(n + 1); // walk 1 is in a read
+        gate.wait_stuck(1); // walk 1 is in a stat
         assert_eq!(app.tree_find_id, 1);
         type_keys(&mut app, "e"); // "d-e": walk 1 is void
         assert!(app.tree_find.is_none());
         type_keys(&mut app, "e"); // "d-ee", still only one walk will start
         advance(300);
-        gate.set(usize::MAX / 2);
+        gate.release();
         wait_until("the first worker ends", || live(&app) == 0);
         app.tick();
         assert_eq!(app.tree_find_id, 2, "typing twice started one walk");
@@ -11967,12 +12112,11 @@ mod tests {
         assert_eq!(tree.is_expanded(&root), open_before);
         // Enter: the match stays and nothing keeps walking
         press(&mut app, KeyCode::Char('/'));
-        gate.set(3); // root, alpha, d-ee; held in the next read
+        gate.hold(&root.join("beta")); // the search is held there
         type_keys(&mut app, "d-ee");
         advance(300);
-        let n = gate.entered();
         app.tick();
-        gate.wait_entered(n + 4);
+        gate.wait_stuck(1);
         wait_until("the match shows", || {
             app.tick();
             app.tree.as_ref().is_some_and(|t| t.search_status().0 == 1)
@@ -11985,7 +12129,7 @@ mod tests {
         assert_eq!(app.tree.as_ref().unwrap().cursor(), root.join("alpha/d-ee"));
         assert!(app.tree_find.is_none() && app.find_due.is_none());
         assert!(!app.tree.as_ref().unwrap().search_active());
-        gate.set(usize::MAX / 2);
+        gate.release();
         wait_until("worker ends", || live(&app) == 0);
         // closing the tree stops everything too
         press(&mut app, KeyCode::Char('/'));
@@ -11997,17 +12141,16 @@ mod tests {
 
     #[test]
     fn a_search_stuck_on_a_dead_mount_blocks_nothing_and_shares_the_walker_limit() {
-        let (_t, mut app, _root, gate) = find_tree("");
-        gate.set(0);
-        let n = gate.entered();
+        let (_t, mut app, root, gate) = find_tree("");
+        gate.hold(&root.join("beta")); // a dead mount: both stick on it
         press(&mut app, KeyCode::Char('*'));
-        gate.wait_entered(n + 1);
+        gate.wait_stuck(1);
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Tab);
         type_keys(&mut app, "d-ee");
         advance(300);
         app.tick();
-        gate.wait_entered(n + 2);
+        gate.wait_stuck(2);
         assert_eq!(live(&app), 2);
         press(&mut app, KeyCode::Esc); // returns at once
         assert!(app.tree_find.is_none());
@@ -12019,7 +12162,7 @@ mod tests {
         assert!(app.tree_find.is_none(), "refused: {} alive", live(&app));
         assert!(app.find_due.is_some(), "and tried again later");
         assert!(live(&app) <= 2);
-        gate.set(usize::MAX / 2);
+        gate.release();
         wait_until("stuck workers end", || live(&app) == 0);
         advance(300);
         app.tick();
@@ -12029,66 +12172,61 @@ mod tests {
 
     #[test]
     fn a_search_keeps_at_most_the_cap_and_a_tick_applies_a_bounded_amount() {
-        {
-            let (_t, mut app) = configured("", None);
-            app.clock = fake_now;
-            let root = app.panels[0].cwd.clone();
-            let names: Vec<String> = (0..1500).map(|i| format!("m{i:04}")).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let gate = fake_disk(&mut app, &root, &[("", &refs)], &[]);
-            alt_f10(&mut app);
-            settle_tree(&mut app);
-            press(&mut app, KeyCode::Char('/'));
-            press(&mut app, KeyCode::Tab);
-            type_keys(&mut app, "m");
-            advance(300);
-            // the worker fills its bounded channel and waits for the UI
-            let n = gate.entered();
-            app.tick();
-            wait_until("worker busy", || gate.entered() >= n + 60);
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(
-                gate.entered() < n + 400,
-                "the worker waits: {}",
-                gate.entered() - n
-            );
-            let (_, total) = app.tree.as_ref().unwrap().search_status();
-            assert!(total <= TREE_WALK_BATCHES, "{total} applied in one tick");
-            settle_find(&mut app);
-            assert_eq!(app.tree.as_ref().unwrap().search_status().1, 1000);
-            let text =
-                crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
-            assert!(text.contains("1000") && text.contains("limit"), "{text}");
-            let _ = &root;
+        let (_t, mut app) = configured("", None);
+        app.clock = fake_now;
+        let root = app.panels[0].cwd.clone();
+        for i in 0..1500 {
+            fs::create_dir(root.join(format!("zqm{i:04}"))).unwrap();
         }
+        let gate = real_disk(&mut app, &root);
+        alt_f10(&mut app);
+        settle_tree(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        type_keys(&mut app, "zqm");
+        advance(300);
+        // the walkers fill the bounded channel and wait for the UI
+        app.tick();
+        wait_until("walkers busy", || gate.stats() >= 60);
+        std::thread::sleep(Duration::from_millis(100));
+        let seen = gate.stats();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(gate.stats(), seen, "they wait for the UI");
+        assert!(seen < 600, "after {seen} folders of 1500");
+        app.tick();
+        let (_, total) = app.tree.as_ref().unwrap().search_status();
+        assert!(
+            total <= TREE_FIND_BATCHES * 4,
+            "{total} applied in one tick"
+        );
+        settle_find(&mut app);
+        assert_eq!(app.tree.as_ref().unwrap().search_status().1, 1000);
+        let text = crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 100, 24));
+        assert!(text.contains("1000") && text.contains("limit"), "{text}");
+        wait_until("the walkers are gone", || live(&app) == 0);
     }
 
     #[test]
-    fn a_search_walk_reads_hidden_folders_only_when_the_panel_shows_them() {
+    fn a_search_walks_hidden_folders_only_when_the_panel_shows_them() {
         for hidden in [false, true] {
             let (_t, mut app) = configured("", None);
             app.clock = fake_now;
             app.panels[0].show_hidden = hidden;
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let s = Arc::clone(&seen);
-            app.tree_reader = Arc::new(move |_p: &Path, h: bool| {
-                s.lock().unwrap().push(h);
-                Ok(Vec::new())
-            });
-            app.tree_device = Arc::new(|_| None);
+            let root = app.panels[0].cwd.clone();
+            fs::create_dir(root.join(".zq-hid")).unwrap();
+            fs::create_dir(root.join("zq-vis")).unwrap();
+            real_disk(&mut app, &root);
             alt_f10(&mut app);
             settle_tree(&mut app);
-            seen.lock().unwrap().clear();
             press(&mut app, KeyCode::Char('/'));
             press(&mut app, KeyCode::Tab);
-            type_keys(&mut app, "q");
+            type_keys(&mut app, "zq-");
             advance(300);
             app.tick();
             settle_find(&mut app);
-            let seen = seen.lock().unwrap();
-            assert!(
-                !seen.is_empty() && seen.iter().all(|h| *h == hidden),
-                "{seen:?}"
+            assert_eq!(
+                app.tree.as_ref().unwrap().search_status().1,
+                if hidden { 2 } else { 1 }
             );
         }
     }
@@ -12197,7 +12335,9 @@ mod tests {
         let root = app.panels[0].cwd.clone();
         let names: Vec<String> = (0..4000).map(|i| format!("m{i:04}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let gate = fake_disk(&mut app, &root, &[("", &refs)], &[]);
+        let mut spec: Vec<(&str, &[&str])> = vec![("", &refs)];
+        spec.extend(refs.iter().map(|n| (*n, &["s"][..])));
+        let gate = fake_disk(&mut app, &root, &spec, &[]);
         alt_f10(&mut app);
         settle_tree(&mut app);
         let n = gate.entered();
@@ -12245,7 +12385,14 @@ mod tests {
             let text = draw_text(&mut app, 100, 24);
             assert!(!text.contains("Expanded"), "{text}");
             assert!(text.contains("unexpectedly"), "{text}");
-            // the same for a search
+            // the same for a search: a thread of its walk panics
+            let r = root.clone();
+            app.tree_device = Arc::new(move |p: &Path| {
+                if p.parent() == Some(r.as_path()) {
+                    panic!("the stat broke");
+                }
+                Some(1)
+            });
             press(&mut app, KeyCode::Char('/'));
             press(&mut app, KeyCode::Tab);
             app.clock = fake_now;
@@ -12258,6 +12405,8 @@ mod tests {
             });
             let text = draw_text(&mut app, 100, 24);
             assert!(text.contains("stopped") && !text.contains("done"), "{text}");
+            assert!(!text.contains("No folder matches"), "{text}");
+            assert!(text.contains("ended unexpectedly"), "{text}");
         });
     }
 
@@ -12308,17 +12457,16 @@ mod tests {
 
     #[test]
     fn a_search_waiting_for_a_worker_reports_a_change_once() {
-        let (_t, mut app, _root, gate) = find_tree("");
-        gate.set(0);
-        let n = gate.entered();
+        let (_t, mut app, root, gate) = find_tree("");
+        gate.hold(&root.join("beta"));
         press(&mut app, KeyCode::Char('*'));
-        gate.wait_entered(n + 1);
+        gate.wait_stuck(1);
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Tab);
         type_keys(&mut app, "d-ee");
         advance(300);
         app.tick();
-        gate.wait_entered(n + 2);
+        gate.wait_stuck(2);
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('/'));
         type_keys(&mut app, "d-ee");
@@ -12326,7 +12474,7 @@ mod tests {
         assert!(app.tick_find(), "the first refusal changes the screen");
         assert!(!app.tick_find(), "then nothing changes while it waits");
         assert!(!app.tick_find());
-        gate.set(usize::MAX / 2);
+        gate.release();
         wait_until("workers end", || live(&app) == 0);
     }
 

@@ -4,6 +4,7 @@
 //! Pure state: listings arrive through [`TreeView::loaded`] (read on a
 //! worker by the app), so nothing here touches the filesystem.
 
+use crate::pwalk::{allowed_devices, may_enter};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,8 @@ use std::path::{Path, PathBuf};
 pub struct Sub {
     pub name: String,
     pub path: PathBuf,
-    /// A link to a folder: shown, never expanded (no loops).
+    /// A link to a folder: shown, never expanded (no loops), unless it is on
+    /// the path of the folder the tree started on.
     pub link: bool,
 }
 
@@ -325,8 +327,9 @@ impl TreeView {
     ) {
         // a link never opens, except on the way to the folder the tree
         // started on (finite: that path is a chain, not a loop)
-        let on_start_path = link && self.start.starts_with(path);
-        let expanded = (!link || on_start_path) && self.expanded.contains(path);
+        // That one is a folder like any other: open or closed, no link mark.
+        let link = link && !self.start.starts_with(path);
+        let expanded = !link && self.expanded.contains(path);
         let empty =
             expanded && matches!(self.children.get(path), Some(Children::Ready(s)) if s.is_empty());
         out.push(Row {
@@ -432,13 +435,10 @@ impl TreeView {
         }
         let rows = self.rows();
         let i = self.cursor_index(&rows);
-        let RowKind::Folder { link, .. } = rows[i].kind else {
+        let RowKind::Folder { link: false, .. } = rows[i].kind else {
             return Vec::new();
         };
         let p = rows[i].path.clone();
-        if link && !self.start.starts_with(&p) {
-            return Vec::new();
-        }
         if let Some(search) = self.search.as_mut() {
             search.opened.remove(&p);
         }
@@ -626,6 +626,13 @@ impl TreeView {
         edit(&mut s.query, &mut s.caret);
         s.caret = s.caret.min(s.query.chars().count());
         let changed = s.query != before;
+        if changed {
+            // what matched the old query says nothing about the new one, in
+            // either scope (the other one may be switched to later)
+            s.cache.clear();
+            s.matches.clear();
+            s.matches_rev = None;
+        }
         if changed && self.scope == Scope::All {
             // the walk answers; the cursor stays until it has a match
             s.folded = crate::pattern::fold_text(&s.query);
@@ -642,7 +649,6 @@ impl TreeView {
         } else if changed {
             s.folded = crate::pattern::fold_text(&s.query);
             let rows = self.rows();
-            s.cache.clear();
             s.matches = Self::matching_rows(&rows, &s.folded, &mut s.cache, &self.counts);
             s.matches_rev = Some(self.rev.get());
             let origin = self.origin_index(&rows, &s.origin);
@@ -1034,27 +1040,9 @@ pub struct WalkSummary {
     pub folders: usize,
     /// Stopped at the cap with folders left unread.
     pub capped: bool,
+    /// The stop was the limit on listed subfolders, not the folder cap.
+    pub listed_limit: bool,
     pub cancelled: bool,
-}
-
-/// The devices a walk may enter: those of `root` and of `home` and its
-/// ancestors (on macOS `/` and `/Users` are different volumes, so the
-/// start folder's own device alone would leave out the rest). Empty where
-/// devices are unknown: nothing is skipped.
-fn allowed_devices(root: &Path, home: &Path, device: &dyn Fn(&Path) -> Option<u64>) -> Vec<u64> {
-    let mut out: Vec<u64> = Vec::new();
-    for p in std::iter::once(root).chain(home.ancestors()) {
-        if let Some(d) = device(p)
-            && !out.contains(&d)
-        {
-            out.push(d);
-        }
-    }
-    out
-}
-
-fn may_enter(allowed: &[u64], device: &dyn Fn(&Path) -> Option<u64>, dir: &Path) -> bool {
-    allowed.is_empty() || device(dir).is_some_and(|d| allowed.contains(&d))
 }
 
 /// Read `root` and everything below it, level by level, sending the
@@ -1087,6 +1075,7 @@ pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bo
         for dir in level {
             if sum.folders >= env.cap || listed >= env.max_listed {
                 sum.capped = true;
+                sum.listed_limit = sum.folders < env.cap;
                 flush(&mut batch, send, &mut sum);
                 return sum;
             }
@@ -1105,7 +1094,7 @@ pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bo
                     listed += subs.len();
                     subs.iter()
                         .filter(|s| !s.link)
-                        .filter(|s| !((env.alias)(&s.path) && !root.starts_with(&s.path)))
+                        .filter(|s| !(env.alias)(&s.path) || root.starts_with(&s.path))
                         .map(|s| s.path.clone())
                         .collect()
                 }
@@ -1154,8 +1143,7 @@ pub const FIND_CAP: usize = 1_000;
 /// What a whole-disk search needs from the world.
 pub struct FindEnv<'a> {
     pub hidden: bool,
-    pub reader: DirReader<'a>,
-    pub device: &'a dyn Fn(&Path) -> Option<u64>,
+    pub device: &'a (dyn Fn(&Path) -> Option<u64> + Sync),
     pub cancel: &'a std::sync::atomic::AtomicBool,
     /// The query as compared ([`crate::pattern::fold_text`]); never empty.
     pub folded: &'a str,
@@ -1163,7 +1151,9 @@ pub struct FindEnv<'a> {
     pub home: &'a Path,
     pub cap: usize,
     /// See [`WalkEnv::alias`].
-    pub alias: &'a dyn Fn(&Path) -> bool,
+    pub alias: &'a (dyn Fn(&Path) -> bool + Sync),
+    /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
+    pub threads: usize,
 }
 
 /// Matches found since the last batch, and the totals so far.
@@ -1189,104 +1179,179 @@ pub fn name_matches(name: &str, folded: &str) -> bool {
     !folded.is_empty() && crate::pattern::fold_text(name).contains(folded)
 }
 
+/// What the threads of a search share: the hits not yet sent and the totals.
+/// The lock around the hits also keeps the batches in order.
+struct FindShared {
+    hits: std::sync::Mutex<Vec<PathBuf>>,
+    pending: std::sync::atomic::AtomicUsize,
+    found: std::sync::atomic::AtomicUsize,
+    scanned: std::sync::atomic::AtomicUsize,
+    errors: std::sync::atomic::AtomicUsize,
+    /// A batch could not go out: nobody listens (or it was cancelled).
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl FindShared {
+    /// Send the hits gathered (and the totals); false ends the search.
+    fn flush(
+        &self,
+        env: &FindEnv,
+        send: &(dyn Fn(FindBatch) -> bool + Sync),
+        mut hits: std::sync::MutexGuard<'_, Vec<PathBuf>>,
+    ) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let batch = FindBatch {
+            hits: std::mem::take(&mut *hits),
+            scanned: self.scanned.load(Relaxed),
+            errors: self.errors.load(Relaxed),
+        };
+        self.pending.store(0, Relaxed);
+        if env.cancel.load(Relaxed) || !send(batch) {
+            self.stopped.store(true, Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn flush_now(&self, env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> bool {
+        let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush(env, send, hits)
+    }
+
+    /// A match: kept (in the order found), and the search ends at the cap.
+    fn hit(
+        &self,
+        env: &FindEnv,
+        send: &(dyn Fn(FindBatch) -> bool + Sync),
+        path: &Path,
+    ) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if self.found.load(Relaxed) >= env.cap {
+            return Flow::Quit;
+        }
+        hits.push(path.to_path_buf());
+        self.pending.store(hits.len(), Relaxed);
+        let found = self.found.fetch_add(1, Relaxed) + 1;
+        if found >= env.cap {
+            self.flush(env, send, hits);
+            return Flow::Quit;
+        }
+        Flow::Continue
+    }
+}
+
+/// One folder tree of the search (the start folder's, or an ancestor's).
+struct FindPhase<'a> {
+    env: &'a FindEnv<'a>,
+    send: &'a (dyn Fn(FindBatch) -> bool + Sync),
+    shared: &'a FindShared,
+    /// The child walked before: done, and matched.
+    prev: Option<&'a Path>,
+}
+
+impl crate::pwalk::Visit for FindPhase<'_> {
+    fn folder(&self, f: &crate::pwalk::Folder) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        if f.depth == 0 {
+            return Flow::Continue;
+        }
+        if self.prev == Some(f.path) {
+            return Flow::Skip;
+        }
+        if name_matches(f.name, self.env.folded) {
+            return self.shared.hit(self.env, self.send, f.path);
+        }
+        Flow::Continue
+    }
+
+    fn before_stat(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // what was found goes out before a look at the disk that may block
+        self.shared.pending.load(Relaxed) == 0 || self.shared.flush_now(self.env, self.send)
+    }
+
+    fn entered(&self, _path: &Path) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.shared.scanned.fetch_add(1, Relaxed) + 1;
+        // ... and before a read, which may block as well
+        if n.is_multiple_of(FIND_PROGRESS) || self.shared.pending.load(Relaxed) > 0 {
+            return self.shared.flush_now(self.env, self.send);
+        }
+        true
+    }
+
+    fn failed(&self) {
+        self.shared
+            .errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Search the disk for folders whose names match: the subtree of `home`
 /// first, then each ancestor's (minus what was walked), up to the root.
-/// Only matches are sent, in batches. Blocking: run it on a worker.
-pub fn find(env: &FindEnv, send: &mut dyn FnMut(FindBatch) -> bool) -> FindSummary {
+/// Only matches are sent, in batches; within one subtree they come in no
+/// fixed order (several threads walk it). Blocking: run it on a worker, and
+/// never join that worker from the UI.
+pub fn find(env: &FindEnv, send: &(dyn Fn(FindBatch) -> bool + Sync)) -> FindSummary {
+    use crate::pwalk::Flow;
     use std::sync::atomic::Ordering::Relaxed;
-    let mut sum = FindSummary::default();
     if env.folded.is_empty() {
-        return sum;
+        return FindSummary::default();
     }
-    let mut batch = FindBatch::default();
-    // Send the hits gathered (and the totals); false ends the search.
-    let flush =
-        |batch: &mut FindBatch, sum: &mut FindSummary, send: &mut dyn FnMut(FindBatch) -> bool| {
-            batch.scanned = sum.scanned;
-            batch.errors = sum.errors;
-            if env.cancel.load(Relaxed) || !send(std::mem::take(batch)) {
-                sum.cancelled = true;
-                return false;
-            }
-            true
-        };
+    let shared = FindShared {
+        hits: Default::default(),
+        pending: Default::default(),
+        found: Default::default(),
+        scanned: Default::default(),
+        errors: Default::default(),
+        stopped: Default::default(),
+    };
     // the allowed devices: the home folder's and its ancestors'
     let allowed = allowed_devices(env.home, env.home, env.device);
+    let rules = crate::pwalk::Rules {
+        hidden: env.hidden,
+        allowed: &allowed,
+        device: env.device,
+        alias: env.alias,
+        keep: env.home,
+        cancel: env.cancel,
+        threads: env.threads,
+    };
     let mut prev: Option<PathBuf> = None;
     for root in env.home.ancestors() {
         // each folder on the way up is a candidate by its own name
         let own = root
             .file_name()
             .map_or_else(|| root.to_string_lossy(), |n| n.to_string_lossy());
-        let hit = |path: &Path, batch: &mut FindBatch, sum: &mut FindSummary| {
-            batch.hits.push(path.to_path_buf());
-            sum.found += 1;
-            sum.found >= env.cap
-        };
-        if name_matches(&own, env.folded) && hit(root, &mut batch, &mut sum) {
-            sum.capped = true;
-            flush(&mut batch, &mut sum, send);
-            return sum;
+        if name_matches(&own, env.folded) && matches!(shared.hit(env, send, root), Flow::Quit) {
+            break;
         }
-        let mut stack: Vec<std::vec::IntoIter<Sub>> = Vec::new();
-        let mut next_dir: Option<PathBuf> = Some(root.to_path_buf());
-        loop {
-            if let Some(dir) = next_dir.take() {
-                // hits go out before a read that may block
-                if (!batch.hits.is_empty() || (sum.scanned > 0 && sum.scanned % FIND_PROGRESS == 0))
-                    && !flush(&mut batch, &mut sum, send)
-                {
-                    return sum;
-                }
-                if env.cancel.load(Relaxed) {
-                    sum.cancelled = true;
-                    return sum;
-                }
-                sum.scanned += 1;
-                match (env.reader)(&dir, env.hidden) {
-                    Ok(subs) => stack.push(subs.into_iter()),
-                    Err(_) => sum.errors += 1,
-                }
-            }
-            // wide folders: cancel is seen between children, too
-            if env.cancel.load(Relaxed) {
-                sum.cancelled = true;
-                return sum;
-            }
-            let Some(top) = stack.last_mut() else {
-                break;
-            };
-            let Some(sub) = top.next() else {
-                stack.pop();
-                continue;
-            };
-            // the folder walked before (and matched as an ancestor) is done,
-            // and another path to a folder already covered is not walked
-            if prev.as_deref() == Some(sub.path.as_path())
-                || ((env.alias)(&sub.path) && !env.home.starts_with(&sub.path))
-            {
-                continue;
-            }
-            if name_matches(&sub.name, env.folded) && hit(&sub.path, &mut batch, &mut sum) {
-                sum.capped = true;
-                flush(&mut batch, &mut sum, send);
-                return sum;
-            }
-            if sub.link {
-                continue;
-            }
-            // the stat may block on a dead mount: what was found goes out first
-            if !allowed.is_empty() && !batch.hits.is_empty() && !flush(&mut batch, &mut sum, send) {
-                return sum;
-            }
-            if may_enter(&allowed, env.device, &sub.path) {
-                next_dir = Some(sub.path);
-            }
+        let phase = FindPhase {
+            env,
+            send,
+            shared: &shared,
+            prev: prev.as_deref(),
+        };
+        if !crate::pwalk::walk(root, &rules, &phase) {
+            break;
         }
         prev = Some(root.to_path_buf());
     }
-    flush(&mut batch, &mut sum, send);
-    sum
+    let found = shared.found.load(Relaxed);
+    let capped = found >= env.cap;
+    let cancelled = !capped && (shared.stopped.load(Relaxed) || env.cancel.load(Relaxed));
+    if !cancelled && !shared.stopped.load(Relaxed) {
+        shared.flush_now(env, send);
+    }
+    FindSummary {
+        scanned: shared.scanned.load(Relaxed),
+        errors: shared.errors.load(Relaxed),
+        found,
+        capped,
+        cancelled: cancelled || shared.stopped.load(Relaxed) && !capped,
+    }
 }
 
 /// A whole-disk search reports its progress at least every this many folders.
@@ -2124,6 +2189,7 @@ mod tests {
             WalkSummary {
                 folders: 5,
                 capped: false,
+                listed_limit: false,
                 cancelled: false
             }
         );
@@ -2714,110 +2780,168 @@ mod tests {
         }
     }
 
+    /// A real tree of folders (paths relative to it; a name `.x` is hidden).
+    /// Not itself hidden, as a `tempdir()` is.
+    fn real_tree(dirs: &[&str]) -> tempfile::TempDir {
+        let t = tempfile::Builder::new().prefix("t").tempdir().unwrap();
+        for d in dirs {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        t
+    }
+
+    /// Devices that keep a search inside the tree and the folders above it
+    /// (it walks outward to the root: not through the rest of the disk). A
+    /// folder in `apart` (relative to `root`) is another device.
+    fn fence<'a>(
+        root: &'a Path,
+        apart: &'a [&'a str],
+    ) -> impl Fn(&Path) -> Option<u64> + Sync + 'a {
+        move |p: &Path| {
+            if apart.iter().any(|a| p.starts_with(root.join(a))) {
+                Some(9)
+            } else if p.starts_with(root) || root.starts_with(p) {
+                Some(1)
+            } else {
+                Some(8)
+            }
+        }
+    }
+
     struct Found {
-        hits: Vec<String>,
+        /// In the order they were sent.
+        hits: Vec<PathBuf>,
         sum: FindSummary,
-        reads: Vec<String>,
+    }
+
+    struct Query<'a> {
+        home: PathBuf,
+        text: &'a str,
+        cap: usize,
+        hidden: bool,
+        threads: usize,
+    }
+
+    impl<'a> Query<'a> {
+        fn new(home: &Path, text: &'a str) -> Query<'a> {
+            Query {
+                home: home.to_path_buf(),
+                text,
+                cap: 1000,
+                hidden: false,
+                threads: 4,
+            }
+        }
     }
 
     fn run_find(
-        disk: &HashMap<PathBuf, Vec<Sub>>,
-        query: &str,
-        home: &str,
-        cap: usize,
-        fail: &[&str],
-        device: &dyn Fn(&Path) -> Option<u64>,
+        q: &Query,
+        device: &(dyn Fn(&Path) -> Option<u64> + Sync),
+        alias: &(dyn Fn(&Path) -> bool + Sync),
     ) -> Found {
-        run_find_with(disk, query, home, cap, fail, device, &no_alias)
+        let cancel = AtomicBool::new(false);
+        let hits = std::sync::Mutex::new(Vec::new());
+        let sum = run_find_with(q, device, alias, &cancel, &|b| {
+            hits.lock().unwrap().extend(b.hits);
+            true
+        });
+        Found {
+            hits: hits.into_inner().unwrap(),
+            sum,
+        }
     }
 
     fn run_find_with(
-        disk: &HashMap<PathBuf, Vec<Sub>>,
-        query: &str,
-        home: &str,
-        cap: usize,
-        fail: &[&str],
-        device: &dyn Fn(&Path) -> Option<u64>,
-        alias: &dyn Fn(&Path) -> bool,
-    ) -> Found {
-        let reads = std::cell::RefCell::new(Vec::new());
-        let reader = |p: &Path, _h: bool| {
-            reads
-                .borrow_mut()
-                .push(p.to_string_lossy().replace('\\', "/"));
-            if fail.iter().any(|f| Path::new(f) == p) {
-                return Err("denied".to_string());
-            }
-            Ok(disk.get(p).cloned().unwrap_or_default())
-        };
-        let cancel = AtomicBool::new(false);
-        let folded = crate::pattern::fold_text(query);
+        q: &Query,
+        device: &(dyn Fn(&Path) -> Option<u64> + Sync),
+        alias: &(dyn Fn(&Path) -> bool + Sync),
+        cancel: &AtomicBool,
+        send: &(dyn Fn(FindBatch) -> bool + Sync),
+    ) -> FindSummary {
+        let folded = crate::pattern::fold_text(q.text);
         let env = FindEnv {
-            hidden: false,
-            reader: &reader,
+            hidden: q.hidden,
             device,
-            cancel: &cancel,
+            cancel,
             folded: &folded,
-            home: Path::new(home),
-            cap,
+            home: &q.home,
+            cap: q.cap,
             alias,
+            threads: q.threads,
         };
-        let mut hits = Vec::new();
-        let sum = find(&env, &mut |b| {
-            hits.extend(b.hits);
-            true
-        });
-        let hits = hits
-            .iter()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .collect();
-        let reads = reads.borrow().clone();
-        Found { hits, sum, reads }
+        find(&env, send)
     }
 
-    fn city() -> HashMap<PathBuf, Vec<Sub>> {
-        find_disk(&[
-            ("/h/p", &["x-find", "y"]),
-            ("/h/p/y", &["find-deep"]),
-            ("/h", &["p", "find-sib", "q"]),
-            ("/h/q", &["z-find"]),
-            ("/", &["h", "find-top", "other"]),
-            ("/other", &["find-o"]),
-        ])
+    /// The hits as paths below `root` with `/`, cut into the phases of the
+    /// search (the order within one phase is not fixed: sorted).
+    fn phases(f: &Found, root: &Path, sizes: &[usize]) -> Vec<Vec<String>> {
+        let rel: Vec<String> = f
+            .hits
+            .iter()
+            .map(|h| match h.strip_prefix(root) {
+                Ok(r) if r.as_os_str().is_empty() => ".".to_string(),
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => h.to_string_lossy().replace('\\', "/"),
+            })
+            .collect();
+        assert_eq!(rel.len(), sizes.iter().sum::<usize>(), "{rel:?}");
+        let mut at = 0;
+        sizes
+            .iter()
+            .map(|n| {
+                let mut chunk = rel[at..at + n].to_vec();
+                chunk.sort();
+                at += n;
+                chunk
+            })
+            .collect()
     }
 
     #[test]
     fn find_searches_the_start_folder_first_then_outward_without_repeating() {
-        let f = run_find(&city(), "FIND", "/h/p", 100, &[], &|_| Some(1));
+        let t = real_tree(&[
+            "h/p/x-zqf",
+            "h/p/y/zqf-deep",
+            "h/zqf-sib",
+            "h/q/z-zqf",
+            "zqf-top",
+            "other/zqf-o",
+        ]);
+        let root = t.path();
+        let dev = fence(root, &[]);
+        let q = Query::new(&root.join("h/p"), "ZQF");
+        let f = run_find(&q, &dev, &no_alias);
         assert_eq!(
-            f.hits,
+            phases(&f, root, &[2, 2, 2]),
             [
-                "/h/p/x-find",
-                "/h/p/y/find-deep",
-                "/h/find-sib",
-                "/h/q/z-find",
-                "/find-top",
-                "/other/find-o"
-            ]
+                vec!["h/p/x-zqf", "h/p/y/zqf-deep"],
+                vec!["h/q/z-zqf", "h/zqf-sib"],
+                vec!["other/zqf-o", "zqf-top"],
+            ],
+            "the start folder, its parent, then the next one up"
         );
-        let mut sorted = f.reads.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            f.reads.len(),
-            "no folder read twice: {:?}",
-            f.reads
-        );
-        assert_eq!(f.sum.scanned, f.reads.len());
+        // every folder was read once: the three trees (4 each) and the
+        // folders above, one each
+        let above = root.ancestors().count() - 1;
+        assert_eq!(f.sum.scanned, 12 + above, "no folder read twice");
         assert_eq!(f.sum.found, 6);
         assert!(!f.sum.capped && !f.sum.cancelled && f.sum.errors == 0);
         // the start folder and the ancestors are themselves candidates
-        let f = run_find(&city(), "h", "/h/p", 100, &[], &|_| Some(1));
-        assert_eq!(
-            f.hits,
-            ["/h", "/other"],
-            "an ancestor is matched by its name"
+        let q = Query::new(&root.join("h/p"), "h");
+        let f = run_find(&q, &dev, &no_alias);
+        let rel: Vec<_> = f
+            .hits
+            .iter()
+            .filter_map(|h| h.strip_prefix(root).ok())
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(rel.contains(&"h".to_string()), "the parent: {rel:?}");
+        let q = Query::new(&root.join("h/p"), "p");
+        let f = run_find(&q, &dev, &no_alias);
+        assert!(
+            f.hits.contains(&root.join("h/p")),
+            "the start itself: {:?}",
+            f.hits
         );
         // names are compared the way the opened-folders search does
         assert!(name_matches(
@@ -2828,135 +2952,193 @@ mod tests {
     }
 
     #[test]
-    fn find_follows_no_links_and_enters_the_devices_of_home_and_its_ancestors() {
-        let disk = find_disk(&[
-            ("/Users/me/p", &["loop>", "ok", "mnt"]),
-            ("/Users/me/p/loop", &["find-via-link"]),
-            ("/Users/me/p/ok", &["find-ok"]),
-            ("/Users/me/p/mnt", &["find-mounted"]),
-            ("/", &["Users", "vol", "net"]),
-            ("/vol", &["find-vol"]),
-            ("/net", &["find-net"]),
+    fn find_enters_only_the_devices_of_home_and_its_ancestors() {
+        let t = real_tree(&[
+            "h/p/ok/zqf-ok",
+            "h/p/zqf-mnt/zqf-in",
+            "vol/zqf-vol",
+            "zqf-net/zqf-inside",
         ]);
-        // `/` 1, `/Users...` 2, /net another volume
-        let dev = |p: &Path| {
-            Some(
-                if p.starts_with("/net") || p.starts_with("/Users/me/p/mnt") {
-                    9
-                } else if p.starts_with("/Users") {
-                    2
-                } else {
-                    1
-                },
-            )
-        };
-        let f = run_find(&disk, "find", "/Users/me/p", 100, &[], &dev);
-        assert_eq!(f.hits, ["/Users/me/p/ok/find-ok", "/vol/find-vol"]);
-        // the dead folder's names are not matched either: /net, /Users/me/p/mnt
-        // themselves are listed by their parents, so a name can match
-        let f = run_find(&disk, "net", "/Users/me/p", 100, &[], &dev);
-        assert_eq!(f.hits, ["/net"], "named, not entered");
-        assert!(!f.reads.contains(&"/net".to_string()));
+        let root = t.path();
+        let dev = fence(root, &["h/p/zqf-mnt", "zqf-net"]);
+        let q = Query::new(&root.join("h/p"), "zqf");
+        let f = run_find(&q, &dev, &no_alias);
+        // the other devices' folders are named, not entered
+        assert_eq!(
+            phases(&f, root, &[2, 0, 2]),
+            [
+                vec!["h/p/ok/zqf-ok", "h/p/zqf-mnt"],
+                vec![],
+                vec!["vol/zqf-vol", "zqf-net"],
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_names_a_link_to_a_folder_but_does_not_follow_it() {
+        let t = real_tree(&["h/ok/zqf-ok", "h/plain"]);
+        let root = t.path();
+        std::os::unix::fs::symlink(root.join("h/ok"), root.join("h/zqf-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("h/plain"), root.join("h/loop")).unwrap();
+        // a link to a file is not a folder
+        std::fs::write(root.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("file"), root.join("h/zqf-file")).unwrap();
+        let dev = fence(root, &[]);
+        let f = run_find(&Query::new(&root.join("h"), "zqf"), &dev, &no_alias);
+        assert_eq!(
+            phases(&f, root, &[2]),
+            [vec!["h/ok/zqf-ok", "h/zqf-link"]],
+            "the link is named once, and what is behind it is not seen twice"
+        );
     }
 
     #[test]
-    fn find_stops_at_the_cap_counts_unreadable_folders_and_survives_them() {
-        let f = run_find(&city(), "find", "/h/p", 2, &[], &|_| Some(1));
+    fn find_stops_at_the_cap_and_says_so_even_when_nothing_more_was_left() {
+        let t = real_tree(&["h/zqf-1", "h/zqf-2", "h/zqf-3"]);
+        let root = t.path();
+        let dev = fence(root, &[]);
+        let mut q = Query::new(&root.join("h"), "zqf");
+        q.cap = 2;
+        let f = run_find(&q, &dev, &no_alias);
         assert_eq!(f.hits.len(), 2);
-        assert!(f.sum.capped && f.sum.found == 2);
-        let f = run_find(&city(), "find", "/h/p", 100, &["/h/p/y", "/h/q"], &|_| {
-            Some(1)
-        });
-        assert_eq!(f.sum.errors, 2);
-        assert_eq!(
-            f.hits,
-            ["/h/p/x-find", "/h/find-sib", "/find-top", "/other/find-o"],
-            "what is below the unreadable ones is not seen, the rest is"
-        );
-        // reaching the cap is saying so, even when nothing more was left
-        let f = run_find(&city(), "find", "/h/p", 6, &[], &|_| Some(1));
-        assert!(f.sum.capped && f.sum.found == 6);
+        assert!(f.sum.capped && f.sum.found == 2 && !f.sum.cancelled);
+        q.cap = 3;
+        let f = run_find(&q, &dev, &no_alias);
+        assert!(f.sum.capped && f.sum.found == 3, "{:?}", f.sum);
+        q.cap = 4;
+        let f = run_find(&q, &dev, &no_alias);
+        assert!(!f.sum.capped && f.sum.found == 3, "{:?}", f.sum);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_counts_unreadable_folders_and_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = real_tree(&["h/p/zqf-a", "h/dead/zqf-hidden-below", "h/zqf-b"]);
+        let root = t.path();
+        let dead = root.join("h/dead");
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&dead).is_ok(); // root ignores modes
+        let dev = fence(root, &[]);
+        let f = run_find(&Query::new(&root.join("h"), "zqf"), &dev, &no_alias);
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert_eq!(f.sum.errors, 1, "{:?}", f.sum);
+            assert_eq!(phases(&f, root, &[2]), [vec!["h/p/zqf-a", "h/zqf-b"]]);
+        }
     }
 
     #[test]
-    fn find_stops_when_cancelled_or_unheard_and_never_runs_on_an_empty_query() {
-        let disk = city();
+    fn find_sees_cancel_partway_through_the_children_and_nobody_listening_and_an_empty_query() {
+        let names: Vec<String> = (0..300).map(|i| format!("c{i:03}")).collect();
+        let dirs: Vec<String> = names.iter().map(|n| format!("h/{n}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let t = real_tree(&refs);
+        let root = t.path();
+        let home = root.join("h");
+        // cancel is set while the fifth child is looked at: no more follow
         let cancel = AtomicBool::new(false);
-        let reads = std::cell::Cell::new(0);
-        let reader = |p: &Path, _h: bool| {
-            reads.set(reads.get() + 1);
-            if p == Path::new("/h/p/y") {
+        let stats = std::sync::atomic::AtomicUsize::new(0);
+        let fenced = fence(root, &[]);
+        let device = |p: &Path| {
+            if p.parent() == Some(home.as_path()) && stats.fetch_add(1, Ordering::SeqCst) == 4 {
                 cancel.store(true, Ordering::Relaxed);
             }
-            Ok(disk.get(p).cloned().unwrap_or_default())
+            fenced(p)
         };
-        let env = FindEnv {
-            hidden: true,
-            reader: &reader,
-            device: &|_| Some(1),
-            cancel: &cancel,
-            folded: "find",
-            home: Path::new("/h/p"),
-            cap: 100,
-            alias: &no_alias,
-        };
-        let mut hits = Vec::new();
-        let sum = find(&env, &mut |b| {
-            hits.extend(b.hits);
-            true
-        });
-        assert!(sum.cancelled);
-        assert_eq!(
-            reads.get(),
-            3,
-            "/h/p, /h/p/x-find and /h/p/y, then it stops"
-        );
-        assert!(hits.len() <= 1, "{hits:?}");
-        let cancel2 = AtomicBool::new(false);
-        let env = FindEnv {
-            cancel: &cancel2,
-            ..env
-        };
-        let sum = find(&env, &mut |_| false);
-        assert!(sum.cancelled, "nobody listens");
-        let env = FindEnv { folded: "", ..env };
-        let before = reads.get();
-        let sum = find(&env, &mut |_| true);
-        assert_eq!(
-            (sum.scanned, reads.get()),
-            (0, before),
-            "nothing to look for"
-        );
+        let mut q = Query::new(&home, "zzz-never");
+        q.threads = 1;
+        let sum = run_find_with(&q, &device, &no_alias, &cancel, &|_| true);
+        assert!(sum.cancelled, "{sum:?}");
+        assert_eq!(stats.load(Ordering::SeqCst), 5, "stopped between children");
+        // nobody listens: the first batch with news ends it
+        let t = real_tree(&["h/zqf-1", "h/zqf-2", "h/zqf-3"]);
+        let root = t.path();
+        let dev = fence(root, &[]);
+        let cancel = AtomicBool::new(false);
+        let q = Query::new(&root.join("h"), "zqf");
+        let sum = run_find_with(&q, &dev, &no_alias, &cancel, &|_| false);
+        assert!(sum.cancelled && !sum.capped, "{sum:?}");
+        // nothing to look for: nothing looked at
+        let q = Query::new(&root.join("h"), "");
+        let sum = run_find_with(&q, &dev, &no_alias, &cancel, &|_| true);
+        assert_eq!((sum.scanned, sum.found), (0, 0));
     }
 
     #[test]
-    fn find_reports_hits_before_it_blocks_in_the_next_read() {
-        let disk = city();
-        let sent = std::cell::RefCell::new(Vec::new());
-        let cancel = AtomicBool::new(false);
-        let reader = |p: &Path, _h: bool| {
-            if p == Path::new("/h/p/y") {
-                // the batch before this read already carried the first hit
-                assert!(!sent.borrow().is_empty(), "hit held back");
-                cancel.store(true, Ordering::Relaxed);
+    fn find_sends_a_hit_before_the_stat_that_may_block() {
+        let t = real_tree(&["h/zqf-1"]);
+        let root = t.path();
+        let home = root.join("h");
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let at_stat = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let fenced = fence(root, &[]);
+        let device = |p: &Path| {
+            // the stat of the folder that matched: nothing else could have
+            // sent the hit yet (one thread)
+            if p == home.join("zqf-1") {
+                at_stat.store(sent.load(Ordering::SeqCst), Ordering::SeqCst);
             }
-            Ok(disk.get(p).cloned().unwrap_or_default())
+            fenced(p)
         };
-        let env = FindEnv {
-            hidden: false,
-            reader: &reader,
-            device: &|_| Some(1),
-            cancel: &cancel,
-            folded: "find",
-            home: Path::new("/h/p"),
-            cap: 100,
-            alias: &no_alias,
-        };
-        find(&env, &mut |b| {
-            sent.borrow_mut().push(b);
+        let mut q = Query::new(&home, "zqf");
+        q.threads = 1;
+        let cancel = AtomicBool::new(false);
+        run_find_with(&q, &device, &no_alias, &cancel, &|b| {
+            sent.fetch_add(b.hits.len(), Ordering::SeqCst);
             true
         });
-        assert_eq!(sent.borrow()[0].hits, [PathBuf::from("/h/p/x-find")]);
+        assert_eq!(at_stat.load(Ordering::SeqCst), 1, "hit held back");
+    }
+
+    #[test]
+    fn find_skips_hidden_folders_unless_asked_and_ignore_files_hide_nothing() {
+        let t = real_tree(&["h/.zqf-hid/zqf-in", "h/zqf-vis/zqf-ign", "h/zqf-ign"]);
+        let root = t.path();
+        std::fs::write(
+            root.join("h/.gitignore"),
+            "zqf-ign
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("h/.ignore"),
+            "zqf-vis
+",
+        )
+        .unwrap();
+        let dev = fence(root, &[]);
+        let mut q = Query::new(&root.join("h"), "zqf");
+        let f = run_find(&q, &dev, &no_alias);
+        assert_eq!(
+            phases(&f, root, &[3]),
+            [vec!["h/zqf-ign", "h/zqf-vis", "h/zqf-vis/zqf-ign"]],
+            "ignore files hide nothing, hidden folders are not entered"
+        );
+        q.hidden = true;
+        let f = run_find(&q, &dev, &no_alias);
+        assert_eq!(f.sum.found, 5, "{:?}", f.hits);
+    }
+
+    #[test]
+    fn a_panic_in_a_thread_stops_them_all_and_comes_out_of_find() {
+        let dirs: Vec<String> = (0..60).map(|i| format!("h/d{i:02}/zqf")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        let t = real_tree(&refs);
+        let root = t.path();
+        let fenced = fence(root, &[]);
+        let device = |p: &Path| {
+            if p == root.join("h/d17") {
+                panic!("the stat broke");
+            }
+            fenced(p)
+        };
+        let q = Query::new(&root.join("h"), "zqf");
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_find(&q, &device, &no_alias)
+        }));
+        assert!(got.is_err(), "the panic is not swallowed");
     }
 
     /// `/`, alpha (open: a-beta, a-two), beta, gamma; reads listed.
@@ -3147,7 +3329,10 @@ mod tests {
             };
             let mut got = Vec::new();
             walk(Path::new(root), &env, &mut |b| {
-                got.extend(b.into_iter().map(|(d, _)| d.to_string_lossy().into_owned()));
+                got.extend(
+                    b.into_iter()
+                        .map(|(d, _)| d.to_string_lossy().replace('\\', "/")),
+                );
                 true
             });
             got
@@ -3165,38 +3350,35 @@ mod tests {
             got.contains(&"/System/Volumes/Data/Users/joe".to_string()),
             "{got:?}"
         );
-        // the search outward from /Users/joe: no second copy of what it saw
-        let f = run_find_with(
-            &data_disk(),
-            "joe",
-            "/Users/joe",
-            100,
-            &[],
-            &|_| Some(1),
-            &data_alias,
+        // the search outward from Users/zqf-joe: no second copy of what it saw
+        let t = real_tree(&["Users/zqf-joe", "Data/Users/zqf-joe"]);
+        let root = t.path();
+        let alias = |p: &Path| p == root.join("Data");
+        let dev = fence(root, &[]);
+        let f = run_find(
+            &Query::new(&root.join("Users/zqf-joe"), "zqf"),
+            &dev,
+            &alias,
         );
-        assert_eq!(f.hits, ["/Users/joe"], "{:?}", f.hits);
-        let f = run_find_with(
-            &data_disk(),
-            "joe",
-            "/Users/joe",
-            100,
-            &[],
-            &|_| Some(1),
+        assert_eq!(phases(&f, root, &[1]), [vec!["Users/zqf-joe"]], "once");
+        let f = run_find(
+            &Query::new(&root.join("Users/zqf-joe"), "zqf"),
+            &dev,
             &no_alias,
         );
-        assert!(f.hits.len() > 1, "without the rule it is found twice");
+        assert_eq!(f.hits.len(), 2, "without the rule it is found twice");
         // a search that starts inside the data volume works
-        let f = run_find_with(
-            &data_disk(),
-            "joe",
-            "/System/Volumes/Data/Users/joe",
-            100,
-            &[],
-            &|_| Some(1),
-            &data_alias,
+        let q = Query::new(&root.join("Data/Users/zqf-joe"), "zqf");
+        let f = run_find(&q, &dev, &alias);
+        assert_eq!(
+            phases(&f, root, &[1, 0, 0, 1]),
+            [
+                vec!["Data/Users/zqf-joe"],
+                vec![],
+                vec![],
+                vec!["Users/zqf-joe"]
+            ]
         );
-        assert_eq!(f.hits, ["/System/Volumes/Data/Users/joe", "/Users/joe"]);
     }
 
     #[test]
@@ -3257,6 +3439,46 @@ mod tests {
     }
 
     #[test]
+    fn a_link_on_the_start_path_opens_closes_and_is_marked_like_a_folder() {
+        let mut link = sub("/h", "link");
+        link.link = true;
+        let mut other = sub("/h", "other");
+        other.link = true;
+        let mut t = TreeView::new(Path::new("/h/link"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "h")]));
+        t.loaded(Path::new("/h"), Ok(vec![link, other]));
+        t.loaded(Path::new("/h/link"), Ok(vec![sub("/h/link", "foo")]));
+        let text = |t: &TreeView, name: &str| {
+            let rows = t.rows();
+            row_text(rows.iter().find(|r| r.name == name).unwrap(), false)
+        };
+        assert!(
+            text(&t, "link").contains("[-] link"),
+            "{}",
+            text(&t, "link")
+        );
+        assert!(text(&t, "other").contains("→"), "{}", text(&t, "other"));
+        // `*` and `_` accept it, and ← closes it
+        t.cursor = PathBuf::from("/h/link");
+        assert_eq!(t.all_target(), Some(PathBuf::from("/h/link")));
+        t.collapse();
+        let names: Vec<String> = t.rows().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(names, ["/", "h", "link", "other"], "closed");
+        assert!(
+            text(&t, "link").contains("[+] link"),
+            "{}",
+            text(&t, "link")
+        );
+        assert_eq!(t.cursor(), Path::new("/h/link"));
+        // another link has no target and a left key goes to its parent
+        t.cursor = PathBuf::from("/h/other");
+        assert_eq!(t.all_target(), None);
+        t.collapse();
+        assert_eq!(t.cursor(), Path::new("/h"));
+    }
+
+    #[test]
     fn arrow_keys_and_idle_ticks_do_not_scan_or_refold_names() {
         let mut t = searchable();
         t.search_open();
@@ -3306,6 +3528,24 @@ mod tests {
     }
 
     #[test]
+    fn the_matches_are_remade_when_the_query_changes_through_the_other_scope() {
+        let mut t = searchable();
+        t.search_open();
+        type_into(&mut t, "beta");
+        assert_eq!(at(&t), "/alpha/a-beta");
+        t.search_toggle_scope(); // all folders
+        t.search_edit(|v, c| {
+            v.clear();
+            *c = 0;
+        });
+        type_into(&mut t, "gamma");
+        t.search_toggle_scope(); // opened folders again
+        assert_eq!(at(&t), "/gamma", "the beta matches are gone");
+        t.search_step(1);
+        assert_eq!(at(&t), "/gamma");
+    }
+
+    #[test]
     fn a_hit_missing_from_a_loaded_parent_makes_it_read_again_once() {
         let mut t = TreeView::new(Path::new("/"));
         t.wanted();
@@ -3352,6 +3592,7 @@ mod tests {
             true
         });
         assert!(sum.capped, "{sum:?}");
+        assert!(sum.listed_limit, "it was the listed limit: {sum:?}");
         assert!(n < 51, "stopped early: {n}");
     }
 
@@ -3397,74 +3638,6 @@ mod tests {
             "{} children statted after cancel",
             stats.get()
         );
-    }
-
-    #[test]
-    fn find_sees_cancel_between_the_children_of_a_wide_folder_and_sends_hits_before_it_stats() {
-        // a wide folder of children on a foreign device: never entered, but
-        // each is statted; cancelled while going through them
-        let kids: Vec<String> = (0..300).map(|i| format!("l{i:03}")).collect();
-        let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
-        let d = find_disk(&[("/h", &refs)]);
-        let cancel = AtomicBool::new(false);
-        let stats = std::cell::Cell::new(0);
-        let reader = |p: &Path, _h: bool| {
-            cancel.store(true, Ordering::Relaxed); // while it was reading
-            Ok(d.get(p).cloned().unwrap_or_default())
-        };
-        let device = |p: &Path| {
-            if p.parent() == Some(Path::new("/h")) {
-                stats.set(stats.get() + 1);
-                return Some(9);
-            }
-            Some(1)
-        };
-        let env = FindEnv {
-            hidden: false,
-            reader: &reader,
-            device: &device,
-            cancel: &cancel,
-            folded: "zzz",
-            home: Path::new("/h"),
-            cap: 10,
-            alias: &no_alias,
-        };
-        let sum = find(&env, &mut |_| true);
-        assert!(sum.cancelled, "not reported as finished: {sum:?}");
-        assert!(
-            stats.get() <= 1,
-            "{} children statted after cancel",
-            stats.get()
-        );
-        // a hit is sent before the stat of the next child can block
-        let d = find_disk(&[
-            ("/h", &["find-1", "other"]),
-            ("/h/find-1", &[]),
-            ("/h/other", &[]),
-        ]);
-        let sent = std::cell::RefCell::new(0usize);
-        let cancel = AtomicBool::new(false);
-        let reader = |p: &Path, _h: bool| Ok(d.get(p).cloned().unwrap_or_default());
-        let device = |p: &Path| {
-            if p == Path::new("/h/other") {
-                assert!(*sent.borrow() > 0, "hit held back across a stat");
-            }
-            Some(1)
-        };
-        let env = FindEnv {
-            hidden: false,
-            reader: &reader,
-            device: &device,
-            cancel: &cancel,
-            folded: "find",
-            home: Path::new("/h"),
-            cap: 10,
-            alias: &no_alias,
-        };
-        find(&env, &mut |b| {
-            *sent.borrow_mut() += b.hits.len();
-            true
-        });
     }
 
     #[test]
