@@ -246,7 +246,10 @@ pub fn tilde_path(path: &std::path::Path) -> String {
 
 /// `path` with a leading home directory shortened to `~`.
 fn tilde(path: &std::path::Path) -> String {
-    tilde_with(path, dirs::home_dir().as_deref())
+    tilde_with(
+        &crate::platform::shown_path(path),
+        dirs::home_dir().as_deref(),
+    )
 }
 
 /// [`tilde`] against `home`, by whole path components (so `C:\\Users\\a`

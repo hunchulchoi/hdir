@@ -1151,11 +1151,12 @@ fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
     } else {
         PathBuf::from(input)
     };
-    if expanded.is_absolute() {
+    // spelled so that Win32 reads that very folder (`foo.` is not `foo`)
+    crate::platform::exact(&if expanded.is_absolute() {
         expanded
     } else {
         cwd.join(expanded)
-    }
+    })
 }
 
 /// The lines of the dialog shown when a failed batch could not be put back
@@ -1742,7 +1743,7 @@ impl App {
             pair_seq: 0,
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
-            place_check: Arc::new(|dir| std::fs::read_dir(dir).is_ok()),
+            place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
             clock: std::time::SystemTime::now,
             drawn_minute: None,
             watch: crate::watch::WatchState::off(),
@@ -2021,7 +2022,7 @@ impl App {
             }
             if self.seen[i].as_ref() != Some(&p.cwd) {
                 self.seen[i] = Some(p.cwd.clone());
-                self.history.visit(&p.cwd);
+                self.history.visit(&crate::platform::shown_path(&p.cwd));
             }
         }
     }
@@ -2040,8 +2041,9 @@ impl App {
             );
             return None;
         }
-        let cwd = panel.cwd.clone();
-        if cwd.to_str().is_none() {
+        // saved as people write it: read back, it goes through `exact` again
+        let cwd = crate::platform::shown_path(&panel.cwd);
+        if panel.cwd.to_str().is_none() {
             let shown = cwd.to_string_lossy().into_owned();
             self.status = Some(crate::tr!(
                 "UTF-8이 아닌 경로는 즐겨찾기에 넣을 수 없음: {shown}",
@@ -2318,7 +2320,11 @@ impl App {
             self.status = Some(pair_unsupported());
             return None;
         }
-        let (left, right) = (self.panels[0].cwd.clone(), self.panels[1].cwd.clone());
+        // saved as people write it, not as `\\?\` (read back, `exact` restores it)
+        let (left, right) = (
+            crate::platform::shown_path(&self.panels[0].cwd),
+            crate::platform::shown_path(&self.panels[1].cwd),
+        );
         for p in [&left, &right] {
             if p.to_str().is_none() {
                 let shown = one_line(&p.to_string_lossy());
@@ -2609,7 +2615,7 @@ impl App {
             .history
             .paths()
             .into_iter()
-            .filter(|p| *p != here)
+            .filter(|p| !crate::platform::same_dir(p, &here))
             .take(TREE_RECENT)
             .collect();
         tree.set_places(&self.favorites.places(), &recent);
@@ -2957,7 +2963,7 @@ impl App {
             if rel.as_os_str().is_empty() {
                 root.to_path_buf()
             } else {
-                root.join(rel)
+                crate::platform::exact(&root.join(rel))
             }
         };
         let jobs: Vec<crate::job::CopyBatch> = batches
@@ -2978,15 +2984,20 @@ impl App {
                         src: crate::job::Seen::of(src),
                         // where the copy lands: on the file it replaces, as
                         // that side spells it, else under the source's name
-                        dst: dst
-                            .as_ref()
-                            .map_or_else(|| dest_dir.join(name), |d| to.join(&d.rel)),
+                        dst: dst.as_ref().map_or_else(
+                            || crate::platform::join_exact(&dest_dir, name),
+                            |d| crate::platform::exact(&to.join(&d.rel)),
+                        ),
                         dst_seen: dst.as_ref().map(crate::job::Seen::of),
-                        landing: dest_dir.join(name),
+                        landing: crate::platform::join_exact(&dest_dir, name),
                     })
                     .collect();
                 crate::job::CopyBatch {
-                    sources: b.names.iter().map(|n| src_dir.join(n)).collect(),
+                    sources: b
+                        .names
+                        .iter()
+                        .map(|n| crate::platform::join_exact(&src_dir, n))
+                        .collect(),
                     dest_dir,
                     checks,
                 }
@@ -2995,8 +3006,8 @@ impl App {
         self.dircmp = None;
         self.status = None;
         let (from, to) = (
-            left.to_string_lossy().into_owned(),
-            right.to_string_lossy().into_owned(),
+            crate::platform::shown(&left),
+            crate::platform::shown(&right),
         );
         // the user's selection is not this job's to clear: no folder is "the
         // source folder", so nothing matches
@@ -3084,10 +3095,7 @@ impl App {
             if !picked.iter().all(|e| regular(e)) {
                 return Err(not_file());
             }
-            return Ok((
-                active.cwd.join(&picked[0].os_name),
-                active.cwd.join(&picked[1].os_name),
-            ));
+            return Ok((active.entry_path(picked[0]), active.entry_path(picked[1])));
         }
         let other_idx = 1 - self.active;
         let other = &self.panels[other_idx];
@@ -3103,10 +3111,7 @@ impl App {
         if !regular(mine) || !regular(theirs) {
             return Err(not_file());
         }
-        let (a, b) = (
-            active.cwd.join(&mine.os_name),
-            other.cwd.join(&theirs.os_name),
-        );
+        let (a, b) = (active.entry_path(mine), other.entry_path(theirs));
         Ok(if self.active == 0 { (a, b) } else { (b, a) })
     }
 
@@ -4895,13 +4900,16 @@ impl App {
         }
         if self.active_panel().location.is_remote() {
             // The shell cannot cd to a remote path: use the last local dir.
-            return self.local_cwds[self.active].as_deref();
+            return self.local_cwds[self.active]
+                .as_deref()
+                .and_then(crate::platform::plain_ancestor);
         }
         if let Location::Archive(a) = &self.active_panel().location {
             // the shell cannot cd into an archive: the folder that holds it
-            return a.path.parent();
+            return a.path.parent().and_then(crate::platform::plain_ancestor);
         }
-        Some(self.active_panel().cwd.as_path())
+        // a shell reads a plain path: not `foo.` for `foo`, the folder above
+        crate::platform::plain_ancestor(self.active_panel().cwd.as_path())
     }
 
     fn handle_cmdline_key(&mut self, key: KeyEvent) {
@@ -5077,6 +5085,11 @@ impl App {
         }
         if let Some(target) = cmdline::parse_cd(cmd, self.home_dir.as_deref()) {
             self.change_dir_to(&cwd, &target);
+            return;
+        }
+        if let Err(why) = crate::platform::plain_only(&cwd) {
+            // the shell would start in the look-alike folder
+            self.status = Some(why);
             return;
         }
         self.pending_shell = Some(ShellJob {
@@ -5777,7 +5790,7 @@ impl App {
         if is_dir {
             return;
         }
-        let path = panel.cwd.join(&e.os_name);
+        let path = panel.entry_path(e);
         match panel.location.session().cloned() {
             Some(session) => self.start_remote_fetch(session, path, FetchPurpose::Edit),
             None => self.queue_edit(&path),
@@ -5838,6 +5851,10 @@ impl App {
 
     /// Queue an edit of `path` (a file in the active panel's directory).
     fn queue_edit(&mut self, path: &std::path::Path) {
+        if let Err(why) = crate::platform::plain_only(path) {
+            self.status = Some(why);
+            return;
+        }
         let Some(name) = path.file_name().map(OsString::from) else {
             return;
         };
@@ -5921,7 +5938,7 @@ impl App {
             None => None,
         };
         Some(PreviewTarget {
-            path: panel.cwd.join(&e.os_name),
+            path: panel.entry_path(e),
             session: panel.location.session().cloned(),
             archive,
         })
@@ -6184,7 +6201,7 @@ impl App {
         let remote = self.pending_remote_edit.take();
         let outcome = suspend(&mut || runner(&argv));
         let cwd = self.panels[job.panel].cwd.clone();
-        if self.panels[1 - job.panel].cwd == cwd {
+        if crate::platform::same_dir(&self.panels[1 - job.panel].cwd, &cwd) {
             self.reload_after_op(1 - job.panel, None);
         }
         let name = job.name.to_string_lossy().into_owned();
@@ -6437,7 +6454,7 @@ impl App {
             EntryKind::Symlink { target_is_dir } => target_is_dir,
             EntryKind::File => false,
         };
-        (!is_dir).then(|| panel.cwd.join(&e.os_name))
+        (!is_dir).then(|| panel.entry_path(e))
     }
 
     /// F3 / Enter on a file inside an archive: a worker takes the start of
@@ -6706,6 +6723,10 @@ impl App {
 
     /// Returns whether a program was queued or started.
     fn run_rule(&mut self, rule: &AssocRule, path: PathBuf) -> bool {
+        if let Err(why) = crate::platform::plain_only(&path) {
+            self.status = Some(why);
+            return false;
+        }
         let cwd = self.run_cwd(&path);
         match assoc::plan_run(rule, &path, &cwd, &self.shell) {
             Ok((plan, mode)) => self.launch(plan, mode, rule.cmd.clone(), &path, cwd),
@@ -6717,6 +6738,10 @@ impl App {
     }
 
     fn run_system(&mut self, path: PathBuf) -> bool {
+        if let Err(why) = crate::platform::plain_only(&path) {
+            self.status = Some(why);
+            return false;
+        }
         let cwd = self.run_cwd(&path);
         match assoc::system_opener_argv(&path) {
             Ok(argv) => self.launch(
@@ -6889,7 +6914,7 @@ impl App {
             r
         });
         for i in 0..2 {
-            if self.panels[i].cwd == job.cwd {
+            if crate::platform::same_dir(&self.panels[i].cwd, &job.cwd) {
                 let focus = (i == job.panel).then(|| job.name.clone());
                 self.reload_after_op(i, focus);
             }
@@ -6965,13 +6990,15 @@ impl App {
             self.status = Some(disconnected_msg().into());
             return;
         }
-        let cwd = self.active_panel().cwd.clone();
-        let sources: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let sources: Vec<PathBuf> = names
+            .iter()
+            .map(|n| self.active_panel().path_of(n))
+            .collect();
         let title = match kind {
             JobKind::Copy => crate::i18n::t("복사", "Copy"),
             JobKind::Move => crate::i18n::t("이동", "Move"),
         };
-        let initial = self.other_panel().cwd.to_string_lossy().into_owned();
+        let initial = crate::platform::shown(&self.other_panel().cwd);
         // the prompt names what it will take: the selection may have been
         // given back to the panel, away from the cursor
         // a long name gives way, so "→ target path" always shows
@@ -7021,6 +7048,22 @@ impl App {
         let src_loc = self.active_panel().location.clone();
         let dst_loc = self.other_panel().location.clone();
         let (what, to) = if src_loc.is_remote() || dst_loc.is_remote() {
+            // the local side goes through tar and ssh, which read plain paths
+            let mut local: Vec<&Path> = Vec::new();
+            if matches!(src_loc, Location::Local) {
+                local.extend(sources.iter().map(PathBuf::as_path));
+            }
+            let other_cwd = self.other_panel().cwd.clone();
+            let typed =
+                (matches!(dst_loc, Location::Local)).then(|| resolve_dest(input, &other_cwd));
+            local.extend(typed.as_deref());
+            if let Some(why) = local
+                .into_iter()
+                .find_map(|p| crate::platform::plain_only(p).err())
+            {
+                self.status = Some(why);
+                return;
+            }
             // With a remote side the destination is on the other panel's
             // host, so a relative path starts from the other panel.
             let other = &self.other_panel().cwd;
@@ -7033,7 +7076,7 @@ impl App {
                 Location::Local | Location::Archive(_) => transfer::Side::Local,
                 Location::Remote(s) => transfer::Side::Remote(s),
             };
-            let to = dest_dir.to_string_lossy().into_owned();
+            let to = crate::platform::shown(&dest_dir);
             let spec = transfer::TransferSpec {
                 kind,
                 src: side(src_loc),
@@ -7054,12 +7097,21 @@ impl App {
             };
             (What::Transfer { spec, expect }, to)
         } else {
+            let dest = resolve_dest(input, &self.active_panel().cwd);
+            // a path that cannot be spelled exactly never reaches a writer
+            if let Some(why) = std::iter::once(&dest)
+                .chain(sources.iter())
+                .find_map(|p| crate::platform::misread(p).err())
+            {
+                self.status = Some(why);
+                return;
+            }
             let spec = JobSpec {
                 kind,
                 sources: sources.clone(),
-                dest_dir: resolve_dest(input, &self.active_panel().cwd),
+                dest_dir: crate::platform::dest_for(&sources, dest),
             };
-            let to = spec.dest_dir.to_string_lossy().into_owned();
+            let to = crate::platform::shown(&spec.dest_dir);
             let expect = self.expected_kinds(&sources);
             (What::Local { spec, expect }, to)
         };
@@ -7087,7 +7139,7 @@ impl App {
         }
         sources
             .iter()
-            .filter(|p| p.parent() == Some(panel.cwd.as_path()))
+            .filter(|p| crate::platform::is_in(p, &panel.cwd))
             .filter_map(|p| Some((p, *by_name.get(p.file_name()?)?)))
             .collect()
     }
@@ -7302,7 +7354,7 @@ impl App {
         let p = &mut self.panels[panel];
         let names: Vec<OsString> = paths
             .iter()
-            .filter(|q| q.parent() == Some(at.1.as_path()))
+            .filter(|q| crate::platform::is_in(q, &at.1))
             .filter_map(|q| q.file_name())
             .filter(|n| p.selected.remove(*n))
             .map(OsString::from)
@@ -7546,6 +7598,10 @@ impl App {
             return;
         }
         let dest_dir = resolve_dest(input, &other.cwd);
+        if let Err(why) = crate::platform::misread(&dest_dir) {
+            self.status = Some(why);
+            return;
+        }
         let Some(inner) = crate::archive::inner_of(&cwd, &session.path) else {
             return;
         };
@@ -7598,7 +7654,7 @@ impl App {
                 .unwrap_or_default(),
             sources_label(sources)
         );
-        let to = spec.dest_dir.to_string_lossy().into_owned();
+        let to = crate::platform::shown(&spec.dest_dir);
         let paths = vec![spec.session.path.clone()];
         self.enqueue(
             Plan::new(
@@ -7953,7 +8009,7 @@ impl App {
                 Ok(()) => {
                     // the selection follows the names
                     let p = &mut self.panels[panel];
-                    if p.cwd == dir {
+                    if crate::platform::same_dir(&p.cwd, &dir) {
                         // all old names out first: a chain or a swap puts a new
                         // name where an old one was
                         let moved: Vec<&String> = pairs
@@ -8310,7 +8366,7 @@ impl App {
     /// Drop the selection of `paths` in panel `idx`, unless it moved elsewhere.
     fn clear_selection(&mut self, idx: usize, cwd: &std::path::Path, paths: &[PathBuf]) {
         let panel = &mut self.panels[idx];
-        if panel.cwd != cwd {
+        if !crate::platform::same_dir(&panel.cwd, cwd) {
             return;
         }
         for p in paths {
@@ -8567,7 +8623,7 @@ impl App {
         let Some(e) = panel.current().filter(|e| e.kind != EntryKind::Parent) else {
             return;
         };
-        let from = panel.cwd.join(&e.os_name);
+        let from = panel.entry_path(e);
         let name = e.os_name.to_string_lossy().into_owned();
         self.status = None;
         let at = self.panels_at();
@@ -8614,7 +8670,18 @@ impl App {
             ));
             return;
         }
-        let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
+        let paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| self.active_panel().path_of(n))
+            .collect();
+        if let Some(why) = paths
+            .iter()
+            .find_map(|p| crate::platform::plain_only(p).err())
+        {
+            // the recycle bin reads plain paths: it would take the look-alike
+            self.status = Some(why);
+            return;
+        }
         let mut msg: Vec<String> = names
             .iter()
             .take(5)
@@ -8765,7 +8832,20 @@ impl App {
             ));
             return;
         }
-        let skipped = unknown.len();
+        // the shell puts it back by the path it knows: where Win32 would read
+        // another item (`foo.` for `foo`) nothing is restored
+        let (known, risky): (Vec<TrashEntry>, Vec<TrashEntry>) = known.into_iter().partition(|e| {
+            e.original_path()
+                .is_some_and(|p| crate::platform::plain_only(&p).is_ok())
+        });
+        if known.is_empty() {
+            self.status = risky
+                .first()
+                .and_then(|e| e.original_path())
+                .and_then(|p| crate::platform::plain_only(&p).err());
+            return;
+        }
+        let skipped = unknown.len() + risky.len();
         let store = Arc::clone(&self.trash);
         self.task = Some(BgTask::spawn(
             BgKind::TrashRestore { panel: idx },
@@ -9346,7 +9426,7 @@ impl App {
     ) {
         let same_source = self.panels[idx].location.vfs().source_key()
             == self.panels[1 - idx].location.vfs().source_key();
-        if same_source && self.panels[1 - idx].cwd == dir {
+        if same_source && crate::platform::same_dir(&self.panels[1 - idx].cwd, dir) {
             self.reload_after_op(1 - idx, None);
         }
         self.reload_after_op(idx, focus.map(OsString::from));
@@ -30612,6 +30692,614 @@ mod tests {
             assert!(!listed(&app).contains(&Action::CancelJob));
             assert!(!listed(&app).contains(&Action::CommandPalette));
             assert!(!listed(&app).contains(&Action::CursorUp));
+        }
+    }
+
+    // ---- HDIR-202: names Win32 would read as another item ----
+
+    mod alias_202 {
+        use super::*;
+        use crate::testutil::AliasDir;
+        use crate::trash::FakeTrash;
+
+        fn focus(app: &mut App, idx: usize, name: &str) {
+            let p = &mut app.panels[idx];
+            p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+        }
+
+        fn names(app: &App, idx: usize) -> Vec<String> {
+            app.panels[idx]
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        }
+
+        /// Both panels in `root` (`foo`, `foo.`, `foo `, `a.txt`, `a.txt.`,
+        /// `a.txt ` and an empty `dest`).
+        fn alias_app() -> (AliasDir, App, Arc<FakeTrash>) {
+            let d = AliasDir::look_alikes();
+            d.dir("dest");
+            let fake = Arc::new(FakeTrash::new());
+            let app = App::with_trash(d.at(""), d.at("dest"), fake.clone());
+            (d, app, fake)
+        }
+
+        #[test]
+        fn alias202_enter_and_parent_stay_in_the_folder_that_was_listed() {
+            let (d, mut app, _f) = alias_app();
+            let root = app.panels[0].cwd.clone();
+            for (dir, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+                focus(&mut app, 0, dir);
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(
+                    names(&app, 0),
+                    vec!["..".to_string(), inner.to_string()],
+                    "{dir:?}"
+                );
+                press(&mut app, KeyCode::Enter); // on `..`
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root, "{dir:?}");
+                assert_eq!(app.panels[0].current().unwrap().name, dir);
+            }
+            drop(d);
+        }
+
+        #[test]
+        fn alias202_a_folder_with_an_ordinary_name_keeps_the_plain_path() {
+            let (_d, mut app, _f) = alias_app();
+            let root = app.panels[0].cwd.clone();
+            focus(&mut app, 0, "foo");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, root.join("foo"));
+            assert!(!app.panels[0].cwd.to_string_lossy().starts_with(r"\\?\"));
+        }
+
+        #[test]
+        fn alias202_listing_shows_each_look_alike_with_its_own_size() {
+            let (_d, app, _f) = alias_app();
+            let size = |n: &str| {
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .find(|e| e.name == n)
+                    .map(|e| e.size)
+            };
+            assert_eq!(size("a.txt"), Some(1));
+            assert_eq!(size("a.txt."), Some(5));
+            assert_eq!(size("a.txt "), Some(7));
+        }
+
+        #[test]
+        fn alias202_view_and_preview_target_the_listed_file() {
+            let (d, mut app, _f) = alias_app();
+            for (name, text) in [("a.txt", "A"), ("a.txt.", "A-dot"), ("a.txt ", "A-space")] {
+                focus(&mut app, 0, name);
+                let p = app.current_file().unwrap();
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), text, "{name:?}");
+            }
+            drop(d);
+        }
+
+        #[test]
+        fn alias202_copy_writes_the_chosen_name_and_leaves_the_look_alike() {
+            for (name, text) in [("a.txt.", "A-dot"), ("a.txt ", "A-space")] {
+                let (d, mut app, _f) = alias_app();
+                focus(&mut app, 0, name);
+                press(&mut app, KeyCode::F(5));
+                press(&mut app, KeyCode::Enter);
+                wait_job(&mut app);
+                assert_eq!(d.read(&format!("dest/{name}")).as_deref(), Some(text));
+                assert!(!d.exists("dest/a.txt"), "{name:?}: the look-alike was made");
+                assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+                assert_eq!(d.read(name).as_deref(), Some(text));
+            }
+        }
+
+        #[test]
+        fn alias202_copy_of_a_folder_with_a_dot_name() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "foo.");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(d.read("dest/foo./in_dot").as_deref(), Some("in_dot"));
+            assert!(!d.exists("dest/foo"));
+            assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
+        }
+
+        #[test]
+        fn alias202_copy_into_a_dot_folder_lands_there() {
+            let (d, mut app, _f) = alias_app();
+            // right panel shows `foo.`, left shows root
+            focus(&mut app, 1, "..");
+            app.panels[1].set_location(Location::Local, d.at("foo."));
+            app.panels[1].reload();
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(d.read("foo./a.txt").as_deref(), Some("A"));
+            assert!(!d.exists("foo/a.txt"), "copied into the look-alike folder");
+        }
+
+        #[test]
+        fn alias202_move_takes_only_the_chosen_item() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(6));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(d.read("dest/a.txt.").as_deref(), Some("A-dot"));
+            assert!(!d.exists("a.txt."));
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+            assert_eq!(d.read("a.txt ").as_deref(), Some("A-space"));
+        }
+
+        #[test]
+        fn alias202_rename_changes_only_the_chosen_item() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(2));
+            for _ in 0.."a.txt.".len() {
+                press(&mut app, KeyCode::Backspace);
+            }
+            type_str(&mut app, "b.txt");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(d.read("b.txt").as_deref(), Some("A-dot"));
+            assert!(!d.exists("a.txt."));
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+            assert_eq!(d.read("a.txt ").as_deref(), Some("A-space"));
+        }
+
+        #[test]
+        fn alias202_new_folder_inside_a_dot_folder_is_made_there() {
+            let d = AliasDir::look_alikes();
+            let mut app = App::with_trash(d.at("foo."), d.at("foo."), Arc::new(FakeTrash::new()));
+            press(&mut app, KeyCode::F(7));
+            type_str(&mut app, "new");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(d.exists("foo./new"));
+            assert!(!d.exists("foo/new"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_typed_names_that_win32_would_change_are_refused() {
+            let (d, mut app, _f) = alias_app();
+            press(&mut app, KeyCode::F(7));
+            type_str(&mut app, "mk.");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(!d.exists("mk") && !d.exists("mk."), "{:?}", app.status);
+            assert!(app.status.is_some(), "a refusal is told");
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(2));
+            type_str(&mut app, ".");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"), "overwritten");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_trash_refuses_a_name_the_shell_would_misread() {
+            let (d, mut app, fake) = alias_app();
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(8));
+            assert!(app.dialog.is_none(), "no confirmation for a refused item");
+            assert!(app.status.as_deref().unwrap().contains("a.txt."));
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"));
+        }
+
+        #[test]
+        fn alias202_trash_of_an_ordinary_name_is_unchanged() {
+            let (d, mut app, fake) = alias_app();
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            let got = fake.trashed.lock().unwrap().clone();
+            assert_eq!(got, vec![app.panels[0].cwd.join("a.txt")]);
+            let _ = d;
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_exit_cd_goes_to_a_folder_the_shell_reads_right() {
+            let d = AliasDir::look_alikes();
+            let app = App::with_trash(d.at("foo."), d.at(""), Arc::new(FakeTrash::new()));
+            let root = app.panels[1].cwd.clone();
+            // what the cwd file gets is the plain spelling of this folder
+            let got = app.exit_cwd().map(crate::platform::exact);
+            assert_eq!(got, Some(root), "not the look-alike `foo`");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_a_program_is_not_started_in_or_on_a_misread_name() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt.");
+            let ran = app.run_system(app.current_file().unwrap());
+            assert!(!ran);
+            assert!(app.status.as_deref().unwrap().contains("a.txt."));
+            let _ = d;
+        }
+
+        #[test]
+        fn alias202_typed_target_path_reaches_the_dot_folder() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            // replace the prefilled target with the dot folder's path
+            if let Some((crate::dialog::Dialog::Input { value, .. }, _)) = app.dialog.as_mut() {
+                *value = d.at("foo.").to_string_lossy().into_owned();
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(d.read("foo./a.txt").as_deref(), Some("A"));
+            assert!(!d.exists("foo/a.txt"));
+        }
+
+        #[test]
+        fn alias202_cd_on_the_command_line_finds_the_dot_folder() {
+            for (dir, inner) in [("foo.", "in_dot"), ("foo", "in_foo"), ("foo ", "in_space")] {
+                let (_d, mut app, _f) = alias_app();
+                press(&mut app, KeyCode::Char(':'));
+                type_str(&mut app, &format!("cd \"{dir}\""));
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(
+                    names(&app, 0),
+                    vec!["..".to_string(), inner.to_string()],
+                    "{dir:?} {:?}",
+                    app.status
+                );
+            }
+        }
+
+        #[test]
+        fn alias202_folder_compare_and_sync_copy_keep_every_item_apart() {
+            let l = AliasDir::new();
+            l.nested("");
+            let r = AliasDir::new();
+            let mut app = App::with_trash(l.at(""), r.at(""), Arc::new(FakeTrash::new()));
+            press_mods(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            let start = Instant::now();
+            while app.dircmp.as_ref().is_some_and(|v| v.running()) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "compare timed out"
+                );
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let rows = app.dircmp.as_ref().expect("opened").rows.len();
+            assert!(rows >= 4, "each look-alike is its own row: {rows}");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            r.assert_nested("");
+            l.assert_nested("");
+        }
+
+        #[test]
+        fn alias202_move_inside_the_panels_keeps_each_nested_item() {
+            let d = AliasDir::new();
+            d.nested("sub");
+            d.dir("dest");
+            let mut app = App::with_trash(d.at(""), d.at("dest"), Arc::new(FakeTrash::new()));
+            focus(&mut app, 0, "sub");
+            press(&mut app, KeyCode::F(6));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            d.assert_nested("dest/sub");
+            assert!(!d.exists("sub"));
+            // and undo (Ctrl+Z) puts each back
+            app.undo();
+            wait_idle(&mut app);
+            d.assert_nested("sub");
+            assert!(!d.exists("dest/sub"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_a_remote_copy_of_a_misread_name_is_refused() {
+            let (d, mut app, _f) = alias_app();
+            let cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::ok(""));
+            app.panels[1].location = Location::Remote(crate::testutil::session(cmd.clone()));
+            app.panels[1].cwd = PathBuf::from("/srv");
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.is_none(), "nothing started");
+            assert!(app.status.as_deref().unwrap().contains("a.txt."));
+            assert!(cmd.transfers.lock().unwrap().is_empty());
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_restore_of_a_misread_original_path_is_refused() {
+            let (d, mut app, fake) = alias_app();
+            trash_files(&fake, &[d.at("a.txt.")]);
+            enter_trash(&mut app);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(fake.restore_calls.lock().unwrap().is_empty());
+            assert!(app.status.as_deref().unwrap().contains("a.txt."));
+            assert!(!d.exists("a.txt."), "not restored, not put on `a.txt`");
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_the_panel_title_and_pair_favourites_never_show_the_prefix() {
+            let d = AliasDir::look_alikes();
+            let mut app = App::with_trash(d.at("foo."), d.at("foo "), Arc::new(FakeTrash::new()));
+            assert!(app.panels[0].cwd.to_string_lossy().starts_with(r"\\?\"));
+            let text = draw_text(&mut app, 100, 24);
+            assert!(!text.contains(r"\\?\"), "{text}");
+            assert!(text.contains("foo."), "{text}");
+            let title = ui::tilde_path(&app.panels[0].cwd);
+            assert!(
+                !title.contains(r"\\?\") && title.ends_with("foo."),
+                "{title}"
+            );
+            let (l, r) = app.pair_candidate().unwrap();
+            assert!(!l.to_string_lossy().starts_with(r"\\?\"), "{l:?}");
+            assert!(l.to_string_lossy().ends_with("foo."), "{l:?}");
+            assert!(r.to_string_lossy().ends_with("foo "), "{r:?}");
+            // read back from the file, it names the same folders
+            assert_eq!(crate::platform::exact(&l), app.panels[0].cwd);
+            assert_eq!(crate::platform::exact(&r), app.panels[1].cwd);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_a_copied_alias_item_loses_its_selection() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt.");
+            app.panels[0].selected.insert(OsString::from("a.txt."));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert_eq!(d.read("dest/a.txt.").as_deref(), Some("A-dot"));
+            assert!(
+                app.panels[0].selected.is_empty(),
+                "{:?}",
+                app.panels[0].selected
+            );
+            // the next F6 takes the item under the cursor, not the old one
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(6));
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(!d.exists("a.txt"));
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"), "not moved");
+        }
+
+        #[test]
+        fn alias202_renaming_in_a_dot_folder_reloads_the_other_panel_on_it() {
+            let d = AliasDir::look_alikes();
+            let mut app = App::with_trash(d.at("foo."), d.at("foo."), Arc::new(FakeTrash::new()));
+            focus(&mut app, 0, "in_dot");
+            press(&mut app, KeyCode::F(2));
+            for _ in 0.."in_dot".len() {
+                press(&mut app, KeyCode::Backspace);
+            }
+            type_str(&mut app, "renamed");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            settle(&mut app);
+            assert_eq!(d.read("foo./renamed").as_deref(), Some("in_dot"));
+            assert!(
+                names(&app, 1).contains(&"renamed".to_string()),
+                "{:?}",
+                names(&app, 1)
+            );
+            assert!(!names(&app, 1).contains(&"in_dot".to_string()));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_a_typed_target_that_cannot_be_spelled_is_refused() {
+            let (d, mut app, _f) = alias_app();
+            focus(&mut app, 0, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            for _ in 0..200 {
+                press(&mut app, KeyCode::Backspace);
+            }
+            type_str(&mut app, "D:dest.");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(app.job.is_none(), "no job started");
+            assert!(app.status.is_some(), "told");
+            assert!(!d.exists("dest/a.txt"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn alias202_a_folder_named_like_a_device_is_entered_as_it_always_was() {
+            let d = AliasDir::new();
+            if std::fs::create_dir(d.at("aux")).is_err() {
+                eprintln!("SKIPPED: a folder named aux cannot be made here");
+                return;
+            }
+            d.file("aux/in", "x");
+            let mut app = App::with_trash(d.at(""), d.at(""), Arc::new(FakeTrash::new()));
+            focus(&mut app, 0, "aux");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            let cwd = app.panels[0].cwd.clone();
+            let plain = d.root().join("aux");
+            // what `main` gave: the plain path, or what canonicalize says of it
+            let before = crate::platform::canonicalize(&plain).unwrap_or(plain.clone());
+            assert!(cwd == plain || cwd == before, "{cwd:?}");
+            assert_eq!(crate::platform::exact(&cwd), cwd, "no further change");
+            assert!(
+                names(&app, 0).contains(&"in".to_string()),
+                "{:?}",
+                names(&app, 0)
+            );
+        }
+
+        /// A first copy held at its overwrite question, so what is
+        /// queued next waits behind it.
+        fn hold_behind(d: &AliasDir, app: &mut App) {
+            d.file("dest/a.txt", "OLD");
+            app.panels[1].reload();
+            focus(app, 0, "a.txt");
+            press(app, KeyCode::F(5));
+            press(app, KeyCode::Enter);
+            let t = std::time::Instant::now();
+            while app.dialog.is_none() {
+                app.tick();
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(5),
+                    "no question"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            app.dialog = None;
+        }
+
+        fn release(app: &mut App) {
+            app.job
+                .as_ref()
+                .expect("a running job")
+                .handle
+                .answer(ConflictAnswer::Skip);
+        }
+
+        fn queue_text(app: &App) -> String {
+            let mut all = vec![app.status.clone().unwrap_or_default()];
+            for j in app.queue.rows() {
+                all.push(tasks::row_text(j));
+                all.extend(j.note.clone());
+            }
+            all.join("\n")
+        }
+
+        #[test]
+        fn alias202_a_queued_copy_of_a_dot_folder_runs_on_that_folder_after_the_wait() {
+            let (d, mut app, _f) = alias_app();
+            hold_behind(&d, &mut app);
+            focus(&mut app, 0, "foo.");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 1, "{:?}", app.status);
+            assert!(!d.exists("dest/foo."), "waits its turn");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(d.read("dest/foo./in_dot").as_deref(), Some("in_dot"));
+            assert!(!d.exists("dest/foo"), "never the look-alike");
+            assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
+            let text = queue_text(&app);
+            assert!(!text.contains(r"\\?\"), "{text}");
+        }
+
+        #[test]
+        fn alias202_a_queued_move_of_a_dot_file_takes_only_that_file() {
+            let (d, mut app, _f) = alias_app();
+            hold_behind(&d, &mut app);
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(6));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 1, "{:?}", app.status);
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"), "waits its turn");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(d.read("dest/a.txt.").as_deref(), Some("A-dot"));
+            assert!(!d.exists("a.txt."), "moved");
+            assert_eq!(d.read("a.txt").as_deref(), Some("A"));
+            assert_eq!(d.read("a.txt ").as_deref(), Some("A-space"));
+            assert_eq!(d.read("dest/a.txt").as_deref(), Some("OLD"));
+            let text = queue_text(&app);
+            assert!(!text.contains(r"\\?\"), "{text}");
+        }
+
+        #[test]
+        fn alias202_a_queued_copy_is_checked_against_the_item_it_was_confirmed_on() {
+            let (d, mut app, _f) = alias_app();
+            hold_behind(&d, &mut app);
+            focus(&mut app, 0, "foo.");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.queue.waiting(), 1);
+            // while it waits `foo.` becomes a file; the folder `foo` is untouched
+            std::fs::remove_dir_all(d.at("foo.")).unwrap();
+            d.file("foo.", "now a file");
+            release(&mut app);
+            wait_idle(&mut app);
+            assert!(!d.exists("dest/foo."), "skipped, it changed");
+            assert!(!d.exists("dest/foo"));
+            let text = queue_text(&app);
+            assert!(
+                (text.contains("바뀌어서 건너뜀") || text.contains("it changed"))
+                    && !text.contains(r"\\?\"),
+                "{text}"
+            );
+            assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
+        }
+
+        #[test]
+        fn alias202_queued_work_is_still_refused_for_the_recycle_bin() {
+            let (d, mut app, fake) = alias_app();
+            hold_behind(&d, &mut app);
+            focus(&mut app, 0, "a.txt.");
+            press(&mut app, KeyCode::F(8));
+            if cfg!(windows) {
+                assert!(app.dialog.is_none(), "refused before asking");
+                assert_eq!(app.queue.waiting(), 0, "nothing queued");
+                assert_eq!(fake.count(), 0);
+            }
+            assert_eq!(d.read("a.txt.").as_deref(), Some("A-dot"));
+        }
+
+        #[test]
+        fn alias202_properties_describe_the_item_listed() {
+            let (d, mut app, _f) = alias_app();
+            for (name, size, text) in [
+                ("a.txt.", "5", "A-dot"),
+                ("a.txt", "1", "A"),
+                ("a.txt ", "7", "A-space"),
+            ] {
+                focus(&mut app, 0, name);
+                press_mods(&mut app, KeyCode::Char('i'), KeyModifiers::ALT);
+                let t = std::time::Instant::now();
+                while app.props.open.as_ref().is_none_or(|p| p.loading) {
+                    app.tick();
+                    assert!(t.elapsed() < std::time::Duration::from_secs(5), "props");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let rows = app.props.open.as_ref().unwrap().rows.clone();
+                let get = |label: &str| {
+                    rows.iter()
+                        .find(|(l, _)| {
+                            l == label
+                                || l == "경로" && label == "Path"
+                                || l == "크기" && label == "Size"
+                        })
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                let (path, sz) = (get("Path"), get("Size"));
+                assert!(
+                    path.ends_with(name) && !path.contains(r"\\?\"),
+                    "{name:?}: {path}"
+                );
+                assert!(sz.starts_with(size), "{name:?}: {sz} for {text}");
+                press(&mut app, KeyCode::Esc);
+            }
+            drop(d);
         }
     }
 }

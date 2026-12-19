@@ -321,3 +321,121 @@ pub fn fake_quarantine(cmd: &str) -> Option<CmdOutput> {
     cmd.contains("mktemp -d .hdir-del.")
         .then(|| ok(".hdir-del.Q1\0"))
 }
+
+/// The items [`AliasDir::nested`] makes, with distinct contents.
+pub const NESTED: [(&str, &str); 4] = [
+    ("foo/x", "X-foo"),
+    ("foo./x", "X-foo-dot!"),
+    ("a.txt", "A"),
+    ("a.txt.", "A-dot"),
+];
+
+/// A temp folder holding names Win32 reads as other items (`foo` next to
+/// `foo.` and `foo `, `a.txt` next to `a.txt.`), made through `\\?\` paths
+/// so each is its own item. Elsewhere the same names are ordinary.
+pub struct AliasDir {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(windows)]
+fn spell(p: PathBuf) -> PathBuf {
+    crate::platform::verbatim_form(&p).unwrap()
+}
+
+#[cfg(not(windows))]
+fn spell(p: PathBuf) -> PathBuf {
+    p
+}
+
+impl Default for AliasDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AliasDir {
+    pub fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// The plain path of the root (what a user would have as `cwd`).
+    pub fn root(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    /// The path of `rel` (parts split on `/`) that always names that item.
+    pub fn at(&self, rel: &str) -> PathBuf {
+        let p = rel
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .fold(self.dir.path().to_path_buf(), |p, n| p.join(n));
+        spell(p)
+    }
+
+    pub fn dir(&self, rel: &str) {
+        std::fs::create_dir(self.at(rel)).unwrap();
+    }
+
+    pub fn file(&self, rel: &str, text: &str) {
+        std::fs::write(self.at(rel), text).unwrap();
+    }
+
+    pub fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.at(rel)).ok()
+    }
+
+    pub fn exists(&self, rel: &str) -> bool {
+        std::fs::symlink_metadata(self.at(rel)).is_ok()
+    }
+
+    /// Under `at` (made if missing): `foo/x`, `foo./x`, `a.txt`, `a.txt.`,
+    /// each with its own content ([`NESTED`]).
+    pub fn nested(&self, at: &str) {
+        if !self.exists(at) {
+            self.dir(at);
+        }
+        for (rel, text) in NESTED {
+            if rel.ends_with("/x") {
+                let dir = format!("{at}/{}", rel.trim_end_matches("/x"));
+                if !self.exists(&dir) {
+                    self.dir(&dir);
+                }
+            }
+            self.file(&format!("{at}/{rel}"), text);
+        }
+    }
+
+    /// Every item of [`NESTED`] under `at` holds its own content.
+    pub fn assert_nested(&self, at: &str) {
+        for (rel, text) in NESTED {
+            assert_eq!(
+                self.read(&format!("{at}/{rel}")).as_deref(),
+                Some(text),
+                "{at}/{rel}"
+            );
+        }
+    }
+
+    /// `foo`, `foo.`, `foo ` each holding `in_<name>`, and `a.txt`,
+    /// `a.txt.`, `a.txt ` holding `A`, `A-dot`, `A-space`.
+    pub fn look_alikes() -> Self {
+        let d = Self::new();
+        for (dir, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+            d.dir(dir);
+            d.file(&format!("{dir}/{inner}"), inner);
+        }
+        d.file("a.txt", "A");
+        d.file("a.txt.", "A-dot");
+        d.file("a.txt ", "A-space");
+        d
+    }
+}
+
+impl Drop for AliasDir {
+    fn drop(&mut self) {
+        // the plain path of `foo.` would remove `foo`: clear through `\\?\`
+        let _ = std::fs::remove_dir_all(self.at(""));
+    }
+}

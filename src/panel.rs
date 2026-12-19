@@ -272,6 +272,8 @@ pub struct Panel {
 impl Panel {
     pub fn new(path: impl Into<PathBuf>) -> Panel {
         let path = path.into();
+        // the exact spelling first: `foo.` canonicalized plainly is `foo`
+        let path = crate::platform::exact(&path);
         let cwd = crate::platform::canonicalize(&path).unwrap_or(path);
         let mut panel = Panel {
             location: Location::Local,
@@ -346,8 +348,13 @@ impl Panel {
     /// Point the panel at another location: the old listing, selection and any
     /// pending load are dropped; the caller starts a reload.
     pub fn set_location(&mut self, location: Location, cwd: PathBuf) {
+        let local = matches!(location, Location::Local);
         self.location = location;
-        self.cwd = cwd;
+        self.cwd = if local {
+            crate::platform::exact(&cwd)
+        } else {
+            cwd
+        };
         self.entries.clear();
         self.all.clear();
         self.filter = None;
@@ -601,6 +608,20 @@ impl Panel {
         self.reload();
     }
 
+    /// The path of the item `name` in this panel's folder.
+    pub fn path_of(&self, name: &OsStr) -> PathBuf {
+        match self.location {
+            Location::Local => crate::platform::join_exact(&self.cwd, name),
+            // a remote or archive path is not read by Win32
+            _ => self.cwd.join(name),
+        }
+    }
+
+    /// The path of the listed entry `e`.
+    pub fn entry_path(&self, e: &Entry) -> PathBuf {
+        self.path_of(&e.os_name)
+    }
+
     pub fn current(&self) -> Option<&Entry> {
         self.entries.get(self.cursor)
     }
@@ -650,6 +671,11 @@ impl Panel {
     /// `error` is set.
     fn change_dir(&mut self, dir: PathBuf, focus: Option<&OsStr>) -> bool {
         self.loading = None;
+        let dir = if matches!(self.location, Location::Local) {
+            crate::platform::exact(&dir)
+        } else {
+            dir
+        };
         let listing = match read_listing(&dir, self.show_hidden) {
             Ok(l) => l,
             Err(msg) => {
@@ -695,6 +721,17 @@ impl Panel {
         kind: LoadKind,
         location: Option<Location>,
     ) -> LoadRequest {
+        // a folder read from the disk is spelled so that Win32 reads that very
+        // folder (`foo.` is not `foo`); archive and remote paths stay as they are
+        let local = match &location {
+            Some(l) => matches!(l, Location::Local),
+            None => matches!(self.location, Location::Local),
+        };
+        let dir = if local {
+            crate::platform::exact(&dir)
+        } else {
+            dir
+        };
         let req = LoadRequest {
             id,
             dir,
@@ -785,10 +822,10 @@ impl Panel {
             | EntryKind::Symlink {
                 target_is_dir: true,
             } => {
-                let dir = self.cwd.join(&entry.os_name);
+                let dir = self.path_of(&entry.os_name);
                 AsyncEnter::Load(self.begin_change_dir(id, dir, None, LoadKind::Enter))
             }
-            _ => AsyncEnter::Opened(self.cwd.join(&entry.os_name)),
+            _ => AsyncEnter::Opened(self.path_of(&entry.os_name)),
         }
     }
 
@@ -895,14 +932,14 @@ impl Panel {
             | EntryKind::Symlink {
                 target_is_dir: true,
             } => {
-                let dir = self.cwd.join(&entry.os_name);
+                let dir = self.path_of(&entry.os_name);
                 if self.change_dir(dir, None) {
                     EnterResult::Entered
                 } else {
                     EnterResult::Nothing
                 }
             }
-            _ => EnterResult::Opened(self.cwd.join(&entry.os_name)),
+            _ => EnterResult::Opened(self.path_of(&entry.os_name)),
         }
     }
 }
@@ -1102,9 +1139,10 @@ fn parent_only(cwd: &Path) -> Vec<Entry> {
 /// Entries (with `..` first) plus the number of items skipped due to errors,
 /// or an error message when the directory itself is unreadable.
 pub fn read_listing(cwd: &Path, show_hidden: bool) -> Result<(Vec<Entry>, usize), String> {
-    let rd = fs::read_dir(cwd).map_err(|e| format!("{}: {}", cwd.display(), e))?;
+    let at = crate::platform::exact(cwd);
+    let rd = fs::read_dir(&at).map_err(|e| format!("{}: {}", crate::platform::shown(cwd), e))?;
     let names = rd.map(|r| r.map(|de| de.file_name()));
-    Ok(build_listing(cwd, names, show_hidden))
+    Ok(build_listing(&at, names, show_hidden))
 }
 
 /// Build the sorted listing from directory item names; items that errored
@@ -1136,7 +1174,7 @@ fn build_listing_with(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let path = cwd.join(&os_name);
+        let path = crate::platform::join_exact(cwd, &os_name);
         let Ok(meta) = stat(&path) else {
             // Hidden entries stay out of the error count when hidden are not shown.
             if !name.starts_with('.') || show_hidden {
@@ -2679,6 +2717,76 @@ mod tests {
             );
             p.select_matching("d*/", false, now()).unwrap();
             assert!(p.selected.is_empty());
+        }
+    }
+
+    // ---- HDIR-202: names Win32 would read as another item ----
+
+    fn put(p: &mut Panel, name: &str) {
+        p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+    }
+
+    #[test]
+    fn alias202_enter_and_parent_use_the_listed_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        for (dir, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+            let mut p = Panel::new(d.at(""));
+            let root = p.cwd.clone();
+            put(&mut p, dir);
+            assert_eq!(p.enter(), EnterResult::Entered, "{dir:?}");
+            assert_eq!(names(&p), vec!["..", inner], "{dir:?}");
+            assert!(p.go_parent());
+            assert_eq!(p.cwd, root);
+            assert_eq!(p.current().unwrap().name, dir);
+        }
+    }
+
+    #[test]
+    fn alias202_listing_and_entry_paths_are_each_their_own_item() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let p = Panel::new(d.at(""));
+        for (name, size, text) in [
+            ("a.txt", 1, "A"),
+            ("a.txt.", 5, "A-dot"),
+            ("a.txt ", 7, "A-space"),
+        ] {
+            let e = p.entries.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(e.size, size, "{name:?}");
+            assert_eq!(
+                fs::read_to_string(p.entry_path(e)).unwrap(),
+                text,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias202_a_reload_inside_a_dot_folder_reads_that_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let mut p = Panel::new(d.at("foo."));
+        d.file("foo./later", "x");
+        p.reload();
+        assert_eq!(names(&p), vec!["..", "in_dot", "later"]);
+    }
+
+    #[test]
+    fn alias202_a_panel_opened_on_the_plain_spelling_shows_that_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        // as typed, as `hdir foo.` passes it (plain, not `\\?\`)
+        for (dir, inner) in [("foo.", "in_dot"), ("foo ", "in_space"), ("foo", "in_foo")] {
+            let p = Panel::new(d.root().join(dir));
+            let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["..", inner], "{dir:?}");
+        }
+        for start in [
+            crate::cmdline::canonical_dir(&d.root().join("foo.")).unwrap(),
+            crate::cli::start_dir(Some(&d.root().join("foo."))).unwrap(),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(start.join("in_dot")).unwrap(),
+                "in_dot",
+                "{start:?}"
+            );
         }
     }
 }

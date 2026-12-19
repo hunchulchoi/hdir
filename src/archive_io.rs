@@ -2558,4 +2558,58 @@ mod tests {
         assert!(extract_head(&p, Kind::Tar, 0, 10, &out).is_err());
         assert!(extract_head(&p, Kind::Tar, 1, 10, &out).is_err());
     }
+
+    #[test]
+    fn alias202_names_win32_would_misread_never_land_on_their_look_alike() {
+        for (kind, name) in KINDS {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join(name);
+            make(
+                kind,
+                &p,
+                &[
+                    Item::Dir("sub/"),
+                    Item::Dir("sub/foo/"),
+                    Item::File("sub/foo/x", b"X-foo"),
+                    Item::Dir("sub/foo./"),
+                    Item::File("sub/foo./x", b"X-foo-dot!"),
+                    Item::File("sub/a.txt", b"A"),
+                    Item::File("sub/a.txt.", b"A-dot"),
+                ],
+            );
+            let dest = t.path().join("out");
+            std::fs::create_dir(&dest).unwrap();
+            let idx = read_index(&p, kind, cfg!(windows), 1000).unwrap();
+            let plan = plan_extract(&idx, &[], &["sub".to_string()], cfg!(windows));
+            let r = extract(
+                &p,
+                kind,
+                &plan,
+                &dest,
+                &mut Ctl::default(),
+                &Limits::default(),
+            );
+            assert_eq!(r.outcome, OpOutcome::Done, "{kind:?} {r:?}");
+            let read = |rel: &str| std::fs::read_to_string(dest.join(rel)).ok();
+            // what Windows can make as it is lands under its own name
+            assert_eq!(read("sub/foo/x").as_deref(), Some("X-foo"), "{kind:?}");
+            assert_eq!(read("sub/a.txt").as_deref(), Some("A"), "{kind:?}");
+            if cfg!(windows) {
+                // the rest is not written at all (never onto `foo` or `a.txt`)
+                let mut names: Vec<String> = std::fs::read_dir(dest.join("sub"))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                assert_eq!(names, ["a.txt", "foo"], "{kind:?}");
+            } else {
+                assert_eq!(
+                    read("sub/foo./x").as_deref(),
+                    Some("X-foo-dot!"),
+                    "{kind:?}"
+                );
+                assert_eq!(read("sub/a.txt.").as_deref(), Some("A-dot"), "{kind:?}");
+            }
+        }
+    }
 }
