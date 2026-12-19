@@ -267,6 +267,11 @@ mod tests {
         /// `entered` panics at this call (in the visitor, after the read).
         entered_panics_at: Option<usize>,
         entered_calls: AtomicUsize,
+        /// `folder` panics at this call (in the filter).
+        folder_panics_at: Option<usize>,
+        folder_calls: AtomicUsize,
+        /// One of them is about to panic.
+        broke: AtomicBool,
     }
 
     impl Rec {
@@ -276,6 +281,19 @@ mod tests {
 
         fn events(&self) -> Vec<String> {
             self.events.lock().unwrap().clone()
+        }
+
+        /// Panic at call `at`. The walker stops the other threads only once
+        /// the panic has been printed and unwound, which can take longer
+        /// than the rest of the walk: they go slowly from here on.
+        fn break_at(&self, calls: &AtomicUsize, at: Option<usize>) {
+            if at == Some(calls.fetch_add(1, Ordering::SeqCst)) {
+                self.broke.store(true, Ordering::SeqCst);
+                panic!("the visitor broke");
+            }
+            if self.broke.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
 
         /// The names of the events that start with `kind:`, sorted.
@@ -292,6 +310,7 @@ mod tests {
 
     impl Visit for Rec {
         fn folder(&self, f: &Folder) -> Flow {
+            self.break_at(&self.folder_calls, self.folder_panics_at);
             self.log(format!("folder:{}", f.name));
             if self.skip.iter().any(|s| s == f.name) {
                 return Flow::Skip;
@@ -308,8 +327,7 @@ mod tests {
         }
 
         fn entered(&self, path: &Path) {
-            let nth = self.entered_calls.fetch_add(1, Ordering::SeqCst);
-            assert!(self.entered_panics_at != Some(nth), "the visitor broke");
+            self.break_at(&self.entered_calls, self.entered_panics_at);
             self.log(format!(
                 "entered:{}",
                 path.file_name().unwrap().to_string_lossy()
@@ -421,7 +439,9 @@ mod tests {
     mod proof {
         use std::path::Path;
 
-        pub fn prepare(_: &Path, _: &[&str]) -> bool {
+        /// No proof here, but the same folders as in the unix one.
+        pub fn prepare(root: &Path, _: &[&str]) -> bool {
+            std::fs::create_dir_all(root.join("control")).unwrap();
             false
         }
 
@@ -608,14 +628,8 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_filter_stops_the_other_threads() {
-        let seen = Arc::new(AtomicUsize::new(0));
         stops_after_a_panic(Rec {
-            hook: Some(Box::new(move |_| {
-                if seen.fetch_add(1, Ordering::SeqCst) == 100 {
-                    panic!("the folder hook broke");
-                }
-                Flow::Continue
-            })),
+            folder_panics_at: Some(100),
             ..Rec::default()
         });
     }

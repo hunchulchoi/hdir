@@ -1330,6 +1330,10 @@ pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
         if name_matches(&own, &env.folded) && matches!(shared.hit(root), Flow::Quit) {
             break;
         }
+        // reading `root` may block: its own match goes out first
+        if !shared.flush_now() {
+            break;
+        }
         let phase: Arc<dyn crate::pwalk::Visit> = Arc::new(FindPhase {
             shared: Arc::clone(&shared),
             prev: prev.clone(),
@@ -3134,6 +3138,34 @@ mod tests {
             }),
         );
         assert_eq!(at_stat.load(Ordering::SeqCst), 1, "hit held back");
+    }
+
+    #[test]
+    fn the_start_folders_own_match_goes_out_before_it_is_read() {
+        let t = real_tree(&["zq-f-home/in"]);
+        let home = t.path().join("zq-f-home");
+        let counts = Arc::new(FindCounts::default());
+        let first = Arc::new(std::sync::Mutex::new(None));
+        let (c, f) = (Arc::clone(&counts), Arc::clone(&first));
+        let env = FindEnv {
+            hidden: false,
+            device: fence(t.path(), &[]),
+            cancel: Arc::new(AtomicBool::new(false)),
+            folded: crate::pattern::fold_text("zq-f"),
+            home: home.clone(),
+            cap: 10,
+            alias: alias_none(),
+            threads: 1,
+            counts,
+        };
+        let send: FindSend = Arc::new(move |b: FindBatch| {
+            let read = c.scanned.load(Ordering::SeqCst);
+            f.lock().unwrap().get_or_insert((b.hits, read));
+            true
+        });
+        find(&env, send);
+        // reading the folder may block: nothing was read yet
+        assert_eq!(*first.lock().unwrap(), Some((vec![home], 0)));
     }
 
     #[test]
