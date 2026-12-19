@@ -810,15 +810,37 @@ mod poll_backend {
         scan.saturating_mul(30).clamp(POLL_MIN, POLL_MAX)
     }
 
+    /// Unreadable entries in a row after which a listing is given up.
+    const ENTRY_ERRORS: u32 = 8;
+
+    /// Hand every readable entry of a listing to `each`, skipping unreadable
+    /// ones; `false` when it was given up.
+    pub fn each_entry<T>(
+        listing: impl Iterator<Item = std::io::Result<T>>,
+        mut each: impl FnMut(T),
+    ) -> bool {
+        let mut errors = 0;
+        for entry in listing {
+            match entry {
+                Ok(entry) => {
+                    errors = 0;
+                    each(entry);
+                }
+                Err(_) if errors >= ENTRY_ERRORS => return false,
+                Err(_) => errors += 1,
+            }
+        }
+        true
+    }
+
     /// A hash of the direct entries of `dir`; `None` when it cannot be read.
     pub fn snapshot(dir: &Path) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         // `ReadDir` (the open folder) is dropped when this function ends
         let mut sum: u64 = 0;
         let mut count: u64 = 0;
-        for entry in std::fs::read_dir(dir).ok()? {
-            // one unreadable entry is not the folder going away
-            let Ok(entry) = entry else { continue };
+        // one unreadable entry is not the folder going away
+        let read = each_entry(std::fs::read_dir(dir).ok()?, |entry| {
             let mut h = DefaultHasher::new();
             entry.file_name().as_encoded_bytes().hash(&mut h);
             // from the listing itself: no file is opened
@@ -838,6 +860,9 @@ mod poll_backend {
             // keeps nothing per entry
             sum = sum.wrapping_add(h.finish());
             count += 1;
+        });
+        if !read {
+            return None;
         }
         let mut h = DefaultHasher::new();
         (sum, count).hash(&mut h);
@@ -1831,6 +1856,25 @@ mod tests {
     mod poll_backend_tests {
         use super::super::poll_backend::*;
         use super::*;
+
+        /// A listing that only gives errors (a drive pulled out mid-scan can
+        /// do that on Windows without ever ending) must not be read forever.
+        #[test]
+        fn watch_poll_listing_gives_up_after_errors_in_a_row() {
+            let bad = || Err::<u32, _>(std::io::Error::other("gone"));
+            let mut seen = Vec::new();
+            assert!(!each_entry(std::iter::repeat_with(bad), |n| seen.push(n)));
+            assert!(seen.is_empty());
+            // single unreadable entries are skipped, the rest is read
+            let mixed = vec![Ok(1), bad(), Ok(2), bad(), bad(), Ok(3)];
+            assert!(each_entry(mixed.into_iter(), |n| seen.push(n)));
+            assert_eq!(seen, [1, 2, 3]);
+            // the count is of errors in a row, not in all
+            let spread = (0..100).map(|n| if n % 2 == 0 { Ok(n) } else { bad() });
+            let mut count = 0;
+            assert!(each_entry(spread, |_| count += 1));
+            assert_eq!(count, 50);
+        }
 
         #[test]
         fn watch_poll_interval_follows_the_scan_time_within_limits() {

@@ -7222,11 +7222,9 @@ impl App {
     /// Something is open that a reload under it would confuse: a question
     /// about files, a form over names, text being typed, a full-screen page.
     fn watch_deferred(&self) -> bool {
-        // also while a question waits to be asked or a file is being opened
-        !self.calm()
-            || self.pending_conflict.is_some()
-            || self.pending_large.is_some()
-            || self.viewer_load.is_some()
+        // A job's question nobody has opened does not count: it can wait
+        // for hours while the user works in the panels.
+        !self.calm() || self.viewer_load.is_some()
     }
 
     /// Keep the folder watches in line with the panels and reload the
@@ -24307,17 +24305,6 @@ mod tests {
             assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
             finish_held(&mut app);
         }
-
-        /// The "this is a large job, go on?" question waits like the
-        /// overwrite question does.
-        #[test]
-        fn watch_app_waits_while_a_large_job_question_is_pending() {
-            defers(
-                |app| app.pending_large = Some(5 << 30),
-                |app| app.pending_large = None,
-            );
-        }
-
         #[test]
         fn watch_app_a_running_job_stretches_the_gap() {
             let (_t, mut app) = fixture_job();
@@ -24648,12 +24635,25 @@ mod tests {
             );
         }
 
+        /// A job's question that nobody has opened can wait for hours while
+        /// the user works in the panels: the panels still follow the disk.
         #[test]
-        fn watch_app_waits_while_a_conflict_question_is_pending() {
-            defers(
-                |app| app.pending_conflict = Some(PathBuf::from("x")),
-                |app| app.pending_conflict = None,
-            );
+        fn watch_app_does_not_wait_for_a_question_nobody_opened() {
+            for large in [false, true] {
+                let mut e = env();
+                e.app.tick();
+                if large {
+                    e.app.pending_large = Some(5 << 30);
+                } else {
+                    e.app.pending_conflict = Some(PathBuf::from("x"));
+                }
+                let before = e.loads();
+                fs::write(e.left.join("late.txt"), "n").unwrap();
+                e.change_left(300);
+                e.settle();
+                assert_eq!(e.loads(), before + 1, "large={large}");
+                assert!(e.app.panels[0].entries.iter().any(|x| x.name == "late.txt"));
+            }
         }
 
         /// The properties popup names one entry: the list under it stays put.
