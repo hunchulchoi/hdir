@@ -10,7 +10,11 @@ fn main() -> ExitCode {
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
     // the GUI has its own window: no terminal needed
-    let launch = match startup::prepare(std::env::args_os().skip(1), false) {
+    let launch = match startup::prepare_with(
+        std::env::args_os().skip(1),
+        false,
+        Some(startup::Program::Gui),
+    ) {
         Prepared::Run(l) => l,
         Prepared::Exit(code) => return ExitCode::from(code),
     };

@@ -1,0 +1,1203 @@
+//! Restore the last place (HDIR-215): where each panel was and which one was
+//! active when the program ended, so the next start can go back there.
+//!
+//! This module has the pure parts (the `restore` setting, the file text, the
+//! choice of folders, a bounded check of a saved folder) and the file IO that
+//! takes the config folder as an argument; [`crate::app::App`] holds the glue.
+//!
+//! Rules:
+//! - A program saves exactly when it restores (the `restore` setting names
+//!   it), so a terminal run with the default setting never touches the
+//!   window's file, and `restore = false` keeps nothing.
+//! - A saved folder is never looked at on the UI thread: a worker per panel
+//!   checks it and its parents ([`Pending`]); a dead drive only costs the wait.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+/// File name inside the config folder.
+pub const FILE: &str = "last-place.toml";
+/// How long a saved folder may take to answer before the start folder stays.
+pub const FIND_WAIT: Duration = Duration::from_secs(3);
+/// How long the end of the run waits for the file to be written.
+pub const SAVE_WAIT: Duration = Duration::from_secs(2);
+/// The file format; a file of another version is ignored.
+const VERSION: i64 = 1;
+/// A file larger than this is not ours.
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// Which program is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Terminal,
+    Gui,
+}
+
+/// The `restore` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// `"gui"` (default): only `hdir-gui`.
+    #[default]
+    Gui,
+    /// `true`: both programs.
+    All,
+    /// `false`: neither.
+    Off,
+}
+
+impl Mode {
+    /// Whether `program` restores and saves the place.
+    pub fn applies(self, program: Program) -> bool {
+        match self {
+            Mode::Gui => program == Program::Gui,
+            Mode::All => true,
+            Mode::Off => false,
+        }
+    }
+}
+
+/// Read the `restore` value; a wrong one is a warning (the `Err`) and the
+/// default stays.
+pub fn resolve_setting(value: Option<&toml::Value>) -> Result<Mode, String> {
+    match value {
+        None => Ok(Mode::Gui),
+        Some(toml::Value::String(s)) if s == "gui" => Ok(Mode::Gui),
+        Some(toml::Value::Boolean(true)) => Ok(Mode::All),
+        Some(toml::Value::Boolean(false)) => Ok(Mode::Off),
+        Some(_) => Err(crate::tr!(
+            "config: restore는 \"gui\", true, false 중 하나여야 함, 기본값(\"gui\") 사용",
+            "config: restore must be \"gui\", true or false, using the default (\"gui\")"
+        )),
+    }
+}
+
+/// A folder and the name under the cursor in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub dir: PathBuf,
+    pub name: Option<OsString>,
+}
+
+/// What the file holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    /// 0 = left, 1 = right.
+    pub active: usize,
+    pub panels: [Option<Place>; 2],
+}
+
+// ---- the file text ----
+
+#[cfg(unix)]
+fn os_bytes(s: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn os_from_bytes(b: Vec<u8>) -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(OsString::from_vec(b))
+}
+
+/// Windows names are 16-bit units that may be unpaired surrogates: kept as
+/// little-endian pairs of bytes.
+#[cfg(windows)]
+fn os_bytes(s: &OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(windows)]
+fn os_from_bytes(b: Vec<u8>) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let wide: Vec<u16> = b
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(OsString::from_wide(&wide))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_bytes(s: &OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_from_bytes(b: Vec<u8>) -> Option<OsString> {
+    String::from_utf8(b).ok().map(OsString::from)
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// `key = "text"` when the name is text, else `key_hex = "..."` with its
+/// raw units: nothing is lost on the way.
+fn put(out: &mut String, key: &str, v: &OsStr) {
+    match v.to_str() {
+        Some(s) => out.push_str(&format!("{key} = {}\n", toml::Value::String(s.to_string()))),
+        None => out.push_str(&format!("{key}_hex = \"{}\"\n", to_hex(&os_bytes(v)))),
+    }
+}
+
+fn get(text: Option<String>, hex: Option<String>) -> Option<OsString> {
+    match (text, hex) {
+        (Some(s), _) => Some(OsString::from(s)),
+        (None, Some(h)) => os_from_bytes(from_hex(&h)?),
+        (None, None) => None,
+    }
+}
+
+pub fn encode(saved: &Saved) -> String {
+    let mut out = String::from(
+        "# hdir: where the panels were at the last exit (setting `restore`). Safe to delete.\n",
+    );
+    out.push_str(&format!(
+        "version = {VERSION}\nactive = {}\n",
+        saved.active.min(1)
+    ));
+    for (table, place) in ["left", "right"].into_iter().zip(&saved.panels) {
+        let Some(p) = place else { continue };
+        out.push_str(&format!("\n[{table}]\n"));
+        put(&mut out, "dir", p.dir.as_os_str());
+        if let Some(n) = &p.name {
+            put(&mut out, "name", n);
+        }
+    }
+    out
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Row {
+    dir: Option<String>,
+    dir_hex: Option<String>,
+    name: Option<String>,
+    name_hex: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct File {
+    version: Option<i64>,
+    active: Option<i64>,
+    left: Option<Row>,
+    right: Option<Row>,
+}
+
+impl Row {
+    fn place(self) -> Option<Place> {
+        let dir = PathBuf::from(get(self.dir, self.dir_hex)?);
+        // a relative folder would mean "where the program happens to be"
+        if !dir.is_absolute() {
+            return None;
+        }
+        Some(Place {
+            dir,
+            name: get(self.name, self.name_hex).filter(|n| !n.is_empty()),
+        })
+    }
+}
+
+/// `None` for text that is damaged, from another version or holds no place.
+pub fn decode(text: &str) -> Option<Saved> {
+    let file: File = toml::from_str(text).ok()?;
+    if file.version != Some(VERSION) {
+        return None;
+    }
+    let panels = [
+        file.left.and_then(Row::place),
+        file.right.and_then(Row::place),
+    ];
+    if panels.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(Saved {
+        active: usize::from(file.active == Some(1)),
+        panels,
+    })
+}
+
+// ---- choosing ----
+
+/// Where to go at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub active: usize,
+    pub places: [Option<Place>; 2],
+}
+
+/// A folder given on the command line is the left panel and the active one,
+/// so the left panel keeps it; the right panel still goes back to where it
+/// was.
+pub fn plan(saved: &Saved, arg_given: bool) -> Plan {
+    if arg_given {
+        return Plan {
+            active: 0,
+            places: [None, saved.panels[1].clone()],
+        };
+    }
+    Plan {
+        active: saved.active.min(1),
+        places: saved.panels.clone(),
+    }
+}
+
+/// `dir` and the folders above it, nearest first.
+pub fn candidates(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// The first of [`candidates`] that `check` accepts.
+pub fn nearest(dir: &Path, check: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    candidates(dir).into_iter().find(|p| check(p))
+}
+
+/// Tells whether a folder can be listed. Blocking: only on a worker.
+pub type Check = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// How a saved place turned out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// The folder is there.
+    Exact,
+    /// The folder is gone, this one above it is there.
+    Parent(PathBuf),
+    /// Nothing of it is there.
+    Missing,
+    /// No answer in time.
+    TimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub panel: usize,
+    pub wanted: Place,
+    pub kind: Kind,
+}
+
+/// Saved places being looked for, one worker thread per panel. A worker
+/// stuck on a dead drive is left behind (it ends with the process); its
+/// answer, if it ever comes, is dropped.
+pub struct Pending {
+    rx: Receiver<(usize, Option<PathBuf>)>,
+    waiting: [Option<Place>; 2],
+    deadline: Instant,
+}
+
+impl Pending {
+    pub fn start(places: &[Option<Place>; 2], check: Check, now: Instant, wait: Duration) -> Self {
+        let (tx, rx) = channel();
+        for (i, place) in places.iter().enumerate() {
+            let Some(place) = place.clone() else { continue };
+            let (tx, check) = (tx.clone(), Arc::clone(&check));
+            // a thread that cannot start is a place that never answers
+            let _ = std::thread::Builder::new()
+                .name("hdir-restore".into())
+                .spawn(move || {
+                    let _ = tx.send((i, nearest(&place.dir, &*check)));
+                });
+        }
+        Pending {
+            rx,
+            waiting: places.clone(),
+            deadline: now + wait,
+        }
+    }
+
+    /// The answers that came since the last call; once `now` is past the
+    /// deadline everything still waiting is [`Kind::TimedOut`]. Never blocks.
+    pub fn poll(&mut self, now: Instant) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        while let Ok((panel, found)) = self.rx.try_recv() {
+            let Some(wanted) = self.waiting[panel].take() else {
+                continue;
+            };
+            let kind = match found {
+                Some(d) if d == wanted.dir => Kind::Exact,
+                Some(d) => Kind::Parent(d),
+                None => Kind::Missing,
+            };
+            out.push(Outcome {
+                panel,
+                wanted,
+                kind,
+            });
+        }
+        if now >= self.deadline {
+            for (panel, slot) in self.waiting.iter_mut().enumerate() {
+                if let Some(wanted) = slot.take() {
+                    out.push(Outcome {
+                        panel,
+                        wanted,
+                        kind: Kind::TimedOut,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The place panel `panel` is still waiting for.
+    pub fn waiting_for(&self, panel: usize) -> Option<&Place> {
+        self.waiting.get(panel)?.as_ref()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.waiting.iter().all(Option::is_none)
+    }
+}
+
+// ---- the file ----
+
+pub fn file(dir: &Path) -> PathBuf {
+    dir.join(FILE)
+}
+
+/// Read `<dir>/last-place.toml`; a missing, damaged, huge or newer file is
+/// no place.
+pub fn load(dir: &Path) -> Option<Saved> {
+    let path = file(dir);
+    if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    decode(&String::from_utf8(std::fs::read(&path).ok()?).ok()?)
+}
+
+/// Write the file atomically (a temporary file, then a rename: two windows
+/// closing together leave the last one's text, never half of one). Blocking.
+pub fn save(dir: &Path, saved: &Saved) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::config::write_atomic(&file(dir), &encode(saved))
+}
+
+/// Run `job` on a thread and wait at most `max` for it.
+pub fn save_within(
+    max: Duration,
+    job: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("hdir-restore-save".into())
+        .spawn(move || {
+            let _ = tx.send(job());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(max)
+        .map_err(|_| crate::tr!("시간 안에 저장하지 못함", "could not be saved in time"))?
+}
+
+/// What a panel shows, for saving its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Showing {
+    /// A local folder: its path and the name under the cursor are kept.
+    Folder,
+    /// A server: the last local folder of the panel (if it had one).
+    Remote { last_local: Option<PathBuf> },
+    /// An archive: the folder that holds the file, the cursor on the file.
+    Archive { file: PathBuf },
+    /// Found files: the folder that was searched.
+    List,
+    /// The trash view: the folder under it.
+    Trash,
+}
+
+/// The place to save for a panel, or `None` when it has none.
+pub fn place_of(showing: &Showing, cwd: &Path, name: Option<&OsStr>) -> Option<Place> {
+    match showing {
+        Showing::Folder => Some(Place {
+            dir: cwd.to_path_buf(),
+            // the `..` row is not a name to go back to
+            name: name
+                .filter(|n| !n.is_empty() && *n != OsStr::new(".."))
+                .map(OsStr::to_os_string),
+        }),
+        Showing::Remote { last_local } => last_local.clone().map(|dir| Place { dir, name: None }),
+        Showing::Archive { file } => {
+            let dir = file.parent().filter(|d| !d.as_os_str().is_empty())?;
+            Some(Place {
+                dir: dir.to_path_buf(),
+                name: file.file_name().map(OsStr::to_os_string),
+            })
+        }
+        Showing::List | Showing::Trash => Some(Place {
+            dir: cwd.to_path_buf(),
+            name: None,
+        }),
+    }
+}
+
+/// A panel whose saved place was not reached keeps that place in the file
+/// (the run may be over before the answer, or the drive may only be away
+/// for now) until the user moves the panel; otherwise `current` is saved.
+pub fn keep_unreached(
+    current: Option<Place>,
+    cwd: &Path,
+    pending: Option<&Place>,
+    held: Option<&Held>,
+) -> Option<Place> {
+    if let Some(p) = pending {
+        return Some(p.clone());
+    }
+    match held {
+        Some(h) if h.cwd == cwd => Some(h.place.clone()),
+        _ => current,
+    }
+}
+
+/// What the program that started this run asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct Run {
+    pub program: Program,
+    /// A folder was given on the command line.
+    pub arg_given: bool,
+}
+
+/// A saved place that was not reached and is kept in the file while the
+/// panel is still where it was left.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub place: Place,
+    /// The panel's folder when the place was given up.
+    pub cwd: PathBuf,
+}
+
+/// What `App` keeps between start and end of the run.
+pub struct Session {
+    /// `None` (tests, and any `App` that was not made by [`crate::startup`]):
+    /// nothing is restored and nothing is saved.
+    pub run: Option<Run>,
+    pub pending: Option<Pending>,
+    /// Each panel's folder when the places were asked for: a panel that is
+    /// elsewhere by the time of the answer was moved by the user, and stays.
+    pub from: [Option<PathBuf>; 2],
+    pub held: [Option<Held>; 2],
+    /// How long a saved folder may take.
+    pub wait: Duration,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            run: None,
+            pending: None,
+            from: [None, None],
+            held: [None, None],
+            wait: FIND_WAIT,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn abs(rel: &str) -> PathBuf {
+        std::env::temp_dir().join(rel)
+    }
+
+    fn place(dir: PathBuf, name: Option<&str>) -> Place {
+        Place {
+            dir,
+            name: name.map(OsString::from),
+        }
+    }
+
+    fn saved(a: Option<Place>, b: Option<Place>, active: usize) -> Saved {
+        Saved {
+            active,
+            panels: [a, b],
+        }
+    }
+
+    #[test]
+    fn setting_gui_true_false_and_the_default() {
+        assert_eq!(resolve_setting(None), Ok(Mode::Gui));
+        let s = |v: &str| toml::from_str::<toml::Table>(&format!("restore = {v}\n")).unwrap();
+        assert_eq!(resolve_setting(s("\"gui\"").get("restore")), Ok(Mode::Gui));
+        assert_eq!(resolve_setting(s("true").get("restore")), Ok(Mode::All));
+        assert_eq!(resolve_setting(s("false").get("restore")), Ok(Mode::Off));
+        for bad in ["\"yes\"", "\"GUI\"", "1", "[]", "\"true\""] {
+            let w = resolve_setting(s(bad).get("restore")).unwrap_err();
+            assert!(w.contains("restore"), "{bad}: {w}");
+        }
+    }
+
+    #[test]
+    fn each_mode_applies_to_the_programs_it_names() {
+        use Program::*;
+        assert!(Mode::Gui.applies(Gui));
+        assert!(!Mode::Gui.applies(Terminal));
+        assert!(Mode::All.applies(Gui) && Mode::All.applies(Terminal));
+        assert!(!Mode::Off.applies(Gui) && !Mode::Off.applies(Terminal));
+    }
+
+    fn round_trip(s: &Saved) {
+        let text = encode(s);
+        assert_eq!(decode(&text).as_ref(), Some(s), "{text}");
+    }
+
+    #[test]
+    fn a_saved_place_round_trips_with_odd_names() {
+        for name in [
+            "plain",
+            "한글 폴더",
+            "it's \"quoted\"",
+            "back\\slash",
+            "line\nbreak",
+            "tab\there",
+            "ends with dot.",
+            "ends with space ",
+            "[table]\n= x",
+        ] {
+            round_trip(&saved(
+                Some(place(abs(name), Some(name))),
+                Some(place(abs("b"), None)),
+                1,
+            ));
+        }
+        // the active panel is kept, and a missing panel stays missing
+        round_trip(&saved(None, Some(place(abs("only right"), None)), 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_windows_path_round_trips() {
+        let dir = PathBuf::from(r"\\?\C:\Users\x\trailing. ");
+        round_trip(&saved(Some(place(dir, Some("last. "))), None, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_round_trips() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = PathBuf::from(OsString::from_vec(b"/tmp/\xff\xfe-dir".to_vec()));
+        let name = OsString::from_vec(b"na\xffme".to_vec());
+        let text = encode(&saved(
+            Some(Place {
+                dir: dir.clone(),
+                name: Some(name.clone()),
+            }),
+            None,
+            0,
+        ));
+        let back = decode(&text).unwrap();
+        assert_eq!(back.panels[0].as_ref().unwrap().dir, dir);
+        assert_eq!(back.panels[0].as_ref().unwrap().name, Some(name));
+    }
+
+    #[test]
+    fn damaged_newer_or_empty_text_is_ignored() {
+        let good = encode(&saved(Some(place(abs("a"), None)), None, 0));
+        assert!(decode(&good).is_some());
+        for bad in [
+            "",
+            "not toml = = =",
+            "version = 1\n[left]\ndir = 5\n",
+            "version = 99\n[left]\ndir = \"/a\"\n",
+            "[left]\ndir = \"/a\"\n",
+            "version = \"1\"\n",
+            "version = 1\n",
+        ] {
+            assert_eq!(decode(bad), None, "{bad:?}");
+        }
+        // a relative or empty folder, or odd hex, drops that panel only
+        let t = format!(
+            "version = 1\n[left]\ndir = \"rel/x\"\n[right]\ndir = {}\n",
+            toml::Value::String(abs("r").to_str().unwrap().into())
+        );
+        let d = decode(&t).unwrap();
+        assert_eq!(d.panels[0], None);
+        assert_eq!(d.panels[1], Some(place(abs("r"), None)));
+        let t = "version = 1\n[left]\ndir_hex = \"abc\"\n";
+        assert_eq!(decode(t), None);
+        // an active that is not 0 or 1 means the left panel
+        let t = format!("version = 1\nactive = 7\n[left]\ndir = {}\n", {
+            toml::Value::String(abs("r").to_str().unwrap().into())
+        });
+        assert_eq!(decode(&t).unwrap().active, 0);
+    }
+
+    #[test]
+    fn the_plan_follows_the_saved_places_unless_a_folder_was_given() {
+        let s = saved(
+            Some(place(abs("l"), Some("x"))),
+            Some(place(abs("r"), None)),
+            1,
+        );
+        let p = plan(&s, false);
+        assert_eq!(p.active, 1);
+        assert_eq!(p.places, s.panels);
+        // a folder on the command line is the left panel, and the active one
+        let p = plan(&s, true);
+        assert_eq!(p.active, 0);
+        assert_eq!(p.places, [None, Some(place(abs("r"), None))]);
+    }
+
+    #[test]
+    fn candidates_walk_up_and_nearest_takes_the_first_that_exists() {
+        let dir = abs("a").join("b").join("c");
+        let c = candidates(&dir);
+        assert_eq!(c[0], dir);
+        assert_eq!(c[1], abs("a").join("b"));
+        assert!(c.iter().all(|p| !p.as_os_str().is_empty()));
+        let exists = |p: &Path| p == abs("a");
+        assert_eq!(nearest(&dir, &exists), Some(abs("a")));
+        assert_eq!(nearest(&dir, &|_| false), None);
+        assert_eq!(nearest(&dir, &|_| true), Some(dir));
+    }
+
+    fn wait_for(p: &mut Pending, now: Instant, n: usize) -> Vec<Outcome> {
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while got.len() < n && Instant::now() < end {
+            got.extend(p.poll(now));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        got
+    }
+
+    #[test]
+    fn pending_finds_the_folder_its_parent_or_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let there = t.path().to_path_buf();
+        let there2 = there.clone();
+        let check: Check = Arc::new(move |p| p.starts_with(&there2) && p.exists());
+        let places = [
+            Some(place(there.join("gone").join("deeper"), Some("n"))),
+            Some(place(abs("outside-the-temp-dir").join("x"), None)),
+        ];
+        let now = Instant::now();
+        let mut p = Pending::start(&places, check, now, Duration::from_secs(60));
+        assert!(p.waiting_for(0).is_some());
+        let mut got = wait_for(&mut p, now, 2);
+        got.sort_by_key(|o| o.panel);
+        assert_eq!(got[0].kind, Kind::Parent(there.clone()));
+        assert_eq!(got[1].kind, Kind::Missing);
+        assert!(p.is_done());
+        assert!(p.waiting_for(0).is_none());
+
+        // the folder itself: Exact, name kept
+        let sub = there.join("한글 dir");
+        std::fs::create_dir(&sub).unwrap();
+        let check: Check = Arc::new(|p| p.exists());
+        let places = [Some(place(sub.clone(), Some("f"))), None];
+        let mut p = Pending::start(&places, check, now, Duration::from_secs(60));
+        let got = wait_for(&mut p, now, 1);
+        assert_eq!(got[0].kind, Kind::Exact);
+        assert_eq!(got[0].wanted, place(sub, Some("f")));
+    }
+
+    #[test]
+    fn a_folder_that_never_answers_times_out_without_blocking() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = std::sync::Mutex::new(hold);
+        let check: Check = Arc::new(move |_| {
+            let _ = hold.lock().unwrap().recv();
+            true
+        });
+        let places = [Some(place(abs("dead-drive"), None)), None];
+        let now = Instant::now();
+        let mut p = Pending::start(&places, check, now, Duration::from_secs(3));
+        // not yet due: nothing, and the call returns at once
+        assert!(p.poll(now).is_empty());
+        assert!(!p.is_done());
+        let out = p.poll(now + Duration::from_secs(4));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, Kind::TimedOut);
+        assert!(p.is_done());
+        // the late answer is dropped
+        drop(release);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(p.poll(now + Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn save_and_load_use_the_given_folder_only() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("not yet there");
+        assert_eq!(load(&cfg), None);
+        let s = saved(Some(place(abs("한글 'q'"), Some("n\"m"))), None, 0);
+        save(&cfg, &s).unwrap();
+        assert!(file(&cfg).exists());
+        assert_eq!(load(&cfg), Some(s));
+        // the last save wins, and no temporary file stays behind
+        let s2 = saved(None, Some(place(abs("second"), None)), 1);
+        save(&cfg, &s2).unwrap();
+        assert_eq!(load(&cfg), Some(s2));
+        let names: Vec<_> = std::fs::read_dir(&cfg)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsString::from(FILE)]);
+    }
+
+    #[test]
+    fn a_damaged_or_huge_file_loads_as_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(file(t.path()), "\u{0}\u{1} garbage").unwrap();
+        assert_eq!(load(t.path()), None);
+        std::fs::write(file(t.path()), vec![b'#'; 200_000]).unwrap();
+        assert_eq!(load(t.path()), None);
+        std::fs::write(file(t.path()), [0xffu8, 0xfe, 0x00]).unwrap();
+        assert_eq!(load(t.path()), None);
+    }
+
+    #[test]
+    fn save_fails_when_the_folder_cannot_be_made() {
+        let t = tempfile::tempdir().unwrap();
+        let blocker = t.path().join("a file");
+        std::fs::write(&blocker, "x").unwrap();
+        let s = saved(Some(place(abs("a"), None)), None, 0);
+        assert!(save(&blocker.join("inside"), &s).is_err());
+    }
+
+    #[test]
+    fn save_within_returns_the_result_or_gives_up() {
+        assert_eq!(save_within(Duration::from_secs(5), || Ok(())), Ok(()));
+        assert_eq!(
+            save_within(Duration::from_secs(5), || Err("no".into())),
+            Err("no".into())
+        );
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let r = save_within(Duration::from_millis(50), move || {
+            let _ = hold.recv();
+            Ok(())
+        });
+        assert!(r.is_err(), "a stuck write is given up on");
+        drop(release);
+    }
+
+    #[test]
+    fn every_kind_of_panel_has_its_place_to_save() {
+        let cwd = abs("here");
+        let n = OsString::from("cur");
+        let f = |s: Showing| place_of(&s, &cwd, Some(&n));
+        assert_eq!(f(Showing::Folder), Some(place(cwd.clone(), Some("cur"))));
+        // the server's own path is not a local folder: the last local one
+        assert_eq!(
+            f(Showing::Remote {
+                last_local: Some(abs("local"))
+            }),
+            Some(place(abs("local"), None))
+        );
+        assert_eq!(f(Showing::Remote { last_local: None }), None);
+        // an archive: the folder that holds it, the cursor on it
+        assert_eq!(
+            f(Showing::Archive {
+                file: abs("dir").join("a b.zip")
+            }),
+            Some(place(abs("dir"), Some("a b.zip")))
+        );
+        // found files and the trash view: the folder, not what the cursor is on
+        assert_eq!(f(Showing::List), Some(place(cwd.clone(), None)));
+        assert_eq!(f(Showing::Trash), Some(place(cwd.clone(), None)));
+        // the `..` row is not a name to go back to
+        assert_eq!(
+            place_of(&Showing::Folder, &cwd, Some(OsStr::new(".."))),
+            Some(place(cwd, None))
+        );
+    }
+
+    #[test]
+    fn an_unreached_place_is_kept_until_the_panel_moves() {
+        let cwd = abs("start");
+        let cur = Some(place(cwd.clone(), Some("c")));
+        let saved_place = place(abs("far"), Some("n"));
+        let held = Held {
+            place: saved_place.clone(),
+            cwd: cwd.clone(),
+        };
+        // still waiting for the answer: the saved place stays
+        assert_eq!(
+            keep_unreached(cur.clone(), &cwd, Some(&saved_place), None),
+            Some(saved_place.clone())
+        );
+        // given up and the panel never moved: it stays
+        assert_eq!(
+            keep_unreached(cur.clone(), &cwd, None, Some(&held)),
+            Some(saved_place)
+        );
+        // the user went elsewhere: where they are is the place
+        let moved = Some(place(abs("elsewhere"), None));
+        assert_eq!(
+            keep_unreached(moved.clone(), &abs("elsewhere"), None, Some(&held)),
+            moved
+        );
+        assert_eq!(keep_unreached(cur.clone(), &cwd, None, None), cur);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_with_an_unpaired_surrogate_round_trips() {
+        use std::os::windows::ffi::OsStringExt;
+        let odd = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let dir = abs("x").join(&odd);
+        round_trip(&saved(
+            Some(Place {
+                dir,
+                name: Some(odd),
+            }),
+            None,
+            0,
+        ));
+    }
+
+    mod with_app {
+        use super::*;
+        use crate::app::App;
+
+        struct Tree {
+            _t: tempfile::TempDir,
+            start: PathBuf,
+            a: PathBuf,
+            b: PathBuf,
+            cfg: PathBuf,
+        }
+
+        fn tree() -> Tree {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().to_path_buf();
+            let (start, a, b, cfg) = (
+                root.join("start"),
+                root.join("한글 a"),
+                root.join("b 'q'"),
+                root.join("cfg"),
+            );
+            for d in [&start, &a, &b, &cfg] {
+                std::fs::create_dir(d).unwrap();
+            }
+            for n in ["x.txt", "y z.txt"] {
+                std::fs::write(a.join(n), "1").unwrap();
+            }
+            Tree {
+                _t: t,
+                start,
+                a,
+                b,
+                cfg,
+            }
+        }
+
+        fn write_saved(cfg: &Path, s: &Saved) {
+            save(cfg, s).unwrap();
+        }
+
+        fn app_on(t: &Tree, program: Program, arg_given: bool, setting: &str) -> App {
+            std::fs::write(t.cfg.join("config.toml"), setting).unwrap();
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(program, arg_given);
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            app
+        }
+
+        fn settle(app: &mut App) {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.tick();
+                let idle =
+                    app.restore.pending.is_none() && app.panels.iter().all(|p| p.loading.is_none());
+                if idle || Instant::now() > end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.restore.pending.is_none(), "the restore ended");
+        }
+
+        fn here(app: &App, i: usize, dir: &Path) -> bool {
+            crate::platform::same_dir(&app.panels[i].cwd, dir)
+        }
+
+        fn two_places(t: &Tree, active: usize) -> Saved {
+            saved(
+                Some(place(t.a.clone(), Some("y z.txt"))),
+                Some(place(t.b.clone(), None)),
+                active,
+            )
+        }
+
+        #[test]
+        fn the_gui_goes_back_to_both_panels_the_cursor_and_the_active_one() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 1));
+            let mut app = app_on(&t, Program::Gui, false, "");
+            assert!(
+                here(&app, 0, &t.start),
+                "the window shows the start folder at once"
+            );
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a) && here(&app, 1, &t.b));
+            assert_eq!(app.active, 1);
+            assert_eq!(
+                app.panels[0].current().map(|e| e.os_name.clone()),
+                Some(OsString::from("y z.txt"))
+            );
+        }
+
+        #[test]
+        fn each_setting_value_for_each_program() {
+            for (setting, program, restores) in [
+                ("", Program::Gui, true),
+                ("", Program::Terminal, false),
+                ("restore = \"gui\"\n", Program::Terminal, false),
+                ("restore = true\n", Program::Terminal, true),
+                ("restore = true\n", Program::Gui, true),
+                ("restore = false\n", Program::Gui, false),
+                ("restore = false\n", Program::Terminal, false),
+                ("restore = 5\n", Program::Gui, true),
+                ("restore = 5\n", Program::Terminal, false),
+            ] {
+                let t = tree();
+                write_saved(&t.cfg, &two_places(&t, 0));
+                let mut app = app_on(&t, program, false, setting);
+                settle(&mut app);
+                assert_eq!(here(&app, 0, &t.a), restores, "{setting:?} {program:?}");
+                assert_eq!(
+                    app.place_to_save().is_some(),
+                    restores,
+                    "saves exactly when it restores: {setting:?} {program:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_folder_on_the_command_line_wins_for_the_left_panel() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 1));
+            let mut app = app_on(&t, Program::Gui, true, "");
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start), "the given folder stays");
+            assert!(here(&app, 1, &t.b), "the right panel still goes back");
+            assert_eq!(app.active, 0, "the given folder's panel is the active one");
+        }
+
+        #[test]
+        fn a_gone_folder_goes_to_the_nearest_parent_without_the_cursor_name() {
+            let t = tree();
+            let gone = t.a.join("no").join("deeper");
+            write_saved(&t.cfg, &saved(Some(place(gone, Some("y z.txt"))), None, 0));
+            let mut app = app_on(&t, Program::Gui, false, "");
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a));
+            assert_eq!(app.panels[0].cursor, 0, "no name carried to the parent");
+            let status = app.status.clone().unwrap_or_default();
+            assert!(!status.is_empty(), "the move up is told");
+        }
+
+        #[test]
+        fn nothing_left_of_the_path_keeps_the_start_folder_and_says_so() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 0));
+            std::fs::write(t.cfg.join("config.toml"), "").unwrap();
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.place_check = Arc::new(|_| false);
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start) && here(&app, 1, &t.start));
+            assert!(app.status.is_some());
+            // the place is still what the file says: the drive may be back next time
+            let (_, kept) = app.place_to_save().unwrap();
+            assert_eq!(kept.panels, two_places(&t, 0).panels);
+        }
+
+        #[test]
+        fn a_cursor_name_that_is_gone_is_silent() {
+            let t = tree();
+            write_saved(
+                &t.cfg,
+                &saved(Some(place(t.a.clone(), Some("deleted.txt"))), None, 0),
+            );
+            let mut app = app_on(&t, Program::Gui, false, "");
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a));
+            assert_eq!(app.panels[0].cursor, 0);
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn a_folder_that_never_answers_does_not_hold_the_start() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 1));
+            std::fs::write(t.cfg.join("config.toml"), "").unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = std::sync::Mutex::new(hold);
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.place_check = Arc::new(move |_| {
+                let _ = hold.lock().unwrap().recv();
+                true
+            });
+            app.restore.wait = Duration::from_millis(40);
+            let began = Instant::now();
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            assert!(
+                began.elapsed() < Duration::from_secs(2),
+                "configure did not wait"
+            );
+            // before the deadline: still waiting, and the saved place is what a quit would keep
+            assert!(app.restore.pending.is_some());
+            let (_, kept) = app.place_to_save().unwrap();
+            assert_eq!(kept, two_places(&t, 1));
+            std::thread::sleep(Duration::from_millis(60));
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start), "the start folder stays");
+            assert!(app.status.is_some(), "and it says why");
+            let (_, kept) = app.place_to_save().unwrap();
+            assert_eq!(
+                kept.panels,
+                two_places(&t, 1).panels,
+                "still kept after giving up"
+            );
+            // the user moves on: now the place is where they are
+            app.panels[0].cwd = t.b.clone();
+            let (_, now) = app.place_to_save().unwrap();
+            assert_eq!(now.panels[0].as_ref().unwrap().dir, t.b);
+            drop(release);
+        }
+
+        #[test]
+        fn a_panel_the_user_moved_before_the_answer_stays_put() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 0));
+            std::fs::write(t.cfg.join("config.toml"), "").unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = std::sync::Mutex::new(hold);
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.place_check = Arc::new(move |_| {
+                let _ = hold.lock().unwrap().recv();
+                true
+            });
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            // the user goes to b in the left panel before the answer
+            app.panels[0].cwd = t.b.clone();
+            drop(release);
+            settle(&mut app);
+            assert!(here(&app, 0, &t.b), "not taken back to a");
+        }
+
+        /// An app whose saved folders answer only once the sender is dropped.
+        fn held_app(t: &Tree) -> (App, std::sync::mpsc::Sender<()>) {
+            write_saved(&t.cfg, &two_places(t, 0));
+            std::fs::write(t.cfg.join("config.toml"), "").unwrap();
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let hold = std::sync::Mutex::new(hold);
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.place_check = Arc::new(move |_| {
+                let _ = hold.lock().unwrap().recv();
+                true
+            });
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            (app, release)
+        }
+
+        /// The panel reading its own folder again is not the user moving it.
+        #[test]
+        fn a_reload_under_way_does_not_cancel_the_way_back() {
+            let t = tree();
+            let (mut app, release) = held_app(&t);
+            let start = app.panels[0].cwd.clone();
+            // an id nobody answers: it stays under way
+            let _ = app.panels[0].begin_change_dir(
+                9_999_999,
+                start,
+                None,
+                crate::panel::LoadKind::Reload,
+            );
+            drop(release);
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a) && here(&app, 1, &t.b));
+        }
+
+        /// The folder does not change under an open question or command line:
+        /// the answer is used when it closes.
+        #[test]
+        fn an_open_command_line_is_waited_for() {
+            let t = tree();
+            let (mut app, release) = held_app(&t);
+            app.cmdline = Some(Default::default());
+            drop(release);
+            std::thread::sleep(Duration::from_millis(50));
+            for _ in 0..5 {
+                app.tick();
+            }
+            assert!(app.restore.pending.is_some(), "not taken yet");
+            assert!(here(&app, 0, &t.start) && here(&app, 1, &t.start));
+            app.cmdline = None;
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a) && here(&app, 1, &t.b));
+        }
+
+        #[test]
+        fn a_panel_where_something_was_selected_stays_put() {
+            let t = tree();
+            std::fs::write(t.start.join("f"), "1").unwrap();
+            let (mut app, release) = held_app(&t);
+            app.panels[0].selected.insert(OsString::from("f"));
+            drop(release);
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start) && here(&app, 1, &t.b));
+        }
+
+        #[test]
+        fn without_a_config_folder_nothing_is_read_or_saved() {
+            let t = tree();
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.configure(None, Some("truecolor"));
+            assert!(app.restore.pending.is_none());
+            assert!(app.place_to_save().is_none());
+        }
+
+        #[test]
+        fn a_damaged_file_does_not_stop_the_start() {
+            let t = tree();
+            std::fs::write(file(&t.cfg), "version = 1\n[left\n").unwrap();
+            let mut app = app_on(&t, Program::Gui, false, "");
+            settle(&mut app);
+            assert!(here(&app, 0, &t.start));
+            assert!(app.status.is_none());
+        }
+
+        #[test]
+        fn what_is_saved_is_the_panels_cursor_and_active_panel() {
+            let t = tree();
+            let mut app = app_on(&t, Program::Gui, false, "");
+            app.panels[0] = crate::panel::Panel::new(t.a.clone());
+            app.panels[0].cursor = 2;
+            app.active = 1;
+            let (dir, s) = app.place_to_save().unwrap();
+            assert_eq!(dir, t.cfg);
+            assert_eq!(s.active, 1);
+            let left = s.panels[0].clone().unwrap();
+            assert!(crate::platform::same_dir(&left.dir, &t.a));
+            assert!(left.name.is_some());
+        }
+    }
+}

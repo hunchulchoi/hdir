@@ -88,6 +88,9 @@ pub struct Config {
     pub auto_refresh: Option<bool>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
+    /// `"gui"` (default), `true` or `false`: go back to the last place at
+    /// start; see [`crate::restore`]. Read like `confirm_quit`.
+    pub restore: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -396,6 +399,8 @@ pub struct Settings {
     pub confirm_quit: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
+    /// The `restore` setting: which program goes back to the last place.
+    pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
     /// The folder jump's zoxide settings (`[dir_jump]`).
@@ -482,6 +487,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let restore = match crate::restore::resolve_setting(config.restore.as_ref()) {
+        Ok(m) => m,
+        Err(w) => {
+            warnings.push(w);
+            crate::restore::Mode::default()
+        }
+    };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
     let (user_themes, w) = match dir {
@@ -515,6 +527,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         clipboard,
         confirm_quit,
         splash,
+        restore,
         columns,
         dir_jump,
         warnings,
@@ -944,6 +957,31 @@ cmd = "x {}"
                 s.warnings
             );
             assert_eq!(s.icons, crate::icons::IconMode::Nerd, "{bad}: rest kept");
+        }
+    }
+
+    #[test]
+    fn restore_defaults_to_gui_is_read_and_a_bad_one_warns() {
+        use crate::restore::Mode;
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).restore, Mode::Gui);
+        assert_eq!(load_settings(None).restore, Mode::Gui);
+        for (text, want) in [
+            ("restore = true\n", Mode::All),
+            ("restore = false\n", Mode::Off),
+            ("restore = \"gui\"\n", Mode::Gui),
+        ] {
+            write_cfg(tmp.path(), text);
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.restore, want, "{text}");
+            assert!(s.warnings.is_empty(), "{text}: {:?}", s.warnings);
+        }
+        for bad in ["\"maybe\"", "3", "[1]"] {
+            write_cfg(tmp.path(), &format!("restore = {bad}\nicons = \"nerd\"\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert_eq!(s.restore, Mode::Gui, "{bad}: stays on the default");
+            assert!(s.warnings.iter().any(|w| w.contains("restore")), "{bad}");
+            assert_eq!(s.icons, IconMode::Nerd, "{bad}: the rest is read");
         }
     }
 

@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::app::App;
 use crate::cli::{self, Cli};
 use crate::i18n;
+pub use crate::restore::Program;
 
 /// An app ready to run.
 pub struct Launch {
@@ -28,6 +29,17 @@ pub enum Prepared {
 /// on the start directory. `need_terminal`: refuse to start without a tty
 /// (the TUI does; the GUI has its own window).
 pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) -> Prepared {
+    prepare_with(args, need_terminal, None)
+}
+
+/// [`prepare`] for a program that goes back to the last place (the
+/// `restore` setting): `restore` names which program this is. `None` never
+/// restores or saves the place.
+pub fn prepare_with(
+    args: impl IntoIterator<Item = OsString>,
+    need_terminal: bool,
+    restore: Option<Program>,
+) -> Prepared {
     let lang = i18n::detect(|k| std::env::var(k).ok(), i18n::os_lang());
     i18n::set_lang(lang);
     let opts = match cli::parse_args(args) {
@@ -62,6 +74,9 @@ pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) ->
         return Prepared::Exit(2);
     }
     let mut app = App::new(start.clone(), start);
+    if let Some(program) = restore {
+        app.want_restore(program, opts.start_dir.is_some());
+    }
     app.base_lang = lang;
     // keys already on their way must not answer a question that opens by itself
     app.ask_guard = Duration::from_millis(400);
@@ -100,6 +115,19 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
                 "즐겨찾기가 저장되지 않았을 수 있음",
                 "favorites may not have been saved"
             )
+        );
+    }
+    // The place both panels were at (`restore`): only after a normal end, and
+    // a failure never stops the exit.
+    if result.is_ok()
+        && let Some((dir, saved)) = app.place_to_save()
+        && let Err(e) = crate::restore::save_within(crate::restore::SAVE_WAIT, move || {
+            crate::restore::save(&dir, &saved)
+        })
+    {
+        eprintln!(
+            "hdir: {}: {e}",
+            crate::tr!("마지막 위치를 저장하지 못함", "last place not saved")
         );
     }
     // One wait for everything the quit stopped: a cancelled copy removes its
@@ -232,5 +260,158 @@ mod tests {
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
         let bad = t.path().join("no/such dir/cwd.txt");
         assert_eq!(finish(&mut app, Some(&bad), Ok(())), 1);
+    }
+
+    // ---- HDIR-215: the last place ----
+
+    struct Dirs {
+        _t: tempfile::TempDir,
+        start: PathBuf,
+        a: PathBuf,
+        b: PathBuf,
+        cfg: PathBuf,
+    }
+
+    fn dirs() -> Dirs {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().to_path_buf();
+        let (start, a, b, cfg) = (
+            r.join("start"),
+            r.join("한글 a 'q'"),
+            r.join("b"),
+            r.join("cfg"),
+        );
+        for d in [&start, &a, &b] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(a.join("f.txt"), "1").unwrap();
+        Dirs {
+            _t: t,
+            start,
+            a,
+            b,
+            cfg,
+        }
+    }
+
+    /// `arg`: the start folder is given on the command line; else the
+    /// program starts in the current folder (only read, never written).
+    fn run_with(d: &Dirs, program: Program, arg: bool) -> Box<Launch> {
+        let a: Vec<OsString> = if arg {
+            vec![d.start.clone().into_os_string()]
+        } else {
+            Vec::new()
+        };
+        let Prepared::Run(mut l) = prepare_with(a, false, Some(program)) else {
+            panic!("expected Run");
+        };
+        l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
+        l
+    }
+
+    fn settle(app: &mut App) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            app.tick();
+            if (app.restore.pending.is_none() && app.panels.iter().all(|p| p.loading.is_none()))
+                || std::time::Instant::now() > end
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn a_run_saves_its_place_at_the_end_and_the_next_one_goes_back() {
+        let d = dirs();
+        let mut first = run_with(&d, Program::Gui, false);
+        settle(&mut first.app);
+        // move the left panel to `a` and put the cursor on its file
+        first.app.panels[0] = crate::panel::Panel::new(d.a.clone());
+        first.app.panels[0].cursor = 1;
+        first.app.active = 1;
+        assert_eq!(finish(&mut first.app, None, Ok(())), 0);
+        assert!(crate::restore::file(&d.cfg).exists());
+
+        let mut second = run_with(&d, Program::Gui, false);
+        settle(&mut second.app);
+        assert!(crate::platform::same_dir(&second.app.panels[0].cwd, &d.a));
+        assert_eq!(second.app.active, 1);
+        assert_eq!(
+            second.app.panels[0].current().map(|e| e.os_name.clone()),
+            Some(OsString::from("f.txt"))
+        );
+        // the right panel was on the current folder
+        let here = std::env::current_dir().unwrap();
+        assert!(crate::platform::same_dir(&second.app.panels[1].cwd, &here));
+    }
+
+    #[test]
+    fn a_folder_on_the_command_line_wins_over_the_saved_left_panel() {
+        let d = dirs();
+        let mut first = run_with(&d, Program::Gui, false);
+        settle(&mut first.app);
+        first.app.panels[0] = crate::panel::Panel::new(d.a.clone());
+        first.app.panels[1] = crate::panel::Panel::new(d.b.clone());
+        assert_eq!(finish(&mut first.app, None, Ok(())), 0);
+        let mut next = run_with(&d, Program::Gui, true);
+        settle(&mut next.app);
+        assert!(crate::platform::same_dir(&next.app.panels[0].cwd, &d.start));
+        assert!(crate::platform::same_dir(&next.app.panels[1].cwd, &d.b));
+        assert_eq!(next.app.active, 0);
+    }
+
+    #[test]
+    fn the_terminal_with_the_default_setting_leaves_the_windows_file_alone() {
+        let d = dirs();
+        let mut gui = run_with(&d, Program::Gui, false);
+        settle(&mut gui.app);
+        gui.app.panels[0] = crate::panel::Panel::new(d.a.clone());
+        assert_eq!(finish(&mut gui.app, None, Ok(())), 0);
+        let saved = std::fs::read(crate::restore::file(&d.cfg)).unwrap();
+
+        let mut tui = run_with(&d, Program::Terminal, false);
+        settle(&mut tui.app);
+        assert!(
+            crate::platform::same_dir(&tui.app.panels[0].cwd, &std::env::current_dir().unwrap()),
+            "the terminal opens in the current folder"
+        );
+        tui.app.panels[0] = crate::panel::Panel::new(d.b.clone());
+        assert_eq!(finish(&mut tui.app, None, Ok(())), 0);
+        assert_eq!(std::fs::read(crate::restore::file(&d.cfg)).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_failed_run_and_a_failed_save_do_not_change_what_exit_means() {
+        let d = dirs();
+        // an error ends the run: the place is not saved
+        let mut l = run_with(&d, Program::Gui, false);
+        assert_eq!(finish(&mut l.app, None, Err(anyhow::anyhow!("boom"))), 1);
+        assert!(!crate::restore::file(&d.cfg).exists());
+        // a config folder that cannot be made: reported, exit stays 0
+        let blocker = d.start.join("a file");
+        std::fs::write(&blocker, "x").unwrap();
+        let Prepared::Run(mut l) = prepare_with(
+            vec![d.start.clone().into_os_string()],
+            false,
+            Some(Program::Gui),
+        ) else {
+            panic!("expected Run");
+        };
+        l.app
+            .configure(Some(blocker.join("inside")), Some("truecolor"));
+        assert_eq!(finish(&mut l.app, None, Ok(())), 0);
+    }
+
+    #[test]
+    fn prepare_without_restore_never_saves() {
+        let d = dirs();
+        let Prepared::Run(mut l) = prepare(vec![d.start.clone().into_os_string()], false) else {
+            panic!("expected Run");
+        };
+        l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
+        assert_eq!(finish(&mut l.app, None, Ok(())), 0);
+        assert!(!crate::restore::file(&d.cfg).exists());
     }
 }
