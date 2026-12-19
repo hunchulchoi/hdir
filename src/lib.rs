@@ -23,6 +23,7 @@ pub mod feed;
 pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;
+pub mod gui;
 pub mod i18n;
 pub mod icons;
 pub mod job;
@@ -52,6 +53,8 @@ pub mod search;
 pub mod search_view;
 pub mod servers;
 pub mod session;
+pub mod splash;
+pub mod startup;
 pub mod tasks;
 pub mod term;
 #[cfg(test)]

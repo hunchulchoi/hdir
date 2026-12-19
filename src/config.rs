@@ -86,6 +86,8 @@ pub struct Config {
     /// Reload a panel when its folder changes on disk (default true); see
     /// [`crate::watch`].
     pub auto_refresh: Option<bool>,
+    /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
+    pub splash: Option<toml::Value>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -392,6 +394,8 @@ pub struct Settings {
     pub clipboard: crate::clipboard::Mode,
     /// The `confirm_quit` setting: ask before the app stops (default on).
     pub confirm_quit: bool,
+    /// The `splash` setting: show the start screen at startup (default on).
+    pub splash: bool,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
     /// The folder jump's zoxide settings (`[dir_jump]`).
@@ -418,6 +422,18 @@ fn resolve_confirm_quit(value: Option<&toml::Value>) -> Result<bool, String> {
         Some(_) => Err(crate::tr!(
             "config: confirm_quit은 true 또는 false여야 함, 기본값(true) 사용",
             "config: confirm_quit must be true or false, using the default (true)"
+        )),
+    }
+}
+
+/// The `splash` value, read the same way.
+fn resolve_splash(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: splash는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: splash must be true or false, using the default (true)"
         )),
     }
 }
@@ -459,6 +475,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
             true
         }
     };
+    let splash = match resolve_splash(config.splash.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
     let (user_themes, w) = match dir {
@@ -491,6 +514,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         icons,
         clipboard,
         confirm_quit,
+        splash,
         columns,
         dir_jump,
         warnings,
@@ -916,6 +940,37 @@ cmd = "x {}"
             assert!(s.confirm_quit, "{bad}: stays on");
             assert!(
                 s.warnings.iter().any(|w| w.contains("confirm_quit")),
+                "{bad}: {:?}",
+                s.warnings
+            );
+            assert_eq!(s.icons, crate::icons::IconMode::Nerd, "{bad}: rest kept");
+        }
+    }
+
+    #[test]
+    fn splash_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).splash);
+        assert!(load_settings(None).splash);
+
+        write_cfg(tmp.path(), "splash = false\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(!s.splash);
+
+        write_cfg(tmp.path(), "splash = true\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(s.splash);
+
+        // a wrong type warns and keeps the default, and the rest of the
+        // config still counts
+        for bad in ["\"no\"", "0", "[]"] {
+            write_cfg(tmp.path(), &format!("splash = {bad}\nicons = \"nerd\"\n"));
+            let s = load_settings(Some(tmp.path()));
+            assert!(s.splash, "{bad}: stays on");
+            assert!(
+                s.warnings.iter().any(|w| w.contains("splash")),
                 "{bad}: {:?}",
                 s.warnings
             );

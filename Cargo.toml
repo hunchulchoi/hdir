@@ -30,9 +30,24 @@ flate2 = "1.1.11"
 ignore = "0.4.35"
 nucleo-matcher = "0.3.1"
 
+winit = { version = "0.30.13", optional = true }
+# no kms (direct-to-display): the window backends only. The Windows and macOS
+# backends are not behind features.
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
+ab_glyph = { version = "0.2", optional = true }
+
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]
 notify = "8.2.2"
+
+[features]
+# Native window front end (`hdir-gui`). Off by default so the TUI build stays small.
+gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph"]
+
+[[bin]]
+name = "hdir-gui"
+path = "src/bin/hdir-gui.rs"
+required-features = ["gui"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
