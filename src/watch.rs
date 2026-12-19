@@ -799,12 +799,15 @@ mod poll_backend {
 
     /// Shortest and longest time between two looks.
     pub const POLL_MIN: Duration = Duration::from_secs(1);
-    pub const POLL_MAX: Duration = Duration::from_secs(30);
+    pub const POLL_MAX: Duration = Duration::from_secs(60);
 
     /// Time to the next look, given how long the last one took: slow
-    /// folders (network, huge) are looked at less often.
+    /// folders (huge ones) are looked at less often. The folder is open only
+    /// while it is listed, and on Windows that open handle is what refuses a
+    /// rename of a parent folder: at 30 times the scan it is open about 3%
+    /// of the time.
     pub fn poll_interval(scan: Duration) -> Duration {
-        scan.saturating_mul(10).clamp(POLL_MIN, POLL_MAX)
+        scan.saturating_mul(30).clamp(POLL_MIN, POLL_MAX)
     }
 
     /// A hash of the direct entries of `dir`; `None` when it cannot be read.
@@ -814,12 +817,16 @@ mod poll_backend {
         let mut sum: u64 = 0;
         let mut count: u64 = 0;
         for entry in std::fs::read_dir(dir).ok()? {
-            let entry = entry.ok()?;
+            // one unreadable entry is not the folder going away
+            let Ok(entry) = entry else { continue };
             let mut h = DefaultHasher::new();
             entry.file_name().as_encoded_bytes().hash(&mut h);
             // from the listing itself: no file is opened
             if let Ok(md) = entry.metadata() {
                 (md.is_dir(), md.is_symlink(), md.len()).hash(&mut h);
+                // hidden, read-only, system: the list shows them
+                #[cfg(windows)]
+                std::os::windows::fs::MetadataExt::file_attributes(&md).hash(&mut h);
                 let nanos = md
                     .modified()
                     .ok()
@@ -848,7 +855,8 @@ mod poll_backend {
 
     /// The root a Windows path starts at (any platform can ask).
     pub fn root_kind(path: &Path) -> RootKind {
-        let text = path.to_string_lossy();
+        // Windows takes `/` for `\\` too
+        let text = path.to_string_lossy().replace('/', "\\");
         if text.starts_with(r"\\?\UNC\") {
             return RootKind::Unc;
         }
@@ -859,7 +867,7 @@ mod poll_backend {
         } else if text.starts_with(r"\\") {
             return RootKind::Unc;
         } else {
-            &text
+            text.as_str()
         };
         match rest.as_bytes() {
             [letter, b':', ..] if letter.is_ascii_alphabetic() => {
@@ -1827,12 +1835,14 @@ mod tests {
         #[test]
         fn watch_poll_interval_follows_the_scan_time_within_limits() {
             assert_eq!(poll_interval(Duration::ZERO), POLL_MIN);
-            assert_eq!(poll_interval(ms(50)), POLL_MIN);
-            assert_eq!(poll_interval(ms(300)), ms(3000));
-            assert_eq!(
-                poll_interval(Duration::from_secs(2)),
-                Duration::from_secs(20)
-            );
+            assert_eq!(poll_interval(ms(30)), POLL_MIN);
+            // the folder is open only while it is listed: at 30 times the
+            // scan it is open about 3% of the time, so a rename of a parent
+            // folder rarely meets it
+            assert_eq!(poll_interval(ms(300)), ms(9000));
+            assert_eq!(poll_interval(Duration::from_secs(1)), ms(30_000));
+            assert_eq!(poll_interval(Duration::from_secs(2)), POLL_MAX);
+            assert_eq!(POLL_MAX, Duration::from_secs(60));
             assert_eq!(poll_interval(Duration::from_secs(60)), POLL_MAX);
             assert_eq!(poll_interval(Duration::MAX), POLL_MAX);
         }
@@ -1840,6 +1850,9 @@ mod tests {
         #[test]
         fn watch_poll_root_kind_tells_drives_from_the_network() {
             let k = |s: &str| root_kind(Path::new(s));
+            // forward slashes name the network just the same
+            assert_eq!(k("//server/share/x"), RootKind::Unc);
+            assert_eq!(k("C:/Users/x"), RootKind::Drive("C:\\".into()));
             assert_eq!(k(r"C:\Users\x"), RootKind::Drive(r"C:\".into()));
             assert_eq!(k(r"c:\"), RootKind::Drive(r"C:\".into()));
             assert_eq!(k("D:"), RootKind::Drive(r"D:\".into()));
