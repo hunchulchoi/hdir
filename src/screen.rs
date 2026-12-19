@@ -237,6 +237,71 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     );
     out.push(String::new());
     out.extend(rule_help_lines());
+    out.push(String::new());
+    out.extend(tree_search_help_lines());
+    out
+}
+
+/// The fixed keys of the tree's search line and the fuzzy query syntax, for
+/// the help page.
+pub fn tree_search_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t("트리 검색줄 (/)", "Tree search line (/)")
+    )];
+    let rows: [(&str, &str); 8] = [
+        (
+            "Tab",
+            t(
+                "열린 폴더 / 전체 폴더 범위 전환",
+                "opened folders / all folders",
+            ),
+        ),
+        (
+            "Ctrl+G",
+            t(
+                "퍼지 검색 켜기·끄기 (트리가 열린 동안 유지)",
+                "fuzzy search on / off (kept per tree)",
+            ),
+        ),
+        (
+            "foo bar",
+            t(
+                "퍼지: 단어마다 흩어져 있어도 됨, 모두 맞아야 함",
+                "fuzzy: letters may be apart; every word must match",
+            ),
+        ),
+        (
+            "'exact",
+            t(
+                "퍼지: 틈 없이 그대로 포함",
+                "fuzzy: that text as it is, no gaps",
+            ),
+        ),
+        (
+            "^prefix  suffix$",
+            t("퍼지: 경로의 처음 / 끝", "fuzzy: start / end of the path"),
+        ),
+        (
+            "!not",
+            t(
+                "퍼지: 포함하면 제외 (이것만으로는 검색 안 됨)",
+                "fuzzy: leaves out what has it (not a search alone)",
+            ),
+        ),
+        (
+            "a\\ b",
+            t("퍼지: 공백 자체를 찾기", "fuzzy: a space itself"),
+        ),
+        (
+            "hdsrc",
+            t(
+                "퍼지: 상위 경로도 맞춤 (hdir/src 찾기)",
+                "fuzzy: the path counts too (finds hdir/src)",
+            ),
+        ),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
@@ -521,6 +586,25 @@ mod tests {
         });
         let line = find(&en, "Expand all folders below").unwrap();
         assert!(line.contains("F4") && !line.contains('*'), "{line}");
+    }
+
+    #[test]
+    fn fuzzy_the_help_explains_the_tree_search_keys_and_the_fuzzy_syntax() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let h = crate::i18n::with_lang(lang, || help_lines(&Keymap::preset("mdir").unwrap()));
+            let at = h
+                .iter()
+                .position(|l| l.contains("Ctrl+G"))
+                .unwrap_or_else(|| panic!("{lang:?}: {h:?}"));
+            let start = h[..at].iter().rposition(|l| l.starts_with('[')).unwrap();
+            for want in ["Tab", "'exact", "^prefix", "suffix$", "!not"] {
+                assert!(find(&h, want).is_some(), "{lang:?} {want}");
+            }
+            for l in &h[start..] {
+                assert!(UnicodeWidthStr::width(l.as_str()) <= 78, "{lang:?} {l}");
+            }
+        }
     }
 
     #[test]
