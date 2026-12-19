@@ -7223,7 +7223,10 @@ impl App {
     /// about files, a form over names, text being typed, a full-screen page.
     fn watch_deferred(&self) -> bool {
         // also while a question waits to be asked or a file is being opened
-        !self.calm() || self.pending_conflict.is_some() || self.viewer_load.is_some()
+        !self.calm()
+            || self.pending_conflict.is_some()
+            || self.pending_large.is_some()
+            || self.viewer_load.is_some()
     }
 
     /// Keep the folder watches in line with the panels and reload the
@@ -24261,8 +24264,58 @@ mod tests {
             change_and_wait(&mut app, &fake, &clock, &src);
             settle(&mut app);
             assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
-            assert_eq!(app.status, None);
             finish_held(&mut app);
+            // the job is over: nothing keeps the notice back any more
+            assert!(!app.busy());
+            settle(&mut app);
+            app.status = None;
+            *clock.0.lock().unwrap() += Duration::from_millis(3000);
+            change_and_wait(&mut app, &fake, &clock, &src);
+            settle(&mut app);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            assert_eq!(app.status, None);
+        }
+
+        /// The selection comes back while an auto reload is still reading:
+        /// the result that lands afterwards must not drop it.
+        #[test]
+        fn watch_app_a_selection_given_back_during_an_auto_reload_survives_it() {
+            let (_t, mut app, fake, clock, src) = held_job();
+            cursor_to(&mut app, "b.txt");
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.panels[0].selected.is_empty(), "the job has it now");
+            let gate = gate_loader(&mut app);
+            let held = gate.lock().unwrap();
+            fs::write(src.join("outside.txt"), "x").unwrap();
+            change_and_wait(&mut app, &fake, &clock, &src);
+            assert!(app.panels[0].loading.is_some(), "the reload is running");
+            press_mods(&mut app, KeyCode::Char('j'), KeyModifiers::ALT);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            drop(held);
+            settle(&mut app);
+            assert!(
+                app.panels[0]
+                    .entries
+                    .iter()
+                    .any(|x| x.name == "outside.txt")
+            );
+            assert!(app.panels[0].selected.contains(OsStr::new("b.txt")));
+            finish_held(&mut app);
+        }
+
+        /// The "this is a large job, go on?" question waits like the
+        /// overwrite question does.
+        #[test]
+        fn watch_app_waits_while_a_large_job_question_is_pending() {
+            defers(
+                |app| app.pending_large = Some(5 << 30),
+                |app| app.pending_large = None,
+            );
         }
 
         #[test]
