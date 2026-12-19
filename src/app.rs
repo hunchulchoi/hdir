@@ -4880,7 +4880,8 @@ impl App {
             && let Some(home) = self.home_dir.clone()
         {
             self.go_local_dir(self.active, home);
-        } else {
+        } else if self.home_dir.as_deref() != Some(cwd.as_path()) {
+            // (already there: the selection and the cursor stay)
             self.change_dir_to(&cwd, &CdTarget::Home);
         }
     }
@@ -20771,6 +20772,25 @@ mod tests {
         }
 
         #[test]
+        fn tilde_at_home_keeps_the_selection_and_the_cursor() {
+            let (_t, mut app, _f) = env();
+            let home = app.home_dir.clone().unwrap();
+            fs::write(home.join("a.txt"), "a").unwrap();
+            fs::write(home.join("b.txt"), "b").unwrap();
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char(' '));
+            let (cursor, selected) = (app.panels[0].cursor, app.panels[0].selected.clone());
+            assert_eq!(selected.len(), 1);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.panels[0].cwd, home);
+            assert_eq!(app.panels[0].cursor, cursor);
+            assert_eq!(app.panels[0].selected, selected);
+        }
+
+        #[test]
         fn tilde_without_a_known_home_says_so_and_stays() {
             let (_t, mut app, _f) = env();
             let root = app.panels[0].cwd.clone();
@@ -22696,7 +22716,7 @@ mod tests {
             let (_t, mut app, f) = env();
             script(&f, |a| {
                 crate::testutil::remote_cmd(a)
-                    .filter(|c| c.contains("&& cd -- "))
+                    .filter(|c| c.starts_with("cd -- \"$HOME\""))
                     .map(|_| out(0, "/srv/data/sub\0"))
             });
             connect_prod(&mut app);
@@ -22705,17 +22725,18 @@ mod tests {
             wait_remote(&mut app);
             assert!(app.panels[1].location.is_remote());
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
-            assert!(all_cmds(&f).contains(
-                &"cd -- '/srv/data' && cd -- \"$HOME\" && printf '%s\\0' \"$PWD\"".to_string()
-            ));
+            assert!(
+                all_cmds(&f).contains(&"cd -- \"$HOME\" && printf '%s\\0' \"$PWD\"".to_string())
+            );
         }
 
         #[test]
         fn remote_cd_variants_build_the_right_targets() {
             let (_t, mut app, f) = env();
-            script(&f, |a| {
+            let is_cd = |c: &str| c.contains("&& cd -- ") || c.starts_with("cd -- \"$HOME\"");
+            script(&f, move |a| {
                 crate::testutil::remote_cmd(a)
-                    .filter(|c| c.contains("&& cd -- "))
+                    .filter(|c| is_cd(c))
                     .map(|_| out(0, "/srv/data\0"))
             });
             connect_prod(&mut app);
@@ -22724,18 +22745,15 @@ mod tests {
                 wait_idle(&mut app);
                 wait_remote(&mut app);
             }
-            let cds: Vec<String> = all_cmds(&f)
-                .into_iter()
-                .filter(|c| c.contains("&& cd -- "))
-                .collect();
+            let cds: Vec<String> = all_cmds(&f).into_iter().filter(|c| is_cd(c)).collect();
             let tail = " && printf '%s\\0' \"$PWD\"";
             let pre = "cd -- '/srv/data' && cd -- ";
             assert_eq!(
                 cds,
                 vec![
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"{tail}"),
-                    format!("{pre}\"$HOME\"'/ab'{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"{tail}"),
+                    format!("cd -- \"$HOME\"'/ab'{tail}"),
                     format!("{pre}'/x y'{tail}"),
                     format!("{pre}'..'{tail}"),
                 ]
