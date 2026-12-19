@@ -6,7 +6,9 @@
 //! [`crate::remote`] and execution in [`crate::remote_ops`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 
 /// Operating system of the active panel's target filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
