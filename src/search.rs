@@ -1084,4 +1084,28 @@ mod tests {
             assert_eq!(s.skipped, 1, "as the folder that could not be read");
         }
     }
+
+    #[test]
+    fn ignore_files_never_hide_anything() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        fs::create_dir_all(r.join(".git")).unwrap(); // a repository: its rules would apply
+        fs::write(r.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+        fs::write(r.join(".ignore"), "*.tmp\n").unwrap();
+        fs::create_dir(r.join("ignored")).unwrap();
+        fs::write(r.join("ignored/in.txt"), "needle").unwrap();
+        for f in ["x.log", "y.tmp", "keep.txt"] {
+            fs::write(r.join(f), "needle").unwrap();
+        }
+        let (hits, _) = search(r, &q("*", Some("needle")));
+        assert_eq!(
+            rels(&hits),
+            ["ignored/in.txt", "keep.txt", "x.log", "y.tmp"]
+        );
+        let (hits, _) = search(r, &q("*", None));
+        assert_eq!(
+            rels(&hits),
+            ["ignored", "ignored/in.txt", "keep.txt", "x.log", "y.tmp"]
+        );
+    }
 }

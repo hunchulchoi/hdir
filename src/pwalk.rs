@@ -751,6 +751,24 @@ mod tests {
     }
 
     #[test]
+    fn ignore_files_hide_neither_folders_nor_files() {
+        let t = tree(&[".git", "gone/in", "kept"]);
+        let root = t.path();
+        std::fs::write(root.join(".gitignore"), "gone/\n*.log\n").unwrap();
+        std::fs::write(root.join(".ignore"), "kept/\n*.tmp\n").unwrap();
+        for f in ["a.log", "b.tmp", "c.txt"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        let rec = Arc::new(Rec::default());
+        let mut r = rules(root, one_device());
+        r.files = true;
+        assert!(go(root, &r, &rec));
+        assert_eq!(rec.of("folder:"), ["gone", "in", "kept"]);
+        assert!(rec.of("entered:").contains(&"gone".to_string()));
+        assert_eq!(files(&rec), ["a.log", "b.tmp", "c.txt"]);
+    }
+
+    #[test]
     fn leaves_are_not_looked_at_without_files() {
         let t = tree(&["d"]);
         std::fs::write(t.path().join("d/f"), "x").unwrap();

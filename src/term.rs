@@ -84,10 +84,25 @@ fn run_hook(restore: impl FnOnce(), previous: impl FnOnce()) {
     previous();
 }
 
-/// Install a panic hook that restores the terminal before the previous hook runs.
+/// Does a panic on thread `current` end the app's screen? Only the UI
+/// thread's does. A worker's panic (a walker thread of a search) is caught
+/// by whoever joins it and shown by the app: restoring the terminal for it
+/// would leave raw mode while the app keeps running, and the default hook
+/// would print over the UI.
+pub fn panic_ends_screen(ui: std::thread::ThreadId, current: std::thread::ThreadId) -> bool {
+    ui == current
+}
+
+/// Install a panic hook that restores the terminal before the previous hook
+/// runs, for a panic on the calling thread (the UI thread). A panic on any
+/// other thread touches neither the terminal nor the screen.
 pub fn install_panic_hook() {
+    let ui = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if !panic_ends_screen(ui, std::thread::current().id()) {
+            return;
+        }
         run_hook(
             || {
                 let _ = restore();
@@ -313,6 +328,16 @@ mod tests {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
         assert_eq!(*log.borrow(), ["disable_raw", "leave_screen"]);
+    }
+
+    #[test]
+    fn only_a_panic_on_the_ui_thread_ends_the_screen() {
+        let ui = std::thread::current().id();
+        assert!(panic_ends_screen(ui, ui));
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        assert!(!panic_ends_screen(ui, other));
     }
 
     #[test]

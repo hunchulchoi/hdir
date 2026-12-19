@@ -22,7 +22,7 @@ const QUEUE: usize = search::MAX_RESULTS + 2;
 /// Hits taken from the queue per UI tick.
 const APPLY_PER_TICK: usize = 1000;
 
-enum Msg {
+pub(crate) enum Msg {
     Hit(Hit),
     Done(Summary),
 }
@@ -95,8 +95,9 @@ pub struct SearchView {
     pub cursor: usize,
     pub scroll: usize,
     pub state: State,
-    /// The cursor has left the first row (by a key).
-    moved: bool,
+    /// Times a walker found the queue full and waited (tests look at it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    waited: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
     launch: Option<Launch>,
@@ -112,7 +113,7 @@ impl Drop for SearchView {
 
 /// Send, waiting for room only while the search is not cancelled (the queue
 /// holds all a search sends, so this does not wait in practice).
-fn deliver(tx: &SyncSender<Msg>, mut msg: Msg, cancel: &AtomicBool) -> bool {
+fn deliver(tx: &SyncSender<Msg>, mut msg: Msg, cancel: &AtomicBool, waited: &AtomicUsize) -> bool {
     loop {
         match tx.try_send(msg) {
             Ok(()) => return true,
@@ -122,6 +123,7 @@ fn deliver(tx: &SyncSender<Msg>, mut msg: Msg, cancel: &AtomicBool) -> bool {
                     return false;
                 }
                 msg = back;
+                waited.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
@@ -129,6 +131,26 @@ fn deliver(tx: &SyncSender<Msg>, mut msg: Msg, cancel: &AtomicBool) -> bool {
 }
 
 impl SearchView {
+    /// A view without a worker, and the end the worker would send to.
+    #[cfg(test)]
+    pub(crate) fn fed(root: PathBuf, state: State) -> (SearchView, SyncSender<Msg>) {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let view = SearchView {
+            root,
+            pattern: "*".into(),
+            text: None,
+            hits: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            state,
+            waited: Arc::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            launch: None,
+        };
+        (view, tx)
+    }
+
     /// Start the walk on a worker thread (at once, or when a slot is free).
     pub fn spawn(
         root: PathBuf,
@@ -172,7 +194,7 @@ impl SearchView {
             cursor: 0,
             scroll: 0,
             state: State::Waiting,
-            moved: false,
+            waited: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: Some(Launch {
@@ -198,16 +220,19 @@ impl SearchView {
         };
         let Launch { query, env, tx, .. } = launch;
         let (cancel, root) = (Arc::clone(&self.cancel), self.root.clone());
+        let waited = Arc::clone(&self.waited);
         let started = std::thread::Builder::new()
             .name("hdir-search".into())
             .spawn(move || {
                 let hit_tx = tx.clone();
                 let flag = Arc::clone(&cancel);
-                let sink: search::Sink = Arc::new(move |h| deliver(&hit_tx, Msg::Hit(h), &flag));
+                let seen = Arc::clone(&waited);
+                let sink: search::Sink =
+                    Arc::new(move |h| deliver(&hit_tx, Msg::Hit(h), &flag, &seen));
                 let sum = search::run_with(&root, &query, &cancel, sink, &env);
                 // the slot is free before the page hears of the end
                 drop(slot);
-                let _ = deliver(&tx, Msg::Done(sum), &cancel);
+                let _ = deliver(&tx, Msg::Done(sum), &cancel, &waited);
             });
         self.state = match started {
             Ok(_) => State::Running,
@@ -264,25 +289,17 @@ impl SearchView {
         changed
     }
 
-    /// Sort the hits by path once the search has ended, the cursor staying
-    /// on its hit (still on the first row if it never left it).
+    /// Sort the hits by path once the search has ended. The cursor stays
+    /// on the hit it was on (a key pressed meanwhile, F3, F4, Enter, acts on
+    /// what was shown); the scroll is left alone and `render` moves it only
+    /// as far as the cursor row needs.
     fn sort(&mut self) {
-        let kept = if self.moved {
-            self.hits.get(self.cursor).map(|h| h.rel.clone())
-        } else {
-            None
-        };
+        let kept = self.hits.get(self.cursor).map(|h| h.rel.clone());
         search::sort_hits(&mut self.hits);
-        match kept {
-            Some(rel) => {
-                if let Some(at) = self.hits.iter().position(|h| h.rel == rel) {
-                    self.cursor = at;
-                }
-            }
-            None => {
-                self.cursor = 0;
-                self.scroll = 0;
-            }
+        if let Some(rel) = kept
+            && let Some(at) = self.hits.iter().position(|h| h.rel == rel)
+        {
+            self.cursor = at;
         }
     }
 
@@ -291,6 +308,13 @@ impl SearchView {
         self.cancel.store(true, Ordering::Relaxed);
         self.launch = None;
         if self.running() {
+            // what was found and is still queued stays (workers send no
+            // more once the flag is up)
+            while let Ok(msg) = self.rx.try_recv() {
+                if let Msg::Hit(h) = msg {
+                    self.hits.push(h);
+                }
+            }
             self.state = State::Cancelled;
             self.sort();
         }
@@ -300,33 +324,26 @@ impl SearchView {
         self.hits.get(self.cursor)
     }
 
-    fn set_cursor(&mut self, to: usize) {
-        if to != self.cursor {
-            self.cursor = to;
-            self.moved = true;
-        }
-    }
-
     pub fn move_by(&mut self, delta: isize) {
         let last = self.hits.len().saturating_sub(1);
-        self.set_cursor(self.cursor.saturating_add_signed(delta).min(last));
+        self.cursor = self.cursor.saturating_add_signed(delta).min(last);
     }
 
     pub fn home(&mut self) {
-        self.set_cursor(0);
+        self.cursor = 0;
     }
 
     pub fn end(&mut self) {
-        self.set_cursor(self.hits.len().saturating_sub(1));
+        self.cursor = self.hits.len().saturating_sub(1);
     }
 
-    /// "Searching… 3 found" / "12 found (stopped at 5000)" ...
+    /// "Searching… 3 found" / "5000 found · only the first 5000 found, there are more" ...
     pub fn status(&self) -> String {
         let n = self.hits.len();
         match self.state {
             State::Waiting => crate::tr!(
-                "대기 중… 이전 탐색이 아직 끝나지 않음",
-                "Waiting… an earlier search is still running"
+                "대기 중… 이전 탐색이 응답하지 않는 폴더에서 멈춰 있을 수 있음",
+                "Waiting… an earlier search may be stuck on a folder that does not respond"
             ),
             State::Running => crate::tr!("검색 중… {n}개", "Searching… {n} found"),
             State::Cancelled => crate::tr!("{n}개 찾음 (중단됨)", "{n} found (stopped)"),
@@ -338,8 +355,8 @@ impl SearchView {
                 let mut out = crate::tr!("{n}개 찾음", "{n} found");
                 if s.capped {
                     out.push_str(&crate::tr!(
-                        " · {}개에서 멈춤",
-                        " · stopped at {}",
+                        " · 처음 {}개만 표시 (더 있음)",
+                        " · only the first {} found, there are more",
                         search::MAX_RESULTS
                     ));
                 }
@@ -471,7 +488,7 @@ mod tests {
             cursor: 0,
             scroll: 0,
             state,
-            moved: false,
+            waited: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: None,
@@ -563,7 +580,10 @@ mod tests {
             skipped: 2,
             cancelled: false,
         });
-        assert_eq!(v.status(), "1 found · stopped at 5000 · 2 not read");
+        assert_eq!(
+            v.status(),
+            "1 found · only the first 5000 found, there are more · 2 not read"
+        );
         v.state = State::Done(Summary::default());
         assert_eq!(v.status(), "1 found");
     }
@@ -673,15 +693,31 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_that_never_left_the_first_row_stays_at_the_top() {
+    fn a_cursor_on_the_first_row_stays_on_its_hit_too() {
+        // F3, F4 or Enter after the sort must act on the hit that was shown
         let (mut v, tx) = fed(vec![], State::Running);
         send_hits(&tx, &["c", "a", "b"]);
         v.poll();
-        v.home(); // pressed where it already is: not a move
+        assert_eq!(v.cursor, 0);
         tx.send(Msg::Done(Summary::default())).unwrap();
         v.poll();
-        assert_eq!((v.cursor, v.scroll), (0, 0));
-        assert_eq!(v.current().unwrap().rel, PathBuf::from("a"));
+        assert_eq!(rels(&v), ["a", "b", "c"]);
+        assert_eq!(v.current().unwrap().rel, PathBuf::from("c"));
+        assert_eq!(v.cursor, 2);
+    }
+
+    #[test]
+    fn cancel_keeps_the_hits_still_in_the_queue() {
+        let (mut v, tx) = fed(vec![], State::Running);
+        let total = APPLY_PER_TICK + 700;
+        for i in 0..total {
+            tx.send(Msg::Hit(hit(&format!("f{i:05}"), None))).unwrap();
+        }
+        v.poll();
+        assert_eq!(v.hits.len(), APPLY_PER_TICK);
+        v.cancel();
+        assert_eq!(v.hits.len(), total, "what was found stays");
+        assert_eq!(v.state, State::Cancelled);
     }
 
     #[test]
@@ -779,7 +815,12 @@ mod tests {
         assert_eq!(v.state, State::Waiting);
         assert!(v.running(), "it can be stopped, and counts as busy");
         assert!(v.status().contains("Waiting"), "{}", v.status());
-        let text = drawn(&mut v, 60, 6).join("\n");
+        assert!(
+            v.status().contains("not respond"),
+            "it says why: {}",
+            v.status()
+        );
+        let text = drawn(&mut v, 160, 6).join("\n");
         assert!(text.contains("Waiting"), "{text}");
         assert!(!v.poll());
         assert_eq!(v.state, State::Waiting);
@@ -823,6 +864,9 @@ mod tests {
         );
         until("the worker holds a slot", || {
             live.load(Ordering::SeqCst) == 1
+        });
+        until("the queue is full and a walker waits for room", || {
+            v.waited.load(Ordering::SeqCst) > 0
         });
         drop(v);
         until("the worker is gone", || live.load(Ordering::SeqCst) == 0);
@@ -889,6 +933,29 @@ mod tests {
         let mut v = view_with(vec![hit("a", None)], State::Failed);
         assert_eq!(v.status(), "1 found (stopped by an error)");
         v.state = State::Waiting;
-        assert_eq!(v.status(), "Waiting… an earlier search is still running");
+        assert!(v.status().starts_with("Waiting…"));
+    }
+
+    #[test]
+    fn a_capped_list_says_it_is_partial_within_80_columns() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ko] {
+            crate::i18n::set_lang(lang);
+            let mut v = view_with(
+                vec![hit("a", None)],
+                State::Done(Summary {
+                    found: search::MAX_RESULTS,
+                    capped: true,
+                    ..Summary::default()
+                }),
+            );
+            v.pattern = "*.h".into();
+            v.text = None;
+            let rows = drawn(&mut v, 80, 5);
+            let want = match lang {
+                crate::i18n::Lang::En => "only the first 5000 found, there are more",
+                crate::i18n::Lang::Ko => "처음 5000개만 표시 (더 있음)",
+            };
+            assert!(rows[0].contains(want), "{lang:?}: {rows:?}");
+        }
     }
 }

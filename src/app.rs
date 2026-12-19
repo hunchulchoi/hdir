@@ -11015,6 +11015,9 @@ mod tests {
         fn keys_move_the_cursor_through_the_hits() {
             let (_t, mut app) = find_app();
             find(&mut app, "*", "needle");
+            // the cursor keeps the hit it was on while the list is sorted at
+            // the end, so where that is depends on the arrival order
+            press(&mut app, KeyCode::Home);
             assert_eq!(app.search.as_ref().unwrap().cursor, 0);
             press(&mut app, KeyCode::Down);
             assert_eq!(app.search.as_ref().unwrap().cursor, 1);
@@ -11124,6 +11127,57 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        /// A search still running, with hits that arrive out of order.
+        fn running_search(app: &mut App) -> std::sync::mpsc::SyncSender<crate::search_view::Msg> {
+            use crate::search_view::{Msg, SearchView, State};
+            let root = app.panels[0].cwd.clone();
+            let (mut v, tx) = SearchView::fed(root, State::Running);
+            for rel in ["f.txt", "adir/inner.txt"] {
+                let hit = crate::search::Hit {
+                    rel: rel.into(),
+                    is_dir: false,
+                    line: None,
+                };
+                tx.send(Msg::Hit(hit)).unwrap();
+            }
+            v.poll();
+            app.search = Some(v);
+            tx
+        }
+
+        fn finish_search(app: &mut App, tx: &std::sync::mpsc::SyncSender<crate::search_view::Msg>) {
+            let sum = crate::search::Summary::default();
+            tx.send(crate::search_view::Msg::Done(sum)).unwrap();
+            app.tick();
+            assert!(!app.search.as_ref().unwrap().running());
+        }
+
+        #[test]
+        fn the_hit_viewed_while_the_search_ends_is_the_one_edited_after() {
+            let (_t, mut app) = find_app();
+            let root = app.panels[0].cwd.clone();
+            let tx = running_search(&mut app);
+            press(&mut app, KeyCode::F(3)); // the first row: f.txt
+            assert_eq!(app.viewer.as_ref().unwrap().path, root.join("f.txt"));
+            finish_search(&mut app, &tx); // sorted while the viewer is open
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_none() && app.search.is_some());
+            app.editor_vars = (None, Some("ed".into()));
+            press(&mut app, KeyCode::F(4));
+            let job = app.pending_edit.as_ref().expect("edit queued");
+            assert_eq!(job.argv.last(), Some(&root.join("f.txt").into_os_string()));
+        }
+
+        #[test]
+        fn enter_after_the_search_ended_goes_to_the_hit_that_was_shown() {
+            let (_t, mut app) = find_app();
+            let tx = running_search(&mut app);
+            finish_search(&mut app, &tx);
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert_eq!(name_at(&app, 0), "f.txt");
         }
 
         #[test]
