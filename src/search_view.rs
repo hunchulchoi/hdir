@@ -51,7 +51,7 @@ impl Slots {
         Slots { live, limit }
     }
 
-    fn take(&self) -> Option<Slot> {
+    pub(crate) fn take(&self) -> Option<Slot> {
         let mut n = self.live.load(Ordering::SeqCst);
         while n < self.limit {
             match self
@@ -374,7 +374,7 @@ impl SearchView {
 
     /// The hit's full path.
     pub fn path_of(&self, hit: &Hit) -> PathBuf {
-        self.root.join(&hit.rel)
+        crate::platform::exact(&self.root.join(&hit.rel))
     }
 }
 
@@ -985,5 +985,32 @@ mod tests {
         assert_eq!(rels(&v), ["a", "b"]);
         assert!(v.status().contains("more exist"), "{}", v.status());
         assert!(v.status().contains("3 not read"), "{}", v.status());
+    }
+
+    #[test]
+    fn alias202_a_result_is_opened_by_its_exact_path() {
+        let d = crate::testutil::AliasDir::new();
+        d.nested("sub");
+        let (slots, _live) = slots(4);
+        let mut v = SearchView::spawn(
+            d.root().join("sub"),
+            "*".into(),
+            Some("dot".into()),
+            false,
+            slots,
+        );
+        wait(&mut v);
+        for (rel, text) in [("a.txt.", "A-dot"), ("foo./x", "X-foo-dot!")] {
+            let hit = v
+                .hits
+                .iter()
+                .find(|h| h.rel == std::path::Path::new(rel))
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(v.path_of(hit)).unwrap(),
+                text,
+                "{rel}"
+            );
+        }
     }
 }

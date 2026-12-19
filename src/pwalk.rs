@@ -174,6 +174,18 @@ impl Walk {
 /// Walk the folders below `root`. False when it was cut short (cancel or a
 /// `Quit`).
 pub fn walk(root: &Path, rules: &Rules, visit: &Arc<dyn Visit>) -> bool {
+    walk_with(root, rules, visit, false)
+}
+
+/// [`walk`], and with `git_ignore` the walk leaves out what git leaves out:
+/// `.gitignore` files (the start folder's and its subfolders', and those of
+/// the folders above it up to the repository's top), `.git/info/exclude`. An
+/// ignored entry never reaches the visitor, and an ignored folder is not
+/// read. Like git it only counts inside a repository (a folder with `.git`,
+/// found from the start folder upwards), so a stray `.gitignore` or a
+/// `~/.gitignore` never hides anything outside one. The user's global
+/// ignore file and `.ignore` files are not read.
+pub fn walk_with(root: &Path, rules: &Rules, visit: &Arc<dyn Visit>, git_ignore: bool) -> bool {
     let shared = Arc::new(Walk {
         rules: rules.clone(),
         visit: Arc::clone(visit),
@@ -183,6 +195,11 @@ pub fn walk(root: &Path, rules: &Rules, visit: &Arc<dyn Visit>) -> bool {
     let filter = Arc::clone(&shared);
     builder
         .standard_filters(false)
+        // git's own rules only (see `walk_with`); with the flag off these
+        // are all off, as `standard_filters(false)` made them
+        .git_ignore(git_ignore)
+        .git_exclude(git_ignore)
+        .parents(git_ignore)
         .follow_links(false)
         .threads(rules.threads.clamp(1, MAX_THREADS))
         // Everything is decided here, before the entry is queued: the walker
@@ -939,6 +956,153 @@ mod tests {
         // all of it would be about 4900 events
         let calls = rec.events().len();
         assert!(calls < 2500, "the other threads went on: {calls} events");
+    }
+
+    fn go_git(root: &Path, rules: &Rules, rec: &Arc<Rec>, git_ignore: bool) -> bool {
+        let visit: Arc<dyn Visit> = Arc::clone(rec) as Arc<dyn Visit>;
+        walk_with(root, rules, &visit, git_ignore)
+    }
+
+    /// Folders (with a trailing `/`) and leaves the visitor was asked about.
+    fn seen(rec: &Rec) -> Vec<String> {
+        let mut v: Vec<String> = rec
+            .of("folder:")
+            .into_iter()
+            .map(|f| format!("{f}/"))
+            .chain(
+                leaves(rec)
+                    .into_iter()
+                    .map(|l| l.split(':').next().unwrap_or_default().to_string()),
+            )
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let t = tree(&[".git", "out/deep", "src/gen", "keep"]);
+        let r = t.path();
+        std::fs::write(r.join(".gitignore"), "out/\n*.log\n").unwrap();
+        std::fs::write(r.join("src/.gitignore"), "gen/\n").unwrap();
+        for f in [
+            "a.rs",
+            "a.log",
+            "out/x.txt",
+            "out/deep/y.txt",
+            "src/b.rs",
+            "src/b.log",
+            "src/gen/z.txt",
+            "keep/k.txt",
+        ] {
+            std::fs::write(r.join(f), "").unwrap();
+        }
+        t
+    }
+
+    fn files_rules(root: &Path) -> Rules {
+        Rules {
+            files: true,
+            hidden: true,
+            ..rules(root, one_device())
+        }
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn git_ignore_leaves_out_what_git_leaves_out_and_never_reads_it() {
+        let t = repo();
+        let root = t.path();
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(root, &files_rules(root), &rec, true));
+        assert_eq!(
+            seen(&rec),
+            names(&[
+                ".git/",
+                ".gitignore",
+                "a.rs",
+                "keep/",
+                "k.txt",
+                "src/",
+                ".gitignore",
+                "b.rs"
+            ])
+        );
+        // an ignored folder is not read either
+        assert_eq!(rec.of("entered:").len(), 4, "{:?}", rec.of("entered:"));
+    }
+
+    #[test]
+    fn without_git_ignore_everything_is_seen_as_before() {
+        let t = repo();
+        let root = t.path();
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(root, &files_rules(root), &rec, false));
+        let all = seen(&rec);
+        for n in [
+            "out/", "deep/", "gen/", "x.txt", "y.txt", "z.txt", "a.log", "b.log",
+        ] {
+            assert!(all.contains(&n.to_string()), "{n} in {all:?}");
+        }
+        let plain = Arc::new(Rec::default());
+        assert!(go(root, &files_rules(root), &plain));
+        assert_eq!(seen(&plain), all, "walk is walk_with(.., false)");
+    }
+
+    #[test]
+    fn git_ignore_works_from_a_folder_inside_the_repository() {
+        let t = repo();
+        let start = t.path().join("src");
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(&start, &files_rules(&start), &rec, true));
+        // src/.gitignore (gen/) and the repository's (*.log) both count
+        assert_eq!(seen(&rec), names(&[".gitignore", "b.rs"]));
+    }
+
+    #[test]
+    fn a_gitignore_outside_a_repository_hides_nothing() {
+        let t = tree(&["out", "keep"]);
+        let r = t.path();
+        // A home folder kept in git puts the temp folder inside a repository
+        // (seen on the Windows test machine): nothing to check there.
+        if let Some(repo) = r.ancestors().find(|d| d.join(".git").exists()) {
+            eprintln!("skipped: {} is a repository", repo.display());
+            return;
+        }
+        std::fs::write(r.join(".gitignore"), "out/\n*.log\n").unwrap();
+        std::fs::write(r.join("a.log"), "").unwrap();
+        std::fs::write(r.join("out/x.txt"), "").unwrap();
+        let rec = Arc::new(Rec::default());
+        assert!(go_git(r, &files_rules(r), &rec, true));
+        let all = seen(&rec);
+        for n in ["out/", "x.txt", "a.log"] {
+            assert!(all.contains(&n.to_string()), "{n} in {all:?}");
+        }
+    }
+
+    #[test]
+    fn git_ignore_still_follows_the_hidden_rule_and_cancel() {
+        let t = repo();
+        let root = t.path();
+        let rec = Arc::new(Rec::default());
+        let rules = Rules {
+            hidden: false,
+            ..files_rules(root)
+        };
+        assert!(go_git(root, &rules, &rec, true));
+        assert_eq!(
+            seen(&rec),
+            names(&["a.rs", "keep/", "k.txt", "src/", "b.rs"])
+        );
+        let rules = files_rules(root);
+        rules.cancel.store(true, Ordering::Relaxed);
+        let rec = Arc::new(Rec::default());
+        assert!(!go_git(root, &rules, &rec, true), "cancelled");
+        assert!(seen(&rec).is_empty());
     }
 
     #[test]
