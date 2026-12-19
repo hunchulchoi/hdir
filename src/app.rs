@@ -6112,6 +6112,16 @@ impl App {
                 {
                     self.status = Some(disconnected_msg().into());
                 }
+                if let Some(gone) = self.panels[idx].focus_missed.take()
+                    && idx == self.active
+                {
+                    // asked to land on an entry that is no longer there
+                    self.status = Some(crate::tr!(
+                        "찾던 항목이 없어졌음: {}",
+                        "Gone since it was found: {}",
+                        crate::search_view::clean(&gone.to_string_lossy())
+                    ));
+                }
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
@@ -11498,6 +11508,21 @@ mod tests {
         }
 
         #[test]
+        fn enter_on_a_hit_that_has_vanished_says_so_too() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = find_app();
+                find(&mut app, "inner*", "");
+                fs::remove_file(app.panels[0].cwd.join("adir/inner.txt")).unwrap();
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(
+                    app.status.as_deref(),
+                    Some("Gone since it was found: inner.txt")
+                );
+            });
+        }
+
+        #[test]
         fn find_files_is_in_the_help() {
             let (_t, mut app) = find_app();
             app.open_help();
@@ -11700,6 +11725,46 @@ mod tests {
             app.status = None;
             a(&mut app, "archive");
             assert_eq!(app.status, Some(archive_unsupported()));
+        }
+
+        #[test]
+        fn enter_on_a_file_that_has_vanished_says_so_instead_of_landing_on_row_one() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = jump_app();
+                ctrl_p(&mut app);
+                type_text(&mut app, "inner");
+                settle_jump(&mut app);
+                let dir = app.panels[0].cwd.join("adir");
+                fs::write(dir.join("other.txt"), "x").unwrap();
+                fs::remove_file(dir.join("inner.txt")).unwrap();
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, dir, "it still goes to the folder");
+                assert_eq!(
+                    app.status.as_deref(),
+                    Some("Gone since it was found: inner.txt")
+                );
+                // a file that is there says nothing
+                app.status = None;
+                ctrl_p(&mut app);
+                type_text(&mut app, "other");
+                settle_jump(&mut app);
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                assert_eq!(name_at(&app, 0), "other.txt");
+                assert_eq!(app.status, None);
+            });
+        }
+
+        #[test]
+        fn an_engine_that_dies_between_ticks_redraws_the_popup() {
+            let (_t, mut app) = jump_app();
+            ctrl_p(&mut app);
+            settle_jump(&mut app);
+            app.tick();
+            app.jump.as_ref().unwrap().kill_engine();
+            assert!(app.tick(), "the failure has to reach the screen");
+            assert!(!app.tick());
         }
 
         #[test]

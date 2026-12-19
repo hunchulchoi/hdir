@@ -10,6 +10,7 @@
 //! last keystroke are still being worked out they do nothing.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -67,7 +68,22 @@ pub struct JumpView {
     /// The walk has not started: no slot was free.
     waiting: bool,
     broken: bool,
+    /// Rows asked to move while the results were not those of the query: they
+    /// are made on the new results.
+    pending: isize,
+    /// What `poll` last reported of the state (see [`JumpView::poll`]).
+    shown: (State, bool),
+    /// When the wait for a slot began.
+    waiting_from: Instant,
+    clock: Clock,
 }
+
+/// Where "now" comes from (tests set their own).
+pub type Clock = std::sync::Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// How long a wait for a slot is plain "waiting" before it says a search
+/// may be stuck.
+const WAIT_NOTE: Duration = Duration::from_secs(1);
 
 impl JumpView {
     /// Open the popup on `root`: start the engine and (when a slot is free)
@@ -94,9 +110,33 @@ impl JumpView {
             cfg,
             waiting: true,
             broken: false,
+            pending: 0,
+            shown: (State::Waiting, false),
+            waiting_from: Instant::now(),
+            clock: std::sync::Arc::new(Instant::now),
         };
         view.begin();
+        view.shown = (view.state(), view.stuck());
         view
+    }
+
+    /// Use `clock` for the wait for a slot (tests).
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, clock: Clock) {
+        self.waiting_from = clock();
+        self.clock = clock;
+        self.shown = (self.state(), self.stuck());
+    }
+
+    /// Make the popup believe its engine died (tests).
+    #[cfg(test)]
+    pub(crate) fn kill_engine(&self) {
+        self.handle.as_ref().expect("a handle").kill_engine();
+    }
+
+    /// Waiting for a slot for so long that something is likely stuck.
+    fn stuck(&self) -> bool {
+        self.waiting && (self.clock)().saturating_duration_since(self.waiting_from) >= WAIT_NOTE
     }
 
     /// A view with no engine behind it: snapshots are put in by hand.
@@ -123,6 +163,10 @@ impl JumpView {
 
     /// Start (or restart) the engine and the walk for the current settings.
     fn begin(&mut self) {
+        // a new engine counts its revisions from 0
+        self.rev = 0;
+        self.pending = 0;
+        self.waiting_from = (self.clock)();
         self.handle = Handle::start(self.cfg.clone()).ok();
         self.broken = self.handle.is_none();
         self.waiting = true;
@@ -184,15 +228,19 @@ impl JumpView {
         self.root.join(&hit.rel)
     }
 
-    /// Take what the engine published; true when something changed.
+    /// Take what the engine published; true when the screen has to change:
+    /// new results, or a different state (also one that happened between two
+    /// polls, like an engine that died, or a wait that began to look stuck).
     pub fn poll(&mut self) -> bool {
-        let before = self.state();
         self.try_start();
-        let mut changed = self.state() != before;
+        let mut changed = false;
         if let Some(snap) = self.handle.as_ref().and_then(Handle::take) {
             changed |= self.apply(snap);
         }
-        changed || self.state() != before
+        let now = (self.state(), self.stuck());
+        changed |= now != self.shown;
+        self.shown = now;
+        changed
     }
 
     fn apply(&mut self, snap: Snapshot) -> bool {
@@ -210,6 +258,12 @@ impl JumpView {
         self.walk = snap.walk;
         self.fresh = true;
         self.cursor = 0;
+        if self.pending != 0 {
+            let last = self.hits.len().saturating_sub(1);
+            self.cursor = self.cursor.saturating_add_signed(self.pending).min(last);
+            self.moved = !self.hits.is_empty();
+            self.pending = 0;
+        }
         if let Some(hit) = kept {
             match self.hits.iter().position(|h| h.rel == hit.rel) {
                 Some(at) => self.cursor = at,
@@ -223,6 +277,11 @@ impl JumpView {
     }
 
     pub fn move_by(&mut self, delta: isize) {
+        if !self.fresh {
+            // the rows on screen are the old query's: move on the new ones
+            self.pending = self.pending.saturating_add(delta);
+            return;
+        }
         let last = self.hits.len().saturating_sub(1);
         let to = self.cursor.saturating_add_signed(delta).min(last);
         if !self.hits.is_empty() {
@@ -245,6 +304,7 @@ impl JumpView {
         }
         self.blank = crate::fuzzy::Query::parse(&self.query).is_empty();
         self.moved = false;
+        self.pending = 0;
         self.cursor = 0;
         if let Some(h) = &self.handle {
             self.rev = h.query(&self.query);
@@ -292,16 +352,17 @@ impl JumpView {
     pub fn status(&self) -> String {
         let (m, t) = (self.matched, self.total);
         let mut out = match self.state() {
+            // a wait of a moment is the old walk still winding down
+            State::Waiting if !self.stuck() => {
+                return crate::tr!("대기 중…", "Waiting…");
+            }
             State::Waiting => {
                 return crate::tr!(
                     "대기 중… 응답 없는 폴더에서 이전 탐색이 멈춘 듯",
                     "Waiting… earlier search stuck? (folder not answering)"
                 );
             }
-            State::Failed => crate::tr!(
-                "{m}/{t} · 오류로 중단됨 (결과가 빠질 수 있음)",
-                "{m}/{t} · stopped by an error (results may be missing)"
-            ),
+            State::Failed => crate::tr!("{m}/{t} · 오류로 중단됨", "{m}/{t} · stopped by an error"),
             State::Reading if self.blank => crate::tr!("{t}개 · 읽는 중…", "{t} paths · reading…"),
             State::Reading => crate::tr!("{m}/{t} · 읽는 중…", "{m}/{t} · reading…"),
             State::Done { .. } if self.blank => crate::tr!("{t}개", "{t} paths"),
@@ -309,11 +370,8 @@ impl JumpView {
         };
         if let State::Done { capped, skipped } = self.state() {
             if capped {
-                out.push_str(&crate::tr!(
-                    " · 처음 {}개만 읽음 (한도)",
-                    " · first {} paths only (limit)",
-                    self.cfg.cap
-                ));
+                // the paths kept, whichever limit (count or text) stopped it
+                out.push_str(&crate::tr!(" · 처음 {}개만", " · first {} only", t));
             }
             if skipped > 0 {
                 out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", skipped));
@@ -397,12 +455,34 @@ pub fn render(
     let prompt = "> ";
     let shown = clean(&view.query);
     frame.render_widget(
-        Paragraph::new(crate::ui::fit_width(&format!("{prompt}{shown}"), w)).style(base),
-        query_row,
+        Paragraph::new(prompt).style(base),
+        Rect {
+            width: (prompt.width() as u16).min(inner.width),
+            ..query_row
+        },
     );
-    let before: String = shown.chars().take(view.caret).collect();
-    let x = (prompt.width() + before.width()).min(w.saturating_sub(1)) as u16;
-    frame.set_cursor_position((inner.x + x, inner.y));
+    // the text scrolls to keep the caret in view
+    let room = w.saturating_sub(prompt.width());
+    if room > 0 {
+        let line = crate::dialog::input_line(&shown, view.caret, room, base);
+        frame.render_widget(
+            Paragraph::new(line).style(base),
+            Rect {
+                x: inner.x + prompt.width() as u16,
+                width: room as u16,
+                ..query_row
+            },
+        );
+        let start = crate::dialog::input_window_start(&shown, view.caret, room);
+        let before: usize = shown
+            .chars()
+            .skip(start)
+            .take(view.caret.saturating_sub(start))
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum();
+        let x = (prompt.width() + before).min(w.saturating_sub(1)) as u16;
+        frame.set_cursor_position((inner.x + x, inner.y));
+    }
     if inner.height < 2 {
         return;
     }
@@ -787,6 +867,199 @@ mod tests {
         }
     }
 
+    // ---- what the review found ----
+
+    #[test]
+    fn a_blank_query_then_tab_still_reads_everything_even_twice() {
+        let t = tree();
+        let mut v = JumpView::open(t.path().to_path_buf(), false, true, slots(2).0, cfg());
+        type_text(&mut v, "a");
+        settle(&mut v);
+        v.key(key(KeyCode::Backspace), 10);
+        assert!(v.query.is_empty());
+        for _ in 0..2 {
+            v.key(key(KeyCode::Tab), 10);
+            settle(&mut v); // `Done`, not "0 paths, reading" for ever
+            assert_eq!(v.total, 7);
+        }
+        // and a search still works after it
+        type_text(&mut v, "notes");
+        settle(&mut v);
+        assert_eq!(v.hits[0].text, "docs/notes.md");
+    }
+
+    #[test]
+    fn an_arrow_before_the_new_results_waits_for_them_and_moves_there() {
+        let mut v = answered("a", &["old1", "old2", "old3"]);
+        type_text(&mut v, "b");
+        assert!(!v.is_fresh());
+        v.key(key(KeyCode::Down), 10);
+        v.key(key(KeyCode::Down), 10);
+        assert_eq!(
+            v.hits.len(),
+            3,
+            "nothing is pinned or moved among the old ones"
+        );
+        v.offer(snap(v.rev(), &["new1", "new2", "new3", "new4"]));
+        v.poll();
+        assert_eq!(
+            names(&v),
+            ["new1", "new2", "new3", "new4"],
+            "no old entry kept"
+        );
+        assert_eq!(
+            v.current().unwrap().text,
+            "new3",
+            "two rows down in the new results"
+        );
+        // fewer rows than moves: the last one
+        type_text(&mut v, "c");
+        for _ in 0..5 {
+            v.key(key(KeyCode::Down), 10);
+        }
+        v.offer(snap(v.rev(), &["x", "y"]));
+        v.poll();
+        assert_eq!(v.current().unwrap().text, "y");
+        // a new query forgets moves made for the old one
+        v.key(key(KeyCode::Up), 10);
+        type_text(&mut v, "d");
+        v.offer(snap(v.rev(), &["p", "q"]));
+        v.poll();
+        assert_eq!(v.cursor, 0);
+    }
+
+    #[test]
+    fn the_status_fits_80_columns_at_the_real_maximum_in_both_languages() {
+        use unicode_width::UnicodeWidthStr;
+        let inner = 78;
+        for lang in [Lang::En, Lang::Ko] {
+            with_lang(lang, || {
+                let mut v = JumpView::fed(
+                    PathBuf::from("/r"),
+                    Config {
+                        cap: crate::jump::MAX_CANDIDATES,
+                        ..Config::system()
+                    },
+                );
+                v.blank = false;
+                v.matched = 500_000;
+                v.total = 500_000;
+                for git in [true, false] {
+                    v.git_ignore = git;
+                    for walk in [
+                        Walk::Done {
+                            capped: true,
+                            skipped: 9_999_999,
+                        },
+                        Walk::Reading,
+                        Walk::Failed,
+                    ] {
+                        v.walk = walk;
+                        let s = v.status();
+                        assert!(
+                            s.width() <= inner,
+                            "{lang:?} {git} {walk:?}: {} {s}",
+                            s.width()
+                        );
+                        if git {
+                            assert!(s.contains(".gitignore") && s.contains("Tab"), "{s}");
+                        }
+                    }
+                }
+                // and on the screen nothing is cut off
+                v.walk = Walk::Done {
+                    capped: true,
+                    skipped: 9_999_999,
+                };
+                let rows = drawn(&mut v, 80, 6, None);
+                assert!(!rows[2].contains('…'), "{}", rows[2]);
+                assert!(rows[2].contains("Tab"), "{}", rows[2]);
+            });
+        }
+    }
+
+    #[test]
+    fn a_stopped_walk_names_the_paths_it_kept_not_the_cap() {
+        with_lang(Lang::En, || {
+            let t = tree();
+            let tiny = Config {
+                max_bytes: 30, // the text limit stops it long before the count
+                cap: 500_000,
+                ..Config::system()
+            };
+            let mut v = JumpView::open(t.path().to_path_buf(), false, true, slots(2).0, tiny);
+            type_text(&mut v, "a");
+            settle(&mut v);
+            assert!(matches!(v.state(), State::Done { capped: true, .. }));
+            let kept = v.total;
+            assert!(kept > 0 && kept < 7, "{kept}");
+            let s = v.status();
+            assert!(s.contains(&format!("first {kept} only")), "{s}");
+            assert!(!s.contains("500000"), "{s}");
+        });
+    }
+
+    #[test]
+    fn a_long_query_scrolls_and_keeps_the_caret_in_view() {
+        with_lang(Lang::En, || {
+            let mut v = fed();
+            let long = format!("{}ZEND", "a".repeat(100));
+            type_text(&mut v, &long);
+            let rows = drawn(&mut v, 40, 6, None);
+            assert!(rows[1].contains("ZEND"), "the end is in view: {}", rows[1]);
+            assert!(
+                !rows[1].starts_with("│> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa│"),
+                "{}",
+                rows[1]
+            );
+            // Home brings the start back
+            v.key(key(KeyCode::Home), 10);
+            let rows = drawn(&mut v, 40, 6, None);
+            assert!(rows[1].starts_with("│> aaaa"), "{}", rows[1]);
+            assert!(!rows[1].contains("ZEND"), "{}", rows[1]);
+        });
+    }
+
+    #[test]
+    fn an_engine_that_dies_between_ticks_is_a_change_once() {
+        let mut v = fed();
+        assert!(!v.poll());
+        v.kill_engine();
+        assert!(v.poll(), "the screen has to say it failed");
+        assert_eq!(v.state(), State::Failed);
+        assert!(!v.poll(), "once");
+    }
+
+    #[test]
+    fn a_quick_wait_for_a_slot_is_plain_waiting_and_the_stuck_note_comes_later() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        with_lang(Lang::En, || {
+            let t = tree();
+            let (slots, live) = slots(1);
+            live.store(1, Ordering::SeqCst);
+            let mut v = JumpView::open(t.path().to_path_buf(), false, true, slots, cfg());
+            let (base, ms) = (Instant::now(), std::sync::Arc::new(AtomicU64::new(0)));
+            let m = std::sync::Arc::clone(&ms);
+            v.set_clock(std::sync::Arc::new(move || {
+                base + Duration::from_millis(m.load(Ordering::SeqCst))
+            }));
+            assert_eq!(v.status(), "Waiting…");
+            ms.store(500, Ordering::SeqCst);
+            assert!(!v.poll());
+            assert_eq!(v.status(), "Waiting…");
+            ms.store(1500, Ordering::SeqCst);
+            assert!(v.poll(), "the note appears on its own");
+            assert!(v.status().contains("stuck"), "{}", v.status());
+        });
+        with_lang(Lang::Ko, || {
+            let t = tree();
+            let (slots, live) = slots(1);
+            live.store(1, std::sync::atomic::Ordering::SeqCst);
+            let v = JumpView::open(t.path().to_path_buf(), false, true, slots, cfg());
+            assert_eq!(v.status(), "대기 중…");
+        });
+    }
+
     // ---- the words ----
 
     #[test]
@@ -804,7 +1077,7 @@ mod tests {
             v.git_ignore = false;
             assert_eq!(
                 v.status(),
-                "12/3456 · first 500 paths only (limit) · 2 not read · .gitignore off (Tab)"
+                "12/3456 · first 3456 only · 2 not read · .gitignore off (Tab)"
             );
             v.walk = Walk::Failed;
             assert!(v.status().contains("stopped by an error"), "{}", v.status());
@@ -820,11 +1093,7 @@ mod tests {
                 capped: true,
                 skipped: 0,
             };
-            assert!(
-                v.status().contains("처음 500개만 읽음 (한도)"),
-                "{}",
-                v.status()
-            );
+            assert!(v.status().contains("처음 3456개만"), "{}", v.status());
         });
     }
 

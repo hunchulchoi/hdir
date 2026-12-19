@@ -292,6 +292,12 @@ impl Handle {
         self.shared.ended.load(Ordering::Relaxed) && !self.shared.closed.load(Ordering::Relaxed)
     }
 
+    /// Make the handle believe the engine died (tests).
+    #[cfg(test)]
+    pub(crate) fn kill_engine(&self) {
+        self.shared.ended.store(true, Ordering::Relaxed);
+    }
+
     /// Whether the engine thread has ended (tests watch it from outside).
     #[cfg(test)]
     pub(crate) fn engine_ended(&self) -> impl Fn() -> bool + use<> {
@@ -1339,6 +1345,122 @@ mod tests {
         assert_eq!(one.matched, four.matched);
         assert_eq!(texts(&one), texts(&four));
         assert!(one.matched > 0);
+    }
+
+    // ---- what the review found had no test that could fail ----
+
+    /// A device look-up that holds the walker at the folders named `held`
+    /// until the test lets go; says each time it is held.
+    fn gate(
+        held: &'static str,
+    ) -> (
+        crate::pwalk::DeviceFn,
+        std::sync::mpsc::Sender<()>,
+        Receiver<()>,
+    ) {
+        use std::sync::mpsc::channel;
+        let (release, hold) = channel::<()>();
+        let (stuck_tx, stuck) = channel::<()>();
+        let (hold, stuck_tx) = (Mutex::new(hold), Mutex::new(stuck_tx));
+        let device: crate::pwalk::DeviceFn = Arc::new(move |p: &Path| {
+            if p.ends_with(held) {
+                let _ = stuck_tx.lock().unwrap().send(());
+                let _ = hold.lock().unwrap().recv();
+            }
+            Some(1)
+        });
+        (device, release, stuck)
+    }
+
+    #[test]
+    fn dropping_the_popup_cancels_a_walk_that_would_otherwise_go_on() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            touch(t.path(), &format!("hold/d{i}/f"));
+        }
+        let (device, release, stuck) = gate("hold");
+        // folders the walk looks at after the hold: counted as it goes
+        let looked = Arc::new(AtomicUsize::new(0));
+        let mut c = cfg();
+        c.env.device = device;
+        c.env.threads = 1;
+        let seen = Arc::clone(&looked);
+        c.env.alias = Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        let h = Handle::start(c).unwrap();
+        let (slots, live) = slots();
+        h.walk(t.path().to_path_buf(), false, false, slots.take().unwrap())
+            .unwrap();
+        stuck
+            .recv_timeout(Duration::from_secs(5))
+            .expect("held at `hold`");
+        let before = looked.load(Ordering::SeqCst);
+        drop(h);
+        drop(release); // the mount answers
+        let start = Instant::now();
+        while live.load(Ordering::SeqCst) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the walk went on");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            looked.load(Ordering::SeqCst),
+            before,
+            "no folder looked at after the drop"
+        );
+    }
+
+    #[test]
+    fn a_pass_for_an_old_query_is_dropped_when_a_newer_one_exists() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::default());
+        let mailbox = Arc::new(Mutex::new(None));
+        let mut e = Engine::new(rx, Arc::clone(&shared), Arc::clone(&mailbox), &cfg());
+        let _ = tx; // nothing arrives on its own: the test drives the engine
+        assert!(e.handle(Msg::Entries(batch(&["a.rs", "b.rs", "c.txt"]))));
+        // query 1 is asked, then query 2 before the engine got to work
+        shared.rev.store(1, Ordering::SeqCst);
+        assert!(e.handle(Msg::Query(1, Query::parse("rs"))));
+        shared.rev.store(2, Ordering::SeqCst);
+        e.advance();
+        assert!(
+            locked(&mailbox).is_none(),
+            "nothing is said for the old query"
+        );
+        assert!(e.reset, "and the next pass starts over");
+        assert!(e.handle(Msg::Query(2, Query::parse("txt"))));
+        e.advance();
+        let snap = locked(&mailbox).take().expect("the newest is answered");
+        assert_eq!((snap.rev, snap.matched), (2, 1));
+        assert_eq!(texts(&snap), ["c.txt"]);
+    }
+
+    #[test]
+    fn what_was_found_before_a_blocking_read_is_shown_while_the_read_hangs() {
+        let t = tempfile::tempdir().unwrap();
+        touch(t.path(), "first/x.txt");
+        touch(t.path(), "first/y.txt");
+        // one thread: `first` is read through before `sub` is looked at
+        touch(t.path(), "first/sub/deep/z.txt");
+        let (device, release, stuck) = gate("deep");
+        let mut c = cfg();
+        c.env.device = device;
+        c.env.threads = 1;
+        let h = Handle::start(c).unwrap();
+        let (slots, _) = slots();
+        h.walk(t.path().to_path_buf(), false, false, slots.take().unwrap())
+            .unwrap();
+        stuck
+            .recv_timeout(Duration::from_secs(5))
+            .expect("held at `deep`");
+        let rev = h.query("txt");
+        let snap = wait_for(&h, None, |s| s.rev == rev && s.matched >= 2);
+        assert_eq!(snap.walk, Walk::Reading, "still stuck");
+        let mut got = texts(&snap);
+        got.sort();
+        assert_eq!(got, ["first/x.txt", "first/y.txt"]);
+        drop(release);
     }
 
     // ---- ending ----

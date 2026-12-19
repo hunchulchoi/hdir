@@ -1704,6 +1704,7 @@ mod tests {
             error: None,
             loading: None,
             reload_after_load: false,
+            focus_missed: None,
             space: None,
             shown_load: None,
             col_set: 0,

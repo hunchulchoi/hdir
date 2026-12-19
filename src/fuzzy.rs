@@ -101,8 +101,8 @@ impl Scorer {
     }
 
     /// The score of a whole relative path (`/` separated) with the file
-    /// name counted twice: a query that matches the last part scores what
-    /// it scores on the path plus what it scores on the name alone, so `app`
+    /// name counted twice: a query scores what it scores on the path plus
+    /// what each of its words scores on the last part alone, so `app`
     /// puts `src/app.rs` before `application/x/y.txt` (nucleo's own path
     /// bonus prefers a match at the very start of the text). A path that
     /// matches only through its folders is still a match, with its path
@@ -116,7 +116,14 @@ impl Scorer {
         let score = q.pattern.score(hay, &mut self.matcher)?;
         let name = whole.rsplit_once('/').map_or(&*whole, |(_, n)| n);
         let name_hay = Utf32Str::new(name, &mut self.tail_chars);
-        let in_name = q.pattern.score(name_hay, &mut self.matcher).unwrap_or(0);
+        // each word on its own: `src app` still credits `app` in `src/app.rs`
+        let in_name = q
+            .pattern
+            .atoms
+            .iter()
+            .filter(|a| !a.negative)
+            .filter_map(|a| a.score(name_hay, &mut self.matcher))
+            .fold(0u32, |sum, s| sum.saturating_add(u32::from(s)));
         Some(score.saturating_add(in_name))
     }
 
@@ -427,6 +434,27 @@ mod tests {
         let exact = sc.score_path(&q, "x/app").unwrap();
         let loose = sc.score_path(&q, "x/a-p-p").unwrap();
         assert!(exact > loose);
+    }
+
+    #[test]
+    fn path_score_counts_every_word_that_the_file_name_holds() {
+        let mut sc = Scorer::new();
+        let q = Query::parse("src app");
+        // `src` is in the folder, `app` in the name: the name still counts
+        let plain = sc.score(&q, "src/app.rs").unwrap();
+        let ranked = sc.score_path(&q, "src/app.rs").unwrap();
+        assert!(ranked > plain, "{ranked} vs {plain}");
+        // the bonus is the sum of what each word scores in the name
+        let app = sc.score_path(&Query::parse("app"), "app.rs").unwrap()
+            - sc.score(&Query::parse("app"), "app.rs").unwrap();
+        assert_eq!(ranked - plain, app);
+        // a word the name lacks adds nothing, one it has adds its own
+        let both =
+            sc.score_path(&q, "x/src_app.rs").unwrap() - sc.score(&q, "x/src_app.rs").unwrap();
+        assert!(both > ranked - plain, "{both}");
+        // negated words give no bonus
+        let q = Query::parse("app !zzz");
+        assert!(sc.score_path(&q, "a/app.rs").unwrap() > sc.score(&q, "a/app.rs").unwrap());
     }
 
     #[test]

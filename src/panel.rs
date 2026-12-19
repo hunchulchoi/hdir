@@ -247,6 +247,9 @@ pub struct Panel {
     pub loading: Option<LoadRequest>,
     /// A task finished while a navigation load was in flight; reload once it lands.
     pub reload_after_load: bool,
+    /// The entry the last `Enter` load was to put the cursor on, when the
+    /// folder no longer has it (the app says so, once).
+    pub focus_missed: Option<OsString>,
     /// `(available, total)` bytes where a local listing came from.
     pub space: Option<(u64, u64)>,
     /// How the list is ordered; kept across folders.
@@ -282,6 +285,7 @@ impl Panel {
             error: None,
             loading: None,
             reload_after_load: false,
+            focus_missed: None,
             space: None,
             shown_load: None,
             col_set: 0,
@@ -823,11 +827,13 @@ impl Panel {
                 self.selected.clear();
                 self.drop_filter();
                 self.apply_listing_sorted(listing, sorted);
-                if let Some(i) = req
-                    .focus
-                    .and_then(|n| self.entries.iter().position(|e| e.os_name == n))
-                {
-                    self.cursor = i;
+                self.focus_missed = None;
+                if let Some(n) = req.focus {
+                    match self.entries.iter().position(|e| e.os_name == n) {
+                        Some(i) => self.cursor = i,
+                        None if req.kind == LoadKind::Enter => self.focus_missed = Some(n),
+                        None => {}
+                    }
                 }
             }
             LoadKind::Reload => {
