@@ -267,6 +267,9 @@ pub struct SelectionBack {
     pub panel: usize,
     pub server: Option<usize>,
     pub cwd: PathBuf,
+    /// The list of found files the names were selected in (its identity),
+    /// if it was one: the names are paths below `cwd` then.
+    pub list: Option<usize>,
     pub names: Vec<std::ffi::OsString>,
 }
 
@@ -742,12 +745,12 @@ pub fn changed_since(expect: &[(PathBuf, SrcKind)]) -> Vec<(PathBuf, String)> {
                 None => crate::tr!(
                     "없어져서 건너뜀: {}",
                     "Skipped, it is gone: {}",
-                    path.display()
+                    crate::platform::shown(path)
                 ),
                 Some(now) => crate::tr!(
                     "바뀌어서 건너뜀: {} ({} → {})",
                     "Skipped, it changed: {} ({} → {})",
-                    path.display(),
+                    crate::platform::shown(path),
                     was.label(),
                     now.label()
                 ),
@@ -810,12 +813,12 @@ pub fn stamps_changed_since(expect: &[(PathBuf, Stamp)]) -> Vec<(PathBuf, String
                 None => crate::tr!(
                     "없어져서 건너뜀: {}",
                     "Skipped, it is gone: {}",
-                    path.display()
+                    crate::platform::shown(path)
                 ),
                 Some(_) => crate::tr!(
                     "확인한 뒤 바뀌어서 지우지 않음: {}",
                     "Not deleted, it changed since it was confirmed: {}",
-                    path.display()
+                    crate::platform::shown(path)
                 ),
             };
             Some((path.clone(), why))
@@ -888,7 +891,7 @@ pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<
             let why = crate::tr!(
                 "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",
                 "Not deleted, job #{id} did not finish cleanly: {}",
-                p.display()
+                crate::platform::shown(p)
             );
             Some((p.clone(), why))
         })

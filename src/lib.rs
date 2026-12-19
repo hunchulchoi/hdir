@@ -19,6 +19,7 @@ pub mod dircmp_view;
 pub mod dirjump;
 pub mod dirjump_view;
 pub mod editor;
+pub mod feed;
 pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;

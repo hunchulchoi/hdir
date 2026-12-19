@@ -32,7 +32,7 @@ pub enum Offer {
 /// - `CommandPalette`: it is already open;
 /// - `Confirm`, `Cancel`: dialog and menu internals;
 /// - every action of the viewer, tree, search results, file compare, folder
-///   compare and the favorites list (`Expand`.. `AddPairLabeled`,
+///   compare and the favorites list (`Expand`.. `AddPairLabeled`, `FeedPanel`,
 ///   `ScrollLeft`.., `Search`, `NextHunk`.., `Dir*`): they only mean
 ///   something inside that screen, and `panel_action` ignores them.
 pub fn offer(action: Action) -> Offer {
@@ -45,14 +45,14 @@ pub fn offer(action: Action) -> Offer {
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
         | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
         | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | Properties | JobList | GoHome => Offer::Yes,
+        | Hotlist9 | Properties | JobList | ShowFolder | GoHome => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
         | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
         | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse
         | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
-        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled => Offer::No,
+        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel => Offer::No,
     }
 }
 
@@ -87,6 +87,7 @@ pub const ORDER: &[Action] = &{
         FileJump,
         DirJump,
         FindFiles,
+        ShowFolder,
         Tree,
         Favorites,
         History,
@@ -478,6 +479,8 @@ mod tests {
             FileJump,
             CommandPalette,
             DirJump,
+            FeedPanel,
+            ShowFolder,
             Sort,
             Filter,
             SelectPattern,

@@ -128,6 +128,8 @@ fn write_cwd_file_with(
     let (tmp, mut f) = create_temp(next_temp)?;
     let result = (|| {
         if let Some(dir) = cwd {
+            // a shell reads a plain path: no `\\?\` it does not know
+            let dir = platform::exact(dir);
             f.write_all(&platform::os_bytes(dir.as_os_str()))?;
         }
         drop(f);
@@ -162,10 +164,17 @@ const TEMP_ATTEMPTS: usize = 100;
 /// Directory hdir starts in: `arg` resolved to its final physical path first
 /// (symlinks before any `..`), then that exact path is validated.
 pub fn start_dir(arg: Option<&Path>) -> Result<PathBuf, String> {
+    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    start_dir_in(arg, &base)
+}
+
+/// [`start_dir`] with the folder hdir was started in given (a relative
+/// `foo.` is read from there, as it is).
+pub fn start_dir_in(arg: Option<&Path>, base: &Path) -> Result<PathBuf, String> {
     let Some(arg) = arg else {
-        return Ok(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        return Ok(base.to_path_buf());
     };
-    crate::cmdline::canonical_dir(arg).map_err(|e| format!("{}: {e}", arg.display()))
+    crate::cmdline::canonical_dir_in(arg, base).map_err(|e| format!("{}: {e}", arg.display()))
 }
 
 #[cfg(test)]
@@ -353,5 +362,32 @@ mod tests {
             let e = super::parse_args(["a".into(), "b".into()]).unwrap_err();
             assert_eq!(e, "Only one start directory allowed");
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_the_cwd_file_holds_a_plain_path() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("cwd");
+        write_cwd_file(&file, Some(std::path::Path::new(r"\\?\C:\Users\a b\한글"))).unwrap();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            r"C:\Users\a b\한글".as_bytes()
+        );
+    }
+
+    #[test]
+    fn alias202_a_relative_start_folder_is_read_as_it_is_written() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        for (arg, inner) in [("foo.", "in_dot"), ("foo ", "in_space"), ("foo", "in_foo")] {
+            let got = start_dir_in(Some(Path::new(arg)), d.root()).unwrap();
+            assert_eq!(
+                fs::read_to_string(got.join(inner)).unwrap(),
+                inner,
+                "{arg:?} -> {got:?}"
+            );
+        }
+        assert_eq!(start_dir_in(None, d.root()), Ok(d.root().to_path_buf()));
+        assert!(start_dir_in(Some(Path::new("missing.")), d.root()).is_err());
     }
 }

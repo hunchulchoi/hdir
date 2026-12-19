@@ -437,9 +437,9 @@ impl Viewer {
     pub fn header(&self) -> String {
         let c = self.counter();
         if c.is_empty() {
-            format!(" {}", self.path.display())
+            format!(" {}", crate::platform::shown(&self.path))
         } else {
-            format!(" {} · {c}", self.path.display())
+            format!(" {} · {c}", crate::platform::shown(&self.path))
         }
     }
 }
@@ -580,12 +580,12 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
 
     let counter = v.counter();
     let header = if counter.is_empty() {
-        format!(" {}", v.path.display())
+        format!(" {}", crate::platform::shown(&v.path))
     } else {
         let room = w.saturating_sub(counter.width() + 4);
         format!(
             " {} · {counter}",
-            crate::ui::tail_width(&v.path.display().to_string(), room)
+            crate::ui::tail_width(&crate::platform::shown(&v.path), room)
         )
     };
     let mut lines: Vec<Line> = vec![Line::styled(fit_width(&header, w), bar)];

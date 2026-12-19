@@ -168,9 +168,15 @@ fn folder_index(rows: &[Row], path: &Path) -> Option<usize> {
         })
 }
 
+/// `path` and its ancestors, each as the tree keys its folders (the spelling
+/// of [`crate::platform::exact`]: `\\?\` only where a name needs it).
+fn ancestors_exact(path: &Path) -> Vec<PathBuf> {
+    path.ancestors().map(crate::platform::exact).collect()
+}
+
 /// `path` and its ancestors, root first.
 fn chain(path: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = path.ancestors().map(Path::to_path_buf).collect();
+    let mut v = ancestors_exact(path);
     v.reverse();
     v
 }
@@ -292,10 +298,9 @@ impl TreeView {
         let c = match result {
             Ok(mut subs) => {
                 // a hidden folder on the way to the start is always shown
-                if let Some(next) = self
-                    .start
-                    .ancestors()
-                    .find(|a| a.parent() == Some(dir))
+                if let Some(next) = ancestors_exact(&self.start)
+                    .into_iter()
+                    .find(|a| crate::platform::parent_exact(a).is_some_and(|p| p == dir))
                     .filter(|n| !subs.iter().any(|s| s.path == *n))
                 {
                     let s = Sub {
@@ -303,7 +308,7 @@ impl TreeView {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default(),
-                        path: next.to_path_buf(),
+                        path: next.clone(),
                         link: false,
                     };
                     let at = subs.partition_point(|x| sort_key(x) < sort_key(&s));
@@ -322,7 +327,7 @@ impl TreeView {
             return std::sync::Arc::clone(r);
         }
         let mut out = self.places.clone();
-        let name = self.root.to_string_lossy().into_owned();
+        let name = crate::platform::shown(&self.root);
         self.push(&mut out, &self.root, name, false, 0, Vec::new());
         self.builds.set(self.builds.get() + 1);
         let out = std::sync::Arc::new(out);
@@ -342,7 +347,7 @@ impl TreeView {
         // a link never opens, except on the way to the folder the tree
         // started on (finite: that path is a chain, not a loop)
         // That one is a folder like any other: open or closed, no link mark.
-        let link = link && !self.start.starts_with(path);
+        let link = link && !crate::platform::within(&self.start, path);
         let expanded = !link && self.expanded.contains(path);
         let empty =
             expanded && matches!(self.children.get(path), Some(Children::Ready(s)) if s.is_empty());
@@ -493,8 +498,9 @@ impl TreeView {
     /// stays on it. The folder, or None when there is nothing to act on.
     pub fn collapse_all(&mut self) -> Option<PathBuf> {
         let dir = self.all_target()?;
-        self.expanded.retain(|p| !p.starts_with(&dir));
-        self.children.retain(|p, _| !p.starts_with(&dir));
+        self.expanded.retain(|p| !crate::platform::within(p, &dir));
+        self.children
+            .retain(|p, _| !crate::platform::within(p, &dir));
         if let Some(skip) = self.walk_skip.as_mut() {
             skip.insert(dir.clone());
         }
@@ -1118,7 +1124,7 @@ impl TreeView {
     fn land(&mut self, path: PathBuf) {
         let mut rows_changed = false;
         let mut opened = Vec::new();
-        for dir in path.ancestors().skip(1) {
+        for dir in ancestors_exact(&path).iter().skip(1) {
             if self.expanded.insert(dir.to_path_buf()) {
                 opened.push(dir.to_path_buf());
                 rows_changed = true;
@@ -1130,17 +1136,16 @@ impl TreeView {
             }
         }
         // a listing read before the match existed: read it again, once
-        if let Some(parent) = path.parent()
-            && let Some(Children::Ready(subs)) = self.children.get(parent)
+        if let Some(parent) = crate::platform::parent_exact(&path)
+            && let Some(Children::Ready(subs)) = self.children.get(&parent)
             && !subs.iter().any(|s| s.path == path)
             && self
                 .search
                 .as_mut()
-                .is_some_and(|s| s.reread.insert(parent.to_path_buf()))
+                .is_some_and(|s| s.reread.insert(parent.clone()))
         {
-            self.children
-                .insert(parent.to_path_buf(), Children::Loading);
-            self.reads.push(parent.to_path_buf());
+            self.children.insert(parent.clone(), Children::Loading);
+            self.reads.push(parent);
             rows_changed = true;
         }
         if let Some(s) = self.search.as_mut() {
@@ -1186,8 +1191,8 @@ impl TreeView {
                 self.changed();
             }
             _ => {
-                if let Some(parent) = p.parent().filter(|_| p != self.root) {
-                    self.cursor = parent.to_path_buf();
+                if let Some(parent) = crate::platform::parent_exact(&p).filter(|_| p != self.root) {
+                    self.cursor = parent;
                 }
             }
         }
@@ -1220,7 +1225,7 @@ pub fn read_subdirs(dir: &Path, hidden: bool) -> Result<Vec<Sub>, String> {
     let mut out = Vec::new();
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
-        let path = e.path();
+        let path = crate::platform::join_exact(dir, &e.file_name());
         let link = ft.is_symlink();
         let is_dir = if link {
             std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
@@ -1352,7 +1357,7 @@ pub fn walk(root: &Path, env: &WalkEnv, send: &mut dyn FnMut(Vec<Listing>) -> bo
                     listed += subs.len();
                     subs.iter()
                         .filter(|s| !s.link)
-                        .filter(|s| !(env.alias)(&s.path) || root.starts_with(&s.path))
+                        .filter(|s| !(env.alias)(&s.path) || crate::platform::within(root, &s.path))
                         .map(|s| s.path.clone())
                         .collect()
                 }
@@ -1574,7 +1579,8 @@ impl FindShared {
         if self.found.load(Relaxed) >= self.cap {
             return Flow::Quit;
         }
-        hits.push(path.to_path_buf());
+        // as the tree and the panels spell it: plain unless the name needs more
+        hits.push(crate::platform::exact(path));
         self.pending.store(hits.len(), Relaxed);
         let found = self.found.fetch_add(1, Relaxed) + 1;
         if found >= self.cap {
@@ -1878,7 +1884,8 @@ impl crate::pwalk::Visit for FuzzyPhase {
         if self.prev.as_deref() == Some(f.path) {
             return Flow::Skip;
         }
-        self.shared.offer(f.path)
+        // the walk runs on the exact spelling; the search keys by the usual one
+        self.shared.offer(&crate::platform::exact(f.path))
     }
 
     fn link_named(&self, _name: &str) -> bool {
@@ -1888,7 +1895,7 @@ impl crate::pwalk::Visit for FuzzyPhase {
     fn link_path(&self, path: &Path, _name: &str) -> bool {
         // a link is looked at (that may block: a dead mount) only when its
         // path matches, as a folder's would
-        let Some((head, tail)) = rel_parts(&self.shared.root, path) else {
+        let Some((head, tail)) = rel_parts(&self.shared.root, &crate::platform::exact(path)) else {
             return false;
         };
         crate::fuzzy::with_thread_scorer(|s| s.score_tail(&self.shared.query, &head, &tail))
@@ -1994,9 +2001,16 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
     let rules = crate::pwalk::Rules {
         hidden: env.hidden,
         allowed,
-        device: Arc::clone(&env.device),
-        alias: Arc::clone(&env.alias),
-        keep: env.home.clone(),
+        // asked about a folder in the spelling the rest of the program uses
+        device: {
+            let device = Arc::clone(&env.device);
+            Arc::new(move |p: &Path| device(&crate::platform::exact(p)))
+        },
+        alias: {
+            let alias = Arc::clone(&env.alias);
+            Arc::new(move |p: &Path| alias(&crate::platform::exact(p)))
+        },
+        keep: crate::platform::walk_root(&env.home),
         cancel: Arc::clone(&env.cancel),
         threads: env.threads,
         files: false,
@@ -2004,9 +2018,10 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
     let mut prev: Option<PathBuf> = None;
     for root in env.home.ancestors() {
         // each folder on the way up is a candidate by its own name
-        let own = root
-            .file_name()
-            .map_or_else(|| root.to_string_lossy(), |n| n.to_string_lossy());
+        let own = root.file_name().map_or_else(
+            || crate::platform::shown(root).into(),
+            |n| n.to_string_lossy(),
+        );
         let quit = match &fz {
             Some(f) => matches!(f.offer(root), Flow::Quit),
             None => name_matches(&own, &env.folded) && matches!(shared.hit(root), Flow::Quit),
@@ -2028,10 +2043,11 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
                 prev: prev.clone(),
             }),
         };
-        if !crate::pwalk::walk(root, &rules, &phase) {
+        let root = crate::platform::walk_root(root);
+        if !crate::pwalk::walk(&root, &rules, &phase) {
             break;
         }
-        prev = Some(root.to_path_buf());
+        prev = Some(root);
     }
     // a fuzzy search ends by handing over what is left (waiting for room),
     // once its gatherer is done with what it took
@@ -5969,5 +5985,102 @@ mod tests {
             let n = crate::i18n::with_lang(lang, || fuzzy_cap_note(1000, 99_999_999));
             assert!(UnicodeWidthStr::width(n.as_str()) <= 78, "{n}");
         }
+    }
+
+    #[test]
+    fn alias202_subfolders_are_read_each_from_its_own_folder() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let subs = read_subdirs(d.root(), true).unwrap();
+        for (name, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+            let s = subs.iter().find(|s| s.name == name).unwrap();
+            let kids: Vec<String> = std::fs::read_dir(&s.path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(kids, [inner], "{name:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_left_on_a_closed_dot_folder_goes_to_the_folder_it_is_in() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let dot = d.at("foo.");
+        let mut t = TreeView::new(&dot);
+        // every folder on the way is read as the panels would
+        for dir in t.wanted() {
+            let r = read_subdirs(&dir, true);
+            t.loaded(&dir, r);
+        }
+        let home = crate::platform::exact(&d.at(""));
+        let subs: Vec<String> = t
+            .rows()
+            .iter()
+            .filter(|r| crate::platform::parent_exact(&r.path).as_deref() == Some(home.as_path()))
+            .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(subs.contains(&"foo.".to_string()), "{subs:?}");
+        assert_eq!(t.cursor(), dot.as_path());
+        t.collapse(); // the start folder is open: closes
+        assert_eq!(t.cursor(), dot.as_path());
+        t.collapse(); // closed folder: to its parent
+        assert_eq!(t.cursor(), home.as_path());
+    }
+
+    /// The tree of `start`, every folder on the way read as the panels do.
+    fn read_all(start: &Path, hidden: bool) -> TreeView {
+        let mut t = TreeView::new(start);
+        for dir in t.wanted() {
+            let r = read_subdirs(&dir, hidden);
+            t.loaded(&dir, r);
+        }
+        t
+    }
+
+    #[test]
+    fn alias202_a_hidden_start_folder_with_a_dot_name_is_still_added() {
+        let d = crate::testutil::AliasDir::new();
+        d.dir(".foo.");
+        d.dir("shown");
+        let start = d.at(".foo.");
+        let t = read_all(&start, false);
+        let names: Vec<String> = t
+            .rows()
+            .iter()
+            .filter_map(|r| r.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&".foo.".to_string()), "{names:?}");
+        assert_eq!(t.cursor(), crate::platform::exact(&start).as_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias202_a_closed_dot_folder_stays_closed_after_collapse_all_and_reload() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        let home = d.root().to_path_buf();
+        let dot = d.at("foo.");
+        let mut t = read_all(&home, true);
+        // open `foo.` (the cursor goes to its row first)
+        while t.cursor() != dot.as_path() {
+            let before = t.cursor().to_path_buf();
+            t.move_by(1);
+            assert_ne!(t.cursor(), before, "foo. is a row");
+        }
+        for dir in t.expand() {
+            let r = read_subdirs(&dir, true);
+            t.loaded(&dir, r);
+        }
+        assert!(t.is_expanded(&dot));
+        // collapse everything below the folder it is in
+        while t.cursor() != home.as_path() {
+            t.move_by(-1);
+        }
+        assert_eq!(t.collapse_all().as_deref(), Some(home.as_path()));
+        assert!(!t.is_expanded(&dot), "closed with the rest");
+        assert!(!t.children.contains_key(&dot), "and forgotten");
+        // read again: the dot folder is a closed row, not opened by itself
+        let r = read_subdirs(&home, true);
+        t.loaded(&home, r);
+        assert!(!t.is_expanded(&dot));
     }
 }
