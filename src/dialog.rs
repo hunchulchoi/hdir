@@ -51,6 +51,8 @@ pub enum Dialog {
         message: Vec<String>,
         /// Red style, used for permanent delete.
         danger: bool,
+        /// Long lines wrap to the box (see [`Dialog::wrapped`]).
+        wrap: bool,
     },
     Choice {
         title: String,
@@ -97,6 +99,7 @@ impl Dialog {
             title: title.to_string(),
             message,
             danger: false,
+            wrap: false,
         }
     }
 
@@ -105,7 +108,18 @@ impl Dialog {
             title: title.to_string(),
             message,
             danger: true,
+            wrap: false,
         }
+    }
+
+    /// A Confirm whose long lines wrap to the box instead of being cut off.
+    /// Only for texts of our own (the quit question): a list of file names
+    /// must not lose its tail on a short screen.
+    pub fn wrapped(mut self) -> Self {
+        if let Dialog::Confirm { wrap, .. } = &mut self {
+            *wrap = true;
+        }
+        self
     }
 
     pub fn choice(title: &str, message: Vec<String>, options: Vec<String>) -> Self {
@@ -261,6 +275,41 @@ fn cw(c: char) -> usize {
     c.width().unwrap_or(0)
 }
 
+/// `s` cut into lines of at most `width` columns (display width): at the last
+/// space that fits, else anywhere (Korean runs, long names).
+fn wrap_line(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if s.width() <= width {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let c = cw(ch);
+        while w + c > width && !cur.is_empty() {
+            match cur.rfind(' ').filter(|&i| i > 0 && ch != ' ') {
+                Some(i) => {
+                    let rest = cur[i + 1..].to_string();
+                    cur.truncate(i);
+                    out.push(std::mem::replace(&mut cur, rest));
+                }
+                None => out.push(std::mem::take(&mut cur)),
+            }
+            w = cur.width();
+        }
+        if ch == ' ' && cur.is_empty() && !out.is_empty() {
+            continue; // the break swallows the space
+        }
+        cur.push(ch);
+        w += c;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// First char index to display so that the cursor cell fits in `width` columns.
 /// Stays at 0 while the cursor fits; otherwise the cursor sits at the right edge.
 pub(crate) fn input_window_start(value: &str, cursor: usize, width: usize) -> usize {
@@ -404,14 +453,29 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
             Line::styled(prompt.clone(), base),
             input_line(value, *cursor, inner_w, base),
         ],
-        Dialog::Confirm { message, .. } => message
-            .iter()
-            .map(|m| Line::styled(m.clone(), base))
-            .chain([
-                Line::styled("", base),
-                Line::styled("Enter: Yes   N/Esc: No", base),
-            ])
-            .collect(),
+        Dialog::Confirm { message, wrap, .. } => {
+            let mut text: Vec<String> = if *wrap {
+                message.iter().flat_map(|m| wrap_line(m, inner_w)).collect()
+            } else {
+                message.clone()
+            };
+            // a wrapped text gives way on a short screen, never the hint
+            let room = (area.height as usize).saturating_sub(4);
+            if *wrap && text.len() > room {
+                text.truncate(room);
+                if let Some(last) = text.last_mut() {
+                    while last.width() + 1 > inner_w && last.pop().is_some() {}
+                    last.push('…');
+                }
+            }
+            text.into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain([
+                    Line::styled("", base),
+                    Line::styled("Enter: Yes   N/Esc: No", base),
+                ])
+                .collect()
+        }
         Dialog::Choice {
             message,
             options,
@@ -977,5 +1041,143 @@ mod en_tests {
         assert!(rows[top + 1].contains("│ Move 3 items to the trash?"));
         assert!(rows[top + 3].contains("Enter: Yes   N/Esc: No"));
         assert!(rows[top + 4].contains("└"));
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    const LONG_KO: &str = "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 잠시 기다립니다. 이미 처리한 파일은 되돌아가지 않습니다.";
+    const LONG_EN: &str = "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.";
+
+    #[test]
+    fn wrap_line_breaks_at_spaces_and_anywhere_when_it_must() {
+        assert_eq!(wrap_line("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(wrap_line("short", 40), ["short"]);
+        assert_eq!(wrap_line("", 10), [""]);
+        assert_eq!(wrap_line("  indented", 40), ["  indented"]);
+        // no space: cut anywhere, a wide glyph never straddles the edge
+        assert_eq!(wrap_line("가나다라마바", 6), ["가나다", "라마바"]);
+        assert_eq!(wrap_line("가나다", 5), ["가나", "다"]);
+        assert_eq!(wrap_line("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        // a word longer than the line is cut, the text before it stays whole
+        assert_eq!(wrap_line("ab cdefghij", 4), ["ab", "cdef", "ghij"]);
+        // nothing is lost and nothing is wider than the line
+        for w in [1, 2, 3, 7, 13, 22] {
+            for s in [LONG_KO, LONG_EN, "a 가 b나  c"] {
+                let lines = wrap_line(s, w);
+                assert!(lines.iter().all(|l| l.width() <= w.max(2)), "{w} {lines:?}");
+                let squash = |t: &str| t.chars().filter(|c| *c != ' ').collect::<String>();
+                assert_eq!(squash(&lines.join(" ")), squash(s), "{w}");
+            }
+        }
+    }
+
+    fn rows(d: &Dialog, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, f.area(), d)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// The text between the box's side borders, spaces removed.
+    fn boxed(rows: &[String]) -> String {
+        rows.iter()
+            .filter(|r| r.contains('│'))
+            .flat_map(|r| r.chars().filter(|c| !matches!(c, '│' | ' ')))
+            .collect()
+    }
+
+    #[test]
+    fn a_long_confirm_line_wraps_in_the_box_and_the_hint_stays() {
+        for (w, h) in [(80u16, 24u16), (60, 24), (40, 24), (30, 24), (40, 12)] {
+            for text in [LONG_KO, LONG_EN] {
+                let d = Dialog::danger("T", vec!["Quit?".into(), text.into()]).wrapped();
+                let r = rows(&d, w, h);
+                let squash = |t: &str| t.chars().filter(|c| *c != ' ').collect::<String>();
+                let body = boxed(&r);
+                assert!(
+                    body.contains(&squash(text)),
+                    "{w}x{h}: cut off\n{}",
+                    r.join("\n")
+                );
+                let top = r.iter().position(|l| l.contains('┌')).unwrap();
+                let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+                assert!(
+                    r[bottom - 1].contains("Enter: Yes"),
+                    "{w}x{h}\n{}",
+                    r.join("\n")
+                );
+                assert!(top < bottom);
+                // the right border is on screen on every row of the box
+                for l in &r[top + 1..bottom] {
+                    assert!(l.trim_end().ends_with('│'), "{w}x{h}\n{}", r.join("\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_hint_survives_a_screen_too_short_for_the_text() {
+        let d =
+            Dialog::confirm("T", vec![LONG_EN.into(), LONG_EN.into(), LONG_EN.into()]).wrapped();
+        let r = rows(&d, 40, 8);
+        let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+        assert!(r[bottom - 1].contains("Enter: Yes"), "{}", r.join("\n"));
+        assert!(r.iter().any(|l| l.contains('┌')), "{}", r.join("\n"));
+    }
+
+    #[test]
+    fn confirm_lines_that_fit_look_as_before() {
+        let d = Dialog::confirm(
+            "Delete",
+            vec!["Move 3 items to the trash?".into(), "a b".into()],
+        );
+        let r = rows(&d, 50, 12);
+        let top = r.iter().position(|l| l.contains('┌')).unwrap();
+        assert!(r[top + 1].contains("│ Move 3 items to the trash?"), "{r:?}");
+        assert!(r[top + 2].contains("│ a b"));
+        assert!(r[top + 3].trim_matches(|c| c == ' ' || c == '│').is_empty());
+        assert!(r[top + 4].contains("Enter: Yes   N/Esc: No"));
+        assert!(r[top + 5].contains('└'));
+    }
+
+    #[test]
+    fn other_confirms_keep_their_long_lines_and_every_line() {
+        // a delete dialog: one long name, and a tail that must stay visible
+        let d = Dialog::danger(
+            "Delete",
+            vec![
+                "Delete 100 items permanently?".into(),
+                LONG_EN.into(),
+                "and 95 more".into(),
+            ],
+        );
+        let r = rows(&d, 80, 24);
+        let top = r.iter().position(|l| l.contains('┌')).unwrap();
+        // as without wrapping: one row per message line, then blank and hint
+        assert!(r[top + 1].contains("Delete 100 items"), "{r:?}");
+        assert!(r[top + 2].contains("Edited remote files"), "{r:?}");
+        assert!(!r[top + 3].contains("arrive"), "cut, not wrapped\n{r:?}");
+        assert!(r[top + 3].contains("and 95 more"), "{r:?}");
+        assert!(r[top + 5].contains("Enter: Yes"), "{r:?}");
+    }
+
+    #[test]
+    fn a_wrapped_question_cut_for_a_tiny_screen_ends_with_an_ellipsis() {
+        let d =
+            Dialog::confirm("T", vec![LONG_EN.into(), LONG_EN.into(), LONG_EN.into()]).wrapped();
+        let r = rows(&d, 40, 8);
+        let bottom = r.iter().position(|l| l.contains('└')).unwrap();
+        assert!(r[bottom - 1].contains("Enter: Yes"), "{}", r.join("\n"));
+        assert!(r[bottom - 3].contains('…'), "{}", r.join("\n"));
+        // when it all fits there is no ellipsis
+        let r = rows(&d, 40, 40);
+        assert!(!r.iter().any(|l| l.contains('…')));
     }
 }
