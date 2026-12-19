@@ -15735,14 +15735,26 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_still_choose_a_button_in_a_dialog() {
-        let (_t, mut app, _f) = fixture_trash();
-        cursor_to(&mut app, "f.txt");
-        press(&mut app, KeyCode::F(8));
-        assert!(app.dialog.is_some());
+    fn left_and_right_choose_a_button_in_a_dialog_and_leave_the_panel() {
+        let (tmp, mut app) = fixture_job();
+        fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+        app.panels[1].reload();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::F(5));
+        press(&mut app, KeyCode::Enter);
+        wait_dialog(&mut app);
+        let chosen = |app: &App| match &app.dialog {
+            Some((Dialog::Choice { selected, .. }, _)) => *selected,
+            _ => panic!("not the conflict question"),
+        };
+        let first = chosen(&app);
         press(&mut app, KeyCode::Right);
-        assert_eq!(app.active, 0, "the dialog has the keys");
-        assert!(app.dialog.is_some());
+        assert_ne!(chosen(&app), first);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(chosen(&app), first);
+        assert_eq!(app.active, 0);
+        press(&mut app, KeyCode::Esc);
+        wait_job(&mut app);
     }
 
     #[test]
