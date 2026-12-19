@@ -295,6 +295,111 @@ pub fn full_path(cwd: &Path, name: &OsStr, remote: bool) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// How a path is formatted when copied to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathFormat {
+    /// Full path (`cwd/name`).
+    Absolute,
+    /// Relative to a base folder (project root if found, else file name).
+    Relative,
+    /// File name only.
+    Name,
+    /// Remote `host:/path` (falls back to full path when no host is given).
+    Remote,
+}
+
+/// Separator used when joining multiple copied paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSep {
+    Newline,
+    Space,
+}
+
+impl JoinSep {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JoinSep::Newline => "\n",
+            JoinSep::Space => " ",
+        }
+    }
+}
+
+/// Walk up from `dir` looking for a `.git` directory or file (worktree).
+pub fn project_root(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn check_text(s: &str) -> Result<String, BadPath> {
+    if s.chars().any(|c| c.is_control()) {
+        return Err(BadPath::Control);
+    }
+    Ok(s.to_owned())
+}
+
+fn check_os(s: &OsStr) -> Result<String, BadPath> {
+    let utf8 = s.to_str().ok_or(BadPath::NotUtf8)?;
+    check_text(utf8)
+}
+
+/// Format a single entry path according to `format`.
+pub fn format_path(
+    cwd: &Path,
+    name: &OsStr,
+    format: PathFormat,
+    base: Option<&Path>,
+    remote_host: Option<&str>,
+) -> Result<String, BadPath> {
+    let is_remote = remote_host.is_some();
+    match format {
+        PathFormat::Absolute => {
+            let p = full_path(cwd, name, is_remote);
+            check_os(p.as_os_str())
+        }
+        PathFormat::Name => check_os(name),
+        PathFormat::Relative => {
+            let p = full_path(cwd, name, is_remote);
+            let rel = base.and_then(|b| p.strip_prefix(b).ok());
+            match rel {
+                Some(r) if !r.as_os_str().is_empty() => check_os(r.as_os_str()),
+                _ => check_os(name),
+            }
+        }
+        PathFormat::Remote => match remote_host {
+            Some(host) => {
+                let p = full_path(cwd, name, true);
+                let path_str = check_os(p.as_os_str())?;
+                check_text(&format!("{host}:{path_str}"))
+            }
+            None => {
+                let p = full_path(cwd, name, false);
+                check_os(p.as_os_str())
+            }
+        },
+    }
+}
+
+/// Join already-formatted path strings with `sep`. One bad item rejects all.
+pub fn format_many(items: &[String], sep: JoinSep) -> Result<String, BadPath> {
+    let mut out = String::new();
+    for (i, s) in items.iter().enumerate() {
+        if s.chars().any(|c| c.is_control()) {
+            return Err(BadPath::Control);
+        }
+        if i > 0 {
+            out.push_str(sep.as_str());
+        }
+        out.push_str(s);
+    }
+    Ok(out)
+}
+
 /// The paths joined by newlines. One bad path rejects them all.
 pub fn join_paths(paths: &[PathBuf]) -> Result<String, BadPath> {
     let mut out = String::new();
@@ -689,5 +794,173 @@ mod tests {
             full_path(Path::new("/x"), OsStr::new("a.txt."), false),
             PathBuf::from("/x/a.txt.")
         );
+    }
+
+    #[test]
+    fn format_path_variants_local_and_remote() {
+        // Absolute (local)
+        assert_eq!(
+            format_path(
+                Path::new("/repo/src"),
+                OsStr::new("main.rs"),
+                PathFormat::Absolute,
+                None,
+                None,
+            ),
+            Ok(Path::new("/repo/src")
+                .join("main.rs")
+                .to_string_lossy()
+                .into_owned())
+        );
+
+        // Relative to project root
+        let rel = format_path(
+            Path::new("/repo/src/sub"),
+            OsStr::new("lib.rs"),
+            PathFormat::Relative,
+            Some(Path::new("/repo")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            rel,
+            Path::new("src")
+                .join("sub")
+                .join("lib.rs")
+                .to_string_lossy()
+        );
+
+        // Relative when base is not a prefix falls back to the file name
+        assert_eq!(
+            format_path(
+                Path::new("/other/dir"),
+                OsStr::new("file.txt"),
+                PathFormat::Relative,
+                Some(Path::new("/repo")),
+                None,
+            ),
+            Ok("file.txt".to_string())
+        );
+
+        // Relative with no base falls back to the file name
+        assert_eq!(
+            format_path(
+                Path::new("/other/dir"),
+                OsStr::new("한글 파일.txt"),
+                PathFormat::Relative,
+                None,
+                None,
+            ),
+            Ok("한글 파일.txt".to_string())
+        );
+
+        // Name only
+        assert_eq!(
+            format_path(
+                Path::new("/srv/app"),
+                OsStr::new("config.toml"),
+                PathFormat::Name,
+                None,
+                Some("web"),
+            ),
+            Ok("config.toml".to_string())
+        );
+
+        // Remote host:/path (always joined with `/`)
+        assert_eq!(
+            format_path(
+                Path::new("/srv/app"),
+                OsStr::new("a b.log"),
+                PathFormat::Remote,
+                None,
+                Some("web"),
+            ),
+            Ok("web:/srv/app/a b.log".to_string())
+        );
+        assert_eq!(
+            format_path(
+                Path::new("/"),
+                OsStr::new("etc"),
+                PathFormat::Remote,
+                None,
+                Some("prod"),
+            ),
+            Ok("prod:/etc".to_string())
+        );
+        // Remote format without a host falls back to the full path
+        assert_eq!(
+            format_path(
+                Path::new("/tmp"),
+                OsStr::new("x.txt"),
+                PathFormat::Remote,
+                None,
+                None,
+            ),
+            Ok(Path::new("/tmp")
+                .join("x.txt")
+                .to_string_lossy()
+                .into_owned())
+        );
+    }
+
+    #[test]
+    fn format_path_rejects_control_characters() {
+        for fmt in [
+            PathFormat::Absolute,
+            PathFormat::Relative,
+            PathFormat::Name,
+            PathFormat::Remote,
+        ] {
+            assert_eq!(
+                format_path(
+                    Path::new("/tmp"),
+                    OsStr::new("bad\nname"),
+                    fmt,
+                    Some(Path::new("/tmp")),
+                    Some("web"),
+                ),
+                Err(BadPath::Control),
+                "{fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_many_joins_with_newline_or_space_and_rejects_control() {
+        let items = vec!["a.rs".to_string(), "src/b.rs".to_string()];
+        assert_eq!(format_many(&[], JoinSep::Newline), Ok(String::new()));
+        assert_eq!(
+            format_many(&items, JoinSep::Newline),
+            Ok("a.rs\nsrc/b.rs".to_string())
+        );
+        assert_eq!(
+            format_many(&items, JoinSep::Space),
+            Ok("a.rs src/b.rs".to_string())
+        );
+        assert_eq!(
+            format_many(&["ok".to_string(), "bad\tname".to_string()], JoinSep::Space),
+            Err(BadPath::Control)
+        );
+    }
+
+    #[test]
+    fn project_root_finds_git_dir_or_file() {
+        let t = tempfile::tempdir().unwrap();
+        let nested = t.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        // No .git inside temp tree: either None or an ancestor above temp
+        let before = project_root(&nested);
+        assert!(before.as_deref() != Some(t.path()));
+
+        // .git directory
+        std::fs::create_dir(t.path().join(".git")).unwrap();
+        assert_eq!(project_root(&nested), Some(t.path().to_path_buf()));
+
+        // .git file (worktree)
+        let wt = tempfile::tempdir().unwrap();
+        let wt_sub = wt.path().join("sub");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(wt.path().join(".git"), "gitdir: /somewhere").unwrap();
+        assert_eq!(project_root(&wt_sub), Some(wt.path().to_path_buf()));
     }
 }

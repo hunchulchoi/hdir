@@ -252,13 +252,14 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
         | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
-        | CompareFiles | QuickView | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip
-        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
-        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
-        | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel => None,
+        | CompareFiles | QuickView | CycleColumns | CopyPath | CopyPathMenu | DirToRight
+        | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
+        | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
+        | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll
+        | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
+        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2
+        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome
+        | Confirm | Cancel => None,
     }
 }
 
@@ -274,13 +275,13 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand
-        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
-        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
-        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-        | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
+        | CycleColumns | CopyPath | CopyPathMenu | DirToRight | DirToLeft | DirSkip | DirClear
+        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
+        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
+        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
     }
 }
 
