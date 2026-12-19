@@ -1,10 +1,14 @@
 //! File search under a folder (Alt+F7): names by pattern, optionally the
-//! text inside files. Pure of the app: [`run`] walks a root, checks the
-//! cancel flag as it goes and hands every hit to a sink, so it runs on a
-//! worker and is tested on temp trees.
+//! text inside files. Pure of the app: [`run`] walks a root on the parallel
+//! walker ([`crate::pwalk`], at most [`crate::pwalk::MAX_THREADS`] threads),
+//! checks the cancel flag as it goes and hands every hit to a sink as soon as
+//! it is found, so it runs on a worker and is tested on temp trees. Hits come
+//! in no fixed order: [`sort_hits`] gives the order of a depth-first walk
+//! with names sorted in each folder.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::pattern::Matcher;
 
@@ -48,35 +52,6 @@ const SNIFF: usize = 8192;
 /// Longest snippet kept for a content hit, in chars.
 const SNIPPET: usize = 200;
 
-/// What an entry is for the walk.
-enum Kind {
-    /// `descend`: false for a link to a folder (never followed: no loops).
-    Dir { descend: bool },
-    /// `readable`: false when the target is gone (a dangling link).
-    File { readable: bool },
-}
-
-fn kind_of(ft: &std::fs::FileType, path: &Path) -> Kind {
-    if !ft.is_symlink() {
-        // only a regular file is ever opened: a FIFO would block, a device
-        // may act on open
-        return if ft.is_dir() {
-            Kind::Dir { descend: true }
-        } else {
-            Kind::File {
-                readable: ft.is_file(),
-            }
-        };
-    }
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => Kind::Dir { descend: false },
-        Ok(m) => Kind::File {
-            readable: m.is_file(),
-        },
-        Err(_) => Kind::File { readable: false },
-    }
-}
-
 /// A file's attributes say its content is not on this machine (a cloud
 /// placeholder): reading it would download it. Windows attribute bits
 /// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
@@ -101,6 +76,18 @@ pub(crate) fn offline_entry(_entry: &std::fs::DirEntry) -> bool {
     false
 }
 
+/// [`offline_entry`] for a path (the walker has no `DirEntry`).
+#[cfg(windows)]
+fn offline_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| is_offline(m.file_attributes()))
+}
+
+#[cfg(not(windows))]
+fn offline_path(_path: &Path) -> bool {
+    false
+}
+
 /// The device a folder lives on (None where there is no such thing).
 #[cfg(unix)]
 pub(crate) fn device_of(path: &Path) -> Option<u64> {
@@ -113,52 +100,12 @@ pub(crate) fn device_of(_path: &Path) -> Option<u64> {
     None
 }
 
-/// What the walk needs of a directory entry; the `DirEntry` (which keeps
-/// the folder's handle open on unix) is dropped as soon as it is read.
-struct Item {
-    name: String,
-    path: PathBuf,
-    ft: std::fs::FileType,
-    offline: bool,
-}
-
 pub(crate) fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
     name.starts_with('.')
         || (cfg!(windows)
             && entry
                 .metadata()
                 .is_ok_and(|m| crate::panel::is_hidden(name, &m)))
-}
-
-/// The entries of `dir`, sorted by name; None when it cannot be read.
-fn list_dir(dir: &Path, show_hidden: bool, sum: &mut Summary) -> Option<Vec<Item>> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        sum.skipped += 1;
-        return None;
-    };
-    let mut list = Vec::new();
-    for e in rd {
-        let Ok(e) = e else {
-            sum.skipped += 1;
-            continue;
-        };
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !show_hidden && is_hidden(&e, &name) {
-            continue;
-        }
-        let Ok(ft) = e.file_type() else {
-            sum.skipped += 1;
-            continue;
-        };
-        list.push(Item {
-            offline: offline_entry(&e),
-            path: e.path(),
-            name,
-            ft,
-        });
-    }
-    list.sort_by(|a, b| a.name.cmp(&b.name));
-    Some(list)
 }
 
 /// A one-line excerpt of `text` (tabs as spaces) around char column `col`.
@@ -181,12 +128,14 @@ fn snippet(text: &str, col: usize) -> String {
 enum Scan {
     Hit(usize, String),
     Miss,
+    /// The stop flag was seen.
+    Stopped,
     /// Could not be read, or is too big to read.
     Skipped,
 }
 
 /// The first line of `path` holding `needle` (already folded).
-fn scan(path: &Path, needle: &str, cancel: &AtomicBool) -> Scan {
+fn scan(path: &Path, needle: &str, stop: &dyn Fn() -> bool) -> Scan {
     use std::io::{BufRead, BufReader, Read};
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
@@ -212,8 +161,8 @@ fn scan(path: &Path, needle: &str, cancel: &AtomicBool) -> Scan {
     let (mut line, mut continued) = (0, false);
     let mut chunk = Vec::new();
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Scan::Miss;
+        if stop() {
+            return Scan::Stopped;
         }
         chunk.clear();
         match (&mut reader).take(MAX_CHUNK).read_until(b'\n', &mut chunk) {
@@ -237,97 +186,235 @@ fn scan(path: &Path, needle: &str, cancel: &AtomicBool) -> Scan {
     }
 }
 
-/// Walk `root` depth first (names sorted in each folder), sending every hit
-/// to `sink`. Without text a name match is a hit (files and folders); with
-/// text, a file whose name matches and that holds the text. Folders on
-/// another device than the root are listed but not entered.
-pub fn run(root: &Path, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut(Hit)) -> Summary {
-    run_with(root, query, cancel, sink, &device_of)
+/// Put hits in the order of a depth-first walk with names sorted in each
+/// folder: path by path, component by component, a folder before what is in
+/// it (`a`, `a/x`, `a-b`, `a.txt`: not as one string, where `-` and `.` come
+/// before `/`).
+pub fn sort_hits(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| a.rel.cmp(&b.rel));
 }
 
-/// [`run`] with the device lookup replaceable (tests).
+/// Where hits go; false when nobody listens any more (the walk ends).
+/// Called from the walker's threads, at once for each hit.
+pub type Sink = Arc<dyn Fn(Hit) -> bool + Send + Sync>;
+
+/// What a search needs of the world (tests replace it).
+#[derive(Clone)]
+pub struct Env {
+    pub device: crate::pwalk::DeviceFn,
+    /// Folders that are the same folders as others (see
+    /// [`crate::tree::volume_alias`]): not entered from above.
+    pub alias: crate::pwalk::AliasFn,
+    /// Threads to walk with (at most [`crate::pwalk::MAX_THREADS`]).
+    pub threads: usize,
+}
+
+impl Env {
+    pub fn system() -> Env {
+        Env {
+            device: Arc::new(device_of),
+            alias: Arc::new(crate::tree::volume_alias),
+            threads: crate::pwalk::MAX_THREADS,
+        }
+    }
+}
+
+/// What the threads of one search share: it decides on every entry where
+/// the walker finds it, and sends each hit the moment it is found.
+struct Finder {
+    root: PathBuf,
+    name: crate::pattern::Matcher,
+    /// The text to find, folded; None: names only.
+    needle: Option<String>,
+    cancel: Arc<AtomicBool>,
+    sink: Sink,
+    /// Hits reserved (at most [`MAX_RESULTS`]).
+    found: AtomicUsize,
+    skipped: AtomicUsize,
+    /// A hit beyond the cap was found.
+    capped: AtomicBool,
+    /// The sink refused a hit: nobody listens.
+    gone: AtomicBool,
+}
+
+impl Finder {
+    fn new(root: &Path, query: &Query, cancel: Arc<AtomicBool>, sink: Sink) -> Finder {
+        Finder {
+            root: root.to_path_buf(),
+            name: query.name.clone(),
+            needle: query
+                .text
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(crate::pattern::fold_text),
+            cancel,
+            sink,
+            found: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
+            capped: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// The search is over (or nobody wants more): a scan in a file ends too.
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+            || self.capped.load(Ordering::Relaxed)
+            || self.gone.load(Ordering::Relaxed)
+    }
+
+    fn skip(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Take one of the [`MAX_RESULTS`] places; false when all are taken.
+    fn reserve(&self) -> bool {
+        let mut n = self.found.load(Ordering::SeqCst);
+        while n < MAX_RESULTS {
+            match self
+                .found
+                .compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
+
+    /// Send a hit now. A place is reserved first, so that the cap holds
+    /// exactly under any number of threads, and `capped` only says so when
+    /// there was one hit more.
+    fn emit(&self, path: &Path, is_dir: bool, line: Option<(usize, String)>) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        if self.stopped() {
+            return Flow::Quit;
+        }
+        if !self.reserve() {
+            self.capped.store(true, Ordering::SeqCst);
+            return Flow::Quit;
+        }
+        let rel = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
+        if (self.sink)(Hit { rel, is_dir, line }) {
+            Flow::Continue
+        } else {
+            self.gone.store(true, Ordering::SeqCst);
+            Flow::Quit
+        }
+    }
+}
+
+impl crate::pwalk::Visit for Finder {
+    fn folder(&self, f: &crate::pwalk::Folder) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        // a folder (or a link to one) is a hit by its name, in a name search
+        if self.needle.is_none() && self.name.filters(f.name, true) {
+            return self.emit(f.path, true, None);
+        }
+        Flow::Continue
+    }
+
+    fn link_named(&self, name: &str) -> bool {
+        // not known yet whether it leads to a folder (a pattern ending in
+        // `/` is for folders only): either may do
+        match self.needle {
+            None => self.name.filters(name, true) || self.name.filters(name, false),
+            Some(_) => self.name.filters(name, false),
+        }
+    }
+
+    fn leaf(&self, leaf: &crate::pwalk::Leaf) -> crate::pwalk::Flow {
+        use crate::pwalk::{Flow, LeafKind};
+        // the name first: what cannot match is never queued
+        if !self.name.filters(leaf.name, false) {
+            return Flow::Skip;
+        }
+        if self.needle.is_none() {
+            // taken here: a name match needs nothing more
+            return match self.emit(leaf.path, false, None) {
+                Flow::Quit => Flow::Quit,
+                _ => Flow::Skip,
+            };
+        }
+        // only a regular file (or a link to one) is ever opened: a FIFO
+        // would block, a device may act on open
+        if leaf.kind != LeafKind::File {
+            return Flow::Skip;
+        }
+        if offline_path(leaf.path) {
+            self.skip(); // reading would download it
+            return Flow::Skip;
+        }
+        Flow::Continue
+    }
+
+    fn file(&self, path: &Path) -> crate::pwalk::Flow {
+        use crate::pwalk::Flow;
+        if path == self.root {
+            // the walker hands a root that is no folder over as a file: it
+            // is a folder that could not be read, not a hit
+            self.skip();
+            return Flow::Continue;
+        }
+        let Some(needle) = &self.needle else {
+            return Flow::Continue;
+        };
+        match scan(path, needle, &|| self.stopped()) {
+            Scan::Hit(line, snippet) => self.emit(path, false, Some((line, snippet))),
+            Scan::Miss => Flow::Continue,
+            Scan::Stopped => Flow::Quit,
+            Scan::Skipped => {
+                self.skip();
+                Flow::Continue
+            }
+        }
+    }
+
+    fn failed(&self) {
+        self.skip();
+    }
+}
+
+/// Walk `root` on up to four threads, sending every hit to `sink` as it is
+/// found (in no fixed order: see [`sort_hits`]). Without text a name match is
+/// a hit (files and folders); with text, a file whose name matches and that
+/// holds the text. Folders on another device than the root are listed but not
+/// entered. Blocking until every walker thread has ended: run it on a worker
+/// that nobody joins. A panic in a walker thread comes out of here.
+pub fn run(root: &Path, query: &Query, cancel: &Arc<AtomicBool>, sink: Sink) -> Summary {
+    run_with(root, query, cancel, sink, &Env::system())
+}
+
+/// [`run`] with the world replaceable (tests).
 pub fn run_with(
     root: &Path,
     query: &Query,
-    cancel: &AtomicBool,
-    sink: &mut dyn FnMut(Hit),
-    device: &dyn Fn(&Path) -> Option<u64>,
+    cancel: &Arc<AtomicBool>,
+    sink: Sink,
+    env: &Env,
 ) -> Summary {
-    let needle = query
-        .text
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .map(crate::pattern::fold_text);
-    let mut sum = Summary::default();
-    let root_dev = device(root);
-    // each open folder: its path below the root and the entries still to do
-    let mut stack: Vec<(PathBuf, std::vec::IntoIter<Item>)> = Vec::new();
-    if let Some(list) = list_dir(root, query.show_hidden, &mut sum) {
-        stack.push((PathBuf::new(), list.into_iter()));
+    let finder = Arc::new(Finder::new(root, query, Arc::clone(cancel), sink));
+    let rules = crate::pwalk::Rules {
+        hidden: query.show_hidden,
+        // the root's device only (empty when devices tell nothing)
+        allowed: (env.device)(root).into_iter().collect(),
+        device: Arc::clone(&env.device),
+        alias: Arc::clone(&env.alias),
+        keep: root.to_path_buf(),
+        cancel: Arc::clone(cancel),
+        threads: env.threads,
+        files: true,
+    };
+    let visit: Arc<dyn crate::pwalk::Visit> = Arc::clone(&finder) as Arc<dyn crate::pwalk::Visit>;
+    let complete = crate::pwalk::walk(root, &rules, &visit);
+    let capped = finder.capped.load(Ordering::SeqCst);
+    Summary {
+        found: finder.found.load(Ordering::SeqCst),
+        capped,
+        // cut short, and not by the cap: the user, or nobody listening
+        cancelled: !complete && !capped,
+        skipped: finder.skipped.load(Ordering::SeqCst),
     }
-    while let Some((rel, entries)) = stack.last_mut() {
-        if cancel.load(Ordering::Relaxed) {
-            sum.cancelled = true;
-            return sum;
-        }
-        let Some(item) = entries.next() else {
-            stack.pop();
-            continue;
-        };
-        let rel_path = rel.join(&item.name);
-        let (is_dir, mut descend, readable) = match kind_of(&item.ft, &item.path) {
-            Kind::Dir { descend } => (true, descend, false),
-            Kind::File { readable } => (false, false, readable),
-        };
-        if descend && root_dev.is_some() && device(&item.path) != root_dev {
-            descend = false; // another filesystem (a mount, /proc, a share)
-        }
-        let mut hit = None;
-        match &needle {
-            None => {
-                if query.name.filters(&item.name, is_dir) {
-                    hit = Some(Hit {
-                        rel: rel_path.clone(),
-                        is_dir,
-                        line: None,
-                    });
-                }
-            }
-            Some(_) if !is_dir && item.offline && query.name.filters(&item.name, false) => {
-                sum.skipped += 1; // reading would download it
-            }
-            Some(n) if !is_dir && readable && query.name.filters(&item.name, false) => {
-                match scan(&item.path, n, cancel) {
-                    Scan::Hit(line, snippet) => {
-                        hit = Some(Hit {
-                            rel: rel_path.clone(),
-                            is_dir: false,
-                            line: Some((line, snippet)),
-                        });
-                    }
-                    Scan::Miss => {}
-                    Scan::Skipped => sum.skipped += 1,
-                }
-            }
-            Some(_) => {}
-        }
-        if cancel.load(Ordering::Relaxed) {
-            sum.cancelled = true;
-            return sum;
-        }
-        if let Some(h) = hit {
-            if sum.found >= MAX_RESULTS {
-                sum.capped = true;
-                return sum;
-            }
-            sum.found += 1;
-            sink(h);
-        }
-        if descend && let Some(list) = list_dir(&item.path, query.show_hidden, &mut sum) {
-            stack.push((rel_path, list.into_iter()));
-        }
-    }
-    sum
 }
 
 #[cfg(test)]
@@ -343,11 +430,35 @@ mod tests {
         }
     }
 
-    fn search(root: &Path, query: &Query) -> (Vec<Hit>, Summary) {
-        let cancel = AtomicBool::new(false);
-        let mut hits = Vec::new();
-        let s = run(root, query, &cancel, &mut |h| hits.push(h));
+    use std::sync::{Arc, Mutex};
+
+    /// The hits in the order they arrived, and the summary.
+    fn search_arrival(root: &Path, query: &Query, env: &Env) -> (Vec<Hit>, Summary) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let h = Arc::clone(&hits);
+        let sink: Sink = Arc::new(move |hit| {
+            h.lock().unwrap().push(hit);
+            true
+        });
+        let s = run_with(root, query, &cancel, sink, env);
+        let hits = hits.lock().unwrap().clone();
         (hits, s)
+    }
+
+    /// The hits in path order (they arrive in no fixed order).
+    fn search(root: &Path, query: &Query) -> (Vec<Hit>, Summary) {
+        let (mut hits, s) = search_arrival(root, query, &Env::system());
+        sort_hits(&mut hits);
+        (hits, s)
+    }
+
+    fn env(device: crate::pwalk::DeviceFn, threads: usize) -> Env {
+        Env {
+            device,
+            alias: Arc::new(|_| false),
+            threads,
+        }
     }
 
     fn rels(hits: &[Hit]) -> Vec<String> {
@@ -516,18 +627,29 @@ mod tests {
     #[test]
     fn cancel_stops_the_walk() {
         let t = tree();
-        let cancel = AtomicBool::new(false);
-        let mut n = 0;
-        let s = run(t.path(), &q("*", None), &cancel, &mut |_| {
-            n += 1;
-            cancel.store(true, Ordering::Relaxed);
+        // one thread: hits are in a fixed order, and "no hit after the flag
+        // was set" can be told
+        let one = env(Arc::new(device_of), 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (c, k) = (Arc::clone(&cancel), Arc::clone(&n));
+        let sink: Sink = Arc::new(move |_| {
+            k.fetch_add(1, Ordering::SeqCst);
+            c.store(true, Ordering::Relaxed);
+            true
         });
-        assert_eq!(n, 1, "no hit after the flag was set");
+        let s = run_with(t.path(), &q("*", None), &cancel, sink, &one);
+        assert_eq!(n.load(Ordering::SeqCst), 1, "no hit after the flag was set");
         assert!(s.cancelled);
         // set before the start: nothing at all
-        let mut n = 0;
-        let s = run(t.path(), &q("*", None), &cancel, &mut |_| n += 1);
-        assert_eq!((n, s.cancelled), (0, true));
+        let k = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let k2 = Arc::clone(&k);
+        let sink: Sink = Arc::new(move |_| {
+            k2.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let s = run(t.path(), &q("*", None), &cancel, sink);
+        assert_eq!((k.load(Ordering::SeqCst), s.cancelled), (0, true));
     }
 
     #[cfg(unix)]
@@ -590,16 +712,10 @@ mod tests {
         fs::create_dir(t.path().join("home")).unwrap();
         fs::write(t.path().join("mnt/in.txt"), "needle").unwrap();
         fs::write(t.path().join("home/in.txt"), "needle").unwrap();
-        let cancel = AtomicBool::new(false);
-        let mut hits = Vec::new();
-        let dev = |p: &Path| Some(if p.ends_with("mnt") { 2 } else { 1 });
-        let s = run_with(
-            t.path(),
-            &q("*", None),
-            &cancel,
-            &mut |h| hits.push(h),
-            &dev,
-        );
+        let dev: crate::pwalk::DeviceFn =
+            Arc::new(|p: &Path| Some(if p.ends_with("mnt") { 2 } else { 1 }));
+        let (mut hits, s) = search_arrival(t.path(), &q("*", None), &env(dev, 4));
+        sort_hits(&mut hits);
         assert_eq!(
             rels(&hits),
             ["home", "home/in.txt", "mnt"],
@@ -629,5 +745,367 @@ mod tests {
         let (hits, s) = search(&t.path().join("gone"), &q("*", None));
         assert!(hits.is_empty());
         assert_eq!(s.skipped, 1);
+    }
+
+    // ---- HDIR-167: the parallel walk ----
+
+    use std::sync::atomic::AtomicUsize;
+
+    fn hit_at(rel: &str) -> Hit {
+        Hit {
+            rel: PathBuf::from(rel),
+            is_dir: false,
+            line: None,
+        }
+    }
+
+    #[test]
+    fn hits_are_put_in_path_order_a_folder_before_its_contents() {
+        // component by component, not as one string: `a-b/x` is after `a/x`
+        // (a < a-b) though `-` sorts before `/`, and `a.txt` is after `a/x`
+        let mut hits: Vec<Hit> = ["a.txt", "a-b/x", "a/x", "Z", "a/b/c", "a", "a-b", "한글/가"]
+            .into_iter()
+            .map(hit_at)
+            .collect();
+        sort_hits(&mut hits);
+        assert_eq!(
+            rels(&hits),
+            ["Z", "a", "a/b/c", "a/x", "a-b", "a-b/x", "a.txt", "한글/가"]
+        );
+    }
+
+    #[test]
+    fn the_sorted_hits_are_in_the_order_the_old_walk_gave() {
+        // what the depth-first walk with names sorted in each folder gave
+        let t = tempfile::tempdir().unwrap();
+        for d in ["a", "a-b", "a/b", "a/b/c", "한글", "Z"] {
+            fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        for f in ["a.txt", "a/x", "a-b/x", "a/b/c/y", "한글/가", "Z/z", "m"] {
+            fs::write(t.path().join(f), "").unwrap();
+        }
+        let (hits, _) = search(t.path(), &q("", None));
+        assert_eq!(
+            rels(&hits),
+            [
+                "Z",
+                "Z/z",
+                "a",
+                "a/b",
+                "a/b/c",
+                "a/b/c/y",
+                "a/x",
+                "a-b",
+                "a-b/x",
+                "a.txt",
+                "m",
+                "한글",
+                "한글/가"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn special_entries(root: &Path) {
+        use std::os::unix::fs::symlink;
+        fs::write(root.join("file.dat"), "needle").unwrap();
+        fs::create_dir(root.join("dir.dat")).unwrap();
+        symlink(root.join("file.dat"), root.join("link-file.dat")).unwrap();
+        symlink(root.join("dir.dat"), root.join("link-dir.dat")).unwrap();
+        symlink(root.join("gone"), root.join("dangling.dat")).unwrap();
+        let fifo = std::ffi::CString::new(root.join("pipe.dat").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        symlink(root.join("pipe.dat"), root.join("link-pipe.dat")).unwrap();
+        std::mem::forget(std::os::unix::net::UnixListener::bind(root.join("sock.dat")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entries_of_every_type_match_by_name() {
+        let t = tempfile::tempdir().unwrap();
+        special_entries(t.path());
+        let (hits, s) = search(t.path(), &q("*.dat", None));
+        assert_eq!(
+            rels(&hits),
+            [
+                "dangling.dat",
+                "dir.dat",
+                "file.dat",
+                "link-dir.dat",
+                "link-file.dat",
+                "link-pipe.dat",
+                "pipe.dat",
+                "sock.dat"
+            ]
+        );
+        let dirs: Vec<_> = hits
+            .iter()
+            .filter(|h| h.is_dir)
+            .map(|h| h.rel.clone())
+            .collect();
+        assert_eq!(
+            dirs,
+            [PathBuf::from("dir.dat"), PathBuf::from("link-dir.dat")],
+            "a link to a folder is a folder hit, the rest are not"
+        );
+        assert_eq!(s.skipped, 0);
+        // a pattern for folders only still finds the link to a folder
+        let (hits, _) = search(t.path(), &q("*.dat/", None));
+        assert_eq!(rels(&hits), ["dir.dat", "link-dir.dat"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_search_opens_regular_files_and_links_to_them_only() {
+        let t = tempfile::tempdir().unwrap();
+        special_entries(t.path());
+        let root = t.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(search(&root, &q("*.dat", Some("needle"))));
+        });
+        let (hits, s) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the search must not block on a FIFO");
+        assert_eq!(rels(&hits), ["file.dat", "link-file.dat"]);
+        assert_eq!(s.skipped, 0, "a dangling link or a FIFO is no error");
+    }
+
+    #[test]
+    fn the_cap_is_exact_with_several_threads() {
+        let t = tempfile::tempdir().unwrap();
+        for d in 0..4 {
+            fs::create_dir(t.path().join(format!("d{d}"))).unwrap();
+            for i in 0..1400 {
+                fs::write(t.path().join(format!("d{d}/f{i:04}")), "").unwrap();
+            }
+        }
+        let (hits, s) = search_arrival(t.path(), &q("f*", None), &Env::system());
+        assert_eq!(hits.len(), MAX_RESULTS, "never one more");
+        assert_eq!(s.found, MAX_RESULTS);
+        assert!(s.capped && !s.cancelled);
+        let mut seen: Vec<_> = hits.iter().map(|h| h.rel.clone()).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), MAX_RESULTS, "no hit twice");
+    }
+
+    #[test]
+    fn exactly_the_cap_of_hits_is_not_capped() {
+        let t = tempfile::tempdir().unwrap();
+        for d in 0..4 {
+            fs::create_dir(t.path().join(format!("d{d}"))).unwrap();
+        }
+        for i in 0..MAX_RESULTS {
+            fs::write(t.path().join(format!("d{}/f{i:04}", i % 4)), "").unwrap();
+        }
+        // the folders themselves do not match
+        let (hits, s) = search_arrival(t.path(), &q("f*", None), &Env::system());
+        assert_eq!((hits.len(), s.found), (MAX_RESULTS, MAX_RESULTS));
+        assert!(!s.capped, "there was no one more hit");
+        // one more: capped
+        fs::write(t.path().join("d0/f_extra"), "").unwrap();
+        let (hits, s) = search_arrival(t.path(), &q("f*", None), &Env::system());
+        assert_eq!(hits.len(), MAX_RESULTS);
+        assert!(s.capped);
+    }
+
+    #[test]
+    fn skipped_files_are_counted_exactly_across_threads() {
+        let t = tempfile::tempdir().unwrap();
+        for d in 0..4 {
+            fs::create_dir(t.path().join(format!("d{d}"))).unwrap();
+            // sparse where the filesystem has them: no 64 MiB is written
+            let f = fs::File::create(t.path().join(format!("d{d}/big"))).unwrap();
+            f.set_len(MAX_FILE_BYTES + 1).unwrap();
+            fs::write(t.path().join(format!("d{d}/small")), "needle").unwrap();
+        }
+        let (hits, s) = search(t.path(), &q("*", Some("needle")));
+        assert_eq!(hits.len(), 4, "only the small ones");
+        assert_eq!(s.skipped, 4, "every big one, once");
+    }
+
+    #[test]
+    fn cancel_is_seen_in_a_wide_folder() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..3000 {
+            fs::write(t.path().join(format!("f{i:04}")), "").unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(AtomicUsize::new(0));
+        let (c, k) = (Arc::clone(&cancel), Arc::clone(&n));
+        let sink: Sink = Arc::new(move |_| {
+            if k.fetch_add(1, Ordering::SeqCst) == 2 {
+                c.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        let s = run(t.path(), &q("*", None), &cancel, sink);
+        assert!(s.cancelled && !s.capped);
+        let n = n.load(Ordering::SeqCst);
+        assert!(
+            (3..100).contains(&n),
+            "stopped at once, not at the end: {n}"
+        );
+    }
+
+    #[test]
+    fn a_closed_sink_ends_the_walk() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..3000 {
+            fs::write(t.path().join(format!("f{i:04}")), "").unwrap();
+        }
+        let n = Arc::new(AtomicUsize::new(0));
+        let k = Arc::clone(&n);
+        let sink: Sink = Arc::new(move |_| {
+            k.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let s = run(t.path(), &q("*", None), &cancel, sink);
+        assert!(s.cancelled, "nobody listens: the walk is cut short");
+        assert!(n.load(Ordering::SeqCst) < 100);
+    }
+
+    #[test]
+    fn a_scan_polls_the_stop_between_chunks() {
+        let t = tempfile::tempdir().unwrap();
+        let line = format!("{}\n", "x".repeat(10_000));
+        fs::write(t.path().join("big.txt"), line.repeat(500)).unwrap();
+        let polls = AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
+        let r = scan(&t.path().join("big.txt"), "needle", &stop);
+        assert!(matches!(r, Scan::Stopped));
+        assert!(polls.load(Ordering::SeqCst) <= 5, "stopped inside the file");
+        let r = scan(&t.path().join("big.txt"), "needle", &|| false);
+        assert!(matches!(r, Scan::Miss));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_as_the_root_is_searched_like_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("real")).unwrap();
+        fs::write(t.path().join("real/f.txt"), "needle").unwrap();
+        std::os::unix::fs::symlink(t.path().join("real"), t.path().join("start")).unwrap();
+        let (hits, s) = search(&t.path().join("start"), &q("*", Some("needle")));
+        assert_eq!(rels(&hits), ["f.txt"]);
+        assert_eq!(s.skipped, 0);
+    }
+
+    #[test]
+    fn an_alias_folder_is_not_entered_from_above() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("twin")).unwrap();
+        fs::create_dir(t.path().join("other")).unwrap();
+        fs::write(t.path().join("twin/f.txt"), "").unwrap();
+        fs::write(t.path().join("other/f.txt"), "").unwrap();
+        let mut e = Env::system();
+        e.alias = Arc::new(|p: &Path| p.ends_with("twin"));
+        let (mut hits, _) = search_arrival(t.path(), &q("*", None), &e);
+        sort_hits(&mut hits);
+        assert_eq!(rels(&hits), ["other", "other/f.txt"]);
+        // searching from inside it is allowed
+        let (mut hits, _) = search_arrival(&t.path().join("twin"), &q("*", None), &e);
+        sort_hits(&mut hits);
+        assert_eq!(rels(&hits), ["f.txt"]);
+    }
+
+    #[test]
+    fn a_panic_in_a_walker_comes_out_of_run() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("d")).unwrap();
+        let dev: crate::pwalk::DeviceFn = {
+            let root = t.path().to_path_buf();
+            Arc::new(move |p: &Path| {
+                assert!(p == root, "the device lookup of a folder broke");
+                Some(1)
+            })
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink: Sink = Arc::new(|_| true);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with(t.path(), &q("*", None), &cancel, sink, &env(dev, 2))
+        }));
+        assert!(got.is_err(), "not reported as a finished search");
+    }
+
+    #[test]
+    fn name_only_search_queues_no_file_and_content_search_only_matching_ones() {
+        use crate::pwalk::{Flow, Leaf, LeafKind, Visit};
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let sink: Sink = Arc::new(move |h| {
+            log.lock().unwrap().push(h);
+            true
+        });
+        let make = |query: &Query| {
+            Finder::new(
+                Path::new("/r"),
+                query,
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&sink),
+            )
+        };
+        let leaf = |name: &'static str, path: &'static str, kind| Leaf {
+            path: Path::new(path),
+            name,
+            link: false,
+            kind,
+        };
+        // names only: a match is the hit, a file is never queued
+        let f = make(&q("*.rs", None));
+        let flow = f.leaf(&leaf("a.rs", "/r/x/a.rs", LeafKind::File));
+        assert!(matches!(flow, Flow::Skip), "taken, not queued");
+        assert!(matches!(
+            f.leaf(&leaf("a.txt", "/r/x/a.txt", LeafKind::File)),
+            Flow::Skip
+        ));
+        assert_eq!(rels(&sent.lock().unwrap()), ["x/a.rs"]);
+        // with text: only a matching name that can be read is queued
+        let f = make(&q("*.rs", Some("t")));
+        let file = |n, p| f.leaf(&leaf(n, p, LeafKind::File));
+        assert!(matches!(file("a.rs", "/r/a.rs"), Flow::Continue));
+        assert!(matches!(file("a.txt", "/r/a.txt"), Flow::Skip));
+        let other = f.leaf(&leaf("p.rs", "/r/p.rs", LeafKind::Other));
+        assert!(matches!(other, Flow::Skip), "a FIFO is never opened");
+        let gone = f.leaf(&leaf("d.rs", "/r/d.rs", LeafKind::Dangling));
+        assert!(matches!(gone, Flow::Skip));
+        assert_eq!(sent.lock().unwrap().len(), 1, "no hit before a scan");
+    }
+
+    #[test]
+    fn a_root_that_is_a_file_is_nothing_to_search() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("f.txt"), "needle").unwrap();
+        for query in [q("*", Some("needle")), q("*", None)] {
+            let (hits, s) = search(&t.path().join("f.txt"), &query);
+            assert!(hits.is_empty(), "{hits:?}");
+            assert_eq!(s.skipped, 1, "as the folder that could not be read");
+        }
+    }
+
+    #[test]
+    fn ignore_files_never_hide_anything() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        fs::create_dir_all(r.join(".git")).unwrap(); // a repository: its rules would apply
+        fs::write(r.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+        fs::write(r.join(".ignore"), "*.tmp\n").unwrap();
+        fs::create_dir(r.join("ignored")).unwrap();
+        fs::write(r.join("ignored/in.txt"), "needle").unwrap();
+        for f in ["x.log", "y.tmp", "keep.txt"] {
+            fs::write(r.join(f), "needle").unwrap();
+        }
+        let (hits, _) = search(r, &q("*", Some("needle")));
+        assert_eq!(
+            rels(&hits),
+            ["ignored/in.txt", "keep.txt", "x.log", "y.tmp"]
+        );
+        let (hits, _) = search(r, &q("*", None));
+        assert_eq!(
+            rels(&hits),
+            ["ignored", "ignored/in.txt", "keep.txt", "x.log", "y.tmp"]
+        );
     }
 }
