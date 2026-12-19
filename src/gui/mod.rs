@@ -13,6 +13,7 @@ pub mod font;
 pub mod glyphs;
 pub mod grid;
 pub mod guard;
+pub mod icon;
 pub mod input;
 pub mod mask;
 pub mod palette;
