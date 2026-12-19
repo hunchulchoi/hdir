@@ -65,14 +65,11 @@ fn main() -> ExitCode {
             )
         );
     }
-    // A job stopped by the quit removes its partial file first.
-    if !app.finish_jobs(Duration::from_secs(5)) {
-        eprintln!(
-            "hdir: {}: {}",
-            hdir::tr!("작업이 끝나기 전에 종료함", "quit before a job ended"),
-            app.unfinished_note()
-        );
-    }
+    // One wait for everything the quit stopped: a cancelled copy removes its
+    // temporary files before it ends, a running delete is waited for within
+    // the same limit, and what could not finish is reported once. This
+    // comes before the uploads so the job is not still working during them.
+    let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
     // Rename failures that never got their turn on screen.
     for line in app.leftover_notices() {
         eprintln!(
@@ -83,7 +80,7 @@ fn main() -> ExitCode {
     // An edited remote file may still be uploading.
     // The terminal is back to normal here, so the report is visible.
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
-    let mut code = if uploaded {
+    let mut code = if uploaded && job_clean {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

@@ -107,9 +107,14 @@ pub enum PendingAction {
         /// before Enter, and the names belong to what was shown then.
         at: PanelsAt,
     },
-    /// Quit while jobs run or wait.
-    QuitJobs {
+    /// "Really quit?"; `cd` = the shell follows the active panel when it
+    /// ends (the key that opened the question decides, a second quit key
+    /// overrides it). `ctx` is the keymap table the question was opened from
+    /// (Panel or Trash): a second quit key is looked up there. It is the one
+    /// quit question: jobs, tasks and uploads are named in its text.
+    Quit {
         cd: bool,
+        ctx: Context,
     },
     /// Answer to a worker's overwrite question.
     Conflict,
@@ -940,6 +945,31 @@ enum BgKind {
     },
 }
 
+impl BgKind {
+    /// Quitting under it could leave something half done (a rename, a
+    /// delete, a restore); a listing or a reload loses nothing.
+    fn changes_something(&self) -> bool {
+        match self {
+            BgKind::Trash
+            | BgKind::Undo
+            | BgKind::Mkdir { .. }
+            | BgKind::Rename { .. }
+            | BgKind::MultiRename { .. }
+            | BgKind::RemoteMkdir { .. }
+            | BgKind::RemoteRename { .. }
+            | BgKind::RemoteDelete { .. }
+            | BgKind::ThemeSave { .. }
+            | BgKind::TrashRestore { .. }
+            | BgKind::TrashPurge { .. } => true,
+            BgKind::RemoteFetch { .. }
+            | BgKind::RemoteCd { .. }
+            | BgKind::OpenOsTrash
+            | BgKind::ConfigReload
+            | BgKind::TrashList { .. } => false,
+        }
+    }
+}
+
 type TrashListing = Result<Vec<TrashEntry>, String>;
 
 enum BgResult {
@@ -1211,6 +1241,15 @@ pub struct App {
     ask_job: Option<JobId>,
     /// Quit was confirmed: no job starts any more.
     quitting: bool,
+    /// The quit question opened by a plain letter over a job question:
+    /// until then every key but Esc/n is taken for typing and restarts it.
+    quit_guard: Option<Instant>,
+    /// Esc just closed the quit question: a held Esc must not go on to stop
+    /// the job (slides while Esc keeps coming, any other key ends it).
+    esc_guard: Option<Instant>,
+    /// Failures that came in after the quit (a delete in the exit wait),
+    /// printed once by `quit_jobs`.
+    quit_problems: Vec<String>,
     /// Paths of jobs being resolved on worker threads.
     resolving: Vec<(JobId, Receiver<tasks::Real>)>,
     /// A question that opened by itself ignores keys for this long.
@@ -1537,6 +1576,26 @@ impl Default for App {
     }
 }
 
+/// The lines to print about a job that ended while hdir was quitting, safe
+/// for a terminal (they hold file names and server messages), and whether it
+/// counts as fine: a cancelled job and mere notes do.
+fn quit_report(report: &OpReport) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut clean = true;
+    if let OpOutcome::Failed(msg) = &report.outcome {
+        clean = false;
+        lines.push(crate::tr!(
+            "파일 작업 오류: {msg}",
+            "file job failed: {msg}"
+        ));
+    }
+    lines.extend(report.warnings.iter().cloned());
+    for l in &mut lines {
+        *l = crate::compare_view::sanitize(l);
+    }
+    (lines, clean)
+}
+
 impl App {
     pub fn new(left: PathBuf, right: PathBuf) -> Self {
         Self::with_trash(left, right, trash::system_store())
@@ -1572,6 +1631,9 @@ impl App {
             job_list: None,
             ask_job: None,
             quitting: false,
+            quit_guard: None,
+            esc_guard: None,
+            quit_problems: Vec::new(),
             resolving: Vec::new(),
             ask_guard: Duration::ZERO,
             ask_ignore_until: None,
@@ -4365,7 +4427,21 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.sync_filter();
+        let was_asking = self.quit_asking();
         self.handle_key_inner(key);
+        // a plain letter (`q`) opened the quit question while jobs run or
+        // wait: what is typed next must not answer it
+        if !was_asking
+            && self.quit_asking()
+            && matches!(key.code, KeyCode::Char(_))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && (self.queue.running().is_some() || self.queue.waiting() > 0)
+            && !self.ask_guard.is_zero()
+        {
+            self.quit_guard = Some((self.mono)() + self.ask_guard);
+        }
         self.sync_filter();
         self.track_history();
         // Any overlay opened by this key supersedes a pending text probe.
@@ -4387,6 +4463,17 @@ impl App {
     fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        if let Some(until) = self.esc_guard.take() {
+            let now = (self.mono)();
+            let esc = key.code == KeyCode::Esc
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if esc && self.dialog.is_none() && now < until {
+                self.esc_guard = Some(now + self.ask_guard);
+                return;
+            }
         }
         if self.dialog.is_none() {
             self.ask_fresh = None;
@@ -4469,63 +4556,233 @@ impl App {
 
     /// Stop the app; `cd` = the shell should follow the active panel.
     fn quit(&mut self, cd: bool) {
+        // nothing may start from here on (`pump_queue`); the waiting jobs are
+        // dropped and the running one is told to stop, so it cleans up a
+        // partial file instead of being cut off (`quit_jobs` waits for it);
+        // a question it waits on is answered "cancel"
+        self.quitting = true;
+        self.queue.drop_waiting();
+        self.cd_on_exit = cd;
+        self.running = false;
+        if let Some(job) = self.job.as_mut() {
+            job.handle.cancel();
+            job.cancelling = true;
+        }
+    }
+
+    /// The quit question is open: nothing may take over the terminal now.
+    fn quit_asking(&self) -> bool {
+        matches!(self.dialog, Some((_, PendingAction::Quit { .. })))
+    }
+
+    /// Queued edit / shell / run / ssh-password work may take the terminal:
+    /// not while the quit question is open, and never once the app is
+    /// stopping (the main loop would run it in the pass that ends it).
+    fn terminal_free(&self) -> bool {
+        self.running && !self.quit_asking()
+    }
+
+    /// The exit wait: one pass for everything quitting stopped.
+    ///
+    /// One deadline for the lot: the file job (see [`quit_job`](Self::quit_job),
+    /// which prints how it ended) and a running delete, which cannot be
+    /// stopped and is waited for within the same limit. Each problem is said
+    /// once. `false` = something did not end cleanly (exit non-zero).
+    pub fn quit_jobs(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        let end = Instant::now() + timeout;
+        let clean = self.quit_job(timeout, err);
+        let left = end.saturating_duration_since(Instant::now());
+        let over = self.finish_jobs(left);
+        let problems = std::mem::take(&mut self.quit_problems);
+        let clean = clean && problems.is_empty();
+        for p in &problems {
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::compare_view::sanitize(&p.replace('\n', " "))
+            );
+        }
+        if over {
+            return clean;
+        }
+        // the file job's own timeout message is already out; a delete that
+        // is still going gets its line
+        if self.task_job.is_some() && self.task.is_some() {
+            let _ = writeln!(
+                err,
+                "hdir: {}: {}",
+                crate::tr!("작업이 끝나기 전에 종료함", "quit before a job ended"),
+                crate::i18n::t(
+                    "삭제가 일부만 끝났을 수 있음",
+                    "a delete may be only partly done"
+                )
+            );
+        }
+        false
+    }
+
+    /// After the terminal is back: ask the job to stop (again) and wait up to
+    /// `timeout` for it to clean up its temporary files. Says so on `err`
+    /// when it really waits, and prints what went wrong (it may name a
+    /// `.hdir-bak-*` file holding an original). `false` = the job was still
+    /// running or ended with an error, and the process should exit non-zero.
+    pub fn quit_job(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        let Some(job) = self.job.as_ref() else {
+            return true;
+        };
+        job.handle.cancel();
+        if !job.handle.is_finished() {
+            let secs = timeout.as_millis().div_ceil(1000);
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::tr!(
+                    "파일 작업이 멈추기를 기다리는 중 (최대 {secs}초)…",
+                    "waiting up to {secs} s for the file job to stop…"
+                )
+            );
+        }
+        let start = Instant::now();
+        while !job.handle.is_finished() {
+            if start.elapsed() >= timeout {
+                let _ = writeln!(
+                    err,
+                    "hdir: {}",
+                    crate::tr!(
+                        "파일 작업이 아직 끝나지 않음: 임시 파일(.hdir-tmp-*, .hdir-bak-*, 서버의 .hdir-xfer.*)이 남을 수 있고, 옮기던 항목이 그 안에 있을 수 있음",
+                        "the file job is still running: temporary files (.hdir-tmp-*, .hdir-bak-*, .hdir-xfer.* on the server) may be left, and an item being moved may be in them"
+                    )
+                );
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut clean = true;
+        for ev in job.handle.try_events() {
+            if let JobEvent::Finished { report } = ev {
+                let (lines, ok) = quit_report(&report);
+                clean &= ok;
+                for l in lines {
+                    let _ = writeln!(err, "hdir: {l}");
+                }
+            }
+        }
+        clean
+    }
+
+    /// Rebuild the open quit question from what runs now (same `cd`), so its
+    /// warning is true when it is answered.
+    fn refresh_quit_question(&mut self) -> bool {
+        let Some((_, PendingAction::Quit { cd, ctx })) = self.dialog else {
+            return false;
+        };
+        let fresh = self.quit_dialog(cd, ctx);
+        if self.dialog.as_ref().map(|d| &d.0) == Some(&fresh.0) {
+            return false;
+        }
+        self.dialog = Some(fresh);
+        true
+    }
+
+    /// A quit key: stop at once when `confirm_quit` is off, else ask.
+    fn quit_or_ask(&mut self, cd: bool, ctx: Context) {
+        self.quit_guard = None;
+        // jobs running or waiting are lost by quitting: that is always asked,
+        // whatever `confirm_quit` says. A background task or an upload is
+        // only asked about when `confirm_quit` is on (as in HDIR-162).
+        let jobs = self.queue.running().is_some() || self.queue.waiting() > 0;
+        if self.settings.confirm_quit || jobs {
+            self.dialog = Some(self.quit_dialog(cd, ctx));
+        } else {
+            self.quit(cd);
+        }
+    }
+
+    /// "Quit hdir?"; red and naming what is still running when quitting
+    /// would cut something short. The wording follows what really happens:
+    /// a job is cancelled and `main` waits up to 5 s for it to clean up;
+    /// uploads get up to 120 s and the edited copy of what did not arrive is
+    /// kept; a task that changes something is not waited for. A listing or a
+    /// reload loses nothing and is not mentioned.
+    fn quit_dialog(&self, cd: bool, ctx: Context) -> (Dialog, PendingAction) {
+        let mut lines = vec![crate::i18n::t("hdir를 끝낼까요?", "Quit hdir?").to_string()];
+        let mut danger = false;
         let (running, waiting) = (
             self.queue.running().is_some() as usize,
             self.queue.waiting(),
         );
         if running + waiting > 0 {
-            // jobs would be lost: ask first, and say what happens to them
-            let mut lines = vec![crate::tr!(
+            danger = true;
+            lines.push(crate::tr!(
                 "실행 중 {running}개, 대기 {waiting}개 작업이 있음",
-                "{running} job running, {waiting} waiting"
-            )];
-            lines.push(
-                crate::i18n::t(
-                    "종료하면 실행 중인 작업은 취소하고 대기 중인 작업은 버립니다.",
-                    "Quitting cancels the running job and drops the waiting ones.",
-                )
-                .into(),
-            );
-            if self.task_job.is_some() {
-                // a delete has no way to stop part-way
+                "running {running}, waiting {waiting}"
+            ));
+            if waiting > 0 {
                 lines.push(
                     crate::i18n::t(
-                        "실행 중인 삭제는 중간에 멈출 수 없어 일부만 끝날 수 있습니다.",
-                        "A running delete cannot be stopped part-way: only some items may be done.",
+                        "대기 중인 작업은 실행되지 않고 버려집니다.",
+                        "The waiting jobs are dropped and will not run.",
                     )
                     .into(),
                 );
             }
-            self.dialog = Some((
-                Dialog::danger(
-                    crate::i18n::t("작업이 남아 있음", "Jobs are not finished"),
-                    lines,
-                ),
-                PendingAction::QuitJobs { cd },
-            ));
-            return;
         }
-        self.cd_on_exit = cd;
-        self.running = false;
-    }
-
-    /// Quit with jobs: the waiting ones are dropped, the running one is told
-    /// to stop (its worker cleans up a partial file; `main` waits for it in
-    /// [`finish_jobs`](Self::finish_jobs)).
-    fn quit_dropping_jobs(&mut self, cd: bool) {
-        self.quitting = true;
-        self.queue.drop_waiting();
-        if let Some(job) = self.job.as_mut() {
-            job.handle.cancel();
-            job.cancelling = true;
+        if self.task_job.is_some() && self.task.is_some() {
+            // a delete has no way to stop part-way
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "실행 중인 삭제는 중간에 멈출 수 없어 일부만 끝날 수 있습니다.",
+                    "A running delete cannot be stopped part-way: only some items may be done.",
+                )
+                .into(),
+            );
+        } else if self
+            .task
+            .as_ref()
+            .is_some_and(|t| t.kind.changes_something())
+        {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "백그라운드 작업이 진행 중입니다. 끝내면 끝까지 실행되지 않을 수 있습니다.",
+                    "A background task is running. Quitting may stop it before it is done.",
+                )
+                .into(),
+            );
         }
-        self.cd_on_exit = cd;
-        self.running = false;
+        if self.job.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 최대 5초 기다립니다. 이미 처리한 파일은 되돌아가지 않으며, 서버 안에서 옮기는 작업은 서버에서 계속될 수 있습니다.",
+                    "A file job is running. Quitting cancels it and waits up to 5 seconds for it to clean up; what it has already done is not undone, and a move inside one server may go on there.",
+                )
+                .into(),
+            );
+        }
+        if self.has_uploads() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 2분 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
+                    "Edited remote files are uploading. Quitting waits up to 2 minutes and keeps the edited copy of any that did not arrive.",
+                )
+                .into(),
+            );
+        }
+        let title = crate::i18n::t("종료", "Quit");
+        let dialog = if danger {
+            Dialog::danger(title, lines)
+        } else {
+            Dialog::confirm(title, lines)
+        };
+        (dialog.wrapped(), PendingAction::Quit { cd, ctx })
     }
 
     /// Stop everything now (the app is going down on an error).
     pub fn abort_jobs(&mut self) {
-        self.quit_dropping_jobs(false);
+        self.quit(false);
     }
 
     /// What may be left behind when the wait after quitting ran out.
@@ -5001,7 +5258,7 @@ impl App {
         let cwd = self.active_panel().cwd.clone();
         if let Some(session) = self.active_panel().location.session().cloned() {
             self.run_remote_command_line(session, cwd, "cd ~");
-        } else if self.active_panel().location.is_archive()
+        } else if (self.active_panel().location.is_archive() || self.active_panel().is_list())
             && let Some(home) = self.home_dir.clone()
         {
             self.go_local_dir(self.active, home);
@@ -5180,7 +5437,7 @@ impl App {
     }
 
     pub fn has_pending_master(&self) -> bool {
-        !self.pending_master.is_empty()
+        !self.pending_master.is_empty() && self.terminal_free()
     }
 
     /// Run the queued `ssh -fN` on the real terminal (password / host key
@@ -5384,7 +5641,7 @@ impl App {
     }
 
     pub fn has_pending_shell(&self) -> bool {
-        self.pending_shell.is_some()
+        self.pending_shell.is_some() && self.terminal_free()
     }
 
     /// Run the queued command line command: `suspend` leaves the TUI, calls
@@ -5499,7 +5756,9 @@ impl App {
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
             Action::Delete => self.open_trash(),
-            Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
+            Action::Quit | Action::QuitNoCd => {
+                self.quit_or_ask(action == Action::Quit, Context::Panel)
+            }
             Action::SwitchPanel => {
                 self.invalidate_probe();
                 self.active = 1 - self.active;
@@ -5906,7 +6165,7 @@ impl App {
     }
 
     pub fn has_pending_edit(&self) -> bool {
-        self.pending_edit.is_some()
+        self.pending_edit.is_some() && self.terminal_free()
     }
 
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
@@ -6226,11 +6485,13 @@ impl App {
                         .unwrap_or_default();
                     if let Some(k) = &d.kept {
                         self.failed_copies.push(crate::tr!(
-                            "업로드 실패: {name}: {e}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
-                            "Upload failed: {name}: {e}\n  Edited copy: {}\n  Remote target: {}:{}",
-                            k.display(),
-                            session.target.host,
-                            remote.display()
+                            "업로드 실패: {}: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
+                            "Upload failed: {}: {}\n  Edited copy: {}\n  Remote target: {}:{}",
+                            crate::search_view::clean(&name),
+                            crate::search_view::clean(e),
+                            crate::search_view::clean(&k.display().to_string()),
+                            crate::search_view::clean(&session.target.host),
+                            crate::search_view::clean(&remote.display().to_string())
                         ));
                     }
                     crate::tr!(
@@ -6278,10 +6539,10 @@ impl App {
             notes.push(crate::tr!(
                 "업로드가 끝나지 않음: {}\n  편집한 복사본: {}\n  원격 대상: {}:{}",
                 "Upload not finished: {}\n  Edited copy: {}\n  Remote target: {}:{}",
-                u.name,
-                u.local.display(),
-                u.session.target.host,
-                u.remote.display()
+                crate::search_view::clean(&u.name),
+                crate::search_view::clean(&u.local.display().to_string()),
+                crate::search_view::clean(&u.session.target.host),
+                crate::search_view::clean(&u.remote.display().to_string())
             ));
         }
         UploadReport {
@@ -6294,9 +6555,27 @@ impl App {
     /// (call after the terminal is restored); `false` means an edit was not
     /// uploaded and the process should exit non-zero.
     pub fn quit_uploads(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        if self.has_uploads() {
+            let secs = timeout.as_millis().div_ceil(1000);
+            let _ = writeln!(
+                err,
+                "hdir: {}",
+                crate::tr!(
+                    "수정한 원격 파일의 업로드를 기다리는 중 (최대 {secs}초)…",
+                    "waiting up to {secs} s for edited remote files to upload…"
+                )
+            );
+        }
         let report = self.finish_uploads(timeout);
         for note in &report.notes {
-            let _ = writeln!(err, "hdir: {note}");
+            // a note is several lines of our own: each is made safe, so the
+            // layout stays and no name can bring a control character
+            let mut lines = note.split('\n');
+            let first = lines.next().unwrap_or_default();
+            let _ = writeln!(err, "hdir: {}", crate::compare_view::sanitize(first));
+            for line in lines {
+                let _ = writeln!(err, "{}", crate::compare_view::sanitize(line));
+            }
         }
         !report.failed
     }
@@ -6748,7 +7027,7 @@ impl App {
     }
 
     pub fn has_pending_run(&self) -> bool {
-        self.pending_run.is_some()
+        self.pending_run.is_some() && self.terminal_free()
     }
 
     /// Run the queued association program: `suspend` leaves the TUI, calls the
@@ -7760,7 +8039,9 @@ impl App {
             && self
                 .drawn_minute
                 .is_some_and(|m| m != crate::clock::unix_secs((self.clock)()).div_euclid(60));
-        self.tick_job() || loaded || task || preview || spawned || minute || asked || pumped
+        let job = self.tick_job();
+        let asking = self.refresh_quit_question();
+        job || asking || loaded || task || preview || spawned || minute || asked || pumped
     }
 
     /// The local folder panel `idx` shows, when it should be watched: not a
@@ -7860,6 +8141,10 @@ impl App {
                 }
                 if !undo.is_empty() {
                     self.undo.push(UndoOp::Trash { items: undo });
+                }
+                if !self.running && !failed.is_empty() {
+                    // nobody will see the status line: `quit_jobs` prints it
+                    self.quit_problems.push(status.clone());
                 }
                 let state = if failed.is_empty() {
                     tasks::State::Done
@@ -8167,6 +8452,10 @@ impl App {
                     if !held.is_empty() {
                         msg.push_str(&held_note(held.len()));
                     }
+                    if !self.running {
+                        // nobody will see the status line: `quit_jobs` prints it
+                        self.quit_problems.push(msg.clone());
+                    }
                 }
                 self.reload_both();
                 self.status = Some(msg);
@@ -8183,8 +8472,9 @@ impl App {
         if stranded.is_empty() {
             return;
         }
-        if !self.calm() {
-            // something else has the keyboard (or a window is open): the
+        if !self.calm() || !self.running {
+            // something else has the keyboard (or a window is open), or the
+            // app is stopping (`leftover_notices` is printed at exit): the
             // names go to the status line now and the notice waits its turn
             let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
             let more = self.status.take().unwrap_or_default();
@@ -8220,7 +8510,7 @@ impl App {
 
     /// Show a rename-failure notice that had to wait.
     fn open_waiting_stranded(&mut self) {
-        if self.stranded_waiting.is_empty() || !self.calm() {
+        if self.stranded_waiting.is_empty() || !self.calm() || !self.running {
             return;
         }
         let (cause, stranded) = self.stranded_waiting.remove(0);
@@ -8307,6 +8597,9 @@ impl App {
     }
 
     fn tick_job(&mut self) -> bool {
+        if !self.running {
+            return false; // `quit_job` reads how it ended and prints it
+        }
         let Some(job) = self.job.as_mut() else {
             return false;
         };
@@ -8466,7 +8759,7 @@ impl App {
     /// Ask a job's question once nothing else has the keyboard. Until then
     /// the worker waits (it can still be cancelled) and the UI goes on.
     fn open_pending_conflict(&mut self) {
-        if !self.calm() {
+        if !self.calm() || !self.running {
             return;
         }
         let Some(id) = self.job.as_ref().map(|j| j.id) else {
@@ -8695,7 +8988,9 @@ impl App {
             Action::SwitchPanel => self.active = 1 - self.active,
             Action::FocusLeft => self.focus_panel(0),
             Action::FocusRight => self.focus_panel(1),
-            Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
+            Action::Quit | Action::QuitNoCd => {
+                self.quit_or_ask(action == Action::Quit, Context::Trash)
+            }
             // Already in the trash view.
             Action::TrashView => {}
             Action::JobList => self.open_job_list(),
@@ -8865,6 +9160,13 @@ impl App {
                 QuestionKey::Dialog => {}
             }
         }
+        // a held key repeats: it never answers the quit question
+        if self.quit_asking() && key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.quit_guarded(&key) {
+            return;
+        }
         let before = self.ask_answered;
         self.dispatch_dialog_key(key);
         if self.ask_answered != before {
@@ -8981,7 +9283,68 @@ impl App {
         KeyEvent::new_with_kind(code, KeyModifiers::NONE, key.kind)
     }
 
+    /// While the quit question shows, a quit key (as bound in the table the
+    /// question was opened from) answers yes and its own cd choice wins: it is the latest thing
+    /// the user said. A held key (Repeat) does not count, and the keys that
+    /// already mean yes/no keep that meaning.
+    /// The quit question opened by typing: every key but Esc / `n` is
+    /// swallowed and restarts the guard (a typist is not answering).
+    fn quit_guarded(&mut self, key: &KeyEvent) -> bool {
+        let Some(until) = self.quit_guard else {
+            return false;
+        };
+        if !self.quit_asking() {
+            self.quit_guard = None;
+            return false;
+        }
+        let now = (self.mono)();
+        if now >= until {
+            self.quit_guard = None;
+            return false;
+        }
+        let cancel = matches!(
+            self.dialog_key(*key).code,
+            KeyCode::Esc | KeyCode::Char('n' | 'N')
+        ) && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if cancel {
+            return false;
+        }
+        self.quit_guard = Some(now + self.ask_guard);
+        true
+    }
+
+    fn quit_key_answers_yes(&mut self, key: &KeyEvent) -> bool {
+        let Some((_, PendingAction::Quit { ctx, .. })) = self.dialog else {
+            return false;
+        };
+        if key.kind != KeyEventKind::Press
+            || (matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('y' | 'Y' | 'n' | 'N')
+            ) && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+            // a cancel key of the user's own is an answer too, and it wins
+            || self.settings.keymap.lookup(Context::Dialog, key) == Some(Action::Cancel)
+        {
+            return false;
+        }
+        match self.settings.keymap.lookup(ctx, key) {
+            Some(a @ (Action::Quit | Action::QuitNoCd)) => {
+                self.dialog = None;
+                self.quit(a == Action::Quit);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn dispatch_dialog_key(&mut self, key: KeyEvent) {
+        if self.quit_key_answers_yes(&key) {
+            return;
+        }
         let key = self.dialog_key(key);
         let Some((dlg, _)) = self.dialog.as_mut() else {
             return;
@@ -8993,6 +9356,14 @@ impl App {
         let Some((_, action)) = self.dialog.take() else {
             return;
         };
+        if matches!(action, PendingAction::Quit { .. })
+            && result != DialogResult::Confirmed
+            && !self.ask_guard.is_zero()
+            && self.queue.running().is_some()
+        {
+            // Esc / n closed it: a held Esc must not reach the job next
+            self.esc_guard = Some((self.mono)() + self.ask_guard);
+        }
         match (action, result) {
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))
@@ -9165,6 +9536,7 @@ impl App {
             (PendingAction::Transfer { kind, sources, .. }, DialogResult::Submitted(input)) => {
                 self.start_job(kind, sources, &input);
             }
+            (PendingAction::Quit { cd, .. }, DialogResult::Confirmed) => self.quit(cd),
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
@@ -9222,9 +9594,6 @@ impl App {
                     }
                     _ => {}
                 }
-            }
-            (PendingAction::QuitJobs { cd }, DialogResult::Confirmed) => {
-                self.quit_dropping_jobs(cd);
             }
             (PendingAction::Conflict, result) => {
                 let answer = match result {
@@ -9874,7 +10243,8 @@ mod tests {
         press_mods(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(app.mode, Mode::Classic);
         press_mods(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
-        assert!(!app.running);
+        press(&mut app, KeyCode::Enter); // the quit question
+        assert!(!app.running && !app.cd_on_exit);
     }
 
     #[test]
@@ -10441,6 +10811,8 @@ mod tests {
     fn f10_quits() {
         let (_t, mut app) = fixture();
         press(&mut app, KeyCode::F(10));
+        assert!(app.running, "it asks first");
+        press(&mut app, KeyCode::Enter);
         assert!(!app.running);
     }
 
@@ -10448,14 +10820,19 @@ mod tests {
     fn q_quits() {
         let (_t, mut app) = fixture();
         press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('y'));
         assert!(!app.running);
     }
 
     #[test]
     fn repeat_is_handled() {
-        let (_t, mut app) = fixture();
+        let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
         app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
         assert!(!app.running);
+        // with the question on, a Repeat opens it like a press does
+        let (_t, mut app) = fixture();
+        app.handle_key(key(KeyCode::Char('q'), KeyEventKind::Repeat));
+        assert!(app.running && app.dialog.is_some());
     }
 
     #[test]
@@ -10465,6 +10842,1089 @@ mod tests {
         press(&mut app, KeyCode::F(1));
         press(&mut app, KeyCode::Enter);
         assert!(app.running);
+    }
+
+    /// HDIR-162: quitting asks first.
+    mod confirm_quit {
+        use super::*;
+        use crate::config::Mode;
+
+        const F10: (KeyCode, KeyModifiers) = (KeyCode::F(10), KeyModifiers::NONE);
+        const SHIFT_F10: (KeyCode, KeyModifiers) = (KeyCode::F(10), KeyModifiers::SHIFT);
+        const Q: (KeyCode, KeyModifiers) = (KeyCode::Char('q'), KeyModifiers::NONE);
+        const ALT_0: (KeyCode, KeyModifiers) = (KeyCode::Char('0'), KeyModifiers::ALT);
+        const CTRL_X: (KeyCode, KeyModifiers) = (KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        fn hit(app: &mut App, k: (KeyCode, KeyModifiers)) {
+            press_mods(app, k.0, k.1);
+        }
+
+        /// (cd, danger, text) of the quit question, if it is what is showing.
+        fn asked(app: &App) -> Option<(bool, bool, String)> {
+            match &app.dialog {
+                Some((
+                    Dialog::Confirm {
+                        danger, message, ..
+                    },
+                    PendingAction::Quit { cd, .. },
+                )) => Some((*cd, *danger, message.join("\n"))),
+                _ => None,
+            }
+        }
+
+        fn job_of(handle: JobHandle) -> RunningJob {
+            RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            }
+        }
+
+        fn running_job(app: &mut App) -> TempDir {
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![],
+                dest_dir: t.path().to_path_buf(),
+            });
+            app.job = Some(job_of(handle));
+            t
+        }
+
+        /// A copy that stops at "it exists already, overwrite?" and waits
+        /// for the answer: a job that stays alive until it is cancelled.
+        fn blocked_job(app: &mut App) -> TempDir {
+            let t = tempfile::tempdir().unwrap();
+            let (src, dst) = (t.path().join("src"), t.path().join("dst"));
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("a b.txt"), "NEW").unwrap();
+            fs::write(dst.join("a b.txt"), "OLD").unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![src.join("a b.txt")],
+                dest_dir: dst,
+            });
+            app.job = Some(job_of(handle));
+            t
+        }
+
+        fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// A task that changes something (the default) and stays until the
+        /// returned sender is dropped.
+        fn running_task(app: &mut App) -> mpsc::Sender<BgResult> {
+            running_task_of(app, BgKind::Undo)
+        }
+
+        fn running_task_of(app: &mut App, kind: BgKind) -> mpsc::Sender<BgResult> {
+            let (tx, rx) = mpsc::channel();
+            app.task = Some(BgTask { rx, kind });
+            tx
+        }
+
+        fn running_upload(app: &mut App) -> mpsc::Sender<UploadDone> {
+            let (tx, rx) = mpsc::channel();
+            app.uploads.push(Upload {
+                rx,
+                name: "a b.txt".into(),
+                session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                    crate::testutil::fail(1, "")
+                })),
+                remote: PathBuf::from("/srv/a b.txt"),
+                local: PathBuf::from("a b.txt"),
+                abandon: Arc::new(AtomicBool::new(false)),
+                edited: true,
+                editor_status: String::new(),
+            });
+            tx
+        }
+
+        #[test]
+        fn every_quit_key_asks_first_and_enter_keeps_that_keys_cd_choice() {
+            for (k, cd) in [
+                (F10, true),
+                (Q, true),
+                (ALT_0, true),
+                (SHIFT_F10, false),
+                (CTRL_X, false),
+            ] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, k);
+                assert!(app.running, "{k:?}: asks, does not stop");
+                assert_eq!(asked(&app).map(|a| a.0), Some(cd), "{k:?}");
+                press(&mut app, KeyCode::Enter);
+                assert!(!app.running, "{k:?}");
+                assert_eq!(app.cd_on_exit, cd, "{k:?}");
+                assert!(app.dialog.is_none());
+            }
+        }
+
+        #[test]
+        fn y_confirms_and_n_and_esc_cancel() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            press(&mut app, KeyCode::Char('y'));
+            assert!(!app.running);
+            for k in [KeyCode::Char('n'), KeyCode::Esc] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, SHIFT_F10);
+                press(&mut app, k);
+                assert!(app.running && app.dialog.is_none(), "{k:?}");
+                assert!(app.cd_on_exit, "a cancelled question changes nothing");
+            }
+        }
+
+        #[test]
+        fn an_idle_app_gets_a_plain_question() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(!danger, "{text}");
+            assert!(
+                !text.contains("진행") && !text.contains("업로드"),
+                "nothing to warn about: {text}"
+            );
+        }
+
+        #[test]
+        fn a_second_quit_key_confirms_and_its_own_cd_choice_wins() {
+            for (first, second, cd) in [
+                (F10, F10, true),
+                (F10, Q, true),
+                (Q, ALT_0, true),
+                (SHIFT_F10, CTRL_X, false),
+                (F10, SHIFT_F10, false),
+                (SHIFT_F10, F10, true),
+            ] {
+                let (_t, mut app) = fixture();
+                hit(&mut app, first);
+                hit(&mut app, second);
+                assert!(!app.running, "{first:?} {second:?}");
+                assert_eq!(app.cd_on_exit, cd, "{first:?} {second:?}");
+            }
+        }
+
+        #[test]
+        fn the_second_key_is_whatever_the_keymap_binds_to_quit() {
+            let (_t, mut app) = configured(
+                "[keys.bind]\nquit = [\"Ctrl+W\"]\nquit_no_cd = [\"Ctrl+E\"]\n",
+                Some("truecolor"),
+            );
+            hit(&mut app, (KeyCode::F(10), KeyModifiers::NONE));
+            assert!(app.dialog.is_none(), "F10 is no quit key here");
+            hit(&mut app, (KeyCode::Char('w'), KeyModifiers::CONTROL));
+            assert!(asked(&app).is_some());
+            hit(&mut app, (KeyCode::F(10), KeyModifiers::NONE));
+            assert!(app.running, "F10 does not confirm: it is not bound to quit");
+            hit(&mut app, (KeyCode::Char('e'), KeyModifiers::CONTROL));
+            assert!(!app.running && !app.cd_on_exit);
+        }
+
+        #[test]
+        fn a_held_down_quit_key_does_not_confirm_by_itself() {
+            let (_t, mut app) = fixture();
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Press));
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Repeat));
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Repeat));
+            assert!(app.running && asked(&app).is_some());
+            // a Repeat is not an answer, Release is ignored as everywhere
+            app.handle_key(key(KeyCode::F(10), KeyEventKind::Release));
+            assert!(app.running);
+        }
+
+        #[test]
+        fn other_keys_leave_the_question_open() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            press(&mut app, KeyCode::Char('x'));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::F(5));
+            assert!(app.running && asked(&app).is_some());
+            assert_eq!(app.panels[0].cursor, 0, "the panel does not move behind it");
+        }
+
+        #[test]
+        fn quitting_from_the_trash_view_asks_too() {
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, SHIFT_F10);
+            assert!(app.running);
+            assert_eq!(asked(&app).map(|a| a.0), Some(false));
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit);
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, Q);
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.running && app.trash_views[0].is_some(),
+                "back in the trash"
+            );
+        }
+
+        #[test]
+        fn the_question_is_drawn_over_the_panels() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let text = draw_text(&mut app, 80, 24);
+            assert!(text.contains("hdir를 끝낼까요?"), "{text}");
+            assert!(text.contains("Enter: Yes"), "{text}");
+        }
+
+        #[test]
+        fn the_text_comes_in_english_too() {
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = fixture();
+                let _task = running_task(&mut app);
+                hit(&mut app, F10);
+                let (_, danger, text) = asked(&app).unwrap();
+                assert!(danger);
+                assert!(text.contains("Quit hdir?"), "{text}");
+                assert!(text.contains("background task"), "{text}");
+            });
+        }
+
+        #[test]
+        fn a_running_job_makes_it_a_danger_question_that_says_so() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("파일 작업"), "{text}");
+            assert!(text.contains("취소") && text.contains("5초"), "{text}");
+            assert!(
+                !text.contains("업로드") && !text.contains("백그라운드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_running_background_task_makes_it_a_danger_question_that_says_so() {
+            let (_t, mut app) = fixture();
+            let _tx = running_task(&mut app);
+            hit(&mut app, Q);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("백그라운드 작업"), "{text}");
+            assert!(
+                !text.contains("파일 작업") && !text.contains("업로드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn edited_remote_files_still_uploading_are_named_with_what_quit_does() {
+            let (_t, mut app) = fixture();
+            let _tx = running_upload(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger, "{text}");
+            assert!(text.contains("올리는 중"), "{text}");
+            // finish_uploads: waits (startup::finish gives it 120 s) and keeps
+            // the edited copy of what did not arrive
+            assert!(text.contains("2분"), "{text}");
+            assert!(text.contains("복사본"), "{text}");
+            assert!(
+                !text.contains("파일 작업") && !text.contains("백그라운드"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn everything_running_is_listed() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            let _tx = running_task(&mut app);
+            let _up = running_upload(&mut app);
+            hit(&mut app, F10);
+            let (_, danger, text) = asked(&app).unwrap();
+            assert!(danger);
+            for want in ["파일 작업", "백그라운드 작업", "올리는 중"] {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+        }
+
+        #[test]
+        fn sub_screens_close_with_q_and_esc_without_asking() {
+            for close in [KeyCode::Char('q'), KeyCode::Esc] {
+                let (_t, mut app) = fixture();
+                press(&mut app, KeyCode::F(1));
+                assert!(app.screen.is_some());
+                press(&mut app, close);
+                assert!(
+                    app.screen.is_none() && app.dialog.is_none() && app.running,
+                    "help {close:?}"
+                );
+
+                open_view(&mut app, "f.txt");
+                settle_view(&mut app);
+                press(&mut app, close);
+                assert!(
+                    app.viewer.is_none() && app.dialog.is_none() && app.running,
+                    "viewer {close:?}"
+                );
+            }
+            let (_t, mut app) = fixture();
+            alt_f10(&mut app);
+            assert!(app.tree.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.tree.is_none() && app.dialog.is_none() && app.running,
+                "tree"
+            );
+        }
+
+        #[test]
+        fn confirm_quit_off_quits_at_once_with_every_key() {
+            for (k, cd) in [
+                (F10, true),
+                (Q, true),
+                (ALT_0, true),
+                (SHIFT_F10, false),
+                (CTRL_X, false),
+            ] {
+                let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+                hit(&mut app, k);
+                assert!(!app.running && app.dialog.is_none(), "{k:?}");
+                assert_eq!(app.cd_on_exit, cd, "{k:?}");
+            }
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, SHIFT_F10);
+            assert!(!app.running && !app.cd_on_exit, "trash view too");
+        }
+
+        #[test]
+        fn a_reload_changes_whether_it_asks() {
+            let (_t, mut app) = fixture();
+            let cfg = config_with("confirm_quit = false\n");
+            app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+            assert!(!app.settings.confirm_quit);
+            fs::write(cfg.path().join("config.toml"), "# default\n").unwrap();
+            app.reload_config();
+            settle_task(&mut app);
+            assert!(app.settings.confirm_quit);
+            hit(&mut app, F10);
+            assert!(app.running && asked(&app).is_some());
+        }
+
+        #[test]
+        fn dev_mode_asks_too() {
+            let (_t, mut app) = fixture();
+            app.set_mode(Mode::Dev);
+            hit(&mut app, F10);
+            assert!(app.running && asked(&app).is_some());
+        }
+
+        #[test]
+        fn a_quit_question_stops_a_job_conflict_dialog_from_replacing_it() {
+            let (_t, mut app) = fixture();
+            let _dir = blocked_job(&mut app);
+            hit(&mut app, F10);
+            assert!(asked(&app).is_some());
+            // the worker asks while the question is open: tick_job holds it back
+            tick_until(&mut app, "no conflict event", |a| {
+                a.pending_conflict.is_some()
+            });
+            assert!(asked(&app).is_some(), "the question is still the one shown");
+            press(&mut app, KeyCode::Esc);
+            // the job question does not jump out over the panel by itself
+            // (HDIR-174): it waits and opens from the job list
+            assert!(app.dialog.is_none() && app.pending_conflict.is_some());
+            app.job.as_ref().unwrap().handle.cancel();
+        }
+
+        // ---- the second quit key ----
+
+        #[test]
+        fn the_second_key_is_looked_up_where_the_question_was_opened_from() {
+            let (_t, mut app) = configured(
+                "[keys.bind]\nquit = [\"Ctrl+W\"]\n[keys.trash]\nquit = [\"Ctrl+E\"]\n",
+                Some("truecolor"),
+            );
+            let ctrl = |c| (KeyCode::Char(c), KeyModifiers::CONTROL);
+            // the trash view: its own table counts, the panel's does not
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, ctrl('e'));
+            assert!(asked(&app).is_some());
+            hit(&mut app, ctrl('w'));
+            assert!(
+                app.running,
+                "Ctrl+W is the panel's quit key, not the trash's"
+            );
+            hit(&mut app, ctrl('e'));
+            assert!(!app.running);
+            // and the panel: the trash table does not count there
+            let (_t, mut app) = configured(
+                "[keys.bind]\nquit = [\"Ctrl+W\"]\n[keys.trash]\nquit = [\"Ctrl+E\"]\n",
+                Some("truecolor"),
+            );
+            hit(&mut app, ctrl('w'));
+            assert!(asked(&app).is_some());
+            hit(&mut app, ctrl('e'));
+            assert!(app.running, "Ctrl+E is only the trash view's");
+            hit(&mut app, ctrl('w'));
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn yes_no_enter_esc_only_keep_their_meaning_without_ctrl_or_alt() {
+            for k in [
+                (KeyCode::Char('n'), KeyModifiers::CONTROL),
+                (KeyCode::Char('y'), KeyModifiers::ALT),
+                (KeyCode::Enter, KeyModifiers::CONTROL),
+            ] {
+                let name = match k.0 {
+                    KeyCode::Char(c) => c.to_string(),
+                    _ => "Enter".into(),
+                };
+                let mods = if k.1 == KeyModifiers::ALT {
+                    "Alt"
+                } else {
+                    "Ctrl"
+                };
+                let (_t, mut app) = configured(
+                    &format!("[keys.bind]\nquit = [\"{mods}+{name}\"]\n"),
+                    Some("truecolor"),
+                );
+                hit(&mut app, SHIFT_F10);
+                assert!(asked(&app).is_some());
+                hit(&mut app, k);
+                assert!(!app.running, "{k:?} is a quit key and answers yes");
+                assert!(app.cd_on_exit, "its own cd choice wins");
+            }
+        }
+
+        #[test]
+        fn a_quit_key_that_is_enter_esc_y_or_n_can_still_confirm_and_cancel() {
+            // (key bound to quit, key that confirms, key that cancels)
+            let cases = [
+                ("Enter", KeyCode::Enter, KeyCode::Esc),
+                ("Esc", KeyCode::Enter, KeyCode::Esc),
+                ("y", KeyCode::Char('y'), KeyCode::Esc),
+                ("n", KeyCode::Enter, KeyCode::Char('n')),
+            ];
+            for (bound, yes, no) in cases {
+                let open = match bound {
+                    "Enter" => KeyCode::Enter,
+                    "Esc" => KeyCode::Esc,
+                    c => KeyCode::Char(c.chars().next().unwrap()),
+                };
+                for confirm in [true, false] {
+                    let (_t, mut app) = configured(
+                        &format!("[keys.bind]\nquit = [\"{bound}\"]\n"),
+                        Some("truecolor"),
+                    );
+                    press(&mut app, open);
+                    assert!(asked(&app).is_some(), "{bound}: opens");
+                    press(&mut app, if confirm { yes } else { no });
+                    if confirm {
+                        assert!(!app.running, "{bound}: {yes:?} confirms");
+                    } else {
+                        assert!(
+                            app.running && app.dialog.is_none(),
+                            "{bound}: {no:?} cancels"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_users_dialog_cancel_key_wins_over_a_quit_key() {
+            let (_t, mut app) =
+                configured("[keys.dialog]\ncancel = [\"F10\"]\n", Some("truecolor"));
+            hit(&mut app, F10);
+            assert!(asked(&app).is_some());
+            hit(&mut app, F10);
+            assert!(app.running && app.dialog.is_none(), "F10 cancels here");
+            // a quit key that is not a cancel key still confirms
+            hit(&mut app, F10);
+            hit(&mut app, Q);
+            assert!(!app.running);
+        }
+
+        // ---- what runs while the question is open ----
+
+        #[test]
+        fn the_text_follows_what_starts_and_ends_while_the_question_is_open() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, SHIFT_F10);
+            assert!(!asked(&app).unwrap().1, "nothing runs yet");
+            // a task starts
+            let tx = running_task(&mut app);
+            app.tick();
+            let (cd, danger, text) = asked(&app).unwrap();
+            assert!(danger && !cd && text.contains("백그라운드"), "{text}");
+            // an upload starts
+            let up = running_upload(&mut app);
+            app.tick();
+            assert!(asked(&app).unwrap().2.contains("올리는 중"));
+            // the task ends
+            drop(tx);
+            app.tick();
+            let text = asked(&app).unwrap().2;
+            assert!(
+                !text.contains("백그라운드") && text.contains("올리는 중"),
+                "{text}"
+            );
+            // the upload ends
+            up.send(UploadDone {
+                result: Ok(()),
+                unchanged: true,
+                kept: None,
+            })
+            .ok();
+            tick_until(&mut app, "upload never ended", |a| !a.has_uploads());
+            let (cd, danger, text) = asked(&app).unwrap();
+            assert!(!danger && !cd, "Shift+F10 stays a quit without cd: {text}");
+            assert!(!text.contains("올리는 중"), "{text}");
+            // still the same question: Enter quits without cd
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running && !app.cd_on_exit);
+        }
+
+        #[test]
+        fn a_job_starting_and_ending_changes_the_open_question() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let dir = blocked_job(&mut app);
+            tick_until(&mut app, "no conflict event", |a| {
+                a.pending_conflict.is_some()
+            });
+            let (cd, danger, text) = asked(&app).unwrap();
+            assert!(danger && cd && text.contains("파일 작업"), "{text}");
+            // it ends (cancelled from outside), and the question follows
+            app.job.as_ref().unwrap().handle.cancel();
+            tick_until(&mut app, "job never ended", |a| a.job.is_none());
+            let (cd, danger, text) = asked(&app).unwrap();
+            assert!(!danger && cd && !text.contains("파일 작업"), "{text}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("dst/a b.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn only_tasks_that_change_something_make_it_red() {
+            let kinds: [(BgKind, bool); 7] = [
+                (BgKind::Undo, true),
+                (BgKind::TrashPurge { panel: 0 }, true),
+                (BgKind::TrashRestore { panel: 0 }, true),
+                (BgKind::Trash, true),
+                (BgKind::OpenOsTrash, false),
+                (BgKind::ConfigReload, false),
+                (BgKind::TrashList { panel: 0 }, false),
+            ];
+            for (kind, red) in kinds {
+                let (_t, mut app) = fixture();
+                let _tx = running_task_of(&mut app, kind);
+                hit(&mut app, F10);
+                let (_, danger, text) = asked(&app).unwrap();
+                assert_eq!(danger, red, "{text}");
+                assert_eq!(text.contains("백그라운드"), red, "{text}");
+            }
+        }
+
+        #[test]
+        fn the_warning_texts_say_that_the_job_is_cancelled_and_waited_for() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            hit(&mut app, F10);
+            let text = asked(&app).unwrap().2;
+            assert!(text.contains("취소") && text.contains("5초"), "{text}");
+            assert!(text.contains("서버"), "a server move goes on there: {text}");
+            assert!(!text.contains("중간에 멈추"), "{text}");
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let (_t, mut app) = fixture();
+                let _dir = running_job(&mut app);
+                hit(&mut app, F10);
+                let text = asked(&app).unwrap().2;
+                assert!(
+                    text.contains("cancels") && text.contains("5 seconds"),
+                    "{text}"
+                );
+                assert!(text.contains("server"), "{text}");
+            });
+        }
+
+        /// The question's box on a `w` x `h` screen: its text without spaces,
+        /// and whether its hint line is inside the screen.
+        fn question_box(app: &mut App, w: u16, h: u16) -> (String, bool) {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer().clone();
+            let cell = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+            let (mut x0, mut y0) = (None, None);
+            for y in 0..h {
+                for x in 0..w.saturating_sub(3) {
+                    if cell(x, y) == "┌" && cell(x + 2, y) != "─" && cell(x + 2, y) != " " {
+                        (x0, y0) = (Some(x), Some(y));
+                    }
+                }
+            }
+            let (x0, y0) = (x0.expect("the box"), y0.unwrap());
+            let mut x1 = x0 + 1;
+            while cell(x1, y0) != "┐" {
+                x1 += 1;
+            }
+            let mut body = String::new();
+            let mut y = y0 + 1;
+            while cell(x0, y) != "└" {
+                for x in x0 + 1..x1 {
+                    let c = cell(x, y);
+                    if c != " " {
+                        body.push_str(&c);
+                    }
+                }
+                y += 1;
+            }
+            (body.clone(), body.contains("Enter:Yes"))
+        }
+
+        #[test]
+        fn the_job_and_upload_warnings_fit_the_screen_in_both_languages() {
+            use crate::i18n::{Lang, with_lang};
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    for (w, h) in [(80u16, 24u16), (60, 24), (40, 24), (30, 24)] {
+                        for upload in [false, true] {
+                            let (_t, mut app) = fixture();
+                            let _dir = (!upload).then(|| running_job(&mut app));
+                            let _tx = upload.then(|| running_upload(&mut app));
+                            hit(&mut app, F10);
+                            let text = asked(&app).unwrap().2;
+                            let (body, hint) = question_box(&mut app, w, h);
+                            assert!(hint, "{lang:?} {w}x{h}: no hint\n{body}");
+                            for line in text.lines() {
+                                let want: String = line.chars().filter(|c| *c != ' ').collect();
+                                assert!(
+                                    body.contains(&want),
+                                    "{lang:?} {w}x{h} upload={upload}: cut off: {want}\n{body}"
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // ---- queued work that takes over the terminal waits ----
+
+        #[test]
+        fn queued_terminal_work_waits_until_the_question_is_answered() {
+            let (_t, mut app) = fixture();
+            app.pending_edit = Some(EditJob {
+                argv: vec!["ed".into()],
+                panel: 0,
+                name: "f.txt".into(),
+            });
+            app.pending_shell = Some(ShellJob {
+                cmd: "ls".into(),
+                cwd: PathBuf::from("."),
+                session: None,
+            });
+            assert!(app.has_pending_edit() && app.has_pending_shell());
+            hit(&mut app, F10);
+            assert!(!app.has_pending_edit() && !app.has_pending_shell(), "held");
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                app.has_pending_edit() && app.has_pending_shell(),
+                "released"
+            );
+        }
+
+        // ---- quitting ends the job cleanly ----
+
+        #[test]
+        fn a_confirmed_quit_cancels_the_job_and_frees_a_worker_stuck_on_a_question() {
+            let (_t, mut app) = fixture();
+            hit(&mut app, F10);
+            let dir = blocked_job(&mut app);
+            tick_until(&mut app, "no conflict event", |a| {
+                a.pending_conflict.is_some()
+            });
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            assert!(app.job.as_ref().unwrap().cancelling, "cancel was requested");
+            assert!(
+                app.quit_job(Duration::from_secs(5), &mut Vec::new()),
+                "the worker ended"
+            );
+            assert!(app.job.as_ref().unwrap().handle.is_finished());
+            assert_eq!(
+                fs::read_to_string(dir.path().join("dst/a b.txt")).unwrap(),
+                "OLD"
+            );
+        }
+
+        #[test]
+        fn the_wait_for_the_job_is_bounded_and_nothing_is_left_behind() {
+            let (_t, mut app) = fixture();
+            let t = tempfile::tempdir().unwrap();
+            let (src, dst) = (t.path().join("s"), t.path().join("d"));
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("big 한글.bin"), vec![7u8; 3 << 20]).unwrap();
+            let (tx, rx) = mpsc::channel::<()>();
+            let (reached_tx, reached_rx) = mpsc::channel::<()>();
+            let rx = std::sync::Mutex::new(rx);
+            let hook: crate::job::ChunkHook = Arc::new(move |_| {
+                let _ = reached_tx.send(());
+                let _ = rx.lock().unwrap().recv();
+            });
+            let handle = JobHandle::spawn_with(
+                JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![src.join("big 한글.bin")],
+                    dest_dir: dst.clone(),
+                },
+                Some(hook),
+            );
+            app.job = Some(job_of(handle));
+            // the worker is inside the copy (a first chunk is written)
+            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            hit(&mut app, F10);
+            press(&mut app, KeyCode::Enter);
+            let start = Instant::now();
+            let mut out = Vec::new();
+            assert!(
+                !app.quit_job(Duration::from_millis(60), &mut out),
+                "still busy"
+            );
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.starts_with("hdir: ") && said.contains("1초"), "{said}");
+            assert!(
+                said.lines().count() >= 2,
+                "waiting, then still running: {said}"
+            );
+            assert!(start.elapsed() >= Duration::from_millis(60));
+            assert!(start.elapsed() < Duration::from_secs(4), "bounded");
+            drop(tx); // the worker may go on: it sees the cancel
+            assert!(app.quit_job(Duration::from_secs(5), &mut Vec::new()));
+            let left: Vec<String> = fs::read_dir(&dst)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(left.is_empty(), "a cancelled copy leaves nothing: {left:?}");
+        }
+
+        #[test]
+        fn quit_job_with_no_job_returns_at_once() {
+            let (_t, mut app) = fixture();
+            assert!(app.quit_job(Duration::from_secs(5), &mut Vec::new()));
+        }
+
+        #[test]
+        fn quit_job_prints_how_the_job_ended_when_it_went_wrong() {
+            let (_t, mut app) = fixture();
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![t.path().join("no such 한글 'file'")],
+                dest_dir: t.path().to_path_buf(),
+            });
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.job = Some(job_of(handle));
+            let mut out = Vec::new();
+            assert!(!app.quit_job(Duration::from_secs(5), &mut out), "not clean");
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.starts_with("hdir: "), "{said}");
+            assert!(said.contains("파일 작업 오류"), "says what failed: {said}");
+        }
+
+        #[test]
+        fn a_tick_after_the_quit_leaves_the_jobs_report_for_quit_job() {
+            // the main loop ticks once more in the pass that ends it
+            let (_t, mut app) = fixture();
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![t.path().join("no such file")],
+                dest_dir: t.path().to_path_buf(),
+            });
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.job = Some(job_of(handle));
+            app.quit(true);
+            app.tick();
+            let mut out = Vec::new();
+            assert!(!app.quit_job(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.contains("파일 작업 오류"), "{said:?}");
+        }
+
+        #[test]
+        fn the_jobs_report_is_safe_to_print_and_a_note_is_no_failure() {
+            let report = |outcome, warnings: &[&str]| OpReport {
+                outcome,
+                warnings: warnings.iter().map(|w| (*w).to_string()).collect(),
+                ..OpReport::failed("")
+            };
+            let (lines, clean) = quit_report(&report(
+                OpOutcome::Failed("\u{1b}]0;x\u{7}a\nhdir: b".into()),
+                &["n\u{1b}[31m"],
+            ));
+            assert!(!clean);
+            assert_eq!(lines, ["파일 작업 오류: ?]0;x?a?hdir: b", "n?[31m"]);
+            let (lines, clean) = quit_report(&report(OpOutcome::Cancelled, &["note"]));
+            assert!(clean, "a cancelled job with a harmless note is no error");
+            assert_eq!(lines, ["note"]);
+        }
+
+        #[test]
+        fn quit_job_is_silent_when_the_job_is_already_over_and_fine() {
+            let (_t, mut app) = fixture();
+            let _dir = running_job(&mut app);
+            while !app.job.as_ref().unwrap().handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut out = Vec::new();
+            assert!(app.quit_job(Duration::from_secs(5), &mut out));
+            assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+        }
+
+        #[test]
+        fn a_name_with_a_newline_or_escape_cannot_fake_a_line_at_exit() {
+            let (_t, mut app) = fixture();
+            let _tx = running_upload(&mut app);
+            app.uploads[0].name = "a\n  원격 대상: evil\u{1b}[2J".into();
+            let mut out = Vec::new();
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            let starts = |what: &str| {
+                said.lines()
+                    .filter(|l| l.trim_start().starts_with(what))
+                    .count()
+            };
+            assert_eq!(starts("원격 대상:"), 1, "{said:?}");
+            assert_eq!(starts("편집한 복사본:"), 1, "{said:?}");
+        }
+
+        #[test]
+        fn every_line_of_a_note_is_made_safe_the_first_too() {
+            let (_t, mut app) = fixture();
+            app.failed_copies
+                .push("업로드 실패: \u{1b}[31mred\u{7}\n  원격 대상: \u{1b}]0;x".into());
+            let mut out = Vec::new();
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            assert!(said.starts_with("hdir: 업로드 실패: ?[31mred?"), "{said:?}");
+        }
+
+        #[test]
+        fn quit_uploads_says_it_waits_before_it_does() {
+            let (_t, mut app) = fixture();
+            let _tx = running_upload(&mut app);
+            let mut out = Vec::new();
+            assert!(!app.quit_uploads(Duration::from_millis(30), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            let first = said.lines().next().unwrap();
+            assert!(
+                first.starts_with("hdir: ") && !first.contains("a b.txt"),
+                "the announcement comes before the notes: {said}"
+            );
+            // nothing running: nothing to announce
+            let (_t, mut app) = fixture();
+            let mut out = Vec::new();
+            assert!(app.quit_uploads(Duration::from_millis(30), &mut out));
+            assert!(out.is_empty());
+        }
+
+        // ---- held terminal work after the answer ----
+
+        fn queue_terminal_work(app: &mut App) {
+            app.pending_edit = Some(EditJob {
+                argv: vec!["ed".into()],
+                panel: 0,
+                name: "f.txt".into(),
+            });
+            app.pending_shell = Some(ShellJob {
+                cmd: "ls".into(),
+                cwd: PathBuf::from("."),
+                session: None,
+            });
+            app.pending_run = Some(RunJob {
+                plan: Vec::<OsString>::new().into(),
+                cwd: PathBuf::from("."),
+                mode: assoc::RunMode::Wait,
+                panel: 0,
+                name: "f.txt".into(),
+                label: "x".into(),
+                temp: None,
+            });
+            let session = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::fail(1, "")
+            }));
+            app.pending_master.push_back(ConnectJob {
+                idx: 0,
+                attempt: 0,
+                kind: ConnectKind::Reconnect(session),
+                target: SshTarget {
+                    host: "prod-web".into(),
+                    port: None,
+                    control_path: PathBuf::new(),
+                },
+            });
+        }
+
+        fn queued(app: &App) -> [bool; 4] {
+            [
+                app.has_pending_edit(),
+                app.has_pending_shell(),
+                app.has_pending_run(),
+                app.has_pending_master(),
+            ]
+        }
+
+        #[test]
+        fn held_terminal_work_runs_only_when_the_quit_is_cancelled() {
+            // the main loop runs queued work after the key that stopped the app
+            type Answer = fn(&mut App);
+            let answers: [(&str, Answer); 4] = [
+                ("Enter", |a| press(a, KeyCode::Enter)),
+                ("y", |a| press(a, KeyCode::Char('y'))),
+                ("second quit key", |a| hit(a, F10)),
+                ("second key without cd", |a| hit(a, SHIFT_F10)),
+            ];
+            for (name, answer) in answers {
+                let (_t, mut app) = fixture();
+                queue_terminal_work(&mut app);
+                assert_eq!(queued(&app), [true; 4]);
+                hit(&mut app, F10);
+                assert_eq!(queued(&app), [false; 4], "held");
+                answer(&mut app);
+                assert!(!app.running, "{name}");
+                assert_eq!(
+                    queued(&app),
+                    [false; 4],
+                    "{name}: nothing runs after a quit"
+                );
+            }
+            // no question: the same
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            queue_terminal_work(&mut app);
+            hit(&mut app, F10);
+            assert!(!app.running);
+            assert_eq!(queued(&app), [false; 4]);
+            // cancelled: it all goes on
+            for no in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (_t, mut app) = fixture();
+                queue_terminal_work(&mut app);
+                hit(&mut app, F10);
+                press(&mut app, no);
+                assert!(app.running);
+                assert_eq!(queued(&app), [true; 4], "{no:?}");
+            }
+        }
+
+        #[test]
+        fn the_second_quit_key_uses_the_table_the_question_was_opened_from() {
+            let cfg = "[keys.bind]\nquit = [\"Ctrl+W\"]\n[keys.trash]\nquit = [\"Ctrl+E\"]\n";
+            let ctrl = |c| (KeyCode::Char(c), KeyModifiers::CONTROL);
+            let (_t, mut app) = configured(cfg, Some("truecolor"));
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            hit(&mut app, ctrl('e'));
+            assert!(asked(&app).is_some());
+            // the view goes away under the question
+            app.trash_views[0] = None;
+            hit(&mut app, ctrl('w'));
+            assert!(app.running, "the screen changed, the table did not");
+            hit(&mut app, ctrl('e'));
+            assert!(!app.running);
+        }
+
+        // ---- sub screens close without the question ----
+
+        #[test]
+        fn search_compare_folder_compare_menu_and_rename_close_without_asking() {
+            let closed = |app: &App| {
+                app.dialog.is_none()
+                    && app.running
+                    && app.search.is_none()
+                    && app.compare.is_none()
+                    && app.dircmp.is_none()
+                    && app.menu.is_none()
+                    && app.rename.is_none()
+            };
+            for key in [KeyCode::Esc, KeyCode::Char('q')] {
+                // search (a running one is cancelled first, then closed)
+                let (_t, mut app) = fixture();
+                app.start_search("*".into(), String::new());
+                assert!(app.search.is_some());
+                tick_until(&mut app, "search", |a| {
+                    a.search.as_ref().is_none_or(|s| !s.running())
+                });
+                press(&mut app, KeyCode::Esc);
+                assert!(closed(&app), "search");
+
+                // file compare
+                let (t, mut app) = fixture();
+                fs::write(t.path().join("g.txt"), "y").unwrap();
+                app.compare = Some(crate::compare_view::CompareView::spawn(
+                    t.path().join("f.txt"),
+                    t.path().join("g.txt"),
+                ));
+                press(&mut app, key);
+                assert!(closed(&app), "compare {key:?}");
+
+                // folder compare
+                let (t, mut app) = fixture();
+                app.dircmp = Some(crate::dircmp_view::DirCmpView::spawn(
+                    t.path().join("adir"),
+                    t.path().join("bdir"),
+                    crate::dircmp_fs::Options::default(),
+                ));
+                // a scan that still runs is stopped first
+                tick_until(&mut app, "scan", |a| {
+                    a.dircmp.as_ref().is_none_or(|v| !v.running())
+                });
+                press(&mut app, key);
+                assert!(closed(&app), "dircmp {key:?}");
+
+                // menu
+                let (_t, mut app) = fixture();
+                press(&mut app, KeyCode::F(9));
+                assert!(app.menu.is_some());
+                press(&mut app, KeyCode::Esc);
+                assert!(closed(&app), "menu");
+
+                // multi rename form
+                let (_t, mut app) = fixture();
+                for _ in 0..3 {
+                    press(&mut app, KeyCode::Down);
+                }
+                app.open_multi_rename();
+                assert!(app.rename.is_some(), "{:?}", app.status);
+                press(&mut app, KeyCode::Esc);
+                assert!(closed(&app), "rename");
+            }
+        }
     }
 
     #[test]
@@ -19390,6 +20850,8 @@ mod tests {
         assert_eq!(app.panels[1].cursor, 1);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::F(10));
+        assert!(app.running, "it asks first");
+        press(&mut app, KeyCode::Enter);
         assert!(!app.running);
     }
 
@@ -21362,6 +22824,8 @@ mod tests {
             ] {
                 let (_t, mut app, _f) = env();
                 press_mods(&mut app, code, mods);
+                assert!(app.running, "{code:?}: asks first");
+                press(&mut app, KeyCode::Enter);
                 assert!(!app.running, "{code:?}");
                 assert_eq!(app.cd_on_exit, cd, "{code:?} {mods:?}");
             }
@@ -21372,6 +22836,8 @@ mod tests {
             let (_t, mut app, _f) = env();
             app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
             press_mods(&mut app, KeyCode::F(10), KeyModifiers::SHIFT);
+            assert!(app.running, "asks first");
+            press(&mut app, KeyCode::Enter);
             assert!(!app.running && !app.cd_on_exit);
         }
     }
@@ -22104,6 +23570,7 @@ mod tests {
                     title,
                     message,
                     danger,
+                    ..
                 },
                 _,
             )) = app.dialog.clone()
@@ -22696,7 +24163,10 @@ mod tests {
             });
             let mut err = Vec::new();
             assert!(app.quit_uploads(Duration::from_secs(5), &mut err));
-            assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+            // it only says it waits; nothing went wrong
+            let text = String::from_utf8_lossy(&err).to_string();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains("기다리는 중"), "{text}");
             assert!(!app.has_uploads());
         }
 
@@ -22713,10 +24183,7 @@ mod tests {
                 "an unfinished upload fails the exit code"
             );
             let text = String::from_utf8(err).unwrap();
-            assert!(
-                text.starts_with("hdir: 업로드가 끝나지 않음: a.txt"),
-                "{text}"
-            );
+            assert!(text.contains("hdir: 업로드가 끝나지 않음: a.txt"), "{text}");
             assert!(
                 text.contains("원격 대상: prod-web:/srv/data/a.txt"),
                 "{text}"
@@ -26400,11 +27867,9 @@ mod tests {
             assert!(app.running, "asks first");
             match &app.dialog.as_ref().unwrap().0 {
                 Dialog::Confirm { message, .. } => {
-                    assert!(message[0].contains("실행 중 1개, 대기 1개"), "{message:?}");
-                    assert!(
-                        message[1].contains("대기 중인 작업은 버립니다"),
-                        "{message:?}"
-                    );
+                    let text = message.join("\n");
+                    assert!(text.contains("실행 중 1개, 대기 1개"), "{text}");
+                    assert!(text.contains("대기 중인 작업은"), "{text}");
                 }
                 d => panic!("{d:?}"),
             }
@@ -26429,9 +27894,13 @@ mod tests {
 
         #[test]
         fn quit_without_jobs_does_not_ask() {
+            // HDIR-162: with nothing running it asks like everywhere (and
+            // `confirm_quit = false` quits at once, see below)
             let (_t, mut app) = fixture_job();
             press(&mut app, KeyCode::F(10));
-            assert!(!app.running && app.dialog.is_none());
+            assert!(app.running && quit_text(&app).is_some());
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
         }
 
         #[test]
@@ -28275,6 +29744,560 @@ mod tests {
                 "{lines}"
             );
         }
+
+        // ---- HDIR-162 x HDIR-174: one quit question ----
+
+        fn quit_text(app: &App) -> Option<(bool, bool, String)> {
+            match &app.dialog {
+                Some((
+                    Dialog::Confirm {
+                        danger, message, ..
+                    },
+                    PendingAction::Quit { cd, .. },
+                )) => Some((*cd, *danger, message.join("\n"))),
+                _ => None,
+            }
+        }
+
+        /// Job 1 running (held at its question) and job 2 waiting behind it.
+        fn one_running_one_waiting() -> (TempDir, App) {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            assert_eq!(app.queue.waiting(), 1);
+            (tmp, app)
+        }
+
+        #[test]
+        fn quitting_with_jobs_is_the_one_red_question_with_the_counts() {
+            let (_tmp, mut app) = one_running_one_waiting();
+            press(&mut app, KeyCode::F(10));
+            assert!(app.running, "asks first");
+            let (cd, danger, text) = quit_text(&app).expect("the quit question");
+            assert!(cd && danger, "{text}");
+            assert!(text.contains("hdir를 끝낼까요?"), "{text}");
+            assert!(text.contains("실행 중 1개, 대기 1개"), "{text}");
+            assert!(text.contains("대기 중인 작업은"), "{text}");
+            assert!(text.contains("5초"), "{text}");
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                app.refresh_quit_question();
+                let (_, _, text) = quit_text(&app).unwrap();
+                assert!(text.contains("running 1, waiting 1"), "{text}");
+            });
+        }
+
+        #[test]
+        fn confirm_quit_off_still_asks_when_jobs_run_or_wait() {
+            let (_tmp, mut app) = one_running_one_waiting();
+            app.settings.confirm_quit = false;
+            for k in [KeyCode::F(10), KeyCode::Char('q')] {
+                press(&mut app, k);
+                assert!(app.running, "{k:?}");
+                assert!(quit_text(&app).is_some(), "{k:?}: asks");
+                press(&mut app, KeyCode::Esc);
+                assert!(app.running && app.dialog.is_none());
+            }
+            assert_eq!(app.queue.waiting(), 1, "cancelling keeps every job");
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::F(10)); // the second quit key confirms
+            assert!(!app.running);
+            assert_eq!(app.queue.waiting(), 0, "the waiting job is dropped");
+        }
+
+        #[test]
+        fn confirm_quit_off_without_jobs_quits_at_once_and_so_it_does_with_a_task() {
+            let (_tmp, mut app) = fixture_job();
+            app.settings.confirm_quit = false;
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running && app.dialog.is_none());
+            // 162's behaviour is kept for a background task and uploads: they
+            // are not queue jobs, quitting does not ask when asking is off
+            let (_tmp, mut app) = fixture_job();
+            app.settings.confirm_quit = false;
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Undo,
+            });
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_confirmed_quit_cancels_the_running_job_and_drops_the_waiting_ones() {
+            let (tmp, mut app) = one_running_one_waiting();
+            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.running);
+            assert_eq!(app.queue.waiting(), 0);
+            let mut out = Vec::new();
+            assert!(app.quit_jobs(Duration::from_secs(5), &mut out));
+            assert!(!tmp.path().join("dst/b.txt").exists());
+        }
+
+        #[test]
+        fn the_tick_after_a_confirmed_quit_starts_nothing_and_asks_nothing() {
+            // a waiting job, a held delete and a question: none may begin
+            let (tmp, mut app) = one_running_one_waiting();
+            // a delete waiting behind them
+            focus(&mut app, "b.txt");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.queue.waiting() >= 1);
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running);
+            let waiting_ids: Vec<_> = app.queue.rows().iter().map(|j| j.id).collect();
+            release(&mut app); // the running job can end now
+            for _ in 0..50 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.job.as_ref().is_some_and(|j| j.id == waiting_ids[0]));
+            assert!(app.task.is_none(), "no delete started");
+            assert!(app.dialog.is_none(), "no question opened");
+            assert!(tmp.path().join("src/b.txt").exists());
+            assert!(!tmp.path().join("dst/b.txt").exists());
+            let mut out = Vec::new();
+            assert!(app.quit_jobs(Duration::from_secs(5), &mut out));
+        }
+
+        /// A running job (held at its question) with the real guard on the
+        /// injected clock.
+        fn running_with_guard() -> (TempDir, App) {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            (tmp, app)
+        }
+
+        #[test]
+        fn a_failed_file_job_fails_the_exit_and_says_so_once() {
+            let (_tmp, mut app) = fixture_job();
+            let t = tempfile::tempdir().unwrap();
+            let handle = JobHandle::spawn(JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![t.path().join("no such 한글 'file'")],
+                dest_dir: t.path().to_path_buf(),
+            });
+            while !handle.is_finished() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.job = Some(RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            });
+            app.quit(true);
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.matches("파일 작업 오류").count(), 1, "{said}");
+        }
+
+        #[test]
+        fn a_delete_that_fails_during_the_exit_wait_is_reported_and_fails_the_exit() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            tx.send(BgResult::Trash(crate::trash::TrackedDelete {
+                results: vec![(
+                    PathBuf::from("x"),
+                    Err("denied \u{1b}[2J 'x'\nfake line".into()),
+                )],
+                undo: vec![],
+                lost: 0,
+            }))
+            .unwrap();
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.contains("denied"), "{said}");
+            assert!(
+                !said.chars().any(|c| c.is_control() && c != '\n'),
+                "{said:?}"
+            );
+            assert_eq!(said.lines().count(), 1, "one line, no forged one: {said:?}");
+            // said once: a second call has nothing to add
+            let mut again = Vec::new();
+            assert!(app.quit_jobs(Duration::from_millis(10), &mut again));
+            assert!(again.is_empty());
+        }
+
+        #[test]
+        fn a_delete_whose_worker_dies_during_the_exit_wait_is_reported_too() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let meta = tasks::Meta {
+                kind: tasks::Kind::Trash,
+                destructive: true,
+                ..Default::default()
+            };
+            let id = app.queue.enqueue(meta, dummy_queued()).id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            drop(tx);
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_secs(5), &mut out));
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.matches("삭제 작업이 중단됨").count(), 1, "{said}");
+        }
+
+        #[test]
+        fn the_delete_shares_the_one_exit_deadline_with_the_file_job() {
+            let (_tmp, mut app) = fixture_job();
+            let t = tempfile::tempdir().unwrap();
+            let (src, dst) = (t.path().join("s"), t.path().join("d"));
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("big.bin"), vec![7u8; 3 << 20]).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+            let rx = std::sync::Mutex::new(rx);
+            let hook: crate::job::ChunkHook = Arc::new(move |_| {
+                let _ = reached_tx.send(());
+                let _ = rx.lock().unwrap().recv();
+            });
+            let handle = JobHandle::spawn_with(
+                JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![src.join("big.bin")],
+                    dest_dir: dst,
+                },
+                Some(hook),
+            );
+            app.job = Some(RunningJob {
+                handle,
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                id: 0,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+                src_server: None,
+            });
+            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            // a delete that never ends
+            let (_keep, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            // the file job lets go after 1 s of the 2 s there are
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(tx);
+            });
+            let start = Instant::now();
+            assert!(!app.quit_jobs(Duration::from_secs(2), &mut Vec::new()));
+            assert!(
+                start.elapsed() < Duration::from_millis(2800),
+                "one deadline, not one per wait: {:?}",
+                start.elapsed()
+            );
+        }
+
+        #[test]
+        fn esc_esc_at_the_quit_question_does_not_cancel_the_running_job() {
+            let (_tmp, mut app) = running_with_guard();
+            press(&mut app, KeyCode::F(10));
+            press(&mut app, KeyCode::Esc); // cancels the quit question
+            assert!(app.dialog.is_none());
+            // a held Esc keeps coming: each one slides the guard
+            for _ in 0..6 {
+                advance(300);
+                press(&mut app, KeyCode::Esc);
+                assert!(!app.job.as_ref().unwrap().cancelling, "job stays");
+            }
+            // another key ends the guard: the next Esc is a real Esc
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.job.as_ref().unwrap().cancelling);
+        }
+
+        #[test]
+        fn an_esc_after_a_pause_cancels_the_job_again_and_n_has_the_same_guard() {
+            for k in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::F(10));
+                press(&mut app, k);
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Esc);
+                assert!(app.job.as_ref().unwrap().cancelling, "{k:?}");
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::F(10));
+                press(&mut app, k);
+                advance(50);
+                press(&mut app, KeyCode::Esc);
+                assert!(!app.job.as_ref().unwrap().cancelling, "{k:?}");
+            }
+        }
+
+        #[test]
+        fn typing_q_y_fast_with_jobs_running_does_not_quit_and_f10_f10_still_does() {
+            for second in ['y', 'q'] {
+                let (_tmp, mut app) = running_with_guard();
+                press(&mut app, KeyCode::Char('q'));
+                advance(100);
+                press(&mut app, KeyCode::Char(second));
+                assert!(app.running, "{second}: typed too fast to be an answer");
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Char(second));
+                assert!(!app.running, "{second}: after a pause it answers");
+                app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+            }
+            let (_tmp, mut app) = running_with_guard();
+            press(&mut app, KeyCode::F(10));
+            advance(10);
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running);
+            app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+            // nothing to lose: `q` `y` is as fast as ever
+            let (_tmp, mut app) = fixture_job();
+            app.mono = fake_mono;
+            app.ask_guard = Duration::from_millis(GUARD);
+            press(&mut app, KeyCode::Char('q'));
+            press(&mut app, KeyCode::Char('y'));
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn a_held_y_or_enter_never_answers_the_quit_question() {
+            for code in [KeyCode::Char('y'), KeyCode::Enter] {
+                let (_tmp, mut app) = fixture_job();
+                press(&mut app, KeyCode::F(10));
+                app.handle_key(KeyEvent::new_with_kind(
+                    code,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ));
+                assert!(app.running && quit_text(&app).is_some(), "{code:?}");
+                press(&mut app, code);
+                assert!(!app.running, "{code:?}: a real press does");
+            }
+        }
+
+        #[test]
+        fn a_rename_notice_after_the_quit_is_kept_for_the_exit_not_opened() {
+            let (_tmp, mut app) = fixture_job();
+            app.quit(true);
+            app.notice_stranded("boom", &[("a.tmp".into(), "a.txt".into())]);
+            assert!(app.dialog.is_none());
+            assert_eq!(app.leftover_notices().len(), 1);
+            // one that was already waiting does not open either
+            let (_tmp, mut app) = fixture_job();
+            app.stranded_waiting
+                .push(("boom".into(), vec![("a.tmp".into(), "a.txt".into())]));
+            app.quit(true);
+            app.tick();
+            assert!(app.dialog.is_none());
+            assert_eq!(app.leftover_notices().len(), 1);
+        }
+
+        #[test]
+        fn nothing_starts_or_opens_in_a_tick_once_the_app_is_stopping() {
+            // a question waiting for its turn
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            let id = app.job.as_ref().unwrap().id;
+            app.pending_conflict = Some(tmp.path().join("dst/a.txt"));
+            app.ask_fresh = Some(id);
+            app.ask_wanted = Some(id);
+            app.quit(true);
+            app.tick();
+            assert!(app.dialog.is_none(), "{:?}", app.dialog);
+            // a job that turns up in the queue after the quit never starts
+            let (_t2, mut app) = fixture_job();
+            app.quit(true);
+            let id = app.queue.enqueue(tasks::Meta::default(), dummy_queued()).id;
+            app.tick();
+            assert!(app.job.is_none() && app.task.is_none());
+            assert_eq!(state_of(&app, id), State::Waiting);
+            let mut out = Vec::new();
+            app.quit_jobs(Duration::from_secs(5), &mut out);
+        }
+
+        #[test]
+        fn a_question_that_arrives_over_the_quit_question_does_not_replace_it() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+            app.panels[1].reload();
+            confirm(&mut app, KeyCode::F(5), "a.txt");
+            press(&mut app, KeyCode::F(10)); // before the worker asks
+            assert!(quit_text(&app).is_some() || app.dialog.is_some());
+            if quit_text(&app).is_none() {
+                // the question was faster: send it back, then ask to quit
+                press(&mut app, KeyCode::F(10));
+            }
+            for _ in 0..100 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(quit_text(&app).is_some(), "{:?}", app.dialog);
+            // cancelling the quit leaves the question reachable
+            press(&mut app, KeyCode::Esc);
+            assert!(app.running && app.dialog.is_none());
+            assert!(app.pending_conflict.is_some(), "the question waits");
+            assert!(!app.job.as_ref().unwrap().cancelling, "the job goes on");
+            open_question(&mut app);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            press(&mut app, KeyCode::Char('s'));
+            wait_idle(&mut app);
+        }
+
+        #[test]
+        fn a_quit_key_sends_a_waiting_question_back_and_a_second_one_quits() {
+            let key = KeyCode::F(10);
+            let (_tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            press(&mut app, key);
+            assert!(quit_text(&app).is_some(), "the quit question is open");
+            assert!(app.pending_conflict.is_some(), "the question waits");
+            press(&mut app, key);
+            assert!(!app.running);
+            let mut out = Vec::new();
+            app.quit_jobs(Duration::from_secs(5), &mut out);
+        }
+
+        #[test]
+        fn typing_q_over_a_question_cannot_go_on_to_quit_by_accident() {
+            // `q` is a plain letter bound in the panel: it opens the quit
+            // question over a question that opened by itself. What the user
+            // types next ("yes ...", Enter) must not confirm it.
+            for next in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('q')] {
+                let (_tmp, mut app) = question_at_t0();
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Char('q'));
+                assert!(quit_text(&app).is_some(), "{next:?}: q opens it");
+                for _ in 0..8 {
+                    advance(120);
+                    press(&mut app, next);
+                    assert!(app.running, "{next:?}: typing never quits");
+                }
+                // after a real pause the user answers: y quits
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Char('y'));
+                assert!(!app.running, "{next:?}: a deliberate y quits");
+                let mut out = Vec::new();
+                app.quit_jobs(Duration::from_secs(5), &mut out);
+            }
+        }
+
+        #[test]
+        fn esc_and_n_cancel_the_quit_question_even_inside_the_guard() {
+            for k in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (_tmp, mut app) = question_at_t0();
+                advance(GUARD + 1);
+                press(&mut app, KeyCode::Char('q'));
+                advance(50);
+                press(&mut app, k);
+                assert!(app.running && app.dialog.is_none(), "{k:?}");
+                finish_by_skipping(&mut app);
+            }
+        }
+
+        #[test]
+        fn a_quit_key_that_is_no_typing_has_no_guard() {
+            // F10 is deliberate: a double tap quits at once
+            let (_tmp, mut app) = question_at_t0();
+            advance(GUARD + 1);
+            press(&mut app, KeyCode::F(10));
+            advance(10);
+            press(&mut app, KeyCode::F(10));
+            assert!(!app.running);
+            let mut out = Vec::new();
+            app.quit_jobs(Duration::from_secs(5), &mut out);
+        }
+
+        #[test]
+        fn leftover_rename_notices_are_safe_to_print() {
+            let (_tmp, mut app) = fixture_job();
+            press(&mut app, KeyCode::Char(':'));
+            app.notice_stranded("boom\x1b[2J", &[("a\nb.tmp".into(), "c\x1b.txt".into())]);
+            let left = app.leftover_notices();
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(!left[0].chars().any(|c| c.is_control()), "{:?}", left[0]);
+            assert!(left[0].contains("a?b.tmp"), "{:?}", left[0]);
+        }
+
+        #[test]
+        fn the_exit_wait_reports_each_thing_once() {
+            let (_tmp, mut app) = fixture_job();
+            let mut out = Vec::new();
+            assert!(app.quit_jobs(Duration::from_millis(50), &mut out));
+            assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+            // a delete that cannot be stopped and does not end in time
+            let (_tx, rx) = std::sync::mpsc::channel::<BgResult>();
+            let id = app
+                .queue
+                .enqueue(
+                    tasks::Meta {
+                        kind: tasks::Kind::Trash,
+                        destructive: true,
+                        ..Default::default()
+                    },
+                    dummy_queued(),
+                )
+                .id;
+            app.queue.next_start();
+            app.task_job = Some(id);
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Trash,
+            });
+            app.quit(true);
+            let started = Instant::now();
+            assert!(!app.quit_jobs(Duration::from_millis(100), &mut out));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "one bounded wait"
+            );
+            let text = String::from_utf8_lossy(&out).to_string();
+            assert_eq!(text.matches("삭제가 일부만").count(), 1, "{text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
+        }
     }
 
     mod command_palette {
@@ -28961,6 +30984,18 @@ mod tests {
 
         fn rel(parts: &[&str]) -> PathBuf {
             parts.iter().collect()
+        }
+
+        #[test]
+        fn tilde_leaves_a_list_of_the_home_folder_itself() {
+            let mut f = fx();
+            f.app.home_dir = Some(f.root.clone());
+            feed(&mut f, "a.txt");
+            assert!(f.app.panels[0].is_list());
+            press(&mut f.app, KeyCode::Char('~'));
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root);
         }
 
         fn cursor_to(app: &mut App, idx: usize, rel: &Path) {
