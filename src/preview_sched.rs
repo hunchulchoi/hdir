@@ -1,0 +1,979 @@
+//! Scheduling logic for the preview worker: a cap on running workers, a
+//! result cache and the read-ahead pick. Pure state, no IO and no threads;
+//! `app.rs` wires it to the real workers.
+//!
+//! Paths are always handed in complete by the caller (never `cwd + name`
+//! built here), so a virtual listing can name the real file.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::preview::Preview;
+
+/// Preview workers that may run at once. A worker stuck on a slow mount is
+/// not waited for, but the threads must not pile up: three is enough to
+/// ride over a couple of stuck reads and still bounds the cost.
+pub const MAX_WORKERS: usize = 3;
+/// Workers past [`STUCK_AFTER`] that are given up and left to finish.
+pub const MAX_ABANDONED: usize = 3;
+/// A local read running this long is taken as stuck (a hung mount).
+pub const STUCK_AFTER: Duration = Duration::from_secs(10);
+/// A remote read has its own 30 s ssh timeout: it is only given up after.
+pub const REMOTE_STUCK_AFTER: Duration = Duration::from_secs(40);
+/// Cached previews kept (a preview is at most ~200 short lines).
+pub const CACHE_ENTRIES: usize = 64;
+/// Rough bytes the cached previews may hold together.
+pub const CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Runs a read; a panic becomes an error result, so the worker still
+/// reports back and frees its slot.
+pub fn guarded(read: impl FnOnce() -> Preview) -> Preview {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        Preview::Error(crate::i18n::t("미리보기 실패", "Preview failed").into())
+    })
+}
+
+/// Counts running workers against a cap. A worker past its own deadline
+/// is given up (its slot freed) so a slow mount does not hold the preview,
+/// but at most `max_abandoned` such threads are left behind: threads stay
+/// bounded by `max + max_abandoned`. When every slot and every abandoned
+/// place is taken by reads that never end, nothing new starts
+/// ([`Self::locked`]) until one of them does.
+#[derive(Debug)]
+pub struct Workers {
+    /// Running worker ids and their deadlines.
+    running: HashMap<u64, Instant>,
+    abandoned: HashSet<u64>,
+    next: u64,
+    max: usize,
+    max_abandoned: usize,
+}
+
+impl Workers {
+    pub fn new(max: usize, max_abandoned: usize) -> Self {
+        Self {
+            running: HashMap::new(),
+            abandoned: HashSet::new(),
+            next: 0,
+            max,
+            max_abandoned,
+        }
+    }
+
+    /// Takes a slot when one is free, to be given up after `limit`; the id
+    /// goes back with [`Self::finish`].
+    pub fn try_start(&mut self, now: Instant, limit: Duration) -> Option<u64> {
+        if self.running.len() >= self.max {
+            return None;
+        }
+        self.next += 1;
+        self.running.insert(self.next, now + limit);
+        Some(self.next)
+    }
+
+    /// Gives up the workers past their deadline while the abandoned ones
+    /// are under their cap (the most overdue first); returns their ids.
+    pub fn expire(&mut self, now: Instant) -> Vec<u64> {
+        let mut due: Vec<(u64, Instant)> = self
+            .running
+            .iter()
+            .filter(|(_, d)| now >= **d)
+            .map(|(id, d)| (*id, *d))
+            .collect();
+        // the most overdue first; the older id on a tie (deterministic)
+        due.sort_by_key(|(id, d)| (*d, *id));
+        let room = self.max_abandoned.saturating_sub(self.abandoned.len());
+        due.truncate(room);
+        let ids: Vec<u64> = due.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            self.running.remove(id);
+            self.abandoned.insert(*id);
+        }
+        ids
+    }
+
+    /// The worker `id` reported back (its result may be stale).
+    pub fn finish(&mut self, id: u64) {
+        let known = self.running.remove(&id).is_some() || self.abandoned.remove(&id);
+        debug_assert!(known, "worker {id} finished twice");
+    }
+
+    /// Every slot and every abandoned place is held: nothing can start.
+    pub fn locked(&self) -> bool {
+        self.running.len() >= self.max && self.abandoned.len() >= self.max_abandoned
+    }
+
+    pub fn running(&self) -> usize {
+        self.running.len()
+    }
+
+    pub fn abandoned(&self) -> usize {
+        self.abandoned.len()
+    }
+}
+
+/// What a cached preview is valid for: the file as the panel listing saw
+/// it. A file that changed has another size or time and so misses.
+/// Local files only (a remote or archive entry is never keyed).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl CacheKey {
+    /// `None` without a modified time: such a file is not cached.
+    pub fn new(path: PathBuf, size: u64, modified: Option<SystemTime>) -> Option<Self> {
+        Some(Self {
+            path,
+            size,
+            modified: modified?,
+        })
+    }
+}
+
+fn approx_bytes(p: &Preview) -> usize {
+    let base = std::mem::size_of::<Preview>() + 64;
+    match p {
+        Preview::Text { lines, .. } => base + lines.iter().map(|l| l.len() + 24).sum::<usize>(),
+        Preview::Error(s) | Preview::Info(s) => base + s.len(),
+        _ => base,
+    }
+}
+
+/// Least-recently-used cache of finished previews, bounded by entry count
+/// and by an approximate byte total.
+#[derive(Debug)]
+pub struct PreviewCache {
+    map: HashMap<CacheKey, (Preview, usize, u64)>,
+    max_entries: usize,
+    max_bytes: usize,
+    bytes: usize,
+    clock: u64,
+}
+
+impl PreviewCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            max_entries,
+            max_bytes,
+            bytes: 0,
+            clock: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Present, without counting as a use.
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn get(&mut self, key: &CacheKey) -> Option<Preview> {
+        self.clock += 1;
+        let clock = self.clock;
+        let (p, _, used) = self.map.get_mut(key)?;
+        *used = clock;
+        Some(p.clone())
+    }
+
+    /// Errors are never kept (the next try may succeed), nor is a preview
+    /// bigger than the whole budget.
+    pub fn put(&mut self, key: CacheKey, preview: Preview) {
+        let bytes = approx_bytes(&preview);
+        if matches!(preview, Preview::Error(_)) || bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old, _)) = self.map.remove(&key) {
+            self.bytes -= old;
+        }
+        self.clock += 1;
+        self.map.insert(key, (preview, bytes, self.clock));
+        self.bytes += bytes;
+        while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, b, _)) = self.map.remove(&oldest) {
+                self.bytes -= b;
+            }
+        }
+    }
+}
+
+/// A neighbour worth reading ahead: its real path and cache key.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub key: CacheKey,
+}
+
+/// Read-ahead bookkeeping: one read at a time, nothing tried twice for the
+/// same cursor position (a failed read is not cached, so it must not loop).
+/// A read past its deadline is given up once, so a hung file does not stop
+/// read-ahead, and that file is skipped until its read ends; while a given
+/// up read still runs, a second hung one waits (at most 2 threads).
+#[derive(Debug, Default)]
+pub struct Preloader {
+    running: Option<(u64, Instant, CacheKey)>,
+    abandoned: Option<(u64, CacheKey)>,
+    next: u64,
+    tried: Vec<CacheKey>,
+}
+
+impl Preloader {
+    /// The first candidate to read now with its read id, marking it
+    /// started; `None` while a read runs or when everything is cached,
+    /// tried or hung.
+    pub fn next(
+        &mut self,
+        cands: &[Candidate],
+        cache: &PreviewCache,
+        now: Instant,
+        limit: Duration,
+    ) -> Option<(u64, Candidate)> {
+        if let Some((id, deadline, key)) = &self.running {
+            if self.abandoned.is_some() || now < *deadline {
+                return None;
+            }
+            self.abandoned = Some((*id, key.clone()));
+            self.running = None;
+        }
+        let hung = self.abandoned.as_ref().map(|(_, k)| k);
+        let c = cands.iter().find(|c| {
+            !cache.contains(&c.key) && !self.tried.contains(&c.key) && hung != Some(&c.key)
+        })?;
+        self.next += 1;
+        self.running = Some((self.next, now + limit, c.key.clone()));
+        self.tried.push(c.key.clone());
+        Some((self.next, c.clone()))
+    }
+
+    /// The read `id` reported back.
+    pub fn finish(&mut self, id: u64) {
+        if self.running.as_ref().is_some_and(|(r, _, _)| *r == id) {
+            self.running = None;
+        } else if self.abandoned.as_ref().is_some_and(|(a, _)| *a == id) {
+            self.abandoned = None;
+        }
+    }
+
+    /// The cursor moved: forget what was tried.
+    pub fn reset(&mut self) {
+        self.tried.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview::Preview;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn key(name: &str, size: u64, secs: u64) -> CacheKey {
+        CacheKey::new(
+            PathBuf::from(format!("/d/{name}")),
+            size,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+        )
+        .unwrap()
+    }
+
+    fn text(s: &str) -> Preview {
+        Preview::Text {
+            lines: vec![s.into()],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn a_key_needs_a_modified_time() {
+        assert!(CacheKey::new(PathBuf::from("/a"), 1, None).is_none());
+    }
+
+    fn t0() -> Instant {
+        Instant::now()
+    }
+
+    const STUCK: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn workers_stop_at_the_cap_and_free_a_slot_on_finish() {
+        let now = t0();
+        let mut w = Workers::new(3, 2);
+        let a = w.try_start(now, STUCK).unwrap();
+        assert!(w.try_start(now, STUCK).is_some() && w.try_start(now, STUCK).is_some());
+        assert!(w.try_start(now, STUCK).is_none(), "the fourth waits");
+        assert_eq!(w.running(), 3);
+        w.finish(a);
+        assert!(w.try_start(now, STUCK).is_some());
+        assert_eq!(w.running(), 3);
+    }
+
+    #[test]
+    fn stuck_workers_are_given_up_after_their_deadline_but_threads_stay_bounded() {
+        let now = t0();
+        let mut w = Workers::new(3, 2);
+        let held: Vec<u64> = (0..3).map(|_| w.try_start(now, STUCK).unwrap()).collect();
+        assert!(w.expire(now + STUCK / 2).is_empty(), "not stuck yet");
+        assert!(w.try_start(now + STUCK / 2, STUCK).is_none());
+        // two given up (the cap on abandoned threads), the oldest first
+        assert_eq!(w.expire(now + STUCK).len(), 2);
+        assert_eq!((w.running(), w.abandoned()), (1, 2));
+        assert!(!w.locked());
+        let fresh = w.try_start(now + STUCK, STUCK).unwrap();
+        let other = w.try_start(now + STUCK, STUCK).unwrap();
+        // round two: every slot and every abandoned place is taken
+        assert!(w.expire(now + STUCK * 3).is_empty(), "no room to give up");
+        assert!(w.try_start(now + STUCK * 3, STUCK).is_none());
+        assert!(w.locked(), "3 running + 2 abandoned: locked until one ends");
+        // an abandoned worker reporting late frees its own place, and the
+        // oldest stuck one can then be given up
+        w.finish(held[0]);
+        assert_eq!((w.running(), w.abandoned()), (3, 1));
+        assert_eq!(w.expire(now + STUCK * 3).len(), 1);
+        assert!(w.try_start(now + STUCK * 3, STUCK).is_some());
+        w.finish(fresh);
+        w.finish(other);
+        assert_eq!(w.running(), 1);
+    }
+
+    #[test]
+    fn each_worker_has_its_own_deadline() {
+        let now = t0();
+        let mut w = Workers::new(3, 3);
+        let local = w.try_start(now, STUCK).unwrap();
+        let remote = w.try_start(now, STUCK * 4).unwrap();
+        assert_eq!(w.expire(now + STUCK), vec![local]);
+        assert!(
+            w.expire(now + STUCK * 3).is_empty(),
+            "a slow remote read waits longer"
+        );
+        assert_eq!(w.expire(now + STUCK * 4), vec![remote]);
+    }
+
+    #[test]
+    fn the_cache_hits_only_on_the_same_size_and_time() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        c.put(key("a", 5, 1), text("x"));
+        assert_eq!(c.get(&key("a", 5, 1)), Some(text("x")));
+        assert_eq!(c.get(&key("a", 6, 1)), None, "size changed");
+        assert_eq!(c.get(&key("a", 5, 2)), None, "time changed");
+        assert_eq!(c.get(&key("b", 5, 1)), None, "other path");
+    }
+
+    #[test]
+    fn errors_are_never_cached() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        c.put(key("a", 5, 1), Preview::Error("boom".into()));
+        assert_eq!(c.len(), 0);
+        assert!(!c.contains(&key("a", 5, 1)));
+    }
+
+    #[test]
+    fn the_least_recently_used_entry_goes_first() {
+        let mut c = PreviewCache::new(2, 1 << 20);
+        c.put(key("a", 1, 1), text("a"));
+        c.put(key("b", 1, 1), text("b"));
+        assert!(c.get(&key("a", 1, 1)).is_some()); // a is now newer than b
+        c.put(key("c", 1, 1), text("c"));
+        assert_eq!(c.len(), 2);
+        assert!(c.contains(&key("a", 1, 1)));
+        assert!(!c.contains(&key("b", 1, 1)));
+        assert!(c.contains(&key("c", 1, 1)));
+    }
+
+    #[test]
+    fn the_byte_budget_evicts_old_entries_and_skips_huge_ones() {
+        let big = |n: usize| text(&"x".repeat(n));
+        let mut c = PreviewCache::new(100, 1000);
+        c.put(key("a", 1, 1), big(300));
+        c.put(key("b", 1, 1), big(300));
+        c.put(key("c", 1, 1), big(300));
+        assert!(
+            !c.contains(&key("a", 1, 1)),
+            "oldest dropped for the budget"
+        );
+        assert!(c.contains(&key("b", 1, 1)) && c.contains(&key("c", 1, 1)));
+        c.put(key("huge", 1, 1), big(5000));
+        assert!(
+            !c.contains(&key("huge", 1, 1)),
+            "larger than the whole budget"
+        );
+        assert!(c.bytes() <= 1000);
+    }
+
+    #[test]
+    fn putting_a_key_again_replaces_it_without_double_counting() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        c.put(key("a", 1, 1), text("old"));
+        let one = c.bytes();
+        c.put(key("a", 1, 1), text("old"));
+        assert_eq!((c.len(), c.bytes()), (1, one));
+    }
+
+    fn cand(name: &str) -> Candidate {
+        Candidate {
+            path: PathBuf::from(format!("/d/{name}")),
+            key: key(name, 1, 1),
+        }
+    }
+
+    #[test]
+    fn the_preloader_takes_the_first_candidate_not_cached_yet() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        c.put(key("below", 1, 1), text("b"));
+        let (_, got) = p
+            .next(&[cand("below"), cand("above")], &c, t0(), STUCK)
+            .unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/above"));
+    }
+
+    #[test]
+    fn the_preloader_runs_one_at_a_time_and_does_not_retry_a_failure() {
+        let now = t0();
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let cands = [cand("below"), cand("above")];
+        let (id, got) = p.next(&cands, &c, now, STUCK).unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/below"));
+        assert!(p.next(&cands, &c, now, STUCK).is_none(), "one at a time");
+        p.finish(id);
+        // `below` produced nothing cacheable (an error): move on, do not loop
+        let (id, got) = p.next(&cands, &c, now, STUCK).unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/above"));
+        p.finish(id);
+        assert!(p.next(&cands, &c, now, STUCK).is_none());
+        p.reset();
+        assert!(
+            p.next(&cands, &c, now, STUCK).is_some(),
+            "a new cursor position starts over"
+        );
+    }
+
+    #[test]
+    fn a_stuck_read_ahead_is_given_up_once_and_read_ahead_goes_on() {
+        let now = t0();
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let (stuck, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
+        p.reset(); // the cursor moved
+        assert!(p.next(&[cand("b")], &c, now + STUCK / 2, STUCK).is_none());
+        let (second, got) = p.next(&[cand("b")], &c, now + STUCK, STUCK).unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/b"));
+        // only one read-ahead is ever abandoned: a second stuck one waits
+        p.reset();
+        assert!(p.next(&[cand("c")], &c, now + STUCK * 3, STUCK).is_none());
+        // the first one reports late: its place frees, the running one stays
+        p.finish(stuck);
+        assert!(p.next(&[cand("c")], &c, now + STUCK * 3, STUCK).is_some());
+        p.finish(second);
+    }
+
+    #[test]
+    fn a_file_whose_read_ahead_hung_is_not_read_ahead_again() {
+        let now = t0();
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let (stuck, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
+        p.reset();
+        // given up at the next position, and skipped there and later
+        let (b_id, got) = p
+            .next(&[cand("a"), cand("b")], &c, now + STUCK, STUCK)
+            .unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/b"));
+        p.reset();
+        p.finish(b_id);
+        assert!(p.next(&[cand("a")], &c, now + STUCK, STUCK).is_none());
+        // once it does end it may be tried again
+        p.finish(stuck);
+        p.reset();
+        assert!(p.next(&[cand("a")], &c, now + STUCK, STUCK).is_some());
+    }
+
+    #[test]
+    fn a_panicking_read_becomes_an_error_preview() {
+        let got = guarded(|| panic!("boom"));
+        assert!(matches!(got, Preview::Error(_)), "{got:?}");
+        assert_eq!(guarded(|| text("ok")), text("ok"));
+    }
+}
+
+/// The scheduler wired into the app: stuck workers, the cache, read-ahead.
+#[cfg(test)]
+mod app_tests {
+    use crate::app::App;
+    use crate::config::Mode;
+    use crate::preview::Preview;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A runner that counts reads per file name and holds back the names
+    /// in `held` until released.
+    #[derive(Default)]
+    struct Probe {
+        calls: Mutex<HashMap<String, usize>>,
+        held: Mutex<Vec<String>>,
+        gate: Condvar,
+        entered: AtomicUsize,
+        fail_first: Mutex<Vec<String>>,
+        /// Names whose first read hangs until [`Probe::release`].
+        hold_once: Mutex<Vec<String>>,
+        released: std::sync::atomic::AtomicBool,
+    }
+
+    impl Probe {
+        fn count(&self, name: &str) -> usize {
+            *self.calls.lock().unwrap().get(name).unwrap_or(&0)
+        }
+        fn hold(&self, names: &[&str]) {
+            *self.held.lock().unwrap() = names.iter().map(|s| s.to_string()).collect();
+        }
+        fn fail_first_hold(&self, name: &str) {
+            self.hold_once.lock().unwrap().push(name.into());
+        }
+        fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+            self.held.lock().unwrap().clear();
+            self.gate.notify_all();
+        }
+        fn run(&self, p: &std::path::Path) -> Preview {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            *self.calls.lock().unwrap().entry(name.clone()).or_default() += 1;
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let once = {
+                let mut h = self.hold_once.lock().unwrap();
+                h.iter()
+                    .position(|n| *n == name)
+                    .map(|i| h.remove(i))
+                    .is_some()
+            };
+            while once && !self.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut held = self.held.lock().unwrap();
+            while held.contains(&name) {
+                held = self.gate.wait(held).unwrap();
+            }
+            drop(held);
+            let mut ff = self.fail_first.lock().unwrap();
+            if let Some(i) = ff.iter().position(|n| *n == name) {
+                ff.remove(i);
+                return Preview::Error("first try fails".into());
+            }
+            Preview::Text {
+                lines: vec![format!("content of {name}")],
+                truncated: false,
+            }
+        }
+    }
+
+    fn setup(files: &[&str]) -> (tempfile::TempDir, App, Arc<Probe>) {
+        let t = tempfile::tempdir().unwrap();
+        for f in files {
+            fs::write(t.path().join(f), "x").unwrap();
+        }
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.set_mode(Mode::Dev);
+        app.preview_debounce = Duration::ZERO;
+        app.preview.ahead_delay = Duration::ZERO;
+        let probe = Arc::new(Probe::default());
+        let p = Arc::clone(&probe);
+        app.preview_runner = Arc::new(move |path| p.run(path));
+        (t, app, probe)
+    }
+
+    fn cursor_to(app: &mut App, name: &str) {
+        let panel = app.active_panel_mut();
+        panel.cursor = panel.entries.iter().position(|e| e.name == name).unwrap();
+    }
+
+    fn wait_until(app: &mut App, what: &str, mut ok: impl FnMut(&mut App) -> bool) {
+        let start = Instant::now();
+        loop {
+            app.tick();
+            if ok(app) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out: {what}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn shows(app: &App, name: &str) -> bool {
+        matches!(app.preview_shown(), Some(Preview::Text { lines, .. })
+            if lines[0] == format!("content of {name}"))
+    }
+
+    fn show(app: &mut App, name: &str) {
+        cursor_to(app, name);
+        wait_until(app, name, |a| shows(a, name));
+    }
+
+    #[test]
+    fn a_stuck_worker_does_not_block_the_preview_of_the_next_position() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt"]);
+        probe.hold(&["a.txt"]);
+        cursor_to(&mut app, "a.txt");
+        wait_until(&mut app, "a started", |_| probe.count("a.txt") == 1);
+        show(&mut app, "b.txt");
+        probe.release();
+    }
+
+    #[test]
+    fn running_workers_never_exceed_the_cap_and_the_newest_waits_its_turn() {
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+        let (_t, mut app, probe) = setup(&names);
+        probe.hold(&names);
+        for n in &names[..4] {
+            cursor_to(&mut app, n);
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            probe.entered.load(Ordering::SeqCst),
+            super::MAX_WORKERS,
+            "the fourth position waits for a free slot"
+        );
+        cursor_to(&mut app, "e.txt");
+        for _ in 0..5 {
+            app.tick();
+        }
+        assert_eq!(probe.entered.load(Ordering::SeqCst), super::MAX_WORKERS);
+        probe.release();
+        wait_until(&mut app, "newest shown", |a| shows(a, "e.txt"));
+        assert_eq!(probe.count("d.txt"), 0, "skipped positions are not read");
+    }
+
+    #[test]
+    fn a_stale_result_does_not_cover_the_newer_position() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt"]);
+        probe.hold(&["a.txt"]);
+        show_after_stuck(&mut app, &probe);
+        probe.release();
+        for _ in 0..20 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(shows(&app, "b.txt"), "{:?}", app.preview_shown());
+    }
+
+    #[test]
+    fn every_slot_stuck_is_given_up_after_the_deadline_and_a_new_position_shows() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        app.preview.stuck_after = Duration::from_millis(50);
+        probe.hold(&["a.txt", "b.txt", "c.txt"]);
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            cursor_to(&mut app, n);
+            wait_until(&mut app, n, |_| probe.count(n) == 1);
+        }
+        assert_eq!(probe.entered.load(Ordering::SeqCst), super::MAX_WORKERS);
+        show(&mut app, "d.txt");
+        probe.release();
+    }
+
+    #[test]
+    fn when_every_place_is_held_by_hung_reads_it_says_so_and_recovers() {
+        let names = [
+            "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
+        ];
+        let (_t, mut app, probe) = setup(&names);
+        app.preview.stuck_after = Duration::from_millis(30);
+        probe.hold(&names[..6]);
+        // round one is given up, round two fills the slots again
+        for n in &names[..6] {
+            cursor_to(&mut app, n);
+            wait_until(&mut app, n, |_| probe.count(n) == 1);
+        }
+        cursor_to(&mut app, "g.txt");
+        wait_until(&mut app, "the notice", |a| {
+            matches!(a.preview_shown(), Some(Preview::Info(_)))
+        });
+        assert_eq!(probe.count("g.txt"), 0, "no seventh thread");
+        probe.release();
+        wait_until(&mut app, "g shown", |a| shows(a, "g.txt"));
+    }
+
+    #[test]
+    fn the_position_whose_own_read_hung_is_read_again_on_a_free_slot() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        app.preview.stuck_after = Duration::from_millis(30);
+        probe.fail_first_hold("a.txt");
+        cursor_to(&mut app, "a.txt");
+        wait_until(&mut app, "a shown by the second read", |a| {
+            shows(a, "a.txt")
+        });
+        assert_eq!(probe.count("a.txt"), 2);
+        probe.release();
+    }
+
+    #[test]
+    fn a_read_that_panics_shows_an_error_and_frees_its_slot() {
+        let (_t, mut app, _probe) = setup(&["a.txt", "b.txt"]);
+        app.preview_runner = Arc::new(|p: &std::path::Path| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "a.txt" {
+                panic!("reader bug");
+            }
+            Preview::Text {
+                lines: vec![format!("content of {name}")],
+                truncated: false,
+            }
+        });
+        cursor_to(&mut app, "a.txt");
+        wait_until(&mut app, "error", |a| {
+            matches!(a.preview_shown(), Some(Preview::Error(_)))
+        });
+        assert_eq!(app.preview.workers.running(), 0);
+        show(&mut app, "b.txt");
+    }
+
+    #[test]
+    fn a_stuck_read_ahead_does_not_stop_read_ahead_at_the_next_position() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        app.preview.stuck_after = Duration::from_millis(50);
+        probe.hold(&["b.txt"]);
+        show(&mut app, "a.txt");
+        wait_until(&mut app, "b read ahead", |_| probe.count("b.txt") == 1);
+        show(&mut app, "c.txt");
+        wait_until(&mut app, "d read ahead", |_| probe.count("d.txt") == 1);
+        probe.release();
+    }
+
+    #[test]
+    fn a_found_files_list_previews_and_caches_each_file_by_its_real_path() {
+        let (t, mut app, _probe) = setup(&[]);
+        for (dir, body) in [("x", "X"), ("y", "Y")] {
+            fs::create_dir(t.path().join(dir)).unwrap();
+            fs::write(t.path().join(dir).join("a.txt"), body).unwrap();
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let r = Arc::clone(&reads);
+        app.preview_runner = Arc::new(move |p: &std::path::Path| {
+            r.lock().unwrap().push(p.to_path_buf());
+            Preview::Text {
+                lines: vec![fs::read_to_string(p).unwrap_or_default()],
+                truncated: false,
+            }
+        });
+        let hits: Vec<crate::search::Hit> = ["x", "y"]
+            .iter()
+            .map(|d| crate::search::Hit {
+                rel: std::path::Path::new(d).join("a.txt"),
+                is_dir: false,
+                line: None,
+                size: None,
+                modified: None,
+            })
+            .collect();
+        let root = app.panels[0].cwd.clone();
+        let session = Arc::new(crate::feed::ListSession::new(
+            root.clone(),
+            "a.txt".into(),
+            false,
+            None,
+        ));
+        let mut entries = crate::feed::entries_from_hits(&hits);
+        for e in &mut entries {
+            e.size = 1;
+            e.modified = Some(std::time::UNIX_EPOCH + Duration::from_secs(1));
+        }
+        app.panels[0].feed_list(session, entries);
+        let at = |app: &App, d: &str| {
+            app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.os_name == std::path::Path::new(d).join("a.txt").as_os_str())
+                .unwrap()
+        };
+        let text = |app: &App| match app.preview_shown() {
+            Some(Preview::Text { lines, .. }) => lines[0].clone(),
+            _ => String::new(),
+        };
+        app.panels[0].cursor = at(&app, "y");
+        wait_until(&mut app, "y shown", |a| text(a) == "Y");
+        // the neighbour (same name, other folder) is read ahead by its path
+        let x = crate::platform::exact(&root.join("x").join("a.txt"));
+        wait_until(&mut app, "x read ahead and cached", |a| {
+            reads.lock().unwrap().contains(&x) && a.preview.cache.len() == 2
+        });
+        let n = reads.lock().unwrap().len();
+        app.panels[0].cursor = at(&app, "x");
+        wait_until(&mut app, "x shown", |a| text(a) == "X");
+        assert_eq!(reads.lock().unwrap().len(), n, "x came from the cache");
+    }
+
+    fn show_after_stuck(app: &mut App, probe: &Probe) {
+        cursor_to(app, "a.txt");
+        wait_until(app, "a started", |_| probe.count("a.txt") == 1);
+        show(app, "b.txt");
+    }
+
+    #[test]
+    fn coming_back_to_a_file_shows_it_from_the_cache_without_reading() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        show(&mut app, "a.txt");
+        show(&mut app, "d.txt");
+        let before = probe.count("a.txt");
+        cursor_to(&mut app, "a.txt");
+        app.tick();
+        assert!(shows(&app, "a.txt"), "no waiting for a worker");
+        assert_eq!(probe.count("a.txt"), before);
+    }
+
+    #[test]
+    fn a_file_whose_size_changed_is_read_again_after_the_list_reloads() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        show(&mut app, "a.txt");
+        show(&mut app, "d.txt");
+        let before = probe.count("a.txt");
+        let path = app.active_panel().cwd.join("a.txt");
+        fs::write(&path, "now much longer").unwrap();
+        app.active_panel_mut().reload();
+        cursor_to(&mut app, "a.txt");
+        app.tick();
+        assert!(!shows(&app, "a.txt"), "a changed file must not hit");
+        wait_until(&mut app, "a again", |a| shows(a, "a.txt"));
+        assert_eq!(probe.count("a.txt"), before + 1);
+    }
+
+    #[test]
+    fn an_unchanged_file_still_hits_after_the_list_reloads() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        show(&mut app, "a.txt");
+        show(&mut app, "d.txt");
+        let before = probe.count("a.txt");
+        app.active_panel_mut().reload();
+        cursor_to(&mut app, "a.txt");
+        app.tick();
+        assert!(shows(&app, "a.txt"));
+        assert_eq!(probe.count("a.txt"), before);
+    }
+
+    #[test]
+    fn an_error_result_is_not_cached() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        *probe.fail_first.lock().unwrap() = vec!["a.txt".into()];
+        cursor_to(&mut app, "a.txt");
+        wait_until(&mut app, "error shown", |a| {
+            matches!(a.preview_shown(), Some(Preview::Error(_)))
+        });
+        show(&mut app, "d.txt");
+        show(&mut app, "a.txt");
+        assert_eq!(probe.count("a.txt"), 2, "read again, not served from cache");
+    }
+
+    #[test]
+    fn once_the_current_preview_is_up_the_neighbours_are_read_ahead() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        show(&mut app, "c.txt");
+        wait_until(&mut app, "both neighbours read", |_| {
+            probe.count("b.txt") == 1 && probe.count("d.txt") == 1
+        });
+        for _ in 0..10 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!((probe.count("a.txt"), probe.count("e.txt")), (0, 0));
+        // stepping down now needs no worker
+        cursor_to(&mut app, "d.txt");
+        app.tick();
+        assert!(shows(&app, "d.txt"));
+    }
+
+    #[test]
+    fn read_ahead_skips_folders_and_the_parent_row() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("adir")).unwrap();
+        fs::write(t.path().join("adir/in.txt"), "x").unwrap();
+        fs::write(t.path().join("b.txt"), "x").unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.set_mode(Mode::Dev);
+        app.preview_debounce = Duration::ZERO;
+        app.preview.ahead_delay = Duration::ZERO;
+        let probe = Arc::new(Probe::default());
+        let p = Arc::clone(&probe);
+        app.preview_runner = Arc::new(move |path| p.run(path));
+        show(&mut app, "b.txt");
+        for _ in 0..15 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(probe.entered.load(Ordering::SeqCst), 1, "only b.txt itself");
+    }
+
+    #[test]
+    fn a_read_ahead_in_progress_does_not_delay_the_users_next_position() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        probe.hold(&["d.txt"]);
+        show(&mut app, "c.txt");
+        wait_until(&mut app, "read-ahead of d is stuck", |_| {
+            probe.count("d.txt") == 1
+        });
+        show(&mut app, "e.txt");
+        probe.release();
+    }
+
+    #[test]
+    fn nothing_is_read_ahead_while_no_preview_is_on_screen() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt"]);
+        app.set_mode(Mode::Classic);
+        cursor_to(&mut app, "b.txt");
+        for _ in 0..15 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(probe.entered.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn names_with_spaces_korean_and_quotes_are_read_ahead_by_their_real_path() {
+        // Windows names cannot hold `"`
+        let odd = if cfg!(windows) {
+            "b한글'.txt"
+        } else {
+            "b한글'\".txt"
+        };
+        let (_t, mut app, probe) = setup(&["a b.txt", odd, "zz.txt"]);
+        show(&mut app, "a b.txt");
+        wait_until(&mut app, "neighbour read", |_| probe.count(odd) == 1);
+    }
+
+    #[test]
+    fn the_read_ahead_waits_until_the_cursor_has_rested() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt"]);
+        app.preview.ahead_delay = Duration::from_secs(3600);
+        show(&mut app, "b.txt");
+        for _ in 0..10 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(probe.entered.load(Ordering::SeqCst), 1);
+    }
+}

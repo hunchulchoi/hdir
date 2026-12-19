@@ -46,7 +46,7 @@ pub fn offer(action: Action) -> Offer {
         | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath
         | OpenIde | OpenTerminal | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
         | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
-        | GoHome => Offer::Yes,
+        | GoHome | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
@@ -66,6 +66,7 @@ pub const ORDER: &[Action] = &{
         Copy,
         Move,
         Delete,
+        DeletePermanent,
         Rename,
         Mkdir,
         View,
@@ -77,6 +78,7 @@ pub const ORDER: &[Action] = &{
         CopyPath,
         OpenIde,
         OpenTerminal,
+        CopyPathMenu,
         MultiRename,
         // selecting
         ToggleSelect,
@@ -464,6 +466,7 @@ mod tests {
             Mkdir,
             Rename,
             Delete,
+            DeletePermanent,
             TrashView,
             Menu,
             Help,
@@ -499,6 +502,7 @@ mod tests {
             CopyPath,
             OpenIde,
             OpenTerminal,
+            CopyPathMenu,
             DirToRight,
             DirToLeft,
             DirSkip,
