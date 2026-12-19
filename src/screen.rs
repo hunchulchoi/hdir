@@ -168,6 +168,14 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
+        Action::Checksum => (
+            "파일 체크섬 계산 (SHA-256, MD5)",
+            "Calculate checksum (SHA-256, MD5)",
+        ),
+        Action::CompareChecksum => (
+            "양쪽 파일 체크섬 비교 (SHA-256, MD5)",
+            "Compare checksums of both files",
+        ),
         Action::DirToRight => ("오른쪽으로 복사로 계획", "Plan copy to the right"),
         Action::DirToLeft => ("왼쪽으로 복사로 계획", "Plan copy to the left"),
         Action::DirSkip => ("건너뛰기 전환", "Toggle skip"),

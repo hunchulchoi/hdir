@@ -106,6 +106,10 @@ pub enum Action {
     CycleColumns,
     /// Copy the full paths of the selection (or cursor entry) to the clipboard.
     CopyPath,
+    /// Compute SHA-256 and MD5 checksums for the cursor file on a background worker.
+    Checksum,
+    /// Compare SHA-256 and MD5 checksums of the left and right cursor files.
+    CompareChecksum,
     /// Folder compare: plan a copy to the right / to the left, skip a row,
     /// clear its plan, run the plan.
     DirToRight,

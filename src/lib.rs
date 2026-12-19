@@ -4,6 +4,7 @@ pub mod app;
 pub mod archive;
 pub mod archive_io;
 pub mod assoc;
+pub mod checksum;
 pub mod classic;
 pub mod cli;
 pub mod clipboard;
