@@ -110,6 +110,14 @@ pub enum Action {
     CopyPath,
     /// Pack the selection (or cursor entry) into a .zip or .tar.gz archive (Alt+F5).
     Pack,
+    /// Toggle execute permission (+x / -x) on Unix targets.
+    ToggleExec,
+    /// Change Unix permission bits (chmod, with optional -R).
+    Chmod,
+    /// Change Unix owner / group (chown, with optional -R).
+    Chown,
+    /// Create a symbolic link (ln -s) on Unix targets.
+    MakeSymlink,
     /// Compute SHA-256 and MD5 checksums for the cursor file on a background worker.
     Checksum,
     /// Compare SHA-256 and MD5 checksums of the left and right cursor files.

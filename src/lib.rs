@@ -41,6 +41,7 @@ pub mod palette;
 pub mod panel;
 pub mod pattern;
 pub mod permdel;
+pub mod perms;
 pub mod places;
 pub mod platform;
 pub mod preview;

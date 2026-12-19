@@ -58,6 +58,12 @@ struct PackJob {
     dest: PathBuf,
 }
 
+/// Background chmod / chown / toggle-exec / symlink job state.
+struct PermJob {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<String, String>>,
+}
+
 /// Background SHA-256 / MD5 calculation state.
 struct ChecksumJob {
     cancel: Arc<AtomicBool>,
@@ -96,6 +102,22 @@ pub enum PendingAction {
     Checksum {
         sha256: String,
         md5: String,
+    },
+    /// chmod input dialog (`755`, `0644 -R`, `rwxr-xr-x`).
+    Chmod {
+        paths: Vec<PathBuf>,
+        remote: Option<Arc<RemoteSession>>,
+    },
+    /// chown input dialog (`user`, `user:group`, `:group`, optional `-R`).
+    Chown {
+        paths: Vec<PathBuf>,
+        remote: Option<Arc<RemoteSession>>,
+    },
+    /// ln -s link name input dialog.
+    MakeSymlink {
+        target: PathBuf,
+        dest_dir: PathBuf,
+        remote: Option<Arc<RemoteSession>>,
     },
     Mkdir {
         at: PanelsAt,
@@ -1185,7 +1207,8 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     if here {
         return match action {
             Move | Mkdir | Rename | Delete | DeletePermanent | Edit | MultiRename | CompareDirs
-            | CompareFiles | FindFiles | Undo | TrashView | Pack => Some(ArchiveBlock::ReadOnly),
+            | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec | Chmod | Chown
+            | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
             | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
             | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum | CompareChecksum
@@ -1533,6 +1556,7 @@ pub struct App {
     clip_osc_tx: Sender<(Vec<u8>, usize)>,
     spawn_rx: Receiver<String>,
     pack: Option<PackJob>,
+    perm: Option<PermJob>,
     checksum: Option<ChecksumJob>,
     pending_checksum: Option<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
@@ -1939,6 +1963,7 @@ impl App {
             spawn_tx,
             spawn_rx,
             pack: None,
+            perm: None,
             checksum: None,
             pending_checksum: None,
             cmd: Arc::new(SystemCmd),
@@ -3698,9 +3723,10 @@ impl App {
     fn open_command_palette(&mut self) {
         self.status = None;
         self.palette_at = Some(self.panels_at());
-        self.palette = Some(crate::palette::Palette::open(
+        self.palette = Some(crate::palette::Palette::open_for(
             &self.settings.keymap,
             self.job.is_some(),
+            crate::perms::panel_caps(&self.active_panel().location).chmod,
             &self.palette_recent,
         ));
     }
@@ -5411,6 +5437,9 @@ impl App {
         if let Some(pk) = self.pack.as_ref() {
             pk.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(pm) = self.perm.as_ref() {
+            pm.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The quit question is open: nothing may take over the terminal now.
@@ -5438,6 +5467,11 @@ impl App {
         if let Some(pk) = self.pack.take() {
             pk.cancel.store(true, Ordering::Relaxed);
             let _ = pk.rx.recv_timeout(left);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(pm) = self.perm.take() {
+            pm.cancel.store(true, Ordering::Relaxed);
+            let _ = pm.rx.recv_timeout(left);
         }
         let left = end.saturating_duration_since(Instant::now());
         let over = self.finish_jobs(left);
@@ -6718,6 +6752,15 @@ impl App {
                     pk.cancel.store(true, Ordering::Relaxed);
                     self.status =
                         Some(crate::i18n::t("압축 취소 중…", "Cancelling archive…").into());
+                } else if let Some(pm) = self.perm.as_ref() {
+                    pm.cancel.store(true, Ordering::Relaxed);
+                    self.status = Some(
+                        crate::i18n::t(
+                            "권한/소유자 작업 취소 중…",
+                            "Cancelling permission change…",
+                        )
+                        .into(),
+                    );
                 } else if let Some(cs) = self.checksum.as_ref() {
                     cs.cancel.store(true, Ordering::Relaxed);
                     self.status =
@@ -6848,6 +6891,10 @@ impl App {
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
+            Action::ToggleExec => self.run_toggle_exec(),
+            Action::Chmod => self.open_chmod(),
+            Action::Chown => self.open_chown(),
+            Action::MakeSymlink => self.open_make_symlink(),
             Action::Checksum => self.start_checksum_single(),
             Action::CompareChecksum => self.start_checksum_compare(),
             Action::OpenIde => self.open_in_ide(),
@@ -7286,6 +7333,248 @@ impl App {
     /// write between frames (a frontend without a terminal just never calls it).
     pub fn take_osc52(&mut self) -> Option<Vec<u8>> {
         self.osc_out.pop_front()
+    }
+
+    fn spawn_perm<F>(&mut self, busy_msg: String, work: F)
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Result<String, String> + Send + 'static,
+    {
+        if self.perm.is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "이전 권한/소유자 작업이 아직 진행 중",
+                    "A permission/owner operation is already running",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("hdir-perm".into())
+            .spawn(move || {
+                let _ = tx.send(work(cancel_bg));
+            });
+        match started {
+            Ok(_) => {
+                self.perm = Some(PermJob { cancel, rx });
+                self.status = Some(busy_msg);
+            }
+            Err(e) => {
+                self.status = Some(crate::tr!(
+                    "작업 시작 실패: {e}",
+                    "Failed to start task: {e}"
+                ));
+            }
+        }
+    }
+
+    fn tick_perm(&mut self) -> bool {
+        let Some(pm) = self.perm.as_ref() else {
+            return false;
+        };
+        let res = match pm.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.perm = None;
+                self.status = Some(
+                    crate::i18n::t(
+                        "권한/소유자 작업이 비정상 종료됨",
+                        "Permission/owner worker stopped unexpectedly",
+                    )
+                    .into(),
+                );
+                return true;
+            }
+        };
+        self.perm = None;
+        match res {
+            Ok(msg) => {
+                self.status = Some(msg);
+                self.reload_panel_quiet(0);
+                self.reload_panel_quiet(1);
+            }
+            Err(e) => {
+                self.status = Some(e);
+            }
+        }
+        true
+    }
+
+    fn selected_perm_targets(&self) -> (Vec<PathBuf>, Option<Arc<RemoteSession>>) {
+        let panel = self.active_panel();
+        let remote = panel.location.session().cloned();
+        let names = self.selected_or_current();
+        let paths = names
+            .iter()
+            .map(|n| {
+                if remote.is_some() {
+                    crate::clipboard::full_path(&panel.cwd, n, true)
+                } else {
+                    panel.path_of(n)
+                }
+            })
+            .collect();
+        (paths, remote)
+    }
+
+    /// Quick execute permission toggle (+x / -x) on selected or cursor entries.
+    fn run_toggle_exec(&mut self) {
+        if !crate::perms::panel_caps(&self.active_panel().location).chmod {
+            self.status = Some(
+                crate::i18n::t(
+                    "현재 패널에서는 실행 권한 토글을 지원하지 않음",
+                    "Execute permission toggle is not supported on this panel",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (paths, remote) = self.selected_perm_targets();
+        if paths.is_empty() {
+            return;
+        }
+        let n = paths.len();
+        self.spawn_perm(
+            crate::i18n::t("실행 권한 변경 중…", "Toggling execute permission…").into(),
+            move |_cancel| match remote {
+                Some(sess) => {
+                    crate::remote_ops::toggle_exec(&sess, &paths)?;
+                    Ok(crate::tr!(
+                        "{n}개 항목 실행 권한 전환 완료",
+                        "Toggled execute permission on {n} item(s)"
+                    ))
+                }
+                None => {
+                    let report = crate::perms::local_toggle_exec(&paths)?;
+                    Ok(report.summary("실행 권한 전환", "Execute toggle"))
+                }
+            },
+        );
+    }
+
+    /// Open `chmod` input dialog for selected or cursor entries.
+    fn open_chmod(&mut self) {
+        if !crate::perms::panel_caps(&self.active_panel().location).chmod {
+            self.status = Some(
+                crate::i18n::t(
+                    "현재 패널에서는 chmod를 지원하지 않음",
+                    "chmod is not supported on this panel",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (paths, remote) = self.selected_perm_targets();
+        if paths.is_empty() {
+            return;
+        }
+        let initial = self
+            .active_panel()
+            .current()
+            .filter(|e| e.mode != 0)
+            .map(|e| format!("{:04o}", e.mode & 0o7777))
+            .unwrap_or_else(|| "0644".to_string());
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("권한 변경 (chmod)", "Change permissions (chmod)"),
+                crate::i18n::t(
+                    "8진수/rwx [-R 재귀] (예: 755, 644 -R):",
+                    "Octal/rwx [-R recursive] (e.g. 755, 644 -R):",
+                ),
+                &initial,
+            ),
+            PendingAction::Chmod { paths, remote },
+        ));
+    }
+
+    /// Open `chown` input dialog for selected or cursor entries.
+    fn open_chown(&mut self) {
+        if !crate::perms::panel_caps(&self.active_panel().location).chown {
+            self.status = Some(
+                crate::i18n::t(
+                    "현재 패널에서는 chown을 지원하지 않음",
+                    "chown is not supported on this panel",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (paths, remote) = self.selected_perm_targets();
+        if paths.is_empty() {
+            return;
+        }
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("소유자 변경 (chown)", "Change owner (chown)"),
+                crate::i18n::t(
+                    "소유자[:그룹] [-R 재귀] (예: user:group):",
+                    "owner[:group] [-R recursive] (e.g. user:group):",
+                ),
+                "",
+            ),
+            PendingAction::Chown { paths, remote },
+        ));
+    }
+
+    /// Open `ln -s` dialog creating a symlink in the opposite panel (or active
+    /// panel when the opposite panel is on a different host/type) pointing to
+    /// the cursor entry.
+    fn open_make_symlink(&mut self) {
+        let active = self.active_panel();
+        if !crate::perms::panel_caps(&active.location).symlink {
+            self.status = Some(
+                crate::i18n::t(
+                    "현재 패널에서는 심볼릭 링크 생성을 지원하지 않음",
+                    "Creating symbolic links is not supported on this panel",
+                )
+                .into(),
+            );
+            return;
+        }
+        let Some(entry) = active.current() else {
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            return;
+        }
+        let remote = active.location.session().cloned();
+        let target = if remote.is_some() {
+            crate::clipboard::full_path(&active.cwd, &entry.os_name, true)
+        } else {
+            active.path_of(&entry.os_name)
+        };
+        let other = &self.panels[1 - self.active];
+        let same_side = match (&active.location, &other.location) {
+            (Location::Local, Location::Local) => true,
+            (Location::Remote(a), Location::Remote(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let (dest_dir, suggested) = if same_side && other.cwd != active.cwd {
+            (other.cwd.clone(), entry.name.clone())
+        } else {
+            (active.cwd.clone(), format!("{}.link", entry.name))
+        };
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("심볼릭 링크 생성 (ln -s)", "Create symbolic link (ln -s)"),
+                &crate::tr!(
+                    "대상: {} → 링크 이름 ({}):",
+                    "Target: {} → Link name ({}):",
+                    target.display(),
+                    dest_dir.display()
+                ),
+                &suggested,
+            ),
+            PendingAction::MakeSymlink {
+                target,
+                dest_dir,
+                remote,
+            },
+        ));
     }
 
     /// Alt+F5: prompt for destination `.zip` or `.tar.gz` and pack selected items.
@@ -9956,6 +10245,7 @@ impl App {
             | self.tick_dircmp()
             | self.tick_pack()
             | self.tick_checksum()
+            | self.tick_perm()
             | self.props.tick()
             | self.tick_watch();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -11743,6 +12033,106 @@ impl App {
                 DialogResult::Confirmed,
             ) => {
                 self.start_pack(sources, dest, kind, true);
+            }
+            (PendingAction::Chmod { paths, remote }, DialogResult::Submitted(raw)) => {
+                let spec = match crate::perms::parse_chmod_input(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.status = Some(e);
+                        return;
+                    }
+                };
+                let n = paths.len();
+                let mode = spec.mode;
+                let rec = spec.recursive;
+                self.spawn_perm(
+                    crate::tr!(
+                        "권한 변경 중 ({:04o})…",
+                        "Changing permissions ({:04o})…",
+                        mode
+                    ),
+                    move |cancel| match remote {
+                        Some(sess) => {
+                            crate::remote_ops::chmod(&sess, mode, rec, &paths)?;
+                            Ok(crate::tr!(
+                                "권한 변경 완료 ({:04o}, {n}개)",
+                                "Changed permissions ({:04o}, {n} item(s))",
+                                mode
+                            ))
+                        }
+                        None => {
+                            let report = crate::perms::local_chmod(&paths, mode, rec, &cancel)?;
+                            Ok(report.summary("권한 변경", "chmod"))
+                        }
+                    },
+                );
+            }
+            (PendingAction::Chown { paths, remote }, DialogResult::Submitted(raw)) => {
+                let spec = match crate::perms::parse_chown_input(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.status = Some(e);
+                        return;
+                    }
+                };
+                let arg = spec.to_arg();
+                let rec = spec.recursive;
+                let n = paths.len();
+                self.spawn_perm(
+                    crate::tr!("소유자 변경 중 ({arg})…", "Changing owner ({arg})…"),
+                    move |cancel| match remote {
+                        Some(sess) => {
+                            crate::remote_ops::chown(&sess, &arg, rec, &paths)?;
+                            Ok(crate::tr!(
+                                "소유자 변경 완료 ({arg}, {n}개)",
+                                "Changed owner ({arg}, {n} item(s))"
+                            ))
+                        }
+                        None => {
+                            let report = crate::perms::local_chown(&paths, &spec, &cancel)?;
+                            Ok(report.summary("소유자 변경", "chown"))
+                        }
+                    },
+                );
+            }
+            (
+                PendingAction::MakeSymlink {
+                    target,
+                    dest_dir,
+                    remote,
+                },
+                DialogResult::Submitted(raw),
+            ) => {
+                let name = raw.trim();
+                if let Err(e) = crate::perms::validate_link_name(name) {
+                    self.status = Some(e);
+                    return;
+                }
+                let link_path = if remote.is_some() {
+                    crate::clipboard::full_path(&dest_dir, std::ffi::OsStr::new(name), true)
+                } else {
+                    dest_dir.join(name)
+                };
+                let name_owned = name.to_string();
+                self.spawn_perm(
+                    crate::tr!("심볼릭 링크 생성 중: {name}…", "Creating symlink: {name}…"),
+                    move |_cancel| match remote {
+                        Some(sess) => {
+                            crate::remote_ops::symlink(&sess, &target, &link_path)?;
+                            Ok(crate::tr!(
+                                "심볼릭 링크 생성 완료: {name_owned}",
+                                "Created symlink: {name_owned}"
+                            ))
+                        }
+                        None => {
+                            crate::perms::local_symlink(&target, &link_path)?;
+                            Ok(crate::tr!(
+                                "심볼릭 링크 생성 완료: {name_owned}",
+                                "Created symlink: {name_owned}"
+                            ))
+                        }
+                    },
+                );
             }
             (PendingAction::Checksum { sha256, md5: _ }, DialogResult::Chosen(0)) => {
                 self.copy_raw_text(
@@ -23203,6 +23593,145 @@ mod tests {
             app.panel_action(Action::Pack);
             assert!(app.dialog.is_none());
             assert!(app.status.as_deref().is_some_and(|s| s.contains("원격")));
+        }
+    }
+
+    mod perm_actions {
+        use super::*;
+
+        fn wait_perm(app: &mut App) {
+            let start = std::time::Instant::now();
+            while app.perm.is_some() {
+                assert!(start.elapsed().as_secs() < 10, "perm worker timed out");
+                app.tick_perm();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        fn submit_input(app: &mut App, text: &str) {
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = text.to_string();
+                *cursor = value.chars().count();
+            } else {
+                panic!("expected input dialog, got {:?}", app.dialog);
+            }
+            press(app, KeyCode::Enter);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn local_toggle_exec_chmod_and_symlink_work() {
+            use std::os::unix::fs::MetadataExt;
+            let (t, mut app) = fixture();
+            let other = tempfile::tempdir().unwrap();
+            let f = t.path().join("run.sh");
+            fs::write(&f, "#!/bin/sh\n").unwrap();
+            app.panels[0].reload();
+            app.panels[1].cwd = other.path().to_path_buf();
+            app.panels[1].reload();
+            app.panels[0].cursor = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "run.sh")
+                .unwrap();
+
+            // Chmod 0644 -> ToggleExec -> 0755
+            app.panel_action(Action::Chmod);
+            submit_input(&mut app, "0644");
+            wait_perm(&mut app);
+            assert_eq!(fs::metadata(&f).unwrap().mode() & 0o777, 0o644);
+
+            app.panel_action(Action::ToggleExec);
+            wait_perm(&mut app);
+            assert_eq!(fs::metadata(&f).unwrap().mode() & 0o777, 0o755);
+
+            // MakeSymlink creates symlink in opposite panel
+            app.panel_action(Action::MakeSymlink);
+            submit_input(&mut app, "run-link.sh");
+            wait_perm(&mut app);
+            assert_eq!(
+                fs::canonicalize(fs::read_link(other.path().join("run-link.sh")).unwrap()).unwrap(),
+                fs::canonicalize(&f).unwrap()
+            );
+        }
+
+        #[test]
+        fn remote_chmod_chown_toggle_exec_and_symlink_run_on_all_platforms() {
+            let (_t, mut app) = fixture();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_bg = Arc::clone(&seen);
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(move |argv| {
+                if let Some(last) = argv.last() {
+                    seen_bg.lock().unwrap().push(last.clone());
+                }
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(Arc::clone(&sess));
+            app.panels[0].cwd = PathBuf::from("/srv/app");
+            app.panels[0].entries = vec![crate::panel::Entry {
+                name: "a b.sh".into(),
+                os_name: "a b.sh".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                mode: 0o644,
+                hidden: false,
+                extra: Default::default(),
+            }];
+            app.panels[0].cursor = 0;
+
+            app.panel_action(Action::ToggleExec);
+            wait_perm(&mut app);
+            app.panel_action(Action::Chmod);
+            submit_input(&mut app, "755 -R");
+            wait_perm(&mut app);
+            app.panel_action(Action::Chown);
+            submit_input(&mut app, "www:www");
+            wait_perm(&mut app);
+            app.panel_action(Action::MakeSymlink);
+            submit_input(&mut app, "link.sh");
+            wait_perm(&mut app);
+
+            let cmds = seen.lock().unwrap();
+            assert!(cmds.iter().any(|c| c.contains("chmod -- a+x")), "{cmds:?}");
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("chmod -R -- 0755 \"$p\"")
+                        && c.contains("'/srv/app/a b.sh'")),
+                "{cmds:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("chown -h -- 'www:www' \"$p\"")
+                        && c.contains("'/srv/app/a b.sh'")),
+                "{cmds:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("ln -s -- '/srv/app/a b.sh' '/srv/app/link.sh'")),
+                "{cmds:?}"
+            );
+
+            // Refusal paths: invalid chown, recursive special bits, invalid link name
+            let before = cmds.len();
+            drop(cmds);
+
+            app.panel_action(Action::Chown);
+            submit_input(&mut app, "bad;user");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            app.panel_action(Action::Chmod);
+            submit_input(&mut app, "4755 -R");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            app.panel_action(Action::MakeSymlink);
+            submit_input(&mut app, "../escape");
+            assert!(app.perm.is_none());
+            assert!(app.status.is_some());
+
+            assert_eq!(seen.lock().unwrap().len(), before);
         }
     }
 

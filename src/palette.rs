@@ -18,6 +18,8 @@ pub const MAX_RECENT: usize = 8;
 pub enum Offer {
     /// Always.
     Yes,
+    /// Only when the active panel targets a Unix filesystem (local Unix or remote SSH).
+    UnixTarget,
     /// Only while a copy / move job runs.
     WhileJob,
     /// Never.
@@ -48,6 +50,7 @@ pub fn offer(action: Action) -> Offer {
         | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
         | GoHome | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
+        ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
         | Cancel | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
         | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
@@ -77,6 +80,10 @@ pub const ORDER: &[Action] = &{
         OpenWith,
         CopyPath,
         Pack,
+        ToggleExec,
+        Chmod,
+        Chown,
+        MakeSymlink,
         Checksum,
         CompareChecksum,
         OpenIde,
@@ -185,11 +192,23 @@ impl Palette {
     /// Open on the commands of the panel context under `keymap`.
     /// `job_running`: a copy / move runs (so it can be cancelled).
     pub fn open(keymap: &Keymap, job_running: bool, recent: &[Action]) -> Palette {
+        Self::open_for(keymap, job_running, cfg!(unix), recent)
+    }
+
+    /// Open on the commands of the panel context under `keymap`, filtering
+    /// Unix-only actions by `unix_target` (true for local Unix or remote SSH).
+    pub fn open_for(
+        keymap: &Keymap,
+        job_running: bool,
+        unix_target: bool,
+        recent: &[Action],
+    ) -> Palette {
         let entries = ORDER
             .iter()
             .copied()
             .filter(|a| match offer(*a) {
                 Offer::Yes => true,
+                Offer::UnixTarget => unix_target,
                 Offer::WhileJob => job_running,
                 Offer::No => false,
             })
@@ -504,6 +523,10 @@ mod tests {
             CycleColumns,
             CopyPath,
             Pack,
+            ToggleExec,
+            Chmod,
+            Chown,
+            MakeSymlink,
             Checksum,
             CompareChecksum,
             OpenIde,
@@ -658,13 +681,21 @@ mod tests {
         assert_eq!(r[0], ORDER[MAX_RECENT + 2]);
     }
 
+    fn offered_default(a: Action) -> bool {
+        match offer(a) {
+            Offer::Yes => true,
+            Offer::UnixTarget => cfg!(unix),
+            Offer::WhileJob | Offer::No => false,
+        }
+    }
+
     #[test]
     fn it_lists_every_offered_action_and_the_cancel_job_only_while_one_runs() {
         let p = open();
         let want: Vec<Action> = ORDER
             .iter()
             .copied()
-            .filter(|a| offer(*a) == Offer::Yes)
+            .filter(|a| offered_default(*a))
             .collect();
         assert_eq!(actions(&p), want);
         assert!(!actions(&p).contains(&Action::CancelJob));
@@ -681,7 +712,7 @@ mod tests {
         let rest: Vec<Action> = ORDER
             .iter()
             .copied()
-            .filter(|a| offer(*a) == Offer::Yes && *a != Action::Mkdir && *a != Action::Help)
+            .filter(|a| offered_default(*a) && *a != Action::Mkdir && *a != Action::Help)
             .collect();
         assert_eq!(&got[2..], rest.as_slice());
     }
@@ -1070,6 +1101,24 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (2, 2), (5, 3), (10, 1), (3, 40), (80, 2)] {
             let mut p = open();
             let _ = drawn(&mut p, w, h);
+        }
+    }
+
+    #[test]
+    fn unix_target_actions_hide_on_windows_local_and_show_on_unix_or_remote() {
+        let km = Keymap::default();
+        let unix_p = Palette::open_for(&km, false, true, &[]);
+        let win_p = Palette::open_for(&km, false, false, &[]);
+        let unix_actions = actions(&unix_p);
+        let win_actions = actions(&win_p);
+        for a in [
+            Action::ToggleExec,
+            Action::Chmod,
+            Action::Chown,
+            Action::MakeSymlink,
+        ] {
+            assert!(unix_actions.contains(&a), "unix should include {a:?}");
+            assert!(!win_actions.contains(&a), "windows local should hide {a:?}");
         }
     }
 }
