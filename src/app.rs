@@ -629,14 +629,16 @@ pub struct PreviewState {
     /// the newest wanted path waits for a slot.
     pub(crate) workers: Workers,
     /// Finished previews of local files, keyed by path + size + time.
-    cache: PreviewCache,
+    pub(crate) cache: PreviewCache,
     /// Reads the neighbours of the cursor while the screen is idle.
     preloader: Preloader,
     /// The cursor must have rested this long before a read-ahead starts
     /// (holding an arrow key must not read every file passed).
     pub ahead_delay: Duration,
-    /// A read running this long is given up (its slot freed).
+    /// A local read running this long is given up (its slot freed).
     pub stuck_after: Duration,
+    /// The worker reading `wanted`, while it runs.
+    wanted_worker: Option<u64>,
     /// Results with another id are stale and dropped.
     latest_id: u64,
     shown: Option<(PreviewTarget, Preview)>,
@@ -666,6 +668,7 @@ impl PreviewState {
             preloader: Preloader::default(),
             ahead_delay: Duration::from_millis(150),
             stuck_after: preview_sched::STUCK_AFTER,
+            wanted_worker: None,
             latest_id: 0,
             shown: None,
             tx,
@@ -6161,6 +6164,7 @@ impl App {
             st.wanted = target;
             st.wanted_at = Instant::now();
             st.requested = false;
+            st.wanted_worker = None;
             st.latest_id += 1; // anything in flight is now stale
             st.cancel_in_flight();
             st.preloader.reset();
@@ -6190,22 +6194,36 @@ impl App {
                 changed = true;
             }
         }
+        let now = Instant::now();
+        let gave_up = self.preview.workers.expire(now);
+        if let Some(w) = self.preview.wanted_worker
+            && gave_up.contains(&w)
+        {
+            // the read for this position is stuck: ask again on a free slot
+            self.preview.wanted_worker = None;
+            self.preview.requested = false;
+        }
         if let Some(target) = self.preview.wanted.clone()
             && self.viewer.is_none()
             && !self.preview.requested
         {
             let key = self.preview_key(&target);
             let st = &mut self.preview;
-            let now = Instant::now();
-            st.workers.expire(now, st.stuck_after);
+            // remote and archive reads carry their own timeouts
+            let limit = if target.session.is_some() || target.archive.is_some() {
+                preview_sched::REMOTE_STUCK_AFTER
+            } else {
+                st.stuck_after
+            };
             if let Some(hit) = key.as_ref().and_then(|k| st.cache.get(k)) {
                 st.shown = Some((target, hit));
                 st.requested = true;
                 changed = true;
             } else if st.wanted_at.elapsed() >= self.preview_debounce
-                && let Some(w) = st.workers.try_start(now)
+                && let Some(w) = st.workers.try_start(now, limit)
             {
                 st.requested = true;
+                st.wanted_worker = Some(w);
                 let (id, tx) = (st.latest_id, st.tx.clone());
                 let runner = Arc::clone(&self.preview_runner);
                 let cancel = Arc::clone(&st.cancel);
@@ -6230,6 +6248,19 @@ impl App {
                         });
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
+            } else if st.workers.locked() && st.shown_for_wanted().is_none() {
+                // say why nothing comes, instead of "reading" forever
+                st.shown = Some((
+                    target,
+                    Preview::Info(
+                        crate::i18n::t(
+                            "이전 미리보기 읽기가 끝나지 않아 기다리는 중 (느린 디스크·마운트)",
+                            "Waiting: earlier preview reads have not ended (slow disk or mount)",
+                        )
+                        .into(),
+                    ),
+                ));
+                changed = true;
             }
         }
         if visible

@@ -17,9 +17,10 @@ use crate::preview::Preview;
 pub const MAX_WORKERS: usize = 3;
 /// Workers past [`STUCK_AFTER`] that are given up and left to finish.
 pub const MAX_ABANDONED: usize = 3;
-/// A read running this long is taken as stuck (a hung mount); a remote
-/// preview is bounded by its own 30 s ssh timeout before that matters.
+/// A local read running this long is taken as stuck (a hung mount).
 pub const STUCK_AFTER: Duration = Duration::from_secs(10);
+/// A remote read has its own 30 s ssh timeout: it is only given up after.
+pub const REMOTE_STUCK_AFTER: Duration = Duration::from_secs(40);
 /// Cached previews kept (a preview is at most ~200 short lines).
 pub const CACHE_ENTRIES: usize = 64;
 /// Rough bytes the cached previews may hold together.
@@ -33,12 +34,15 @@ pub fn guarded(read: impl FnOnce() -> Preview) -> Preview {
     })
 }
 
-/// Counts running workers against a cap. A worker past its deadline is
-/// given up (its slot freed) so a hung mount cannot lock the preview, but
-/// at most `max_abandoned` such threads are left behind: the threads stay
-/// bounded by `max + max_abandoned`.
+/// Counts running workers against a cap. A worker past its own deadline
+/// is given up (its slot freed) so a slow mount does not hold the preview,
+/// but at most `max_abandoned` such threads are left behind: threads stay
+/// bounded by `max + max_abandoned`. When every slot and every abandoned
+/// place is taken by reads that never end, nothing new starts
+/// ([`Self::locked`]) until one of them does.
 #[derive(Debug)]
 pub struct Workers {
+    /// Running worker ids and their deadlines.
     running: HashMap<u64, Instant>,
     abandoned: HashSet<u64>,
     next: u64,
@@ -57,39 +61,47 @@ impl Workers {
         }
     }
 
-    /// Takes a slot when one is free; the id goes back with [`Self::finish`].
-    pub fn try_start(&mut self, now: Instant) -> Option<u64> {
+    /// Takes a slot when one is free, to be given up after `limit`; the id
+    /// goes back with [`Self::finish`].
+    pub fn try_start(&mut self, now: Instant, limit: Duration) -> Option<u64> {
         if self.running.len() >= self.max {
             return None;
         }
         self.next += 1;
-        self.running.insert(self.next, now);
+        self.running.insert(self.next, now + limit);
         Some(self.next)
     }
 
-    /// Gives up the workers running since `after` or longer, while the
-    /// abandoned ones are under their cap (oldest first).
-    pub fn expire(&mut self, now: Instant, after: Duration) {
-        let mut old: Vec<(u64, Instant)> = self
+    /// Gives up the workers past their deadline while the abandoned ones
+    /// are under their cap (the most overdue first); returns their ids.
+    pub fn expire(&mut self, now: Instant) -> Vec<u64> {
+        let mut due: Vec<(u64, Instant)> = self
             .running
             .iter()
-            .filter(|(_, t)| now.saturating_duration_since(**t) >= after)
-            .map(|(id, t)| (*id, *t))
+            .filter(|(_, d)| now >= **d)
+            .map(|(id, d)| (*id, *d))
             .collect();
-        old.sort_by_key(|(_, t)| *t);
-        for (id, _) in old {
-            if self.abandoned.len() >= self.max_abandoned {
-                break;
-            }
-            self.running.remove(&id);
-            self.abandoned.insert(id);
+        // the most overdue first; the older id on a tie (deterministic)
+        due.sort_by_key(|(id, d)| (*d, *id));
+        let room = self.max_abandoned.saturating_sub(self.abandoned.len());
+        due.truncate(room);
+        let ids: Vec<u64> = due.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            self.running.remove(id);
+            self.abandoned.insert(*id);
         }
+        ids
     }
 
     /// The worker `id` reported back (its result may be stale).
     pub fn finish(&mut self, id: u64) {
         let known = self.running.remove(&id).is_some() || self.abandoned.remove(&id);
         debug_assert!(known, "worker {id} finished twice");
+    }
+
+    /// Every slot and every abandoned place is held: nothing can start.
+    pub fn locked(&self) -> bool {
+        self.running.len() >= self.max && self.abandoned.len() >= self.max_abandoned
     }
 
     pub fn running(&self) -> usize {
@@ -217,47 +229,49 @@ pub struct Candidate {
 /// Read-ahead bookkeeping: one read at a time, nothing tried twice for the
 /// same cursor position (a failed read is not cached, so it must not loop).
 /// A read past its deadline is given up once, so a hung file does not stop
-/// read-ahead for the session; a second hung one waits for the first.
+/// read-ahead, and that file is skipped until its read ends; while a given
+/// up read still runs, a second hung one waits (at most 2 threads).
 #[derive(Debug, Default)]
 pub struct Preloader {
-    running: Option<(u64, Instant)>,
-    abandoned: Option<u64>,
+    running: Option<(u64, Instant, CacheKey)>,
+    abandoned: Option<(u64, CacheKey)>,
     next: u64,
     tried: Vec<CacheKey>,
 }
 
 impl Preloader {
     /// The first candidate to read now with its read id, marking it
-    /// started; `None` while a read runs or when everything is cached or
-    /// tried.
+    /// started; `None` while a read runs or when everything is cached,
+    /// tried or hung.
     pub fn next(
         &mut self,
         cands: &[Candidate],
         cache: &PreviewCache,
         now: Instant,
-        stuck_after: Duration,
+        limit: Duration,
     ) -> Option<(u64, Candidate)> {
-        if let Some((id, since)) = self.running {
-            if self.abandoned.is_some() || now.saturating_duration_since(since) < stuck_after {
+        if let Some((id, deadline, key)) = &self.running {
+            if self.abandoned.is_some() || now < *deadline {
                 return None;
             }
-            self.abandoned = Some(id);
+            self.abandoned = Some((*id, key.clone()));
             self.running = None;
         }
-        let c = cands
-            .iter()
-            .find(|c| !cache.contains(&c.key) && !self.tried.contains(&c.key))?;
+        let hung = self.abandoned.as_ref().map(|(_, k)| k);
+        let c = cands.iter().find(|c| {
+            !cache.contains(&c.key) && !self.tried.contains(&c.key) && hung != Some(&c.key)
+        })?;
         self.next += 1;
-        self.running = Some((self.next, now));
+        self.running = Some((self.next, now + limit, c.key.clone()));
         self.tried.push(c.key.clone());
         Some((self.next, c.clone()))
     }
 
     /// The read `id` reported back.
     pub fn finish(&mut self, id: u64) {
-        if self.running.is_some_and(|(r, _)| r == id) {
+        if self.running.as_ref().is_some_and(|(r, _, _)| *r == id) {
             self.running = None;
-        } else if self.abandoned == Some(id) {
+        } else if self.abandoned.as_ref().is_some_and(|(a, _)| *a == id) {
             self.abandoned = None;
         }
     }
@@ -306,36 +320,55 @@ mod tests {
     fn workers_stop_at_the_cap_and_free_a_slot_on_finish() {
         let now = t0();
         let mut w = Workers::new(3, 2);
-        let a = w.try_start(now).unwrap();
-        assert!(w.try_start(now).is_some() && w.try_start(now).is_some());
-        assert!(w.try_start(now).is_none(), "the fourth waits");
+        let a = w.try_start(now, STUCK).unwrap();
+        assert!(w.try_start(now, STUCK).is_some() && w.try_start(now, STUCK).is_some());
+        assert!(w.try_start(now, STUCK).is_none(), "the fourth waits");
         assert_eq!(w.running(), 3);
         w.finish(a);
-        assert!(w.try_start(now).is_some());
+        assert!(w.try_start(now, STUCK).is_some());
         assert_eq!(w.running(), 3);
     }
 
     #[test]
-    fn stuck_workers_are_given_up_after_the_deadline_but_threads_stay_bounded() {
+    fn stuck_workers_are_given_up_after_their_deadline_but_threads_stay_bounded() {
         let now = t0();
         let mut w = Workers::new(3, 2);
-        let held: Vec<u64> = (0..3).map(|_| w.try_start(now).unwrap()).collect();
-        w.expire(now + STUCK / 2, STUCK);
-        assert!(w.try_start(now + STUCK / 2).is_none(), "not stuck yet");
-        w.expire(now + STUCK, STUCK);
-        // two given up (the cap on abandoned threads), one still counted
+        let held: Vec<u64> = (0..3).map(|_| w.try_start(now, STUCK).unwrap()).collect();
+        assert!(w.expire(now + STUCK / 2).is_empty(), "not stuck yet");
+        assert!(w.try_start(now + STUCK / 2, STUCK).is_none());
+        // two given up (the cap on abandoned threads), the oldest first
+        assert_eq!(w.expire(now + STUCK).len(), 2);
         assert_eq!((w.running(), w.abandoned()), (1, 2));
-        let fresh = w.try_start(now + STUCK).unwrap();
-        assert!(w.try_start(now + STUCK).is_some());
-        assert!(
-            w.try_start(now + STUCK).is_none(),
-            "3 running + 2 abandoned"
-        );
-        // an abandoned worker reporting late frees its own place, not a slot
+        assert!(!w.locked());
+        let fresh = w.try_start(now + STUCK, STUCK).unwrap();
+        let other = w.try_start(now + STUCK, STUCK).unwrap();
+        // round two: every slot and every abandoned place is taken
+        assert!(w.expire(now + STUCK * 3).is_empty(), "no room to give up");
+        assert!(w.try_start(now + STUCK * 3, STUCK).is_none());
+        assert!(w.locked(), "3 running + 2 abandoned: locked until one ends");
+        // an abandoned worker reporting late frees its own place, and the
+        // oldest stuck one can then be given up
         w.finish(held[0]);
         assert_eq!((w.running(), w.abandoned()), (3, 1));
+        assert_eq!(w.expire(now + STUCK * 3).len(), 1);
+        assert!(w.try_start(now + STUCK * 3, STUCK).is_some());
         w.finish(fresh);
-        assert_eq!(w.running(), 2);
+        w.finish(other);
+        assert_eq!(w.running(), 1);
+    }
+
+    #[test]
+    fn each_worker_has_its_own_deadline() {
+        let now = t0();
+        let mut w = Workers::new(3, 3);
+        let local = w.try_start(now, STUCK).unwrap();
+        let remote = w.try_start(now, STUCK * 4).unwrap();
+        assert_eq!(w.expire(now + STUCK), vec![local]);
+        assert!(
+            w.expire(now + STUCK * 3).is_empty(),
+            "a slow remote read waits longer"
+        );
+        assert_eq!(w.expire(now + STUCK * 4), vec![remote]);
     }
 
     #[test]
@@ -458,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_whose_read_ahead_hung_is_not_read_ahead_again() {
+        let now = t0();
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let (stuck, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
+        p.reset();
+        // given up at the next position, and skipped there and later
+        let (b_id, got) = p
+            .next(&[cand("a"), cand("b")], &c, now + STUCK, STUCK)
+            .unwrap();
+        assert_eq!(got.path, PathBuf::from("/d/b"));
+        p.reset();
+        p.finish(b_id);
+        assert!(p.next(&[cand("a")], &c, now + STUCK, STUCK).is_none());
+        // once it does end it may be tried again
+        p.finish(stuck);
+        p.reset();
+        assert!(p.next(&[cand("a")], &c, now + STUCK, STUCK).is_some());
+    }
+
+    #[test]
     fn a_panicking_read_becomes_an_error_preview() {
         let got = guarded(|| panic!("boom"));
         assert!(matches!(got, Preview::Error(_)), "{got:?}");
@@ -486,6 +540,9 @@ mod app_tests {
         gate: Condvar,
         entered: AtomicUsize,
         fail_first: Mutex<Vec<String>>,
+        /// Names whose first read hangs until [`Probe::release`].
+        hold_once: Mutex<Vec<String>>,
+        released: std::sync::atomic::AtomicBool,
     }
 
     impl Probe {
@@ -495,7 +552,11 @@ mod app_tests {
         fn hold(&self, names: &[&str]) {
             *self.held.lock().unwrap() = names.iter().map(|s| s.to_string()).collect();
         }
+        fn fail_first_hold(&self, name: &str) {
+            self.hold_once.lock().unwrap().push(name.into());
+        }
         fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
             self.held.lock().unwrap().clear();
             self.gate.notify_all();
         }
@@ -503,6 +564,16 @@ mod app_tests {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             *self.calls.lock().unwrap().entry(name.clone()).or_default() += 1;
             self.entered.fetch_add(1, Ordering::SeqCst);
+            let once = {
+                let mut h = self.hold_once.lock().unwrap();
+                h.iter()
+                    .position(|n| *n == name)
+                    .map(|i| h.remove(i))
+                    .is_some()
+            };
+            while once && !self.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let mut held = self.held.lock().unwrap();
             while held.contains(&name) {
                 held = self.gate.wait(held).unwrap();
@@ -628,6 +699,41 @@ mod app_tests {
     }
 
     #[test]
+    fn when_every_place_is_held_by_hung_reads_it_says_so_and_recovers() {
+        let names = [
+            "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
+        ];
+        let (_t, mut app, probe) = setup(&names);
+        app.preview.stuck_after = Duration::from_millis(30);
+        probe.hold(&names[..6]);
+        // round one is given up, round two fills the slots again
+        for n in &names[..6] {
+            cursor_to(&mut app, n);
+            wait_until(&mut app, n, |_| probe.count(n) == 1);
+        }
+        cursor_to(&mut app, "g.txt");
+        wait_until(&mut app, "the notice", |a| {
+            matches!(a.preview_shown(), Some(Preview::Info(_)))
+        });
+        assert_eq!(probe.count("g.txt"), 0, "no seventh thread");
+        probe.release();
+        wait_until(&mut app, "g shown", |a| shows(a, "g.txt"));
+    }
+
+    #[test]
+    fn the_position_whose_own_read_hung_is_read_again_on_a_free_slot() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        app.preview.stuck_after = Duration::from_millis(30);
+        probe.fail_first_hold("a.txt");
+        cursor_to(&mut app, "a.txt");
+        wait_until(&mut app, "a shown by the second read", |a| {
+            shows(a, "a.txt")
+        });
+        assert_eq!(probe.count("a.txt"), 2);
+        probe.release();
+    }
+
+    #[test]
     fn a_read_that_panics_shows_an_error_and_frees_its_slot() {
         let (_t, mut app, _probe) = setup(&["a.txt", "b.txt"]);
         app.preview_runner = Arc::new(|p: &std::path::Path| {
@@ -712,8 +818,8 @@ mod app_tests {
         wait_until(&mut app, "y shown", |a| text(a) == "Y");
         // the neighbour (same name, other folder) is read ahead by its path
         let x = crate::platform::exact(&root.join("x").join("a.txt"));
-        wait_until(&mut app, "x read ahead", |_| {
-            reads.lock().unwrap().contains(&x)
+        wait_until(&mut app, "x read ahead and cached", |a| {
+            reads.lock().unwrap().contains(&x) && a.preview.cache.len() == 2
         });
         let n = reads.lock().unwrap().len();
         app.panels[0].cursor = at(&app, "x");
