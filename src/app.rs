@@ -885,6 +885,7 @@ pub struct App {
     pub quick_view: bool,
     /// Width of the last drawn screen; Quick View needs room for two halves.
     term_width: u16,
+    term_height: u16,
     /// Effective theme for the current mode (after any color-depth fallback).
     pub theme: Theme,
     pub mode: Mode,
@@ -1105,6 +1106,7 @@ impl App {
             page_height: 1,
             quick_view: false,
             term_width: 80,
+            term_height: 24,
             theme: theme::builtin("mdir").expect("mdir is built in"),
             mode: Mode::Classic,
             config_dir: None,
@@ -5800,10 +5802,16 @@ impl App {
         // Nothing brings a permanent delete back. Undo says so on its next
         // press, instead of undoing an older operation the user did not mean.
         // A folder that failed part way counts too: some of it is gone.
-        if job.kind == JobKind::Delete && (report.copied > 0 || report.partial > 0) {
+        // A worker that died is the same: what it had done is not known.
+        let died = matches!(report.outcome, OpOutcome::Failed(_));
+        if job.kind == JobKind::Delete && (report.copied > 0 || report.partial > 0 || died) {
             self.undo.push(UndoOp::PermanentDelete {
                 count: report.copied,
-                partial: report.partial,
+                partial: if died {
+                    report.partial.max(1)
+                } else {
+                    report.partial
+                },
             });
         }
         // Only sources fully copied / moved lose their selection; skipped, partial
@@ -6204,7 +6212,20 @@ impl App {
         let Some((dlg, _)) = self.dialog.as_mut() else {
             return;
         };
-        let result = dlg.handle_key(key);
+        let mut result = dlg.handle_key(key);
+        // a red question the terminal is too small to show whole is not
+        // answered with "yes" (Esc / n still cancel)
+        let seen = ratatui::layout::Rect::new(0, 0, self.term_width, self.term_height);
+        if result == DialogResult::Chosen(0)
+            && matches!(dlg, Dialog::Choice { danger: true, .. })
+            && !dialog::can_answer_in(dlg, seen)
+        {
+            result = DialogResult::Pending;
+            self.status = Some(crate::tr!(
+                "터미널이 너무 작아 확인할 수 없음: 창을 키우세요",
+                "Terminal too small to confirm: make the window bigger"
+            ));
+        }
         if result == DialogResult::Pending {
             return;
         }
@@ -6532,6 +6553,7 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         self.term_width = frame.area().width;
+        self.term_height = frame.area().height;
         let now_secs = crate::clock::unix_secs((self.clock)());
         self.drawn_minute = Some(now_secs.div_euclid(60));
         let rows = panel_rows(self.mode, frame.area().height);
@@ -6783,6 +6805,13 @@ fn delete_summary_core(report: &OpReport) -> String {
         .first()
         .map(|w| w.chars().take(80).collect())
         .unwrap_or_default();
+    if let OpOutcome::Failed(why) = &report.outcome {
+        // the worker stopped without a count: do not read it as "0 deleted"
+        return crate::tr!(
+            "영구 삭제 중단됨: {why} · 일부 항목은 이미 지워졌을 수 있음",
+            "Permanent delete stopped: {why} · some items may already be deleted"
+        );
+    }
     if report.outcome == OpOutcome::Cancelled {
         let mut s = if ok == 0 {
             crate::tr!("취소됨: 삭제 0개", "Cancelled: 0 deleted")
@@ -6821,25 +6850,12 @@ fn delete_summary_core(report: &OpReport) -> String {
 /// `/`, links say so), how many more, what the folders and links mean, and
 /// that it cannot be undone.
 fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
-    let mut lines: Vec<String> = targets
-        .iter()
-        .take(5)
-        .map(|t| {
-            let name = t
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            match t.kind {
-                PermKind::Dir => format!("{name}/"),
-                PermKind::Link => crate::tr!("{name} (링크)", "{name} (link)"),
-                PermKind::File => name,
-            }
-        })
-        .collect();
-    if targets.len() > 5 {
-        lines.push(crate::tr!("외 {}개", "and {} more", targets.len() - 5));
-    }
+    // the warning first (a short terminal drops lines from the end), then
+    // what is special about the selection, then the names
+    let mut lines = vec![crate::tr!(
+        "휴지통을 거치지 않아 되돌릴 수 없습니다",
+        "Skips the trash: this cannot be undone"
+    )];
     let count = |k: PermKind| targets.iter().filter(|t| t.kind == k).count();
     let dirs = count(PermKind::Dir);
     if dirs > 0 {
@@ -6855,10 +6871,21 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
             "{links} links (only the link goes, not its target)"
         ));
     }
-    lines.push(crate::tr!(
-        "휴지통을 거치지 않아 되돌릴 수 없습니다",
-        "Skips the trash: this cannot be undone"
-    ));
+    lines.extend(targets.iter().take(5).map(|t| {
+        let name = t
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match t.kind {
+            PermKind::Dir => format!("{name}/"),
+            PermKind::Link => crate::tr!("{name} (링크)", "{name} (link)"),
+            PermKind::File => name,
+        }
+    }));
+    if targets.len() > 5 {
+        lines.push(crate::tr!("외 {}개", "and {} more", targets.len() - 5));
+    }
     lines
 }
 
@@ -19279,9 +19306,11 @@ mod tests {
         use super::*;
         use std::sync::atomic::AtomicBool;
 
-        /// The `삭제` answer of the delete question.
+        /// The `삭제` answer of the delete question: `y` picks the button, Enter
+        /// confirms.
         fn yes(app: &mut App) {
             press(app, KeyCode::Char('y'));
+            press(app, KeyCode::Enter);
         }
 
         fn shift(app: &mut App, code: KeyCode) {
@@ -19344,9 +19373,10 @@ mod tests {
                 let (title, message, danger) = confirm_parts(&app);
                 assert!(danger, "red like the other permanent deletes");
                 assert_eq!(title, "영구 삭제 (휴지통 안 거침)");
-                assert_eq!(message[0], "f.txt");
+                assert!(message[0].contains("되돌릴 수 없"));
+                assert_eq!(message[1], "f.txt");
                 assert!(
-                    message.last().unwrap().contains("되돌릴 수 없"),
+                    message.first().unwrap().contains("되돌릴 수 없"),
                     "{message:?}"
                 );
                 assert!(fake.trashed.lock().unwrap().is_empty());
@@ -19389,16 +19419,17 @@ mod tests {
             );
             shift(&mut app, KeyCode::F(8));
             let (_, message, _) = confirm_parts(&app);
+            // warning, folder note, then the names and the rest
             assert_eq!(
-                &message[..5],
+                &message[2..7],
                 ["n1.txt", "n2.txt", "n3.txt", "n4.txt", "n5.txt"]
             );
-            assert_eq!(message[5], "외 3개");
+            assert_eq!(message[7], "외 3개");
             assert!(
                 message.iter().any(|l| l.contains("폴더 1개")),
                 "the folder is out of the first five but still announced: {message:?}"
             );
-            assert!(message.last().unwrap().contains("되돌릴 수 없"));
+            assert!(message.first().unwrap().contains("되돌릴 수 없"));
         }
 
         #[test]
@@ -19408,10 +19439,10 @@ mod tests {
             shift(&mut app, KeyCode::F(8));
             let (_, message, _) = confirm_parts(&app);
             assert!(
-                message[0].starts_with("adir") && message[0].ends_with('/'),
+                message[2].starts_with("adir") && message[2].ends_with('/'),
                 "{message:?}"
             );
-            assert_eq!(message[1], "f.txt");
+            assert_eq!(message[3], "f.txt");
             assert!(
                 message.iter().any(|l| l.contains("폴더 1개")),
                 "{message:?}"
@@ -19545,8 +19576,9 @@ mod tests {
 
         #[test]
         fn the_paths_are_the_ones_when_the_dialog_opened() {
-            let (t, _h, mut app, _f) = env();
-            let root = t.path().to_path_buf();
+            let (_t, _h, mut app, _f) = env();
+            // as the panel spells it: macOS has its temp dir behind a link
+            let root = app.panels[0].cwd.clone();
             cursor_to(&mut app, "f.txt");
             shift(&mut app, KeyCode::F(8));
             assert_eq!(
@@ -19850,7 +19882,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let (_, message, danger) = confirm_parts(&app);
             assert!(danger);
-            assert_eq!(message[0], "f.txt");
+            assert_eq!(message[1], "f.txt");
             assert!(t.path().join("f.txt").exists(), "only asked");
         }
 
@@ -19887,7 +19919,7 @@ mod tests {
                     "{message:?}"
                 );
                 assert!(
-                    message.last().unwrap().contains("cannot be undone"),
+                    message.first().unwrap().contains("cannot be undone"),
                     "{message:?}"
                 );
                 yes(&mut app);
@@ -19986,6 +20018,171 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.dialog.is_none() && app.job.is_none() && app.task.is_none());
             assert!(t.path().join("f.txt").exists());
+        }
+
+        #[test]
+        fn y_alone_does_not_delete_and_y_then_enter_does() {
+            let (t, _h, mut app, _f) = env();
+            cursor_to(&mut app, "f.txt");
+            shift(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.dialog.is_some() && app.job.is_none(), "y only picks");
+            assert!(t.path().join("f.txt").exists());
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(!t.path().join("f.txt").exists());
+        }
+
+        #[test]
+        fn ctrl_or_alt_y_in_the_dialog_is_not_an_answer() {
+            let (t, _h, mut app, _f) = env();
+            cursor_to(&mut app, "f.txt");
+            shift(&mut app, KeyCode::F(8));
+            for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                press_mods(&mut app, KeyCode::Char('y'), m);
+                assert!(app.dialog.is_some() && app.job.is_none(), "{m:?}");
+            }
+            press(&mut app, KeyCode::Enter); // still on Cancel
+            assert!(app.dialog.is_none() && app.job.is_none());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        fn draw_at(app: &mut App, w: u16, h: u16) {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+        }
+
+        #[test]
+        fn a_terminal_too_small_for_the_dialog_does_not_let_it_confirm() {
+            let (t, _h, mut app, _f) = env();
+            cursor_to(&mut app, "f.txt");
+            shift(&mut app, KeyCode::F(8));
+            draw_at(&mut app, 80, 6);
+            press(&mut app, KeyCode::Char('y'));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some() && app.job.is_none());
+            assert!(
+                app.status
+                    .as_deref()
+                    .unwrap()
+                    .contains("터미널이 너무 작아")
+            );
+            assert!(t.path().join("f.txt").exists());
+            // Esc still cancels, and a bigger window lets it confirm
+            draw_at(&mut app, 80, 24);
+            press(&mut app, KeyCode::Enter);
+            wait_job(&mut app);
+            assert!(!t.path().join("f.txt").exists());
+            shift(&mut app, KeyCode::F(8));
+            draw_at(&mut app, 80, 6);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
+        }
+
+        #[test]
+        fn a_worker_that_died_is_not_reported_as_zero_deleted_and_leaves_a_barrier() {
+            let (t, _h, mut app, _f) = env();
+            app.job = Some(RunningJob {
+                handle: JobHandle::spawn_delete_with(
+                    crate::job::DeleteSpec {
+                        targets: vec![],
+                        home: app.home_dir.clone(),
+                    },
+                    None,
+                ),
+                view: ProgressView::new(JobKind::Delete),
+                kind: JobKind::Delete,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: t.path().to_path_buf(),
+            });
+            let before = app.undo.len();
+            app.finish_job(OpReport::failed("worker panicked"));
+            let st = app.status.clone().unwrap();
+            assert!(
+                !st.contains("0개") && st.contains("일부 항목은 이미 지워졌을 수"),
+                "{st}"
+            );
+            assert_eq!(app.undo.len(), before + 1, "the undo barrier");
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let st = delete_summary(&OpReport::failed("worker panicked"));
+                assert!(st.starts_with("Permanent delete stopped") && st.contains("may already"));
+            });
+        }
+
+        /// Windows reads `foo ` and `foo.` in a plain path as `foo`. Enter the
+        /// folder, try to delete `both.txt` there, and report which of the two
+        /// folders still has it.
+        #[cfg(windows)]
+        fn delete_in_look_alike(suffix: &str) -> (bool, bool) {
+            let (t, _h, mut app, _f) = env();
+            let exact = |name: &str| crate::platform::verbatim_form(&t.path().join(name)).unwrap();
+            let odd_name = format!("foo{suffix}");
+            let (plain, odd) = (exact("foo"), exact(&odd_name));
+            fs::create_dir(&plain).unwrap();
+            fs::create_dir(&odd).unwrap();
+            fs::write(plain.join("plain-only.txt"), "p").unwrap();
+            fs::write(plain.join("both.txt"), "plain").unwrap();
+            fs::write(odd.join("odd-only.txt"), "o").unwrap();
+            fs::write(odd.join("both.txt"), "odd").unwrap();
+            app.panels[0].reload();
+            settle(&mut app);
+            cursor_to(&mut app, &odd_name);
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            cursor_to(&mut app, "both.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            wait_job(&mut app);
+            (
+                plain.join("both.txt").exists(),
+                odd.join("both.txt").exists(),
+            )
+        }
+
+        /// Entering `foo.` lists `foo`'s files (HDIR-202), so what was
+        /// confirmed may not be what is there: neither folder loses anything.
+        #[cfg(windows)]
+        #[test]
+        fn a_delete_in_a_folder_with_a_trailing_space_or_dot_is_refused() {
+            for suffix in [" ", "."] {
+                let (plain_kept, odd_kept) = delete_in_look_alike(suffix);
+                assert!(plain_kept, "{suffix:?}: the sibling lost its file");
+                assert!(odd_kept, "{suffix:?}: the odd folder lost its file");
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn read_only_files_nested_in_read_only_folders_several_levels_down_are_deleted() {
+            let (t, _h, mut app, _f) = env();
+            let deep = t.path().join("ro1").join("ro2").join("ro3");
+            fs::create_dir_all(&deep).unwrap();
+            for (i, f) in [
+                t.path().join("ro1").join("a.txt"),
+                t.path().join("ro1").join("ro2").join("b.txt"),
+                deep.join("c.txt"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                fs::write(f, i.to_string()).unwrap();
+                let mut perm = fs::metadata(f).unwrap().permissions();
+                perm.set_readonly(true);
+                fs::set_permissions(f, perm).unwrap();
+            }
+            for d in [&deep, &deep.parent().unwrap().to_path_buf()] {
+                let mut perm = fs::metadata(d).unwrap().permissions();
+                perm.set_readonly(true);
+                fs::set_permissions(d, perm).unwrap();
+            }
+            app.panels[0].reload();
+            settle(&mut app);
+            cursor_to(&mut app, "ro1");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            wait_job(&mut app);
+            assert!(!t.path().join("ro1").exists(), "{:?}", app.status);
         }
 
         #[test]

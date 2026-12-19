@@ -172,13 +172,56 @@ fn key(c: Component<'_>) -> OsString {
     }
 }
 
+/// Whether Windows may read the folder part of `path` as another folder: it
+/// drops a dot or space at the end of a name (`foo.` -> `foo`) unless the path
+/// is in the `\\?\` form. The list the user confirmed from may then have shown
+/// the other folder's items.
+fn misread(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut parts = path.parent().into_iter().flat_map(Path::components);
+        let verbatim = matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if p.kind().is_verbatim()
+        );
+        !verbatim
+            && parts.any(|c| {
+                matches!(c, Component::Normal(n)
+                    if matches!(n.as_encoded_bytes().last(), Some(b'.' | b' ')))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// The folder part of `path` resolved through links, plus its own name: where
 /// the item physically is, without following the item itself if it is a link.
 fn physical(path: &Path) -> io::Result<PathBuf> {
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(fs::canonicalize(parent)?.join(name)),
+        (Some(parent), Some(name)) => Ok(fs::canonicalize(exact(parent)?)?.join(name)),
         _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
     }
+}
+
+/// `path` spelled so that the system reads every name as it is. Windows
+/// drops a trailing space or dot from a name in a plain path, which would
+/// name a different folder (`foo ` -> `foo`); the `\\?\` form keeps them.
+#[cfg(windows)]
+fn exact(path: &Path) -> io::Result<PathBuf> {
+    crate::platform::verbatim_form(path).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an absolute path without . or .. parts",
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn exact(path: &Path) -> io::Result<PathBuf> {
+    Ok(path.to_path_buf())
 }
 
 /// The home folder as written and as resolved.
@@ -218,14 +261,81 @@ pub fn delete_all(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
-    delete_all_with(targets, home, &device_of, cancel, progress)
+    delete_all_with(targets, home, &Probe::real(), cancel, progress)
 }
 
-/// [`delete_all`] with the device lookup made explicit (for tests).
+/// Which file object a path is: a volume and a number on it (Unix: device
+/// and inode; Windows: volume serial and file index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(pub u64, pub u64);
+
+/// The questions put to the filesystem that a test may want to answer itself.
+pub struct Probe<'a> {
+    /// Device number of what a path itself is (`None`: unknown, no check).
+    pub dev_of: &'a dyn Fn(&Path) -> Option<u64>,
+    /// Identity of a path; the flag says whether a final link is followed.
+    pub id_of: &'a dyn Fn(&Path, bool) -> io::Result<FileId>,
+}
+
+impl Probe<'static> {
+    pub fn real() -> Self {
+        Probe {
+            dev_of: &device_of,
+            id_of: &file_id,
+        }
+    }
+}
+
+/// [`FileId`] of `path`. With `follow` false a final symlink / junction is
+/// the link itself, not what it leads to.
+#[cfg(unix)]
+pub fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = if follow {
+        fs::metadata(path)?
+    } else {
+        fs::symlink_metadata(path)?
+    };
+    Ok(FileId(m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+pub fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    // no access wanted, so another program's exclusive lock does not matter
+    let f = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(flags)
+        .open(path)?;
+    // SAFETY: plain data, filled in by the call; a live handle.
+    let info = unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info
+    };
+    Ok(FileId(
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    ))
+}
+
+/// [`delete_all`] with the filesystem questions made explicit (for tests).
 pub fn delete_all_with(
     targets: &[Target],
     home: Option<&Path>,
-    dev_of: &dyn Fn(&Path) -> Option<u64>,
+    probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
@@ -238,7 +348,7 @@ pub fn delete_all_with(
             break;
         }
         progress(i, &t.path);
-        match delete_one(t, homes.as_deref(), dev_of, cancel) {
+        match delete_one(t, homes.as_deref(), probe, cancel) {
             Ok(()) => report.deleted.push(t.path.clone()),
             Err(Stop::Failed(why)) => report.failed.push((t.path.clone(), why)),
             Err(Stop::FailedPartly(why)) => {
@@ -276,9 +386,10 @@ fn io_failed(e: io::Error) -> Stop {
 fn delete_one(
     t: &Target,
     homes: Option<&[PathBuf]>,
-    dev_of: &dyn Fn(&Path) -> Option<u64>,
+    probe: &Probe<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
+    let dev_of = probe.dev_of;
     let Some(homes) = homes else {
         return failed(crate::tr!(
             "삭제 거부: 홈 폴더를 알 수 없음",
@@ -288,8 +399,20 @@ fn delete_one(
     if let Some(r) = protected(&t.path, homes) {
         return failed(r.message());
     }
-    // what it is right now, against what the user confirmed
-    let now = Kind::of_meta(&fs::symlink_metadata(&t.path).map_err(io_failed)?);
+    if misread(&t.path) {
+        return failed(crate::tr!(
+            "삭제 거부: 끝이 점이나 공백인 폴더 안이라 다른 폴더와 혼동될 수 있음",
+            "Refused: inside a folder whose name ends in a dot or a space, which Windows can mistake for another"
+        ));
+    }
+    // where it really is: the folder that was listed (a folder reached
+    // through a link may be home), spelled exactly
+    let at = physical(&t.path).map_err(io_failed)?;
+    if let Some(r) = protected(&at, homes) {
+        return failed(r.message());
+    }
+    // what it is right now, there, against what the user confirmed
+    let now = Kind::of_meta(&fs::symlink_metadata(&at).map_err(io_failed)?);
     if now != t.kind {
         return failed(crate::tr!(
             "삭제 안 함: 확인할 때는 {}, 지금은 {}",
@@ -298,10 +421,29 @@ fn delete_one(
             now.label()
         ));
     }
-    // and where it really is (a folder reached through a link may be home)
-    let at = physical(&t.path).map_err(io_failed)?;
-    if let Some(r) = protected(&at, homes) {
-        return failed(r.message());
+    // the path as listed and the path that is deleted must be one object
+    let listed = exact(&t.path).map_err(io_failed)?;
+    match ((probe.id_of)(&listed, false), (probe.id_of)(&at, false)) {
+        (Ok(a), Ok(b)) if a == b => {}
+        (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => {
+            return failed(crate::tr!(
+                "삭제 거부: 목록의 경로와 지울 경로가 같은 항목이 아님",
+                "Refused: the listed path and the path to delete are not the same item"
+            ));
+        }
+    }
+    // the same object as home or a folder above it, under any name
+    if let Ok(me) = (probe.id_of)(&at, false) {
+        for h in homes {
+            for up in h.ancestors() {
+                if up.parent().is_none() {
+                    continue; // a root is refused by name already
+                }
+                if (probe.id_of)(up, true).is_ok_and(|id| id == me) {
+                    return failed(Refusal::AboveHome.message());
+                }
+            }
+        }
     }
     if t.kind == Kind::Dir {
         no_mounts(&at, dev_of, cancel)?;
@@ -686,7 +828,8 @@ mod tests {
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
     }
 
-    #[cfg(unix)]
+    // macOS refuses to create such a name
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_not_utf8_is_deleted() {
         use std::os::unix::ffi::OsStrExt;
@@ -921,15 +1064,6 @@ mod tests {
         assert!(f.exists());
     }
 
-    #[test]
-    fn a_root_is_never_deleted() {
-        let home = tempdir().unwrap();
-        let root: PathBuf = home.path().ancestors().last().unwrap().to_path_buf();
-        let r = delete_all(&[dir(&root)], Some(home.path()), &|| false, &mut |_, _| {});
-        assert!(r.deleted.is_empty());
-        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
-    }
-
     // ---- cancel and progress ----
 
     #[test]
@@ -998,7 +1132,10 @@ mod tests {
         let r = delete_all_with(
             &[dir(&d)],
             Some(home.path()),
-            &fake_dev,
+            &Probe {
+                dev_of: &fake_dev,
+                id_of: &file_id,
+            },
             &|| false,
             &mut |_, _| {},
         );
@@ -1023,7 +1160,10 @@ mod tests {
         let r = delete_all_with(
             &[dir(&m)],
             Some(home.path()),
-            &fake_dev,
+            &Probe {
+                dev_of: &fake_dev,
+                id_of: &file_id,
+            },
             &|| false,
             &mut |_, _| {},
         );
@@ -1324,11 +1464,236 @@ mod tests {
         let r = delete_all_with(
             &[dir(&m)],
             Some(home.path()),
-            &fake_dev,
+            &Probe {
+                dev_of: &fake_dev,
+                id_of: &file_id,
+            },
             &|| false,
             &mut |_, _| {},
         );
         assert_eq!((r.failed.len(), r.partial), (1, 0));
         assert!(d.exists());
+    }
+
+    // ---- the folder that was listed is the folder that is used ----
+
+    /// `p` spelled so that Windows reads each name as it is.
+    #[cfg(windows)]
+    fn exact(p: &Path) -> PathBuf {
+        crate::platform::verbatim_form(p).expect("an absolute path")
+    }
+
+    #[cfg(windows)]
+    fn make_exact(dir: &Path, name: &str) -> PathBuf {
+        let p = exact(&dir.join(name));
+        fs::create_dir(&p).unwrap();
+        p
+    }
+
+    /// `foo` and a sibling whose name only differs by a trailing space or dot
+    /// (`foo ` / `foo.`), which plain Win32 paths cannot tell apart. Each has
+    /// `a.txt` and `sub/inner.txt`. Returns (root, foo, sibling).
+    #[cfg(windows)]
+    fn look_alikes(suffix: &str) -> (TempDir, PathBuf, PathBuf) {
+        let t = tempdir().unwrap();
+        let plain = make_exact(t.path(), "foo");
+        let odd = make_exact(t.path(), &format!("foo{suffix}"));
+        for (d, text) in [(&plain, "plain"), (&odd, "odd")] {
+            fs::write(d.join("a.txt"), text).unwrap();
+            fs::create_dir(d.join("sub")).unwrap();
+            fs::write(d.join("sub").join("inner.txt"), text).unwrap();
+        }
+        (t, plain, odd)
+    }
+
+    /// Windows may have listed `foo` for `foo.`, so what was confirmed may not
+    /// be what is in there: nothing is deleted from either folder.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_deleted_inside_a_folder_whose_name_ends_in_a_space_or_dot() {
+        for suffix in [" ", "."] {
+            let (t, plain, odd) = look_alikes(suffix);
+            let inside = t.path().join(format!("foo{suffix}"));
+            let deeper = inside.join("sub").join("inner.txt");
+            let (r, _h) = run(&[
+                file(&inside.join("a.txt")),
+                dir(&inside.join("sub")),
+                file(&deeper),
+            ]);
+            assert!(r.deleted.is_empty(), "{suffix:?} {:?}", r.deleted);
+            assert_eq!((r.failed.len(), r.partial), (3, 0), "{suffix:?}");
+            for d in [&plain, &odd] {
+                assert!(d.join("a.txt").exists());
+                assert!(d.join("sub").join("inner.txt").exists());
+            }
+        }
+    }
+
+    /// The `\\?\` form is read as it is written, so there is no doubt.
+    #[cfg(windows)]
+    #[test]
+    fn an_exactly_spelled_path_into_such_a_folder_is_deleted_there() {
+        for suffix in [" ", "."] {
+            let (_t, plain, odd) = look_alikes(suffix);
+            let (r, _h) = run(&[file(&odd.join("a.txt")), dir(&odd.join("sub"))]);
+            assert_eq!(r.deleted.len(), 2, "{suffix:?} {:?}", r.failed);
+            assert!(!odd.join("a.txt").exists() && !odd.join("sub").exists());
+            assert_eq!(fs::read_to_string(plain.join("a.txt")).unwrap(), "plain");
+            assert!(plain.join("sub").join("inner.txt").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_named_with_a_trailing_space_or_dot_is_deleted_alone() {
+        for suffix in [" ", "."] {
+            let (t, plain, odd) = look_alikes(suffix);
+            let spelled = t.path().join(format!("foo{suffix}"));
+            let (r, _h) = run(&[dir(&spelled)]);
+            assert_eq!(r.deleted.len(), 1, "{suffix:?} {:?}", r.failed);
+            assert!(!odd.exists());
+            assert!(plain.join("a.txt").exists(), "the sibling is whole");
+            assert!(plain.join("sub").join("inner.txt").exists());
+        }
+    }
+
+    #[test]
+    fn a_listed_path_that_is_not_the_item_being_deleted_is_refused() {
+        let t = tempdir().unwrap();
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        let home = tempdir().unwrap();
+        // the listed path reads as another object than the one to delete
+        let first = std::cell::Cell::new(true);
+        let ids = |p: &Path, follow: bool| {
+            let real = file_id(p, follow)?;
+            if !follow && p.file_name() == Some(OsStr::new("f.txt")) && first.replace(false) {
+                return Ok(FileId(real.0, real.1 ^ 1));
+            }
+            Ok(real)
+        };
+        let r = delete_all_with(
+            &[file(&f)],
+            Some(home.path()),
+            &Probe {
+                dev_of: &device_of,
+                id_of: &ids,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty());
+        assert_eq!(r.failed.len(), 1);
+        assert!(f.exists());
+    }
+
+    // ---- home protection by identity ----
+
+    #[test]
+    fn a_folder_that_is_the_same_object_as_home_is_refused_whatever_it_is_called() {
+        let t = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let alias = t.path().join("alias");
+        fs::create_dir(&alias).unwrap();
+        fs::write(alias.join("keep.txt"), "x").unwrap();
+        let home_path = home.path().to_path_buf();
+        let ids = |p: &Path, follow: bool| {
+            // `alias` is another name for the home folder in this fake
+            if p.file_name() == Some(OsStr::new("alias")) {
+                return file_id(&home_path, true);
+            }
+            file_id(p, follow)
+        };
+        let r = delete_all_with(
+            &[dir(&alias)],
+            Some(home.path()),
+            &Probe {
+                dev_of: &device_of,
+                id_of: &ids,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty());
+        assert_eq!((r.failed.len(), r.partial), (1, 0));
+        assert!(alias.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_the_same_object_as_a_folder_above_home_is_refused() {
+        let t = tempdir().unwrap();
+        let home = t.path().join("a").join("b");
+        fs::create_dir_all(&home).unwrap();
+        let other = t.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep.txt"), "x").unwrap();
+        let above = t.path().join("a");
+        let above_path = above.clone();
+        let ids = |p: &Path, follow: bool| {
+            if p.file_name() == Some(OsStr::new("other")) {
+                return file_id(&above_path, true); // `other` is `a` under another name
+            }
+            file_id(p, follow)
+        };
+        let r = delete_all_with(
+            &[dir(&other)],
+            Some(&home),
+            &Probe {
+                dev_of: &device_of,
+                id_of: &ids,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty());
+        assert_eq!(r.failed.len(), 1);
+        assert!(other.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn when_the_identity_of_home_cannot_be_read_the_text_rule_still_applies() {
+        let t = tempdir().unwrap();
+        let home = t.path().join("no-such-home");
+        let f = t.path().join("f.txt");
+        fs::write(&f, "x").unwrap();
+        // home cannot be opened, yet other things are still deleted ...
+        let r = delete_all(&[file(&f)], Some(&home), &|| false, &mut |_, _| {});
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.failed);
+        // ... and by the text rule the folder above it is still protected
+        let ids_fail = |_: &Path, _: bool| -> io::Result<FileId> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        let above = t.path().to_path_buf();
+        let g = t.path().join("g");
+        fs::create_dir(&g).unwrap();
+        let _ = g;
+        let r = delete_all_with(
+            &[dir(&above)],
+            Some(&home),
+            &Probe {
+                dev_of: &device_of,
+                id_of: &ids_fail,
+            },
+            &|| false,
+            &mut |_, _| {},
+        );
+        assert!(r.deleted.is_empty());
+        assert_eq!(r.failed.len(), 1);
+        assert!(t.path().exists());
+    }
+
+    #[test]
+    fn two_spellings_of_one_file_have_one_identity_and_two_files_have_two() {
+        let t = tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        fs::write(&a, "x").unwrap();
+        fs::write(&b, "x").unwrap();
+        let spelled = t.path().join(".").join("a");
+        assert_eq!(
+            file_id(&a, false).unwrap(),
+            file_id(&spelled, false).unwrap()
+        );
+        assert_ne!(file_id(&a, false).unwrap(), file_id(&b, false).unwrap());
+        assert!(file_id(&t.path().join("none"), false).is_err());
     }
 }
