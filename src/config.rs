@@ -78,6 +78,8 @@ pub struct Config {
     pub lang: Option<String>,
     /// `auto` (default), `nerd` or `none`; see [`crate::icons`].
     pub icons: Option<String>,
+    /// `auto` (default), `osc52` or `off`; see [`crate::clipboard`].
+    pub clipboard: Option<String>,
     /// `[columns]`, read leniently by [`resolve_columns`] so a wrong type
     /// there never costs the rest of the config.
     pub columns: Option<toml::Value>,
@@ -315,6 +317,8 @@ pub struct Settings {
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
     pub icons: IconMode,
+    /// The `clipboard` setting.
+    pub clipboard: crate::clipboard::Mode,
     /// The Classic column sets (`[columns]`).
     pub columns: ColumnSets,
     /// config, keymap, theme, assoc and column warnings, in that order.
@@ -348,6 +352,18 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
         None => IconMode::Auto,
     };
+    let clipboard = match config
+        .clipboard
+        .as_deref()
+        .map(crate::clipboard::parse_setting)
+    {
+        Some(Ok(m)) => m,
+        Some(Err(e)) => {
+            warnings.push(format!("config: {e}"));
+            crate::clipboard::Mode::Auto
+        }
+        None => crate::clipboard::Mode::Auto,
+    };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
     let (user_themes, w) = match dir {
@@ -376,6 +392,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         assoc,
         lang,
         icons,
+        clipboard,
         columns,
         warnings,
     }
@@ -705,6 +722,28 @@ cmd = "x {}"
         assert_eq!(
             s.keymap.lookup(keymap::Context::Panel, &ev),
             Some(keymap::Action::Copy)
+        );
+    }
+
+    #[test]
+    fn clipboard_setting_defaults_to_auto_is_read_and_a_bad_one_warns() {
+        use crate::clipboard::Mode;
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).clipboard, Mode::Auto);
+        assert_eq!(load_settings(None).clipboard, Mode::Auto);
+        write_cfg(tmp.path(), "clipboard = \"osc52\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(s.clipboard, Mode::Osc52);
+        write_cfg(tmp.path(), "clipboard = \"off\"\n");
+        assert_eq!(load_settings(Some(tmp.path())).clipboard, Mode::Off);
+        write_cfg(tmp.path(), "clipboard = \"yes\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.clipboard, Mode::Auto);
+        assert!(
+            s.warnings.iter().any(|w| w.contains("yes")),
+            "{:?}",
+            s.warnings
         );
     }
 
