@@ -6068,7 +6068,8 @@ impl App {
         {
             return None;
         }
-        let path = panel.cwd.join(&e.os_name);
+        // the same path preview_target reads, so cache keys match it
+        let path = panel.entry_path(e);
         let key = CacheKey::new(path.clone(), e.size, e.modified)?;
         Some(Candidate { path, key })
     }
