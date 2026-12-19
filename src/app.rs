@@ -788,7 +788,7 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             | FindFiles | Undo | TrashView => Some(ArchiveBlock::ReadOnly),
             CommandLine | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree
             | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7
-            | Hotlist8 | Hotlist9 => Some(ArchiveBlock::Unsupported),
+            | Hotlist8 | Hotlist9 | CopyPath => Some(ArchiveBlock::Unsupported),
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1030,6 +1030,9 @@ pub struct App {
     clip_runner: Arc<dyn crate::clipboard::ClipRunner>,
     /// An OSC 52 sequence waiting for the main loop to write it between frames.
     osc_out: Option<Vec<u8>>,
+    /// An OS clipboard command is running: one at a time, so a held key
+    /// cannot pile up processes and the newest copy is never overtaken.
+    clip_busy: Arc<AtomicBool>,
     spawn_rx: Receiver<String>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
@@ -1260,6 +1263,7 @@ impl App {
                 timeout: crate::clipboard::OS_TIMEOUT,
             }),
             osc_out: None,
+            clip_busy: Arc::new(AtomicBool::new(false)),
             spawn_tx,
             spawn_rx,
             cmd: Arc::new(SystemCmd),
@@ -4842,8 +4846,8 @@ impl App {
                 Ok(bytes) => {
                     self.osc_out = Some(bytes);
                     self.status = Some(crate::tr!(
-                        "{n}개 경로 복사 (OSC 52)",
-                        "Copied {n} path(s) (OSC 52)"
+                        "{n}개 경로를 터미널로 보냄 (OSC 52)",
+                        "Sent {n} path(s) to the terminal (OSC 52)"
                     ));
                 }
                 Err(clip::TooLarge) => {
@@ -4857,18 +4861,43 @@ impl App {
                 }
             },
             Method::Os(cmd) => {
+                if self.clip_busy.swap(true, Ordering::SeqCst) {
+                    self.status = Some(
+                        crate::i18n::t(
+                            "이전 클립보드 복사가 아직 진행 중",
+                            "The previous clipboard copy is still running",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                /// Frees the slot however the worker ends.
+                struct Busy(Arc<AtomicBool>);
+                impl Drop for Busy {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let busy = Busy(Arc::clone(&self.clip_busy));
                 let data = clip::encode_stdin(cmd.encoding, &text);
                 let runner = Arc::clone(&self.clip_runner);
                 let tx = self.spawn_tx.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = runner.run(&cmd, data) {
-                        let _ = tx.send(crate::tr!(
-                            "클립보드 복사 실패: {e}",
-                            "Clipboard copy failed: {e}"
-                        ));
-                    }
+                let started = std::thread::Builder::new()
+                    .name("hdir-clipboard".into())
+                    .spawn(move || {
+                        let _busy = busy;
+                        if let Err(e) = runner.run(&cmd, data) {
+                            let _ = tx.send(crate::tr!(
+                                "클립보드 복사 실패: {e}",
+                                "Clipboard copy failed: {e}"
+                            ));
+                        }
+                    });
+                // a thread that could not start dropped `busy` with its closure
+                self.status = Some(match started {
+                    Ok(_) => crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"),
+                    Err(e) => crate::tr!("클립보드 복사 실패: {e}", "Clipboard copy failed: {e}"),
                 });
-                self.status = Some(crate::tr!("{n}개 경로 복사", "Copied {n} path(s)"));
             }
         }
     }
@@ -14075,6 +14104,69 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        /// Blocks in `run` until told to go on.
+        struct SlowRunner {
+            calls: Mutex<usize>,
+            go: Mutex<Receiver<()>>,
+        }
+        impl ClipRunner for SlowRunner {
+            fn run(&self, _: &OsCommand, _: Vec<u8>) -> Result<(), String> {
+                *self.calls.lock().unwrap() += 1;
+                let _ = self.go.lock().unwrap().recv();
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn a_second_copy_waits_for_the_running_command() {
+            let (_t, _c, mut app, _f) = env(false, true, "");
+            let (go, rx) = mpsc::channel();
+            let slow = Arc::new(SlowRunner {
+                calls: Mutex::new(0),
+                go: Mutex::new(rx),
+            });
+            app.clip_runner = slow.clone();
+            cursor_to(&mut app, "f.txt");
+            alt_c(&mut app);
+            let start = Instant::now();
+            while *slow.calls.lock().unwrap() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // held down: no second process while the first still runs
+            alt_c(&mut app);
+            alt_c(&mut app);
+            assert!(
+                app.status.as_deref().unwrap().contains("진행 중"),
+                "{:?}",
+                app.status
+            );
+            go.send(()).unwrap();
+            let start = Instant::now();
+            while app.clip_busy.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(*slow.calls.lock().unwrap(), 1);
+            // free again
+            alt_c(&mut app);
+            go.send(()).unwrap();
+            let start = Instant::now();
+            while *slow.calls.lock().unwrap() < 2 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn inside_an_archive_there_is_no_real_path_to_copy() {
+            assert_eq!(
+                archive_block(Action::CopyPath, true, false),
+                Some(ArchiveBlock::Unsupported)
+            );
+            assert_eq!(archive_block(Action::CopyPath, false, true), None);
         }
 
         fn osc_text(bytes: &[u8]) -> String {

@@ -9,10 +9,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Largest OSC 52 payload after base64, in bytes. xterm's default limit for
-/// its escape-sequence buffer is 100000 and terminals/tmux that cap OSC 52
-/// commonly use 74994 (the figure from the xterm/kitty documentation);
-/// anything longer is refused instead of cut, so a path is never half copied.
+/// Largest OSC 52 payload, counted in base64 characters (about 56 KB of
+/// text). Terminals cap the sequence at different sizes (xterm keeps about
+/// 100000 bytes); this stays well under the common ones. Anything longer is
+/// refused instead of cut, so a path is never half copied.
 pub const MAX_BASE64: usize = 74994;
 
 /// How long an OS clipboard command may run before it is killed.
