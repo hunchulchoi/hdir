@@ -149,6 +149,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::GoHome => (
+            "홈 폴더로 (서버는 원격 홈)",
+            "Home folder (the server's own)",
+        ),
         Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),

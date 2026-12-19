@@ -4868,6 +4868,23 @@ impl App {
         }
     }
 
+    /// `~`: the active panel goes to the home folder, like `:cd ~`. On a
+    /// server that is the server's own home; an archive is left for the
+    /// local one.
+    fn go_home(&mut self) {
+        self.status = None;
+        let cwd = self.active_panel().cwd.clone();
+        if let Some(session) = self.active_panel().location.session().cloned() {
+            self.run_remote_command_line(session, cwd, "cd ~");
+        } else if self.active_panel().location.is_archive()
+            && let Some(home) = self.home_dir.clone()
+        {
+            self.go_local_dir(self.active, home);
+        } else {
+            self.change_dir_to(&cwd, &CdTarget::Home);
+        }
+    }
+
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
         let prev = self.prev_dirs[self.active].as_deref();
         match cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev) {
@@ -5320,6 +5337,7 @@ impl App {
                 }
             }
             Action::JobList => self.open_job_list(),
+            Action::GoHome => self.go_home(),
             Action::Properties => {
                 if self.props.open_entry(&self.panels[self.active]) {
                     self.invalidate_probe();
@@ -20733,6 +20751,52 @@ mod tests {
         }
 
         #[test]
+        fn tilde_goes_to_the_home_folder_and_cd_dash_comes_back() {
+            for preset in ["mdir", "vim"] {
+                let (_t, mut app, _f) = env();
+                app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
+                let root = app.panels[0].cwd.clone();
+                press(&mut app, KeyCode::Char('~'));
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+                assert_eq!(app.panels[1].cwd, root, "{preset}: only this panel");
+                submit(&mut app, "cd -");
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root, "{preset}");
+                // Windows reports the Shift that typed it
+                press_mods(&mut app, KeyCode::Char('~'), KeyModifiers::SHIFT);
+                settle(&mut app);
+                assert_eq!(app.panels[0].cwd, root.join("bdir"), "{preset}");
+            }
+        }
+
+        #[test]
+        fn tilde_without_a_known_home_says_so_and_stays() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.home_dir = None;
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.status.as_deref(), Some("홈 디렉터리를 알 수 없음"));
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
+        fn tilde_is_a_letter_on_the_command_line_and_in_the_filter() {
+            let (_t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char(':'));
+            press(&mut app, KeyCode::Char('~'));
+            assert!(app.cmdline.is_some());
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert_eq!(app.filter_input.as_ref().unwrap().value, "~");
+            assert_eq!(app.panels[0].cwd, root);
+        }
+
+        #[test]
         fn cd_quoted_korean_name_with_space() {
             let (_t, mut app, _f) = env();
             let root = app.panels[0].cwd.clone();
@@ -22628,6 +22692,25 @@ mod tests {
         }
 
         #[test]
+        fn tilde_on_a_remote_panel_goes_to_the_servers_home() {
+            let (_t, mut app, f) = env();
+            script(&f, |a| {
+                crate::testutil::remote_cmd(a)
+                    .filter(|c| c.contains("&& cd -- "))
+                    .map(|_| out(0, "/srv/data/sub\0"))
+            });
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            wait_idle(&mut app);
+            wait_remote(&mut app);
+            assert!(app.panels[1].location.is_remote());
+            assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
+            assert!(all_cmds(&f).contains(
+                &"cd -- '/srv/data' && cd -- \"$HOME\" && printf '%s\\0' \"$PWD\"".to_string()
+            ));
+        }
+
+        #[test]
         fn remote_cd_variants_build_the_right_targets() {
             let (_t, mut app, f) = env();
             script(&f, |a| {
@@ -23916,6 +23999,18 @@ mod tests {
             cursor_to(app, name);
             press(app, KeyCode::Enter);
             settle(app);
+        }
+
+        #[test]
+        fn tilde_leaves_the_archive_for_the_home_folder() {
+            let (_t, mut app) = env();
+            let home = app.panels[1].cwd.clone();
+            app.home_dir = Some(home.clone());
+            open_zip(&mut app);
+            press(&mut app, KeyCode::Char('~'));
+            settle(&mut app);
+            assert!(!app.panels[0].location.is_archive());
+            assert_eq!(app.panels[0].cwd, home);
         }
 
         #[test]

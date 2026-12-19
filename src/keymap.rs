@@ -130,6 +130,8 @@ pub enum Action {
     CancelJob,
     /// The list of copy / move / delete jobs: running, waiting, finished.
     JobList,
+    /// Go to the home folder (the server's own on a remote panel).
+    GoHome,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -426,6 +428,9 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::JobList, &["Alt+J"]),
 ];
 
+/// `~` goes home in every preset.
+const GO_HOME_KEYS: &[(Action, &[&str])] = &[(A::GoHome, &["~"])];
+
 /// The properties popup, the same in every preset: Alt+I first (Windows
 /// Terminal keeps Alt+Enter for full screen).
 const PROPERTIES_KEYS: &[(Action, &[&str])] = &[(A::Properties, &["Alt+I", "Alt+Enter"])];
@@ -625,6 +630,7 @@ impl Keymap {
         km.add_table(Context::Compare, MDIR_COMPARE);
         km.add_table(Context::DirCompare, MDIR_DIRCOMPARE);
         km.add_table(Context::Panel, PROPERTIES_KEYS);
+        km.add_table(Context::Panel, GO_HOME_KEYS);
         match name.to_lowercase().as_str() {
             "mdir" => Some(km),
             "vim" => {

@@ -105,6 +105,7 @@ source /path/to/hdir/shell/hdir.fish
 | Tab | 패널 전환 | Space / Insert | 선택 |
 | ← | 왼쪽 패널로 | → | 오른쪽 패널로 |
 | Enter / Backspace | 들어가기 / 상위 | `.` | 숨김 파일 표시 |
+| `~` | 홈 폴더로 (서버 패널은 그 서버의 홈) | | |
 | Ctrl+Z | 되돌리기 | Ctrl+T | 클래식/개발자 모드 |
 | Alt+I / Alt+Enter | 속성 보기 (커서 항목) | | |
 | Shift+Enter / Ctrl+O | 연결 프로그램 선택 | `:` | 명령줄 |
