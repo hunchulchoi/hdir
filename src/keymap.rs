@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     CursorUp,
@@ -70,6 +70,8 @@ pub enum Action {
     FindFiles,
     /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
     FileJump,
+    /// Search every command by name and run it (Ctrl+E).
+    CommandPalette,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -167,6 +169,15 @@ impl Action {
         .iter()
         .position(|a| *a == self)
         .map(|i| i + 1)
+    }
+
+    /// The snake_case name `config.toml` uses for this action (the inverse
+    /// of [`Action::from_name`]).
+    pub fn name(self) -> String {
+        match serde_json::to_value(self) {
+            Ok(serde_json::Value::String(s)) => s,
+            _ => String::new(),
+        }
     }
 
     /// Parse a snake_case action name (as used in config files).
@@ -387,6 +398,10 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
     // jumps with Alt+P.
     (A::FileJump, &["Ctrl+P", "Alt+P"]),
+    // Ctrl+E reaches every terminal (Ctrl+Shift+P is Windows Terminal's own
+    // palette and is not told apart from Ctrl+P elsewhere); Alt+X is Emacs'
+    // M-x, for terminals that send Alt.
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -461,6 +476,8 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    // the trash view says it cannot open the palette
+    (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::Quit, &["F10", "q"]),
     (A::QuitNoCd, &["Shift+F10", "Ctrl+X"]),
 ];
@@ -1323,10 +1340,10 @@ mod tests {
             Action::from_name("cycle_columns"),
             Some(Action::CycleColumns)
         );
-        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+E\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\ncycle_columns = [\"Ctrl+B\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
             Some(Action::CycleColumns)
         );
     }
@@ -1362,10 +1379,10 @@ mod tests {
             "Ctrl+Insert"
         );
         assert_eq!(Action::from_name("copy_path"), Some(Action::CopyPath));
-        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+E\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\ncopy_path = [\"Ctrl+B\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('e'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
             Some(Action::CopyPath)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::Insert, CTRL), None);

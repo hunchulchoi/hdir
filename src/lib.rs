@@ -30,6 +30,7 @@ pub mod loader;
 pub mod markdown;
 pub mod menu;
 pub mod nerdfont;
+pub mod palette;
 pub mod panel;
 pub mod pattern;
 pub mod places;

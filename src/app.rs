@@ -403,6 +403,9 @@ const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
 const MENU_COLUMNS: usize = 15;
 const MENU_JUMP: usize = 16;
+const MENU_PALETTE: usize = 17;
+/// The default of `App::palette_settle`.
+const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 
 /// Decides off the UI thread whether a file is text (first chunk only).
 pub type TextProbe = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
@@ -1087,6 +1090,15 @@ pub struct App {
     pub search: Option<crate::search_view::SearchView>,
     /// The jump to a file below the folder (Ctrl+P), full screen.
     pub jump: Option<crate::jump_view::JumpView>,
+    /// The command palette (Ctrl+E), a popup.
+    pub palette: Option<crate::palette::Palette>,
+    /// What the palette ran lately, newest first (this run only).
+    palette_recent: Vec<Action>,
+    /// How long an Enter is dropped after the palette ran a command,
+    /// counted from the run and from each Enter dropped.
+    pub palette_settle: Duration,
+    /// Until then an Enter is dropped; any other key ends it.
+    palette_guard_until: Option<Instant>,
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
@@ -1320,6 +1332,10 @@ impl App {
             tree: None,
             search: None,
             jump: None,
+            palette: None,
+            palette_recent: Vec::new(),
+            palette_settle: PALETTE_SETTLE,
+            palette_guard_until: None,
             report_missing: None,
             compare: None,
             dircmp: None,
@@ -1501,6 +1517,7 @@ impl App {
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
+        items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
             menu: Menu::new(crate::i18n::t("메뉴", "Menu"), items, 0),
@@ -2771,6 +2788,85 @@ impl App {
         ));
     }
 
+    /// Ctrl+E: the command palette over the panels.
+    fn open_command_palette(&mut self) {
+        self.status = None;
+        self.palette = Some(crate::palette::Palette::open(
+            &self.settings.keymap,
+            self.job.is_some(),
+            &self.palette_recent,
+        ));
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        use crate::palette::Event as E;
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        match palette.key(key) {
+            E::None => {}
+            E::Close => self.palette = None,
+            E::Run(action) => self.run_from_palette(action),
+        }
+    }
+
+    /// Close the palette, then do what the action's own key does (the same
+    /// `panel_action`, so the same guards). The key that chose it is spent:
+    /// when the action leaves a window that takes keys (a question, a menu),
+    /// an Enter within [`App::palette_settle`] is dropped, so a held Enter
+    /// cannot answer it.
+    fn run_from_palette(&mut self, action: Action) {
+        self.palette = None;
+        // a window that came up under the palette (a finished load) could
+        // not have been reached by the action's own key either
+        if self.takes_keys() {
+            return;
+        }
+        crate::palette::remember(&mut self.palette_recent, action);
+        self.panel_action(action);
+        self.palette_guard_until = Some(Instant::now() + self.palette_settle);
+    }
+
+    /// Whether a window other than the panels is on the screen and would
+    /// act on keys.
+    fn takes_keys(&self) -> bool {
+        self.dialog.is_some()
+            || self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.screen.is_some()
+            || self.viewer.is_some()
+            || self.menu.is_some()
+            || self.tree.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+            || self.rename.is_some()
+            || self.trash_views[self.active].is_some()
+    }
+
+    /// Drop an Enter that comes too soon after the palette ran a command
+    /// (Enter ran it; a held Enter repeats, a quick second one is a slip),
+    /// whatever has opened by then or opens later. Each dropped Enter pushes
+    /// the end out, so a held one stays dropped. Any other key is delivered
+    /// and ends the window: Enter was let go.
+    fn palette_guard_drops(&mut self, key: &KeyEvent) -> bool {
+        let Some(until) = self.palette_guard_until else {
+            return false;
+        };
+        let now = Instant::now();
+        if now >= until {
+            self.palette_guard_until = None;
+            return false;
+        }
+        if key.code == KeyCode::Enter {
+            self.palette_guard_until = Some(now + self.palette_settle);
+            return true;
+        }
+        self.palette_guard_until = None;
+        false
+    }
+
     fn tick_jump(&mut self) -> bool {
         self.jump.as_mut().is_some_and(|j| j.poll())
     }
@@ -3710,6 +3806,7 @@ impl App {
                     MENU_QUICK => self.panel_action(Action::QuickView),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     MENU_JUMP => self.panel_action(Action::FileJump),
+                    MENU_PALETTE => self.panel_action(Action::CommandPalette),
                     _ => {}
                 }
             }
@@ -3807,6 +3904,7 @@ impl App {
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
+            || self.palette.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -3819,6 +3917,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if self.palette_guard_drops(&key) {
+            return;
+        }
         if self.cmdline.is_some() {
             self.handle_cmdline_key(key);
             return;
@@ -3829,6 +3930,11 @@ impl App {
         }
         if self.dialog.is_some() {
             self.handle_dialog_key(key);
+            return;
+        }
+        // drawn over everything but a dialog, so it takes keys before the rest
+        if self.palette.is_some() {
+            self.handle_palette_key(key);
             return;
         }
         if self.tree.is_some() {
@@ -3970,6 +4076,7 @@ impl App {
             || self.tree.is_some()
             || self.search.is_some()
             || self.jump.is_some()
+            || self.palette.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
             || self.rename.is_some()
@@ -4676,6 +4783,7 @@ impl App {
             Action::Tree => self.open_tree(),
             Action::FindFiles => self.open_find_files(),
             Action::FileJump => self.open_file_jump(),
+            Action::CommandPalette => self.open_command_palette(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
             Action::MultiRename => self.open_multi_rename(),
@@ -6849,6 +6957,17 @@ impl App {
             Action::Quit | Action::QuitNoCd => self.quit(action == Action::Quit),
             // Already in the trash view.
             Action::TrashView => {}
+            // its commands are the panel's; here Copy restores and Delete
+            // purges, so the palette's labels would mislead
+            Action::CommandPalette => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통에서는 명령 팔레트를 쓸 수 없음 (Esc로 나간 뒤 사용)",
+                        "The command palette is not available in the trash (leave with Esc first)",
+                    )
+                    .into(),
+                );
+            }
             Action::QuickView => self.toggle_quick_view(),
             Action::Delete => self.open_trash_purge(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
@@ -7548,6 +7667,10 @@ impl App {
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
         }
+        if let Some(p) = self.palette.as_mut() {
+            let hint = crate::i18n::t("Enter 실행 · Esc 닫기", "Enter run · Esc close");
+            crate::palette::render(frame, p, &self.theme, hint);
+        }
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
@@ -8096,7 +8219,8 @@ mod tests {
                 "폴더 비교 (Ctrl+Y)",
                 "빠른 보기 (Ctrl+Q)",
                 "열 구성 전환 (Ctrl+L)",
-                "파일 점프 (Ctrl+P)"
+                "파일 점프 (Ctrl+P)",
+                "명령 팔레트 (Ctrl+E)"
             ]
         );
         let text = draw_text(&mut app, 80, 24);
@@ -14208,7 +14332,7 @@ mod tests {
             let (_t, mut app) = rename_app();
             app.open_main_menu();
             let items = menu_items(&app);
-            assert_eq!(items.len(), MENU_JUMP + 1);
+            assert_eq!(items.len(), MENU_PALETTE + 1);
             assert!(items[MENU_RENAME].contains("Ctrl+R"), "{items:?}");
             select(&mut app, &["a.txt"]);
             app.open_main_menu();
@@ -14513,7 +14637,7 @@ mod tests {
             assert!(text.contains("two") && text.contains("│ 1 one"), "{text}");
             press(&mut app, KeyCode::Esc);
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_JUMP + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PALETTE + 1);
             assert!(menu_items(&app)[MENU_COMPARE].contains("Ctrl+K"));
             for _ in 0..MENU_COMPARE {
                 press(&mut app, KeyCode::Down);
@@ -14654,7 +14778,7 @@ mod tests {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let (_l, _r, mut app) = dc_app();
             app.open_main_menu();
-            assert_eq!(menu_items(&app).len(), MENU_JUMP + 1);
+            assert_eq!(menu_items(&app).len(), MENU_PALETTE + 1);
             assert!(menu_items(&app)[MENU_DIRCMP].contains("Ctrl+Y"));
             for _ in 0..MENU_DIRCMP {
                 press(&mut app, KeyCode::Down);
@@ -22562,6 +22686,414 @@ mod tests {
             settle_preview(&mut app);
             let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
             assert!(rows.contains("quote"), "{rows}");
+        }
+    }
+
+    mod command_palette {
+        use super::*;
+        use crate::i18n::{Lang, with_lang};
+
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        fn open(app: &mut App) {
+            press_mods(app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_some(), "Ctrl+E opens the palette");
+        }
+
+        /// Open, type `query`, Enter.
+        fn run(app: &mut App, query: &str) {
+            open(app);
+            type_text(app, query);
+            press(app, KeyCode::Enter);
+        }
+
+        fn listed(app: &App) -> Vec<Action> {
+            let p = app.palette.as_ref().expect("the palette is open");
+            p.rows_shown().iter().map(|e| e.action).collect()
+        }
+
+        #[test]
+        fn ctrl_e_and_alt_x_open_it_and_esc_changes_nothing() {
+            let (_t, mut app, fake) = fixture_trash();
+            press(&mut app, KeyCode::Down);
+            let (cwd, shown, hidden) = (
+                app.panels[0].cwd.clone(),
+                name_at(&app, 0),
+                app.panels[0].show_hidden,
+            );
+            open(&mut app);
+            type_text(&mut app, "delete");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.palette.is_none());
+            assert!(app.dialog.is_none() && app.menu.is_none());
+            assert_eq!((app.panels[0].cwd.clone(), name_at(&app, 0)), (cwd, shown));
+            assert_eq!(app.panels[0].show_hidden, hidden);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert_eq!(app.status, None);
+            press_mods(&mut app, KeyCode::Char('x'), ALT);
+            assert!(app.palette.is_some(), "Alt+X too");
+            // Esc leaves nothing to remember
+            press(&mut app, KeyCode::Esc);
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn the_open_key_is_set_in_keys_bind() {
+            let (_t, _c, mut app) = app_with_dir("[keys.bind]\ncommand_palette = [\"Ctrl+B\"]\n");
+            press_mods(&mut app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_none(), "Ctrl+E is replaced");
+            press_mods(&mut app, KeyCode::Char('b'), CTRL);
+            assert!(app.palette.is_some());
+        }
+
+        #[test]
+        fn enter_closes_it_and_runs_the_action_without_the_enter_reaching_the_panel() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::Down); // on adir: a plain Enter would go into it
+            let cwd = app.panels[0].cwd.clone();
+            assert!(!app.panels[0].show_hidden);
+            run(&mut app, "toggle_hidden");
+            assert!(app.palette.is_none());
+            settle(&mut app);
+            assert!(app.panels[0].show_hidden, "ran");
+            assert_eq!(app.panels[0].cwd, cwd, "the Enter was the palette's");
+        }
+
+        #[test]
+        fn keys_typed_in_it_never_reach_the_panel() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            for code in [
+                KeyCode::Char('q'),
+                KeyCode::F(8),
+                KeyCode::F(10),
+                KeyCode::Tab,
+            ] {
+                press(&mut app, code);
+            }
+            assert!(app.running && app.dialog.is_none());
+            assert_eq!(app.active, 0);
+            assert_eq!(app.palette.as_ref().unwrap().query, "q");
+        }
+
+        #[test]
+        fn a_korean_or_english_word_runs_the_same_action_in_either_language() {
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    for q in ["mkdir", "새 폴더"] {
+                        let (_t, mut app) = fixture();
+                        run(&mut app, q);
+                        assert!(
+                            matches!(&app.dialog, Some((_, PendingAction::Mkdir { .. }))),
+                            "{lang:?} {q}: {:?}",
+                            app.dialog
+                        );
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn delete_asks_as_f8_does_and_repeated_enters_cannot_answer() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down); // adir
+            run(&mut app, "delete");
+            assert!(
+                matches!(&app.dialog, Some((_, PendingAction::Trash { .. }))),
+                "{:?}",
+                app.dialog
+            );
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Press,
+            ] {
+                app.handle_key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    kind,
+                ));
+            }
+            assert!(app.dialog.is_some(), "still asking");
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty(), "nothing deleted");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn every_dropped_enter_pushes_the_end_of_the_window_out() {
+            let (_t, mut app, _f) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            let first = app.palette_guard_until.expect("armed");
+            app.palette_settle = Duration::from_secs(7200);
+            press(&mut app, KeyCode::Enter);
+            let second = app.palette_guard_until.expect("still armed");
+            assert!(second > first, "a held Enter keeps it shut");
+        }
+
+        #[test]
+        fn letters_typed_at_once_reach_the_dialog_and_then_enter_confirms() {
+            let (tmp, mut app, _f) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "mkdir");
+            type_text(&mut app, "새 dir");
+            match &app.dialog {
+                Some((Dialog::Input { value, .. }, _)) => assert_eq!(value, "새 dir"),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                app.palette_guard_until.is_none(),
+                "a letter ends the window"
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(tmp.path().join("새 dir").is_dir());
+        }
+
+        #[test]
+        fn after_the_quiet_the_enter_answers_as_usual() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_settle = Duration::from_secs(3600);
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some());
+            // the quiet is over now (no sleeping)
+            app.palette_guard_until = Some(std::time::Instant::now());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "answered");
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+            assert!(app.palette_guard_until.is_none());
+        }
+
+        #[test]
+        fn with_no_window_the_dialog_answers_at_once() {
+            let (_t, mut app, fake) = fixture_trash();
+            app.palette_settle = Duration::ZERO;
+            press(&mut app, KeyCode::Down);
+            run(&mut app, "delete");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_dialog_that_opens_ticks_after_the_command_is_guarded_too() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "toggle_hidden"); // nothing opened yet
+            assert!(app.dialog.is_none());
+            // what a worker's result opens later (a stand-in question)
+            app.dialog = Some((
+                Dialog::confirm("t", vec!["m".into()]),
+                PendingAction::Trash { paths: Vec::new() },
+            ));
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some(), "the held Enters did not answer");
+        }
+
+        #[test]
+        fn another_key_after_a_command_that_opened_nothing_is_not_eaten() {
+            let (_t, mut app) = fixture();
+            app.palette_settle = Duration::from_secs(3600);
+            run(&mut app, "toggle_hidden");
+            settle(&mut app);
+            let before = app.panels[0].cursor;
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.panels[0].cursor, before + 1, "not eaten");
+            assert!(app.palette_guard_until.is_none());
+        }
+
+        #[test]
+        fn a_running_job_lists_cancel_job_and_it_cancels() {
+            let (_t, mut app) = fixture();
+            let dest = tempfile::tempdir().unwrap();
+            app.job = Some(RunningJob {
+                handle: JobHandle::spawn(JobSpec {
+                    kind: JobKind::Copy,
+                    sources: vec![],
+                    dest_dir: dest.path().to_path_buf(),
+                }),
+                view: ProgressView::new(JobKind::Copy),
+                kind: JobKind::Copy,
+                cancelling: false,
+                src_panel: 0,
+                src_cwd: PathBuf::new(),
+            });
+            open(&mut app);
+            assert!(listed(&app).contains(&Action::CancelJob));
+            type_text(&mut app, "cancel_job");
+            assert_eq!(listed(&app)[0], Action::CancelJob);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.job.as_ref().unwrap().cancelling);
+        }
+
+        #[test]
+        fn a_dialog_that_comes_up_over_the_open_palette_gets_the_keys() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            let dialog = || {
+                Some((
+                    Dialog::confirm("t", vec!["m".into()]),
+                    PendingAction::Trash { paths: Vec::new() },
+                ))
+            };
+            app.dialog = dialog();
+            press(&mut app, KeyCode::Char('n'));
+            assert!(app.dialog.is_none(), "answered");
+            assert_eq!(app.palette.as_ref().unwrap().query, "hidden", "not typed");
+            app.dialog = dialog();
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none(), "answered, not run");
+            assert!(!app.panels[0].show_hidden);
+            assert!(app.palette.is_some());
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn a_window_that_came_up_under_it_stops_the_run() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            type_text(&mut app, "hidden");
+            app.screen = Some(TextScreen::new("t", vec!["x".into()], String::new()));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.palette.is_none());
+            assert!(app.screen.is_some());
+            settle(&mut app);
+            assert!(!app.panels[0].show_hidden, "the key could not have run it");
+            assert!(app.palette_recent.is_empty());
+        }
+
+        #[test]
+        fn the_actions_guards_apply_as_for_the_key() {
+            let (t, mut app) = fixture();
+            let src = t.path().join("zsrc");
+            fs::create_dir(&src).unwrap();
+            super::archive_app::make_zip(&src.join("a.zip"));
+            app.panels[0].cwd = src;
+            app.panels[0].reload();
+            settle(&mut app);
+            cursor_to(&mut app, "a.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            press(&mut app, KeyCode::F(8));
+            let by_key = app.status.clone();
+            assert_eq!(by_key.as_deref(), Some("압축 파일 안에서는 읽기만 가능"));
+            app.status = None;
+            run(&mut app, "delete");
+            assert_eq!(app.status, by_key, "the very message of the key");
+            assert!(app.dialog.is_none());
+            app.status = None;
+            run(&mut app, "undo");
+            assert_eq!(app.status, by_key);
+        }
+
+        #[test]
+        fn what_it_ran_comes_first_next_time() {
+            let (_t, mut app) = fixture();
+            assert_eq!(app.palette_recent, []);
+            run(&mut app, "toggle_hidden");
+            settle(&mut app);
+            assert_eq!(app.palette_recent, [Action::ToggleHidden]);
+            open(&mut app);
+            assert_eq!(listed(&app)[0], Action::ToggleHidden);
+            press(&mut app, KeyCode::Esc);
+            run(&mut app, "sort");
+            assert_eq!(app.palette_recent, [Action::Sort, Action::ToggleHidden]);
+        }
+
+        #[test]
+        fn the_trash_view_refuses_with_a_message() {
+            let (_t, mut app) = fixture();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            press_mods(&mut app, KeyCode::Char('e'), CTRL);
+            assert!(app.palette.is_none());
+            assert!(
+                app.status.as_deref().unwrap().contains("휴지통"),
+                "{:?}",
+                app.status
+            );
+            with_lang(Lang::En, || {
+                app.status = None;
+                press_mods(&mut app, KeyCode::Char('x'), ALT);
+                assert!(app.palette.is_none());
+                assert!(app.status.as_deref().unwrap().contains("trash"));
+            });
+        }
+
+        #[test]
+        fn the_f9_menu_lists_it_with_its_key_and_opens_it() {
+            let (_t, mut app) = fixture();
+            press(&mut app, KeyCode::F(9));
+            let items = menu_items(&app);
+            assert_eq!(items.len(), MENU_PALETTE + 1);
+            assert!(items[MENU_PALETTE].contains("Ctrl+E"), "{items:?}");
+            for _ in 0..MENU_PALETTE {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.menu.is_none());
+            assert!(app.palette.is_some());
+        }
+
+        #[test]
+        fn the_help_page_names_the_key() {
+            let (_t, mut app) = fixture();
+            app.open_help();
+            let text = page_text(&app);
+            let row = text
+                .lines()
+                .find(|l| l.contains("명령 팔레트"))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(row.contains("Ctrl+E") && row.contains("Alt+X"), "{row}");
+        }
+
+        #[test]
+        fn it_draws_over_the_panels_at_80_columns_and_in_a_low_window() {
+            for lang in [Lang::Ko, Lang::En] {
+                with_lang(lang, || {
+                    let (_t, mut app) = fixture();
+                    open(&mut app);
+                    type_text(&mut app, "hidden");
+                    let title = crate::i18n::t("명령 팔레트", "Command palette");
+                    for (w, h) in [(80, 24), (60, 12)] {
+                        let text = draw_text(&mut app, w, h);
+                        assert!(text.contains(title), "{lang:?} {w}x{h}\n{text}");
+                        assert!(text.contains("> hidden"), "{text}");
+                        let want = crate::i18n::t("숨김 파일 토글", "Toggle hidden files");
+                        assert!(text.contains(want), "{lang:?} {w}x{h}\n{text}");
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    let text = draw_text(&mut app, 80, 24);
+                    assert!(!text.contains(title));
+                });
+            }
+        }
+
+        #[test]
+        fn it_lists_no_cancel_job_without_a_job_and_never_itself_or_a_cursor_move() {
+            let (_t, mut app) = fixture();
+            open(&mut app);
+            assert!(!listed(&app).contains(&Action::CancelJob));
+            assert!(!listed(&app).contains(&Action::CommandPalette));
+            assert!(!listed(&app).contains(&Action::CursorUp));
         }
     }
 }
