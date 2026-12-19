@@ -362,7 +362,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
                     own.push(t);
                 }
                 Ok(None) => return stopped(changed),
-                Err(e) => unmeasured.push(format!("{}: {e}", src.display())),
+                Err(e) => unmeasured.push(format!("{}: {e}", crate::platform::shown(src))),
             }
         }
         sizes.push(own);
@@ -389,7 +389,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             failures.push(crate::tr!(
                 "대상 폴더 없음: {}",
                 "Destination folder missing: {}",
-                b.dest_dir.display()
+                crate::platform::shown(&b.dest_dir)
             ));
             continue;
         }

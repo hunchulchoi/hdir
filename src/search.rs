@@ -393,6 +393,8 @@ pub fn run_with(
     sink: Sink,
     env: &Env,
 ) -> Summary {
+    // walked from the exact spelling: every name below is read as it is
+    let root = &crate::platform::walk_root(root);
     let finder = Arc::new(Finder::new(root, query, Arc::clone(cancel), sink));
     let rules = crate::pwalk::Rules {
         hidden: query.show_hidden,
@@ -1107,5 +1109,39 @@ mod tests {
             rels(&hits),
             ["ignored", "ignored/in.txt", "keep.txt", "x.log", "y.tmp"]
         );
+    }
+
+    #[test]
+    fn alias202_search_reads_each_nested_look_alike_by_its_own_name() {
+        let d = crate::testutil::AliasDir::new();
+        d.nested("sub");
+        // a plain root, as the panel gives it
+        let root = d.root().join("sub");
+        let rels = |hits: &[Hit]| {
+            let mut v: Vec<String> = hits
+                .iter()
+                .map(|h| h.rel.to_string_lossy().replace('\\', "/"))
+                .collect();
+            v.sort();
+            v
+        };
+        let (names, _) = search(&root, &q("*", None));
+        assert_eq!(
+            rels(&names),
+            ["a.txt", "a.txt.", "foo", "foo.", "foo./x", "foo/x"]
+        );
+        // content: only the items that really hold the text, with their own line
+        let (hits, s) = search(&root, &q("*", Some("dot")));
+        assert_eq!(rels(&hits), ["a.txt.", "foo./x"], "{s:?}");
+        let line = |rel: &str| {
+            hits.iter()
+                .find(|h| h.rel == Path::new(rel))
+                .and_then(|h| h.line.clone())
+                .map(|(_, t)| t)
+        };
+        assert_eq!(line("a.txt.").as_deref(), Some("A-dot"));
+        assert_eq!(line("foo./x").as_deref(), Some("X-foo-dot!"));
+        let (hits, _) = search(&root, &q("*", Some("X-foo")));
+        assert_eq!(rels(&hits), ["foo./x", "foo/x"]);
     }
 }

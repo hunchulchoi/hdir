@@ -138,6 +138,13 @@ fn join_raw(cwd: &Path, p: &Path) -> PathBuf {
 /// resolved through the filesystem, symlinks first, like `cd -P`).
 /// Errors if it does not exist or is not a directory.
 pub fn canonical_dir(p: &Path) -> std::io::Result<PathBuf> {
+    canonical_dir_in(p, &std::env::current_dir().unwrap_or_default())
+}
+
+/// [`canonical_dir`] for a relative `p` taken from the folder `base`.
+pub fn canonical_dir_in(p: &Path, base: &Path) -> std::io::Result<PathBuf> {
+    // a relative `foo.` is made absolute here, as it is (Win32 would strip it)
+    let p = &crate::platform::absolute_in(p, base);
     // Windows resolves `..` lexically before touching the filesystem, which
     // would silently drop `missing/..`: require every folded component to exist.
     let mut acc = PathBuf::new();
@@ -159,7 +166,9 @@ pub fn canonical_dir(p: &Path) -> std::io::Result<PathBuf> {
             match part.as_str() {
                 "" | "." => {}
                 ".." => {
-                    std::fs::metadata(&acc)?;
+                    std::fs::metadata(
+                        crate::platform::try_exact(&acc).map_err(std::io::Error::other)?,
+                    )?;
                     acc.pop();
                 }
                 name => acc.push(name),
@@ -168,7 +177,12 @@ pub fn canonical_dir(p: &Path) -> std::io::Result<PathBuf> {
     }
     // Windows has no physical `..` (and verbatim paths reject `.`/`..`):
     // use the folded, existence-checked path there.
-    let c = crate::platform::canonicalize(if cfg!(windows) { acc.as_path() } else { p })?;
+    // (`foo.` read plainly is `foo`: the exact spelling names the folder typed)
+    let c = crate::platform::canonicalize(&if cfg!(windows) {
+        crate::platform::try_exact(&acc).map_err(std::io::Error::other)?
+    } else {
+        p.to_path_buf()
+    })?;
     if !c.is_dir() {
         return Err(std::io::Error::other(crate::i18n::t(
             "디렉터리가 아님",
@@ -713,5 +727,19 @@ mod drive_tests {
                 "No previous directory"
             );
         });
+    }
+
+    #[test]
+    fn alias202_canonical_dir_finds_the_folder_that_was_typed() {
+        let d = crate::testutil::AliasDir::look_alikes();
+        for (name, inner) in [("foo", "in_foo"), ("foo.", "in_dot"), ("foo ", "in_space")] {
+            let got = canonical_dir(&d.root().join(name)).unwrap();
+            let kids: Vec<String> = std::fs::read_dir(&got)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(kids, [inner], "{name:?} -> {got:?}");
+        }
+        assert!(canonical_dir(&d.root().join("nope.")).is_err());
     }
 }

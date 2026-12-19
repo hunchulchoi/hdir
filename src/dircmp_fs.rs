@@ -129,7 +129,7 @@ pub fn list_tree_with(
                 }
                 continue;
             }
-            let path = e.path();
+            let path = crate::platform::join_exact(&dir, &name);
             let meta = e.metadata().ok();
             let mtime = meta.as_ref().and_then(|m| m.modified().ok());
             let (kind, size) = if ft.is_symlink() {
@@ -255,9 +255,14 @@ pub fn run_with(
     // cannot be resolved is refused rather than compared by its raw spelling
     let mut resolved = Vec::new();
     for p in [left, right] {
-        match std::fs::canonicalize(p) {
+        match std::fs::canonicalize(crate::platform::exact(p)) {
             Ok(r) => resolved.push(r),
-            Err(e) => return Some(Outcome::failed(format!("{}: {e}", p.display()))),
+            Err(e) => {
+                return Some(Outcome::failed(format!(
+                    "{}: {e}",
+                    crate::platform::shown(p)
+                )));
+            }
         }
     }
     if dircmp::overlap(&resolved[0], &resolved[1]) {
@@ -293,7 +298,11 @@ pub fn run_with(
             {
                 return None;
             }
-            let same = same_bytes(&left.join(&a.rel), &right.join(&b.rel), cancel);
+            let same = same_bytes(
+                &crate::platform::exact(&left.join(&a.rel)),
+                &crate::platform::exact(&right.join(&b.rel)),
+                cancel,
+            );
             progress.content_done.fetch_add(1, Ordering::Relaxed);
             same
         },
@@ -794,5 +803,62 @@ mod tests {
             assert!(msg.contains("no such 한글 root"), "{msg}");
             assert!(out.rows.is_empty());
         }
+    }
+
+    #[test]
+    fn alias202_listing_and_content_compare_read_each_look_alike() {
+        use crate::testutil::AliasDir;
+        let (l, r) = (AliasDir::new(), AliasDir::new());
+        l.nested("");
+        r.nested("");
+        // same sizes, other bytes, for the two that end in a dot
+        r.file("a.txt.", "B-dot");
+        r.file("foo./x", "Y-foo-dot!");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(5_000_000);
+        for d in [&l, &r] {
+            for (rel, _) in crate::testutil::NESTED {
+                std::fs::File::options()
+                    .write(true)
+                    .open(d.at(rel))
+                    .unwrap()
+                    .set_modified(t0)
+                    .unwrap();
+            }
+        }
+        let tree = list(l.root(), Options::default());
+        let size = |rel: &str| {
+            tree.entries
+                .iter()
+                .find(|e| e.rel == Path::new(rel))
+                .map(|e| e.size)
+        };
+        assert_eq!(size("a.txt"), Some(1));
+        assert_eq!(size("a.txt."), Some(5));
+        assert_eq!(size("foo/x"), Some(5));
+        assert_eq!(size("foo./x"), Some(10));
+        let opts = Options {
+            content: true,
+            ..Options::default()
+        };
+        let out = run(
+            l.root(),
+            r.root(),
+            opts,
+            NameRule::platform(),
+            &no(),
+            &Progress::default(),
+        )
+        .unwrap();
+        let state = |rel: &str| {
+            out.rows
+                .iter()
+                .find(|row| row.rel() == Path::new(rel))
+                .map(|row| row.state)
+        };
+        use crate::dircmp::State;
+        assert_eq!(state("a.txt"), Some(State::Same));
+        assert_eq!(state("foo/x"), Some(State::Same));
+        assert_eq!(state("a.txt."), Some(State::Differs));
+        assert_eq!(state("foo./x"), Some(State::Differs));
     }
 }

@@ -295,7 +295,7 @@ fn entry_path(dir: &Path, name: &std::ffi::OsStr, origin: Origin) -> String {
             &remote_dir(&dir.to_string_lossy(), cfg!(windows)),
             &name.to_string_lossy(),
         ),
-        Origin::Local | Origin::Archive => dir.join(name).to_string_lossy().into_owned(),
+        Origin::Local | Origin::Archive => crate::platform::shown(&dir.join(name)),
     }
 }
 
@@ -370,7 +370,8 @@ fn kind_of(ft: std::fs::FileType) -> Kind {
 fn fs_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        crate::platform::long_path(path)
+        // the item itself, not what a plain spelling of `foo.` would reach
+        crate::platform::long_path(&crate::platform::exact(path))
     }
     #[cfg(not(windows))]
     {
@@ -496,7 +497,7 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
             .file_name()
             .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
             .into_owned(),
-        path: Some(path.to_string_lossy().into_owned()),
+        path: Some(crate::platform::shown(path)),
         kind,
         size: (kind != Kind::Dir).then_some(meta.len()),
         modified: meta.modified().ok(),
@@ -724,7 +725,7 @@ impl Props {
             Location::Archive(_) => Origin::Archive,
         };
         let facts = facts_from_entry(e, &panel.cwd, origin, local && cfg!(windows));
-        let read = local.then(|| panel.cwd.join(&e.os_name));
+        let read = local.then(|| panel.path_of(&e.os_name));
         self.show(facts, read);
         true
     }
