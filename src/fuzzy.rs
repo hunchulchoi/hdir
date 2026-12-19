@@ -11,7 +11,8 @@
 //! A query with no word that has to match (empty, only `!` words, a lone `^`)
 //! is no search: it scores nothing.
 
-use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::chars::{graphemes, is_upper_case, normalize, to_lower_case};
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
@@ -25,6 +26,10 @@ fn compose(s: &str) -> Cow<'_, str> {
     }
 }
 
+/// The most characters of a query that count: the rest is dropped (a word
+/// of thousands of letters would overflow nucleo's 16-bit scores).
+pub const MAX_QUERY_CHARS: usize = 256;
+
 /// A parsed query.
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -34,8 +39,14 @@ pub struct Query {
 }
 
 impl Query {
+    /// Parse `text`; what is past [`MAX_QUERY_CHARS`] characters is dropped.
     pub fn parse(text: &str) -> Query {
-        let pattern = Pattern::parse(&compose(text), CaseMatching::Smart, Normalization::Smart);
+        let text = compose(text);
+        let text = match text.char_indices().nth(MAX_QUERY_CHARS) {
+            Some((at, _)) => &text[..at],
+            None => &text[..],
+        };
+        let pattern = Pattern::parse(text, CaseMatching::Smart, Normalization::Smart);
         let positive = pattern.atoms.iter().filter(|a| !a.negative).count();
         Query { pattern, positive }
     }
@@ -96,7 +107,13 @@ impl Scorer {
     ///
     /// The rule: every word matches the whole text (a `!word` must not), and
     /// at least one word ends inside `tail`: the way nucleo aligned it, or,
-    /// for a word that is not anchored, `tail` alone holds it.
+    /// for a word that is not anchored, `tail` alone holds it. Where nucleo
+    /// chose to align a plain word with the parents' letters, a word also
+    /// counts when it splits in two: the end (two characters at least, or
+    /// one non-ASCII character that starts the name) a run in `tail`, the
+    /// start letters in the path before that run. A `'word` counts when it
+    /// occurs anywhere with its end in `tail`. (So `src` finds `src/arc`:
+    /// `s` above, `rc` in the name.)
     pub fn score_tail(&mut self, q: &Query, head: &str, tail: &str) -> Option<u32> {
         if q.is_empty() {
             return None;
@@ -118,8 +135,69 @@ impl Scorer {
                 return Some(score);
             }
         }
+        // the other alignments, for the words nucleo placed above `tail`
+        let (head_text, tail_text) = (head.as_ref(), tail.as_ref());
+        for atom in q.pattern.atoms.iter().filter(|a| !a.negative) {
+            if matches!(atom.kind, AtomKind::Fuzzy | AtomKind::Substring)
+                && reaches_elsewhere(atom, head_text, tail_text)
+            {
+                return Some(score);
+            }
+        }
         None
     }
+}
+
+/// Can `atom` (a plain or `'` word, already known to match the whole
+/// `head` + `tail`) end inside `tail` some other way than nucleo aligned it?
+/// Case and accents follow nucleo's smart rules for the word.
+fn reaches_elsewhere(atom: &Atom, head: &str, tail: &str) -> bool {
+    let word: Vec<char> = atom.needle_text().chars().collect();
+    let ignore_case = !word.iter().any(|c| is_upper_case(*c));
+    let accents = word.iter().all(|c| normalize(*c) == *c);
+    let fold = |c: char| {
+        let c = if accents { normalize(c) } else { c };
+        if ignore_case { to_lower_case(c) } else { c }
+    };
+    let head: Vec<char> = graphemes(head).map(fold).collect();
+    let tail: Vec<char> = graphemes(tail).map(fold).collect();
+    let from = head.len();
+    let path: Vec<char> = head.into_iter().chain(tail.iter().copied()).collect();
+    if word.is_empty() || word.len() > path.len() {
+        return false;
+    }
+    if atom.kind == AtomKind::Substring {
+        // any occurrence whose last character is in the name
+        let first = (from + 1).saturating_sub(word.len());
+        return path
+            .windows(word.len())
+            .skip(first)
+            .any(|w| w == word.as_slice());
+    }
+    // `used[k]`: path characters the first `k` of the word take, greedily
+    let mut used = vec![0usize; word.len() + 1];
+    let mut at = 0;
+    let mut matched = 0;
+    for (k, c) in word.iter().enumerate() {
+        match path[at..].iter().position(|p| p == c) {
+            Some(i) => {
+                at += i + 1;
+                used[k + 1] = at;
+                matched = k + 1;
+            }
+            None => break,
+        }
+    }
+    (0..=matched).any(|k| {
+        let end = &word[k..];
+        let run = match end.len() {
+            0 => return false,
+            1 if !end[0].is_ascii() && tail.first() == Some(&end[0]) => Some(0),
+            1 => None,
+            n => tail.windows(n).position(|w| w == end),
+        };
+        run.is_some_and(|p| used[k] <= from + p)
+    })
 }
 
 impl Default for Scorer {
@@ -255,10 +333,9 @@ mod tests {
         let wall = "abc ".repeat(1_250);
         assert!(score(&wall, "hdir/src").is_none());
         assert!(!Query::parse(&wall).is_empty());
-        // many atoms, each at the top of the u16 scores: the u32 sum holds
+        // many words: the query is cut, the u32 sum of the rest holds
         let many = vec!["a"; 5_000].join(" ");
-        let s = score(&many, &"a".repeat(64)).unwrap();
-        assert!(s > u32::from(u16::MAX), "{s}");
+        assert!(score(&many, &"a".repeat(64)).is_some());
     }
 
     #[test]
@@ -313,6 +390,53 @@ mod tests {
         // a lone backslash is a backslash to look for
         assert!(!Query::parse("\\").is_empty());
         assert!(!hit("foo", "foo/bar"));
+    }
+
+    #[test]
+    fn fuzzy_a_match_aligned_to_the_parent_still_finds_the_folder_with_the_name() {
+        // nucleo aligns the word with the parent's letters; the folder's own
+        // name holds the end of it, so it is a hit
+        assert!(hit("hdsrc", "hdir/src/src"));
+        assert!(hit("hdsrc", "hdir/src/old-src"));
+        assert!(hit("comfoo", "java/com/foo/foo"));
+        assert!(hit("docsapi", "docs/api/v2-api"));
+        assert!(hit("'a/b", "a/b/a/b"));
+        let nfd: String = "자료/문서/문서".nfd().collect();
+        assert!(hit("자문", &nfd));
+        assert!(hit("자문", "자료/문서/문서"));
+        // case is the word's, as in the main match
+        assert!(hit("hdSrc", "hdir/Src/Src"));
+        assert!(!hit("hdSrc", "hdir/src/src"));
+        // and nothing is let in by it that was not before
+        assert!(!hit("src", "src/cache"));
+        assert!(!hit("src", "src/lib"));
+        assert!(!hit("src", "src/c"), "one ASCII letter is no name part");
+        assert!(!hit("hdsrc", "hdir/src/lib"));
+        assert!(!hit("'a/b", "a/b/c"));
+        assert!(
+            !hit("자문", "자료/문서/x문"),
+            "a lone syllable must start the name"
+        );
+        assert!(!hit("src !old", "src/src-old"));
+        // a known false positive: the end of the word inside any child name
+        assert!(hit("src", "src/arc"), "s from the parent, `rc` in the name");
+    }
+
+    #[test]
+    fn fuzzy_a_query_is_cut_at_a_limit_so_scores_cannot_overflow() {
+        assert_eq!(MAX_QUERY_CHARS, 256);
+        let word = "a".repeat(3_000);
+        // cut to 256 letters: found where the whole 3000 never could be
+        assert!(score(&word, &"a".repeat(256)).is_some());
+        assert!(
+            score(&word, &"a".repeat(3_000)).is_some(),
+            "no overflow panic"
+        );
+        assert!(!Query::parse(&word).is_empty());
+        // the cut is by characters, not bytes
+        let korean = "가".repeat(1_000);
+        assert!(score(&korean, &"가".repeat(256)).is_some());
+        assert!(score(&korean, &"가".repeat(255)).is_none());
     }
 
     #[test]

@@ -776,6 +776,8 @@ impl TreeView {
             s.current = Some(to);
             let path = s.found[to].clone();
             s.cur_path = Some(path.clone());
+            // stepping is a landing: results that come later leave it be
+            s.landed = true;
             self.land(path);
             return;
         }
@@ -976,7 +978,21 @@ impl TreeView {
         s.current = None;
         s.cur_path = None;
         s.landed = false;
-        if self.scope == Scope::Opened {
+        let blank = if self.fuzzy {
+            s.fq.is_empty()
+        } else {
+            s.folded.is_empty()
+        };
+        if blank {
+            // no search for this query: back to where it began, as editing
+            // the query to nothing goes
+            let origin = s.origin.clone();
+            let rows = self.rows();
+            let origin = self.origin_index(&rows, &origin);
+            if origin < rows.len() {
+                self.goto_row(&rows, origin);
+            }
+        } else if self.scope == Scope::Opened {
             self.rematch_opened();
         }
     }
@@ -1035,9 +1051,10 @@ impl TreeView {
     /// Hits a fuzzy whole-disk search found (score and path), in the order
     /// found. They join the best ones kept so far: the list stays best
     /// first (higher score, then the shorter path, then path order) and at
-    /// most [`FIND_CAP`] long. The first results take the cursor, once;
-    /// after that it stays on its hit, whatever order the list takes (or
-    /// leaves the list).
+    /// most [`FIND_CAP`] long. The cursor does not move for them until
+    /// [`TreeView::search_fuzzy_land`] (or a step) puts it on a hit; after
+    /// that it stays on its hit, whatever order the list takes (or leaves
+    /// the list).
     pub fn search_found_push_scored(&mut self, hits: Vec<(u32, PathBuf)>) {
         self.search_found_push_capped(hits, FIND_CAP);
     }
@@ -1065,18 +1082,34 @@ impl TreeView {
         all.truncate(cap);
         s.ranks = all.iter().map(|r| (r.score, r.len)).collect();
         s.found = all.into_iter().map(|r| r.path).collect();
-        if s.landed {
-            // the hit the cursor is on, wherever it is now (or none)
-            s.current = s
-                .cur_path
-                .as_ref()
-                .and_then(|c| s.found.iter().position(|p| p == c));
-        } else if let Some(first) = s.found.first().cloned() {
-            s.landed = true;
-            s.current = Some(0);
-            s.cur_path = Some(first.clone());
-            self.land(first);
+        // the hit the cursor is on, wherever it is now (or none)
+        s.current = s
+            .cur_path
+            .as_ref()
+            .and_then(|c| s.found.iter().position(|p| p == c));
+    }
+
+    /// Has the cursor landed on a fuzzy whole-disk search's results yet?
+    pub fn search_landed(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.landed)
+    }
+
+    /// Land the cursor on the best hit so far, once (see
+    /// [`TreeView::search_found_push_capped`]).
+    pub fn search_fuzzy_land(&mut self) {
+        if self.scope != Scope::All || !self.fuzzy {
+            return;
         }
+        let Some(s) = self.search.as_mut().filter(|s| !s.landed) else {
+            return;
+        };
+        let Some(first) = s.found.first().cloned() else {
+            return;
+        };
+        s.landed = true;
+        s.current = Some(0);
+        s.cur_path = Some(first.clone());
+        self.land(first);
     }
 
     /// Put the cursor on `path`, opening the folders above it so that it
@@ -1469,6 +1502,16 @@ impl PartialOrd for Rank {
     }
 }
 
+/// The note under the search line for a fuzzy query with no word that has
+/// to match (only `!` words so far).
+pub fn fuzzy_blank_note() -> String {
+    crate::i18n::t(
+        "찾을 단어가 아직 없음 (`!` 단어는 제외만 하니 맞출 단어를 더하세요)",
+        "Nothing to search for yet: `!` words only leave out; add a word to match",
+    )
+    .to_string()
+}
+
 /// The note when a fuzzy search matched more than it keeps.
 pub fn fuzzy_cap_note(shown: usize, matched: usize) -> String {
     crate::tr!(
@@ -1542,11 +1585,25 @@ impl FindShared {
 }
 
 /// The best hits kept (at most the cap: the worst on top of the heap), and
-/// those not sent yet.
+/// those not sent yet (always among the kept ones).
 #[derive(Default)]
 struct Top {
     best: std::collections::BinaryHeap<Rank>,
-    pending: Vec<(u32, PathBuf)>,
+    kept: HashSet<PathBuf>,
+    pending: HashMap<PathBuf, u32>,
+}
+
+/// How long a fuzzy search gathers hits before it hands them over, and how
+/// many it holds at most before it does so at once.
+const GATHER: std::time::Duration = std::time::Duration::from_millis(50);
+const GATHER_HITS: usize = 256;
+
+/// What the last try to hand over hits came to.
+enum Handed {
+    Nothing,
+    Sent,
+    Full,
+    Closed,
 }
 
 /// What the threads of a fuzzy search share, on top of [`FindShared`] (its
@@ -1556,6 +1613,7 @@ struct FuzzyShared {
     query: crate::fuzzy::Query,
     /// What a candidate's path is below.
     root: PathBuf,
+    send: FuzzySend,
     top: std::sync::Mutex<Top>,
     /// The top is full, and the score of its worst: a hit below it is out
     /// without the lock.
@@ -1564,19 +1622,82 @@ struct FuzzyShared {
 }
 
 impl FuzzyShared {
-    fn flush_top(&self, mut top: std::sync::MutexGuard<'_, Top>) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        if top.pending.is_empty() {
-            return true;
+    fn new(
+        base: Arc<FindShared>,
+        query: crate::fuzzy::Query,
+        root: PathBuf,
+        send: FuzzySend,
+    ) -> FuzzyShared {
+        FuzzyShared {
+            base,
+            query,
+            root,
+            send,
+            top: Default::default(),
+            full: Default::default(),
+            floor: Default::default(),
         }
-        let (scores, hits): (Vec<u32>, Vec<PathBuf>) =
-            std::mem::take(&mut top.pending).into_iter().unzip();
-        self.base.pending.store(0, Relaxed);
-        self.base.deliver(FindBatch { hits, scores })
     }
 
-    fn flush_now(&self) -> bool {
-        self.flush_top(self.top.lock().unwrap_or_else(|e| e.into_inner()))
+    fn lock(&self) -> std::sync::MutexGuard<'_, Top> {
+        self.top.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hand over what is gathered. Never blocks, and never holds the lock
+    /// while it hands over: a receiver that has no room gives the batch
+    /// back, and what has been pushed out of the best in the meantime is
+    /// left out.
+    fn try_flush(&self) -> Handed {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.base.cancel.load(Relaxed) {
+            self.base.stopped.store(true, Relaxed);
+            return Handed::Closed;
+        }
+        let (scores, hits): (Vec<u32>, Vec<PathBuf>) = {
+            let mut top = self.lock();
+            if top.pending.is_empty() {
+                return Handed::Nothing;
+            }
+            std::mem::take(&mut top.pending)
+                .into_iter()
+                .map(|(p, s)| (s, p))
+                .unzip()
+        };
+        match (self.send)(FindBatch { hits, scores }) {
+            Delivery::Sent => Handed::Sent,
+            Delivery::Full(back) => {
+                let mut top = self.lock();
+                for (path, score) in back.hits.into_iter().zip(back.scores) {
+                    if top.kept.contains(&path) {
+                        top.pending.insert(path, score);
+                    }
+                }
+                Handed::Full
+            }
+            Delivery::Closed => {
+                self.base.stopped.store(true, Relaxed);
+                Handed::Closed
+            }
+        }
+    }
+
+    /// The end of the search: what is left goes over, waiting for the
+    /// receiver if it has to (this is a worker; a cancel ends the wait).
+    fn flush_final(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        loop {
+            match self.try_flush() {
+                Handed::Nothing | Handed::Closed => return,
+                Handed::Sent => {}
+                Handed::Full => {
+                    if self.base.cancel.load(Relaxed) {
+                        self.base.stopped.store(true, Relaxed);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
     }
 
     /// Score a folder on this thread; what matches is counted, and kept if
@@ -1588,6 +1709,10 @@ impl FuzzyShared {
         let Some((head, tail)) = rel_parts(&self.root, path) else {
             return Flow::Continue;
         };
+        #[cfg(test)]
+        if path.file_name().is_some_and(|n| n == "boom-panic-score") {
+            panic!("scoring broke");
+        }
         let Some(score) =
             crate::fuzzy::with_thread_scorer(|s| s.score_tail(&self.query, &head, &tail))
         else {
@@ -1604,27 +1729,72 @@ impl FuzzyShared {
             len: head.chars().count() + tail.chars().count(),
             path: path.to_path_buf(),
         };
-        let mut top = self.top.lock().unwrap_or_else(|e| e.into_inner());
-        if top.best.len() >= cap {
-            // better than the worst kept (the order is total), or out
-            if top.best.peek().is_some_and(|worst| rank >= *worst) {
-                return Flow::Continue;
+        let gathered = {
+            let mut top = self.lock();
+            if top.best.len() >= cap {
+                // better than the worst kept (the order is total), or out
+                if top.best.peek().is_some_and(|worst| rank >= *worst) {
+                    return Flow::Continue;
+                }
+                if let Some(out) = top.best.pop() {
+                    top.kept.remove(&out.path);
+                    top.pending.remove(&out.path);
+                }
             }
-            top.best.pop();
-        }
-        top.best.push(rank);
-        if top.best.len() >= cap
-            && let Some(worst) = top.best.peek()
-        {
-            self.floor.store(worst.score, Relaxed);
-            self.full.store(true, Relaxed);
-        }
-        top.pending.push((score, path.to_path_buf()));
-        self.base.pending.store(top.pending.len(), Relaxed);
-        if top.pending.len() >= cap {
-            self.flush_top(top);
+            top.kept.insert(rank.path.clone());
+            top.pending.insert(rank.path.clone(), score);
+            top.best.push(rank);
+            if top.best.len() >= cap
+                && let Some(worst) = top.best.peek()
+            {
+                self.floor.store(worst.score, Relaxed);
+                self.full.store(true, Relaxed);
+            }
+            top.pending.len()
+        };
+        if gathered >= GATHER_HITS {
+            self.try_flush();
         }
         Flow::Continue
+    }
+}
+
+/// Hands over what a fuzzy search has gathered, every [`GATHER`], whatever
+/// the walkers are doing (one stuck in a dead mount holds nothing back).
+/// Ends with the search, or when it is dropped.
+struct Gatherer {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::Thread>,
+}
+
+impl Gatherer {
+    fn start(shared: Arc<FuzzyShared>) -> Gatherer {
+        use std::sync::atomic::Ordering::Relaxed;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let spawned = std::thread::Builder::new()
+            .name("hdir-tree-gather".into())
+            .spawn(move || {
+                while !flag.load(Relaxed) {
+                    std::thread::park_timeout(GATHER);
+                    if flag.load(Relaxed) || matches!(shared.try_flush(), Handed::Closed) {
+                        break;
+                    }
+                }
+            });
+        Gatherer {
+            done,
+            thread: spawned.ok().map(|h| h.thread().clone()),
+        }
+    }
+}
+
+impl Drop for Gatherer {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = &self.thread {
+            t.unpark();
+        }
     }
 }
 
@@ -1689,13 +1859,23 @@ impl crate::pwalk::Visit for FuzzyPhase {
     }
 
     fn link_named(&self, _name: &str) -> bool {
-        // a fuzzy match is by the path, which a name does not tell: look
         true
+    }
+
+    fn link_path(&self, path: &Path, _name: &str) -> bool {
+        // a link is looked at (that may block: a dead mount) only when its
+        // path matches, as a folder's would
+        let Some((head, tail)) = rel_parts(&self.shared.root, path) else {
+            return false;
+        };
+        crate::fuzzy::with_thread_scorer(|s| s.score_tail(&self.shared.query, &head, &tail))
+            .is_some()
     }
 
     fn before_blocking(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.shared.base.pending.load(Relaxed) == 0 || self.shared.flush_now()
+        // nothing to send here: the gatherer does it on its own clock
+        !self.shared.base.stopped.load(Relaxed)
     }
 
     fn entered(&self, _path: &Path) {
@@ -1727,6 +1907,18 @@ pub fn find(env: &FindEnv, send: FindSend) -> FindSummary {
     run_find(env, send, None)
 }
 
+/// What happened to a batch handed to a fuzzy search's receiver.
+pub enum Delivery {
+    Sent,
+    /// The receiver has no room now: the batch comes back, to go later.
+    Full(FindBatch),
+    /// Nobody listens any more.
+    Closed,
+}
+
+/// How a fuzzy search hands over its hits: it never blocks on this.
+pub type FuzzySend = Arc<dyn Fn(FindBatch) -> Delivery + Send + Sync>;
+
 /// What a fuzzy search looks for.
 pub struct FuzzySpec {
     pub query: crate::fuzzy::Query,
@@ -1739,14 +1931,14 @@ pub struct FuzzySpec {
 /// best `env.cap` are sent, each with its score. The walk goes to the end:
 /// it cannot stop at the cap, as a better match may still come. The summary
 /// counts every match (`found`), and `capped` says some were left out.
-pub fn find_fuzzy(env: &FindEnv, spec: &FuzzySpec, send: FindSend) -> FindSummary {
+pub fn find_fuzzy(env: &FindEnv, spec: &FuzzySpec, send: FuzzySend) -> FindSummary {
     if spec.query.is_empty() {
         return FindSummary::default();
     }
-    run_find(env, send, Some(spec))
+    run_find(env, Arc::new(|_| true), Some((spec, send)))
 }
 
-fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<&FuzzySpec>) -> FindSummary {
+fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)>) -> FindSummary {
     use crate::pwalk::Flow;
     use std::sync::atomic::Ordering::Relaxed;
     let shared = Arc::new(FindShared {
@@ -1760,18 +1952,18 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<&FuzzySpec>) -> FindSum
         found: Default::default(),
         stopped: Default::default(),
     });
-    let fz = fuzzy.map(|spec| {
-        Arc::new(FuzzyShared {
-            base: Arc::clone(&shared),
-            query: spec.query.clone(),
-            root: spec.root.clone(),
-            top: Default::default(),
-            full: Default::default(),
-            floor: Default::default(),
-        })
+    let fz = fuzzy.map(|(spec, send)| {
+        Arc::new(FuzzyShared::new(
+            Arc::clone(&shared),
+            spec.query.clone(),
+            spec.root.clone(),
+            send,
+        ))
     });
+    // the gatherer hands over a fuzzy search's hits while it walks
+    let _gatherer = fz.as_ref().map(|f| Gatherer::start(Arc::clone(f)));
     let flush = || match &fz {
-        Some(f) => f.flush_now(),
+        Some(f) => !matches!(f.try_flush(), Handed::Closed),
         None => shared.flush_now(),
     };
     // the allowed devices: the home folder's and its ancestors'
@@ -1817,6 +2009,12 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<&FuzzySpec>) -> FindSum
             break;
         }
         prev = Some(root.to_path_buf());
+    }
+    // a fuzzy search ends by handing over what is left (waiting for room)
+    if let Some(f) = &fz
+        && !shared.stopped.load(Relaxed)
+    {
+        f.flush_final();
     }
     let found = shared.found.load(Relaxed);
     // a fuzzy walk is not ended by the cap: `capped` is only that some of
@@ -4962,6 +5160,10 @@ mod tests {
             scored(30, "/a/x3"),
         ]);
         assert_eq!(found(&t), ["/a/x2", "/a/x3", "/a/x1"]);
+        assert_eq!(on(&t), "/", "the cursor waits for the landing");
+        assert!(!t.search_landed());
+        t.search_fuzzy_land();
+        assert!(t.search_landed());
         assert_eq!((on(&t), t.search_status()), ("/a/x2".into(), (1, 3)));
     }
 
@@ -4969,6 +5171,7 @@ mod tests {
     fn fuzzy_disk_better_hits_reorder_the_list_but_the_cursor_stays_on_its_hit() {
         let mut t = all_scope("/");
         t.search_found_push_scored(vec![scored(50, "/a/x2"), scored(10, "/a/x1")]);
+        t.search_fuzzy_land();
         t.search_found_push_scored(vec![scored(90, "/b/best"), scored(60, "/b/good")]);
         assert_eq!(found(&t), ["/b/best", "/b/good", "/a/x2", "/a/x1"]);
         assert_eq!(on(&t), "/a/x2", "it did not jump");
@@ -4988,17 +5191,37 @@ mod tests {
         let mut t = all_scope("/");
         assert_eq!(on(&t), "/", "nothing yet: it stays");
         t.search_found_push_scored(Vec::new());
-        assert_eq!(on(&t), "/");
+        t.search_fuzzy_land();
+        assert_eq!(on(&t), "/", "no results: nothing to land on");
         t.search_found_push_scored(vec![scored(5, "/a/low")]);
-        assert_eq!(on(&t), "/a/low");
+        t.search_found_push_scored(vec![scored(7, "/a/mid")]);
+        assert_eq!(on(&t), "/", "gathering: the cursor has not moved");
+        t.search_fuzzy_land();
+        assert_eq!(on(&t), "/a/mid", "the best so far");
+        t.search_found_push_scored(vec![scored(1, "/a/lowest")]);
+        t.search_fuzzy_land();
+        assert_eq!(on(&t), "/a/mid", "landing is once");
         t.search_found_push_scored(vec![scored(99, "/a/high")]);
-        assert_eq!(on(&t), "/a/low", "a better one did not take the cursor");
+        assert_eq!(on(&t), "/a/mid", "a better one did not take the cursor");
         // the user moved on to the better hit: later ones leave it there
         t.search_step(-1);
         assert_eq!(on(&t), "/a/high");
         t.search_found_push_scored(vec![scored(100, "/z/best")]);
+        t.search_fuzzy_land();
         assert_eq!(on(&t), "/a/high");
-        assert_eq!(t.search_status(), (2, 3));
+        assert_eq!(t.search_status(), (2, 5));
+    }
+
+    #[test]
+    fn fuzzy_disk_a_step_before_the_landing_is_the_landing() {
+        let mut t = all_scope("/");
+        t.search_found_push_scored(vec![scored(5, "/a/low"), scored(9, "/a/best")]);
+        t.search_step(1);
+        assert_eq!(on(&t), "/a/best");
+        assert!(t.search_landed());
+        t.search_found_push_scored(vec![scored(50, "/b/better")]);
+        t.search_fuzzy_land();
+        assert_eq!(on(&t), "/a/best", "the user's place stands");
     }
 
     #[test]
@@ -5031,6 +5254,7 @@ mod tests {
             .map(|i| scored(1, &format!("/low/d{i:04}")))
             .collect();
         t.search_found_push_scored(low);
+        t.search_fuzzy_land();
         assert_eq!(found(&t).len(), FIND_CAP);
         assert_eq!(on(&t), "/low/d0000");
         let high: Vec<(u32, PathBuf)> = (0..500)
@@ -5065,12 +5289,14 @@ mod tests {
     fn fuzzy_disk_a_new_query_or_mode_forgets_the_old_hits_and_lands_again() {
         let mut t = all_scope("/");
         t.search_found_push_scored(vec![scored(5, "/a/x1")]);
+        t.search_fuzzy_land();
         t.search_edit(|v, c| {
             v.push('y');
             *c += 1;
         });
         assert!(found(&t).is_empty());
         t.search_found_push_scored(vec![scored(3, "/b/xy")]);
+        t.search_fuzzy_land();
         assert_eq!(on(&t), "/b/xy", "landed again for the new query");
         t.search_toggle_fuzzy();
         assert!(found(&t).is_empty());
@@ -5088,6 +5314,34 @@ mod tests {
         );
         t.search_found_push_capped(vec![scored(5, "/a/x5"), scored(4, "/a/x4")], 2);
         assert_eq!(found(&t), ["/a/x5", "/a/x4"]);
+    }
+
+    #[test]
+    fn fuzzy_turning_it_on_for_a_query_with_no_word_goes_back_to_where_it_began() {
+        for all in [false, true] {
+            let mut t = fuzzable();
+            t.search_open();
+            if all {
+                t.search_toggle_scope();
+            }
+            type_into(&mut t, "!src");
+            if !all {
+                // literal found nothing for `!src`: the cursor stayed; move it
+                t.search_edit(|v, c| {
+                    *v = "src".into();
+                    *c = 3;
+                });
+                assert_eq!(at(&t), "/hdir/src", "the first one from the start");
+                t.search_edit(|v, c| {
+                    *v = "!src".into();
+                    *c = 4;
+                });
+                assert_eq!(at(&t), "/hdir/src", "nothing matches: it stays");
+            }
+            t.search_toggle_fuzzy();
+            assert!(!t.search_effective());
+            assert_eq!(at(&t), "/", "back at the start (all: {all})");
+        }
     }
 
     // ---- fuzzy: the walk ----
@@ -5123,7 +5377,7 @@ mod tests {
             Arc::new(move |b: FindBatch| {
                 assert_eq!(b.hits.len(), b.scores.len(), "a score for each hit");
                 h.lock().unwrap().extend(b.scores.into_iter().zip(b.hits));
-                true
+                Delivery::Sent
             }),
         );
         let hits = hits.lock().unwrap().clone();
@@ -5254,8 +5508,208 @@ mod tests {
             query: crate::fuzzy::Query::parse("zq"),
             root: root.to_path_buf(),
         };
-        let sum = find_fuzzy(&env, &spec, Arc::new(|_: FindBatch| true));
+        let sum = find_fuzzy(&env, &spec, Arc::new(|_: FindBatch| Delivery::Sent));
         assert!(sum.cancelled && !sum.capped, "{sum:?}");
+    }
+
+    /// A receiver that can be closed (answers `Full`) and counts what it takes.
+    struct Receiver {
+        open: Arc<AtomicBool>,
+        batches: Arc<std::sync::atomic::AtomicUsize>,
+        full_answers: Arc<std::sync::atomic::AtomicUsize>,
+        hits: Arc<std::sync::Mutex<Vec<(u32, PathBuf)>>>,
+    }
+
+    impl Receiver {
+        fn new(open: bool) -> Receiver {
+            Receiver {
+                open: Arc::new(AtomicBool::new(open)),
+                batches: Arc::default(),
+                full_answers: Arc::default(),
+                hits: Arc::default(),
+            }
+        }
+
+        fn send(&self) -> FuzzySend {
+            let (open, batches, full, hits) = (
+                Arc::clone(&self.open),
+                Arc::clone(&self.batches),
+                Arc::clone(&self.full_answers),
+                Arc::clone(&self.hits),
+            );
+            Arc::new(move |b: FindBatch| {
+                if !open.load(Ordering::SeqCst) {
+                    full.fetch_add(1, Ordering::SeqCst);
+                    return Delivery::Full(b);
+                }
+                batches.fetch_add(1, Ordering::SeqCst);
+                hits.lock()
+                    .unwrap()
+                    .extend(b.scores.into_iter().zip(b.hits));
+                Delivery::Sent
+            })
+        }
+    }
+
+    fn fuzzy_env(root: &Path, home: &Path, cap: usize) -> (FindEnv, Arc<FindCounts>) {
+        let counts = Arc::new(FindCounts::default());
+        let env = FindEnv {
+            hidden: false,
+            device: fence(root, &[]),
+            cancel: Arc::new(AtomicBool::new(false)),
+            folded: String::new(),
+            home: home.to_path_buf(),
+            cap,
+            alias: alias_none(),
+            threads: 4,
+            counts: Arc::clone(&counts),
+        };
+        (env, counts)
+    }
+
+    fn many_matches(n: usize) -> tempfile::TempDir {
+        let dirs: Vec<String> = (0..n).map(|i| format!("h/zq-m{i:03}")).collect();
+        let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        real_tree(&refs)
+    }
+
+    fn fuzzy_spec(root: &Path, text: &str) -> FuzzySpec {
+        FuzzySpec {
+            query: crate::fuzzy::Query::parse(text),
+            root: root.to_path_buf(),
+        }
+    }
+
+    /// Wait for `ok`, for at most 10 s (a failure, not a hang).
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !ok() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn fuzzy_find_gathers_its_hits_instead_of_a_batch_per_folder() {
+        let t = many_matches(300);
+        let root = t.path();
+        let (env, _) = fuzzy_env(root, &root.join("h"), 1000);
+        let rx = Receiver::new(true);
+        let sum = find_fuzzy(&env, &fuzzy_spec(root, "zqm"), rx.send());
+        assert_eq!(sum.found, 300);
+        assert_eq!(rx.hits.lock().unwrap().len(), 300);
+        let batches = rx.batches.load(Ordering::SeqCst);
+        assert!(batches * 10 <= 300, "{batches} batches for 300 hits");
+    }
+
+    #[test]
+    fn fuzzy_find_never_waits_for_a_full_receiver_and_still_delivers_at_the_end() {
+        let t = many_matches(300);
+        let root = t.path();
+        let (env, counts) = fuzzy_env(root, &root.join("h"), 1000);
+        let rx = Receiver::new(false);
+        let spec = fuzzy_spec(root, "zqm");
+        let send = rx.send();
+        let worker = std::thread::spawn(move || find_fuzzy(&env, &spec, send));
+        // the h folder, its 300, the folder around them, and each one above
+        let all = 300 + 1 + 1 + (root.ancestors().count() - 1);
+        until("the whole walk is done without the receiver", || {
+            counts.scanned.load(Ordering::SeqCst) >= all
+        });
+        // only now the end of the search tries to hand over what it kept
+        until("the end tried the receiver", || {
+            rx.full_answers.load(Ordering::SeqCst) >= 1
+        });
+        assert!(!worker.is_finished(), "its hits are not lost: it waits");
+        assert_eq!(rx.batches.load(Ordering::SeqCst), 0);
+        rx.open.store(true, Ordering::SeqCst);
+        let sum = worker.join().unwrap();
+        assert_eq!((sum.found, sum.cancelled), (300, false));
+        assert_eq!(rx.hits.lock().unwrap().len(), 300, "all of them came");
+        assert!(rx.batches.load(Ordering::SeqCst) <= 3);
+    }
+
+    #[test]
+    fn fuzzy_find_does_not_send_what_the_best_cap_has_already_pushed_out() {
+        let t = many_matches(60);
+        let root = t.path();
+        let (env, counts) = fuzzy_env(root, &root.join("h"), 5);
+        let rx = Receiver::new(false);
+        let (spec, send) = (fuzzy_spec(root, "zqm"), rx.send());
+        let worker = std::thread::spawn(move || find_fuzzy(&env, &spec, send));
+        until("walked", || {
+            counts.matched.load(Ordering::SeqCst) >= 60
+                && rx.full_answers.load(Ordering::SeqCst) >= 1
+        });
+        rx.open.store(true, Ordering::SeqCst);
+        let sum = worker.join().unwrap();
+        assert_eq!((sum.found, sum.capped), (60, true));
+        let mut got = rx.hits.lock().unwrap().clone();
+        got.sort_by(|a, b| a.1.cmp(&b.1));
+        // equal scores: the first five by path are the kept ones, and the
+        // only ones sent
+        let names = rel_names(root, &got);
+        assert_eq!(
+            names,
+            [
+                "h/zq-m000",
+                "h/zq-m001",
+                "h/zq-m002",
+                "h/zq-m003",
+                "h/zq-m004"
+            ]
+        );
+    }
+
+    #[test]
+    fn fuzzy_find_cancelled_in_the_middle_stops_and_says_so() {
+        let t = many_matches(100);
+        let root = t.path();
+        let (mut env, counts) = fuzzy_env(root, &root.join("h"), 1000);
+        let (cancel, inner) = (Arc::clone(&env.cancel), Arc::clone(&env.device));
+        env.device = Arc::new(move |p: &Path| {
+            if p.ends_with("zq-m010") {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            inner(p)
+        });
+        let rx = Receiver::new(true);
+        let sum = find_fuzzy(&env, &fuzzy_spec(root, "zqm"), rx.send());
+        assert!(sum.cancelled && !sum.capped, "{sum:?}");
+        let all = 100 + 1 + 1 + (root.ancestors().count() - 1);
+        assert!(counts.scanned.load(Ordering::SeqCst) < all, "it stopped");
+    }
+
+    #[test]
+    fn fuzzy_find_asks_whether_a_link_matters_by_its_path_before_any_look_at_it() {
+        use crate::pwalk::Visit;
+        let base = Arc::new(FindShared {
+            folded: String::new(),
+            cap: 10,
+            cancel: Arc::default(),
+            counts: Arc::default(),
+            send: Arc::new(|_| true),
+            hits: Default::default(),
+            pending: Default::default(),
+            found: Default::default(),
+            stopped: Default::default(),
+        });
+        let shared = Arc::new(FuzzyShared::new(
+            base,
+            crate::fuzzy::Query::parse("hzq"),
+            PathBuf::from("/r"),
+            Arc::new(|_| Delivery::Sent),
+        ));
+        let phase = FuzzyPhase { shared, prev: None };
+        // matched by the path above it and its name: worth a look
+        assert!(phase.link_path(Path::new("/r/h/zq-link"), "zq-link"));
+        // nothing in its path matches: left alone, never looked at
+        assert!(!phase.link_path(Path::new("/r/x/nas"), "nas"));
+        // the folders above do not carry a link in: its own name must take part
+        assert!(!phase.link_path(Path::new("/r/h/zq/other"), "other"));
     }
 
     // ---- fuzzy: the search line and the hint ----
