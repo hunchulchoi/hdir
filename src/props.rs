@@ -273,6 +273,17 @@ pub enum Origin {
     Remote,
 }
 
+/// A server folder as the panel holds it, written the server's way.
+/// On Windows `Path::join` put `\\` between the folders (see
+/// [`crate::platform::remote_bytes`]); elsewhere a backslash is a name's own.
+pub fn remote_dir(dir: &str, windows: bool) -> String {
+    if windows {
+        dir.replace('\\', "/")
+    } else {
+        dir.to_string()
+    }
+}
+
 /// `dir` and `name` joined as a server writes paths.
 pub fn join_remote(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
@@ -280,7 +291,10 @@ pub fn join_remote(dir: &str, name: &str) -> String {
 
 fn entry_path(dir: &Path, name: &std::ffi::OsStr, origin: Origin) -> String {
     match origin {
-        Origin::Remote => join_remote(&dir.to_string_lossy(), &name.to_string_lossy()),
+        Origin::Remote => join_remote(
+            &remote_dir(&dir.to_string_lossy(), cfg!(windows)),
+            &name.to_string_lossy(),
+        ),
         Origin::Local | Origin::Archive => dir.join(name).to_string_lossy().into_owned(),
     }
 }
@@ -1643,6 +1657,16 @@ mod tests {
     }
 
     // ---- review fixes ----
+
+    /// A Windows panel builds a server folder with `Path::join`, which
+    /// writes `\\`: `/srv` then `app` is `/srv\\app` there.
+    #[test]
+    fn a_remote_folder_joined_on_windows_is_shown_with_slashes() {
+        assert_eq!(remote_dir("/srv\\app\\x", true), "/srv/app/x");
+        // elsewhere a backslash is part of a name
+        assert_eq!(remote_dir("/srv/a\\b", false), "/srv/a\\b");
+        assert_eq!(remote_dir("/srv/app", true), "/srv/app");
+    }
 
     #[test]
     fn join_remote_uses_slashes_and_does_not_double_them() {
