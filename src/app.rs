@@ -14270,10 +14270,10 @@ mod tests {
 
         #[test]
         fn the_cursor_entry_goes_to_the_os_command_through_a_worker() {
-            let (t, _c, mut app, fake) = env(false, true, "");
+            let (_t, _c, mut app, fake) = env(false, true, "");
             cursor_to(&mut app, "f.txt");
             alt_c(&mut app);
-            let want = format!("{}", t.path().join("f.txt").display());
+            let want = format!("{}", app.active_panel().cwd.join("f.txt").display());
             let calls = wait_calls(&fake);
             assert_eq!(calls, vec![("fakeclip".to_string(), want.into_bytes())]);
             assert!(app.take_osc52().is_none());
@@ -14286,7 +14286,7 @@ mod tests {
 
         #[test]
         fn selected_entries_are_joined_by_newlines_and_win_over_the_cursor() {
-            let (t, _c, mut app, fake) = env(false, true, "");
+            let (_t, _c, mut app, fake) = env(false, true, "");
             cursor_to(&mut app, "adir");
             press(&mut app, KeyCode::Char(' '));
             cursor_to(&mut app, "f.txt");
@@ -14294,7 +14294,7 @@ mod tests {
             cursor_to(&mut app, "bdir");
             app.handle_key(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
             let calls = wait_calls(&fake);
-            let r = t.path();
+            let r = app.active_panel().cwd.clone();
             let want = format!(
                 "{}\n{}",
                 r.join("adir").display(),
@@ -14322,12 +14322,18 @@ mod tests {
 
         #[test]
         fn over_ssh_the_bytes_are_queued_for_the_main_loop_not_run() {
-            let (t, _c, mut app, fake) = env(true, true, "");
+            let (_t, _c, mut app, fake) = env(true, true, "");
             cursor_to(&mut app, "f.txt");
             alt_c(&mut app);
             let bytes = app.take_osc52().expect("queued");
-            let want =
-                crate::clipboard::base64(t.path().join("f.txt").display().to_string().as_bytes());
+            let want = crate::clipboard::base64(
+                app.active_panel()
+                    .cwd
+                    .join("f.txt")
+                    .display()
+                    .to_string()
+                    .as_bytes(),
+            );
             assert_eq!(osc_text(&bytes), want);
             assert!(app.take_osc52().is_none(), "taken once");
             std::thread::sleep(Duration::from_millis(30));
