@@ -858,7 +858,7 @@ fn preview_lines(p: &Preview) -> Vec<String> {
 }
 
 /// The Dev-mode preview area.
-fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewView>, theme: &Theme) {
+pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewView>, theme: &Theme) {
     let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let mut title = crate::i18n::t(" 미리보기", " Preview").to_string();
     if let Some(pv) = pv {
@@ -1704,6 +1704,7 @@ mod tests {
             error: None,
             loading: None,
             reload_after_load: false,
+            focus_missed: None,
             space: None,
             shown_load: None,
             col_set: 0,

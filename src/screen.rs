@@ -122,6 +122,10 @@ pub fn action_label(a: Action) -> &'static str {
         Action::History => t("최근 경로", "History"),
         Action::Tree => t("디렉터리 트리", "Directory tree"),
         Action::FindFiles => t("파일 찾기", "Find files"),
+        Action::FileJump => t(
+            "하위 파일로 바로 이동 (퍼지)",
+            "Jump to a file below (fuzzy)",
+        ),
         Action::Sort => t("정렬", "Sort"),
         Action::Filter => t("빠른 필터", "Quick filter"),
         Action::SelectPattern => t("패턴으로 선택", "Select by pattern"),
@@ -239,6 +243,51 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(rule_help_lines());
     out.push(String::new());
     out.extend(tree_search_help_lines());
+    out.push(String::new());
+    out.extend(jump_help_lines());
+    out
+}
+
+/// The fixed keys of the file-jump popup (Ctrl+P), for the help page. The
+/// words are typed with the fuzzy syntax listed under the tree search.
+pub fn jump_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)")
+    )];
+    let rows: [(&str, &str); 6] = [
+        (
+            t("글자", "any letter"),
+            t(
+                "모든 글자가 검색어 (문법은 위와 같음)",
+                "the query (syntax as above)",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "그 폴더로 가서 커서를 둠 (폴더도 같음)",
+                "go to its folder, cursor on it",
+            ),
+        ),
+        ("F3", t("파일 보기 (Esc로 돌아옴)", "view (Esc comes back)")),
+        (
+            "↑ ↓ PageUp PageDown",
+            t(
+                "이동 (Ctrl+P/Ctrl+N: 위/아래)",
+                "move (Ctrl+P / Ctrl+N: up / down)",
+            ),
+        ),
+        (
+            "Tab",
+            t(
+                ".gitignore 켜기·끄기 (다시 훑음)",
+                ".gitignore on / off (reads again)",
+            ),
+        ),
+        ("Esc", t("닫기 (패널은 그대로)", "close (the panel stays)")),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
@@ -568,6 +617,27 @@ mod tests {
         assert!(copy.contains("F5, Alt+5"), "{copy}");
         assert!(find(&h, "[휴지통]").is_some() && find(&h, "[대화상자]").is_some());
         assert!(find(&h, "Alt+F8").is_some());
+    }
+
+    #[test]
+    fn the_help_lists_the_jump_popup_keys_in_both_languages() {
+        use unicode_width::UnicodeWidthStr;
+        for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+            let h = crate::i18n::with_lang(lang, || help_lines(&Keymap::preset("mdir").unwrap()));
+            let at = h
+                .iter()
+                .position(|l| l.starts_with("[파일 점프") || l.starts_with("[Jump to file"));
+            let at = at.unwrap_or_else(|| panic!("{lang:?}: {h:?}"));
+            assert!(h[at..].iter().any(|l| l.contains("Enter")));
+            assert!(
+                h[at..]
+                    .iter()
+                    .any(|l| l.contains("Tab") && l.contains(".gitignore"))
+            );
+            assert!(h[at..].iter().all(|l| l.width() <= 78), "{lang:?}");
+            // and the opening key is in the panel's list
+            assert!(h.iter().any(|l| l.contains("Ctrl+P, Alt+P")), "{lang:?}");
+        }
     }
 
     #[test]

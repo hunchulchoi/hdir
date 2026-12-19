@@ -68,6 +68,8 @@ pub enum Action {
     Tree,
     /// Find files by name / content under the panel's folder (Alt+F7).
     FindFiles,
+    /// Jump to a file anywhere below the panel's folder by a fuzzy name (Ctrl+P).
+    FileJump,
     /// Choose how the panel is sorted.
     Sort,
     /// Narrow the panel to the names matching a typed pattern.
@@ -386,6 +388,9 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::History, &["F12", "Alt+H"]),
     (A::Tree, &["Alt+F10", "Alt+T"]),
     (A::FindFiles, &["Alt+F7", "Alt+G"]),
+    // The vim preset keeps Ctrl+P for the menu (it replaces this key), and
+    // jumps with Alt+P.
+    (A::FileJump, &["Ctrl+P", "Alt+P"]),
     (A::Sort, &["Ctrl+S", "Alt+S"]),
     (A::Filter, &["Ctrl+F", "Alt+F"]),
     (A::MultiRename, &["Ctrl+R", "Alt+R"]),
@@ -1219,6 +1224,27 @@ mod tests {
             look(&km, Context::Search, KeyCode::Char('q'), NONE),
             Some(Action::Cancel)
         );
+    }
+
+    #[test]
+    fn file_jump_is_on_ctrl_p_and_alt_p_and_the_vim_menu_keeps_ctrl_p() {
+        let mdir = Keymap::preset("mdir").unwrap();
+        let p = |km: &Keymap, m| look(km, Context::Panel, KeyCode::Char('p'), m);
+        assert_eq!(p(&mdir, CTRL), Some(Action::FileJump));
+        assert_eq!(p(&mdir, ALT), Some(Action::FileJump));
+        assert_eq!(p(&mdir, NONE), None, "a bare p is not bound");
+        let vim = Keymap::preset("vim").unwrap();
+        assert_eq!(p(&vim, CTRL), Some(Action::Menu), "vim keeps its menu key");
+        assert_eq!(p(&vim, ALT), Some(Action::FileJump));
+        assert_eq!(Action::from_name("file_jump"), Some(Action::FileJump));
+        // the key can be moved like any other
+        let (km, warns) = build(&cfg("[keys.bind]\nfile_jump = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::FileJump)
+        );
+        assert_eq!(p(&km, CTRL), None);
     }
 
     #[test]
