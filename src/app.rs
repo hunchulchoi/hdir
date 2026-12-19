@@ -5272,7 +5272,7 @@ impl App {
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            && (self.queue.running().is_some() || self.queue.waiting() > 0)
+            && self.quit_cuts_short()
             && !self.ask_guard.is_zero()
         {
             self.quit_guard = Some((self.mono)() + self.ask_guard);
@@ -5608,6 +5608,19 @@ impl App {
                 crate::i18n::t(
                     "실행 중인 삭제는 중간에 멈출 수 없어 일부만 끝날 수 있습니다.",
                     "A running delete cannot be stopped part-way: only some items may be done.",
+                )
+                .into(),
+            );
+        } else if self
+            .task
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, BgKind::TrashPurge { .. }))
+        {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "휴지통 비우기(영구 삭제)가 진행 중입니다. 끝내면 일부만 지워질 수 있고, 지운 항목은 되돌릴 수 없습니다.",
+                    "Emptying the trash (deleting for good) is running. Quitting may leave it part-way; what it deleted cannot be brought back.",
                 )
                 .into(),
             );
@@ -13691,6 +13704,66 @@ mod tests {
             }
         }
 
+        fn running_pack(
+            app: &mut App,
+        ) -> mpsc::Sender<Result<Option<crate::archive_io::PackReport>, String>> {
+            let (tx, rx) = mpsc::channel();
+            app.pack = Some(PackJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+                dest: PathBuf::from("a b.zip"),
+            });
+            tx
+        }
+
+        #[test]
+        fn confirm_quit_off_still_asks_while_an_archive_is_made() {
+            let (_t, mut app) = quiet();
+            let _tx = running_pack(&mut app);
+            hit(&mut app, Q);
+            assert!(app.running);
+            let (_, danger, text) = asked(&app).expect("the quit question");
+            assert!(danger);
+            assert!(text.contains("압축") || text.contains("archive"), "{text}");
+            let (_t, mut app) = quiet();
+            let _tx = running_pack(&mut app);
+            app.request_quit();
+            assert!(app.running && asked(&app).is_some());
+        }
+
+        #[test]
+        fn confirm_quit_off_still_asks_while_a_file_job_runs() {
+            let (_t, mut app) = quiet();
+            let _dir = running_job(&mut app);
+            hit(&mut app, Q);
+            assert!(app.running);
+            assert!(asked(&app).is_some_and(|a| a.1));
+        }
+
+        #[test]
+        fn emptying_the_trash_is_named_as_a_delete_that_cannot_be_undone() {
+            let (_t, mut app) = quiet();
+            let _tx = running_task_of(&mut app, BgKind::TrashPurge { panel: 0 });
+            hit(&mut app, Q);
+            let (_, danger, text) = asked(&app).expect("the quit question");
+            assert!(danger);
+            assert!(
+                text.contains("휴지통 비우기") || text.contains("Emptying the trash"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_typed_q_over_a_task_does_not_let_the_next_letter_answer() {
+            let (_t, mut app) = quiet();
+            app.ask_guard = Duration::from_secs(60);
+            let _tx = running_task(&mut app);
+            hit(&mut app, Q);
+            assert!(asked(&app).is_some());
+            press(&mut app, KeyCode::Char('y'));
+            assert!(app.running, "a quick y right after q is not the answer");
+        }
+
         #[test]
         fn confirm_quit_off_quits_at_once_when_only_a_harmless_task_runs() {
             let (_t, mut app) = quiet();
@@ -14333,7 +14406,9 @@ mod tests {
                 hit(&mut app, F10);
                 let (_, danger, text) = asked(&app).unwrap();
                 assert_eq!(danger, red, "{text}");
-                assert_eq!(text.contains("백그라운드"), red, "{text}");
+                // emptying the trash gets its own line, naming the delete
+                let named = text.contains("백그라운드") || text.contains("휴지통 비우기");
+                assert_eq!(named, red, "{text}");
             }
         }
 
