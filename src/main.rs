@@ -1,7 +1,8 @@
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hdir::app::App;
+use hdir::burst::Step;
 use hdir::config;
 use hdir::startup::{self, Prepared};
 use hdir::term;
@@ -44,12 +45,37 @@ fn run(
         if let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
+        // keys that were already waiting before this frame was drawn were
+        // not answers to it (a paste, a key held down)
+        let queued_before_draw = dirty && event::poll(Duration::ZERO)?;
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
         }
         if event::poll(Duration::from_millis(50))? {
-            dirty |= app.handle_event(event::read()?);
+            // Everything that is already there is read as one burst (see
+            // `hdir::burst`): only its first key can be a person's own
+            // decision, and it stops at work for the terminal or at quit.
+            let r = hdir::burst::drain(
+                queued_before_draw,
+                &mut Instant::now,
+                &mut || event::poll(Duration::ZERO),
+                &mut event::read,
+                &mut |ev, burst| {
+                    app.burst = burst;
+                    let dirty = app.handle_event(ev);
+                    Step {
+                        dirty,
+                        stop: !app.running
+                            || app.has_pending_edit()
+                            || app.has_pending_shell()
+                            || app.has_pending_master()
+                            || app.has_pending_run(),
+                    }
+                },
+            );
+            app.burst = false;
+            dirty |= r?;
         }
         if app.has_pending_edit() {
             app.run_edit(|f| term::suspend(terminal, f));
