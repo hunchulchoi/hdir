@@ -5546,15 +5546,30 @@ impl App {
     /// A quit key: stop at once when `confirm_quit` is off, else ask.
     fn quit_or_ask(&mut self, cd: bool, ctx: Context) {
         self.quit_guard = None;
-        // jobs running or waiting are lost by quitting: that is always asked,
-        // whatever `confirm_quit` says. A background task or an upload is
-        // only asked about when `confirm_quit` is on (as in HDIR-162).
-        let jobs = self.queue.running().is_some() || self.queue.waiting() > 0;
-        if self.settings.confirm_quit || jobs {
+        // quitting under work that would be cut short is always asked,
+        // whatever `confirm_quit` says (HDIR-214)
+        if self.settings.confirm_quit || self.quit_cuts_short() {
             self.dialog = Some(self.quit_dialog(cd, ctx));
         } else {
             self.quit(cd);
         }
+    }
+
+    /// Work that quitting would cut short: queued or running jobs, a
+    /// background task that changes something, a running delete, an archive
+    /// being made, an upload. These are asked about even with
+    /// `confirm_quit = false`; a listing, a reload or a checksum is not.
+    fn quit_cuts_short(&self) -> bool {
+        self.queue.running().is_some()
+            || self.queue.waiting() > 0
+            || self.job.is_some()
+            || (self.task_job.is_some() && self.task.is_some())
+            || self
+                .task
+                .as_ref()
+                .is_some_and(|t| t.kind.changes_something())
+            || self.pack.is_some()
+            || self.has_uploads()
     }
 
     /// "Quit hdir?"; red and naming what is still running when quitting
@@ -5625,6 +5640,16 @@ impl App {
                 crate::i18n::t(
                     "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 최대 5초 기다립니다. 이미 처리한 파일은 되돌아가지 않으며, 서버 안에서 옮기는 작업은 서버에서 계속될 수 있습니다.",
                     "A file job is running. Quitting cancels it and waits up to 5 seconds for it to clean up; what it has already done is not undone, and a move inside one server may go on there.",
+                )
+                .into(),
+            );
+        }
+        if self.pack.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "압축 파일을 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다.",
+                    "An archive is being made. Quitting cancels it and waits up to 5 seconds.",
                 )
                 .into(),
             );
@@ -5894,7 +5919,7 @@ impl App {
             self.quit(cd);
             return;
         }
-        let jobs = self.queue.running().is_some() || self.queue.waiting() > 0;
+        let jobs = self.quit_cuts_short();
         if !self.settings.confirm_quit && !jobs {
             self.quit(self.cd_on_exit);
             return;
@@ -13616,6 +13641,68 @@ mod tests {
             tx
         }
 
+        // HDIR-214: with `confirm_quit = false` the quit keys and the window's
+        // close still ask while something would be cut short.
+        fn quiet() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            app.settings.confirm_quit = false;
+            (t, app)
+        }
+
+        #[test]
+        fn confirm_quit_off_still_asks_while_a_task_that_changes_something_runs() {
+            for k in [F10, Q, ALT_0, SHIFT_F10, CTRL_X] {
+                let (_t, mut app) = quiet();
+                let _tx = running_task(&mut app);
+                hit(&mut app, k);
+                assert!(app.running, "{k:?}: asks, does not stop");
+                let (_, danger, _) = asked(&app).expect("the quit question");
+                assert!(danger, "{k:?}: red, something is cut short");
+                press(&mut app, KeyCode::Enter);
+                assert!(!app.running, "{k:?}: yes still quits");
+            }
+        }
+
+        #[test]
+        fn confirm_quit_off_still_asks_while_an_upload_runs() {
+            let (_t, mut app) = quiet();
+            let _tx = running_upload(&mut app);
+            hit(&mut app, Q);
+            assert!(app.running);
+            let (_, danger, text) = asked(&app).expect("the quit question");
+            assert!(danger);
+            assert!(
+                text.contains("올리는 중") || text.contains("uploading"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn confirm_quit_off_close_request_asks_for_a_task_or_an_upload() {
+            for upload in [false, true] {
+                let (_t, mut app) = quiet();
+                let _task = (!upload).then(|| running_task(&mut app));
+                let _up = upload.then(|| running_upload(&mut app));
+                app.request_quit();
+                assert!(app.running, "upload={upload}: asks first");
+                assert!(asked(&app).is_some_and(|a| a.1), "upload={upload}");
+                app.request_quit();
+                assert!(!app.running, "upload={upload}: a second close quits");
+            }
+        }
+
+        #[test]
+        fn confirm_quit_off_quits_at_once_when_only_a_harmless_task_runs() {
+            let (_t, mut app) = quiet();
+            let _tx = running_task_of(&mut app, BgKind::ConfigReload);
+            hit(&mut app, Q);
+            assert!(!app.running, "a reload loses nothing: no question");
+            let (_t, mut app) = quiet();
+            let _tx = running_task_of(&mut app, BgKind::ConfigReload);
+            app.request_quit();
+            assert!(!app.running);
+        }
+
         #[test]
         fn every_quit_key_asks_first_and_enter_keeps_that_keys_cd_choice() {
             for (k, cd) in [
@@ -14019,6 +14106,11 @@ mod tests {
             app.request_quit();
             assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
             assert!(app.running);
+            // the job is not cut off unasked: the red quit question comes in
+            // its place, and a third close quits
+            app.request_quit();
+            assert!(app.running);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Quit { .. }))));
             app.request_quit();
             assert!(!app.running);
         }
@@ -34483,13 +34575,13 @@ mod tests {
         }
 
         #[test]
-        fn confirm_quit_off_without_jobs_quits_at_once_and_so_it_does_with_a_task() {
+        fn confirm_quit_off_without_jobs_quits_at_once_but_asks_with_a_task() {
             let (_tmp, mut app) = fixture_job();
             app.settings.confirm_quit = false;
             press(&mut app, KeyCode::F(10));
             assert!(!app.running && app.dialog.is_none());
-            // 162's behaviour is kept for a background task and uploads: they
-            // are not queue jobs, quitting does not ask when asking is off
+            // HDIR-214 (the user's decision): a task that changes something
+            // is asked about too, even when asking is off
             let (_tmp, mut app) = fixture_job();
             app.settings.confirm_quit = false;
             let (_tx, rx) = std::sync::mpsc::channel();
@@ -34498,7 +34590,8 @@ mod tests {
                 kind: BgKind::Undo,
             });
             press(&mut app, KeyCode::F(10));
-            assert!(!app.running);
+            assert!(app.running);
+            assert!(matches!(app.dialog, Some((_, PendingAction::Quit { .. }))));
         }
 
         #[test]
