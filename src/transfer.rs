@@ -3456,6 +3456,25 @@ fn try_rsync(
     try_rsync_with_bin(spec, route, ctl, std::ffi::OsStr::new("rsync"), true)
 }
 
+/// The top-level name an `rsync -v` item line belongs to. A symlink's line
+/// ends in ` -> target`, which is not part of its name.
+fn rsync_item_top(rel: &str) -> &str {
+    let rel = rel.split_once(" -> ").map_or(rel, |(name, _)| name);
+    rel.trim_end_matches('/').split('/').next().unwrap_or("")
+}
+
+/// Top-level names rsync finished. On a cancel the last one seen may have
+/// been cut off mid-copy (with --partial it sits at its final name), so it
+/// does not count.
+fn completed_tops(seen: &[OsString], cancelled: bool) -> std::collections::HashSet<OsString> {
+    let keep = if cancelled {
+        seen.len().saturating_sub(1)
+    } else {
+        seen.len()
+    };
+    seen[..keep].iter().cloned().collect()
+}
+
 fn try_rsync_with_bin(
     spec: &TransferSpec,
     route: &Route<'_>,
@@ -3568,15 +3587,16 @@ fn try_rsync_with_bin(
         .first()
         .cloned()
         .unwrap_or_else(|| spec.dest_dir.clone());
-    let mut transferred_top: HashSet<OsString> = HashSet::new();
+    let mut seen_tops: Vec<OsString> = Vec::new();
     let outcome = rsync::run_program_polling(local_bin, &argv, |ev| {
         match ev {
             Some(RsyncEvent::Item(rel)) => {
                 prev_file_bytes = 0;
                 current = spec.src_dir.join(&rel);
-                let top = rel.trim_end_matches('/').split('/').next().unwrap_or("");
-                if !top.is_empty() {
-                    transferred_top.insert(OsString::from(top));
+                let top = OsString::from(rsync_item_top(&rel));
+                if !top.is_empty() && seen_tops.last() != Some(&top) {
+                    seen_tops.retain(|t| t != &top);
+                    seen_tops.push(top);
                 }
             }
             Some(RsyncEvent::Progress(p)) => {
@@ -3594,6 +3614,7 @@ fn try_rsync_with_bin(
     // still have failed or uncopied children, so only count non-directory items
     // as completed.
     let incomplete = matches!(outcome, RunOutcome::Partial { .. } | RunOutcome::Cancelled);
+    let transferred_top = completed_tops(&seen_tops, matches!(outcome, RunOutcome::Cancelled));
     let done_sources: Vec<PathBuf> = spec
         .names
         .iter()
@@ -10300,5 +10321,21 @@ mod rsync_transfer_tests {
         assert_eq!(rep23.copied, 1);
         assert_eq!(rep23.partial, 1);
         assert_eq!(rep23.warnings.len(), 1);
+    }
+
+    #[test]
+    fn rsync_item_tops_drop_a_link_target_and_the_file_in_flight_on_cancel() {
+        assert_eq!(rsync_item_top("dir/sub.txt"), "dir");
+        assert_eq!(rsync_item_top("link -> ../target"), "link");
+        assert_eq!(rsync_item_top("dir/"), "dir");
+        let seen: Vec<OsString> = ["a.txt", "dir", "b.txt"].map(OsString::from).to_vec();
+        let all = completed_tops(&seen, false);
+        assert_eq!(all.len(), 3);
+        let cut = completed_tops(&seen, true);
+        assert!(cut.contains(&OsString::from("a.txt")) && cut.contains(&OsString::from("dir")));
+        assert!(
+            !cut.contains(&OsString::from("b.txt")),
+            "b.txt was still being copied"
+        );
     }
 }
