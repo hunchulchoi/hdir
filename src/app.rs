@@ -39228,7 +39228,11 @@ mod tests {
             let plain = d.root().join("aux");
             // what `main` gave: the plain path, or what canonicalize says of it
             let before = crate::platform::canonicalize(&plain).unwrap_or(plain.clone());
-            assert!(cwd == plain || cwd == before, "{cwd:?}");
+            // %TEMP% may be an 8.3 spelling (RUNNER~1) that the panel spells out
+            assert!(
+                cwd == plain || cwd == before || crate::platform::same_dir(&cwd, &plain),
+                "{cwd:?}"
+            );
             assert_eq!(crate::platform::exact(&cwd), cwd, "no further change");
             assert!(
                 names(&app, 0).contains(&"in".to_string()),
