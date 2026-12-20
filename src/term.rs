@@ -105,16 +105,25 @@ const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUA
     .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
     .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
 
+// The escape text itself: crossterm's `execute!` refuses these commands
+// on Windows (legacy console API) even when the output is not a console.
+fn write_ansi(w: &mut impl io::Write, cmd: impl crossterm::Command) -> io::Result<()> {
+    let mut s = String::new();
+    cmd.write_ansi(&mut s).map_err(io::Error::other)?;
+    w.write_all(s.as_bytes())?;
+    w.flush()
+}
+
 fn write_push(w: &mut impl io::Write, on: bool) -> io::Result<()> {
     if on {
-        execute!(w, PushKeyboardEnhancementFlags(KEY_FLAGS))?;
+        write_ansi(w, PushKeyboardEnhancementFlags(KEY_FLAGS))?;
     }
     Ok(())
 }
 
 fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
     if pushed {
-        execute!(w, PopKeyboardEnhancementFlags)?;
+        write_ansi(w, PopKeyboardEnhancementFlags)?;
     }
     Ok(())
 }
