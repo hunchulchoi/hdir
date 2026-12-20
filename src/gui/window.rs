@@ -393,7 +393,28 @@ impl ApplicationHandler for Gui<'_> {
                 let ev = grid::resize_event(size.width, size.height, self.cell);
                 self.feed(ev.into_iter().collect());
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                let (old, new) = (
+                    winit_keys::gui_mods(self.mods),
+                    winit_keys::gui_mods(m.state()),
+                );
+                self.mods = m.state();
+                // Alt or Ctrl held alone shows its key list; while input is
+                // held back only a release gets through (it can only close)
+                let accepts = self.redraws.accepts_input();
+                let events = input::modifier_events(old, new)
+                    .into_iter()
+                    .filter(|e| accepts || input::is_modifier_release(e))
+                    .collect();
+                self.feed(events);
+            }
+            // a modifier let go while another window had the focus is never
+            // reported: the list must not stay for it
+            WindowEvent::Focused(false) => {
+                let old = winit_keys::gui_mods(self.mods);
+                self.mods = ModifiersState::empty();
+                self.feed(input::modifier_events(old, input::GuiMods::default()));
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,

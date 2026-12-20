@@ -133,6 +133,16 @@ source /path/to/hdir/shell/hdir.fish
 | Ctrl+Insert / Alt+C | 경로 복사 (선택 항목, 없으면 커서 항목, 클립보드) | | |
 | Shift+F8 / Shift+Delete | 영구 삭제 (휴지통 안 거침, 되돌릴 수 없음) | | |
 
+### 키 목록 보기 (Alt / Ctrl 누르고 있기)
+
+뭘 할 수 있는지 모르겠으면 **Alt나 Ctrl을 0.5초쯤 누르고 있으면** 그 키를 쓰는 동작 목록(`Alt+M 시스템 모니터`처럼)이 화면 아래에 뜹니다. 키를 떼면 닫히고, 그 상태로 다른 키(예: `M`)를 누르면 목록이 닫히며 그 키의 동작이 그대로 실행됩니다. 목록이 떠 있는 동안 맨 위(클래식) 또는 맨 아래(개발자 모드)의 F키 줄은 Alt+F1..F10(Ctrl이면 Ctrl+F1..F10)에 묶인 동작 이름으로 바뀝니다. 지금 화면(패널·휴지통·뷰어)의 키 설정을 따르므로 `[keys]`로 바꾼 키도 그대로 보입니다. 명령줄·필터·대화상자·팔레트·이름 바꾸기·도움말 검색처럼 글자를 입력하는 중에는 뜨지 않습니다.
+
+- **누르고 있기가 되는 곳**: 수정 키만 눌린 것을 알려 주는 터미널(kitty 키보드 프로토콜: kitty, WezTerm, Ghostty, foot 등)과 `hdir-gui` 창. hdir는 시작할 때 터미널에 그 모드를 켜 달라고 요청하고(지원 여부를 물어 본 뒤), 끝날 때·편집기·셸·외부 프로그램·ssh 암호 입력으로 잠시 나갈 때·패닉 때 반드시 되돌립니다.
+- **그 밖의 터미널**(위 목록에 없는 터미널, tmux 안, 지원을 알리지 않는 ssh 접속 등): 수정 키만 눌린 것을 알 수 없으므로, **아무 동작도 묶여 있지 않은 Alt+키 / Ctrl+키**를 누르면 같은 목록이 뜹니다. 다음 키를 누를 때까지 떠 있고, Esc는 목록만 닫으며, 다른 키는 목록을 닫고 평소대로 처리됩니다.
+- **설정**: `config.toml`의 `[ui] keyboard_enhancement`는 `"auto"`(기본), `true`, `false`입니다. `auto`는 환경 변수로 알아볼 수 있는 터미널(kitty, WezTerm, Ghostty, foot)에서만 켜고, tmux·screen 안이나 알 수 없는 터미널에서는 터미널에 아무것도 묻지 않으므로 시작이 느려지지 않습니다. `true`는 어떤 터미널이든 지원 여부를 물어 보고(응답이 없으면 최대 2초 기다림) 켭니다. `false` 또는 환경 변수 `HDIR_NO_KEYBOARD_ENHANCEMENT=1`이면 끕니다(옛 방식 그대로, 목록은 위의 "묶이지 않은 키" 방식으로만 뜸). **지원되는 터미널에서 글자 입력(한글·AltGr·조합 문자)이 이상하면 `keyboard_enhancement = false`로 끄세요.** SIGTERM·SIGHUP·SIGINT로 끝나도 터미널 설정은 원래대로 되돌립니다. 단 편집기·셸 같은 외부 프로그램이 떠 있는 동안의 SIGINT(Ctrl+C 포함)는 그 프로그램의 것으로 보고 hdir는 무시하므로, 그때 hdir를 끝내려면 SIGTERM을 보내세요. 시작할 때 이미 무시 상태였던 신호(`(hdir &)`, 런처)는 그대로 둡니다.
+
+Hold Alt or Ctrl alone for about half a second and a list of the keys that use it opens at the bottom of the screen ("Alt+M System monitor" ...); release to close it, or press a key with it held and that key runs as usual. The function-key bar shows the Alt+F1..F10 (Ctrl+F1..F10) labels meanwhile. "Hold to show" needs a terminal that reports modifier-only keys (kitty keyboard protocol: kitty, WezTerm, Ghostty, foot) or the `hdir-gui` window. In every other terminal, pressing an Alt+key or Ctrl+key that has no binding opens the same list instead; it stays until the next key (Esc only closes it; any other key closes it and is handled as usual). It never opens while typing into the command line, filter, dialogs, the palette or the help search. `[ui] keyboard_enhancement` is `"auto"` (default: only kitty, WezTerm, Ghostty and foot, never in tmux or screen, nothing is asked so startup is not slowed), `true` (ask any terminal; waits up to 2 s for an answer) or `false`; `HDIR_NO_KEYBOARD_ENHANCEMENT=1` also turns it off. If typing misbehaves in a supported terminal (IME, AltGr, composed characters), set `keyboard_enhancement = false`.
+
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
 
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**
@@ -389,6 +399,11 @@ splash = true
 
 # 닫았다가 다시 열 때 마지막 위치로: "gui"(기본, hdir-gui 창만), true(터미널의 오른쪽 패널도), false(안 함)
 restore = "gui"
+
+# 터미널 키 보고(Alt/Ctrl을 누르고 있으면 키 목록): "auto"(기본, kitty·WezTerm·Ghostty·foot에서만),
+# true(어떤 터미널이든 물어 보고 켬), false(끔)
+[ui]
+keyboard_enhancement = "auto"
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]

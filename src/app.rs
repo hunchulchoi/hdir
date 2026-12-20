@@ -1483,6 +1483,8 @@ pub struct App {
     ask_answered: Option<(JobId, Instant)>,
     /// The monotonic clock the guard uses; tests replace it.
     pub mono: fn() -> Instant,
+    /// The key list of a held modifier (HDIR-244).
+    pub hints: crate::key_hints::Hints,
     /// The job confirmed just now (no other key since): its questions may
     /// open at once, as a single copy always did.
     ask_fresh: Option<JobId>,
@@ -1951,6 +1953,7 @@ impl App {
             stranded_waiting: Vec::new(),
             ask_answered: None,
             mono: Instant::now,
+            hints: crate::key_hints::Hints::default(),
             ask_fresh: None,
             ask_wanted: None,
             pending_conflict: None,
@@ -5379,9 +5382,18 @@ impl App {
     /// Handle a terminal event; returns true when the screen needs a redraw.
     pub fn handle_event(&mut self, event: Event) -> bool {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            // a modifier let go is a release the key list needs to see
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    || matches!(key.code, KeyCode::Modifier(_)) =>
+            {
                 self.handle_key(key);
                 true
+            }
+            // a key let go is activity too: a red question counts it
+            Event::Key(_) => {
+                self.note_release();
+                false
             }
             Event::Resize(..) => true,
             _ => false,
@@ -5389,6 +5401,24 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // the keyboard protocol reports some keys otherwise than the old way
+        // did: bring them to the old form here, once
+        // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
+        // text field has no commands: there they stay Enter/Tab/Esc)
+        let key = if self.typing_text() || !self.bound_here(&key) {
+            crate::key_hints::legacy_ctrl(key)
+        } else {
+            key
+        };
+        let key = crate::key_hints::shifted(key);
+        let key = if self.typing_text() {
+            crate::key_hints::altgr_text(key)
+        } else {
+            key
+        };
+        if self.hint_key(&key) {
+            return;
+        }
         self.settle_splash();
         if self.splash.is_some() {
             match crate::splash::key_use(&key) {
@@ -5558,9 +5588,16 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Panel, &key) else {
+            self.hint_unbound(&key, Context::Panel);
             return;
         };
         self.panel_action(action);
+    }
+
+    /// Stop at once for a signal (SIGTERM, SIGHUP, SIGINT): like a quit key
+    /// without the question, and the shell does not follow.
+    pub fn terminate(&mut self) {
+        self.quit(false);
     }
 
     /// Stop the app; `cd` = the shell should follow the active panel.
@@ -10028,6 +10065,7 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+            self.hint_unbound(&key, Context::Viewer);
             return;
         };
         match action {
@@ -11021,7 +11059,8 @@ impl App {
                 f.tick() | f.take_session(sessions)
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
-            | self.tick_monitor();
+            | self.tick_monitor()
+            | self.tick_hints();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -12197,6 +12236,7 @@ impl App {
             }
         };
         let Some(action) = self.settings.keymap.lookup(Context::Trash, &key) else {
+            self.hint_unbound(&key, Context::Trash);
             if matches!(key.code, KeyCode::F(_)) {
                 self.status = Some(
                     crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash").into(),
@@ -12656,12 +12696,7 @@ impl App {
         let key = self.dialog_key(key);
         let perm_ready = self.perm_ready();
         // monotonic: a wall clock set back or forward changes nothing here
-        let now_ms = u64::try_from(
-            (self.mono)()
-                .saturating_duration_since(self.mono_epoch)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
+        let now_ms = self.mono_ms();
         let burst = self.burst;
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;
@@ -13231,7 +13266,9 @@ impl App {
         } else {
             Context::Panel
         };
-        let fkeys = ui::fkey_bar(&self.settings.keymap, bar_ctx);
+        let fkeys = self
+            .hint_fkeys()
+            .unwrap_or_else(|| ui::fkey_bar(&self.settings.keymap, bar_ctx));
         let quick = self.quick_live();
         let trash_note = Preview::Info(
             crate::i18n::t(
@@ -13562,6 +13599,7 @@ impl App {
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
+        self.draw_hints(frame);
         if let Some(state) = self.splash.as_mut() {
             state.stamp((self.clock)());
             let palette = crate::splash::Palette::dos(self.truecolor);
@@ -13930,6 +13968,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
 }
 
 mod goto_glue;
+mod hint_glue;
 mod monitor_glue;
 
 #[cfg(test)]
@@ -42356,6 +42395,8 @@ mod tests {
 
     #[path = "goto_tests.rs"]
     mod goto_path;
+    #[path = "hint_tests.rs"]
+    mod key_hint_popup;
 
     mod disk_usage {
         use super::*;

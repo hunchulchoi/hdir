@@ -4,7 +4,9 @@
 //! out of here); [`key_events`] turns that into what [`crate::app::App`]
 //! already understands.
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode,
+};
 
 /// What the window reported for a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,37 @@ pub fn key_events(key: &GuiKey, mods: GuiMods, state: KeyState) -> Vec<Event> {
         GuiKey::F(_) | GuiKey::Other => return Vec::new(),
     };
     vec![event(code)]
+}
+
+/// The events for Alt or Ctrl going down or up between two modifier states:
+/// the window reports them as a state, the app wants them as keys (the key
+/// list of a held modifier). Shift has no list; which side is unknown.
+pub fn modifier_events(old: GuiMods, new: GuiMods) -> Vec<Event> {
+    let now = new.to_crossterm();
+    let key = |code, down| {
+        let kind = if down {
+            KeyEventKind::Press
+        } else {
+            KeyEventKind::Release
+        };
+        Event::Key(KeyEvent::new_with_kind(KeyCode::Modifier(code), now, kind))
+    };
+    let mut out = Vec::new();
+    if old.alt != new.alt {
+        out.push(key(ModifierKeyCode::LeftAlt, new.alt));
+    }
+    if old.ctrl != new.ctrl {
+        out.push(key(ModifierKeyCode::LeftControl, new.ctrl));
+    }
+    out
+}
+
+/// Is this a modifier key being let go?
+pub fn is_modifier_release(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(k) if matches!(k.code, KeyCode::Modifier(_)) && k.kind == KeyEventKind::Release
+    )
 }
 
 /// The char a typed character stands for. With Ctrl held some layouts report
@@ -320,5 +353,92 @@ mod tests {
         );
         assert!(ime_commit_events("").is_empty());
         assert!(ime_commit_events("\n\u{7}").is_empty());
+    }
+
+    fn modifier(code: ModifierKeyCode, mods: KeyModifiers, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(KeyCode::Modifier(code), mods, kind))
+    }
+
+    #[test]
+    fn alt_and_ctrl_going_down_and_up_are_modifier_key_events() {
+        let down = modifier_events(NONE, ALT);
+        assert_eq!(
+            down,
+            vec![modifier(
+                ModifierKeyCode::LeftAlt,
+                KeyModifiers::ALT,
+                KeyEventKind::Press
+            )]
+        );
+        let up = modifier_events(ALT, NONE);
+        assert_eq!(
+            up,
+            vec![modifier(
+                ModifierKeyCode::LeftAlt,
+                KeyModifiers::NONE,
+                KeyEventKind::Release
+            )]
+        );
+        assert_eq!(
+            modifier_events(NONE, CTRL),
+            vec![modifier(
+                ModifierKeyCode::LeftControl,
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press
+            )]
+        );
+        assert_eq!(
+            modifier_events(CTRL, NONE),
+            vec![modifier(
+                ModifierKeyCode::LeftControl,
+                KeyModifiers::NONE,
+                KeyEventKind::Release
+            )]
+        );
+    }
+
+    #[test]
+    fn a_change_of_both_gives_both_and_no_change_gives_none() {
+        let both = GuiMods {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        };
+        assert_eq!(modifier_events(NONE, both).len(), 2);
+        assert_eq!(modifier_events(both, NONE).len(), 2);
+        assert!(modifier_events(ALT, ALT).is_empty());
+        assert!(modifier_events(NONE, NONE).is_empty());
+    }
+
+    #[test]
+    fn only_a_modifier_release_is_told_apart() {
+        let down = modifier_events(NONE, ALT).remove(0);
+        let up = modifier_events(ALT, NONE).remove(0);
+        assert!(!is_modifier_release(&down));
+        assert!(is_modifier_release(&up));
+        assert!(!is_modifier_release(&press(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn shift_has_no_modifier_event() {
+        assert!(modifier_events(NONE, SHIFT).is_empty());
+        assert!(modifier_events(SHIFT, NONE).is_empty());
+        // Alt joining Shift is still Alt going down, with Shift in the mods
+        let both = GuiMods {
+            shift: true,
+            alt: true,
+            ctrl: false,
+        };
+        assert_eq!(
+            modifier_events(SHIFT, both),
+            vec![modifier(
+                ModifierKeyCode::LeftAlt,
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+                KeyEventKind::Press
+            )]
+        );
     }
 }

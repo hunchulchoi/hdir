@@ -102,6 +102,8 @@ pub struct Config {
     pub dir_jump: Option<toml::Value>,
     /// `[rsync]`, read leniently by [`resolve_rsync`].
     pub rsync: Option<toml::Value>,
+    /// `[ui]`, read leniently by [`resolve_ui`].
+    pub ui: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -386,6 +388,71 @@ pub fn resolve_dir_jump(v: Option<&toml::Value>) -> (DirJumpConfig, Vec<String>)
     (out, warnings)
 }
 
+/// `[ui] keyboard_enhancement`: asking the terminal for key release and
+/// modifier-only events (kitty keyboard protocol), for the held-modifier key
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardMode {
+    /// `"auto"` (default): only in terminals known to have it, never in
+    /// tmux or screen, and without waiting for an answer.
+    #[default]
+    Auto,
+    /// `true`: ask in any terminal (and wait up to 2 s for the answer).
+    On,
+    /// `false`: never ask.
+    Off,
+}
+
+/// `[ui]`: how the terminal is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UiConfig {
+    pub keyboard_enhancement: KeyboardMode,
+}
+
+/// Read `[ui]`; a wrong type or an unknown key is a warning and the default
+/// stays.
+pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
+    let mut out = UiConfig::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: ui는 [ui] 표여야 함, 무시",
+            "config: ui must be a [ui] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        match key.as_str() {
+            "keyboard_enhancement" => match val.as_bool() {
+                None if val.as_str() == Some("auto") => {
+                    out.keyboard_enhancement = KeyboardMode::Auto
+                }
+                Some(true) => out.keyboard_enhancement = KeyboardMode::On,
+                Some(false) => out.keyboard_enhancement = KeyboardMode::Off,
+                None => warnings.push(crate::tr!(
+                    "config: [ui] keyboard_enhancement는 \"auto\"/true/false여야 함, 무시",
+                    "config: [ui] keyboard_enhancement must be \"auto\", true or false, ignored"
+                )),
+            },
+            other => warnings.push(crate::tr!(
+                "config: [ui]의 알 수 없는 키 '{other}' 무시",
+                "config: ignoring unknown [ui] key '{other}'"
+            )),
+        }
+    }
+    (out, warnings)
+}
+
+/// `[ui]` alone, read before the screen is set up (the terminal needs it
+/// before the app has its settings). Warnings come later with the rest.
+pub fn load_ui(dir: Option<&Path>) -> UiConfig {
+    let (config, _) = load_config(dir);
+    resolve_ui(config.ui.as_ref()).0
+}
+
 pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec<String>) {
     let mut out = crate::rsync::RsyncConfig::default();
     let mut warnings = Vec::new();
@@ -480,6 +547,8 @@ pub struct Settings {
     pub dir_jump: DirJumpConfig,
     /// Optional rsync remote transfer settings (`[rsync]`).
     pub rsync: crate::rsync::RsyncConfig,
+    /// How the terminal is driven (`[ui]`).
+    pub ui: UiConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -604,6 +673,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (rsync, w) = resolve_rsync(config.rsync.as_ref());
     warnings.extend(w);
+    let (ui, w) = resolve_ui(config.ui.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -622,6 +693,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         columns,
         dir_jump,
         rsync,
+        ui,
         warnings,
     }
 }
@@ -1527,6 +1599,69 @@ cmd = "x {}"
     }
 
     // ---- HDIR-176: [dir_jump] ----
+
+    fn ui_of(text: &str) -> (UiConfig, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        write_cfg(dir.path(), text);
+        let s = load_settings(Some(dir.path()));
+        (s.ui, s.warnings)
+    }
+
+    #[test]
+    fn load_ui_reads_only_the_ui_table_and_defaults_without_a_file() {
+        assert_eq!(load_ui(None).keyboard_enhancement, KeyboardMode::Auto);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Auto
+        );
+        write_cfg(dir.path(), "[ui]\nkeyboard_enhancement = false\n");
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Off
+        );
+        write_cfg(dir.path(), "[ui\n");
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Auto,
+            "bad file: default"
+        );
+    }
+
+    #[test]
+    fn ui_keyboard_enhancement_is_auto_by_default_and_takes_auto_true_false() {
+        assert_eq!(ui_of("").0.keyboard_enhancement, KeyboardMode::Auto);
+        assert_eq!(
+            load_settings(None).ui.keyboard_enhancement,
+            KeyboardMode::Auto
+        );
+        for (text, want) in [
+            ("false", KeyboardMode::Off),
+            ("true", KeyboardMode::On),
+            ("\"auto\"", KeyboardMode::Auto),
+        ] {
+            let (ui, w) = ui_of(&format!("[ui]\nkeyboard_enhancement = {text}\n"));
+            assert_eq!(ui.keyboard_enhancement, want, "{text}");
+            assert!(w.is_empty(), "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn ui_wrong_types_and_unknown_keys_warn_and_keep_the_rest() {
+        for bad in ["\"no\"", "3", "\"On\" "] {
+            let (ui, w) = ui_of(&format!(
+                "icons = \"none\"\n[ui]\nkeyboard_enhancement = {bad}\n"
+            ));
+            assert_eq!(ui.keyboard_enhancement, KeyboardMode::Auto, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+            assert!(w[0].contains("keyboard_enhancement"));
+        }
+        let (_, w) = ui_of("[ui]\nnope = 1\n");
+        assert!(w.iter().any(|m| m.contains("nope")), "{w:?}");
+        let (ui, w) = ui_of("ui = 3\n");
+        assert_eq!(ui.keyboard_enhancement, KeyboardMode::Auto);
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
 
     fn dir_jump_of(text: &str) -> (DirJumpConfig, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
