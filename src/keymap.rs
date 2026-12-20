@@ -52,6 +52,8 @@ pub enum Action {
     /// Delete for good, skipping the trash (Shift+F8).
     DeletePermanent,
     TrashView,
+    /// Purge everything the trash view lists (F7 there).
+    EmptyTrash,
     Menu,
     Help,
     Quit,
@@ -545,6 +547,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::Copy, &["F5"]),
     (A::Delete, &["F8"]),
+    (A::EmptyTrash, &["F7"]),
     // the trash view only has the permanent delete: the same as F8 there
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::Parent, &["Backspace"]),
@@ -1298,6 +1301,23 @@ mod tests {
         assert_eq!(t(KeyCode::Char('q'), NONE), Some(Action::Quit));
         assert_eq!(t(KeyCode::F(8), ALT), Some(Action::TrashView));
         assert_eq!(t(KeyCode::F(5), NONE), Some(Action::Copy));
+    }
+
+    #[test]
+    fn f7_empties_the_trash_in_every_preset_and_only_there() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Trash, KeyCode::F(7), NONE),
+                Some(Action::EmptyTrash),
+                "{name}"
+            );
+            assert_ne!(
+                look(&km, Context::Panel, KeyCode::F(7), NONE),
+                Some(Action::EmptyTrash),
+                "{name}: F7 in a panel still makes a folder"
+            );
+        }
     }
 
     #[test]

@@ -112,6 +112,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Delete permanently (skips the trash)",
         ),
         Action::TrashView => ("휴지통 보기", "View trash"),
+        Action::EmptyTrash => ("휴지통 비우기", "Empty trash"),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
         Action::Quit => ("종료", "Quit"),
