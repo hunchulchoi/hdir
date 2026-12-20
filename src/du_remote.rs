@@ -1268,7 +1268,14 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .filter(|l| l.trim() == format!("sleep {secs}"))
+                // Rocky's single-binary coreutils shows
+                // "/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep N"
+                .filter(|l| {
+                    let mut w = l.split_whitespace().rev();
+                    w.next() == Some(&*secs.to_string())
+                        && w.next()
+                            .is_some_and(|c| c == "sleep" || c.ends_with("/sleep"))
+                })
                 .count()
         }
 
