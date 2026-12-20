@@ -67,7 +67,14 @@ pub fn normalize_dir(dir: &[u8]) -> Vec<u8> {
 ///   what the locale cannot print, so it runs in a UTF-8 locale (the
 ///   others print the bytes as they are).
 pub fn du_cmd(dir: &[u8]) -> Vec<u8> {
-    let q = sh_quote(&normalize_dir(dir));
+    let norm = normalize_dir(dir);
+    let mut q = sh_quote(&norm);
+    // a slash after the name makes `du` go into a symlinked folder (it does
+    // not follow a link given on its command line otherwise; the listing
+    // does). The paths it prints are read tolerantly (see `locate`).
+    if norm != b"/" {
+        q.push(b'/');
+    }
     // the probes run on a file: `-d 0` of a folder would walk all of it
     let script = [
         b"exec 3<&0; if du -k -0 -d 0 /dev/null >/dev/null 2>&1; then echo hdir-du:0; \
@@ -79,7 +86,11 @@ LC_ALL=C du -x -k -a -d 1 -- ",
         &q,
         b" & else echo hdir-du:2; LC_ALL=en_US.UTF-8 du -x -k -d 1 -- ",
         &q,
-        b" & fi; p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+        // `read` is a builtin: the watcher holds the pipe by itself, and
+        // killing it (after `du` ended by itself) lets go of it, with no
+        // `cat` left behind
+        b" & fi; p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
+c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
     ]
     .concat();
     [b"sh -c ".as_slice(), &sh_quote(&script)].concat()
@@ -412,8 +423,9 @@ impl Tally {
         if let Some((k, p)) = self.held.take() {
             self.take(k, &p, &mut msgs);
         }
-        // `du` exits 1 for what it could not read and still prints the rest
-        if code == Some(0) || self.seen_any {
+        // `du` exits 1 for what it could not read and still prints the rest;
+        // any other code (killed, a signal) is no end to rely on
+        if code == Some(0) || (code == Some(1) && self.seen_any) {
             // a child that never came (a name `du` printed in two lines, or
             // one that went away): done, and marked
             for id in 0..self.done.len() {
@@ -508,7 +520,7 @@ fn list_rows(
     cancel: &AtomicBool,
 ) -> Result<Vec<RemoteEntry>, String> {
     let out = session
-        .exec_cancellable(&list_cmd(&session.os, dir, true), cancel)
+        .exec_cancellable_quiet(&list_cmd(&session.os, dir, true), cancel)
         .map_err(|e| e.message())?;
     if out.code != Some(0) && out.stdout.is_empty() {
         return Err(first_line(
@@ -708,13 +720,13 @@ mod tests {
         for part in [
             // the probe runs on a file: it must not walk a big tree
             "du -k -0 -d 0 /dev/null >/dev/null 2>&1",
-            "echo hdir-du:0; LC_ALL=C du -x -k -a -0 -d 1 -- '/srv/x' &",
+            "echo hdir-du:0; LC_ALL=C du -x -k -a -0 -d 1 -- '/srv/x'/ &",
             "du -k -a -d 0 /dev/null >/dev/null 2>&1",
-            "echo hdir-du:1; LC_ALL=C du -x -k -a -d 1 -- '/srv/x' &",
+            "echo hdir-du:1; LC_ALL=C du -x -k -a -d 1 -- '/srv/x'/ &",
             // BSD and macOS: `-a` and `-d` do not go together
-            "echo hdir-du:2; LC_ALL=en_US.UTF-8 du -x -k -d 1 -- '/srv/x' &",
+            "echo hdir-du:2; LC_ALL=en_US.UTF-8 du -x -k -d 1 -- '/srv/x'/ &",
             "p=$!",
-            "{ cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+            "{ while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
         ] {
             assert!(script.contains(part), "{part}: {script}");
         }
@@ -1091,6 +1103,31 @@ mod tests {
             panic!("an error")
         };
         assert!(e.contains('2'), "{e}");
+        // any other code (du killed, a signal, no code) is no normal end:
+        // an error, and the rows that did not come are not made up
+        for code in [Some(2), Some(137), Some(143), None] {
+            let mut t = tally("/d", &rows);
+            t.stdout(b"hdir-du:0\n1\t/d/a\x001\t/d\x00");
+            let rows2 = [row("a", Kind::File), row("b", Kind::File)];
+            let mut t2 = tally("/d", &rows2);
+            t2.stdout(b"hdir-du:0\n1\t/d/a\x00");
+            let m = t2.end(code, false);
+            assert!(
+                matches!(
+                    end(&m),
+                    Msg::End {
+                        error: Some(_),
+                        cancelled: false
+                    }
+                ),
+                "{code:?}: {m:?}"
+            );
+            assert!(
+                m.iter().all(|m| !matches!(m, Msg::Size { .. })),
+                "{code:?}: unseen rows are not marked done: {m:?}"
+            );
+            drop(t);
+        }
         // ssh's own failure: the connection, even with output
         let mut t = tally("/d", &rows);
         t.stdout(b"hdir-du:0\n1\t/d/a\x00");
@@ -1187,7 +1224,113 @@ mod tests {
         }
 
         #[test]
-        fn closing_stdin_ends_a_script_that_is_still_counting() {
+        fn a_symlinked_folder_is_counted_through_the_link() {
+            let t = tempfile::tempdir().unwrap();
+            let real = t.path().join("real dir");
+            std::fs::create_dir(&real).unwrap();
+            std::fs::write(real.join("a file"), vec![1u8; 100 * 1024]).unwrap();
+            std::fs::create_dir(real.join("sub")).unwrap();
+            std::fs::write(real.join("sub/x"), vec![1u8; 50 * 1024]).unwrap();
+            let link = t.path().join("it's a link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let rows = [row("a file", Kind::File), row("sub", Kind::Dir)];
+            let (msgs, code) = run(&link, &rows);
+            assert_eq!(code, Some(0), "{msgs:?}");
+            let got = |id: usize| {
+                msgs.iter().find_map(|m| match m {
+                    Msg::Size {
+                        id: i,
+                        size,
+                        errors: 0,
+                        done: true,
+                    } if *i == id => Some(*size),
+                    _ => None,
+                })
+            };
+            assert!(got(0).unwrap() >= 100 * 1024, "{msgs:?}");
+            assert!(got(1).unwrap() >= 50 * 1024, "{msgs:?}");
+            // a link to the root of a listing, written with slashes at its end
+            let (msgs, _) = run(Path::new(&format!("{}//", link.display())), &rows);
+            assert!(got_any(&msgs, 1), "{msgs:?}");
+        }
+
+        fn got_any(msgs: &[Msg], id: usize) -> bool {
+            msgs.iter().any(
+                |m| matches!(m, Msg::Size { id: i, size, done: true, .. } if *i == id && *size > 0),
+            )
+        }
+
+        /// How many `sleep <secs>` processes run here.
+        fn sleepers(secs: u32) -> usize {
+            let out = Command::new("ps")
+                .args(["-ax", "-o", "args="])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.trim() == format!("sleep {secs}"))
+                .count()
+        }
+
+        #[test]
+        fn closing_stdin_stops_a_du_that_is_still_counting() {
+            let t = tempfile::tempdir().unwrap();
+            // a `du` that never ends (it fails the probes on /dev/null, so
+            // the script takes its last branch and starts it on the folder)
+            let secs = 100_000 + std::process::id() % 50_000;
+            let shim = t.path().join("du");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\ncase \"$*\" in */dev/null) exit 1;; esac\nexec sleep {secs}\n"),
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let work = tempfile::tempdir().unwrap();
+            let cmd = du_cmd(work.path().as_os_str().as_encoded_bytes());
+            let path = format!(
+                "{}:{}",
+                t.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(String::from_utf8(cmd).unwrap())
+                .env("PATH", path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            while sleepers(secs) == 0 {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(20),
+                    "never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(child.try_wait().unwrap().is_none(), "still counting");
+            drop(child.stdin.take());
+            let status = child.wait().unwrap();
+            assert!(
+                !status.success(),
+                "ended by the stop, not by itself: {status:?}"
+            );
+            let start = std::time::Instant::now();
+            while sleepers(secs) != 0 {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(20),
+                    "du left behind"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        #[test]
+        fn a_script_whose_du_ends_by_itself_ends_without_waiting_for_stdin() {
             let t = tempfile::tempdir().unwrap();
             let cmd = du_cmd(t.path().as_os_str().as_encoded_bytes());
             let mut child = Command::new("sh")
@@ -1198,18 +1341,12 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            // the empty folder is counted at once: the script ends by itself
-            // with the stdin still open
-            let mut out = child.stdout.take().unwrap();
-            let mut all = Vec::new();
-            out.read_to_end(&mut all).unwrap();
-            assert!(
-                all.starts_with(b"hdir-du:"),
-                "{:?}",
-                String::from_utf8_lossy(&all)
-            );
-            drop(child.stdin.take());
-            assert!(child.wait().unwrap().success());
+            // stdin stays open (`wait` would close it): nothing may hold the
+            // script up
+            let stdin = child.stdin.take();
+            let status = child.wait().unwrap();
+            assert!(status.success(), "{status:?}");
+            drop(stdin);
         }
     }
     mod run {

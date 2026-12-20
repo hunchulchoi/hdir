@@ -831,6 +831,30 @@ impl RemoteSession {
         self.exec_result(out)
     }
 
+    /// [`exec_cancellable`](Self::exec_cancellable) for a caller that is not
+    /// the panel (a pane beside it): exit 255 is told as a lost connection
+    /// but does not mark the session dead; the panel finds out by itself.
+    pub fn exec_cancellable_quiet(
+        &self,
+        remote_cmd: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<CmdOutput, SessionError> {
+        if !self.is_alive() {
+            return Err(SessionError::Disconnected);
+        }
+        let out = self
+            .cmd
+            .run_cancellable(&exec_argv(&self.target, remote_cmd), cancel);
+        match out.code {
+            Some(255) => Err(SessionError::Disconnected),
+            None => Err(SessionError::Spawn(first_line(
+                &out.stderr,
+                &crate::tr!("ssh 실행 실패", "Failed to run ssh"),
+            ))),
+            Some(_) => Ok(out),
+        }
+    }
+
     /// Like [`scp`](Self::scp), stopped when `cancel` is set.
     pub fn scp_cancellable(
         &self,
@@ -1629,6 +1653,23 @@ mod tests {
         assert!(!s.is_alive());
         assert_eq!(
             s.exec_cancellable(b"x", &cancel).unwrap_err(),
+            SessionError::Disconnected
+        );
+    }
+
+    #[test]
+    fn the_quiet_cancellable_call_tells_255_but_keeps_the_session_alive() {
+        let f = Fake::new(|_| out(255, ""));
+        let s = session_with(f, RemoteOs::Linux);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            s.exec_cancellable_quiet(b"x", &cancel).unwrap_err(),
+            SessionError::Disconnected
+        );
+        assert!(s.is_alive(), "a connection of its own may have failed");
+        s.set_alive(false);
+        assert_eq!(
+            s.exec_cancellable_quiet(b"x", &cancel).unwrap_err(),
             SessionError::Disconnected
         );
     }

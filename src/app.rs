@@ -8799,7 +8799,8 @@ impl App {
                     let name = path.file_name().map(OsString::from);
                     let cwd = path.parent().map(PathBuf::from);
                     if let (Some(name), Some(cwd)) = (name, cwd) {
-                        self.ask_remote_delete(session, cwd, vec![name], false);
+                        // the two-button question: a bare Enter cancels
+                        self.ask_remote_delete(session, cwd, vec![name], true);
                     }
                 }
                 None => self.ask_trash(vec![path.clone()], &[path.into_os_string()]),
@@ -41662,6 +41663,35 @@ mod tests {
             wait_rows(&mut app);
             select(&mut app, "-rf");
             press(&mut app, KeyCode::F(8));
+            // a bare Enter must not run `rm` on the server
+            assert!(
+                matches!(
+                    &app.dialog,
+                    Some((
+                        Dialog::Choice {
+                            danger: true,
+                            selected: 1,
+                            ..
+                        },
+                        _
+                    ))
+                ),
+                "the two-button question with Cancel chosen"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none() && app.task.is_none(), "cancelled");
+            // Left, a quiet moment, Enter deletes
+            thread_local! {
+                static BASE: Instant = Instant::now();
+                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+            }
+            fn mono() -> Instant {
+                BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+            }
+            app.mono = mono;
+            app.mono_epoch = BASE.with(|b| *b);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Left);
             match &app.dialog {
                 Some((
                     _,
@@ -41680,6 +41710,7 @@ mod tests {
             }
             let before = cmd.argvs.lock().unwrap().len();
             let next = cmd.child();
+            MS.with(|m| m.set(m.get() + 1000));
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             // the pane counts again: its listing, then a new du
