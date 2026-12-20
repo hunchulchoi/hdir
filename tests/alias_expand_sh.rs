@@ -67,6 +67,10 @@ fn accepted_templates_hand_sh_exactly_the_name_whatever_it_holds() {
                     "echo() {{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; }}; {line}"
                 );
                 for sh in ["sh", "bash", "zsh", "ksh"] {
+                    // on Windows `bash` may be the WSL launcher
+                    if cfg!(windows) && sh != "sh" {
+                        continue;
+                    }
                     // only `sh` is sure to be there
                     let Ok(out) = Command::new(sh).args(["-c", &code]).output() else {
                         assert_ne!(sh, "sh");
