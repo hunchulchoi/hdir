@@ -5,10 +5,12 @@
 
 use std::path::Path;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::style::Style;
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -25,6 +27,106 @@ pub struct TextScreen {
     pub footer: String,
     /// Visible rows as of the last render (page size for PageUp/PageDown).
     rows: usize,
+    /// Help mode: drawn as a box over the screen, with a search line.
+    modal: bool,
+    pub query: String,
+    /// `lines` filtered by `query`; `None` while the query is empty.
+    filtered: Option<HelpFilter>,
+}
+
+/// Result of [`filter_help`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpFilter {
+    pub lines: Vec<String>,
+    /// Matching rows (a matching header counts as one).
+    pub matches: usize,
+}
+
+fn is_header(l: &str) -> bool {
+    l.starts_with('[') && l.trim_end().ends_with(']')
+}
+
+fn fold_char(c: char) -> char {
+    let mut it = c.to_lowercase();
+    match (it.next(), it.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
+/// Byte ranges of the non-overlapping, case-insensitive hits of `query` in `line`.
+pub fn match_ranges(line: &str, query: &str) -> Vec<(usize, usize)> {
+    let q: Vec<char> = query.chars().map(fold_char).collect();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let folded: Vec<char> = chars.iter().map(|&(_, c)| fold_char(c)).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + q.len() <= folded.len() {
+        if folded[i..i + q.len()] == q[..] {
+            let end = chars.get(i + q.len()).map_or(line.len(), |&(b, _)| b);
+            out.push((chars[i].0, end));
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The help lines that contain `query` (case-insensitive), each under its
+/// `[section]` header. A header that matches brings its whole section.
+pub fn filter_help(lines: &[String], query: &str) -> HelpFilter {
+    if query.is_empty() {
+        return HelpFilter {
+            lines: lines.to_vec(),
+            matches: lines.iter().filter(|l| !l.trim().is_empty()).count(),
+        };
+    }
+    let hit = |l: &str| !match_ranges(l, query).is_empty();
+    let mut out: Vec<String> = Vec::new();
+    let mut matches = 0;
+    let mut section: Vec<&String> = Vec::new();
+    let flush = |section: &mut Vec<&String>, out: &mut Vec<String>, matches: &mut usize| {
+        if let Some(head) = section.first().filter(|h| is_header(h)) {
+            let all = hit(head);
+            let body: Vec<&&String> = section[1..].iter().filter(|l| all || hit(l)).collect();
+            if all || !body.is_empty() {
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                out.push((*head).clone());
+                *matches += if all { body.len().max(1) } else { body.len() };
+                out.extend(body.into_iter().map(|l| (**l).clone()));
+            }
+        } else {
+            let body: Vec<&&String> = section.iter().filter(|l| hit(l)).collect();
+            if !body.is_empty() {
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                *matches += body.len();
+                out.extend(body.into_iter().map(|l| (**l).clone()));
+            }
+        }
+        section.clear();
+    };
+    for l in lines {
+        if is_header(l) {
+            flush(&mut section, &mut out, &mut matches);
+        }
+        if l.trim().is_empty() {
+            continue;
+        }
+        section.push(l);
+    }
+    flush(&mut section, &mut out, &mut matches);
+    HelpFilter {
+        lines: out,
+        matches,
+    }
 }
 
 impl TextScreen {
@@ -35,11 +137,95 @@ impl TextScreen {
             scroll: 0,
             footer,
             rows: 10,
+            modal: false,
+            query: String::new(),
+            filtered: None,
+        }
+    }
+
+    /// A help window: a box over the screen that filters as you type.
+    pub fn help(title: &str, lines: Vec<String>, footer: String) -> Self {
+        Self {
+            modal: true,
+            ..Self::new(title, lines, footer)
+        }
+    }
+
+    pub fn is_modal(&self) -> bool {
+        self.modal
+    }
+
+    /// The rows on offer: all lines, or the ones matching the query.
+    pub fn shown(&self) -> &[String] {
+        self.filtered.as_ref().map_or(&self.lines, |f| &f.lines)
+    }
+
+    /// Matching rows while a query is set.
+    pub fn match_count(&self) -> Option<usize> {
+        self.filtered.as_ref().map(|f| f.matches)
+    }
+
+    fn refilter(&mut self) {
+        self.filtered = (!self.query.is_empty()).then(|| filter_help(&self.lines, &self.query));
+        self.scroll = 0;
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        if self.modal && !c.is_control() {
+            self.query.push(c);
+            self.refilter();
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.modal && self.query.pop().is_some() {
+            self.refilter();
+        }
+    }
+
+    /// Empties the query; true when there was one.
+    pub fn clear_query(&mut self) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        self.query.clear();
+        self.refilter();
+        true
+    }
+
+    /// A key inside the help box. Printable keys (also `q`, `j`, `?`) edit the
+    /// search; `action` is what the viewer keymap makes of the key. Returns
+    /// true when the box should close.
+    pub fn help_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.clear_query();
+                return false;
+            }
+            KeyCode::Char(c) if plain => {
+                self.type_char(c);
+                return false;
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                return false;
+            }
+            KeyCode::Esc => return !self.clear_query(),
+            KeyCode::Enter | KeyCode::F(1) => return true,
+            _ => {}
+        }
+        match action {
+            Some(Action::Help) => true,
+            Some(a) => self.apply(a),
+            None => false,
         }
     }
 
     fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.rows)
+        self.shown().len().saturating_sub(self.rows)
     }
 
     /// Apply a viewer-context action; returns true when the screen should close.
@@ -84,6 +270,123 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 
+/// The help box: about 80% x 85% of the terminal, centred; the whole
+/// terminal when that would be too small to read.
+pub fn help_rect(area: Rect) -> Rect {
+    // u32: a big GUI grid times 80 does not fit in u16
+    let pct = |n: u16, p: u32| (u32::from(n) * p / 100) as u16;
+    let w = pct(area.width, 80).max(60.min(area.width));
+    let h = pct(area.height, 85).max(12.min(area.height));
+    crate::dialog::centered(area, w, h)
+}
+
+/// `line` as spans, the parts that match `query` in the highlight style.
+fn highlighted<'a>(line: &'a str, query: &str, plain: Style, hit: Style) -> Line<'a> {
+    let end = line.trim_end().len();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (a, b) in match_ranges(&line[..end], query) {
+        if a > at {
+            spans.push(Span::styled(&line[at..a], plain));
+        }
+        spans.push(Span::styled(&line[a..b], hit));
+        at = b;
+    }
+    spans.push(Span::styled(&line[at..], plain));
+    Line::from(spans)
+}
+
+/// Draw a [`TextScreen::help`] as a box over whatever is already on screen.
+pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
+    let rect = help_rect(frame.area());
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
+    let accent = Style::default().fg(theme.title).bg(theme.dialog_bg);
+    let hit = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+    let title = match screen.match_count() {
+        Some(1) => crate::tr!("{} · 1개 일치", "{} · 1 match", screen.title),
+        Some(n) => crate::tr!("{} · {n}개 일치", "{} · {n} matches", screen.title),
+        None => screen.title.clone(),
+    };
+    let hint = if screen.query.is_empty() {
+        t(
+            "글자 입력: 검색 · ↑↓ 스크롤 · Esc 닫기",
+            "Type to search · ↑↓ scroll · Esc close",
+        )
+    } else {
+        t(
+            "Esc: 검색 지움 · ↑↓ 스크롤 · F1 닫기",
+            "Esc: clear search · ↑↓ scroll · F1 close",
+        )
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(accent)
+        .title(Span::styled(format!(" {title} "), accent))
+        .title_bottom(format!(" {hint} "))
+        .style(base);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = inner.width as usize;
+    let body_rows = inner.height.saturating_sub(1);
+    screen.rows = body_rows as usize;
+    screen.scroll = screen.scroll.min(screen.max_scroll());
+    let body = Rect {
+        height: body_rows,
+        ..inner
+    };
+    let shown = screen.shown();
+    let lines: Vec<Line> = if shown.is_empty() {
+        vec![Line::styled(
+            fit_width(t("일치하는 항목 없음", "No matches"), w),
+            base,
+        )]
+    } else {
+        shown
+            .iter()
+            .skip(screen.scroll)
+            .take(body_rows as usize)
+            .map(|l| {
+                let fitted = fit_width(l, w);
+                let plain = if is_header(l) { accent } else { base };
+                let line = highlighted(&fitted, &screen.query, plain, hit);
+                Line::from(
+                    line.spans
+                        .into_iter()
+                        .map(|s| Span::styled(s.content.into_owned(), s.style))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).style(base), body);
+    // the search line, last row of the box
+    let row = Rect {
+        y: inner.y + body_rows,
+        height: 1,
+        ..inner
+    };
+    let prompt = t("검색: ", "Search: ");
+    let dim = base.add_modifier(Modifier::DIM);
+    let room = w.saturating_sub(prompt.width());
+    let text = if screen.query.is_empty() {
+        Span::styled(fit_width(t("글자를 입력하세요", "type here"), room), dim)
+    } else {
+        let tail = crate::ui::tail_width(&screen.query, room.saturating_sub(1));
+        Span::styled(format!("{tail}▏"), base)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(prompt, accent), text])).style(base),
+        row,
+    );
+}
+
 /// Display name of an action in both languages: `(Korean, English)`.
 pub fn action_texts(a: Action) -> (&'static str, &'static str) {
     match a {
@@ -113,6 +416,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::EmptyTrash => ("휴지통 비우기", "Empty trash"),
+        Action::SelectAll => (
+            "전체 선택 (다시 누르면 해제)",
+            "Select all (again to clear)",
+        ),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
         Action::Quit => ("종료", "Quit"),
@@ -838,6 +1145,271 @@ mod tests {
         assert_eq!(l[1], "키 프리셋: vim");
         let l = key_settings_lines(None, false, "mdir", &k);
         assert!(l[0].contains("알 수 없음"));
+    }
+
+    // ---- help modal: search ----
+
+    fn sample() -> Vec<String> {
+        [
+            "[Panel]",
+            "  F5, Alt+5                 복사",
+            "  Ctrl+G                    Go to path",
+            "",
+            "[Dialog]",
+            "  Enter                     확인",
+            "  F7                        새 폴더",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+    }
+
+    fn help_screen() -> TextScreen {
+        TextScreen::help("Help", sample(), "footer".into())
+    }
+
+    #[test]
+    fn filter_keeps_the_section_header_of_each_match() {
+        let f = filter_help(&sample(), "복사");
+        assert_eq!(f.lines, vec!["[Panel]", "  F5, Alt+5                 복사"]);
+        assert_eq!(f.matches, 1);
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_matches_key_names() {
+        for q in ["ctrl+g", "CTRL+G", "Ctrl+g"] {
+            let f = filter_help(&sample(), q);
+            assert_eq!(f.lines.len(), 2, "{q}");
+            assert!(f.lines[1].contains("Ctrl+G"));
+        }
+        let f = filter_help(&sample(), "f7");
+        assert_eq!(f.lines[0], "[Dialog]");
+        assert!(f.lines[1].contains("F7"));
+    }
+
+    #[test]
+    fn filter_separates_sections_with_a_blank_line() {
+        let f = filter_help(&sample(), "e");
+        assert!(f.lines.contains(&String::new()), "{:?}", f.lines);
+        let blank = f.lines.iter().position(String::is_empty).unwrap();
+        assert_eq!(f.lines[blank + 1], "[Dialog]");
+    }
+
+    #[test]
+    fn filter_with_no_match_is_empty_and_an_empty_query_keeps_everything() {
+        let f = filter_help(&sample(), "zzzz");
+        assert!(f.lines.is_empty());
+        assert_eq!(f.matches, 0);
+        let all = filter_help(&sample(), "");
+        assert_eq!(all.lines, sample());
+    }
+
+    #[test]
+    fn a_matching_header_brings_its_whole_section() {
+        let f = filter_help(&sample(), "dialog");
+        assert_eq!(f.lines.len(), 3, "{:?}", f.lines);
+    }
+
+    #[test]
+    fn match_ranges_are_case_insensitive_byte_ranges() {
+        assert_eq!(
+            match_ranges("Ctrl+G go ctrl+g", "ctrl+g"),
+            vec![(0, 6), (10, 16)]
+        );
+        assert_eq!(match_ranges("새 폴더 복사", "복사"), vec![(11, 17)]);
+        assert!(match_ranges("abc", "").is_empty());
+    }
+
+    #[test]
+    fn typing_filters_and_resets_the_scroll() {
+        let mut s = help_screen();
+        s.scroll = 3;
+        s.type_char('7');
+        assert_eq!(s.query, "7");
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.shown().len(), 2);
+        s.backspace();
+        assert_eq!(s.shown().len(), sample().len());
+        assert!(!s.clear_query());
+        s.type_char('F');
+        assert!(s.clear_query());
+        assert_eq!(s.query, "");
+    }
+
+    #[test]
+    fn scroll_is_clamped_after_filtering() {
+        let mut s = TextScreen::help(
+            "h",
+            (0..30).map(|i| format!("  row{i}")).collect(),
+            String::new(),
+        );
+        s.rows = 5;
+        s.apply(Action::End);
+        assert_eq!(s.scroll, 25);
+        s.type_char('2');
+        s.type_char('7');
+        assert_eq!(s.scroll, 0, "only row27 matches");
+        s.apply(Action::End);
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.shown().len(), 1);
+    }
+
+    #[test]
+    fn plain_screens_ignore_typing() {
+        let mut s = TextScreen::new("t", sample(), String::new());
+        s.type_char('x');
+        assert_eq!(s.shown().len(), sample().len());
+        assert!(!s.is_modal());
+    }
+
+    // ---- help modal: drawing ----
+
+    use crate::i18n::{Lang, with_lang};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::Paragraph;
+
+    /// A full screen of `x` (the panels), then the help box over it.
+    fn draw_modal(s: &mut TextScreen, w: u16, h: u16) -> Buffer {
+        let theme = th();
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| {
+            let row = "x".repeat(w as usize);
+            let bg = vec![row.as_str(); h as usize].join("\n");
+            f.render_widget(Paragraph::new(bg), f.area());
+            render_modal(f, s, &theme);
+        })
+        .unwrap();
+        t.backend().buffer().clone()
+    }
+
+    /// The row's text; the cell after a wide character is skipped.
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        let mut out = String::new();
+        let mut x = 0;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x += u16::try_from(UnicodeWidthStr::width(sym).max(1)).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn the_help_box_fits_a_huge_grid_without_overflow() {
+        let r = help_rect(Rect::new(0, 0, 1000, 900));
+        assert_eq!((r.width, r.height), (800, 765));
+        let r = help_rect(Rect::new(0, 0, u16::MAX, u16::MAX));
+        assert!(r.width > 50_000 && r.height > 50_000);
+    }
+
+    #[test]
+    fn the_help_box_is_about_80_by_85_percent_and_fills_a_tiny_terminal() {
+        let r = help_rect(Rect::new(0, 0, 100, 40));
+        assert_eq!((r.width, r.height), (80, 34));
+        assert_eq!((r.x, r.y), (10, 3));
+        let tiny = Rect::new(0, 0, 30, 8);
+        assert_eq!(help_rect(tiny), tiny);
+        assert_eq!(help_rect(Rect::new(0, 0, 0, 0)), Rect::new(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn the_box_floats_over_the_panels_and_is_centred() {
+        with_lang(Lang::En, || {
+            let mut s = help_screen();
+            let buf = draw_modal(&mut s, 100, 40);
+            // outside the box the panels are still there
+            assert_eq!(row_text(&buf, 0), "x".repeat(100));
+            assert_eq!(row_text(&buf, 39), "x".repeat(100));
+            assert!(row_text(&buf, 10).starts_with("xxxxxxxxxx"));
+            assert!(row_text(&buf, 10).ends_with("xxxxxxxxxx"));
+            // the border sits on the centred rect
+            assert_eq!(buf[(10, 3)].symbol(), "┌");
+            assert_eq!(buf[(89, 3)].symbol(), "┐");
+            assert_eq!(buf[(10, 36)].symbol(), "└");
+            assert_eq!(buf[(89, 36)].symbol(), "┘");
+            assert!(row_text(&buf, 3).contains(" Help "));
+            // the box is cleared: no panel text inside
+            let inside: String = row_text(&buf, 20).chars().skip(11).take(78).collect();
+            assert!(!inside.contains('x'), "{inside}");
+            assert!(row_text(&buf, 4).contains("[Panel]"));
+        });
+    }
+
+    #[test]
+    fn the_box_shows_the_search_line_the_hint_and_the_count() {
+        with_lang(Lang::En, || {
+            let mut s = help_screen();
+            let buf = draw_modal(&mut s, 100, 40);
+            let hint = row_text(&buf, 36);
+            assert!(hint.contains("Type to search"), "{hint}");
+            assert!(hint.contains("Esc"), "{hint}");
+            s.type_char('f');
+            s.type_char('7');
+            let buf = draw_modal(&mut s, 100, 40);
+            let title = row_text(&buf, 3);
+            assert!(title.contains("Help · 1 match"), "{title}");
+            assert!(!title.contains("1 matches"), "{title}");
+            assert!(row_text(&buf, 35).contains("f7"), "{}", row_text(&buf, 35));
+            assert!(row_text(&buf, 36).contains("Esc"), "{}", row_text(&buf, 36));
+            assert!(row_text(&buf, 4).contains("[Dialog]"));
+            assert!(!row_text(&buf, 4).contains("[Panel]"));
+        });
+    }
+
+    #[test]
+    fn the_matched_text_is_highlighted_even_after_wide_characters() {
+        with_lang(Lang::Ko, || {
+            let theme = th();
+            let mut s = help_screen();
+            for c in "복사".chars() {
+                s.type_char(c);
+            }
+            let buf = draw_modal(&mut s, 100, 40);
+            let y = 5;
+            let line = row_text(&buf, y);
+            assert!(line.contains("복사"), "{line}");
+            let x = (0..100u16).find(|&x| buf[(x, y)].symbol() == "복").unwrap();
+            assert_eq!(buf[(x, y)].bg, theme.cursor_bg);
+            assert_eq!(buf[(x, y)].fg, theme.cursor_fg);
+            // the rest of the row is plain
+            assert_eq!(buf[(x - 2, y)].bg, theme.dialog_bg);
+            assert_eq!(buf[(x + 5, y)].bg, theme.dialog_bg);
+        });
+    }
+
+    #[test]
+    fn no_match_says_so() {
+        for (lang, text) in [(Lang::Ko, "일치하는 항목 없음"), (Lang::En, "No matches")] {
+            with_lang(lang, || {
+                let mut s = help_screen();
+                s.type_char('z');
+                s.type_char('z');
+                let buf = draw_modal(&mut s, 100, 40);
+                assert!(row_text(&buf, 4).contains(text), "{}", row_text(&buf, 4));
+            });
+        }
+    }
+
+    #[test]
+    fn the_box_scrolls_the_filtered_list_and_survives_tiny_areas() {
+        let mut s = TextScreen::help(
+            "h",
+            (0..60).map(|i| format!("  row{i:02}")).collect(),
+            String::new(),
+        );
+        let buf = draw_modal(&mut s, 60, 20);
+        assert!(row_text(&buf, 2).contains("row00"));
+        s.apply(Action::End);
+        let buf = draw_modal(&mut s, 60, 20);
+        assert!(
+            row_text(&buf, 15).contains("row59"),
+            "{}",
+            row_text(&buf, 15)
+        );
+        for (w, h) in [(1, 1), (3, 2), (20, 3), (30, 8)] {
+            draw_modal(&mut s, w, h);
+        }
     }
 }
 
