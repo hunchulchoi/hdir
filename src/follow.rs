@@ -1285,6 +1285,40 @@ mod tests {
 
     // ---- the filter works a little at a time
 
+    /// An unfinished last line judged by a new filter is judged again when it
+    /// grows, however far the filter has got, matching or not at first.
+    #[test]
+    fn follow_an_unfinished_line_survives_a_filter_still_at_work() {
+        for (start, rest) in [("ERR", "OR here\n"), ("ERROR", " here\n")] {
+            for older in [0, 1, 5] {
+                for step in 1..=7 {
+                    for before in 0..=3 {
+                        let mut f = Follow::new();
+                        many(&mut f, 0, older);
+                        feed_str(&mut f, start);
+                        f.set_filter("ERROR").unwrap();
+                        for _ in 0..before {
+                            f.refilter(step);
+                        }
+                        // in pieces, so it is taken out and put back in between
+                        let (a, b) = rest.split_at(2);
+                        feed_str(&mut f, a);
+                        f.refilter(step);
+                        feed_str(&mut f, b);
+                        while f.filtering() {
+                            f.refilter(step);
+                        }
+                        assert_eq!(
+                            lines(&f),
+                            ["ERROR here"],
+                            "{start:?}, {older} older, step {step}, {before} before"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn follow_set_filter_only_starts_and_the_newest_lines_come_first() {
         let mut f = Follow::new();

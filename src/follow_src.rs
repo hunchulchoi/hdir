@@ -155,7 +155,12 @@ impl Decode {
         if end >= 2 && (0xD800..0xDC00).contains(&unit(&self.carry[end - 2..end])) {
             end -= 2;
         }
-        let units: Vec<u16> = self.carry[..end].chunks_exact(2).map(unit).collect();
+        let units: Vec<u16> = self.carry[..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| unit(c))
+            .collect();
         let text: String = char::decode_utf16(units)
             .map(|r| r.unwrap_or('\u{fffd}'))
             .collect();
@@ -412,7 +417,9 @@ impl FollowSource {
                 return Drain::Failed;
             }
         }
-        if len - self.offset > SKIP_OVER {
+        // a BOM may have been written after `len` was asked for: then the
+        // offset is already past it, and there is nothing to read yet
+        if len.saturating_sub(self.offset) > SKIP_OVER {
             let to = (len - START_TAIL) & !1;
             if file.seek(SeekFrom::Start(to)).is_err() {
                 return Drain::Failed;
@@ -514,8 +521,9 @@ impl Follower {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (exit_tx, exit_rx) = mpsc::channel::<()>();
+        let failed = tx.clone();
         // a thread that cannot start drops the closure, so `exit` disconnects
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("hdir-follow".into())
             .spawn(move || {
                 let _exit = exit_tx;
@@ -530,6 +538,10 @@ impl Follower {
                     }
                 }
             });
+        if let Err(e) = started {
+            // the queue is empty: this one always fits
+            let _ = failed.try_send(Event::State(State::Refused(e.to_string())));
+        }
         Follower {
             rx,
             _stop: stop_tx,
