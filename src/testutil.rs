@@ -453,6 +453,8 @@ struct ChildState {
     /// `Some(code)` once it has ended (by itself or killed).
     ended: Mutex<Option<Option<i32>>>,
     cv: Condvar,
+    /// Something else keeps stderr open after the end.
+    err_held: std::sync::atomic::AtomicBool,
     killed: Mutex<bool>,
     killed_cv: Condvar,
 }
@@ -498,6 +500,10 @@ impl StreamHandle for FakeHandle {
         }
         (*ended).flatten()
     }
+    /// The limit is over at once: a test says whether it has ended.
+    fn wait_for(&self, _limit: std::time::Duration) -> Option<Option<i32>> {
+        *self.st.ended.lock().unwrap()
+    }
 }
 
 fn finish(st: &ChildState, out: &Sender<Vec<u8>>, err: &Sender<Vec<u8>>, code: Option<i32>) {
@@ -509,7 +515,9 @@ fn finish(st: &ChildState, out: &Sender<Vec<u8>>, err: &Sender<Vec<u8>>, code: O
     }
     st.cv.notify_all();
     let _ = out.send(Vec::new());
-    let _ = err.send(Vec::new());
+    if !st.err_held.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = err.send(Vec::new());
+    }
 }
 
 /// The test's end of a fake long-lived child.
@@ -530,12 +538,26 @@ impl FakeChild {
     pub fn end(&self, code: Option<i32>) {
         finish(&self.st, &self.out, &self.err, code);
     }
-    /// Blocks until the child was killed (it never returns if it is not).
+    /// Its stdout ends, but the child itself stays.
+    pub fn close_stdout(&self) {
+        let _ = self.out.send(Vec::new());
+    }
+    /// Its stderr stays open after its end (held by another process).
+    pub fn hold_stderr(&self) {
+        self.st
+            .err_held
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Blocks until the child was killed (a generous limit).
     pub fn wait_killed(&self) {
-        let mut k = self.st.killed.lock().unwrap();
-        while !*k {
-            k = self.st.killed_cv.wait(k).unwrap();
-        }
+        let k = self.st.killed.lock().unwrap();
+        let limit = std::time::Duration::from_secs(60);
+        let (k, _) = self
+            .st
+            .killed_cv
+            .wait_timeout_while(k, limit, |k| !*k)
+            .unwrap();
+        assert!(*k, "the child was not killed");
     }
     pub fn killed(&self) -> bool {
         *self.st.killed.lock().unwrap()
@@ -572,6 +594,7 @@ impl FakeStreamCmd {
         let st = Arc::new(ChildState {
             ended: Mutex::new(None),
             cv: Condvar::new(),
+            err_held: std::sync::atomic::AtomicBool::new(false),
             killed: Mutex::new(false),
             killed_cv: Condvar::new(),
         });
