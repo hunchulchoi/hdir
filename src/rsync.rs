@@ -1,10 +1,10 @@
 //! Optional `rsync` transport for remote transfers (HDIR-192):
-//! incremental sync (`-avz --partial --progress`), exclude patterns,
-//! `.gitignore` filtering, progress parsing, Esc cancellation, and automatic
-//! fallback to the built-in tar/scp transfer when `rsync` is unavailable on
-//! either side.
+//! incremental sync (`-rlptv[z] --partial --progress`), exclude patterns,
+//! `.gitignore` filtering, progress parsing, Esc cancellation (with process
+//! group kill on Unix), and automatic fallback to the built-in tar/scp
+//! transfer when `rsync` is unavailable or unsupported.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,6 +54,7 @@ pub enum FallbackReason {
     Disabled,
     NotCopy,
     NotLocalRemote,
+    UnsupportedPlatform,
     LocalMissing,
     RemoteMissing,
 }
@@ -65,11 +66,39 @@ pub enum Transport {
     Fallback(FallbackReason),
 }
 
+/// How remote path arguments are passed to `rsync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteArgsMode {
+    /// Both client and server support `-s` (`--protect-args`, rsync >= 3.0.0):
+    /// paths are sent verbatim over the protocol without remote shell parsing
+    /// or server-side glob expansion.
+    ProtectArgs,
+    /// Legacy mode (e.g. macOS openrsync / rsync 2.6.9): remote shell parses
+    /// arguments so paths must be POSIX-quoted, and paths with glob
+    /// metacharacters fall back to the built-in transfer.
+    OldArgs {
+        /// True when local rsync >= 3.2.4 (which defaults to secluded-args)
+        /// talks to a < 3.0.0 server, requiring `--old-args`.
+        pass_old_args_flag: bool,
+    },
+}
+
+/// Error returned by [`build_argv`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// Unsupported edge case for rsync (e.g. non-UTF-8 path, glob char in
+    /// OldArgs mode): caller should fall back to the built-in transfer.
+    Fallback(String),
+    /// Invalid configuration or arguments.
+    Invalid(String),
+}
+
 /// Decide whether to use `rsync` or fall back to the built-in transfer.
 pub fn decide_transport(
     cfg: &RsyncConfig,
     is_copy: bool,
     is_local_remote: bool,
+    platform_supported: bool,
     local_has_rsync: bool,
     remote_has_rsync: bool,
 ) -> Transport {
@@ -82,6 +111,9 @@ pub fn decide_transport(
     if !is_local_remote {
         return Transport::Fallback(FallbackReason::NotLocalRemote);
     }
+    if !platform_supported {
+        return Transport::Fallback(FallbackReason::UnsupportedPlatform);
+    }
     if !local_has_rsync {
         return Transport::Fallback(FallbackReason::LocalMissing);
     }
@@ -91,20 +123,99 @@ pub fn decide_transport(
     Transport::Rsync
 }
 
-/// Remote shell probe for `rsync` availability.
+/// Remote shell probe for `rsync` availability and version in one round-trip.
 pub fn remote_probe_cmd() -> &'static [u8] {
-    b"command -v rsync >/dev/null 2>&1"
+    b"rsync --version"
+}
+
+/// Parse `(major, minor, patch)` from `rsync --version` stdout.
+/// Handles GNU rsync (`rsync  version 3.2.7  protocol version 31`) and
+/// macOS openrsync (`rsync version 2.6.9 compatible`).
+pub fn parse_rsync_version(output: &str) -> Option<(u32, u32, u32)> {
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some(idx) = lower.find("version ") else {
+            continue;
+        };
+        // Skip "protocol version 29" lines; look for rsync version.
+        if lower[..idx].ends_with("protocol ") {
+            continue;
+        }
+        let rest = line[idx + "version ".len()..].trim_start();
+        let token = rest.split_ascii_whitespace().next()?;
+        let mut nums = token.split('.');
+        let major: u32 = nums.next()?.parse().ok()?;
+        let minor: u32 = nums.next()?.parse().ok()?;
+        let patch: u32 = nums
+            .next()
+            .and_then(|p| {
+                let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse().ok()
+            })
+            .unwrap_or(0);
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+/// Choose remote-argument mode based on local and remote `rsync --version`.
+pub fn choose_args_mode(
+    local_ver: Option<(u32, u32, u32)>,
+    remote_ver: Option<(u32, u32, u32)>,
+) -> RemoteArgsMode {
+    if let (Some(l), Some(r)) = (local_ver, remote_ver)
+        && l >= (3, 0, 0)
+        && r >= (3, 0, 0)
+    {
+        return RemoteArgsMode::ProtectArgs;
+    }
+    let pass_old_args_flag = local_ver.is_some_and(|l| l >= (3, 2, 4));
+    RemoteArgsMode::OldArgs { pass_old_args_flag }
+}
+
+/// Whether `path` contains glob or escape characters that remote rsync
+/// interprets in legacy (non-`-s`) mode.
+pub fn has_glob_meta(path: &Path) -> bool {
+    let raw = remote_bytes(path.as_os_str());
+    raw.iter()
+        .any(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\'))
+}
+
+/// Probe a local rsync binary with `--version`, returning `Some(parsed_ver)`
+/// if it executed successfully (exit 0).
+pub fn probe_local_version(program: &OsStr) -> Option<Option<(u32, u32, u32)>> {
+    let out = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(parse_rsync_version(&text))
 }
 
 /// Build the `-e` SSH transport command reusing the session's ControlMaster
 /// and port when configured.
-pub fn ssh_rsh_command(target: &SshTarget) -> Result<String, String> {
-    if target.host.is_empty() || target.host.starts_with('-') {
-        return Err(crate::tr!(
+///
+/// Note: `rsync` splits `-e` on whitespace with its own quote parser (not
+/// `/bin/sh`). Wrapping the whole `ControlPath=...` token in single quotes
+/// (`'ControlPath=/path with space/sock'`) works on both GNU rsync and macOS
+/// openrsync. Paths containing quotes, newlines, or non-UTF-8 bytes fall back
+/// to the built-in transfer.
+pub fn ssh_rsh_command(target: &SshTarget) -> Result<String, BuildError> {
+    if target.host.is_empty()
+        || target.host.starts_with('-')
+        || target.host.chars().any(|c| c.is_control() || c == ':')
+    {
+        return Err(BuildError::Invalid(crate::tr!(
             "올바르지 않은 원격 호스트: {}",
             "Invalid remote host: {}",
             target.host
-        ));
+        )));
     }
     let mut parts: Vec<String> = vec![
         "ssh".into(),
@@ -120,45 +231,89 @@ pub fn ssh_rsh_command(target: &SshTarget) -> Result<String, String> {
     if uses_master(target) {
         let cp = os_bytes(target.control_path.as_os_str());
         if cp.contains(&0) {
-            return Err(crate::i18n::t(
-                "제어 소켓 경로에 NUL 문자가 있음",
-                "ControlPath contains NUL",
-            )
-            .to_string());
+            return Err(BuildError::Fallback(
+                crate::i18n::t(
+                    "제어 소켓 경로에 NUL 문자가 있음",
+                    "ControlPath contains NUL",
+                )
+                .to_string(),
+            ));
         }
-        let quoted = String::from_utf8(sh_quote(&cp)).map_err(|_| {
-            crate::i18n::t("UTF-8이 아닌 소켓 경로", "Non-UTF-8 ControlPath").to_string()
+        let cp_str = std::str::from_utf8(&cp).map_err(|_| {
+            BuildError::Fallback(
+                crate::i18n::t("UTF-8이 아닌 소켓 경로", "Non-UTF-8 ControlPath").to_string(),
+            )
         })?;
+        if cp_str
+            .chars()
+            .any(|c| c == '\'' || c == '"' || c == '\n' || c == '\r')
+        {
+            return Err(BuildError::Fallback(
+                crate::i18n::t(
+                    "따옴표/줄바꿈이 포함된 소켓 경로는 rsync -e에서 폴백",
+                    "ControlPath with quotes/newlines falls back from rsync -e",
+                )
+                .to_string(),
+            ));
+        }
         parts.push("-o".into());
         parts.push("ControlMaster=auto".into());
         parts.push("-o".into());
-        parts.push(format!("ControlPath={quoted}"));
+        parts.push(format!("'ControlPath={cp_str}'"));
     }
     Ok(parts.join(" "))
 }
 
-/// Format a remote `host:<quoted-path>` operand for rsync (POSIX shell-quoted so
-/// spaces, quotes, `$`, and Hangul survive the remote shell on both GNU rsync
-/// and macOS openrsync/2.6.9).
-pub fn remote_operand(host: &str, path: &Path, trailing_slash: bool) -> Result<OsString, String> {
+/// Format a remote `host:<path>` operand for rsync according to `mode`.
+pub fn remote_operand(
+    host: &str,
+    path: &Path,
+    trailing_slash: bool,
+    mode: RemoteArgsMode,
+) -> Result<OsString, BuildError> {
     if host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_control() || c == ':')
     {
-        return Err(crate::tr!(
+        return Err(BuildError::Invalid(crate::tr!(
             "올바르지 않은 원격 호스트: {host}",
             "Invalid remote host: {host}"
-        ));
+        )));
     }
     let mut raw = remote_bytes(path.as_os_str()).into_owned();
     if raw.is_empty() || raw.contains(&0) {
-        return Err(crate::i18n::t("올바르지 않은 원격 경로", "Invalid remote path").to_string());
+        return Err(BuildError::Invalid(
+            crate::i18n::t("올바르지 않은 원격 경로", "Invalid remote path").to_string(),
+        ));
     }
     if trailing_slash && !raw.ends_with(b"/") {
         raw.push(b'/');
     }
-    let quoted = String::from_utf8(sh_quote(&raw)).map_err(|_| {
-        crate::i18n::t("UTF-8이 아닌 원격 경로", "Non-UTF-8 remote path").to_string()
-    })?;
-    Ok(OsString::from(format!("{host}:{quoted}")))
+    match mode {
+        RemoteArgsMode::ProtectArgs => {
+            let s = std::str::from_utf8(&raw).map_err(|_| {
+                BuildError::Fallback(
+                    crate::i18n::t("UTF-8이 아닌 원격 경로", "Non-UTF-8 remote path").to_string(),
+                )
+            })?;
+            Ok(OsString::from(format!("{host}:{s}")))
+        }
+        RemoteArgsMode::OldArgs { .. } => {
+            if has_glob_meta(path) {
+                return Err(BuildError::Fallback(
+                    crate::i18n::t(
+                        "구버전 rsync는 glob 문자가 든 원격 경로를 안전하게 처리할 수 없어 폴백",
+                        "Legacy rsync falls back on remote paths containing glob characters",
+                    )
+                    .to_string(),
+                ));
+            }
+            let quoted = String::from_utf8(sh_quote(&raw)).map_err(|_| {
+                BuildError::Fallback(
+                    crate::i18n::t("UTF-8이 아닌 원격 경로", "Non-UTF-8 remote path").to_string(),
+                )
+            })?;
+            Ok(OsString::from(format!("{host}:{quoted}")))
+        }
+    }
 }
 
 /// Build the full `rsync` argument vector (excluding the `"rsync"` program name).
@@ -168,16 +323,31 @@ pub fn build_argv(
     sources: &[PathBuf],
     dest_dir: &Path,
     cfg: &RsyncConfig,
-) -> Result<Vec<OsString>, String> {
+    mode: RemoteArgsMode,
+) -> Result<Vec<OsString>, BuildError> {
     if sources.is_empty() {
-        return Err(crate::i18n::t("전송할 항목이 없음", "No items to transfer").to_string());
+        return Err(BuildError::Invalid(
+            crate::i18n::t("전송할 항목이 없음", "No items to transfer").to_string(),
+        ));
     }
     let mut args: Vec<OsString> = Vec::new();
-    let mut short = String::from("-av");
+    // Use -rlptv[z] (recursive, symlinks, perms, times, verbose) instead of -a
+    // to avoid -goD (owner/group/device/specials) which mismatch built-in
+    // transfer behavior and fail for non-root users.
+    let mut short = String::from("-rlptv");
     if cfg.compress {
         short.push('z');
     }
     args.push(OsString::from(short));
+    match mode {
+        RemoteArgsMode::ProtectArgs => args.push(OsString::from("-s")),
+        RemoteArgsMode::OldArgs {
+            pass_old_args_flag: true,
+        } => args.push(OsString::from("--old-args")),
+        RemoteArgsMode::OldArgs {
+            pass_old_args_flag: false,
+        } => {}
+    }
     if cfg.partial {
         args.push(OsString::from("--partial"));
     }
@@ -187,10 +357,10 @@ pub fn build_argv(
     }
     for pat in &cfg.exclude {
         if pat.is_empty() || pat.contains('\0') || pat.contains('\n') || pat.contains('\r') {
-            return Err(crate::tr!(
+            return Err(BuildError::Invalid(crate::tr!(
                 "잘못된 제외 패턴: {pat:?}",
                 "Invalid exclude pattern: {pat:?}"
-            ));
+            )));
         }
         args.push(OsString::from(format!("--exclude={pat}")));
     }
@@ -203,11 +373,11 @@ pub fn build_argv(
             for src in sources {
                 args.push(src.as_os_str().to_owned());
             }
-            args.push(remote_operand(&target.host, dest_dir, true)?);
+            args.push(remote_operand(&target.host, dest_dir, true, mode)?);
         }
         Direction::Download => {
             for src in sources {
-                args.push(remote_operand(&target.host, src, false)?);
+                args.push(remote_operand(&target.host, src, false, mode)?);
             }
             let mut dst = dest_dir.as_os_str().to_owned();
             let s = dst.to_string_lossy();
@@ -227,6 +397,13 @@ pub struct Progress {
     pub percent: u8,
     pub rate: String,
     pub eta: String,
+}
+
+/// Event streamed from `rsync -v --progress` stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RsyncEvent {
+    Item(String),
+    Progress(Progress),
 }
 
 /// Parse one line/segment of `rsync --progress` output such as
@@ -259,81 +436,128 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     })
 }
 
+/// Parse a transferred item path line from `rsync -v --progress` stdout,
+/// ignoring status headers, summaries, and progress lines.
+pub fn parse_item_line(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || parse_progress_line(trimmed).is_some() {
+        return None;
+    }
+    const IGNORED_PREFIXES: &[&str] = &[
+        "sending incremental file list",
+        "receiving incremental file list",
+        "building file list",
+        "created directory ",
+        "deleting ",
+        "sent ",
+        "total size is ",
+        "rsync:",
+        "rsync error:",
+    ];
+    if IGNORED_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Outcome of executing an rsync process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
-    Done { last_bytes: u64 },
+    Done {
+        last_bytes: u64,
+    },
+    /// Exit code 24: some source files vanished before transfer (warning).
+    Vanished {
+        last_bytes: u64,
+        message: String,
+    },
+    /// Exit code 23: partial transfer due to error (some files may have landed).
+    Partial {
+        last_bytes: u64,
+        message: String,
+    },
     Cancelled,
     Failed(String),
 }
 
 /// Run `program` (`"rsync"` in production) with `args`, streaming `--progress`
-/// updates to `on_progress` and killing the child immediately when `cancel` is set.
+/// updates to `on_progress` and killing the child (and its process group on
+/// Unix) immediately when `cancel` is set.
 pub fn run_program(
-    program: &str,
+    program: impl AsRef<OsStr>,
     args: &[OsString],
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> RunOutcome {
     run_program_polling(program, args, |ev| {
-        if let Some(p) = ev {
+        if let Some(RsyncEvent::Progress(p)) = ev {
             on_progress(p);
         }
         cancel.load(Ordering::Relaxed)
     })
 }
 
-/// Like [`run_program`], driven by a single callback `poll(Option<Progress>) -> bool`
+/// Like [`run_program`], driven by a single callback `poll(Option<RsyncEvent>) -> bool`
 /// (returns `true` when cancelled) so callers holding a `&mut TransferCtl` need no
 /// aliasing or `unsafe`.
 pub fn run_program_polling(
-    program: &str,
+    program: impl AsRef<OsStr>,
     args: &[OsString],
-    mut poll: impl FnMut(Option<Progress>) -> bool,
+    mut poll: impl FnMut(Option<RsyncEvent>) -> bool,
 ) -> RunOutcome {
     if poll(None) {
         return RunOutcome::Cancelled;
     }
-    let mut child = match Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program.as_ref());
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return RunOutcome::Failed(format!("{program}: {e}")),
+        Err(e) => {
+            return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+        }
     };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (tx, rx) = std::sync::mpsc::channel::<Progress>();
+    let (tx, rx) = std::sync::mpsc::channel::<RsyncEvent>();
     let out_handle = std::thread::spawn(move || {
         let Some(mut out) = stdout else { return };
         let mut buf = [0u8; 4096];
         let mut cur = Vec::new();
+        let emit = |buf: &[u8], tx: &std::sync::mpsc::Sender<RsyncEvent>| {
+            if let Ok(s) = std::str::from_utf8(buf) {
+                if let Some(p) = parse_progress_line(s) {
+                    let _ = tx.send(RsyncEvent::Progress(p));
+                } else if let Some(item) = parse_item_line(s) {
+                    let _ = tx.send(RsyncEvent::Item(item.to_string()));
+                }
+            }
+        };
         while let Ok(n) = out.read(&mut buf) {
             if n == 0 {
                 break;
             }
             for &b in &buf[..n] {
                 if b == b'\r' || b == b'\n' {
-                    if let Ok(s) = std::str::from_utf8(&cur)
-                        && let Some(p) = parse_progress_line(s)
-                    {
-                        let _ = tx.send(p);
-                    }
+                    emit(&cur, &tx);
                     cur.clear();
-                } else if cur.len() < 1024 {
+                } else if cur.len() < 4096 {
                     cur.push(b);
                 }
             }
         }
-        if let Ok(s) = std::str::from_utf8(&cur)
-            && let Some(p) = parse_progress_line(s)
-        {
-            let _ = tx.send(p);
-        }
+        emit(&cur, &tx);
     });
     let err_handle = std::thread::spawn(move || {
         let mut err_buf = Vec::new();
@@ -346,15 +570,31 @@ pub fn run_program_polling(
     let mut last_bytes = 0u64;
     let status = loop {
         let mut cancelled = false;
-        while let Ok(p) = rx.try_recv() {
-            last_bytes = p.bytes;
-            cancelled |= poll(Some(p));
+        while let Ok(ev) = rx.try_recv() {
+            if let RsyncEvent::Progress(ref p) = ev {
+                last_bytes = p.bytes;
+            }
+            cancelled |= poll(Some(ev));
         }
         if cancelled || poll(None) {
+            #[cfg(unix)]
+            {
+                let pgid = child.id() as libc::pid_t;
+                if pgid > 0 {
+                    // SAFETY: child was spawned with process_group(0), so its
+                    // pid is the process group leader; killing -pgid terminates
+                    // rsync and any ssh child it spawned.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
+            // Do not join stdout/stderr reader threads on cancel so a
+            // grandchild still holding an inherited fd can never block cancel.
+            drop(out_handle);
+            drop(err_handle);
             return RunOutcome::Cancelled;
         }
         match child.try_wait() {
@@ -364,13 +604,41 @@ pub fn run_program_polling(
         }
     };
     let _ = out_handle.join();
-    while let Ok(p) = rx.try_recv() {
-        last_bytes = p.bytes;
-        let _ = poll(Some(p));
+    while let Ok(ev) = rx.try_recv() {
+        if let RsyncEvent::Progress(ref p) = ev {
+            last_bytes = p.bytes;
+        }
+        let _ = poll(Some(ev));
     }
     let stderr_bytes = err_handle.join().unwrap_or_default();
     match status {
         Ok(st) if st.success() => RunOutcome::Done { last_bytes },
+        Ok(st) if st.code() == Some(24) => {
+            let msg = crate::session::first_line(
+                &stderr_bytes,
+                crate::i18n::t(
+                    "전송 중 일부 원본 파일이 사라짐 (rsync 24)",
+                    "Some source files vanished during transfer (rsync 24)",
+                ),
+            );
+            RunOutcome::Vanished {
+                last_bytes,
+                message: msg,
+            }
+        }
+        Ok(st) if st.code() == Some(23) => {
+            let msg = crate::session::first_line(
+                &stderr_bytes,
+                crate::i18n::t(
+                    "일부 항목만 전송됨 (rsync 23)",
+                    "Partial transfer due to error (rsync 23)",
+                ),
+            );
+            RunOutcome::Partial {
+                last_bytes,
+                message: msg,
+            }
+        }
         Ok(st) => {
             let msg = crate::session::first_line(
                 &stderr_bytes,
@@ -382,7 +650,7 @@ pub fn run_program_polling(
             );
             RunOutcome::Failed(msg)
         }
-        Err(e) => RunOutcome::Failed(format!("{program}: {e}")),
+        Err(e) => RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy())),
     }
 }
 
@@ -399,10 +667,10 @@ mod tests {
     }
 
     #[test]
-    fn transport_decision_falls_back_when_disabled_move_or_missing() {
+    fn transport_decision_falls_back_when_disabled_move_platform_or_missing() {
         let off = RsyncConfig::default();
         assert_eq!(
-            decide_transport(&off, true, true, true, true),
+            decide_transport(&off, true, true, true, true, true),
             Transport::Fallback(FallbackReason::Disabled)
         );
         let on = RsyncConfig {
@@ -410,29 +678,61 @@ mod tests {
             ..RsyncConfig::default()
         };
         assert_eq!(
-            decide_transport(&on, true, true, true, true),
+            decide_transport(&on, true, true, true, true, true),
             Transport::Rsync
         );
         assert_eq!(
-            decide_transport(&on, false, true, true, true),
+            decide_transport(&on, false, true, true, true, true),
             Transport::Fallback(FallbackReason::NotCopy)
         );
         assert_eq!(
-            decide_transport(&on, true, false, true, true),
+            decide_transport(&on, true, false, true, true, true),
             Transport::Fallback(FallbackReason::NotLocalRemote)
         );
         assert_eq!(
-            decide_transport(&on, true, true, false, true),
+            decide_transport(&on, true, true, false, true, true),
+            Transport::Fallback(FallbackReason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            decide_transport(&on, true, true, true, false, true),
             Transport::Fallback(FallbackReason::LocalMissing)
         );
         assert_eq!(
-            decide_transport(&on, true, true, true, false),
+            decide_transport(&on, true, true, true, true, false),
             Transport::Fallback(FallbackReason::RemoteMissing)
         );
     }
 
     #[test]
-    fn build_argv_upload_and_download_escape_remote_paths_and_options() {
+    fn parse_version_and_choose_args_mode() {
+        let gnu_new = "rsync  version 3.2.7  protocol version 31\nCopyright ...";
+        let gnu_old = "rsync  version 3.2.3  protocol version 31\n";
+        let openrsync = "openrsync: protocol version 29\nrsync version 2.6.9 compatible\n";
+        assert_eq!(parse_rsync_version(gnu_new), Some((3, 2, 7)));
+        assert_eq!(parse_rsync_version(gnu_old), Some((3, 2, 3)));
+        assert_eq!(parse_rsync_version(openrsync), Some((2, 6, 9)));
+        assert_eq!(parse_rsync_version("nonsense"), None);
+
+        assert_eq!(
+            choose_args_mode(Some((3, 2, 7)), Some((3, 2, 3))),
+            RemoteArgsMode::ProtectArgs
+        );
+        assert_eq!(
+            choose_args_mode(Some((2, 6, 9)), Some((3, 2, 7))),
+            RemoteArgsMode::OldArgs {
+                pass_old_args_flag: false
+            }
+        );
+        assert_eq!(
+            choose_args_mode(Some((3, 2, 7)), Some((2, 6, 9))),
+            RemoteArgsMode::OldArgs {
+                pass_old_args_flag: true
+            }
+        );
+    }
+
+    #[test]
+    fn build_argv_protect_args_and_old_args_modes() {
         let cfg = RsyncConfig {
             enabled: true,
             compress: true,
@@ -440,19 +740,22 @@ mod tests {
             respect_gitignore: true,
             exclude: vec!["node_modules".into(), ".git".into()],
         };
-        let up = build_argv(
+        // ProtectArgs: -s, unquoted remote path, glob characters allowed
+        let up_s = build_argv(
             Direction::Upload,
             &target(),
             &[PathBuf::from("/local/a b.txt")],
             Path::new("/srv/it's dir"),
             &cfg,
+            RemoteArgsMode::ProtectArgs,
         )
         .unwrap();
-        let strs: Vec<String> = up
+        let strs: Vec<String> = up_s
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(strs[0], "-avz");
+        assert_eq!(strs[0], "-rlptvz");
+        assert!(strs.contains(&"-s".to_string()));
         assert!(strs.contains(&"--partial".to_string()));
         assert!(strs.contains(&"--progress".to_string()));
         assert!(strs.contains(&"--filter=:- .gitignore".to_string()));
@@ -460,43 +763,77 @@ mod tests {
         assert!(strs.contains(&"--exclude=.git".to_string()));
         let e_idx = strs.iter().position(|s| s == "-e").unwrap();
         assert!(strs[e_idx + 1].contains("-p 2222"));
-        assert!(strs[e_idx + 1].contains("ControlPath='/tmp/hdir cm/sock'"));
-        assert_eq!(strs.last().unwrap(), "web:'/srv/it'\\''s dir/'");
+        assert!(strs[e_idx + 1].contains("'ControlPath=/tmp/hdir cm/sock'"));
+        assert_eq!(strs.last().unwrap(), "web:/srv/it's dir/");
 
-        let down = build_argv(
+        let down_s = build_argv(
             Direction::Download,
             &target(),
-            &[PathBuf::from("/srv/한 글/a'b.log")],
+            &[PathBuf::from("/srv/한 글/report[1].txt")],
             Path::new("/tmp/dst"),
             &cfg,
+            RemoteArgsMode::ProtectArgs,
         )
         .unwrap();
-        let dstrs: Vec<String> = down
+        let dstrs: Vec<String> = down_s
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(dstrs.contains(&"web:'/srv/한 글/a'\\''b.log'".to_string()));
+        assert!(dstrs.contains(&"web:/srv/한 글/report[1].txt".to_string()));
 
-        // Bad exclude pattern with newline is rejected
+        // OldArgs: POSIX sh_quote, --old-args when requested, glob chars fall back
+        let up_old = build_argv(
+            Direction::Upload,
+            &target(),
+            &[PathBuf::from("/local/a b.txt")],
+            Path::new("/srv/it's dir"),
+            &cfg,
+            RemoteArgsMode::OldArgs {
+                pass_old_args_flag: true,
+            },
+        )
+        .unwrap();
+        let ostrs: Vec<String> = up_old
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(ostrs.contains(&"--old-args".to_string()));
+        assert_eq!(ostrs.last().unwrap(), "web:'/srv/it'\\''s dir/'");
+
+        let glob_err = build_argv(
+            Direction::Download,
+            &target(),
+            &[PathBuf::from("/srv/report[1].txt")],
+            Path::new("/tmp/dst"),
+            &cfg,
+            RemoteArgsMode::OldArgs {
+                pass_old_args_flag: false,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(glob_err, BuildError::Fallback(_)));
+
+        // Bad exclude pattern with newline is rejected as Invalid
         let bad = RsyncConfig {
             enabled: true,
             exclude: vec!["foo\nbar".into()],
             ..RsyncConfig::default()
         };
-        assert!(
+        assert!(matches!(
             build_argv(
                 Direction::Upload,
                 &target(),
                 &[PathBuf::from("/a")],
                 Path::new("/b"),
-                &bad
-            )
-            .is_err()
-        );
+                &bad,
+                RemoteArgsMode::ProtectArgs,
+            ),
+            Err(BuildError::Invalid(_))
+        ));
     }
 
     #[test]
-    fn parse_progress_line_handles_commas_and_trailing_xfr() {
+    fn parse_progress_and_item_lines() {
         let p = parse_progress_line("  1,234,567  45%   12.34MB/s    0:00:05").unwrap();
         assert_eq!(p.bytes, 1_234_567);
         assert_eq!(p.percent, 45);
@@ -512,17 +849,29 @@ mod tests {
         assert!(parse_progress_line("sending incremental file list").is_none());
         assert!(parse_progress_line("foo.txt").is_none());
         assert!(parse_progress_line("100 105% 1MB/s 0:00:00").is_none());
+
+        assert_eq!(parse_item_line("foo.txt"), Some("foo.txt"));
+        assert_eq!(parse_item_line("dir/sub.txt"), Some("dir/sub.txt"));
+        assert_eq!(parse_item_line("sending incremental file list"), None);
+        assert_eq!(
+            parse_item_line("sent 100 bytes  received 20 bytes  240.00 bytes/sec"),
+            None
+        );
+        assert_eq!(
+            parse_item_line("  1,234,567  45%   12.34MB/s    0:00:05"),
+            None
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn run_program_streams_progress_and_cancels_cleanly() {
+    fn run_program_streams_progress_exit_codes_and_cancels_cleanly() {
         let cancel = AtomicBool::new(false);
         let mut seen = Vec::new();
         let args = vec![
             OsString::from("-c"),
             OsString::from(
-                "printf '  512  50%%  1.00MB/s  0:00:01\\r  1024 100%%  2.00MB/s  0:00:00\\n'",
+                "printf 'a.txt\\n  512  50%%  1.00MB/s  0:00:01\\r  1024 100%%  2.00MB/s  0:00:00\\n'",
             ),
         ];
         let out = run_program("/bin/sh", &args, &cancel, |p| seen.push(p));
@@ -531,18 +880,40 @@ mod tests {
         assert_eq!(seen[0].percent, 50);
         assert_eq!(seen[1].percent, 100);
 
-        // Cancel stops a long-running child promptly
-        let cancel2 = AtomicBool::new(false);
+        // Exit code 24 -> Vanished (warning)
+        let out24 = run_program(
+            "/bin/sh",
+            &[
+                OsString::from("-c"),
+                OsString::from("echo 'file has vanished' >&2; exit 24"),
+            ],
+            &cancel,
+            |_| {},
+        );
+        assert!(matches!(out24, RunOutcome::Vanished { .. }));
+
+        // Exit code 23 -> Partial
+        let out23 = run_program(
+            "/bin/sh",
+            &[
+                OsString::from("-c"),
+                OsString::from("echo 'some files failed' >&2; exit 23"),
+            ],
+            &cancel,
+            |_| {},
+        );
+        assert!(matches!(out23, RunOutcome::Partial { .. }));
+
+        // Cancel stops a long-running child promptly without hanging on stderr
         let c_bg = std::sync::Arc::new(AtomicBool::new(false));
         let c_trigger = std::sync::Arc::clone(&c_bg);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
             c_trigger.store(true, Ordering::Relaxed);
         });
-        let slow = vec![OsString::from("-c"), OsString::from("sleep 10")];
+        let slow = vec![OsString::from("-c"), OsString::from("exec sleep 10")];
         let start = std::time::Instant::now();
         let out2 = run_program("/bin/sh", &slow, &c_bg, |_| {});
-        let _ = cancel2;
         assert_eq!(out2, RunOutcome::Cancelled);
         assert!(start.elapsed() < Duration::from_secs(3));
     }

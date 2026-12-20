@@ -950,3 +950,179 @@ fn follows_a_remote_file_and_leaves_no_tail_behind() {
     let (_cleanup, cmd, est) = connect(host);
     follow_a_file(cmd, Arc::clone(&est.session));
 }
+
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn rsync_transfers_special_names_and_conflicts() {
+    use hdir::fs_ops::{ConflictAction, OpControl, OpOutcome, Totals};
+    use hdir::job::JobKind;
+    use hdir::rsync::RsyncConfig;
+    use hdir::transfer::{Side, TransferCtl, TransferSpec, run};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    struct SkipCtl {
+        cancel: AtomicBool,
+        conflicts: usize,
+    }
+    impl OpControl for SkipCtl {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn on_item_done(&mut self, _: &Path) {}
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            self.conflicts += 1;
+            ConflictAction::Skip
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+    impl TransferCtl for SkipCtl {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.cancel
+        }
+    }
+
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    // Use a ControlPath containing a space to verify rsync `-e` quoting.
+    let cm_dir = PathBuf::from(format!("/tmp/hdir rsync {}", std::process::id()));
+    let target = SshTarget {
+        host,
+        port: None,
+        control_path: cm_dir.join("cm-%C"),
+    };
+    session::ensure_control_dir(&target.control_path).unwrap();
+    let _cleanup = Cleanup {
+        target: target.clone(),
+        dir: cm_dir,
+        owned_dir: true,
+        _tmp: None,
+    };
+    let cmd: Arc<dyn Cmd> = Arc::new(SystemCmd);
+    session::start_master(&*cmd, &target).expect("ssh -fN");
+    let est = session::establish(&cmd, "rsync-it", target.clone(), Some("/tmp")).expect("est");
+    let s = Arc::clone(&est.session);
+
+    let made = remote(&cmd, &target, b"mktemp -d");
+    assert_eq!(made.code, Some(0));
+    let dir = String::from_utf8(made.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string();
+    assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
+    let _x = XferTmp {
+        cmd: Arc::clone(&cmd),
+        target: target.clone(),
+        dir: dir.clone(),
+    };
+    let q = |p: &str| String::from_utf8(sh_quote(p.as_bytes())).unwrap();
+    assert_eq!(
+        remote(
+            &cmd,
+            &target,
+            format!("cd -- {} && mkdir up", q(&dir)).as_bytes()
+        )
+        .code,
+        Some(0)
+    );
+
+    let local_src = tempfile::tempdir().unwrap();
+    let local_dst = tempfile::tempdir().unwrap();
+    let names = [
+        "space name.txt",
+        "it's quote.txt",
+        "report[1].txt",
+        "star*name.txt",
+        "-leading-dash.txt",
+        "한글 파일.txt",
+    ];
+    for (i, n) in names.iter().enumerate() {
+        std::fs::write(local_src.path().join(n), format!("body-{i}")).unwrap();
+    }
+    let rsync_cfg = RsyncConfig {
+        enabled: true,
+        compress: true,
+        partial: true,
+        respect_gitignore: false,
+        exclude: Vec::new(),
+    };
+
+    // Upload all special names
+    let up_spec = TransferSpec {
+        kind: JobKind::Copy,
+        src: Side::Local,
+        src_dir: local_src.path().to_path_buf(),
+        names: names.iter().map(OsString::from).collect(),
+        dst: Side::Remote(Arc::clone(&s)),
+        dest_dir: PathBuf::from(&dir).join("up"),
+        trash: hdir::trash::system_store(),
+        rsync: rsync_cfg.clone(),
+    };
+    let mut c_up = SkipCtl {
+        cancel: AtomicBool::new(false),
+        conflicts: 0,
+    };
+    let r_up = run(&up_spec, &mut c_up);
+    assert_eq!(r_up.outcome, OpOutcome::Done, "{:?}", r_up.warnings);
+    assert_eq!(r_up.copied, names.len(), "{r_up:?}");
+    for (i, n) in names.iter().enumerate() {
+        let got = remote(
+            &cmd,
+            &target,
+            format!("cat -- {}", q(&format!("{dir}/up/{n}"))).as_bytes(),
+        );
+        assert_eq!(got.stdout, format!("body-{i}").as_bytes(), "remote {n}");
+    }
+
+    // Download all special names into fresh local dir
+    let down_spec = TransferSpec {
+        kind: JobKind::Copy,
+        src: Side::Remote(Arc::clone(&s)),
+        src_dir: PathBuf::from(&dir).join("up"),
+        names: names.iter().map(OsString::from).collect(),
+        dst: Side::Local,
+        dest_dir: local_dst.path().to_path_buf(),
+        trash: hdir::trash::system_store(),
+        rsync: rsync_cfg.clone(),
+    };
+    let mut c_down = SkipCtl {
+        cancel: AtomicBool::new(false),
+        conflicts: 0,
+    };
+    let r_down = run(&down_spec, &mut c_down);
+    assert_eq!(r_down.outcome, OpOutcome::Done, "{:?}", r_down.warnings);
+    assert_eq!(r_down.copied, names.len(), "{r_down:?}");
+    for (i, n) in names.iter().enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(local_dst.path().join(n)).unwrap(),
+            format!("body-{i}"),
+            "local {n}"
+        );
+    }
+
+    // Existing-destination conflict: must NOT silently overwrite; falls back to
+    // built-in conflict flow and respects Skip.
+    std::fs::write(local_dst.path().join("space name.txt"), "local-newer").unwrap();
+    let mut c_conflict = SkipCtl {
+        cancel: AtomicBool::new(false),
+        conflicts: 0,
+    };
+    let conflict_spec = TransferSpec {
+        kind: JobKind::Copy,
+        src: Side::Remote(Arc::clone(&s)),
+        src_dir: PathBuf::from(&dir).join("up"),
+        names: vec![OsString::from("space name.txt")],
+        dst: Side::Local,
+        dest_dir: local_dst.path().to_path_buf(),
+        trash: hdir::trash::system_store(),
+        rsync: rsync_cfg,
+    };
+    let r_conflict = run(&conflict_spec, &mut c_conflict);
+    assert_eq!(r_conflict.outcome, OpOutcome::Done);
+    assert_eq!(c_conflict.conflicts, 1, "must prompt on existing dest");
+    assert_eq!(r_conflict.skipped, 1);
+    assert_eq!(
+        std::fs::read_to_string(local_dst.path().join("space name.txt")).unwrap(),
+        "local-newer"
+    );
+}

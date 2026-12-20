@@ -419,7 +419,12 @@ pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec
                     let mut list = Vec::with_capacity(arr.len());
                     for item in arr {
                         match item.as_str() {
-                            Some(s) if !s.is_empty() && !s.contains('\0') && !s.contains('\n') => {
+                            Some(s)
+                                if !s.is_empty()
+                                    && !s.contains('\0')
+                                    && !s.contains('\n')
+                                    && !s.contains('\r') =>
+                            {
                                 list.push(s.to_string());
                             }
                             _ => warnings.push(crate::tr!(
@@ -1004,10 +1009,14 @@ cmd = "x {}"
         );
         assert_eq!(s.rsync.exclude, vec!["node_modules", ".git"]);
 
-        write_cfg(tmp.path(), "[rsync]\nenabled = \"yes\"\nunknown = 1\n");
+        write_cfg(
+            tmp.path(),
+            "[rsync]\nenabled = \"yes\"\nunknown = 1\nexclude = [\"ok\", \"bad\\rpat\"]\n",
+        );
         let s = load_settings(Some(tmp.path()));
         assert!(!s.rsync.enabled);
-        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
+        assert_eq!(s.rsync.exclude, vec!["ok"]);
+        assert_eq!(s.warnings.len(), 3, "{:?}", s.warnings);
     }
 
     #[test]
