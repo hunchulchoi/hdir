@@ -1,42 +1,43 @@
-//! The listening ports pane (Alt+M) in the app: opening it, the keys it
+//! The system monitor pane (Alt+M) in the app: opening it, the keys it
 //! takes, the question before a process is ended and what the workers
-//! answer. The pane itself is `ports_view`; the commands are `ports`.
+//! answer. The pane is `monitor_view` (its ports tab is `ports_view`); the
+//! samples are `monitor`, the commands `ports`.
 
 use super::*;
-use crate::ports_view::{Outcome, Reply};
+use crate::ports_view::{self, Outcome, Reply};
 
 impl App {
     /// Full screen: asked for, or the window is too narrow for two halves.
-    pub(super) fn ports_full(&self) -> bool {
-        self.ports.as_ref().is_some_and(|p| {
+    pub(super) fn monitor_full(&self) -> bool {
+        self.monitor.as_ref().is_some_and(|p| {
             p.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
         })
     }
 
     /// The pane has the keys: full screen, or the focus is on it.
-    pub(super) fn ports_takes_keys(&self) -> bool {
-        self.ports.is_some()
-            && (self.ports_full() || self.ports.as_ref().is_some_and(|p| p.focused))
+    pub(super) fn monitor_takes_keys(&self) -> bool {
+        self.monitor.is_some()
+            && (self.monitor_full() || self.monitor.as_ref().is_some_and(|p| p.focused))
     }
 
-    /// Alt+M: list the listening ports in the other panel's place, or close
-    /// the pane.
-    pub(super) fn toggle_ports(&mut self) {
-        if self.ports.take().is_some() {
+    /// Alt+M: the monitor in the other panel's place (on the tab it had
+    /// last), or close it.
+    pub(super) fn toggle_monitor(&mut self) {
+        if self.monitor.take().is_some() {
             return;
         }
         self.status = None;
         self.follow = None;
         self.du = None;
-        let mut pane = PortsPane::open();
+        let mut pane = MonitorPane::open(self.monitor_tab);
         pane.focused = true;
-        self.ports = Some(pane);
+        self.monitor = Some(pane);
     }
 
     /// While the focus is on the file panel and the pane is beside it: Tab,
     /// and the arrow towards the pane, move the focus to the pane.
-    pub(super) fn ports_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if self.ports.as_ref().is_none_or(|p| p.focused) {
+    pub(super) fn monitor_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if self.monitor.as_ref().is_none_or(|p| p.focused) {
             return false;
         }
         let ctx = if self.trash_views[self.active].is_some() {
@@ -50,18 +51,20 @@ impl App {
             Some(Action::FocusLeft) => self.active == 1,
             _ => false,
         };
-        if towards && let Some(p) = self.ports.as_mut() {
+        if towards && let Some(p) = self.monitor.as_mut() {
             p.focused = true;
         }
         towards
     }
 
-    pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
-        let Some(pane) = self.ports.as_mut() else {
+    pub(super) fn handle_monitor_key(&mut self, key: KeyEvent) {
+        let Some(pane) = self.monitor.as_mut() else {
             return;
         };
-        match pane.key(key, &self.settings.keymap) {
-            Outcome::Close => self.ports = None,
+        let out = pane.key(key, &self.settings.keymap);
+        self.monitor_tab = pane.tab();
+        match out {
+            Outcome::Close => self.monitor = None,
             Outcome::Unfocus => {
                 pane.focused = false;
                 pane.full = false;
@@ -70,7 +73,7 @@ impl App {
             Outcome::Kill { pid, name, port } => self.ask_kill(pid, &name, port),
             Outcome::Cwd(pid) => {
                 let panel = self.active;
-                if let Some(p) = self.ports.as_mut()
+                if let Some(p) = self.monitor.as_mut()
                     && !p.start_cwd(pid, panel)
                 {
                     self.status = Some(ports_view::busy().into());
@@ -82,8 +85,7 @@ impl App {
 
     /// The two-button question before a process is asked to end: a bare
     /// Enter cancels.
-    pub(super) fn ask_kill(&mut self, pid: u32, name: &str, port: u16) {
-        let name = if name.is_empty() { "-" } else { name };
+    pub(super) fn ask_kill(&mut self, pid: u32, name: &str, port: Option<u16>) {
         let signal = if cfg!(windows) {
             crate::i18n::t(
                 "taskkill로 종료를 요청합니다",
@@ -94,7 +96,10 @@ impl App {
         };
         let msg = vec![
             crate::compare_view::sanitize(name),
-            crate::tr!("PID {pid} · 포트 {port}", "PID {pid} · port {port}"),
+            match port {
+                Some(port) => crate::tr!("PID {pid} · 포트 {port}", "PID {pid} · port {port}"),
+                None => format!("PID {pid}"),
+            },
             signal.to_string(),
         ];
         self.status = None;
@@ -115,7 +120,7 @@ impl App {
 
     /// The question was answered "End": a worker runs the command.
     pub(super) fn run_kill(&mut self, pid: u32, name: &str) {
-        if let Some(pane) = self.ports.as_mut()
+        if let Some(pane) = self.monitor.as_mut()
             && !pane.start_kill(pid, name)
         {
             self.status = Some(ports_view::busy().into());
@@ -123,8 +128,8 @@ impl App {
     }
 
     /// Take what the pane's workers sent; true when something changed.
-    pub(super) fn tick_ports(&mut self) -> bool {
-        let Some(pane) = self.ports.as_mut() else {
+    pub(super) fn tick_monitor(&mut self) -> bool {
+        let Some(pane) = self.monitor.as_mut() else {
             return false;
         };
         let mut changed = pane.tick();
@@ -136,7 +141,7 @@ impl App {
                     panel,
                     result: Ok(dir),
                 } => {
-                    if let Some(p) = self.ports.as_mut() {
+                    if let Some(p) = self.monitor.as_mut() {
                         p.focused = false;
                         p.full = false;
                     }
@@ -152,7 +157,7 @@ impl App {
                         Ok(()) => crate::tr!("PID {pid}에 종료를 요청함", "Asked PID {pid} to end"),
                         Err(why) => crate::compare_view::sanitize(&why),
                     });
-                    if let Some(p) = self.ports.as_mut() {
+                    if let Some(p) = self.monitor.as_mut() {
                         p.refresh();
                     }
                 }

@@ -801,7 +801,8 @@ pub fn parse_current_name(platform: Platform, out: &str) -> Option<String> {
 }
 
 /// Whether `current` (a command, maybe with its path) is the process the
-/// row named. The tools cut long names, so a long row name may be a prefix.
+/// row named. The tools cut long names, so either side may be the other's
+/// prefix when it has at least 15 characters.
 /// A row with no name cannot be compared.
 pub fn same_process_name(row: &str, current: &str) -> bool {
     if row.is_empty() {
@@ -815,7 +816,17 @@ pub fn same_process_name(row: &str, current: &str) -> bool {
             .to_lowercase()
     };
     let (r, c) = (base(row), base(current));
-    r == c || (r.chars().count() >= 15 && c.starts_with(&r))
+    if r == c {
+        return true;
+    }
+    // either side may be the cut one: the sampler knows the full name, `ps`
+    // and `lsof` cut it (15 or 16 characters)
+    let (short, long) = if r.chars().count() <= c.chars().count() {
+        (&r, &c)
+    } else {
+        (&c, &r)
+    };
+    short.chars().count() >= 15 && long.starts_with(short.as_str())
 }
 
 /// A note for the user the listing cannot be complete for: macOS `lsof`
@@ -1295,6 +1306,30 @@ Active Connections
         assert!(!same_process_name("sshd", "bash"));
         // nothing to compare with: the pid is checked to exist only
         assert!(same_process_name("", "bash"));
+    }
+
+    #[test]
+    fn a_cut_name_matches_its_full_one_from_either_side_when_it_is_long_enough() {
+        let full = "Google Chrome Helper (Renderer)";
+        let cut15 = &full[..15];
+        let cut16 = &full[..16];
+        // the row has the full name, ps cut it (Linux comm 15, macOS 16)
+        assert!(same_process_name(full, cut15));
+        assert!(same_process_name(full, cut16));
+        assert!(same_process_name(full, &format!("/Applications/{cut16}")));
+        // the row was cut, ps has the full one
+        assert!(same_process_name(cut15, full));
+        assert!(same_process_name(cut16, &format!("/Applications/{full}")));
+        // case does not matter either way
+        assert!(same_process_name(&full.to_uppercase(), cut15));
+        // 14 characters is too short to be a cut: an exact match is needed
+        let cut14 = &full[..14];
+        assert!(!same_process_name(full, cut14));
+        assert!(!same_process_name(cut14, full));
+        assert!(!same_process_name("node", "nodemon"));
+        assert!(!same_process_name("nodemon", "node"));
+        // a different long name is not a match
+        assert!(!same_process_name(full, "Google Chrome Hexper"));
     }
 
     #[test]

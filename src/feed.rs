@@ -248,7 +248,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // a list has no folder whose children could be measured
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's
-        Ports => None,
+        Monitor => None,
         // only the trash view has it
         EmptyTrash => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -284,7 +284,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | FollowLog | DiskUsage | Ports | FollowPause | FollowFilter | FollowFull
+        | FollowLog | DiskUsage | Monitor | FollowPause | FollowFilter | FollowFull
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk

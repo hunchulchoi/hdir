@@ -30,7 +30,7 @@ use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
-use crate::ports_view::{self, PortsPane};
+use crate::monitor_view::{self, MonitorPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
@@ -154,7 +154,7 @@ pub enum PendingAction {
         cwd: PathBuf,
         names: Vec<OsString>,
     },
-    /// End a process listed by the ports pane (a bare Enter cancels).
+    /// End a process listed by the monitor (a bare Enter cancels).
     KillProcess {
         pid: u32,
         name: String,
@@ -1524,8 +1524,10 @@ pub struct App {
     /// The disk usage pane: in the same place as the follow pane, so only
     /// one of the two is open.
     pub du: Option<DuPane>,
-    /// The listening ports pane (Alt+M), in the other panel's place.
-    pub ports: Option<PortsPane>,
+    /// The system monitor pane (Alt+M), in the other panel's place.
+    pub monitor: Option<MonitorPane>,
+    /// The tab it had last (a new pane opens on it).
+    pub monitor_tab: monitor_view::Tab,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -1940,7 +1942,8 @@ impl App {
             viewer_readonly: false,
             follow: None,
             du: None,
-            ports: None,
+            monitor: None,
+            monitor_tab: monitor_view::Tab::default(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -3816,7 +3819,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_takes_keys()
             || self.du_takes_keys()
-            || self.ports_takes_keys()
+            || self.monitor_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5349,7 +5352,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_full()
             || self.du_full()
-            || self.ports_full()
+            || self.monitor_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5465,11 +5468,11 @@ impl App {
         if self.du_focus_key(&key) {
             return;
         }
-        if self.ports_takes_keys() {
-            self.handle_ports_key(key);
+        if self.monitor_takes_keys() {
+            self.handle_monitor_key(key);
             return;
         }
-        if self.ports_focus_key(&key) {
+        if self.monitor_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6156,7 +6159,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_full()
             || self.du_full()
-            || self.ports_full()
+            || self.monitor_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -6965,7 +6968,7 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
-            Action::Ports => self.toggle_ports(),
+            Action::Monitor => self.toggle_monitor(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -7168,7 +7171,7 @@ impl App {
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
             && self.du.is_none()
-            && self.ports.is_none()
+            && self.monitor.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -8659,7 +8662,7 @@ impl App {
                     // the old pane's worker stops as it is dropped
                     _ => {
                         self.du = None;
-                        self.ports = None;
+                        self.monitor = None;
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -8748,7 +8751,7 @@ impl App {
         }
         self.status = None;
         self.follow = None;
-        self.ports = None;
+        self.monitor = None;
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -10602,7 +10605,7 @@ impl App {
                 f.tick() | f.take_session(sessions)
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
-            | self.tick_ports();
+            | self.tick_monitor();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -11394,7 +11397,7 @@ impl App {
             && self.viewer.is_none()
             && !self.follow_full()
             && !self.du_full()
-            && !self.ports_full()
+            && !self.monitor_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
@@ -12908,16 +12911,21 @@ impl App {
             (Some(n), true) => format!("{n} · {du_hint}"),
             _ => du_hint,
         };
-        let ports_full = self.ports_full();
-        let ports_rect = (self.ports.is_some()
-            && !ports_full
+        let monitor_full = self.monitor_full();
+        let monitor_rect = (self.monitor.is_some()
+            && !monitor_full
             && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
         .then(|| ui::follow_area(self.mode, frame.area(), self.active));
-        let ports_width = ports_rect.unwrap_or(frame.area()).width.saturating_sub(3);
-        let ports_hint = ports_view::hint(&self.settings.keymap, ports_width.into());
-        let ports_hint = match (&notice, ports_full) {
-            (Some(n), true) => format!("{n} · {ports_hint}"),
-            _ => ports_hint,
+        let monitor_width = monitor_rect.unwrap_or(frame.area()).width.saturating_sub(3);
+        let monitor_tab = self
+            .monitor
+            .as_ref()
+            .map_or(self.monitor_tab, MonitorPane::tab);
+        let monitor_hint =
+            monitor_view::hint(&self.settings.keymap, monitor_width.into(), monitor_tab);
+        let monitor_hint = match (&notice, monitor_full) {
+            (Some(n), true) => format!("{n} · {monitor_hint}"),
+            _ => monitor_hint,
         };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
@@ -13056,13 +13064,13 @@ impl App {
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
         } else if let (true, Some(pane)) = (du_full, self.du.as_mut()) {
             du_view::render(frame, frame.area(), pane, &self.theme, &du_hint);
-        } else if let (true, Some(pane)) = (ports_full, self.ports.as_mut()) {
-            ports_view::render(frame, frame.area(), pane, &self.theme, &ports_hint);
+        } else if let (true, Some(pane)) = (monitor_full, self.monitor.as_mut()) {
+            monitor_view::render(frame, frame.area(), pane, &self.theme, &monitor_hint);
         } else {
             ui::draw(frame, &view);
-            if let (Some(rect), Some(pane)) = (ports_rect, self.ports.as_mut()) {
-                ports_view::render(frame, rect, pane, &self.theme, &ports_hint);
-                let label = crate::i18n::t("열린 포트", "Listening ports");
+            if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
+                monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
+                let label = crate::i18n::t("시스템 모니터", "System monitor");
                 ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
             }
             if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
@@ -13494,7 +13502,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
-mod ports_glue;
+mod monitor_glue;
 
 #[cfg(test)]
 mod tests {
@@ -41579,8 +41587,8 @@ mod tests {
         }
     }
 
-    #[path = "ports_tests.rs"]
-    mod ports_pane;
+    #[path = "monitor_tests.rs"]
+    mod monitor_pane;
 
     mod disk_usage {
         use super::*;
