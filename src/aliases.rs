@@ -904,15 +904,20 @@ const KEYWORDS: &[&str] = &[
 
 /// Split `t` into the words of its simple commands, refusing every construct
 /// that is not one (see [`check_grammar`]).
-fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
+/// Each command with its words, and whether a `|` feeds it.
+fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String> {
     let ps = q == Quote::PowerShell;
-    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+    let mut parts: Vec<(bool, Vec<String>)> = vec![(false, Vec::new())];
     let mut word = String::new();
     let mut open: Option<char> = None;
     let mut i = 0;
-    let end_word = |parts: &mut Vec<Vec<String>>, word: &mut String| {
+    let end_word = |parts: &mut Vec<(bool, Vec<String>)>, word: &mut String| {
         if !word.is_empty() {
-            parts.last_mut().expect("a part").push(std::mem::take(word));
+            parts
+                .last_mut()
+                .expect("a part")
+                .1
+                .push(std::mem::take(word));
         }
     };
     while i < t.len() {
@@ -982,7 +987,7 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
                     } else if c == '&'
                         && ps
                         && word.is_empty()
-                        && parts.last().is_some_and(Vec::is_empty)
+                        && parts.last().is_some_and(|p| p.1.is_empty())
                     {
                         word.push(c); // the call operator
                     } else if c == '&' && next != Some('&') && !ps && rest[step..].trim().is_empty()
@@ -994,11 +999,12 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
                             "& is only allowed at the very end"
                         ));
                     } else {
-                        if matches!(c, '|' | '&') && next == Some(c) {
+                        let double = matches!(c, '|' | '&') && next == Some(c);
+                        if double {
                             step += 1;
                         }
                         end_word(&mut parts, &mut word);
-                        parts.push(Vec::new());
+                        parts.push((c == '|' && !double, Vec::new()));
                     }
                 }
                 '(' | ')' | '{' | '}' => {
@@ -1008,7 +1014,7 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
                     ));
                 }
                 // a name with a newline (or `#>`) could end the comment
-                '#' if word.is_empty() || word.ends_with(['<', '>', '&']) => {
+                '#' if ps || word.is_empty() || word.ends_with(['<', '>', '&']) => {
                     return Err(crate::tr!(
                         "주석(#)은 쓸 수 없음",
                         "a comment (#) is not allowed"
@@ -1029,7 +1035,7 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
         return Err(crate::tr!("닫히지 않은 따옴표", "an unclosed quote"));
     }
     end_word(&mut parts, &mut word);
-    parts.retain(|p| !p.is_empty());
+    parts.retain(|p| !p.1.is_empty());
     Ok(parts)
 }
 
@@ -1063,9 +1069,9 @@ fn fully_quoted(w: &str) -> bool {
 
 /// One simple command: its command word must be plain text and not one that
 /// runs its arguments as code.
-/// The name of the command (no folder, quotes or `.exe`), when it is allowed.
-/// `first_part`: nothing is piped or run before it.
-fn check_command(part: &[String], q: Quote, first_part: bool) -> Result<String, String> {
+/// The name of the command (no folder or quotes), when it is allowed.
+/// `piped`: it reads what another command prints.
+fn check_command(part: &[String], q: Quote, piped: bool) -> Result<String, String> {
     let ps = q == Quote::PowerShell;
     let mut words: Vec<&str> = Vec::new();
     let mut skip_target = false;
@@ -1125,7 +1131,8 @@ fn check_command(part: &[String], q: Quote, first_part: bool) -> Result<String, 
     };
     if SH_LIKE.contains(&base.as_str()) {
         // `echo rm {file} | sh`: the commands come from the pipe
-        if !first_part && rest.iter().all(|a| a.starts_with('-')) {
+        let stdin = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a.contains('s');
+        if piped && (rest.iter().all(|a| a.starts_with('-')) || rest.iter().any(|a| stdin(&a))) {
             return code("");
         }
         let flag = rest
@@ -1163,7 +1170,9 @@ fn check_command(part: &[String], q: Quote, first_part: bool) -> Result<String, 
             }
         }
     }
-    Ok(base)
+    // with its `.exe`: `cp.exe` is a program, `cp` a cmdlet
+    let name = cw.trim_matches(['\'', '"']);
+    Ok(name.rsplit(['/', '\\']).next().unwrap_or(name).to_string())
 }
 
 /// A template with placeholders must be simple commands joined by `;` `|`
@@ -1174,8 +1183,8 @@ fn check_command(part: &[String], q: Quote, first_part: bool) -> Result<String, 
 fn check_grammar(template: &str, q: Quote) -> Result<Vec<String>, String> {
     let parts = split_commands(template, q).map_err(|why| grammar_error(q, why))?;
     let mut sel_commands = Vec::new();
-    for (n, part) in parts.iter().enumerate() {
-        let name = check_command(part, q, n == 0).map_err(|why| grammar_error(q, why))?;
+    for (piped, part) in &parts {
+        let name = check_command(part, q, *piped).map_err(|why| grammar_error(q, why))?;
         let sels: usize = part.iter().map(|w| w.matches("{sel}").count()).sum();
         sel_commands.extend(std::iter::repeat_n(name, sels));
     }
@@ -2061,7 +2070,6 @@ mod tests {
             "cat x{file}\"",
             "cat ({file})",
             "cat {file}|wc",
-            "cat {file}&",
             "cat >{file}",
         ] {
             for q in shells {
@@ -2368,10 +2376,13 @@ mod tests {
         assert!(expand_template("echo a<# {file} #>", &ps).is_err());
         // a # inside a word or inside quotes is only text
         for q in [Quote::Sh, Quote::PowerShell] {
-            for tpl in ["grep '# x' {file}", "echo a#b {file}"] {
-                assert!(expand_template(tpl, &with_quote(q)).is_ok(), "{q:?} {tpl}");
-            }
+            let tpl = "grep '# x' {file}";
+            assert!(expand_template(tpl, &with_quote(q)).is_ok(), "{q:?} {tpl}");
         }
+        assert!(expand_template("echo a#b {file}", &with_quote(Quote::Sh)).is_ok());
+        // PowerShell also starts a comment right after a string or a comma
+        assert!(expand_template("echo 'x'# {file}", &ps).is_err());
+        assert!(expand_template("echo a,# {file}", &ps).is_err());
     }
 
     #[test]
@@ -2392,6 +2403,10 @@ mod tests {
             let r = expand_template(tpl, &ps);
             assert!(r.is_err(), "{tpl}: {r:?}");
         }
+        assert_eq!(
+            expand_template("cp.exe {sel} x", &ps).unwrap(),
+            "cp.exe 'a b.txt' 'it''s.rs' x"
+        );
         assert_eq!(
             expand_template("Copy-Item x y;tar cf out.tar {sel}", &ps).unwrap(),
             "Copy-Item x y;tar cf out.tar 'a b.txt' 'it''s.rs'"
@@ -2420,13 +2435,23 @@ mod tests {
 
     #[test]
     fn a_shell_that_reads_its_commands_from_a_pipe_is_refused() {
-        for tpl in ["echo rm {file} | sh", "echo rm {file} | bash -s"] {
+        for tpl in [
+            "echo rm {file} | sh",
+            "echo rm {file} | bash -s",
+            "echo rm {file} | bash -s x",
+        ] {
             assert!(
                 expand_template(tpl, &with_quote(Quote::Sh)).is_err(),
                 "{tpl}"
             );
         }
-        assert!(expand_template("bash {file}", &with_quote(Quote::Sh)).is_ok());
+        for tpl in ["bash {file}", "cd {dir} && bash", "cat {file}&"] {
+            assert!(
+                expand_template(tpl, &with_quote(Quote::Sh)).is_ok(),
+                "{tpl}"
+            );
+        }
+        assert!(expand_template("cat {file}&", &with_quote(Quote::PowerShell)).is_err());
         let err = with_lang(Lang::En, || {
             expand_template("eval echo {file}", &with_quote(Quote::Sh)).unwrap_err()
         });
