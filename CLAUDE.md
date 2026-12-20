@@ -65,15 +65,18 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
 - 서버 작업 디렉터리에서는 테스트만 한다. 서버에서 커밋·push 금지, 리포 밖 파일 수정 금지.
 
 ### Windows / PowerShell 테스트
-- Windows 동작(경로·드라이브 문자, 휴지통, 읽기 전용 속성, symlink 권한, PowerShell 셸 통합, Windows Terminal 키 입력)은 Windows 서버에서 검증한다.
-- 서버: `ssh win11.dgst` (기본 셸 PowerShell 7), 경로 `C:\Users\Docker\workspace\project\hdir`.
-- 절차 (명령은 PowerShell 문법으로 전달):
+- **기본 게이트: GitHub Actions** (`.github/workflows/windows.yml`). PR·main push마다 `windows-latest`에서 fmt·clippy(stable)·`test --features gui`가 자동으로 돈다(약 5~6분). PR의 `windows` 체크가 초록이어야 merge.
+  - 결과 확인: `gh pr checks <N>`, 실패 로그 `gh run view <run-id> --log-failed`.
+  - 러너는 Windows Server·관리자·`%TEMP%`가 8.3 짧은 경로(`RUNNER~1`)다. 경로 비교는 `==` 대신 `platform::same_dir`.
+  - 러너에서만 다르게 도는 테스트는 `HDIR_HOSTED_WINDOWS_RUNNER`로 건너뛰고 이슈를 남긴다(예: HDIR-237).
+- **실기기 확인: Windows PC** (ssh). `cfg(windows)`·`cfg(unix)` 분기, 휴지통, symlink 권한, PowerShell 셸 통합, Windows Terminal 키 입력, 설치 스크립트처럼 실제 환경이 필요한 변경은 PR 전에 실기기에서도 돌린다.
+  - 현재: `ssh win11.dgst` (기본 셸 PowerShell 7, 1 vCPU라 느림), 경로 `C:\Users\Docker\workspace\project\hdir`. 새 PC가 들어오면 교체.
+  - 절차 (PowerShell 문법):
   ```sh
   git push
-  ssh win11.dgst 'Set-Location C:\Users\Docker\workspace\project\hdir; git fetch -q origin; git checkout -q <branch>; git reset -q --hard origin/<branch>; cargo fmt --check; if ($LASTEXITCODE -eq 0) { cargo clippy --all-targets -- -D warnings }; if ($LASTEXITCODE -eq 0) { cargo test }'
+  ssh win11.dgst 'Set-Location C:\Users\Docker\workspace\project\hdir; git fetch -q origin; git checkout -q -f --detach origin/<branch>; cargo fmt --check; if ($LASTEXITCODE -eq 0) { cargo clippy --all-targets --features gui -- -D warnings }; if ($LASTEXITCODE -eq 0) { cargo test --features gui }'
   ```
-- 시점: PR 생성 전 필수 (Linux와 함께), `cfg(windows)`·`cfg(unix)` 분기를 바꾼 체크포인트마다.
-- 결과를 PR 본문과 Plane 코멘트에 `[windows]` 태그로 기록. 서버에서 커밋·push 금지.
+- 결과를 PR 본문과 Plane 코멘트에 `[windows]`(CI) / `[windows-pc]`(실기기) 태그로 기록. 실기기에서 커밋·push 금지, 리포 밖 파일 수정 금지.
 - 플랫폼 전용 코드는 `#[cfg(unix)]` / `#[cfg(windows)]`로 분리하고, 공통 로직은 플랫폼 독립 순수 함수로 둔다.
 - **Windows 지원 범위**: 휴지통 보기, PowerShell 셸 통합, 확장자 연결, 드라이브 이동, SSH 원격 패널까지 지원한다(HDIR-66~72 완료). 무리하지 않는다: 지원하지 못하는 기능(서버 간 직접 복사 등)은 안내 메시지로 막고 README에 적는다. 남은 이슈는 Plane M10 Backlog.
 
