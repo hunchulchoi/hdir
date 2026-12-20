@@ -717,6 +717,19 @@ pub fn follow_area(mode: Mode, area: Rect, active: usize) -> Rect {
 /// Classic: the path row of the half the follow pane covers names the
 /// followed file, as Quick View's does. Dev has no such row.
 pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &str, theme: &Theme) {
+    let label = crate::i18n::t("로그 따라가기", "Log follow");
+    draw_side_path(frame, mode, active, label, title, theme);
+}
+
+/// [`draw_follow_path`] for any pane in that place: `label: title`.
+pub fn draw_side_path(
+    frame: &mut Frame,
+    mode: Mode,
+    active: usize,
+    label: &str,
+    title: &str,
+    theme: &Theme,
+) {
     if mode != Mode::Classic {
         return;
     }
@@ -725,7 +738,6 @@ pub fn draw_follow_path(frame: &mut Frame, mode: Mode, active: usize, title: &st
     if r.width == 0 || r.height == 0 {
         return;
     }
-    let label = crate::i18n::t("로그 따라가기", "Log follow");
     let room = (r.width as usize).saturating_sub(2);
     let text = if title.is_empty() {
         label.to_string()

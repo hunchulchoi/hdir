@@ -107,6 +107,9 @@ pub enum Action {
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
     FollowLog,
+    /// Show what takes the disk space (ncdu style) in the other panel's
+    /// place: open or close (Alt+B).
+    DiskUsage,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).
@@ -461,6 +464,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::CompareDirs, &["Ctrl+Y", "Alt+Y"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::FollowLog, &["Shift+F3", "Alt+V"]),
+    (A::DiskUsage, &["Alt+B"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     (A::Pack, &["Alt+F5"]),
@@ -2504,6 +2508,29 @@ mod follow_keys_tests {
             assert_eq!(others, 0);
             assert_eq!(km.keys_for(Context::Panel, Action::FollowLog).len(), 2);
         }
+        let (_, warns) = build(&KeysConfig::default());
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn the_disk_usage_key_is_in_every_preset_and_takes_no_other_actions_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('b'), ALT),
+                Some(Action::DiskUsage),
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::DiskUsage).len(), 1);
+            let others = km
+                .describe(Context::Panel)
+                .into_iter()
+                .filter(|(keys, a)| *a != Action::DiskUsage && keys.contains("Alt+B"))
+                .count();
+            assert_eq!(others, 0, "{name}");
+        }
+        assert_eq!(Action::from_name("disk_usage"), Some(Action::DiskUsage));
+        assert_eq!(Action::DiskUsage.name(), "disk_usage");
         let (_, warns) = build(&KeysConfig::default());
         assert!(warns.is_empty(), "{warns:?}");
     }
