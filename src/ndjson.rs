@@ -114,9 +114,13 @@ pub fn is_jsonl_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson"))
 }
 
-/// Fast check: does `line` look like a JSON object after leading whitespace?
+/// Fast check: does `line` look like a JSON object after optional UTF-8 BOM and whitespace?
+fn strip_bom_and_ws(line: &str) -> &str {
+    line.strip_prefix('\u{FEFF}').unwrap_or(line).trim()
+}
+
 fn starts_like_object(line: &str) -> bool {
-    line.len() <= MAX_JSON_LINE_BYTES && line.trim_start().starts_with('{')
+    line.len() <= MAX_JSON_LINE_BYTES && strip_bom_and_ws(line).starts_with('{')
 }
 
 /// Detect NDJSON content from a sample of lines (up to 20 non-empty lines).
@@ -146,17 +150,21 @@ const TS_KEYS: &[&str] = &["timestamp", "ts", "time", "@timestamp", "datetime", 
 const LEVEL_KEYS: &[&str] = &["level", "lvl", "severity", "loglevel"];
 const MSG_KEYS: &[&str] = &["msg", "message", "event", "error", "err", "log"];
 
+fn parse_level_str(s: &str) -> Option<Level> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "trace" | "trc" => Some(Level::Trace),
+        "debug" | "dbg" => Some(Level::Debug),
+        "info" | "inf" | "information" => Some(Level::Info),
+        "warn" | "wrn" | "warning" => Some(Level::Warn),
+        "error" | "err" => Some(Level::Error),
+        "fatal" | "ftl" | "crit" | "critical" | "panic" => Some(Level::Fatal),
+        _ => None,
+    }
+}
+
 fn parse_level_value(v: &Value) -> Option<Level> {
     match v {
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "trace" | "trc" => Some(Level::Trace),
-            "debug" | "dbg" => Some(Level::Debug),
-            "info" | "inf" | "information" => Some(Level::Info),
-            "warn" | "wrn" | "warning" => Some(Level::Warn),
-            "error" | "err" => Some(Level::Error),
-            "fatal" | "ftl" | "crit" | "critical" | "panic" => Some(Level::Fatal),
-            _ => None,
-        },
+        Value::String(s) => parse_level_str(s),
         Value::Number(n) => match n.as_u64()? {
             0..=15 => Some(Level::Trace),
             16..=25 => Some(Level::Debug),
@@ -185,7 +193,7 @@ pub fn parse_line(raw: &str) -> Option<JsonLine> {
     if !starts_like_object(raw) {
         return None;
     }
-    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let value: Value = serde_json::from_str(strip_bom_and_ws(raw)).ok()?;
     let obj = value.as_object()?;
 
     let mut ts_key: Option<&str> = None;
@@ -342,30 +350,39 @@ pub struct FieldFilter {
 
 fn split_filter_tokens(expr: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut in_tok = false;
-    for c in expr.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                in_tok = true;
-            }
-            None if c.is_ascii_whitespace() => {
-                if in_tok {
-                    out.push(std::mem::take(&mut cur));
-                    in_tok = false;
+    let chars: Vec<char> = expr.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        while i < n && chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut cur = String::new();
+        while i < n && !chars[i].is_ascii_whitespace() {
+            let c = chars[i];
+            // A quote opens a quoted span only at token start or right after `=` / `~`
+            // (so apostrophes inside words like `don't` stay literal).
+            let can_open_quote = (c == '"' || c == '\'')
+                && (cur.is_empty() || cur.ends_with('=') || cur.ends_with('~'));
+            if can_open_quote {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == c) {
+                    for &ch in &chars[i + 1..i + 1 + rel_end] {
+                        cur.push(ch);
+                    }
+                    i += rel_end + 2;
+                    continue;
                 }
-            }
-            None => {
+                // Unmatched quote: keep literal
                 cur.push(c);
-                in_tok = true;
+                i += 1;
+            } else {
+                cur.push(c);
+                i += 1;
             }
         }
-    }
-    if in_tok {
         out.push(cur);
     }
     out
@@ -474,11 +491,13 @@ fn lookup<'a>(val: &'a Value, path: &[String]) -> Option<&'a Value> {
 }
 
 fn value_eq(actual: &Value, want: &str, is_level: bool) -> bool {
-    if is_level
-        && let Some(lvl) = parse_level_value(actual)
-        && lvl.canonical().eq_ignore_ascii_case(want)
-    {
-        return true;
+    if is_level && let Some(lvl) = parse_level_value(actual) {
+        if let Some(want_lvl) = parse_level_str(want) {
+            return lvl == want_lvl;
+        }
+        if lvl.canonical().eq_ignore_ascii_case(want) {
+            return true;
+        }
     }
     match actual {
         Value::String(s) => s.eq_ignore_ascii_case(want),
@@ -518,7 +537,7 @@ impl FieldFilter {
         if !starts_like_object(raw) {
             return false;
         }
-        serde_json::from_str::<Value>(raw.trim())
+        serde_json::from_str::<Value>(strip_bom_and_ws(raw))
             .ok()
             .is_some_and(|v| self.matches_value(&v))
     }
@@ -599,6 +618,31 @@ mod tests {
         // Ordinary regexes return None so Follow keeps regex mode
         assert!(parse_filter("ERR|WARN").is_none());
         assert!(parse_filter("timeout").is_none());
+
+        // Level aliases normalize on both record and filter sides
+        let warn_line = r#"{"level":"warn","msg":"careful"}"#;
+        let err_line = r#"{"level":"error","msg":"don't panic"}"#;
+        assert!(
+            parse_filter("level=warning")
+                .unwrap()
+                .matches_line(warn_line)
+        );
+        assert!(parse_filter("level=err").unwrap().matches_line(err_line));
+
+        // Apostrophe inside an unquoted value does not swallow the next token
+        let apostrophe = parse_filter("msg~don't level=error").unwrap();
+        assert_eq!(apostrophe.clauses.len(), 2);
+        assert!(apostrophe.matches_line(err_line));
+        assert!(!apostrophe.matches_line(warn_line));
+
+        // Quoted value with spaces works after `=` or `~`
+        let quoted = parse_filter(r#"msg="don't panic" level=err"#).unwrap();
+        assert!(quoted.matches_line(err_line));
+
+        // UTF-8 BOM before `{` is still parsed
+        let bom_line = format!("\u{FEFF}{err_line}");
+        assert!(parse_line(&bom_line).is_some());
+        assert!(quoted.matches_line(&bom_line));
     }
 
     #[test]

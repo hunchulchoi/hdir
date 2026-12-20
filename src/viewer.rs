@@ -179,8 +179,12 @@ impl NdjsonView {
             _ => None,
         };
         for raw in raw_lines {
+            // Parse at most once per line (used for both field filter and rendering).
+            let parsed_json = ndjson::parse_line(raw);
             let keep = if let Some(ff) = &parsed_filter {
-                ff.matches_line(raw)
+                parsed_json
+                    .as_ref()
+                    .is_some_and(|j| ff.matches_value(&j.value))
             } else if let Some(sub) = &substr_filter {
                 raw.to_lowercase().contains(sub)
             } else {
@@ -191,7 +195,7 @@ impl NdjsonView {
             }
             match self.mode {
                 RenderMode::Summary => {
-                    if let Some(j) = ndjson::parse_line(raw) {
+                    if let Some(j) = parsed_json {
                         self.plain.push(ndjson::summary_plain(&j));
                         self.rows.push(JsonRow::Summary(j));
                     } else {
@@ -200,7 +204,7 @@ impl NdjsonView {
                     }
                 }
                 RenderMode::Pretty => {
-                    if let Some(j) = ndjson::parse_line(raw) {
+                    if let Some(j) = parsed_json {
                         for pl in ndjson::format_pretty(&j) {
                             self.plain.push(pl.clone());
                             self.rows.push(JsonRow::Plain(pl));
@@ -501,7 +505,7 @@ impl Viewer {
                     .unwrap_or_default();
                 self.input = Some(cur);
             }
-            Action::ToggleJson => {
+            Action::ToggleJson if self.md.is_none() => {
                 if let Some(nj) = self.ndjson.as_mut() {
                     nj.mode = nj.mode.next();
                     self.rebuild_ndjson();
@@ -598,6 +602,7 @@ impl Viewer {
         if let Some(nj) = &self.ndjson {
             s.push_str(&format!(" · [{}]", nj.mode.badge()));
             if let Some(f) = &nj.filter {
+                let f = crate::compare_view::sanitize(f);
                 s.push_str(&crate::tr!(" · 필터: {f}", " · filter: {f}"));
             }
         }
@@ -902,10 +907,13 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         }
         lines.truncate(h - 1);
         let footer = match (&v.input, &v.notice) {
-            (Some(q), _) => match v.input_kind {
-                ViewerInputKind::Search => format!(" /{q}_"),
-                ViewerInputKind::Filter => crate::tr!(" 필터: {q}_", " Filter: {q}_"),
-            },
+            (Some(q), _) => {
+                let q = crate::compare_view::sanitize(q);
+                match v.input_kind {
+                    ViewerInputKind::Search => format!(" /{q}_"),
+                    ViewerInputKind::Filter => crate::tr!(" 필터: {q}_", " Filter: {q}_"),
+                }
+            }
             (None, Some(n)) => format!(" {n}"),
             (None, None) if v.ndjson.is_some() => {
                 let next_badge = v.ndjson.as_ref().unwrap().mode.next().badge();
@@ -1576,11 +1584,24 @@ mod en_tests {
         assert!(screen.contains("[ERROR]"), "{screen}");
         assert!(screen.contains("db down"), "{screen}");
 
-        // Cycle Summary -> Pretty -> Raw -> Summary
+        // Cycle Summary -> Pretty -> Raw -> Summary (with Pretty & filter-footer snapshots)
         v.apply(Action::ToggleJson);
         assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Pretty));
         assert!(v.lines().len() > 2);
         assert_eq!(v.lines()[0], "{");
+        v.apply(Action::FollowFilter);
+        term.draw(|f| render(f, &mut v, &theme, "q")).unwrap();
+        let buf = term.backend().buffer();
+        let pretty_screen: String = (0..8)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pretty_screen.contains("[JSON+]"), "{pretty_screen}");
+        assert!(
+            pretty_screen.contains("level=error req_id_"),
+            "{pretty_screen}"
+        );
+        v.input = None;
 
         v.apply(Action::ToggleJson);
         assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Raw));
@@ -1589,5 +1610,16 @@ mod en_tests {
 
         v.apply(Action::ToggleJson);
         assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Summary));
+
+        // Pressing ToggleJson on a Markdown file must not hide the Markdown view
+        let mut mdv = Viewer::loading(PathBuf::from("/docs/readme.md"));
+        mdv.set_preview(Preview::Text {
+            lines: vec!["# Title".into(), "body".into()],
+            truncated: false,
+        });
+        assert!(mdv.formatted());
+        mdv.apply(Action::ToggleJson);
+        assert_eq!(mdv.json_mode(), None);
+        assert!(mdv.formatted());
     }
 }
