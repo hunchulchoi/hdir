@@ -603,6 +603,7 @@ fn transfers_round_trip() {
             dst,
             dest_dir: dest.to_path_buf(),
             trash: hdir::trash::system_store(),
+            rsync: Default::default(),
         };
     let remote_s = || Side::Remote(Arc::clone(&s));
 

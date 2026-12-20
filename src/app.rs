@@ -9591,6 +9591,7 @@ impl App {
                 dst: side(dst_loc),
                 dest_dir,
                 trash: Arc::clone(&self.trash),
+                rsync: self.settings.rsync.clone(),
             };
             // a remote source cannot be looked at without asking the host
             let expect = if local_source {

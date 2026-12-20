@@ -59,6 +59,7 @@ pub mod remote_ops;
 pub mod rename;
 pub mod rename_view;
 pub mod restore;
+pub mod rsync;
 pub mod screen;
 pub mod search;
 pub mod search_view;

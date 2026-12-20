@@ -100,6 +100,8 @@ pub struct Config {
     pub columns: Option<toml::Value>,
     /// `[dir_jump]`, read leniently by [`resolve_dir_jump`].
     pub dir_jump: Option<toml::Value>,
+    /// `[rsync]`, read leniently by [`resolve_rsync`].
+    pub rsync: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -384,6 +386,64 @@ pub fn resolve_dir_jump(v: Option<&toml::Value>) -> (DirJumpConfig, Vec<String>)
     (out, warnings)
 }
 
+pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec<String>) {
+    let mut out = crate::rsync::RsyncConfig::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: rsync는 [rsync] 표여야 함, 무시",
+            "config: rsync must be an [rsync] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        match key.as_str() {
+            "enabled" | "compress" | "partial" | "respect_gitignore" => match val.as_bool() {
+                Some(b) => match key.as_str() {
+                    "enabled" => out.enabled = b,
+                    "compress" => out.compress = b,
+                    "partial" => out.partial = b,
+                    "respect_gitignore" => out.respect_gitignore = b,
+                    _ => unreachable!(),
+                },
+                None => warnings.push(crate::tr!(
+                    "config: [rsync] {key}는 true/false여야 함, 무시",
+                    "config: [rsync] {key} must be true or false, ignored"
+                )),
+            },
+            "exclude" => match val.as_array() {
+                Some(arr) => {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item.as_str() {
+                            Some(s) if !s.is_empty() && !s.contains('\0') && !s.contains('\n') => {
+                                list.push(s.to_string());
+                            }
+                            _ => warnings.push(crate::tr!(
+                                "config: [rsync] exclude 항목은 비어 있지 않은 문자열이어야 함, 무시",
+                                "config: [rsync] exclude entries must be non-empty strings, ignored"
+                            )),
+                        }
+                    }
+                    out.exclude = list;
+                }
+                None => warnings.push(crate::tr!(
+                    "config: [rsync] exclude는 문자열 배열이어야 함, 무시",
+                    "config: [rsync] exclude must be an array of strings, ignored"
+                )),
+            },
+            other => warnings.push(crate::tr!(
+                "config: [rsync]의 알 수 없는 키 '{other}' 무시",
+                "config: ignoring unknown [rsync] key '{other}'"
+            )),
+        }
+    }
+    (out, warnings)
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -413,6 +473,8 @@ pub struct Settings {
     pub columns: ColumnSets,
     /// The folder jump's zoxide settings (`[dir_jump]`).
     pub dir_jump: DirJumpConfig,
+    /// Optional rsync remote transfer settings (`[rsync]`).
+    pub rsync: crate::rsync::RsyncConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -535,6 +597,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (dir_jump, w) = resolve_dir_jump(config.dir_jump.as_ref());
     warnings.extend(w);
+    let (rsync, w) = resolve_rsync(config.rsync.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -552,6 +616,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         restore,
         columns,
         dir_jump,
+        rsync,
         warnings,
     }
 }
@@ -918,6 +983,31 @@ cmd = "x {}"
             "{:?}",
             s.warnings
         );
+    }
+
+    #[test]
+    fn rsync_setting_defaults_reads_and_warns_on_bad_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let def = load_settings(Some(tmp.path())).rsync;
+        assert!(!def.enabled);
+        assert!(def.compress && def.partial && !def.respect_gitignore);
+        assert!(def.exclude.is_empty());
+
+        write_cfg(
+            tmp.path(),
+            "[rsync]\nenabled = true\ncompress = false\npartial = true\nrespect_gitignore = true\nexclude = [\"node_modules\", \".git\"]\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert!(
+            s.rsync.enabled && !s.rsync.compress && s.rsync.partial && s.rsync.respect_gitignore
+        );
+        assert_eq!(s.rsync.exclude, vec!["node_modules", ".git"]);
+
+        write_cfg(tmp.path(), "[rsync]\nenabled = \"yes\"\nunknown = 1\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(!s.rsync.enabled);
+        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
     }
 
     #[test]

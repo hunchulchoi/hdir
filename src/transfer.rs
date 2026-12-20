@@ -115,6 +115,8 @@ pub struct TransferSpec {
     pub dest_dir: PathBuf,
     /// Where moved local sources go.
     pub trash: Arc<dyn TrashBackend>,
+    /// Optional rsync transport settings (falls back to tar/scp when disabled or unavailable).
+    pub rsync: crate::rsync::RsyncConfig,
 }
 
 /// What the transfer needs from the job worker beyond [`OpControl`].
@@ -3438,6 +3440,100 @@ fn delete_remote_source(
     Step::Done
 }
 
+fn try_rsync(
+    spec: &TransferSpec,
+    route: &Route<'_>,
+    ctl: &mut dyn TransferCtl,
+) -> Option<OpReport> {
+    use crate::rsync::{self, Direction, RunOutcome, Transport};
+    let (dir, sess) = match route {
+        Route::Up(s) => (Direction::Upload, *s),
+        Route::Down(s) => (Direction::Download, *s),
+        _ => return None,
+    };
+    if !spec.rsync.enabled || spec.kind != JobKind::Copy {
+        return None;
+    }
+    let local_bin = if cfg!(windows) { "rsync.exe" } else { "rsync" };
+    let path_env = std::env::var_os("PATH");
+    let local_ok = crate::clipboard::on_path(local_bin, path_env.as_deref());
+    let remote_ok = local_ok
+        && sess
+            .exec(rsync::remote_probe_cmd())
+            .is_ok_and(|out| out.code == Some(0));
+    if rsync::decide_transport(&spec.rsync, true, true, local_ok, remote_ok) != Transport::Rsync {
+        return None;
+    }
+
+    let sources: Vec<PathBuf> = spec
+        .names
+        .iter()
+        .map(|n| match dir {
+            Direction::Upload => spec.src_dir.join(n),
+            Direction::Download => crate::clipboard::full_path(&spec.src_dir, n, true),
+        })
+        .collect();
+    let argv = match rsync::build_argv(dir, &sess.target, &sources, &spec.dest_dir, &spec.rsync) {
+        Ok(a) => a,
+        Err(e) => return Some(OpReport::failed(e)),
+    };
+    let count = spec.names.len() as u64;
+    ctl.started(Totals {
+        files: count,
+        bytes: 0,
+    });
+    let mut prev_bytes = 0u64;
+    let current = sources
+        .first()
+        .cloned()
+        .unwrap_or_else(|| spec.dest_dir.clone());
+    match rsync::run_program_polling(local_bin, &argv, |ev| {
+        if let Some(p) = ev {
+            let delta = if p.bytes >= prev_bytes {
+                p.bytes - prev_bytes
+            } else {
+                p.bytes
+            };
+            prev_bytes = p.bytes;
+            if delta > 0 {
+                ctl.on_progress(delta, &current);
+            }
+        }
+        ctl.is_cancelled()
+    }) {
+        RunOutcome::Done { .. } => {
+            for s in &sources {
+                ctl.on_item_done(s);
+            }
+            Some(OpReport {
+                outcome: OpOutcome::Done,
+                moved: Vec::new(),
+                overwritten: 0,
+                skipped: 0,
+                copied: sources.len(),
+                partial: 0,
+                removed_dirs: Vec::new(),
+                warnings: Vec::new(),
+                done_sources: sources,
+                changed: 0,
+            })
+        }
+        RunOutcome::Cancelled => Some(OpReport {
+            outcome: OpOutcome::Cancelled,
+            moved: Vec::new(),
+            overwritten: 0,
+            skipped: 0,
+            copied: 0,
+            partial: 0,
+            removed_dirs: Vec::new(),
+            warnings: Vec::new(),
+            done_sources: Vec::new(),
+            changed: 0,
+        }),
+        RunOutcome::Failed(e) => Some(OpReport::failed(e)),
+    }
+}
+
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
@@ -3447,6 +3543,9 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(r) => r,
         Err(e) => return OpReport::failed(e),
     };
+    if let Some(report) = try_rsync(spec, &route, ctl) {
+        return report;
+    }
     let same_target = match route {
         Route::SameHost(_) => true,
         Route::Between(a, b) => a.target.host == b.target.host && a.target.port == b.target.port,
@@ -4645,6 +4744,7 @@ mod tests {
             dst,
             dest_dir: dest.to_path_buf(),
             trash: Arc::new(FakeTrash::new()),
+            rsync: Default::default(),
         }
     }
 
@@ -8704,6 +8804,7 @@ mod packaged_upload_tests {
                 dst: Side::Remote(Arc::clone(&server)),
                 dest_dir: PathBuf::from("/dst"),
                 trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
+                rsync: Default::default(),
             };
             let r = run(&spec, &mut Ctl(cancel));
             let case = format!(
@@ -8979,6 +9080,7 @@ mod windows_skip_tests {
             dst: Side::Local,
             dest_dir: dest.to_path_buf(),
             trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
+            rsync: Default::default(),
         };
         let r = run(&spec, &mut Quiet(Arc::new(AtomicBool::new(false))));
         (r, f, trash)
@@ -9567,6 +9669,7 @@ mod windows_place_tests {
                 dst: Side::Local,
                 dest_dir: d.clone(),
                 trash: std::sync::Arc::new(crate::trash::FakeTrash::new()),
+                rsync: Default::default(),
             };
             let r = run(&spec, &mut Quiet(AtomicBool::new(false)));
             assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
@@ -9689,6 +9792,7 @@ mod alias_202_windows_tests {
             dst,
             dest_dir: if up { "/srv/in".into() } else { local_dir },
             trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: Default::default(),
         }
     }
 

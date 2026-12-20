@@ -1828,6 +1828,7 @@ mod transfer_tests {
             dst: Side::Remote(session(Arc::clone(f))),
             dest_dir: PathBuf::from("/dst"),
             trash: Arc::new(FakeTrash::new()),
+            rsync: Default::default(),
         }
     }
 
