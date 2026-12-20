@@ -88,6 +88,41 @@ pub fn sh_quote(s: &[u8]) -> Vec<u8> {
     o
 }
 
+/// Exit code of [`follow_cmd`] for a path that exists but is not a regular
+/// file (a folder, a FIFO, a device).
+pub const FOLLOW_NOT_FILE: i32 = 91;
+/// Exit code of [`follow_cmd`] for a regular file that cannot be read.
+pub const FOLLOW_NOT_READABLE: i32 = 92;
+/// The one line [`follow_cmd`] prints on stderr once it is going to follow:
+/// an empty file prints nothing on stdout, so this is the sign that it
+/// started.
+pub const FOLLOW_READY: &str = "hdir-follow-ready";
+
+/// The remote command that follows `path` (`tail -F` of the last 200 lines).
+/// It needs ssh's stdin to be a pipe that is held open and never written to:
+/// closing it is the stop signal, so nothing stays behind on the server
+/// whether ssh is killed, its stdin is closed or `tail` dies.
+pub fn follow_cmd(path: &[u8]) -> Vec<u8> {
+    let q = sh_quote(path);
+    // a file that is not there (yet) is waited for, like `tail -F` does;
+    // only what is there and cannot be followed is refused, before tail
+    let script = cat(&[
+        b"if [ -e ",
+        &q,
+        b" ] && [ ! -f ",
+        &q,
+        format!(" ]; then exit {FOLLOW_NOT_FILE}; fi; if [ -f ").as_bytes(),
+        &q,
+        b" ] && [ ! -r ",
+        &q,
+        format!(" ]; then exit {FOLLOW_NOT_READABLE}; fi; echo {FOLLOW_READY} >&2; ").as_bytes(),
+        b"exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
+        &q,
+        b" & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+    ]);
+    cat(&[b"sh -c ", &sh_quote(&script)])
+}
+
 fn os(s: &str) -> OsString {
     OsString::from(s)
 }
@@ -987,6 +1022,171 @@ pub fn symlink_cmd(target: &[u8], link_path: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- follow_cmd
+
+    /// What `sh -c` receives: the script inside `sh -c '<script>'`.
+    fn follow_script(path: &[u8]) -> Vec<u8> {
+        let cmd = follow_cmd(path);
+        let rest = cmd.strip_prefix(b"sh -c ").expect("sh -c ...");
+        unquote(rest)
+    }
+
+    /// Undo one `sh_quote` (the whole of `q` is one quoted word).
+    fn unquote(q: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < q.len() {
+            assert_eq!(
+                q[i],
+                b'\'',
+                "a quoted word: {:?}",
+                String::from_utf8_lossy(q)
+            );
+            i += 1;
+            while q[i] != b'\'' {
+                out.push(q[i]);
+                i += 1;
+            }
+            i += 1;
+            if q.get(i) == Some(&b'\\') && q.get(i + 1) == Some(&b'\'') {
+                out.push(b'\'');
+                i += 2;
+            }
+        }
+        out
+    }
+
+    const ODD_PATHS: &[&[u8]] = &[
+        b"/var/log/syslog",
+        b"/srv/my logs/a b.log",
+        b"/srv/it's.log",
+        b"/srv/\"double\" $HOME `x` ; rm -rf.log",
+        b"/srv/new\nline.log",
+        "/srv/한글 로그.log".as_bytes(),
+        b"-dash.log",
+        b"/srv/\xff\xfe-not-utf8.log",
+        b"/srv/'';'\\''",
+    ];
+
+    #[test]
+    fn follow_cmd_quotes_the_path_inside_the_script_and_the_script_for_sh() {
+        for path in ODD_PATHS {
+            let script = follow_script(path);
+            let quoted = sh_quote(path);
+            assert!(
+                script.windows(quoted.len()).any(|w| w == quoted.as_slice()),
+                "{:?} is in the script quoted once: {}",
+                String::from_utf8_lossy(path),
+                String::from_utf8_lossy(&script)
+            );
+            // the whole command is `sh -c` and one quoted word
+            let cmd = follow_cmd(path);
+            assert!(cmd.starts_with(b"sh -c '"));
+            assert!(cmd.ends_with(b"'"));
+            assert_eq!(unquote(&cmd[b"sh -c ".len()..]), script);
+        }
+    }
+
+    #[test]
+    fn follow_cmd_has_the_wrapper_that_leaves_nothing_behind() {
+        let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
+        for part in [
+            "exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
+            " & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+        ] {
+            assert!(script.contains(part), "{part}: {script}");
+        }
+        // a dash path is only a path after `--`
+        assert!(script.contains("-F -- '/var/log/x.log'"), "{script}");
+    }
+
+    #[test]
+    fn follow_cmd_refuses_what_is_not_a_regular_readable_file_before_tail_starts() {
+        let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
+        let tail = script.find("tail ").unwrap();
+        for (test, code) in [("[ -e ", FOLLOW_NOT_FILE), ("[ ! -r ", FOLLOW_NOT_READABLE)] {
+            let at = script
+                .find(test)
+                .unwrap_or_else(|| panic!("{test}: {script}"));
+            assert!(at < tail, "{test} is checked before tail: {script}");
+            assert!(script.contains(&format!("exit {code}")), "{script}");
+        }
+        assert!(script.contains("[ ! -f "), "{script}");
+        // the sign that it started comes after the checks, before tail
+        let ready = script.find(FOLLOW_READY).unwrap();
+        assert!(
+            script.find("exit 92").unwrap() < ready && ready < tail,
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!("echo {FOLLOW_READY} >&2")),
+            "{script}"
+        );
+    }
+
+    #[cfg(unix)]
+    mod follow_cmd_run {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        fn start(path: &std::path::Path) -> std::process::Child {
+            let cmd = follow_cmd(path.as_os_str().as_encoded_bytes());
+            Command::new("sh")
+                .arg("-c")
+                .arg(String::from_utf8(cmd).unwrap())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn read_exactly(r: &mut impl Read, n: usize) -> String {
+            let mut buf = vec![0u8; n];
+            r.read_exact(&mut buf).unwrap();
+            String::from_utf8(buf).unwrap()
+        }
+
+        #[test]
+        fn the_script_prints_the_lines_and_closing_stdin_ends_it() {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("my it's 한글.log");
+            std::fs::write(&p, "one\ntwo\n").unwrap();
+            let mut child = start(&p);
+            let mut out = child.stdout.take().unwrap();
+            assert_eq!(read_exactly(&mut out, 8), "one\ntwo\n");
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(b"three\n").unwrap();
+            assert_eq!(read_exactly(&mut out, 6), "three\n");
+            drop(child.stdin.take());
+            assert!(child.wait().is_ok(), "ends when stdin closes");
+            let mut err = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            assert!(err.contains(FOLLOW_READY), "{err}");
+        }
+
+        #[test]
+        fn a_folder_is_refused_with_its_own_code_and_an_unreadable_file_too() {
+            let t = tempfile::tempdir().unwrap();
+            let mut child = start(t.path());
+            assert_eq!(child.wait().unwrap().code(), Some(FOLLOW_NOT_FILE));
+            let mut err = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            assert!(!err.contains(FOLLOW_READY), "refused before it started");
+        }
+    }
 
     fn t(port: Option<u16>) -> SshTarget {
         SshTarget {
