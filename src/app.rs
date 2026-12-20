@@ -10507,7 +10507,10 @@ impl App {
             | self.tick_perm()
             | self.props.tick()
             | self.tick_watch()
-            | self.follow.as_mut().is_some_and(FollowPane::tick)
+            | self.follow.as_mut().is_some_and(|f| {
+                let sessions = self.panels.iter().filter_map(|p| p.location.session());
+                f.tick() | f.take_session(sessions)
+            })
             | self.du.as_mut().is_some_and(DuPane::tick);
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
@@ -32124,7 +32127,7 @@ mod tests {
                 wait_exited(&gone);
                 app.tick();
                 let pane = app.follow.as_mut().unwrap();
-                assert_eq!(pane.state, crate::follow_src::State::Lost);
+                assert_eq!(pane.state, crate::follow_src::State::Lost(None));
                 // in the full screen the pane itself takes the key
                 pane.full = full;
                 let again = cmd.child();
@@ -32160,6 +32163,27 @@ mod tests {
                 assert!(app.follow.is_none(), "nothing to open it with");
                 sess.set_alive(true);
             }
+        }
+
+        #[test]
+        fn a_lost_follow_takes_the_session_of_a_panel_that_connected_again() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            let child = cmd.child();
+            open_key(&mut app);
+            child.end(Some(255));
+            let gone = worker_exit(&mut app);
+            wait_exited(&gone);
+            sess.set_alive(false);
+            app.tick();
+            assert!(!app.follow.as_ref().unwrap().can_reopen());
+            let other = cmd.session_at("choi@other.example.com");
+            app.panels[0].location = Location::Remote(other);
+            app.tick();
+            assert!(!app.follow.as_ref().unwrap().can_reopen(), "not its server");
+            app.panels[0].location = Location::Remote(cmd.session());
+            assert!(app.tick(), "the hint changes");
+            assert!(app.follow.as_ref().unwrap().can_reopen());
         }
 
         #[test]

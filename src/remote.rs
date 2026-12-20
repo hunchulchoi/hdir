@@ -97,6 +97,9 @@ pub const FOLLOW_NOT_READABLE: i32 = 92;
 /// an empty file prints nothing on stdout, so this is the sign that it
 /// started.
 pub const FOLLOW_READY: &str = "hdir-follow-ready";
+/// Printed after [`FOLLOW_READY`] when the file is not there (yet): the BSD
+/// `tail -F` (macOS) waits for it without a word.
+pub const FOLLOW_MISSING: &str = "hdir-follow-missing";
 
 /// The remote command that follows `path` (`tail -F` of the last 200 lines).
 /// It needs ssh's stdin to be a pipe that is held open and never written to:
@@ -115,10 +118,16 @@ pub fn follow_cmd(path: &[u8]) -> Vec<u8> {
         &q,
         b" ] && [ ! -r ",
         &q,
-        format!(" ]; then exit {FOLLOW_NOT_READABLE}; fi; echo {FOLLOW_READY} >&2; ").as_bytes(),
+        format!(" ]; then exit {FOLLOW_NOT_READABLE}; fi; echo {FOLLOW_READY} >&2; [ -e ")
+            .as_bytes(),
+        &q,
+        format!(" ] || echo {FOLLOW_MISSING} >&2; ").as_bytes(),
         b"exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
         &q,
-        b" & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+        // once tail is over its pid may be another process: the waiting
+        // group must not signal it later
+        b" & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & c=$!; ",
+        b"wait $p; r=$?; kill $c 2>/dev/null; exit $r",
     ]);
     cat(&[b"sh -c ", &sh_quote(&script)])
 }
@@ -1093,7 +1102,10 @@ mod tests {
         let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
         for part in [
             "exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
-            " & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & wait $p",
+            " & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & c=$!; ",
+            // tail is over: nothing may signal its pid any more
+            "wait $p; r=$?; kill $c 2>/dev/null; exit $r",
+            "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; exec 3",
         ] {
             assert!(script.contains(part), "{part}: {script}");
         }
@@ -1170,6 +1182,21 @@ mod tests {
                 .read_to_string(&mut err)
                 .unwrap();
             assert!(err.contains(FOLLOW_READY), "{err}");
+        }
+
+        #[test]
+        fn a_missing_file_is_announced_and_followed_when_it_comes() {
+            use std::io::BufRead;
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("later.log");
+            let mut child = start(&p);
+            let mut err = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+            assert_eq!(err.next().unwrap().unwrap(), FOLLOW_READY);
+            assert_eq!(err.next().unwrap().unwrap(), FOLLOW_MISSING);
+            std::fs::write(&p, "first\n").unwrap();
+            assert_eq!(read_exactly(child.stdout.as_mut().unwrap(), 6), "first\n");
+            drop(child.stdin.take());
+            child.wait().unwrap();
         }
 
         #[test]
