@@ -779,6 +779,15 @@ pub fn render(frame: &mut Frame, area: Rect, dialog: &Dialog) {
 }
 
 /// Like [`render`] with colors from `theme`.
+/// The colours of a dialog's border and title (and of what a window made like
+/// a dialog writes on its frame): the theme's title colour on the dialog
+/// background. One choice for [`render_themed`] and the other dialog-like
+/// windows.
+pub fn frame_style(theme: &Theme) -> Style {
+    let colors = Colors::from_theme(theme);
+    Style::default().fg(colors.title).bg(colors.bg)
+}
+
 pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &Theme) {
     let colors = Colors::from_theme(theme);
     let (title, danger) = match dialog {

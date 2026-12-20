@@ -620,3 +620,26 @@ fn a_trash_binding_does_not_reach_the_panel() {
     key_in(&mut app, KeyCode::Char('i'), CTRL);
     assert_ne!(app.active, was);
 }
+
+#[test]
+fn the_alias_popup_has_no_key_list_and_its_form_takes_text() {
+    let (_t, mut app) = app();
+    chord(&mut app, 'a', ALT);
+    assert!(app.alias_view.is_some());
+    assert!(!app.typing_text(), "the table takes commands, not text");
+    alt_down(&mut app);
+    later(HOLD_DELAY.as_millis() as u64);
+    app.tick();
+    assert_eq!(shown(&app), None);
+    assert!(app.hint_context().is_none());
+    assert!(app.dispatch_context().is_none());
+    alt_up(&mut app);
+
+    key_in(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(app.alias_view.as_ref().is_some_and(|v| v.form.is_some()));
+    assert!(app.typing_text(), "AltGr characters are text in the form");
+    alt_down(&mut app);
+    later(HOLD_DELAY.as_millis() as u64);
+    app.tick();
+    assert_eq!(shown(&app), None);
+}

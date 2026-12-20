@@ -129,6 +129,7 @@ source /path/to/hdir/shell/hdir.fish
 | Alt+B | 디스크 사용량 분석 (큰 항목 찾기, 반대편 패널 자리, 로컬·원격) | | |
 | Alt+M | 시스템 모니터 (개요·프로세스·열린 포트 탭, `[` `]`로 전환, 반대편 패널 자리, 로컬) | | |
 | Alt+J | 작업 목록 (대기·진행·완료, 하나씩 취소) | | |
+| Alt+A | 별칭 관리 (이름 붙인 명령, 명령줄·셸에서 사용) | | |
 | Ctrl+Insert / Alt+C | 경로 복사 (선택 항목, 없으면 커서 항목, 클립보드) | | |
 | Shift+F8 / Shift+Delete | 영구 삭제 (휴지통 안 거침, 되돌릴 수 없음) | | |
 
@@ -263,6 +264,47 @@ Markdown 보기: `.md` 파일을 F3으로 열면 제목·목록·인용·강조�
 비교와 화면 구성은 작업 스레드에서 하고 그동안 `비교 중…`이 나오며, Esc로 닫거나 새 비교를 시작하면 진행 중인 작업이 멈추고 결과는 버려집니다. ↑↓·PageUp/PageDown(보이는 줄 수만큼)·Home/End로 스크롤하고, `n` / `F7`은 다음 차이, `p` / `Shift+F7`은 이전 차이로 건너뛰며(제목에 `2/5곳 다름`처럼 현재 위치가 나옴), `e`는 같은 줄을 접고 차이 앞뒤 3줄만 보이게 합니다(다시 누르면 전체). Esc·`q`·F10으로 닫습니다. 줄 끝(LF/CRLF, 마지막 줄바꿈)만 다르면 `줄 끝만 다름`, 차이와 함께 줄 끝도 다르면 제목에 `줄 끝도 다름`이 붙습니다(줄마다 달라도 한 번만 알림).
 
 글자는 UTF-8로 해석하며 그 외 바이트는 대체 문자로 처리합니다. CP949·UTF-16 파일은 글자가 깨져 보이고, 해석한 글자가 같은데 바이트만 다르면 `UTF-8이 아닌 바이트: 바이트 N에서 다름`으로 알립니다. 앞 8 KiB에 NUL이 있는 이진 파일, 한쪽이 8 MiB보다 큰 파일, 줄이 100만 개를 넘는 파일은 줄 비교 대신 바이트를 이어서 비교해 `같음` 또는 `바이트 N에서 다름`(N은 0부터, 16진수 병기)만 알립니다. 탭은 4칸 단위로 펴고, 제어 문자와 보이지 않는 서식 문자(너비 0 공백, 방향 지정 문자, BOM 등)는 `?`로 그리며, 한글 같은 전각 글자도 열이 어긋나지 않습니다. 아주 긴 줄도 화면에 보이는 만큼만 처리합니다. 키는 `[keys.compare]`로 바꿀 수 있습니다(`next_hunk`, `prev_hunk`, `toggle_equal`, `cancel`, `quit` 등).
+
+별칭 관리(Alt+A, F9 메뉴 `별칭 관리`): 자주 쓰는 명령에 짧은 이름을 붙입니다.
+
+- 표: 이름·명령·위치(`셸+hdir` 또는 `hdir만`). Enter 또는 F2/`r`은 편집, `a`는 추가, Delete/F8은 삭제(먼저 묻고 기본 답은 취소), Shift+↑/↓는 순서 바꾸기, Esc 또는 Alt+A는 닫기, `:`는 팝업을 닫고 명령줄에 `이름 `을 미리 쳐 둡니다(아무것도 실행하지 않음). 아래 줄의 키 안내는 지금 키맵에서 가져오며 `[keys.menu]`로 바꿀 수 있습니다.
+- 추가·편집: 이름과 명령 두 칸. Tab/Shift+Tab/↑↓로 칸을 옮기고 이름 칸의 Enter는 명령 칸으로, 명령 칸의 Enter는 저장, Esc는 저장 없이 표로 돌아갑니다. 잘못된 입력은 친 글자를 둔 채 이유를 보여 줍니다. 붙여넣기에서 저장 뒤에 남은 키는 표로 가지 않고 버립니다(Esc만 통과).
+- 이름: 영문·밑줄로 시작하고 영문·숫자·`_`·`-`만 씁니다. 대소문자만 다른 이름은 같은 이름으로 보고 거절합니다(PowerShell은 대소문자를 가리지 않음). `h`·`hdir`·`cd`·`ssh`·`local`, 셸 예약어(`if` `done` `end` `eval` `test` …), `_hdir_`로 시작하는 이름은 쓸 수 없습니다.
+- 명령줄: `:`에서 `gs --porcelain`처럼 첫 단어가 별칭이면 한 번만 펼치고(다시 펼치지 않음) 뒤에 친 인자를 붙인 뒤 기존 cd·ssh·셸 처리를 합니다. 기록에는 친 그대로 남습니다. 원격 패널에서는 sh 규칙으로 인용합니다.
+
+자리표시자: `{file}`(커서 파일) `{sel}`(선택한 파일들, 없으면 커서 파일) `{dir}`(활성 패널 폴더) `{other}`(반대편 폴더, 같은 컴퓨터나 같은 서버일 때만) `{name}`(확장자 뺀 커서 파일 이름). 쓰면 그 별칭은 hdir 안에서만 쓰이고(`hdir만`) 셸용 파일에는 내보내지 않습니다.
+
+- 값은 실제 이름으로, 실행할 셸(sh·fish·PowerShell)의 규칙으로 인용하며, 옵션이나 주소로 읽힐 수 있는 값(`-`나 `+`로 시작하거나 `a:b` 꼴)에는 `./`를 붙입니다. `{}`는 자리표시자가 아니라 그대로 둡니다(자리표시자가 없는 별칭은 손대지 않습니다).
+- 값이 없거나(커서 파일 없음, 반대편이 폴더가 아님) 이름이 유니코드가 아니면 빈 자리를 남기지 않고 이유를 알린 뒤 실행하지 않습니다(`rm -rf {dir}/{file}`이 `rm -rf /`가 되지 않도록). cmd.exe는 안전한 인용이 없어 거절합니다.
+- `{sel}`은 다른 글자와 붙이지 말고 한 단어로 쓰세요(`{other}/{sel}`은 모든 셸에서 거절).
+- **자리표시자는 단순한 명령에서 씁니다.** `;` `|` `||` `&&`(sh는 맨 끝의 `&`)로 이은 명령에, 일반 단어·따옴표로 감싼 문자열·자리표시자 단어만 둘 수 있습니다. 자리표시자에 붙는 글자는 문자·숫자와 `. _ / : = @ % + -`뿐입니다(sh·fish는 `,`와 맨 앞 `~/`도, PowerShell은 `\`도). 그 밖의 문법(`$(…)` `${…}` 백틱 `((` `<(` `<<` 괄호 중괄호 블록, 예약어, 따옴표 안의 자리표시자, 명령 이름이 `$`로 시작하는 것)은 거절하고 이유를 알립니다.
+- **허용 목록에 있는 명령만 됩니다.** 파일 이름에 든 글자가 명령으로 실행되지 않도록, 인자를 자료로만 다루는 명령만 허용하고 나머지는 거절합니다(셸, `python` 같은 인터프리터, `awk` `sed` `xargs` `ssh`, 직접 만든 스크립트도 안 됨). sh·fish에서는 앞에 옵션 없는 `sudo`를 붙일 수 있습니다.
+  - 파이프(`|`) 뒤에도 쓸 수 있는 명령: `base64` `bat` `cat` `cksum` `column` `comm` `cut` `egrep` `expand` `fgrep` `fmt` `fold` `grep` `head` `hexdump` `jq` `less` `md5sum` `more` `nl` `od` `paste` `pbcopy` `pr` `rev` `rg` `sha1sum` `sha256sum` `sha512sum` `shasum` `sort` `strings` `tac` `tail` `tee` `tr` `uniq` `wc` `wl-copy` `xclip` `xxd`
+  - 그 밖의 명령: `7z` `7za` `7zz` `basename` `bunzip2` `bzip2` `cd` `chgrp` `chmod` `chown` `cmp` `code` `cp` `cursor` `df` `diff` `dirname` `du` `echo` `explorer` `eza` `fd` `ffmpeg` `ffplay` `ffprobe` `file` `find` `gedit` `git` `gunzip` `gvim` `gzip` `hx` `kate` `ln` `ls` `lsd` `micro` `mkdir` `mpv` `mv` `nano` `notepad` `notepad++` `nvim` `open` `readlink` `realpath` `rm` `rmdir` `stat` `subl` `tar` `touch` `trash` `trash-put` `tree` `unrar` `unxz` `unzip` `unzstd` `vi` `view` `vim` `vlc` `xdg-open` `xz` `zcat` `zip` `zstd`
+  - PowerShell에서는 더: `compress-archive` `copy` `copy-item` `cpi` `del` `dir` `erase` `expand-archive` `gc` `gci` `get-childitem` `get-content` `get-filehash` `get-item` `ii` `invoke-item` `mi` `move` `move-item` `new-item` `remove-item` `ren` `rename-item` `resolve-path` `ri` `robocopy` `set-location` `test-path` `type` `unblock-file` `write-host` `xcopy`, 파이프 뒤에도 `add-content` `clip` `convertfrom-json` `convertto-json` `findstr` `format-list` `format-table` `get-unique` `group-object` `measure-object` `out-file` `out-host` `out-string` `select-object` `select-string` `set-clipboard` `set-content` `sls` `sort-object` `write-output`
+  - `git`은 `add` `blame` `checkout` `commit` `diff` `log` `ls-files` `mv` `reset` `restore` `rm` `show` `stash` `status` `switch`만. 허용한 명령이라도 다른 명령을 실행하는 옵션(`find -exec`, `tar --to-command`, `vim -c` 등)은 거절합니다.
+  - 자리표시자가 `cd {dir}`나 `cd {other}`뿐이면 그 뒤에는 아무 명령이나 됩니다(`cd {dir} && cargo test`). 자리표시자가 없는 별칭에는 이 제한이 없습니다.
+  - 변수는 `$HOME` `$USER` `$TMPDIR`(PowerShell은 `$HOME` `$env:TEMP` `$env:USERPROFILE` 등)만 됩니다. `$PWD`처럼 폴더나 파일 이름이 담기는 변수는 거절합니다. 옵션에 바로 붙인 자리표시자(`+{file}`, `-f{file}`)도 거절하니 띄어 쓰거나 `--이름={file}`로 쓰세요(`7z`의 `-o{dir}`는 됨).
+  - 자리표시자가 있는 별칭에서 맨 앞이 `*`인 와일드카드(`tar czf {name}.tgz *`)는 거절합니다. `--…` 같은 이름의 파일이 옵션으로 읽힐 수 있기 때문입니다. `./*`, `{dir}/*`처럼 쓰세요. PowerShell cmdlet(`Copy-Item *.txt {other}`)은 그대로 됩니다.
+  - PowerShell에서 배치 파일일 수 있는 `code` `cursor` `vim` `gvim` `vi` `view` `trash`에는 `& | ^ %`가 든 이름을 넘기지 않습니다(cmd.exe가 다시 해석합니다).
+- 이 검사는 파일 **이름**이 명령이 되는 것만 막습니다. 믿을 수 없는 파일의 **내용**은 막지 못합니다: `open` `xdg-open` `explorer` `ii` `invoke-item`은 스크립트나 바로가기를 실행할 수 있고, 남이 만든 폴더에서 `git`을 쓰면 그 폴더의 git 설정에 적힌 명령이 실행될 수 있으며, `sudo tar x`는 압축 파일에 든 소유자와 권한을 그대로 되살립니다.
+- PowerShell: 자리표시자가 든 단어 전체를 한 번만 인용합니다(`{dir}/{file}`, `{name}.bak`). `-Path:{file}`처럼 `-`로 시작하고 `:`가 든 단어는 거절합니다. cmdlet(동사-명사 이름, Windows에서는 `cp` `rm` 등 내장 별칭 포함)에 파일이 여럿이면 `{sel}` 앞에 `-LiteralPath` 같은 `-매개변수`가 있어야 하고 `'a','b'` 배열로 넘깁니다. 프로그램에는 공백으로 나눠 넘깁니다. Windows PowerShell 5.1은 프로그램에 넘기는 인자 안의 `"`를 잃습니다(코드가 실행되지는 않지만 그 이름이 그대로 가지 않음).
+- PowerShell은 파일 이름의 `[ ] * ?`를 와일드카드로 읽으므로 그런 이름의 파일은 거절하고, 바로 앞 단어가 `-LiteralPath`일 때만 모든 파일에 허용합니다(`Remove-Item -LiteralPath {sel}`).
+
+저장과 셸 연결:
+
+- 별칭은 설정 폴더의 `aliases.toml`(Linux·macOS `$XDG_CONFIG_HOME/hdir` 또는 `~/.config/hdir`, Windows `%APPDATA%\hdir`)에 저장하고, 같은 폴더에 셸용 `aliases.sh`(bash·zsh)·`aliases.fish`·`aliases.ps1`을 만듭니다. `aliases.toml`이 심볼릭 링크면 링크는 두고 가리키는 파일에 씁니다. 시작할 때 셸용 파일이 `aliases.toml`과 다르면 다시 만듭니다.
+- 저장은 작업 스레드에서 하며(가장 새 목록이 이기고, 종료 때 3초까지 기다림) 읽을 수 없거나 항목을 건너뛴 `aliases.toml`, 그리고 다른 hdir 창이 바꾼 `aliases.toml`은 덮어쓰기 전에 `aliases.toml.bak`(있으면 `.bak.1`, `.bak.2`…)으로 보관하고 상태 줄에 알립니다.
+- hdir는 `.bashrc`·`.zshrc`·`config.fish`·`$PROFILE`을 고치지 않습니다. 셸 통합(`shell/hdir.bash`·`.zsh`·`.fish`·`.ps1`)이 셸을 시작할 때와 `h`가 끝날 때마다 파일을 다시 읽으므로 팝업에서 바꾼 별칭은 `h`가 끝나면 바로 반영됩니다(예전 사본을 source하는 사용자는 새 `shell/hdir.*`로 바꾸세요). Git Bash에서는 hdir가 `%APPDATA%\hdir`에 쓰므로 `~/.config/hdir/aliases.sh`가 없으면 그 파일을 읽습니다.
+- 프로필에서는 `hdir` 셸 통합을 맨 끝에 source하세요. bash·zsh에서 이미 별칭인 이름으로 나중에 `gs() {…}`를 정의하면 문법 오류가 납니다. hdir 별칭은 같은 이름의 내 별칭을 덮어씁니다(지우면 내 별칭은 다음 셸 시작 때 돌아옵니다).
+- bash 스크립트는 별칭을 펼치지 않습니다(비대화형 셸의 기본). 셸 통합의 `h`는 `command cat`·`command rm`·`command mktemp`를 쓰므로 같은 이름의 별칭이 있어도 깨지지 않습니다.
+
+PowerShell에서는:
+
+- 별칭마다 따로 만들어 문법이 틀린 하나(`}`·닫히지 않은 따옴표·인자를 가리는 끝의 `#`)는 이름을 밝힌 경고와 함께 건너뛰고 나머지는 불러옵니다. 별칭 파일이 오류를 내도 프로필이 끝나지 않고 `h`는 항상 정의되며 종료 코드를 그대로 돌려줍니다.
+- 이름은 전역 별칭으로 걸려 내장 별칭(`ls` `cat` `dir` `echo` `gc` `sort`…)과 같은 이름도 hdir 쪽이 이깁니다. 지우면 가려졌던 내장(또는 내 프로필) 별칭을 되돌립니다.
+- 첫 단어가 별칭 이름과 같으면(`git` = `git --no-pager`, `ls` = `ls -Force`, `mkdir` = `mkdir -Force`) 별칭이 가린 원래 명령(별칭·함수·프로그램)을 부릅니다.
+- 파이프 입력(`'a','foo' | fs foo`, `fs` = `findstr /i`)은 명령이 하나일 때 그 명령에 넘깁니다. 입력을 먼저 모두 모은 뒤 넘기므로 끝없이 나오는 입력(`yes | x`)은 쓸 수 없습니다. `;`·`|`·`&`·`#`·줄바꿈·`{}`가 든 여러 부분짜리 명령은 입력을 넘기지 않습니다. 별칭 두 개가 서로를 부르면 끝없이 돌므로 만들지 마세요.
 
 작업 대기열(Alt+J, F9 메뉴 `작업 목록`): 복사(F5)·이동(F6)·삭제(F8, 로컬)·압축 풀기·폴더 비교 복사·원격 전송처럼 오래 걸리는 작업은 한 번에 하나씩, 확인한 순서대로 실행됩니다. 작업이 도는 중에 다음 작업을 확인하면 `대기열에 넣음: 복사 (앞에 N개, 대기 M번째)`라고 알리고 차례를 기다립니다. 상태 줄에는 도는 작업의 진행률과 함께 `· 대기 N`, 끝난 작업 중 실패·취소가 있으면 `· 문제 N`이 붙습니다. 폴더 읽기·미리보기·검색처럼 작게 자주 바뀌는 일은 이 대기열에 들어가지 않습니다. 목록(Alt+J)에는 작업마다 번호, 상태(대기·실행 중 N%·질문 대기·완료·실패·취소), 종류, 원본 → 대상이 나옵니다. ↑↓ PageUp/PageDown Home/End로 움직이고, Delete(또는 `x`)는 커서의 작업 하나만 취소하며(대기 중이면 목록에서 빠지고, 실행 중이면 지금처럼 중단하고 부분 파일을 지움; 로컬 삭제는 시작한 뒤에는 취소할 수 없음), `c`는 끝난 작업을 지우고, Esc·Enter·`q`·Alt+J는 닫습니다. 끝난 작업은 최대 20개까지 목록에 남고(성공한 것부터 밀려남) 닫으면 비워집니다. 커서 줄의 실패·취소 이유는 상태 줄에 나옵니다. 키는 `[keys.bind]`의 `job_list`로 바꿀 수 있습니다.
 

@@ -442,6 +442,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "명령 팔레트 (명령 검색)",
             "Command palette (search commands)",
         ),
+        Action::Aliases => (
+            "별칭 관리 (명령줄·셸 프로필 연동)",
+            "Manage command aliases (synced to shell profile)",
+        ),
         Action::DirJump => (
             "자주 가는 폴더로 점프 (퍼지)",
             "Jump to a favorite or frequent folder (fuzzy)",
