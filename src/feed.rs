@@ -247,8 +247,9 @@ fn when_here(action: Action) -> Option<ListBlock> {
         ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
         // a list has no folder whose children could be measured
         DiskUsage => Some(ListBlock::Unsupported),
-        // the ports are the system's, not the folder's
-        Monitor => None,
+        // the ports are the system's, not the folder's; a typed path leads
+        // away from the list, as `~` does
+        Monitor | GoToPath => None,
         // only the trash view has it
         EmptyTrash => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -284,16 +285,16 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectAll | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles
-        | QuickView | FollowLog | DiskUsage | Monitor | FollowPause | FollowFilter | FollowFull
-        | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
-        | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
-        | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk
-        | OpenIde | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown | ToggleJson
-        | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft
-        | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
-        | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod | Chown
-        | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
+        | QuickView | FollowLog | DiskUsage | Monitor | GoToPath | FollowPause | FollowFilter
+        | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight
+        | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
+        | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
+        | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown
+        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
+        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
+        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod
+        | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
     }
 }
 

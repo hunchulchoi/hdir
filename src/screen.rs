@@ -492,6 +492,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "홈 폴더로 (서버에서는 원격 홈)",
             "Go to the home folder (remote home on a server)",
         ),
+        Action::GoToPath => (
+            "경로를 입력해 바로 이동 (파일이면 커서도)",
+            "Type a path and go there (cursor on a file)",
+        ),
         Action::Properties => ("속성 보기 (커서 항목)", "Properties (cursor entry)"),
         Action::CycleColumns => ("열 구성 전환 (활성 패널)", "Next column set (active panel)"),
         Action::CopyPath => ("경로를 클립보드로", "Copy path to clipboard"),
@@ -1100,7 +1104,8 @@ mod tests {
             let h = crate::i18n::with_lang(lang, || help_lines(&Keymap::preset("mdir").unwrap()));
             let at = h
                 .iter()
-                .position(|l| l.contains("Ctrl+G"))
+                // (Ctrl+G is also the panel's go-to-path key: the fuzzy line)
+                .position(|l| l.contains("Ctrl+G") && (l.contains("퍼지") || l.contains("fuzzy")))
                 .unwrap_or_else(|| panic!("{lang:?}: {h:?}"));
             let start = h[..at].iter().rposition(|l| l.starts_with('[')).unwrap();
             for want in ["Tab", "'exact", "^prefix", "suffix$", "!not"] {
