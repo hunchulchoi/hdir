@@ -574,8 +574,12 @@ fn draw_trash_panel(
     let room = (area.width as usize).saturating_sub(4);
     let mut title = trash_title(tv);
     if unicode_width::UnicodeWidthStr::width(title.as_str()) > room {
-        // the way back only when it fits: "Trash" must stay readable
+        // the way back only when it fits: "Trash" (and that it is still
+        // being read) must stay readable
         title = crate::i18n::t("휴지통", "Trash").to_string();
+        if tv.loading {
+            title.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
+        }
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -598,10 +602,7 @@ fn trash_title(tv: &TrashView) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| tv.prev_cwd.to_string_lossy().into_owned());
-    let back: String = back
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
+    let back = crate::search_view::clean(&back);
     let loading = if tv.loading {
         crate::i18n::t(" 읽는 중…", " Loading…")
     } else {
@@ -2844,6 +2845,28 @@ mod tests {
 
     fn trow(buf: &Buffer, y: u16) -> String {
         cells(buf, y, 0, buf.area.width)
+    }
+
+    #[test]
+    fn the_trash_title_hides_bidi_and_zero_width_characters_of_the_folder() {
+        let mut tv = trash_view();
+        tv.prev_cwd = PathBuf::from("/home/u/a\u{202E}txt.exe\u{200B}b");
+        let buf = render_trash(&tv, 0, 80);
+        let title = left_half(&buf, 1);
+        assert!(
+            !title.contains('\u{202E}') && !title.contains('\u{200B}'),
+            "{title:?}"
+        );
+        assert!(title.contains("a?txt.exe?b"), "{title}");
+    }
+
+    #[test]
+    fn a_narrow_trash_title_keeps_saying_it_is_loading() {
+        let mut tv = TrashView::new(PathBuf::from("/srv/archive-2026-q4-long-name"));
+        tv.loading = true;
+        let buf = render_trash(&tv, 0, 40);
+        let title = trow(&buf, 1);
+        assert!(title.contains("읽는 중"), "{title}");
     }
 
     #[test]

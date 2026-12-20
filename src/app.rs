@@ -11921,10 +11921,23 @@ impl App {
     /// listing are not touched.
     fn open_trash_empty(&mut self) {
         let idx = self.active;
-        let entries: Vec<TrashEntry> = self.trash_views[idx]
-            .as_ref()
-            .map(|v| v.entries.clone())
-            .unwrap_or_default();
+        let Some(view) = self.trash_views[idx].as_ref() else {
+            return;
+        };
+        // an unread or failed listing is not an empty trash
+        if view.loading {
+            self.status = Some(crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into());
+            return;
+        }
+        if let Some(err) = &view.error {
+            self.status = Some(err.clone());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let entries: Vec<TrashEntry> = view.entries.clone();
         if entries.is_empty() {
             self.status = Some(crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into());
             return;
@@ -40782,6 +40795,25 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn f7_while_the_trash_is_still_read_or_failed_does_not_say_empty() {
+            let (_t, mut app, _fake) = fixture_trash();
+            enter_trash(&mut app);
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = true;
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("읽는 중"), "{status}");
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = false;
+            v.error = Some("권한 없음".into());
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("권한 없음"), "{status}");
         }
 
         #[test]
