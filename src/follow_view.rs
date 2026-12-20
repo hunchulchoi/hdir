@@ -137,8 +137,10 @@ impl FollowPane {
 
     /// A pane without a worker (it shows only what `ingest` is given).
     pub fn detached(path: PathBuf) -> Self {
+        let mut core = Follow::new();
+        core.json_mode = crate::ndjson::is_jsonl_path(&path);
         Self {
-            core: Follow::new(),
+            core,
             path,
             follower: None,
             state: State::Following,
@@ -241,6 +243,7 @@ impl FollowPane {
                 }
             }
             Action::FollowFilter => self.core.open_input(InputKind::Filter),
+            Action::ToggleJson => self.core.toggle_json(),
             Action::FollowFull => self.full = !self.full,
             Action::SwitchPanel => return Outcome::Unfocus,
             Action::Cancel if self.full => self.full = false,
@@ -372,6 +375,9 @@ fn title_text(p: &FollowPane) -> String {
         None => name,
     };
     let mut t = format!(" {state} · {name}");
+    if core.json_mode {
+        t.push_str(" · [JSON]");
+    }
     if let Some(f) = core.filter() {
         let f = crate::compare_view::sanitize(f);
         t.push_str(&crate::tr!(" · 필터: {f}", " · filter: {f}"));
@@ -470,6 +476,55 @@ fn covers(ranges: &[Range<usize>], at: usize) -> bool {
     ranges.iter().any(|r| r.contains(&at))
 }
 
+fn window_styled_line(
+    line: &Line<'static>,
+    from: usize,
+    width: usize,
+    pad: Style,
+) -> Vec<Span<'static>> {
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut col = 0;
+    let mut used = 0;
+    let mut push = |text: &str, style: Style| {
+        if let Some(last) = out.last_mut().filter(|(_, s)| *s == style) {
+            last.0.push_str(text);
+        } else {
+            out.push((text.to_string(), style));
+        }
+    };
+    for span in &line.spans {
+        let style = span.style;
+        for g in span.content.graphemes(true) {
+            let w = g.width();
+            let end = col + w;
+            if end <= from {
+                col = end;
+                continue;
+            }
+            if col < from {
+                let n = (end - from).min(width - used);
+                push(&" ".repeat(n), style);
+                used += n;
+                col = end;
+                continue;
+            }
+            if used + w > width {
+                break;
+            }
+            push(g, style);
+            used += w;
+            col = end;
+        }
+        if used >= width {
+            break;
+        }
+    }
+    if used < width {
+        push(&" ".repeat(width - used), pad);
+    }
+    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
+}
+
 /// Draw the pane in `area` (half the screen or all of it).
 pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Theme, hint: &str) {
     let area = area.intersection(frame.area());
@@ -521,6 +576,14 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
     let current = pane.core.current_match().map(|i| i.wrapping_sub(top));
     let mut rows: Vec<Line> = Vec::with_capacity(inner.height.into());
     for (row, line) in visible.iter().enumerate() {
+        if pane.core.json_mode
+            && line.kind == LineKind::Text
+            && let Some(j) = crate::ndjson::parse_line(&line.text)
+        {
+            let styled = crate::ndjson::summary_spans(&j, base);
+            rows.push(Line::from(window_styled_line(&styled, from, w, base)));
+            continue;
+        }
         let (filter, search) = match line.kind {
             LineKind::Text => (
                 pane.core.filter_ranges(&line.text),
@@ -1139,5 +1202,44 @@ mod tests {
         assert_eq!(p.core.top(), 1);
         p.key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), &km);
         assert!(p.core.following());
+    }
+
+    #[test]
+    fn follow_view_ndjson_auto_mode_field_filter_and_toggle() {
+        let km = Keymap::preset("mdir").unwrap();
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        assert!(p.core.json_mode);
+        feed(
+            &mut p,
+            concat!(
+                "{\"ts\":\"12:00:00\",\"level\":\"info\",\"msg\":\"boot\"}\n",
+                "{\"ts\":\"12:00:01\",\"level\":\"error\",\"msg\":\"timeout\",\"req_id\":\"r1\"}\n",
+                "raw non-json line\n"
+            ),
+        );
+        let rows = draw(&mut p, 72, 8);
+        let joined = rows.join("\n");
+        assert!(joined.contains("[JSON]"), "{joined}");
+        assert!(joined.contains("[ERROR] timeout"), "{joined}");
+        assert!(joined.contains("raw non-json line"), "{joined}");
+
+        // jq-style field filter
+        p.core.set_filter("level=error req_id").unwrap();
+        while p.core.filtering() {
+            p.core.refilter(100);
+        }
+        let rows = draw(&mut p, 72, 8);
+        let joined = rows.join("\n");
+        assert!(joined.contains("[ERROR] timeout"), "{joined}");
+        assert!(!joined.contains("boot"), "{joined}");
+        assert!(!joined.contains("raw non-json line"), "{joined}");
+
+        // Toggle JSON mode off with Shift+J
+        p.key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT), &km);
+        assert!(!p.core.json_mode);
+        let rows = draw(&mut p, 72, 8);
+        let joined = rows.join("\n");
+        assert!(!joined.contains("[JSON]"), "{joined}");
+        assert!(joined.contains("\"level\":\"error\""), "{joined}");
     }
 }

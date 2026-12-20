@@ -136,14 +136,117 @@ struct MdView {
     max_width: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One pre-rendered row of an NDJSON document in the F3 viewer.
+#[derive(Debug, Clone, PartialEq)]
+enum JsonRow {
+    Summary(crate::ndjson::JsonLine),
+    Plain(String),
+}
+
+/// NDJSON view state for the F3 viewer (parallel to `MdView`).
+#[derive(Debug, Clone, PartialEq)]
+struct NdjsonView {
+    mode: crate::ndjson::RenderMode,
+    /// Active filter string (empty = none).
+    filter: Option<String>,
+    /// Pre-built display rows for the current `mode` and `filter`.
+    rows: Vec<JsonRow>,
+    /// Plain text copy of each row (for search, hscroll, and `lines()`).
+    plain: Vec<String>,
+    max_width: usize,
+}
+
+impl NdjsonView {
+    fn new(raw_lines: &[String]) -> Self {
+        let mut v = Self {
+            mode: crate::ndjson::RenderMode::Summary,
+            filter: None,
+            rows: Vec::new(),
+            plain: Vec::new(),
+            max_width: 0,
+        };
+        v.rebuild(raw_lines);
+        v
+    }
+
+    fn rebuild(&mut self, raw_lines: &[String]) {
+        use crate::ndjson::{self, RenderMode};
+        self.rows.clear();
+        self.plain.clear();
+        let parsed_filter = self.filter.as_deref().and_then(ndjson::parse_filter);
+        let fallback_re = parsed_filter
+            .as_ref()
+            .and(self.filter.as_deref())
+            .and_then(ndjson::compile_plain_fallback);
+        let substr_filter = match (&self.filter, &parsed_filter) {
+            (Some(q), None) if !q.is_empty() => Some(q.to_lowercase()),
+            _ => None,
+        };
+        let need_parse = parsed_filter.is_some() || self.mode != RenderMode::Raw;
+        for raw in raw_lines {
+            // Parse at most once per line, and skip parsing entirely in Raw mode with no field filter.
+            let parsed_json = if need_parse {
+                ndjson::parse_line(raw)
+            } else {
+                None
+            };
+            let keep = if let Some(ff) = &parsed_filter {
+                ff.matches_or_fallback(raw, parsed_json.as_ref(), fallback_re.as_ref())
+            } else if let Some(sub) = &substr_filter {
+                raw.to_lowercase().contains(sub)
+            } else {
+                true
+            };
+            if !keep {
+                continue;
+            }
+            match self.mode {
+                RenderMode::Summary => {
+                    if let Some(j) = parsed_json {
+                        self.plain.push(ndjson::summary_plain(&j));
+                        self.rows.push(JsonRow::Summary(j));
+                    } else {
+                        self.plain.push(raw.clone());
+                        self.rows.push(JsonRow::Plain(raw.clone()));
+                    }
+                }
+                RenderMode::Pretty => {
+                    if let Some(j) = parsed_json {
+                        for pl in ndjson::format_pretty(&j) {
+                            self.plain.push(pl.clone());
+                            self.rows.push(JsonRow::Plain(pl));
+                        }
+                    } else {
+                        self.plain.push(raw.clone());
+                        self.rows.push(JsonRow::Plain(raw.clone()));
+                    }
+                }
+                RenderMode::Raw => {
+                    self.plain.push(raw.clone());
+                    self.rows.push(JsonRow::Plain(raw.clone()));
+                }
+            }
+        }
+        self.max_width = self.plain.iter().map(|l| l.width()).max().unwrap_or(0);
+    }
+}
+
+/// Whether the viewer's input bar is editing search (`/`) or JSON filter (`f`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerInputKind {
+    Search,
+    Filter,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Viewer {
     pub path: PathBuf,
     pub content: Content,
     pub scroll: usize,
     pub hscroll: usize,
-    /// Text being typed after `/`; `Some` while the search input is open.
+    /// Text being typed after `/` or `f`; `Some` while the input bar is open.
     pub input: Option<String>,
+    input_kind: ViewerInputKind,
     pub query: Option<String>,
     /// Line of the current match (highlighted).
     pub match_line: Option<usize>,
@@ -161,6 +264,7 @@ pub struct Viewer {
     cols: usize,
     max_width: usize,
     md: Option<MdView>,
+    ndjson: Option<NdjsonView>,
 }
 
 impl Viewer {
@@ -171,6 +275,7 @@ impl Viewer {
             scroll: 0,
             hscroll: 0,
             input: None,
+            input_kind: ViewerInputKind::Search,
             query: None,
             match_line: None,
             notice: None,
@@ -182,6 +287,7 @@ impl Viewer {
             cols: 80,
             max_width: 0,
             md: None,
+            ndjson: None,
         }
     }
 
@@ -282,6 +388,7 @@ impl Viewer {
         self.lower = None;
         self.line_index.clear();
         self.md = None;
+        self.ndjson = None;
         self.content = match p {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -298,6 +405,10 @@ impl Viewer {
                         index: HashMap::new(),
                         max_width: 0,
                     });
+                } else if crate::ndjson::is_jsonl_path(&self.path)
+                    || crate::ndjson::looks_like_ndjson(&lines)
+                {
+                    self.ndjson = Some(NdjsonView::new(&lines));
                 }
                 Content::Text { lines, truncated }
             }
@@ -316,6 +427,9 @@ impl Viewer {
     }
 
     fn lines(&self) -> &[String] {
+        if let Some(nj) = &self.ndjson {
+            return &nj.plain;
+        }
         match (&self.content, &self.md) {
             (Content::Text { .. }, Some(m)) if !m.raw => &m.plain,
             (Content::Text { lines, .. }, _) => lines,
@@ -328,11 +442,49 @@ impl Viewer {
     }
 
     fn max_hscroll(&self) -> usize {
-        let widest = match &self.md {
-            Some(m) if !m.raw => m.max_width,
-            _ => self.max_width,
+        let widest = if let Some(nj) = &self.ndjson {
+            nj.max_width
+        } else {
+            match &self.md {
+                Some(m) if !m.raw => m.max_width,
+                _ => self.max_width,
+            }
         };
         widest.saturating_sub(self.cols)
+    }
+
+    fn rebuild_ndjson(&mut self) {
+        if let (Content::Text { lines, .. }, Some(nj)) = (&self.content, self.ndjson.as_mut()) {
+            nj.rebuild(lines);
+        }
+        self.scroll = 0;
+        self.hscroll = 0;
+        self.lower = None;
+        self.line_index.clear();
+        self.match_line = None;
+    }
+
+    /// Set or clear the NDJSON field filter (empty string clears it).
+    /// Ignored on Markdown files so the Markdown view is never shadowed.
+    pub fn set_json_filter(&mut self, expr: &str) {
+        if self.md.is_some() {
+            return;
+        }
+        if self.ndjson.is_none()
+            && let Content::Text { lines, .. } = &self.content
+        {
+            self.ndjson = Some(NdjsonView::new(lines));
+        }
+        if let Some(nj) = self.ndjson.as_mut() {
+            let trimmed = expr.trim();
+            nj.filter = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        self.rebuild_ndjson();
+    }
+
+    /// Active NDJSON render mode, if this viewer is showing NDJSON.
+    pub fn json_mode(&self) -> Option<crate::ndjson::RenderMode> {
+        self.ndjson.as_ref().map(|nj| nj.mode)
     }
 
     /// Apply a viewer-context action; returns true when the viewer should close.
@@ -351,7 +503,33 @@ impl Viewer {
             Action::ScrollRight => self.hscroll = (self.hscroll + HSTEP).min(self.max_hscroll()),
             Action::Search if !self.lines().is_empty() => {
                 self.notice = None;
+                self.input_kind = ViewerInputKind::Search;
                 self.input = Some(String::new());
+            }
+            Action::FollowFilter
+                if self.md.is_none() && matches!(self.content, Content::Text { .. }) =>
+            {
+                self.notice = None;
+                self.input_kind = ViewerInputKind::Filter;
+                let cur = self
+                    .ndjson
+                    .as_ref()
+                    .and_then(|nj| nj.filter.clone())
+                    .unwrap_or_default();
+                self.input = Some(cur);
+            }
+            Action::ToggleJson if self.md.is_none() => {
+                if let Some(nj) = self.ndjson.as_mut() {
+                    nj.mode = nj.mode.next();
+                    self.rebuild_ndjson();
+                } else if let Content::Text { lines, .. } = &self.content {
+                    self.ndjson = Some(NdjsonView::new(lines));
+                    self.scroll = 0;
+                    self.hscroll = 0;
+                    self.lower = None;
+                    self.line_index.clear();
+                    self.match_line = None;
+                }
             }
             Action::SearchNext if self.query.is_some() => {
                 self.find(self.match_line.map_or(self.scroll, |m| m + 1));
@@ -409,9 +587,16 @@ impl Viewer {
             }
             KeyCode::Enter => {
                 let q = self.input.take().unwrap_or_default();
-                if !q.is_empty() {
-                    self.query = Some(q);
-                    self.find(self.scroll);
+                match self.input_kind {
+                    ViewerInputKind::Search => {
+                        if !q.is_empty() {
+                            self.query = Some(q);
+                            self.find(self.scroll);
+                        }
+                    }
+                    ViewerInputKind::Filter => {
+                        self.set_json_filter(&q);
+                    }
                 }
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.push(c),
@@ -427,6 +612,13 @@ impl Viewer {
         let total = self.lines().len();
         let n = (self.scroll + 1).min(total);
         let mut s = format!("{n}/{total}");
+        if let Some(nj) = &self.ndjson {
+            s.push_str(&format!(" · [{}]", nj.mode.badge()));
+            if let Some(f) = &nj.filter {
+                let f = crate::compare_view::sanitize(f);
+                s.push_str(&crate::tr!(" · 필터: {f}", " · filter: {f}"));
+            }
+        }
         if *truncated {
             s.push_str(t(" · 잘림", " · truncated"));
         }
@@ -564,6 +756,56 @@ fn md_window(
     out
 }
 
+fn window_styled_spans(
+    line: &Line<'static>,
+    start: usize,
+    width: usize,
+    pad: Style,
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::text::Span;
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut col = 0;
+    let mut used = 0;
+    let mut push = |text: &str, style: Style| {
+        if let Some(last) = out.last_mut().filter(|(_, s)| *s == style) {
+            last.0.push_str(text);
+        } else {
+            out.push((text.to_string(), style));
+        }
+    };
+    for span in &line.spans {
+        let style = span.style;
+        for g in span.content.graphemes(true) {
+            let w = g.width();
+            let end = col + w;
+            if end <= start {
+                col = end;
+                continue;
+            }
+            if col < start {
+                let n = (end - start).min(width - used);
+                push(&" ".repeat(n), style);
+                used += n;
+                col = end;
+                continue;
+            }
+            if used + w > width {
+                break;
+            }
+            push(g, style);
+            used += w;
+            col = end;
+        }
+        if used >= width {
+            break;
+        }
+    }
+    if used < width {
+        push(&" ".repeat(width - used), pad);
+    }
+    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
+}
+
 pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str) {
     let area = frame.area();
     let (w, h) = (area.width as usize, area.height as usize);
@@ -591,6 +833,25 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
     let mut lines: Vec<Line> = vec![Line::styled(fit_width(&header, w), bar)];
 
     match &v.content {
+        Content::Text { .. } if v.ndjson.is_some() => {
+            let nj = v.ndjson.as_ref().expect("ndjson");
+            let hl = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+            for (i, row) in nj.rows.iter().enumerate().skip(v.scroll).take(v.rows) {
+                let is_match = v.match_line == Some(i);
+                match row {
+                    JsonRow::Summary(j) if !is_match => {
+                        let styled = crate::ndjson::summary_spans(j, base);
+                        let spans = window_styled_spans(&styled, v.hscroll, w, base);
+                        lines.push(Line::from(spans));
+                    }
+                    JsonRow::Summary(_) | JsonRow::Plain(_) => {
+                        let text = &nj.plain[i];
+                        let style = if is_match { hl } else { base };
+                        lines.push(Line::styled(window(text, v.hscroll, w), style));
+                    }
+                }
+            }
+        }
         Content::Text { .. } if v.formatted() => {
             let m = v.md.as_mut().expect("formatted");
             if m.lines.is_empty() && m.pending.0.is_some() {
@@ -659,8 +920,21 @@ pub fn render(frame: &mut Frame, v: &mut Viewer, theme: &Theme, close_hint: &str
         }
         lines.truncate(h - 1);
         let footer = match (&v.input, &v.notice) {
-            (Some(q), _) => format!(" /{q}_"),
+            (Some(q), _) => {
+                let q = crate::compare_view::sanitize(q);
+                match v.input_kind {
+                    ViewerInputKind::Search => format!(" /{q}_"),
+                    ViewerInputKind::Filter => crate::tr!(" 필터: {q}_", " Filter: {q}_"),
+                }
+            }
             (None, Some(n)) => format!(" {n}"),
+            (None, None) if v.ndjson.is_some() => {
+                let next_badge = v.ndjson.as_ref().unwrap().mode.next().badge();
+                crate::tr!(
+                    " {close_hint} · J: {next_badge} · f: 필터",
+                    " {close_hint} · J: {next_badge} · f: filter"
+                )
+            }
             (None, None) if v.md.is_some() => {
                 let to = if v.formatted() {
                     t("원문", "source")
@@ -1287,5 +1561,95 @@ mod en_tests {
             v.apply(Action::SearchNext);
             assert_eq!(v.notice.as_deref(), Some("Not found: zzz"));
         });
+    }
+
+    #[test]
+    fn ndjson_auto_detects_cycles_modes_filters_and_renders() {
+        let mut v = Viewer::loading(PathBuf::from("/var/log/app.jsonl"));
+        v.set_preview(Preview::Text {
+            lines: vec![
+                r#"{"ts":"10:00:00","level":"info","msg":"started"}"#.into(),
+                r#"{"ts":"10:00:01","level":"error","msg":"db down","req_id":"r7"}"#.into(),
+                "plain warning line".into(),
+            ],
+            truncated: false,
+        });
+        assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Summary));
+        assert_eq!(v.lines().len(), 3);
+        assert!(v.lines()[1].contains("[ERROR] db down"));
+
+        // Field filter narrows to the matching JSON line
+        v.set_json_filter("level=error req_id");
+        assert_eq!(v.lines().len(), 1);
+        assert!(v.lines()[0].contains("db down"));
+
+        // Render snapshot in Summary mode
+        let backend = ratatui::backend::TestBackend::new(80, 8);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let theme = crate::theme::resolve("mdir", &[]).0;
+        term.draw(|f| render(f, &mut v, &theme, "q")).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..8)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("[JSON]"), "{screen}");
+        assert!(screen.contains("[ERROR]"), "{screen}");
+        assert!(screen.contains("db down"), "{screen}");
+
+        // Cycle Summary -> Pretty -> Raw -> Summary (with Pretty & filter-footer snapshots)
+        v.apply(Action::ToggleJson);
+        assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Pretty));
+        assert!(v.lines().len() > 2);
+        assert_eq!(v.lines()[0], "{");
+        v.apply(Action::FollowFilter);
+        term.draw(|f| render(f, &mut v, &theme, "q")).unwrap();
+        let buf = term.backend().buffer();
+        let pretty_screen: String = (0..8)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pretty_screen.contains("[JSON+]"), "{pretty_screen}");
+        assert!(
+            pretty_screen.contains("level=error req_id_"),
+            "{pretty_screen}"
+        );
+        v.input = None;
+
+        v.apply(Action::ToggleJson);
+        assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Raw));
+        assert_eq!(v.lines().len(), 1);
+        assert!(v.lines()[0].starts_with('{'));
+
+        v.apply(Action::ToggleJson);
+        assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Summary));
+
+        // Pressing ToggleJson or FollowFilter on a Markdown file must not hide the Markdown view
+        let mut mdv = Viewer::loading(PathBuf::from("/docs/readme.md"));
+        mdv.set_preview(Preview::Text {
+            lines: vec!["# Title".into(), "body".into()],
+            truncated: false,
+        });
+        assert!(mdv.formatted());
+        mdv.apply(Action::ToggleJson);
+        assert_eq!(mdv.json_mode(), None);
+        mdv.apply(Action::FollowFilter);
+        assert!(mdv.input.is_none());
+        mdv.set_json_filter("level=error");
+        assert_eq!(mdv.json_mode(), None);
+        assert!(mdv.formatted());
+
+        // Plain/logfmt file in F3 viewer falls back to regex for field-like filters
+        let mut logv = Viewer::loading(PathBuf::from("/var/log/plain.log"));
+        logv.set_preview(Preview::Text {
+            lines: vec![
+                "ts=1 status=200 ok".into(),
+                "ts=2 STATUS=500 boom".into(),
+                r#"{"status":200,"note":"status=500"}"#.into(),
+            ],
+            truncated: false,
+        });
+        logv.set_json_filter("status=500");
+        assert_eq!(logv.lines(), &["ts=2 STATUS=500 boom".to_string()]);
     }
 }

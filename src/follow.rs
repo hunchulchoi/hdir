@@ -69,6 +69,17 @@ enum Seq {
 const HSTEP: usize = 8;
 
 #[derive(Debug)]
+enum LineFilter {
+    Regex(Regex),
+    /// Field filter for JSON object lines, with a regex fallback for non-JSON lines
+    /// so plain/logfmt filters like `status=500` keep matching plain log lines.
+    Json {
+        filter: crate::ndjson::FieldFilter,
+        fallback: Option<Regex>,
+    },
+}
+
+#[derive(Debug)]
 pub struct Follow {
     lines: VecDeque<Line>,
     /// Sequence number of `lines[0]`; the n-th line ever made has number n.
@@ -85,7 +96,10 @@ pub struct Follow {
     cut: bool,
     cur_w: usize,
 
-    filter: Option<(String, Regex)>,
+    filter: Option<(String, LineFilter)>,
+    /// Render JSON object lines as colored one-line summaries (auto for `.jsonl`/`.ndjson`,
+    /// toggled with `ToggleJson`).
+    pub json_mode: bool,
     /// A new filter is still going through the older lines: those below this
     /// number have not been looked at (and are not in `shown`).
     scan_low: Option<u64>,
@@ -112,10 +126,15 @@ impl Default for Follow {
     }
 }
 
-fn passes(filter: &Option<(String, Regex)>, line: &Line) -> bool {
+fn passes(filter: &Option<(String, LineFilter)>, line: &Line) -> bool {
     match filter {
         None => true,
-        Some((_, re)) => line.kind == LineKind::Marker || re.is_match(&line.text),
+        Some(_) if line.kind == LineKind::Marker => true,
+        Some((_, LineFilter::Regex(re))) => re.is_match(&line.text),
+        Some((_, LineFilter::Json { filter, fallback })) => {
+            let parsed = crate::ndjson::parse_line(&line.text);
+            filter.matches_or_fallback(&line.text, parsed.as_ref(), fallback.as_ref())
+        }
     }
 }
 
@@ -162,6 +181,7 @@ impl Follow {
             cut: false,
             cur_w: 0,
             filter: None,
+            json_mode: false,
             scan_low: None,
             query: None,
             match_seq: None,
@@ -634,7 +654,14 @@ impl Follow {
                 .collect();
             return Ok(());
         }
-        self.filter = Some((pat.to_string(), build(pat)?));
+        let compiled = match crate::ndjson::parse_filter(pat) {
+            Some(filter) => LineFilter::Json {
+                filter,
+                fallback: crate::ndjson::compile_plain_fallback(pat),
+            },
+            None => LineFilter::Regex(build(pat)?),
+        };
+        self.filter = Some((pat.to_string(), compiled));
         self.shown.clear();
         self.scan_low = Some(self.next_seq());
         Ok(())
@@ -678,11 +705,22 @@ impl Follow {
         self.filter.as_ref().map(|(p, _)| p.as_str())
     }
 
+    pub fn toggle_json(&mut self) {
+        self.json_mode = !self.json_mode;
+    }
+
     /// Where the filter matches in `text` (for highlighting).
     pub fn filter_ranges(&self, text: &str) -> Vec<Range<usize>> {
-        self.filter
-            .as_ref()
-            .map_or_else(Vec::new, |(_, re)| ranges(re, text))
+        match self.filter.as_ref() {
+            Some((_, LineFilter::Regex(re))) => ranges(re, text),
+            Some((
+                _,
+                LineFilter::Json {
+                    fallback: Some(re), ..
+                },
+            )) if crate::ndjson::parse_line(text).is_none() => ranges(re, text),
+            _ => Vec::new(),
+        }
     }
 
     // ------------------------------------------------------------- search
@@ -1454,5 +1492,28 @@ mod tests {
         many(&mut f, MAX_LINES, MAX_LINES + 5);
         // line 0 is gone: nothing can keep it, the view starts at what is left
         assert_eq!(visible(&f, 3), ["line 5", "line 6", "line 7"]);
+    }
+
+    #[test]
+    fn follow_field_like_filter_still_matches_plain_logfmt_lines() {
+        let mut f = Follow::new();
+        f.feed(
+            b"ts=1 status=200 path=/ok\n\
+              ts=2 STATUS=500 path=/boom\n\
+              {\"status\":500,\"msg\":\"json err\"}\n\
+              {\"status\":200,\"note\":\"status=500\"}\n",
+        );
+        f.set_filter("status=500").unwrap();
+        while f.filtering() {
+            f.refilter(100);
+        }
+        assert_eq!(
+            f.texts(),
+            vec![
+                "ts=2 STATUS=500 path=/boom",
+                "{\"status\":500,\"msg\":\"json err\"}"
+            ]
+        );
+        assert!(!f.filter_ranges("ts=2 STATUS=500 path=/boom").is_empty());
     }
 }
