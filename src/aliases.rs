@@ -663,7 +663,8 @@ pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `value` for the command line of `quote`. A value that starts with `-`
 /// gets `./` in front so a command cannot read it as an option.
 fn quote_arg(value: &str, quote: Quote) -> Result<String, String> {
-    let safe = if value.starts_with('-') {
+    // `less +!cmd` and `vim +!cmd` run a command
+    let safe = if value.starts_with(['-', '+']) {
         format!("./{value}")
     } else {
         value.to_string()
@@ -815,34 +816,30 @@ fn has_placeholder(text: &str) -> bool {
     PLACEHOLDERS.iter().any(|p| text.contains(p))
 }
 
-/// The base name of a command word, lower case, without `.exe`.
-fn command_base(word: &str) -> String {
-    let w = word.trim_start_matches(['(', '$', '`', '&']);
-    let w = w.trim_matches(['\'', '"']);
-    let base = w
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(w)
-        .to_ascii_lowercase();
-    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+/// The name of a command word: no folder, no quotes.
+fn command_name(word: &str) -> &str {
+    let w = word.trim_matches(['\'', '"']);
+    w.rsplit(['/', '\\']).next().unwrap_or(w)
 }
 
-/// Why a template with placeholders is refused, and for sh-like shells the
-/// one form that is allowed for running code.
-fn grammar_error(q: Quote, why: String) -> String {
-    let base = crate::tr!(
-        "자리표시자는 단순한 명령에서만 쓸 수 있음: {why}",
-        "Placeholders work in simple commands only: {why}"
-    );
-    if q == Quote::PowerShell {
-        return base;
+/// `name` without the ending Windows adds to programs.
+fn no_exe(name: &str) -> &str {
+    for end in [".exe", ".cmd"] {
+        if let Some(cut) = name.len().checked_sub(end.len())
+            && name.is_char_boundary(cut)
+            && name[cut..].eq_ignore_ascii_case(end)
+        {
+            return &name[..cut];
+        }
     }
-    format!(
-        "{base}. {}",
-        crate::tr!(
-            "고정된 스크립트는 sh -c '스크립트 \"$1\"' _ {{file}} 꼴로 쓸 수 있음",
-            "Fixed code can use the form sh -c 'script \"$1\"' _ {{file}}"
-        )
+    name
+}
+
+/// Why a template with placeholders is refused.
+fn grammar_error(why: String) -> String {
+    crate::tr!(
+        "자리표시자를 쓸 수 없는 명령: {why}",
+        "Placeholders cannot be used here: {why}"
     )
 }
 
@@ -850,92 +847,9 @@ fn grammar_error(q: Quote, why: String) -> String {
 /// (inside a closed sh or fish single-quoted string it is only text).
 const CODE_STARTS: &[&str] = &["$(", "${", "$[", "$'", "$\"", "((", "<(", ">(", "<<"];
 const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\"", "<#"];
-const CODE_WORDS: &[&str] = &[
-    "eval",
-    "iex",
-    "invoke-expression",
-    "let",
-    "source",
-    ".",
-    "ssh",
-    "su",
-    "watch",
-    "wsl",
-    "cmd",
-    "adb",
-];
-const SH_LIKE: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh"];
-const SHELLS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "dash",
-    "ksh",
-    "pwsh",
-    "powershell",
-];
-/// Programs, besides the shells, that run code read from their input.
-const INTERPRETERS: &[&str] = &[
-    "python",
-    "pypy",
-    "perl",
-    "ruby",
-    "irb",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "php",
-    "lua",
-    "luajit",
-    "tclsh",
-    "osascript",
-    "r",
-    "rscript",
-    "julia",
-    "ghci",
-    "at",
-    "batch",
-    "busybox",
-];
-
-/// A shell or an interpreter, with or without a version (`python3.12`).
-fn runs_input(base: &str) -> bool {
-    let name = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    SHELLS.contains(&name) || CODE_WORDS.contains(&base) || INTERPRETERS.contains(&name)
-}
-
-const WRAPPERS: &[&str] = &[
-    "sudo",
-    "doas",
-    "env",
-    "command",
-    "builtin",
-    "exec",
-    "time",
-    "timeout",
-    "nohup",
-    "nice",
-    "ionice",
-    "setsid",
-    "stdbuf",
-    "xargs",
-    "sshpass",
-    "parallel",
-    "find",
-    "start",
-    "start-process",
-];
-const KEYWORDS: &[&str] = &[
-    "for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac",
-    "in", "function", "select", "foreach", "switch", "try", "catch", "finally", "begin", "end",
-    "and", "or", "not", "trap",
-];
-
 /// Split `t` into the words of its simple commands, refusing every construct
-/// that is not one (see [`check_grammar`]).
-/// Each command with its words, and whether a `|` feeds it.
+/// that is not one (see [`check_grammar`]). Returns each command with its
+/// words, and whether a `|` feeds it.
 fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String> {
     let ps = q == Quote::PowerShell;
     let mut parts: Vec<(bool, Vec<String>)> = vec![(false, Vec::new())];
@@ -1010,8 +924,17 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String>
                     open = Some(c);
                     word.push(c);
                 }
-                c if c.is_ascii_whitespace() && c != '\n' => end_word(&mut parts, &mut word),
-                ';' | '\n' | '|' | '&' => {
+                c if c.is_ascii_whitespace() && !matches!(c, '\n' | '\r') => {
+                    end_word(&mut parts, &mut word)
+                }
+                '\n' | '\r' if rest.trim().is_empty() => end_word(&mut parts, &mut word),
+                '\n' | '\r' => {
+                    return Err(crate::tr!(
+                        "줄바꿈은 쓸 수 없음",
+                        "a line break is not allowed"
+                    ));
+                }
+                ';' | '|' | '&' => {
                     let next = rest[step..].chars().next();
                     if c == '&' && word.ends_with(['<', '>']) {
                         word.push(c); // 2>&1
@@ -1070,23 +993,14 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String>
     Ok(parts)
 }
 
-fn is_assignment(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(n, _)| {
-        n.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-fn plain_command(w: &str) -> bool {
+/// A command word made of plain characters only, so that the shell runs what
+/// is written (`s\h` is `sh` for a Unix shell).
+fn plain_command(w: &str, q: Quote) -> bool {
     !w.is_empty()
         && w.chars().all(|c| {
             c.is_alphanumeric()
-                || matches!(
-                    c,
-                    '.' | '_' | '/' | '\\' | ':' | '-' | '+' | '@' | '%' | '~'
-                )
+                || matches!(c, '.' | '_' | '/' | '-' | '+')
+                || (q == Quote::PowerShell && matches!(c, '\\' | ':'))
         })
 }
 
@@ -1098,11 +1012,15 @@ fn fully_quoted(w: &str) -> bool {
         && !w[1..w.len() - 1].contains(b[0] as char)
 }
 
-/// One simple command: its command word must be plain text and not one that
-/// runs its arguments as code.
-/// The name of the command (no folder or quotes), when it is allowed.
-/// `piped`: it reads what another command prints.
-fn check_command(part: &[String], q: Quote, piped: bool) -> Result<String, String> {
+/// Is this command nothing but `cd {dir}`?
+fn is_cd(part: &[String]) -> bool {
+    part.len() == 2 && ["cd", "set-location"].contains(&part[0].to_ascii_lowercase().as_str())
+}
+
+/// One simple command of a template with placeholders: it must be on the list
+/// of commands that take names as data. `free`: it gets no placeholder and
+/// cannot see one, so only its form is checked. Returns the command's name.
+fn check_command(part: &[String], q: Quote, piped: bool, free: bool) -> Result<String, String> {
     let ps = q == Quote::PowerShell;
     let mut words: Vec<&str> = Vec::new();
     let mut skip_target = false;
@@ -1117,112 +1035,64 @@ fn check_command(part: &[String], q: Quote, piped: bool) -> Result<String, Strin
         }
         words.push(w);
     }
-    let mut k = 0;
-    while !ps && words.get(k).is_some_and(|w| is_assignment(w)) {
-        k += 1;
+    let mut words = words.as_slice();
+    let call = ps && words.first() == Some(&"&");
+    // `sudo rm {file}`: sudo itself, without options, only hands it on
+    if call || (!ps && words.len() > 1 && words[0] == "sudo") {
+        words = &words[1..];
     }
-    let Some(&first) = words.get(k) else {
+    let Some((&first, args)) = words.split_first() else {
         return Ok(String::new());
     };
-    let (cw, from) = if ps && first == "&" {
-        match words.get(k + 1) {
-            Some(p) if plain_command(p) || fully_quoted(p) => (*p, k + 2),
-            _ => {
-                return Err(crate::tr!(
-                    "& 뒤에는 프로그램 경로만 올 수 있음",
-                    "after & only a program path may follow"
-                ));
-            }
-        }
-    } else {
-        (first, k + 1)
-    };
-    let call = ps && first == "&";
-    if !call && !plain_command(cw) {
+    let name = command_name(first);
+    if free {
+        return Ok(name.to_string());
+    }
+    if !(plain_command(first, q) || (call && fully_quoted(first))) {
         return Err(crate::tr!(
-            "명령 이름 {cw} 가 단순한 글자가 아님",
-            "the command word {cw} is not plain text"
+            "명령 이름 {first} 가 단순한 글자가 아님",
+            "the command word {first} is not plain text"
         ));
     }
-    let base = command_base(cw);
-    if KEYWORDS.contains(&base.as_str()) {
-        return Err(crate::tr!(
-            "{base} 는 셸 예약어라 쓸 수 없음",
-            "{base} is a shell keyword"
-        ));
-    }
-    let rest = &words[from..];
-    let code = |option: &str| {
-        let what = format!("{base} {option}");
-        let what = what.trim_end();
-        Err(crate::tr!(
-            "{what} 는 받은 글자를 코드로 읽음",
-            "{what} reads what it gets as code"
-        ))
-    };
-    // `echo rm {file} | sh`: what comes through the pipe may be run, also by
-    // way of `sh -c 'sh'` or `sh /dev/stdin`
-    if piped
-        && (runs_input(&base)
-            || (WRAPPERS.contains(&base.as_str())
-                && rest.iter().any(|w| runs_input(&command_base(w)))))
-    {
-        return Err(crate::tr!(
-            "파이프로 받은 글자를 코드로 읽을 수 있는 명령은 쓸 수 없음",
-            "a command after | that can run what it reads is not allowed"
-        ));
-    }
-    if SH_LIKE.contains(&base.as_str()) {
-        let flag = rest
-            .iter()
-            .position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'));
-        if let Some(f) = flag {
-            // sh -c '<fixed script>' _ {file}: the names are only parameters
-            let safe = rest.get(f + 1).is_some_and(|sc| {
-                sc.len() >= 2 && sc.starts_with('\'') && sc.ends_with('\'') && !has_placeholder(sc)
-            }) && rest[..=f + 1].iter().all(|a| !has_placeholder(a));
-            if !safe {
-                return code("-c");
-            }
-        }
-    } else if matches!(base.as_str(), "pwsh" | "powershell") {
-        let file = rest.iter().any(|a| {
-            let f = a.trim_start_matches(['-', '/']).to_ascii_lowercase();
-            a.starts_with(['-', '/']) && !f.is_empty() && "file".starts_with(&f)
+    let bare = if ps { no_exe(name) } else { name };
+    if !crate::alias_commands::allowed(bare, ps, piped) {
+        return Err(if piped {
+            crate::tr!(
+                "| 뒤의 {name} 은(는) 허용 목록에 없음 (README의 별칭 부분 참고)",
+                "{name} after | is not on the list of allowed commands (see the README)"
+            )
+        } else {
+            crate::tr!(
+                "{name} 은(는) 허용 목록에 없음 (README의 별칭 부분 참고)",
+                "{name} is not on the list of allowed commands (see the README)"
+            )
         });
-        if !file {
-            return code("-Command");
-        }
-    } else if CODE_WORDS.contains(&base.as_str()) {
-        return code("");
     }
-    if WRAPPERS.contains(&base.as_str()) {
-        // `.` after a wrapper is the folder (`find .`, `sudo cp {file} .`)
-        for w in rest.iter().filter(|w| **w != ".") {
-            let b = command_base(w);
-            if CODE_WORDS.contains(&b.as_str()) || SHELLS.contains(&b.as_str()) {
-                return Err(crate::tr!(
-                    "{base} 뒤의 {b} 는 인자를 코드로 읽을 수 있음",
-                    "{b} after {base} can read its arguments as code"
-                ));
-            }
-        }
+    if let Some(a) = crate::alias_commands::code_argument(bare, args) {
+        return Err(crate::tr!(
+            "{name} 의 {a} 는 다른 명령을 실행할 수 있음",
+            "{a} can make {name} run another command"
+        ));
     }
     // with its `.exe`: `cp.exe` is a program, `cp` a cmdlet
-    let name = cw.trim_matches(['\'', '"']);
-    Ok(name.rsplit(['/', '\\']).next().unwrap_or(name).to_string())
+    Ok(name.to_string())
 }
 
 /// A template with placeholders must be simple commands joined by `;` `|`
 /// `||` `&&` (and a final `&`), with plain words, whole quoted strings and
-/// words made of placeholders. Anything else (substitutions, subshells,
-/// blocks, keywords, commands that run their arguments as code) is refused.
+/// words made of placeholders, and every command must be on the list of
+/// [`crate::alias_commands`]. Anything else is refused. One exception: when
+/// the only placeholders are in `cd {dir}`, the commands after it are the
+/// user's own (they never see the name).
 /// Returns the command name for each `{sel}`, in order.
 fn check_grammar(template: &str, q: Quote) -> Result<Vec<String>, String> {
-    let parts = split_commands(template, q).map_err(|why| grammar_error(q, why))?;
+    let parts = split_commands(template, q).map_err(grammar_error)?;
+    let holds = |part: &[String]| part.iter().any(|w| has_placeholder(w));
+    let only_cd = parts.iter().all(|(_, p)| !holds(p) || is_cd(p));
     let mut sel_commands = Vec::new();
     for (piped, part) in &parts {
-        let name = check_command(part, q, *piped).map_err(|why| grammar_error(q, why))?;
+        let free = only_cd && !*piped && !holds(part);
+        let name = check_command(part, q, *piped, free).map_err(grammar_error)?;
         let sels: usize = part.iter().map(|w| w.matches("{sel}").count()).sum();
         sel_commands.extend(std::iter::repeat_n(name, sels));
     }
@@ -1311,7 +1181,7 @@ fn expand_word(
             joined.push_str(t);
         }
     }
-    if joined.starts_with('-') && matches!(parts.first(), Some((true, _))) {
+    if joined.starts_with(['-', '+']) && matches!(parts.first(), Some((true, _))) {
         joined.insert_str(0, "./");
     }
     Ok(ps_single_quote(&joined))
@@ -1675,8 +1545,8 @@ mod tests {
             ..ExpandContext::default()
         };
         assert_eq!(
-            expand_template("x {file}", &odd).unwrap(),
-            "x '한글 \u{2019}\u{2019}파일\".txt'"
+            expand_template("ls {file}", &odd).unwrap(),
+            "ls '한글 \u{2019}\u{2019}파일\".txt'"
         );
     }
 
@@ -1717,8 +1587,8 @@ mod tests {
             ..ExpandContext::default()
         };
         assert_eq!(
-            expand_template("x {file}", &c).unwrap(),
-            "x 'a\\\\b it\\'s'"
+            expand_template("ls {file}", &c).unwrap(),
+            "ls 'a\\\\b it\\'s'"
         );
     }
 
@@ -1824,7 +1694,7 @@ mod tests {
         s.upsert("gs", "git status -sb").unwrap();
         s.upsert("diff", "code --diff {file} {other}").unwrap();
         s.upsert("ls", "ls {dir} {file}").unwrap();
-        s.upsert("loop", "loop {file}").unwrap();
+        s.upsert("du", "du {file}").unwrap();
         s.upsert("chain", "gs").unwrap();
         let ex = |input: &str| expand_cmdline(input, &s, ctx);
         assert_eq!(
@@ -1842,7 +1712,7 @@ mod tests {
         );
         // expanded once, not again
         assert_eq!(ex("chain").unwrap().as_deref(), Some("gs"));
-        assert_eq!(ex("loop").unwrap().as_deref(), Some("loop 'my file.txt'"));
+        assert_eq!(ex("du").unwrap().as_deref(), Some("du 'my file.txt'"));
         assert_eq!(ex("unknown arg").unwrap(), None);
         assert_eq!(ex("").unwrap(), None);
         // the context is only asked for when a placeholder needs it
@@ -1876,8 +1746,8 @@ mod tests {
             "cp 'my file.txt' 'my file.bak'"
         );
         assert_eq!(
-            expand_template("tool --out={dir}\\{name}.txt", &c).unwrap(),
-            "tool '--out=C:\\w d\\my file.txt'"
+            expand_template("cp --out={dir}\\{name}.txt", &c).unwrap(),
+            "cp '--out=C:\\w d\\my file.txt'"
         );
         // sh keeps its own joining
         let sh = ExpandContext {
@@ -2201,19 +2071,10 @@ mod tests {
                 assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
             }
         }
-        // the safe form and plain programs stay allowed
-        for tpl in [
-            "sh -c 'cat \"$1\"' _ {file}",
-            "bash -c 'for f in \"$@\"; do wc \"$f\"; done' _ {sel}",
-            "pwsh -NoProfile -File x.ps1 {file}",
-            "echo eval {file}",
-            "grep -c x {file}",
-        ] {
+        for tpl in ["echo eval {file}", "grep -c x {file}"] {
             let r = expand_template(tpl, &with_quote(Quote::Sh));
             assert!(r.is_ok(), "{tpl}: {r:?}");
         }
-        let line = expand_template("sh -c 'cat \"$1\"' _ {file}", &with_quote(Quote::Sh)).unwrap();
-        assert_eq!(line, "sh -c 'cat \"$1\"' _ 'my file.txt'");
     }
 
     #[test]
@@ -2265,8 +2126,8 @@ mod tests {
     fn a_parameter_with_a_colon_value_cannot_hold_a_placeholder_in_powershell() {
         let c = with_quote(Quote::PowerShell);
         assert!(expand_template("Get-Item -Path:{file}", &c).is_err());
-        assert!(expand_template("Get-Item -Path:{file}", &with_quote(Quote::Sh)).is_ok());
-        assert!(expand_template("tool x={dir}", &c).is_ok());
+        assert!(expand_template("ls -Path:{file}", &with_quote(Quote::Sh)).is_ok());
+        assert!(expand_template("echo x={dir}", &c).is_ok());
     }
 
     #[test]
@@ -2299,8 +2160,6 @@ mod tests {
         "cp {file} {other}",
         "grep -n \"a b\" {file} | less",
         "grep '[[:space:]]' {file}",
-        "sudo chown me {file}",
-        "Copy-Item {file} {other}",
         "explorer {dir}",
         "cd {dir} && git status",
         "sort {file} > out.txt 2>&1",
@@ -2308,7 +2167,7 @@ mod tests {
         "cp {file} {name}_백업.txt",
         "cp {file} {name}-사본.txt",
         "echo a; echo {file} || echo b",
-        "sh -c 'cat \"$1\"' _ {file}",
+        "cat {file}\n",
     ];
 
     #[test]
@@ -2320,15 +2179,25 @@ mod tests {
             }
         }
         for q in [Quote::Sh, Quote::Fish] {
-            for tpl in ["cat {file} &", "x=1 y=2 ls {file}"] {
+            for tpl in [
+                "cat {file} &",
+                "sudo chown me {file}",
+                "sudo cp {file} .",
+                "/usr/bin/git add {file}",
+            ] {
                 assert!(expand_template(tpl, &with_quote(q)).is_ok(), "{q:?} {tpl}");
             }
         }
-        assert!(expand_template("x=1 ls {file}", &with_quote(Quote::PowerShell)).is_err());
+        for q in [Quote::Sh, Quote::PowerShell] {
+            assert!(expand_template("x=1 ls {file}", &with_quote(q)).is_err());
+        }
+        assert!(expand_template("Copy-Item {file} x", &with_quote(Quote::Sh)).is_err());
         assert!(expand_template("cat {file} & echo x", &with_quote(Quote::Sh)).is_err());
         // a native call operator before a program path
         let ps = with_quote(Quote::PowerShell);
-        assert!(expand_template("& 'C:\\Tools\\x.exe' {file}", &ps).is_ok());
+        assert!(expand_template("& 'C:\\My Tools\\ffmpeg.exe' -i {file}", &ps).is_ok());
+        assert!(expand_template("& 'C:\\My Tools\\x.exe' {file}", &ps).is_err());
+        assert!(expand_template("Copy-Item {file} {other}", &ps).is_ok());
         assert!(expand_template("& $x {file}", &ps).is_err());
         assert!(expand_template("& ({file})", &ps).is_err());
     }
@@ -2452,12 +2321,11 @@ mod tests {
     }
 
     #[test]
-    fn a_separator_may_touch_a_placeholder_and_a_dot_is_a_folder_after_a_wrapper() {
+    fn a_separator_may_touch_a_placeholder() {
         for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
             for tpl in [
                 "cd {dir}; git status",
                 "cat {file}| less",
-                "sudo cp {file} .",
                 "find . -name {file}",
             ] {
                 let r = expand_template(tpl, &with_quote(q));
@@ -2472,54 +2340,110 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_that_reads_its_commands_from_a_pipe_is_refused() {
+    fn only_commands_on_the_list_get_a_name_or_read_one_from_a_pipe() {
         for tpl in [
+            // through a pipe
             "echo rm {file} | sh",
-            "echo rm {file} | bash -s",
-            "echo rm {file} | bash -s x",
             "echo rm {file} | sh -c 'sh'",
-            "echo rm {file} | sh /dev/stdin",
             "echo rm {file} | bash /dev/fd/0",
             "echo {file} |python3",
-            "echo {file} | /usr/bin/python3.12 -",
-            "echo {file} | perl -w",
-            "echo {file} | node",
-            "echo {file} | sudo ruby",
-            "echo {file} | env A=1 php",
+            "echo {file} | tcsh",
+            "echo {file} | mksh",
+            "echo {file} |\nsh",
+            "echo {file} | s\\h",
+            "echo {file} | taskset -c 0 sh",
+            "echo {file} | unbuffer sh",
+            "echo {file} | caffeinate -i sh",
+            "echo {file} | chroot / sh",
+            "echo {file} | env -S 'sh -s'",
+            "echo {file} | sudo sh",
+            "echo {file} | awk '{system($0)}'",
+            "echo {file} | sed e",
+            "echo {file} | make -f -",
+            "echo {file} | xargs rm",
+            "echo {file} | rm x",
+            "echo {file} | cat | sh",
+            // as an argument
+            "sh -c 'cat \"$1\"' _ {file}",
+            "sh -c 'eval \"$1\"' _ {file}",
+            "python3 -c {file}",
+            "perl -e {file}",
+            "node -e {file}",
+            "php -r {file}",
+            "busybox sh -c {file}",
+            "awk {file}",
+            "bash {file}",
+            "sudo -u me cat {file}",
+            "sudo sh {file}",
+            "mytool {file}",
+            "find . -name {file} -exec sh x",
+            "tar --to-command=sh -xf {file}",
+            "git -c core.pager=x log {file}",
+            "git {name}",
+            // a file in between
+            "echo {file} > r.sh; sh r.sh",
+            "echo {file} > r.sh && ./r.sh",
+            "cat {file}\nsh",
         ] {
-            assert!(
-                expand_template(tpl, &with_quote(Quote::Sh)).is_err(),
-                "{tpl}"
-            );
+            for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
+            }
         }
         for tpl in [
-            "bash {file}",
-            "cd {dir} && bash",
-            "cat {file}&",
-            "python3 {file}",
-            "python3 {file} | less",
-            "cat {file} | grep python",
+            "echo {file} | % x",
+            "echo {file} | ForEach-Object 'Invoke-Expression $_'",
+            "echo {file} | node.exe",
+            "Start-Process {file}",
         ] {
-            assert!(
-                expand_template(tpl, &with_quote(Quote::Sh)).is_ok(),
-                "{tpl}"
-            );
+            let r = expand_template(tpl, &with_quote(Quote::PowerShell));
+            assert!(r.is_err(), "{tpl}: {r:?}");
+        }
+        for tpl in [
+            "cat {file} | grep python",
+            "cat {file} | sort | uniq -c | head -5 > {name}.txt",
+            "find {dir} -name sh",
+            "git --no-pager log {file}",
+            "cat {file}&",
+        ] {
+            let r = expand_template(tpl, &with_quote(Quote::Sh));
+            assert!(r.is_ok(), "{tpl}: {r:?}");
         }
         assert!(expand_template("cat {file}&", &with_quote(Quote::PowerShell)).is_err());
-        for tpl in [
-            "echo {file} | pwsh -File -",
-            "echo {file} | python",
-            "echo {file} | node.exe",
-        ] {
-            assert!(
-                expand_template(tpl, &with_quote(Quote::PowerShell)).is_err(),
-                "{tpl}"
+    }
+
+    #[test]
+    fn after_cd_into_the_folder_the_commands_are_the_users_own() {
+        for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+            for tpl in ["cd {dir} && cargo test", "cd {other}; make all; bash"] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_ok(), "{q:?} {tpl}: {r:?}");
+            }
+            for tpl in [
+                "cd {dir} && make {name}",
+                "cd {dir} > x; sh x",
+                "cd {dir} | sh",
+                "cd {dir} && echo x | sh",
+            ] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_plus_is_not_an_editor_command() {
+        for q in [Quote::Sh, Quote::PowerShell] {
+            let c = ExpandContext {
+                file: text("+!touch x"),
+                quote: q,
+                ..ps_ctx()
+            };
+            assert_eq!(
+                expand_template("vim {file}", &c).unwrap(),
+                "vim './+!touch x'"
             );
         }
-        let err = with_lang(Lang::En, || {
-            expand_template("eval echo {file}", &with_quote(Quote::Sh)).unwrap_err()
-        });
-        assert!(err.contains("only: eval reads"), "{err}");
     }
 
     #[test]
@@ -2545,19 +2469,18 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_the_reason_and_offers_the_sh_c_form_for_sh_like_shells() {
-        let sh = with_lang(Lang::En, || {
-            expand_template("eval echo {file}", &with_quote(Quote::Sh)).unwrap_err()
-        });
-        assert!(sh.contains("eval") && sh.contains("sh -c '"), "{sh}");
-        let ps = with_lang(Lang::En, || {
-            expand_template("eval echo {file}", &with_quote(Quote::PowerShell)).unwrap_err()
-        });
-        assert!(ps.contains("eval") && !ps.contains("sh -c '"), "{ps}");
-        let quoted = with_lang(Lang::En, || {
-            expand_template("echo \"{file}\"", &with_quote(Quote::Sh)).unwrap_err()
-        });
-        assert!(quoted.to_lowercase().contains("quote"), "{quoted}");
+    fn a_refusal_names_the_word_that_is_not_allowed() {
+        for (tpl, word) in [
+            ("eval echo {file}", "eval"),
+            ("cat {file} | tcsh -f", "tcsh"),
+            ("tar --to-command=x -xf {file}", "--to-command=x"),
+            ("echo \"{file}\"", "quote"),
+        ] {
+            let err = with_lang(Lang::En, || {
+                expand_template(tpl, &with_quote(Quote::Sh)).unwrap_err()
+            });
+            assert!(err.contains(word) && !err.contains("sh -c"), "{err}");
+        }
     }
 
     #[test]

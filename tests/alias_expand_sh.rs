@@ -42,13 +42,13 @@ fn accepted_templates_hand_sh_exactly_the_name_whatever_it_holds() {
             };
             let lead = if name.starts_with('-') { "./" } else { "" };
             for (tpl, want) in [
-                ("arg {file}", vec![format!("[{lead}{name}]")]),
+                ("echo {file}", vec![format!("[{lead}{name}]")]),
                 (
-                    "arg {name}.bak {dir}",
+                    "echo {name}.bak {dir}",
                     vec![format!("[{lead}{name}.bak]"), "[/tmp/w d]".into()],
                 ),
                 (
-                    "arg {sel}",
+                    "echo {sel}",
                     vec![format!("[{lead}{name}]"), "[second one]".into()],
                 ),
             ] {
@@ -57,7 +57,7 @@ fn accepted_templates_hand_sh_exactly_the_name_whatever_it_holds() {
                     continue;
                 }
                 let code = format!(
-                    "arg() {{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; }}; {line}"
+                    "echo() {{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; }}; {line}"
                 );
                 let out = Command::new("sh").args(["-c", &code]).output().unwrap();
                 let text = String::from_utf8_lossy(&out.stdout).to_string();

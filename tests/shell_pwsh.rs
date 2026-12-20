@@ -414,18 +414,18 @@ fn expanded_lines_hand_programs_the_right_arguments() {
         let func = "function f { $args | ForEach-Object { '[' + $_ + ']' } }; f";
         for (tpl, want) in [
             (
-                "x {dir}/{file}",
-                vec!["[x]", "[C:\\w d/it's a 한글 file.txt]"],
+                "echo {dir}/{file}",
+                vec!["[echo]", "[C:\\w d/it's a 한글 file.txt]"],
             ),
-            ("x {name}.bak", vec!["[x]", "[my file.bak]"]),
+            ("echo {name}.bak", vec!["[echo]", "[my file.bak]"]),
             (
-                "x {file} {other}",
-                vec!["[x]", "[it's a 한글 file.txt]", "[D:\\other dir]"],
+                "echo {file} {other}",
+                vec!["[echo]", "[it's a 한글 file.txt]", "[D:\\other dir]"],
             ),
-            ("x {sel}", vec!["[x]", "[a b.txt]", "[c.txt]"]),
+            ("echo {sel}", vec!["[echo]", "[a b.txt]", "[c.txt]"]),
             (
-                "x out={dir}\\{name}.txt x",
-                vec!["[x]", "[out=C:\\w d\\my file.txt]", "[x]"],
+                "echo out={dir}\\{name}.txt x",
+                vec!["[echo]", "[out=C:\\w d\\my file.txt]", "[x]"],
             ),
         ] {
             let line = expand_template(tpl, &ctx).unwrap();
@@ -726,21 +726,21 @@ fn accepted_templates_hand_programs_exactly_the_name_whatever_it_holds() {
             let lead = if name.starts_with('-') { "./" } else { "" };
             for (tpl, want) in [
                 (
-                    "arg {file}",
-                    vec!["[arg]".into(), format!("[{lead}{name}]")],
+                    "echo {file}",
+                    vec!["[echo]".into(), format!("[{lead}{name}]")],
                 ),
                 (
-                    "arg {name}.bak {dir}",
+                    "echo {name}.bak {dir}",
                     vec![
-                        "[arg]".into(),
+                        "[echo]".into(),
                         format!("[{lead}{name}.bak]"),
                         "[C:\\w d]".into(),
                     ],
                 ),
                 (
-                    "arg {sel}",
+                    "echo {sel}",
                     vec![
-                        "[arg]".into(),
+                        "[echo]".into(),
                         format!("[{lead}{name}]"),
                         "[second one]".into(),
                     ],

@@ -43158,7 +43158,8 @@ mod tests {
             app.aliases.add("gs", "git status -sb").unwrap();
             app.aliases.add("show", "echo {file}").unwrap();
             app.aliases.add("all", "echo {sel}").unwrap();
-            app.aliases.add("loop", "gs {name}").unwrap();
+            app.aliases.add("wc", "git status -s").unwrap();
+            app.aliases.add("loop", "wc {name}").unwrap();
             app.shell_path = OsString::from("/bin/sh");
             app.run_command_line("gs --porcelain");
             assert_eq!(
@@ -43175,7 +43176,7 @@ mod tests {
             app.run_command_line("loop");
             assert_eq!(
                 app.pending_shell.take().map(|j| j.cmd).as_deref(),
-                Some("gs 'it'\\''s a 한글'")
+                Some("wc 'it'\\''s a 한글'")
             );
             // powershell doubles the quote, cmd.exe has no safe quoting
             app.shell_path = OsString::from("pwsh");
