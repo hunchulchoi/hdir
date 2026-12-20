@@ -169,6 +169,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "로그 따라가기 (tail -f, 커서 파일)",
             "Follow the file as it grows (tail -f)",
         ),
+        Action::DiskUsage => (
+            "디스크 사용량 분석 (큰 항목 찾기)",
+            "Disk usage (find what is big)",
+        ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),

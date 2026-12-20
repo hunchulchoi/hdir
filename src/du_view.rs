@@ -1,0 +1,801 @@
+//! The disk usage pane on the screen: the rows the worker of `du` reports
+//! (biggest first, with a bar and a share), the cursor, and its drawing.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::compare_view::sanitize;
+use crate::du::{self, Kind, Msg, Row, Scan};
+use crate::i18n::t;
+use crate::keymap::{Action, Context, Keymap};
+use crate::theme::Theme;
+use crate::ui::{fit_width, human_size, tail_width};
+
+/// One `tick` works about this long, so the screen keeps answering keys.
+const TICK_BUDGET: Duration = Duration::from_millis(15);
+
+/// What a key asks of the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    None,
+    Close,
+    /// Focus goes back to the file panel (and full screen ends).
+    Unfocus,
+    /// The active panel goes to this entry.
+    Jump(PathBuf),
+    /// Delete this entry (the app asks first).
+    Delete(PathBuf),
+}
+
+pub struct DuPane {
+    /// The folder shown.
+    pub root: PathBuf,
+    /// Where the pane was opened: it does not go above.
+    start: PathBuf,
+    rows: Vec<Row>,
+    /// Indexes into `rows`, biggest first.
+    order: Vec<usize>,
+    /// A position in `order`.
+    cursor: usize,
+    top: usize,
+    /// Rows the last drawing showed (what PageUp / PageDown move by).
+    page: usize,
+    /// Put the cursor on this name when the rows arrive.
+    keep: Option<OsString>,
+    scan: Option<Scan>,
+    running: bool,
+    error: Option<String>,
+    /// Full screen asked for (a narrow window shows it full anyway).
+    pub full: bool,
+    /// Keys go to the pane.
+    pub focused: bool,
+}
+
+impl DuPane {
+    /// Count the children of `root` on a new worker thread.
+    pub fn open(root: PathBuf) -> Self {
+        let scan = Scan::spawn(root.clone());
+        Self::with_scan(root, scan)
+    }
+
+    pub fn with_scan(root: PathBuf, scan: Scan) -> Self {
+        Self {
+            start: root.clone(),
+            root,
+            rows: Vec::new(),
+            order: Vec::new(),
+            cursor: 0,
+            top: 0,
+            page: 10,
+            keep: None,
+            scan: Some(scan),
+            running: true,
+            error: None,
+            full: false,
+            focused: false,
+        }
+    }
+
+    /// Take what the worker has sent; true when something visible changed.
+    pub fn tick(&mut self) -> bool {
+        let Some(scan) = self.scan.take() else {
+            return false;
+        };
+        let start = Instant::now();
+        let mut changed = false;
+        loop {
+            match scan.rx.try_recv() {
+                Ok(msg) => {
+                    changed = true;
+                    if let Msg::End { error, .. } = &msg {
+                        self.running = false;
+                        self.error = error.clone();
+                    }
+                    du::apply(&mut self.rows, &msg);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // a worker that ended without saying so
+                    changed |= self.running;
+                    self.running = false;
+                    break;
+                }
+            }
+            if start.elapsed() >= TICK_BUDGET {
+                break;
+            }
+        }
+        self.scan = Some(scan);
+        if changed {
+            self.resort();
+        }
+        changed
+    }
+
+    /// Order the rows again; the cursor stays on its name.
+    fn resort(&mut self) {
+        let want = match (&self.keep, self.rows.is_empty()) {
+            (Some(_), false) => self.keep.take(),
+            _ => self.selected().map(|r| r.name.clone()),
+        };
+        self.order = du::sort_order(&self.rows);
+        self.cursor = want
+            .and_then(|n| self.order.iter().position(|&i| self.rows[i].name == n))
+            .unwrap_or(self.cursor)
+            .min(self.order.len().saturating_sub(1));
+    }
+
+    pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        let plain = key.modifiers == KeyModifiers::NONE;
+        // Esc is "cancel a job" in the panel's table: here it closes
+        let action = if plain && key.code == KeyCode::Esc {
+            Some(Action::Cancel)
+        } else {
+            km.lookup(Context::Panel, &key)
+        };
+        match action {
+            Some(Action::CursorUp) => self.move_by(-1),
+            Some(Action::CursorDown) => self.move_by(1),
+            Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
+            Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
+            Some(Action::Home) => self.cursor = 0,
+            Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
+            Some(Action::Enter) => {
+                return match self.selected() {
+                    Some(r) if r.kind == Kind::Dir => {
+                        self.descend();
+                        Outcome::None
+                    }
+                    _ => self.jump(),
+                };
+            }
+            Some(Action::Edit) => return self.jump(),
+            Some(Action::Parent) => self.parent(),
+            Some(Action::View) => self.full = !self.full,
+            Some(Action::Cancel) if self.full => self.full = false,
+            Some(Action::Cancel | Action::Quit | Action::DiskUsage) => return Outcome::Close,
+            Some(Action::SwitchPanel) => return Outcome::Unfocus,
+            Some(Action::Delete) => {
+                return self.selected_path().map_or(Outcome::None, Outcome::Delete);
+            }
+            None if plain && key.code == KeyCode::Char('o') => return self.jump(),
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    fn jump(&self) -> Outcome {
+        self.selected_path().map_or(Outcome::None, Outcome::Jump)
+    }
+
+    fn move_by(&mut self, d: isize) {
+        let last = self.order.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(d).min(last);
+    }
+
+    /// Count the folder under the cursor.
+    fn descend(&mut self) {
+        if let Some(path) = self.selected_path() {
+            self.begin(path, None);
+        }
+    }
+
+    /// Count the folder above, unless this is where the pane started.
+    fn parent(&mut self) {
+        if self.root == self.start {
+            return;
+        }
+        if let Some(up) = self.root.parent().map(PathBuf::from) {
+            let came_from = self.root.file_name().map(OsString::from);
+            self.begin(up, came_from);
+        }
+    }
+
+    /// A new folder: the old rows go, the old worker stops.
+    fn begin(&mut self, root: PathBuf, keep: Option<OsString>) {
+        self.scan = Some(Scan::spawn(root.clone()));
+        self.root = root;
+        self.rows.clear();
+        self.order.clear();
+        self.cursor = 0;
+        self.top = 0;
+        self.keep = keep;
+        self.running = true;
+        self.error = None;
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn selected(&self) -> Option<&Row> {
+        self.order.get(self.cursor).map(|&i| &self.rows[i])
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        self.selected().map(|r| self.root.join(&r.name))
+    }
+
+    pub fn total(&self) -> u64 {
+        self.rows.iter().map(|r| r.size).sum()
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Count the same folder again (after a delete or a move). The rows
+    /// stay on screen until the new ones are listed.
+    pub fn refresh(&mut self) {
+        self.keep = self.selected().map(|r| r.name.clone());
+        self.scan = Some(Scan::spawn(self.root.clone()));
+        self.running = true;
+        self.error = None;
+    }
+}
+
+/// The key hint for the footer, from the live keymap: spelled out where it
+/// fits in `width` columns, else closer together.
+pub fn hint(km: &Keymap, width: usize) -> String {
+    let key = |a: Action| {
+        if a == Action::Cancel {
+            // the panel's table has Esc for jobs; here it closes
+            return "Esc".to_string();
+        }
+        km.keys_for(Context::Panel, a)
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let items = [
+        (Action::Enter, t("하위", "into")),
+        (Action::Parent, t("상위", "up")),
+        (Action::Edit, t("이동", "go")),
+        (Action::Delete, t("삭제", "del")),
+        (Action::View, t("전체", "full")),
+        (Action::SwitchPanel, t("패널", "panel")),
+        (Action::Cancel, t("닫기", "close")),
+    ]
+    .map(|(a, what)| (key(a), what));
+    let long = items
+        .iter()
+        .map(|(k, what)| format!("{k} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if long.width() <= width {
+        return long;
+    }
+    // too narrow: how to leave matters more than how to look around
+    let mut short = String::new();
+    for drop in [&[][..], &[4], &[4, 5], &[2, 4, 5], &[0, 1, 2, 4, 5]] {
+        short = items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, (k, what))| format!("{k}:{what}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if short.width() <= width {
+            break;
+        }
+    }
+    short
+}
+
+/// One row as text, exactly `width` columns: marker, name, size, share, bar.
+/// The marker says `~` still counting, `!` something unreadable, `@` another
+/// device (not entered).
+pub fn row_text(row: &Row, total: u64, max: u64, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let marker = if row.errors > 0 {
+        '!'
+    } else if row.other_dev {
+        '@'
+    } else if !row.done {
+        '~'
+    } else {
+        ' '
+    };
+    let bar_w = width.saturating_sub(30).min(12);
+    let bar = if bar_w > 0 {
+        format!(" {}", du::bar_text(row.size, max, bar_w))
+    } else {
+        String::new()
+    };
+    let mut label = sanitize(&row.name.to_string_lossy());
+    if row.kind == Kind::Dir {
+        label.push('/');
+    }
+    if row.errors > 0 {
+        label.push_str(&format!(" !{}", row.errors));
+    }
+    let tail = format!(
+        " {:>7} {:>6}{bar}",
+        human_size(row.size),
+        du::percent_text(row.size, total)
+    );
+    let room = width.saturating_sub(1 + tail.width());
+    fit_width(&format!("{marker}{}{tail}", fit_width(&label, room)), width)
+}
+
+fn title_text(p: &DuPane, width: usize) -> String {
+    let kind = if du::ALLOCATED {
+        t("할당 크기", "allocated")
+    } else {
+        t("실제 크기", "apparent")
+    };
+    let progress = if p.running {
+        let dirs = p
+            .rows
+            .iter()
+            .filter(|r| r.kind == Kind::Dir && !r.other_dev);
+        let all = dirs.clone().count();
+        let done = dirs.filter(|r| r.done).count();
+        format!("{} {done}/{all}", t("계산 중", "counting"))
+    } else if let Some(e) = &p.error {
+        sanitize(e)
+    } else {
+        t("완료", "done").to_string()
+    };
+    let rest = format!(" · {kind} · {} · {progress} ", human_size(p.total()));
+    let label = t("디스크 사용량", "Disk usage");
+    let room = width
+        .saturating_sub(label.width() + rest.width() + 2)
+        .max(8);
+    let path = tail_width(&sanitize(&p.root.to_string_lossy()), room);
+    format!(" {label}: {path}{rest}")
+}
+
+pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, hint: &str) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let focused = pane.focused || pane.full;
+    let border = if focused {
+        theme.border_active
+    } else {
+        theme.border
+    };
+    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
+    if focused {
+        border_style = border_style.add_modifier(Modifier::BOLD);
+    }
+    let title = fit_width(
+        &title_text(pane, usize::from(area.width).saturating_sub(2)),
+        usize::from(area.width).saturating_sub(2),
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title.trim_end().to_string())
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let body = usize::from(inner.height).saturating_sub(1);
+    pane.page = body.max(1);
+    // keep the cursor on the screen
+    if pane.cursor < pane.top {
+        pane.top = pane.cursor;
+    } else if body > 0 && pane.cursor >= pane.top + body {
+        pane.top = pane.cursor + 1 - body;
+    }
+    let total = pane.total();
+    let max = pane.rows.iter().map(|r| r.size).max().unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::with_capacity(inner.height.into());
+    for pos in pane.top..(pane.top + body).min(pane.order.len()) {
+        let r = &pane.rows[pane.order[pos]];
+        let style = if pos == pane.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else if r.kind == Kind::Dir {
+            base.fg(theme.dir)
+        } else {
+            base
+        };
+        lines.push(Line::styled(row_text(r, total, max, w), style));
+    }
+    while lines.len() < body {
+        lines.push(Line::styled(" ".repeat(w), base));
+    }
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    lines.push(Line::styled(fit_width(&format!(" {hint}"), w), bar));
+    lines.truncate(inner.height.into());
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::du::{Kind, Msg};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use std::fs;
+    use std::sync::mpsc;
+    use unicode_width::UnicodeWidthStr;
+
+    fn km() -> Keymap {
+        Keymap::preset("mdir").unwrap()
+    }
+
+    fn th() -> Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    fn row(name: &str, kind: Kind, size: u64, done: bool) -> Row {
+        Row {
+            name: name.into(),
+            kind,
+            size,
+            errors: 0,
+            done,
+            other_dev: false,
+        }
+    }
+
+    /// A pane fed by the returned sender instead of a worker.
+    fn fed(root: &str) -> (DuPane, mpsc::Sender<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        (DuPane::with_scan(root.into(), Scan::detached(rx)), tx)
+    }
+
+    fn names(p: &DuPane) -> Vec<String> {
+        p.order
+            .iter()
+            .map(|&i| p.rows[i].name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn press(p: &mut DuPane, code: KeyCode) -> Outcome {
+        p.key(KeyEvent::new(code, KeyModifiers::NONE), &km())
+    }
+
+    fn listed(p: &mut DuPane, tx: &mpsc::Sender<Msg>) {
+        tx.send(Msg::Listed(vec![
+            row("small", Kind::File, 10, true),
+            row("dir", Kind::Dir, 100, false),
+            row("한글 파일.bin", Kind::File, 50, true),
+        ]))
+        .unwrap();
+        assert!(p.tick());
+    }
+
+    /// A real folder, a real worker: wait until it ends.
+    fn settle(p: &mut DuPane) {
+        let start = Instant::now();
+        while p.running() {
+            p.tick();
+            assert!(start.elapsed() < Duration::from_secs(20), "no end");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn tree() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().canonicalize().unwrap();
+        fs::create_dir_all(r.join("big/inner")).unwrap();
+        fs::write(r.join("big/inner/f"), vec![b'x'; 200_000]).unwrap();
+        fs::write(r.join("big/g"), vec![b'x'; 100_000]).unwrap();
+        fs::create_dir(r.join("small")).unwrap();
+        fs::write(r.join("it's a file.txt"), "x").unwrap();
+        (t, r)
+    }
+
+    #[test]
+    fn rows_appear_as_results_come_in_and_the_cursor_stays_on_its_name() {
+        let (mut p, tx) = fed("/x");
+        assert!(p.running() && p.rows().is_empty());
+        listed(&mut p, &tx);
+        assert_eq!(names(&p), ["dir", "한글 파일.bin", "small"]);
+        press(&mut p, KeyCode::Down);
+        assert_eq!(p.selected().unwrap().name, "한글 파일.bin");
+        // the folder grows past everything: the order changes, the cursor not
+        tx.send(Msg::Size {
+            id: 2,
+            size: 500,
+            errors: 0,
+            done: false,
+        })
+        .unwrap();
+        assert!(p.tick());
+        // id 2 is "한글 파일.bin" (a file, done): sizes of done rows stay
+        assert_eq!(names(&p), ["dir", "한글 파일.bin", "small"]);
+        tx.send(Msg::Size {
+            id: 1,
+            size: 20,
+            errors: 0,
+            done: true,
+        })
+        .unwrap();
+        tx.send(Msg::Size {
+            id: 0,
+            size: 10,
+            errors: 0,
+            done: true,
+        })
+        .unwrap();
+        assert!(p.tick());
+        assert_eq!(names(&p), ["dir", "한글 파일.bin", "small"]);
+        assert_eq!(p.total(), 100 + 50 + 10);
+        // a growing folder passes the others
+        let (mut p, tx) = fed("/x");
+        tx.send(Msg::Listed(vec![
+            row("a", Kind::Dir, 1, false),
+            row("b", Kind::File, 50, true),
+        ]))
+        .unwrap();
+        p.tick();
+        assert_eq!(names(&p), ["b", "a"]);
+        press(&mut p, KeyCode::End);
+        assert_eq!(p.selected().unwrap().name, "a");
+        tx.send(Msg::Size {
+            id: 0,
+            size: 500,
+            errors: 0,
+            done: false,
+        })
+        .unwrap();
+        p.tick();
+        assert_eq!(names(&p), ["a", "b"], "it passed the other one");
+        assert_eq!(p.selected().unwrap().name, "a", "the cursor went with it");
+        assert_eq!(p.cursor, 0);
+    }
+
+    #[test]
+    fn the_run_ends_with_its_end_message_and_an_error_is_kept() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        assert!(p.running());
+        tx.send(Msg::End {
+            cancelled: false,
+            error: None,
+        })
+        .unwrap();
+        assert!(p.tick());
+        assert!(!p.running());
+        let (mut p, tx) = fed("/x");
+        tx.send(Msg::End {
+            cancelled: false,
+            error: Some("denied".into()),
+        })
+        .unwrap();
+        p.tick();
+        assert!(!p.running());
+        assert_eq!(p.error.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn the_cursor_keys_move_and_stop_at_the_ends() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        assert_eq!(p.cursor, 0);
+        press(&mut p, KeyCode::Up);
+        assert_eq!(p.cursor, 0);
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Down);
+        assert_eq!(p.cursor, 2);
+        press(&mut p, KeyCode::Home);
+        assert_eq!(p.cursor, 0);
+        press(&mut p, KeyCode::End);
+        assert_eq!(p.cursor, 2);
+        p.page = 2;
+        press(&mut p, KeyCode::PageUp);
+        assert_eq!(p.cursor, 0);
+        press(&mut p, KeyCode::PageDown);
+        assert_eq!(p.cursor, 2);
+    }
+
+    #[test]
+    fn enter_on_a_folder_counts_it_and_backspace_returns_but_not_above_the_start() {
+        let (_t, r) = tree();
+        let mut p = DuPane::open(r.clone());
+        settle(&mut p);
+        assert_eq!(names(&p)[0], "big", "the biggest first");
+        assert_eq!(press(&mut p, KeyCode::Enter), Outcome::None);
+        assert_eq!(p.root, r.join("big"));
+        assert!(p.rows().is_empty() || p.running(), "counted anew");
+        settle(&mut p);
+        assert_eq!(names(&p), ["inner", "g"]);
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(p.root, r.join("big/inner"));
+        settle(&mut p);
+        press(&mut p, KeyCode::Backspace);
+        assert_eq!(p.root, r.join("big"));
+        settle(&mut p);
+        assert_eq!(
+            p.selected().unwrap().name,
+            "inner",
+            "back on where it came from"
+        );
+        press(&mut p, KeyCode::Backspace);
+        settle(&mut p);
+        assert_eq!(p.root, r);
+        assert_eq!(press(&mut p, KeyCode::Backspace), Outcome::None);
+        assert_eq!(p.root, r, "not above the start");
+    }
+
+    #[test]
+    fn enter_on_a_file_and_the_jump_keys_ask_the_app_to_go_there() {
+        let (_t, r) = tree();
+        let mut p = DuPane::open(r.clone());
+        settle(&mut p);
+        press(&mut p, KeyCode::Home);
+        while p.selected().unwrap().name != "it's a file.txt" {
+            press(&mut p, KeyCode::Down);
+        }
+        assert_eq!(
+            press(&mut p, KeyCode::Enter),
+            Outcome::Jump(r.join("it's a file.txt"))
+        );
+        press(&mut p, KeyCode::Home);
+        for code in [KeyCode::F(4), KeyCode::Char('o')] {
+            assert_eq!(
+                press(&mut p, code),
+                Outcome::Jump(r.join("big")),
+                "{code:?}"
+            );
+        }
+        assert_eq!(p.root, r, "a jump stays here");
+    }
+
+    #[test]
+    fn escape_q_and_the_open_key_close_tab_leaves_and_f8_deletes_the_selection() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        assert_eq!(press(&mut p, KeyCode::Esc), Outcome::Close);
+        assert_eq!(press(&mut p, KeyCode::Char('q')), Outcome::Close);
+        assert_eq!(
+            p.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), &km()),
+            Outcome::Close
+        );
+        assert_eq!(press(&mut p, KeyCode::Tab), Outcome::Unfocus);
+        assert_eq!(
+            press(&mut p, KeyCode::F(8)),
+            Outcome::Delete(PathBuf::from("/x/dir"))
+        );
+        p.full = true;
+        assert_eq!(
+            press(&mut p, KeyCode::Esc),
+            Outcome::None,
+            "leaves full screen"
+        );
+        assert!(!p.full);
+        press(&mut p, KeyCode::F(3));
+        assert!(p.full, "F3 toggles full screen");
+        assert_eq!(press(&mut p, KeyCode::Char('z')), Outcome::None);
+    }
+
+    #[test]
+    fn the_vim_keys_move_too() {
+        let vim = Keymap::preset("vim").unwrap();
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        p.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &vim);
+        assert_eq!(p.cursor, 1);
+        p.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &vim);
+        assert_eq!(p.cursor, 0);
+    }
+
+    #[test]
+    fn rows_are_text_with_a_marker_name_size_share_and_bar() {
+        let dir = row("sub", Kind::Dir, 2048, true);
+        let t = row_text(&dir, 4096, 4096, 40);
+        assert!(t.width() == 40, "{t:?} {}", t.width());
+        assert!(
+            t.contains("sub/") && t.contains("2.0K") && t.contains("50.0%"),
+            "{t}"
+        );
+        assert!(t.contains('█') && t.contains('░'), "{t}");
+        // counting: a marker, an error count, another device
+        let busy = row_text(&row("sub", Kind::Dir, 10, false), 100, 100, 40);
+        assert!(busy.starts_with('~'), "{busy}");
+        let bad = Row {
+            errors: 3,
+            ..row("sub", Kind::Dir, 10, true)
+        };
+        let t = row_text(&bad, 100, 100, 40);
+        assert!(t.starts_with('!') && t.contains("!3"), "{t}");
+        let mount = Row {
+            other_dev: true,
+            ..row("mnt", Kind::Dir, 10, true)
+        };
+        assert!(row_text(&mount, 100, 100, 40).starts_with('@'));
+        // a long name is cut, a narrow row has no bar
+        let long = row(
+            "가나다라마바사아자차카타파하".repeat(4).as_str(),
+            Kind::File,
+            1,
+            true,
+        );
+        let t = row_text(&long, 10, 10, 30);
+        assert_eq!(t.width(), 30, "{t}");
+        assert!(!t.contains('█') && !t.contains('░'), "{t}");
+        assert_eq!(row_text(&long, 10, 10, 0), "");
+    }
+
+    fn draw(p: &mut DuPane, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, f.area(), p, &th(), "Esc close"))
+            .unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += sym.width().max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_pane_draws_title_rows_bars_and_the_footer() {
+        let (mut p, tx) = fed("/data");
+        listed(&mut p, &tx);
+        let s = draw(&mut p, 60, 8);
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[0].contains("/data"), "{s}");
+        assert!(
+            lines[0].contains(if cfg!(unix) { "할당" } else { "실제" })
+                || lines[0].contains("llocated")
+                || lines[0].contains("pparent"),
+            "{s}"
+        );
+        assert!(lines[0].contains("0/1"), "progress while counting: {s}");
+        assert!(
+            lines[1].contains("dir/") && lines[1].contains("100B"),
+            "{s}"
+        );
+        assert!(lines[1].contains("62.5%"), "{s}");
+        assert!(lines[2].contains("한글 파일.bin"), "{s}");
+        assert!(lines[3].contains("small"), "{s}");
+        assert!(lines[1].contains('█'), "{s}");
+        assert!(lines[6].contains("Esc close"), "the footer: {s}");
+        // the cursor row is drawn in the cursor colours
+        let mut t = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        t.draw(|f| render(f, f.area(), &mut p, &th(), "h")).unwrap();
+        assert_eq!(t.backend().buffer()[(5, 1)].bg, th().cursor_bg);
+        assert_ne!(t.backend().buffer()[(5, 2)].bg, th().cursor_bg);
+    }
+
+    #[test]
+    fn the_pane_scrolls_to_keep_the_cursor_visible_and_survives_tiny_areas() {
+        let (mut p, tx) = fed("/data");
+        tx.send(Msg::Listed(
+            (0..30)
+                .map(|i| row(&format!("n{i:02}"), Kind::File, 1000 - i, true))
+                .collect(),
+        ))
+        .unwrap();
+        p.tick();
+        press(&mut p, KeyCode::End);
+        let s = draw(&mut p, 40, 8);
+        assert!(s.contains("n29") && !s.contains("n00 "), "{s}");
+        for (w, h) in [(0, 0), (1, 1), (3, 2), (10, 3)] {
+            draw(&mut p, w, h);
+        }
+    }
+}

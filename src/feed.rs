@@ -245,6 +245,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // renaming a whole selection is not done yet (it takes one folder);
         // a permanent delete checks against the folder's listing on screen
         ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
+        // a list has no folder whose children could be measured
+        DiskUsage => Some(ListBlock::Unsupported),
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -277,15 +279,15 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | FollowLog | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath
-        | Checksum | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
-        | ToggleEqual | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll
-        | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
-        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2
-        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack
-        | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel => None,
+        | FollowLog | DiskUsage | FollowPause | FollowFilter | FollowFull | CycleColumns
+        | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear
+        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde
+        | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown | Expand | Collapse
+        | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search
+        | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel => None,
     }
 }
 
@@ -595,6 +597,12 @@ mod tests {
         ] {
             assert_eq!(list_block(a, true, false), None, "{a:?}");
         }
+        // measuring needs a folder: not on a list, and no matter on the other side
+        assert_eq!(
+            list_block(Action::DiskUsage, true, false),
+            Some(ListBlock::Unsupported)
+        );
+        assert_eq!(list_block(Action::DiskUsage, false, true), None);
         // following a log acts on the cursor file, wherever the list is
         assert_eq!(list_block(Action::FollowLog, true, true), None);
         assert_eq!(list_block(Action::FollowLog, false, true), None);
