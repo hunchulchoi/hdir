@@ -8,7 +8,7 @@ use std::process::Command;
 
 const FAKE_HDIR: &str = r#"
 if ($args[0] -ne '--cwd-file') { exit 64 }
-[System.IO.File]::WriteAllText($env:FAKE_ARGS, ($args[2..($args.Count)] -join '|'))
+[System.IO.File]::WriteAllText($env:FAKE_ARGS, (@($args | Select-Object -Skip 2) -join '|'))
 if ($null -ne $env:FAKE_DIR) {
     [System.IO.File]::WriteAllText($args[1], $env:FAKE_DIR, (New-Object System.Text.UTF8Encoding $false))
 }
@@ -559,5 +559,112 @@ fn h_is_defined_and_keeps_the_exit_code_when_the_aliases_file_throws() {
             out.contains("rc=3 defined=True warned=True"),
             "{host}\n{out}"
         );
+    }
+}
+
+/// `. hdir.ps1` with a config folder of its own and the fake hdir first in PATH.
+fn loader_prelude(e: &Env, appdata: &Path, rc: i32) -> String {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/hdir.ps1");
+    format!(
+        "$env:APPDATA='{}'; $env:FAKE_ARGS='{}'; $env:FAKE_RC='{rc}'; \
+         $env:PATH='{}' + ';' + $env:PATH; . '{}'; ",
+        appdata.display(),
+        e.args.display(),
+        e.bin.display(),
+        src.display()
+    )
+}
+
+#[test]
+fn built_in_aliases_survive_every_reload_through_the_real_loader() {
+    for host in hosts() {
+        let e = env();
+        let base = e.start.parent().unwrap().to_path_buf();
+        let appdata = base.join("appdata");
+        fs::create_dir_all(appdata.join("hdir")).unwrap();
+        let names = ["ls", "cp", "echo", "dir", "cat", "gc"];
+        let items: Vec<(String, String)> = names
+            .iter()
+            .map(|n| (n.to_string(), format!("Write-Output ours-{n}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = items
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let full = export_ps1(&e, &refs);
+        fs::copy(&full, appdata.join("hdir/aliases.ps1")).unwrap();
+        let empty_src = export_ps1(&e, &[]);
+        let empty = base.join("empty.ps1");
+        fs::copy(&empty_src, &empty).unwrap();
+        let list = names.join("','");
+        let code = format!(
+            "$ErrorActionPreference='Stop'; $WarningPreference='Stop'; {} \
+             function chk($tag) {{ foreach ($n in '{list}') {{ \
+               [Console]::WriteLine($tag + ' ' + $n + '=' + (Get-Alias -Name $n -Scope Global).Definition + '|' + (& $n)) }} }}; \
+             chk 'load0'; \
+             foreach ($i in 1..3) {{ _hdir_load_aliases; chk \"reload$i\" }}; \
+             Copy-Item -LiteralPath '{}' -Destination '{}' -Force; \
+             _hdir_load_aliases; \
+             foreach ($n in '{list}') {{ [Console]::WriteLine('off ' + $n + '=' + (Get-Alias -Name $n -Scope Global).Definition) }}",
+            loader_prelude(&e, &appdata, 0),
+            empty.display(),
+            appdata.join("hdir/aliases.ps1").display()
+        );
+        let out = host_run(host, &e, &code);
+        for tag in ["load0", "reload1", "reload2", "reload3"] {
+            for n in names {
+                assert!(
+                    out.contains(&format!("{tag} {n}=_hdir_a_{n}|ours-{n}")),
+                    "{host} {tag} {n}\n{out}"
+                );
+            }
+        }
+        for (n, real) in [
+            ("ls", "Get-ChildItem"),
+            ("cp", "Copy-Item"),
+            ("echo", "Write-Output"),
+            ("dir", "Get-ChildItem"),
+            ("cat", "Get-Content"),
+            ("gc", "Get-Content"),
+        ] {
+            assert!(
+                out.contains(&format!("off {n}={real}")),
+                "{host} {n}\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_export_and_the_loader_work_under_strict_mode() {
+    for host in hosts() {
+        let e = env();
+        let base = e.start.parent().unwrap().to_path_buf();
+        let appdata = base.join("appdata");
+        fs::create_dir_all(appdata.join("hdir")).unwrap();
+        let full = export_ps1(
+            &e,
+            &[
+                ("gg", "Write-Output hello"),
+                ("ls", "ls -Name"),
+                ("cp", "Write-Output mine"),
+                ("nt", "Write-Output hi @args # note"),
+            ],
+        );
+        fs::copy(&full, appdata.join("hdir/aliases.ps1")).unwrap();
+        let code = format!(
+            "Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'; $WarningPreference='Stop'; {} \
+             _hdir_load_aliases; _hdir_load_aliases; \
+             [Console]::WriteLine('gg=' + (gg)); \
+             [Console]::WriteLine('cp=' + (cp)); \
+             [Console]::WriteLine('ls=ok' + @(ls).Count); \
+             [Console]::WriteLine('nt=' + ((nt there) -join '|')); \
+             h one; [Console]::WriteLine('rc=' + $LASTEXITCODE)",
+            loader_prelude(&e, &appdata, 3)
+        );
+        let out = host_run(host, &e, &code);
+        for want in ["gg=hello", "cp=mine", "ls=ok", "nt=hi|there", "rc=3"] {
+            assert!(out.contains(want), "{host}: {want}\n{out}");
+        }
     }
 }

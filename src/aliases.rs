@@ -425,7 +425,7 @@ pub fn render_fish(store: &AliasStore) -> String {
 /// handed to it. With `;`, `|`, `&` or a line break the input has no single
 /// place to go, so the alias then ignores it.
 fn ps_single_command(cmd: &str) -> bool {
-    !cmd.contains([';', '|', '&', '\n', '\r', '{', '}'])
+    !cmd.contains([';', '|', '&', '\n', '\r', '{', '}', '#'])
 }
 
 /// The text of the function body of alias `name` in PowerShell: the command
@@ -473,10 +473,10 @@ pub fn render_ps1(store: &AliasStore) -> String {
         "if (Test-Path Function:_hdir_clear_aliases) {".into(),
         "    _hdir_clear_aliases".into(),
         "}".into(),
-        "if (-not $global:_hdir_orig) { $global:_hdir_orig = @{} }".into(),
+        "if (-not (Test-Path Variable:global:_hdir_orig)) { $global:_hdir_orig = @{} }".into(),
         "function global:_hdir_undo_alias {".into(),
         "    param([string]$Name)".into(),
-        "    $a = Get-Alias -Name $Name -ErrorAction SilentlyContinue".into(),
+        "    $a = Get-Alias -Name $Name -Scope Global -ErrorAction SilentlyContinue".into(),
         "    if ($a -and $a.Definition -like '_hdir_a_*') { Remove-Item -LiteralPath \"Alias:$Name\" -Force -ErrorAction SilentlyContinue }".into(),
         "    Remove-Item -LiteralPath \"Function:\\_hdir_a_$Name\" -Force -ErrorAction SilentlyContinue".into(),
         "    if ($global:_hdir_orig.ContainsKey($Name)) {".into(),
@@ -506,8 +506,12 @@ pub fn render_ps1(store: &AliasStore) -> String {
     lines.push(format!("        if (-not $splat) {{ throw {lost} }}"));
     // the text of the command is checked alone; the wrapper that hands on
     // the pipe input is only made from a command that parsed
-    lines.push("        if ($Piped) { $sb = [scriptblock]::Create($Piped) }".into());
-    lines.push("        $a = Get-Alias -Name $Name -ErrorAction SilentlyContinue".into());
+    lines.push(
+        "        if ($Piped) { try { $sb = [scriptblock]::Create($Piped) } catch { } }".into(),
+    );
+    lines.push(
+        "        $a = Get-Alias -Name $Name -Scope Global -ErrorAction SilentlyContinue".into(),
+    );
     // an alias with AllScope cannot be replaced by one without it; one
     // without it is the only kind a function can remove again
     lines.push("        $opt = 'None'".into());
@@ -633,6 +637,17 @@ pub fn regenerate_shell_files(dir: &Path, store: &AliasStore) -> Result<usize, S
     write_shell_files(dir, store, true)
 }
 
+/// [`regenerate_shell_files`] from what `aliases.toml` says now (read again
+/// just before writing, so a save by another window is not undone). Nothing
+/// is written unless the file exists and loads without a problem.
+pub fn regenerate_from_disk(dir: &Path) -> Result<usize, String> {
+    let fresh = load_aliases_checked(Some(dir));
+    if fresh.raw.is_none() || fresh.broken || !fresh.warnings.is_empty() {
+        return Ok(0);
+    }
+    regenerate_shell_files(dir, &fresh.store)
+}
+
 /// Attempts to write the aliases and the pause after attempt `n` (0-based):
 /// the sum of all pauses is far below [`SAVE_WAIT`].
 pub const SAVE_ATTEMPTS: u32 = 6;
@@ -750,21 +765,300 @@ fn word_parts(word: &str) -> Vec<(bool, &str)> {
     parts
 }
 
-/// Characters of a literal that PowerShell reads the same inside and outside
-/// quotes once the whole word is quoted.
-fn ps_plain_literal(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '\\' | ':' | '=' | '-'))
+/// Characters a literal may have where it touches a placeholder: nothing a
+/// shell reads as syntax. PowerShell also takes `\` (a path separator there)
+/// but not `,` (it would make an array).
+fn plain_literal(s: &str, quote: Quote) -> bool {
+    s.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '/' | ':' | '=' | '@' | '%' | '+' | '-')
+            || (c == ',' && quote != Quote::PowerShell)
+            || (c == '\\' && quote == Quote::PowerShell)
+    })
 }
 
 fn has_ps_wildcard(s: &str) -> bool {
     s.contains(['[', ']', '*', '?'])
 }
 
+/// The built-in PowerShell aliases of cmdlets that take file names; on
+/// Windows they stand for the cmdlet (on Linux `ls` and `cp` are programs).
+const PS_CMDLET_ALIASES: &[&str] = &[
+    "cat", "copy", "cp", "cpi", "del", "dir", "erase", "gc", "gci", "ls", "mi", "move", "mv", "rd",
+    "ri", "rm", "rmdir", "type",
+];
+
+/// A word that names a cmdlet (`Copy-Item`, or a built-in alias of one on
+/// Windows) rather than a program: its parameters bind by name and position.
+fn ps_cmdlet_like(word: &str) -> bool {
+    let w = word
+        .trim_start_matches(['(', '$', '&'])
+        .to_ascii_lowercase();
+    let mut it = w.split('-');
+    let verb_noun = match (it.next(), it.next(), it.next()) {
+        (Some(a), Some(b), None) => [a, b]
+            .iter()
+            .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphabetic())),
+        _ => false,
+    };
+    verb_noun || (cfg!(windows) && PS_CMDLET_ALIASES.contains(&w.as_str()))
+}
+
+fn refuse_word(word: &str) -> String {
+    crate::tr!(
+        "자리표시자 옆에 따옴표·기호가 붙은 단어는 쓸 수 없음 ({word}): 파일 이름이 명령으로 읽힐 수 있으니 자리표시자를 영문·숫자·. _ / : = @ % + - 와만 붙이거나 따로 쓸 것",
+        "A placeholder cannot touch quotes or symbols ({word}): a file name could be read as code. Keep only letters, digits and . _ / : = @ % + - next to it, or give it a word of its own"
+    )
+}
+
+/// Where in the template quotes are open at a placeholder, or a construct a
+/// shell reads as code around a file name: refused for `quote`.
+fn check_template_syntax(template: &str, quote: Quote) -> Result<(), String> {
+    if quote != Quote::PowerShell {
+        for bad in ["((", "$[", "[["] {
+            if template.contains(bad) {
+                return Err(crate::tr!(
+                    "{bad} 와 자리표시자를 함께 쓸 수 없음: 파일 이름이 계산식·조건식으로 읽힐 수 있음",
+                    "{bad} cannot be used with a placeholder: a file name could be read as an expression"
+                ));
+            }
+        }
+    }
+    if quote == Quote::Sh && template.contains('`') {
+        return Err(crate::tr!(
+            "백틱(`)과 자리표시자를 함께 쓸 수 없음: $( ) 를 쓰고 자리표시자 앞뒤를 띄울 것",
+            "A backtick cannot be used with a placeholder; use $( ) and keep spaces around it"
+        ));
+    }
+    #[derive(PartialEq)]
+    enum St {
+        Plain,
+        Single,
+        Double,
+    }
+    let mut st = St::Plain;
+    let mut i = 0;
+    let mut chars = template.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if i > at {
+            continue;
+        }
+        if c == '{'
+            && let Some(p) = PLACEHOLDERS
+                .iter()
+                .find(|p| template[at..].starts_with(**p))
+        {
+            if st != St::Plain {
+                return Err(crate::tr!(
+                    "자리표시자가 따옴표 안에 있음: 값이 따옴표를 닫고 명령이 될 수 있어 쓸 수 없음 ({p})",
+                    "The placeholder {p} sits inside quotes: its value could end the quote and run as code"
+                ));
+            }
+            i = at + p.len();
+            continue;
+        }
+        let esc = match quote {
+            Quote::PowerShell => '`',
+            _ => '\\',
+        };
+        match st {
+            St::Plain if c == esc => {
+                chars.next();
+            }
+            St::Plain if c == '\'' => st = St::Single,
+            St::Plain if c == '"' => st = St::Double,
+            St::Single if c == '\'' => st = St::Plain,
+            // sh has no escapes inside '...'; fish and PowerShell differ
+            St::Single if c == '\\' && quote == Quote::Fish => {
+                chars.next();
+            }
+            St::Double if c == esc => {
+                chars.next();
+            }
+            St::Double if c == '"' => st = St::Plain,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Words that run their arguments as code.
+const CODE_READERS: &[&str] = &[
+    "eval",
+    "iex",
+    "invoke-expression",
+    "ssh",
+    "su",
+    "watch",
+    "wsl",
+    "cmd",
+];
+const SH_LIKE: &[&str] = &["sh", "bash", "zsh", "fish", "dash"];
+const COMMAND_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "time", "nohup", "xargs", "exec", "nice", "builtin",
+];
+
+/// The command parts of `template` (split at `;` `|` `&` and line breaks
+/// outside quotes), each as its raw words.
+fn command_parts(template: &str) -> Vec<Vec<String>> {
+    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = template.chars();
+    let end_word = |parts: &mut Vec<Vec<String>>, word: &mut String| {
+        if !word.is_empty() {
+            parts
+                .last_mut()
+                .expect("one part")
+                .push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\\') => {
+                word.push(c);
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.push(c);
+            }
+            (Some(q), _) if c == q => {
+                quote = None;
+                word.push(c);
+            }
+            (None, c) if c.is_whitespace() && c != '\n' => end_word(&mut parts, &mut word),
+            (None, ';' | '|' | '&' | '\n') => {
+                end_word(&mut parts, &mut word);
+                if !parts.last().expect("one part").is_empty() {
+                    parts.push(Vec::new());
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    end_word(&mut parts, &mut word);
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+fn has_placeholder(text: &str) -> bool {
+    PLACEHOLDERS.iter().any(|p| text.contains(p))
+}
+
+/// The base name of a command word, lower case, without `.exe`.
+fn command_base(word: &str) -> String {
+    let w = word.trim_start_matches(['(', '$', '`', '&']);
+    let w = w.trim_matches(['\'', '"']);
+    let base = w
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(w)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Refuse a template where a command that runs its arguments as code gets a
+/// placeholder. Best effort: it cannot see every such command.
+fn check_code_readers(template: &str) -> Result<(), String> {
+    for part in command_parts(template) {
+        if !part.iter().any(|w| has_placeholder(w)) {
+            continue;
+        }
+        let mut k = 0;
+        while k < part.len() {
+            let w = &part[k];
+            let assignment = w.split_once('=').is_some_and(|(n, _)| {
+                !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if assignment || COMMAND_WRAPPERS.contains(&command_base(w).as_str()) {
+                k += 1;
+                // its options, and the value some of them take (`sudo -u root`)
+                while k < part.len() && part[k].starts_with('-') {
+                    let takes = matches!(
+                        part[k].as_str(),
+                        "-u" | "-g"
+                            | "-h"
+                            | "-p"
+                            | "-U"
+                            | "-C"
+                            | "-D"
+                            | "-R"
+                            | "-r"
+                            | "-t"
+                            | "-n"
+                            | "-I"
+                            | "-P"
+                            | "-L"
+                            | "-s"
+                            | "-d"
+                    );
+                    k += if takes { 2 } else { 1 };
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(first) = part.get(k) else {
+            continue;
+        };
+        let base = command_base(first);
+        let args = &part[k + 1..];
+        let reader = CODE_READERS.contains(&base.as_str());
+        let mut danger = reader;
+        let mut safe_script_at = None;
+        if SH_LIKE.contains(&base.as_str()) {
+            let flag = args.iter().position(|a| {
+                a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| c == 'c')
+            });
+            if let Some(f) = flag {
+                danger = true;
+                safe_script_at = Some(f + 1);
+            }
+        } else if matches!(base.as_str(), "pwsh" | "powershell") {
+            danger |= args.iter().any(|a| {
+                let f = a.trim_start_matches(['-', '/']).to_ascii_lowercase();
+                a.starts_with(['-', '/'])
+                    && !f.is_empty()
+                    && ("command".starts_with(&f) || "encodedcommand".starts_with(&f))
+            });
+        }
+        if !danger {
+            continue;
+        }
+        // sh -c '<script>' _ {file}: the script is fixed text, the names are
+        // its positional parameters: the safe form
+        if let Some(at) = safe_script_at
+            && let Some(script) = args.get(at)
+            && script.len() >= 2
+            && script.starts_with('\'')
+            && script.ends_with('\'')
+            && !has_placeholder(script)
+            && args[..=at].iter().all(|a| !has_placeholder(a))
+        {
+            continue;
+        }
+        return Err(crate::tr!(
+            "{base} 는 받은 인자를 다시 명령으로 읽으므로 자리표시자를 쓸 수 없음 (파일 이름이 코드가 될 수 있음). 쓰려면: sh -c '고정된 스크립트 \"$1\"' _ {{file}}",
+            "{base} reads its arguments as code, so a placeholder cannot be used with it (a file name could run). Use: sh -c 'fixed script \"$1\"' _ {{file}}"
+        ));
+    }
+    Ok(())
+}
+
 /// One whitespace-delimited word of the template that holds placeholders,
-/// expanded for `ctx.quote`. `prev` is the word before it, if any.
-fn expand_word(word: &str, prev: Option<&str>, ctx: &ExpandContext) -> Result<String, String> {
+/// expanded for `ctx.quote`. `prev` is the word before it, `cmd` the first
+/// word of its command part.
+fn expand_word(
+    word: &str,
+    prev: Option<&str>,
+    cmd: Option<&str>,
+    ctx: &ExpandContext,
+) -> Result<String, String> {
     let parts = word_parts(word);
+    let ps = ctx.quote == Quote::PowerShell;
     if parts.iter().any(|(ph, t)| *ph && *t == "{sel}") {
         // a list of arguments cannot be glued to other text
         if parts.len() != 1 {
@@ -775,12 +1069,45 @@ fn expand_word(word: &str, prev: Option<&str>, ctx: &ExpandContext) -> Result<St
         }
         let values = sel_values(ctx)?;
         let mut out = Vec::with_capacity(values.len());
-        for v in values {
+        for v in &values {
             out.push(quote_value(v, ctx, prev)?);
         }
-        return Ok(out.join(" "));
+        let mut sep = " ";
+        if ps && values.len() > 1 && cmd.is_some_and(ps_cmdlet_like) {
+            // a cmdlet binds its parameters by name and position: several
+            // names must be one array, handed to the parameter before
+            if prev.is_some_and(|p| p.starts_with('-') && p.len() > 1) {
+                sep = ",";
+            } else {
+                return Err(crate::tr!(
+                    "PowerShell cmdlet에는 {{sel}} 앞에 -매개변수 이름이 있어야 함 (예: -LiteralPath {{sel}}): 안 그러면 둘째 파일이 다른 매개변수에 묶임",
+                    "For a PowerShell cmdlet, {{sel}} needs a -Parameter before it (such as -LiteralPath {{sel}}), else the second file binds to another parameter"
+                ));
+            }
+        }
+        return Ok(out.join(sep));
     }
-    if ctx.quote != Quote::PowerShell {
+    if ps && word.starts_with('-') && word.contains(':') {
+        return Err(crate::tr!(
+            "PowerShell에서 -이름:값 꼴에는 자리표시자를 쓸 수 없음 ({word}): 값을 띄워 따로 쓸 것",
+            "In PowerShell a placeholder cannot be used in a -Name:value word ({word}); put the value in a word of its own"
+        ));
+    }
+    // the text touching a placeholder may only be plain; a leading `~/` is
+    // left for sh and fish to expand
+    for (n, (ph, t)) in parts.iter().enumerate() {
+        if *ph {
+            continue;
+        }
+        let mut t = *t;
+        if n == 0 && !ps && ctx.quote != Quote::Unsupported && t.starts_with("~/") {
+            t = &t[2..];
+        }
+        if !plain_literal(t, ctx.quote) {
+            return Err(refuse_word(word));
+        }
+    }
+    if !ps {
         let mut out = String::new();
         for (ph, t) in parts {
             if ph {
@@ -799,13 +1126,8 @@ fn expand_word(word: &str, prev: Option<&str>, ctx: &ExpandContext) -> Result<St
             let v = single_value(ctx, t)?;
             check_wildcards(v, prev)?;
             joined.push_str(v);
-        } else if ps_plain_literal(t) {
-            joined.push_str(t);
         } else {
-            return Err(crate::tr!(
-                "PowerShell에서는 {word} 처럼 따옴표·기호가 붙은 자리표시자를 쓸 수 없음 (공백으로 떼어 쓸 것)",
-                "In PowerShell a placeholder cannot sit inside a word with quotes or symbols ({word}); give it a word of its own"
-            ));
+            joined.push_str(t);
         }
     }
     if joined.starts_with('-') && matches!(parts.first(), Some((true, _))) {
@@ -841,8 +1163,14 @@ fn quote_value(value: &str, ctx: &ExpandContext, prev: Option<&str>) -> Result<S
 /// value are refused unless `-LiteralPath` comes just before. Anything else,
 /// `{}` included, stays as typed.
 pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, String> {
+    if has_placeholder(template) && ctx.quote != Quote::Unsupported {
+        check_template_syntax(template, ctx.quote)?;
+        check_code_readers(template)?;
+    }
     let mut out = String::with_capacity(template.len());
     let mut prev: Option<&str> = None;
+    let mut cmd: Option<&str> = None;
+    let mut new_part = true;
     let mut rest = template;
     while !rest.is_empty() {
         let ws = rest.starts_with(char::is_whitespace);
@@ -852,11 +1180,21 @@ pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, St
         let (seg, tail) = rest.split_at(end);
         if ws {
             out.push_str(seg);
+            if seg.contains('\n') {
+                new_part = true;
+            }
         } else {
+            if new_part {
+                cmd = Some(seg);
+                new_part = false;
+            }
             if word_parts(seg).iter().any(|(ph, _)| *ph) {
-                out.push_str(&expand_word(seg, prev, ctx)?);
+                out.push_str(&expand_word(seg, prev, cmd, ctx)?);
             } else {
                 out.push_str(seg);
+            }
+            if seg.ends_with([';', '|', '&']) || matches!(seg, ";" | "|" | "||" | "&&" | "&") {
+                new_part = true;
             }
             prev = Some(seg);
         }
@@ -1395,7 +1733,7 @@ mod tests {
             "echo a,{file}",
         ] {
             let err = with_lang(Lang::En, || expand_template(tpl, &c).unwrap_err());
-            assert!(err.contains("PowerShell"), "{tpl}: {err}");
+            assert!(!err.is_empty(), "{tpl}");
         }
         // words with no placeholder are left alone, whatever they hold
         assert_eq!(
@@ -1562,6 +1900,215 @@ mod tests {
     fn a_save_never_waits_longer_than_the_exit_does() {
         let total: std::time::Duration = (0..SAVE_ATTEMPTS - 1).map(retry_pause).sum();
         assert!(total < SAVE_WAIT, "{total:?}");
+    }
+
+    fn with_quote(quote: Quote) -> ExpandContext {
+        ExpandContext { quote, ..ps_ctx() }
+    }
+
+    #[test]
+    fn text_that_could_run_as_code_is_refused_next_to_a_placeholder_in_every_shell() {
+        let shells = [Quote::Sh, Quote::Fish, Quote::PowerShell];
+        for q in [Quote::Sh, Quote::Fish] {
+            assert!(
+                expand_template("cat \\{file}", &with_quote(q)).is_err(),
+                "{q:?}"
+            );
+        }
+        for tpl in [
+            "cat ${file}",
+            "cat `cat {file}`",
+            "cat \"a {file} b\"",
+            "cat 'a {file} b'",
+            "echo $(cat {file})",
+            "cat x{file}\"",
+            "cat ({file})",
+            "cat {file};",
+            "cat {file}|wc",
+            "cat {file}&",
+            "cat >{file}",
+        ] {
+            for q in shells {
+                let err = expand_template(tpl, &with_quote(q));
+                assert!(err.is_err(), "{q:?} {tpl}: {err:?}");
+            }
+        }
+        for tpl in [
+            "echo $(( {name} ))",
+            "[[ {name} -eq 1 ]]",
+            "echo $[ {name} ]",
+        ] {
+            for q in [Quote::Sh, Quote::Fish] {
+                assert!(expand_template(tpl, &with_quote(q)).is_err(), "{q:?} {tpl}");
+            }
+        }
+        // spaced out, the value is one quoted word
+        assert_eq!(
+            expand_template("echo $(cat {file} )", &with_quote(Quote::Sh)).unwrap(),
+            "echo $(cat 'my file.txt' )"
+        );
+        // a plain neighbour stays; a leading ~/ is left to sh and fish
+        assert_eq!(
+            expand_template("cp ~/{name} x@y:{dir}", &with_quote(Quote::Sh)).unwrap(),
+            "cp ~/'my file' x@y:'C:\\w d'"
+        );
+        assert!(expand_template("cp ~/{name}", &with_quote(Quote::PowerShell)).is_err());
+        assert!(expand_template("cp a~{name}", &with_quote(Quote::Sh)).is_err());
+    }
+
+    #[test]
+    fn hostile_names_stay_one_quoted_word() {
+        let hostile = [
+            "a; echo PWNED #",
+            "$(echo PWNED)",
+            "`echo PWNED`",
+            "a[$(echo PWNED)]",
+        ];
+        for name in hostile {
+            for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+                let c = ExpandContext {
+                    file: text(name),
+                    quote: q,
+                    ..ps_ctx()
+                };
+                match expand_template("cat {file}", &c) {
+                    Ok(line) => {
+                        let want = match q {
+                            Quote::Sh => format!("cat {}", sh_single_quote(name)),
+                            Quote::Fish => format!("cat {}", fish_single_quote(name)),
+                            _ => format!("cat {}", ps_single_quote(name)),
+                        };
+                        assert_eq!(line, want, "{q:?} {name}");
+                    }
+                    // PowerShell reads [ ] as wildcards
+                    Err(_) => assert!(q == Quote::PowerShell && name.contains('['), "{q:?} {name}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_reads_its_arguments_as_code_gets_no_placeholder() {
+        for tpl in [
+            "eval echo {file}",
+            "EVAL echo {file}",
+            "iex {file}",
+            "Invoke-Expression {file}",
+            "ssh host {file}",
+            "su -c {file}",
+            "watch cat {file}",
+            "wsl ls {file}",
+            "cmd /c type {file}",
+            "C:\\Windows\\System32\\cmd.exe /c {file}",
+            "sh -c {file}",
+            "bash -lc {file}",
+            "zsh -ec {file}",
+            "dash -c \"{name}\"",
+            "pwsh -Command {file}",
+            "pwsh -c {file}",
+            "powershell.exe -co {file}",
+            "pwsh -EncodedCommand {file}",
+            "pwsh -enc {file}",
+            "sudo env FOO=1 sh -c {file}",
+            "FOO=1 eval {file}",
+            "nohup sudo -u root bash -c {file}",
+            "echo hi | xargs sh -c {file}",
+            "echo x; eval {file}",
+            "true && ssh h {file}",
+            "sh -c 'echo {file}'",
+        ] {
+            for q in [Quote::Sh, Quote::PowerShell] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+        // the safe form and plain programs stay allowed
+        for tpl in [
+            "sh -c 'cat \"$1\"' _ {file}",
+            "bash -c 'for f in \"$@\"; do wc \"$f\"; done' _ {sel}",
+            "pwsh -NoProfile -File x.ps1 {file}",
+            "echo eval {file}",
+            "ssh host ls; cat {file}",
+            "grep -c x {file}",
+        ] {
+            let r = expand_template(tpl, &with_quote(Quote::Sh));
+            assert!(r.is_ok(), "{tpl}: {r:?}");
+        }
+        let line = expand_template("sh -c 'cat \"$1\"' _ {file}", &with_quote(Quote::Sh)).unwrap();
+        assert_eq!(line, "sh -c 'cat \"$1\"' _ 'my file.txt'");
+    }
+
+    #[test]
+    fn several_files_for_a_cmdlet_become_one_array_for_the_parameter_before() {
+        let c = with_quote(Quote::PowerShell);
+        assert_eq!(
+            expand_template("Copy-Item -LiteralPath {sel} -Destination {other}", &c).unwrap(),
+            "Copy-Item -LiteralPath 'a b.txt','it''s.rs' -Destination 'D:\\other'"
+        );
+        assert_eq!(
+            expand_template("Remove-Item -Path {sel}", &c).unwrap(),
+            "Remove-Item -Path 'a b.txt','it''s.rs'"
+        );
+        // no parameter before: the second file would bind to another one
+        let err = with_lang(Lang::En, || {
+            expand_template("Copy-Item {sel} -Destination {other}", &c).unwrap_err()
+        });
+        assert!(err.contains("{sel}"), "{err}");
+        // programs stay separated by spaces; one file is fine anywhere
+        assert_eq!(
+            expand_template("tar cf out.tar {sel}", &c).unwrap(),
+            "tar cf out.tar 'a b.txt' 'it''s.rs'"
+        );
+        let one = ExpandContext {
+            selected: vec![text("one.txt")],
+            ..c
+        };
+        assert_eq!(
+            expand_template("Copy-Item {sel} x", &one).unwrap(),
+            "Copy-Item 'one.txt' x"
+        );
+        // the wildcard exemption covers every file
+        let wild = ExpandContext {
+            selected: vec![text("a[1].txt"), text("b*.txt")],
+            ..one
+        };
+        assert_eq!(
+            expand_template("Remove-Item -LiteralPath {sel}", &wild).unwrap(),
+            "Remove-Item -LiteralPath 'a[1].txt','b*.txt'"
+        );
+        assert!(expand_template("Remove-Item -Path {sel}", &wild).is_err());
+        if cfg!(windows) {
+            assert!(expand_template("cp {sel} {other}", &with_quote(Quote::PowerShell)).is_err());
+            assert!(expand_template("Move {sel}", &with_quote(Quote::PowerShell)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_parameter_with_a_colon_value_cannot_hold_a_placeholder_in_powershell() {
+        let c = with_quote(Quote::PowerShell);
+        assert!(expand_template("Get-Item -Path:{file}", &c).is_err());
+        assert!(expand_template("Get-Item -Path:{file}", &with_quote(Quote::Sh)).is_ok());
+        assert!(expand_template("tool x={dir}", &c).is_ok());
+    }
+
+    #[test]
+    fn regeneration_reads_the_file_again_and_leaves_a_broken_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = AliasStore::default();
+        s.add("gs", "git status").unwrap();
+        std::fs::write(aliases_file(dir.path()), aliases_toml(&s)).unwrap();
+        std::fs::write(sh_file(dir.path()), "old").unwrap();
+        assert_eq!(regenerate_from_disk(dir.path()).unwrap(), 3);
+        assert_eq!(
+            std::fs::read_to_string(sh_file(dir.path())).unwrap(),
+            render_sh(&s)
+        );
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::write(aliases_file(bad.path()), "not [[[ toml").unwrap();
+        assert_eq!(regenerate_from_disk(bad.path()).unwrap(), 0);
+        assert!(!sh_file(bad.path()).exists());
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(regenerate_from_disk(none.path()).unwrap(), 0);
     }
 
     #[test]

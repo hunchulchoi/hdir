@@ -1379,6 +1379,12 @@ fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     .no_wrap()
 }
 
+/// Whether `aliases.toml` in `dir` holds exactly `store`.
+fn aliases_toml_now(dir: &Path, store: &crate::aliases::AliasStore) -> bool {
+    std::fs::read_to_string(crate::aliases::aliases_file(dir))
+        .is_ok_and(|t| t == crate::aliases::aliases_toml(store))
+}
+
 /// What the aliases worker is asked to do.
 struct AliasJob {
     dir: PathBuf,
@@ -5908,7 +5914,13 @@ impl App {
             self.alias_saved_at = None;
             return false;
         }
-        key.code != KeyCode::Esc && self.alias_view.as_ref().is_some_and(|v| v.form.is_none())
+        let drops =
+            key.code != KeyCode::Esc && self.alias_view.as_ref().is_some_and(|v| v.form.is_none());
+        if drops {
+            // each dropped key pushes the end out: a long paste stays dropped
+            self.alias_saved_at = Some((self.mono)());
+        }
+        drops
     }
 
     /// Delete asks first; Cancel is the highlighted answer.
@@ -5985,9 +5997,7 @@ impl App {
                     while let Ok(mut job) = rx.recv() {
                         let mut taken = 1;
                         if !job.write {
-                            if let Err(e) =
-                                crate::aliases::regenerate_shell_files(&job.dir, &job.store)
-                            {
+                            if let Err(e) = crate::aliases::regenerate_from_disk(&job.dir) {
                                 let _ = report.send(crate::tr!(
                                     "별칭 스크립트 갱신 실패: {e}",
                                     "Aliases scripts not updated: {e}"
@@ -6048,6 +6058,12 @@ impl App {
                             }
                         }
                         if let Err(e) = last {
+                            // aliases.toml is written first: when only a
+                            // shell file failed, it still holds this list
+                            if aliases_toml_now(&job.dir, &job.store) {
+                                *known.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(crate::aliases::aliases_toml(&job.store));
+                            }
                             let _ = report
                                 .send(crate::tr!("별칭 저장 실패: {e}", "Aliases not saved: {e}"));
                         }
@@ -42709,6 +42725,50 @@ mod tests {
             press(&mut app, KeyCode::Delete);
             app.burst = false;
             assert!(app.dialog.is_some(), "settled: a real key");
+        }
+
+        #[test]
+        fn a_shell_file_that_fails_still_counts_the_toml_as_known() {
+            let (_d, cfg, mut app) = configured_app();
+            // a folder where a script goes: replacing it fails
+            fs::create_dir(crate::aliases::fish_file(cfg.path())).unwrap();
+            app.aliases.add("one", "echo 1").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(10)));
+            assert!(saved(&cfg).contains("echo 1"), "the toml was written");
+            fs::remove_dir(crate::aliases::fish_file(cfg.path())).unwrap();
+            app.aliases.add("two", "echo 2").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(10)));
+            assert!(
+                !cfg.path().join("aliases.toml.bak").exists(),
+                "the file was ours: no copy"
+            );
+            assert!(saved(&cfg).contains("echo 2"));
+        }
+
+        #[test]
+        fn every_dropped_key_of_a_paste_pushes_the_end_out() {
+            let (_d, _cfg, mut app) = configured_app();
+            app.mono = fake_mono;
+            app.mono_epoch = fake_mono();
+            app.palette_paste_gap = Duration::from_millis(30);
+            app.palette_settle = Duration::from_millis(700);
+            alt(&mut app, 'a');
+            press(&mut app, KeyCode::Char('a'));
+            type_str(&mut app, "gs");
+            press(&mut app, KeyCode::Enter);
+            type_str(&mut app, "git status");
+            press(&mut app, KeyCode::Enter);
+            // a slow paste: each key 20 ms after the last, 60 ms in all
+            for _ in 0..3 {
+                later(20);
+                press(&mut app, KeyCode::Delete);
+                assert!(app.dialog.is_none(), "still part of the paste");
+            }
+            later(40);
+            press(&mut app, KeyCode::Delete);
+            assert!(app.dialog.is_some(), "a person's key");
         }
 
         #[test]

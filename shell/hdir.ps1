@@ -34,6 +34,7 @@ function _hdir_load_aliases {
 _hdir_load_aliases
 
 function h {
+    $rc = 0
     $tmp = [System.IO.Path]::GetTempFileName()
     $dir = ''
     try {
