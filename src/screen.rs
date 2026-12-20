@@ -225,6 +225,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "서식 / 원문 전환 (Markdown)",
             "Formatted / source (Markdown)",
         ),
+        Action::ToggleJson => ("JSON 로그 보기 전환", "Toggle JSON log view"),
         Action::Expand => ("펼치기", "Expand"),
         Action::Collapse => ("접기 / 상위", "Collapse / up"),
         Action::ExpandAll => ("하위 폴더 모두 펼치기", "Expand all folders below"),

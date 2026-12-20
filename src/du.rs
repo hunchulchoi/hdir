@@ -103,6 +103,7 @@ fn dev_of(md: &Metadata) -> Option<u64> {
 
 /// The identity of an inode; none where the inode number tells nothing
 /// (some FUSE and network filesystems report 0 for every entry).
+#[cfg(any(unix, test))]
 fn key_of(dev: u64, ino: u64) -> Option<(u64, u64)> {
     (ino != 0).then_some((dev, ino))
 }

@@ -6955,6 +6955,7 @@ impl App {
             | Action::ExpandAll
             | Action::CollapseAll
             | Action::ToggleMarkdown
+            | Action::ToggleJson
             | Action::DirToRight
             | Action::DirToLeft
             | Action::DirSkip
