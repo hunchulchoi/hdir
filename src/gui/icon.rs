@@ -114,7 +114,7 @@ fn decode_dib_32bpp(payload: &[u8]) -> Option<RgbaIcon> {
     let mut rgba = Vec::with_capacity(pixel_bytes);
     for y in (0..height as usize).rev() {
         let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
     }
