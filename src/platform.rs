@@ -552,6 +552,40 @@ pub fn is_symlink_privilege_error(e: &io::Error) -> bool {
 
 #[cfg(all(test, windows))]
 mod tests {
+
+    /// The 8.3 name of `path`, when the volume keeps one that differs.
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
+        }
+        buf.truncate(n as usize);
+        let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        (short != path).then_some(short)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_the_same_under_its_short_8_3_name() {
+        let t = tempfile::tempdir().unwrap();
+        let long = t.path().join("a rather long folder name");
+        std::fs::create_dir(&long).unwrap();
+        let long = super::exact(&long);
+        let Some(short) = short_name(&long) else {
+            eprintln!("SKIPPED: no 8.3 names on this volume");
+            return;
+        };
+        assert!(super::same_dir(&short, &long), "{short:?} {long:?}");
+        assert!(super::same_dir(&long, &short), "{long:?} {short:?}");
+        let other = t.path().join("a rather long folder name 2");
+        std::fs::create_dir(&other).unwrap();
+        assert!(!super::same_dir(&short, &other), "another folder");
+    }
     use super::*;
 
     #[test]
@@ -2888,7 +2922,48 @@ pub fn is_in(path: &Path, dir: &Path) -> bool {
 
 /// Whether `a` and `b` are the same folder, however each is spelled.
 pub fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || (cfg!(windows) && exact(a) == exact(b))
+    a == b || (cfg!(windows) && (exact(a) == exact(b) || same_long_name(a, b)))
+}
+
+/// Whether `a` and `b` name one folder once 8.3 short names (`RUNNER~1`, as
+/// `%TEMP%` often has) are spelled out. Asks the volume only when a `~` is in
+/// either path.
+#[cfg(windows)]
+fn same_long_name(a: &Path, b: &Path) -> bool {
+    let tilde = |p: &Path| p.as_os_str().to_string_lossy().contains('~');
+    if !tilde(a) && !tilde(b) {
+        return false;
+    }
+    let long = |p: &Path| long_name(p).map_or_else(|| exact(p), |l| exact(&l));
+    long(a) == long(b)
+}
+
+#[cfg(not(windows))]
+fn same_long_name(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// `path` with every 8.3 short name in it spelled out; None when it is not there.
+#[cfg(windows)]
+fn long_name(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `w` is NUL-terminated; a zero-length buffer asks for the size
+    let need = unsafe { GetLongPathNameW(w.as_ptr(), std::ptr::null_mut(), 0) };
+    if need == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; need as usize];
+    // SAFETY: `buf` holds `need` u16s, as the call is told
+    let got = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), need) };
+    if got == 0 || got >= need {
+        return None;
+    }
+    buf.truncate(got as usize);
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &buf,
+    )))
 }
 
 /// Err when a plain path that Win32 would misread is going to be written or

@@ -33,15 +33,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: diag (temporary)
-        shell: pwsh
-        run: |
-          "TEMP=$env:TEMP"; "TMP=$env:TMP"; "USERPROFILE=$env:USERPROFILE"
-          "GetTempPath=$([IO.Path]::GetTempPath())"
-          "Resolved=$((Get-Item $env:TEMP).FullName)"
-          cmd /c 'for %I in ("%TEMP%") do @echo long=%~fI short=%~sI'
-          fsutil 8dot3name query C:
-          whoami /groups | Select-String -Pattern 'Mandatory Label|Administrators'
       - name: fmt
         run: cargo fmt --check
       - name: clippy
