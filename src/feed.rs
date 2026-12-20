@@ -249,7 +249,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
-        Ports | GoToPath => None,
+        Monitor | GoToPath => None,
         // only the trash view has it
         EmptyTrash => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -285,7 +285,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | FollowLog | DiskUsage | Ports | GoToPath | FollowPause | FollowFilter | FollowFull
+        | FollowLog | DiskUsage | Monitor | GoToPath | FollowPause | FollowFilter | FollowFull
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk

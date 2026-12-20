@@ -45,9 +45,9 @@ pub fn offer(action: Action) -> Offer {
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage | Ports
-        | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
-        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage
+        | Monitor | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
         | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
@@ -133,7 +133,7 @@ pub const ORDER: &[Action] = &{
         QuickView,
         FollowLog,
         DiskUsage,
-        Ports,
+        Monitor,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -529,7 +529,7 @@ mod tests {
             QuickView,
             FollowLog,
             DiskUsage,
-            Ports,
+            Monitor,
             FollowPause,
             FollowFilter,
             FollowFull,

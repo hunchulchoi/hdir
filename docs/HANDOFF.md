@@ -11,14 +11,14 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `
 - 원격 전송은 tar 스트림. ACL·확장 속성은 옮길 수 있으면 옮기고, 못 옮기면 복사는 경고·이동은 원본 유지(PR #30, #39~#43, #48, #51).
 - 열린 PR: #57 (HDIR-131, Windows 세션이 작업). 릴리스·태그·CI(GitHub Actions) 없음: 게이트는 손으로 돌린다.
 - 테스트 (lib): macOS 1233, Linux 1234, Windows 886 통과. Windows 서버는 코어가 1개라 확장자 연결 테스트까지 4~6분 걸린다. 실제 ssh 6(`#[ignore]`) 통과. 그 밖에 셸 통합, pwsh, i18n, README 예시, 휴지통 테스트가 `tests/`에 있다.
-- 최소 Rust 1.88 (`rust-version`, 1.87은 의존성이 거부함을 Docker로 확인).
+- 최소 Rust 1.95 (`rust-version`). 모니터 패널의 sysinfo 0.40이 1.95를 요구함(HDIR-187). 그 전에는 1.88(1.87은 의존성이 거부함).
 
 ## 2. 새 서버 준비
 
 | 항목 | 내용 |
 |---|---|
 | 리포 | `git@github.com:hunchulchoi/hdir.git` (공개). 이전 머신은 SSH 키 미등록이라 HTTPS + `gh auth setup-git` 사용 |
-| Rust | 1.88+ (stable). 2026-12-17 기준 Mac 1.100.1, Linux 서버 1.99, Windows 서버 1.96.1. 버전을 고정하지 않아 새 clippy 경고로 게이트가 깨질 수 있음 |
+| Rust | 1.95+ (stable). 2026-12-17 기준 Mac 1.100.1, Linux 서버 1.99, Windows 서버 1.96.1. 버전을 고정하지 않아 새 clippy 경고로 게이트가 깨질 수 있음 |
 | `.env` (리포 루트, git 무시) | `PLANE_PROJECT=2574e50f-48e1-473e-9f73-4823cd87aee0` — 새 서버에 직접 만들 것 |
 | Plane CLI | `plane` (`~/.local/bin/plane`), 설정 `~/.config/plane` 에 `PLANE_BASE_URL=https://plane.devfor.link`, `PLANE_WORKSPACE=zodiac`, API 키. 봇 계정(codex bot)으로 동작. Python 3을 쓰므로 `unknown url type: https`가 나오면 그 Python의 `ssl`(Homebrew `openssl@3`)을 확인 |
 | GitHub CLI | `gh auth login` (repo scope) |

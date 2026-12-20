@@ -2,7 +2,7 @@
 name = "hdir"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Mdir-style dual-panel TUI file manager"
 license = "MIT"
 repository = "https://github.com/hunchulchoi/hdir"
@@ -35,6 +35,7 @@ winit = { version = "0.30.13", optional = true }
 # backends are not behind features.
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 ab_glyph = { version = "0.2", optional = true }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network", "user"] }
 
 # not on Windows: a notify watch holds the folder open there (see watch.rs)
 [target.'cfg(not(windows))'.dependencies]
