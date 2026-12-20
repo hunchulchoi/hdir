@@ -555,16 +555,21 @@ fn make_dir_safely(path: &Path) -> io::Result<()> {
 
 /// Whether `target` is the archive file itself.
 fn is_archive_itself(target: &Path, archive: &Path) -> bool {
-    if target == archive {
-        return true;
+    target == archive || same_file(target, archive)
+}
+
+/// Whether two paths name one file (same device and inode).
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (fs::metadata(target), fs::metadata(archive)) {
-            return a.dev() == b.dev() && a.ino() == b.ino();
-        }
-    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
 
