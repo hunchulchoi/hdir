@@ -240,7 +240,16 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
     let name = name.to_ascii_lowercase();
     if name == "git" {
         // the subcommand comes first: `git -c alias.x=!cmd x` runs code
-        let sub = args.iter().find(|a| **a != "--no-pager");
+        let mut rest = args.iter();
+        let sub = loop {
+            match rest.next() {
+                Some(&"--no-pager") => {}
+                Some(&"-C") => {
+                    rest.next(); // the folder
+                }
+                other => break other,
+            }
+        };
         match sub {
             Some(s) if GIT.contains(&s.trim_matches(['\'', '"'])) => {}
             Some(s) => return Some(s),

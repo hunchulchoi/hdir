@@ -1096,6 +1096,38 @@ fn fully_quoted(w: &str) -> bool {
         && !w[1..w.len() - 1].contains(b[0] as char)
 }
 
+/// Where the first wildcard the shell would expand is in `w`.
+fn bare_glob(w: &str, ps: bool) -> Option<usize> {
+    let mut open = None;
+    let mut escaped = false;
+    for (i, c) in w.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' if !ps && open != Some('\'') => escaped = true,
+            '\'' | '"' if open.is_none() => open = Some(c),
+            c if open == Some(c) => open = None,
+            '*' | '?' | '[' if open.is_none() => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Could a wildcard word turn into an option? `*` brings in a file called
+/// `--checkpoint-action=exec=x`; `./*`, `{dir}/*` and `--include=*` do not.
+fn glob_brings_options(w: &str, ps: bool) -> bool {
+    bare_glob(w, ps).is_some_and(|i| {
+        let lead = &w[..i];
+        if lead.starts_with('-') {
+            !(lead.starts_with("--") && lead.contains('='))
+        } else {
+            !lead.contains('/')
+        }
+    })
+}
+
 /// Is this command nothing but `cd {dir}`?
 fn is_cd(part: &[String]) -> bool {
     part.len() == 2
@@ -1165,6 +1197,14 @@ fn check_command(part: &[String], q: Quote, piped: bool, free: bool) -> Result<S
             "{a} can make {name} run another command"
         ));
     }
+    if !(ps && ps_cmdlet_like(name))
+        && let Some(a) = args.iter().find(|a| glob_brings_options(a, ps))
+    {
+        return Err(crate::tr!(
+            "{a} 의 와일드카드가 옵션처럼 생긴 파일 이름을 불러올 수 있음: 앞에 ./ 를 붙이거나 따옴표로 감쌀 것",
+            "the wildcard in {a} can bring in a file named like an option: put ./ before it, or quote it"
+        ));
+    }
     // with its `.exe`: `cp.exe` is a program, `cp` a cmdlet
     Ok(name.to_string())
 }
@@ -1206,6 +1246,24 @@ fn refuse_tar_host(cmd: Option<&str>, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// On Windows some programs are batch files: cmd.exe reads their arguments
+/// again, so `%USERNAME%` and `^` change, and an older PowerShell passes `x&y`
+/// without quotes.
+fn refuse_for_batch(cmd: Option<&str>, value: &str) -> Result<(), String> {
+    const BATCH: &[&str] = &["code", "cursor", "gvim", "trash", "vi", "view", "vim"];
+    let batch = cmd.is_some_and(|c| {
+        let c = c.to_ascii_lowercase();
+        c.ends_with(".cmd") || BATCH.contains(&c.as_str())
+    });
+    if batch && value.contains(['&', '|', '^', '%', '<', '>']) {
+        return Err(crate::tr!(
+            "이름의 & | ^ % 를 cmd.exe가 다르게 읽을 수 있어 실행하지 않음: {value}",
+            "cmd.exe could read the & | ^ % in this name as something else, so nothing was run: {value}"
+        ));
+    }
+    Ok(())
+}
+
 /// One whitespace-delimited word of the template that holds placeholders,
 /// expanded for `ctx.quote`. `prev` is the word before it, `cmd` the first
 /// word of its command part.
@@ -1228,6 +1286,9 @@ fn expand_word(
         let values = sel_values(ctx)?;
         let mut out = Vec::with_capacity(values.len());
         for v in &values {
+            if ps {
+                refuse_for_batch(cmd, v)?;
+            }
             out.push(quote_value(v, ctx, prev)?);
         }
         let mut sep = " ";
@@ -1274,7 +1335,13 @@ fn expand_word(
         if n == 0 && !ps && ctx.quote != Quote::Unsupported && t.starts_with("~/") {
             t = &t[2..];
         }
-        if !plain_literal(t, ctx.quote) {
+        // `{dir}/*`: the shell or the cmdlet reads the wildcard
+        let glob = !ps || cmd.is_some_and(ps_cmdlet_like);
+        let plain: String = t
+            .chars()
+            .filter(|c| !(glob && matches!(c, '*' | '?')))
+            .collect();
+        if !plain_literal(&plain, ctx.quote) {
             return Err(refuse_word(word));
         }
     }
@@ -1302,6 +1369,7 @@ fn expand_word(
     for (ph, t) in &parts {
         if *ph {
             let v = single_value(ctx, t)?;
+            refuse_for_batch(cmd, v)?;
             check_wildcards(v, prev)?;
             if !joined.is_empty() && !is_folder(t) && !joined.contains(['/', '\\']) {
                 refuse_tar_host(cmd, v)?;
@@ -2717,6 +2785,112 @@ mod tests {
             "tar tf './c:\\evil'"
         );
         assert_eq!(expand_template("ls {dir}", &c).unwrap(), "ls 'C:\\w d'");
+    }
+
+    #[test]
+    fn a_wildcard_cannot_bring_in_an_option() {
+        // a file called `--checkpoint-action=exec=x` would be one
+        for tpl in [
+            "tar czf {name}.tgz *",
+            "zip -r {name}.zip *",
+            "cp *.txt {other}",
+            "rg {file} ?",
+            "cat [a-z]* {file}",
+            "cat -- * {file}",
+            "tar cf {name}.tar --check*",
+            "tar cf {name}.tar -*/x",
+            "tar cf {name}.tar \"\"*",
+            "ls {name}*",
+        ] {
+            for q in [Quote::Sh, Quote::Fish] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+        for tpl in [
+            "tar czf {name}.tgz ./*",
+            "cp src/*.txt {other}",
+            "cp ~/*.txt {other}",
+            "cp $HOME/*.txt {other}",
+            "grep -r --include=*.rs x {dir}",
+            "find {dir} -name '*.rs'",
+            "grep \"a.*b\" {file}",
+            "find {dir} -name \\*.rs",
+            "cd {dir} && ls *",
+        ] {
+            for q in [Quote::Sh, Quote::Fish] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_ok(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+        let sh = ExpandContext {
+            dir: text("/w d"),
+            ..with_quote(Quote::Sh)
+        };
+        assert_eq!(
+            expand_template("du -sh {dir}/*", &sh).unwrap(),
+            "du -sh '/w d'/*"
+        );
+        assert_eq!(
+            expand_template("ls -l {dir}/*.t?t", &sh).unwrap(),
+            "ls -l '/w d'/*.t?t"
+        );
+        // a cmdlet reads the wildcard itself, a program gets no options from it
+        let ps = with_quote(Quote::PowerShell);
+        assert!(expand_template("Copy-Item *.txt {other}", &ps).is_ok());
+        assert!(expand_template("Get-ChildItem {dir}/*.txt", &ps).is_ok());
+        assert!(expand_template("tar czf {name}.tgz *", &ps).is_err());
+    }
+
+    #[test]
+    fn cmd_exe_does_not_read_a_name() {
+        let ex = |tpl: &str, name: &str, q: Quote| {
+            let c = ExpandContext {
+                file: text(name),
+                selected: vec![text("ok.txt"), text(name)],
+                quote: q,
+                ..ps_ctx()
+            };
+            expand_template(tpl, &c)
+        };
+        for name in ["x&calc", "x^y", "%USERNAME%", "a|b"] {
+            for tpl in [
+                "code {file}",
+                "Cursor.cmd {sel}",
+                "code -g {dir}/{file}",
+                "vim {file}",
+                "& code {file}",
+            ] {
+                let r = ex(tpl, name, Quote::PowerShell);
+                assert!(r.is_err(), "{tpl} {name}: {r:?}");
+            }
+            assert!(ex("notepad {file}", name, Quote::PowerShell).is_ok());
+            assert!(ex("code {file}", name, Quote::Sh).is_ok());
+        }
+        for name in ["a b (1).txt", "a;b", "a,b", "a!b", "a=b"] {
+            assert!(ex("code {file}", name, Quote::PowerShell).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn git_may_be_told_the_folder() {
+        let sh = with_quote(Quote::Sh);
+        for tpl in [
+            "git -C {dir} status",
+            "git --no-pager -C {dir} log -3",
+            "git -C {other} --no-pager diff",
+        ] {
+            let r = expand_template(tpl, &sh);
+            assert!(r.is_ok(), "{tpl}: {r:?}");
+        }
+        for tpl in [
+            "git -C {dir} -c alias.x=!id x",
+            "git -C {dir} x",
+            "git -C {dir} -C x bisect run {file}",
+            "git -c core.pager=x log {file}",
+        ] {
+            assert!(expand_template(tpl, &sh).is_err(), "{tpl}");
+        }
     }
 
     #[test]
