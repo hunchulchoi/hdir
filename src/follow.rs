@@ -132,11 +132,8 @@ fn passes(filter: &Option<(String, LineFilter)>, line: &Line) -> bool {
         Some(_) if line.kind == LineKind::Marker => true,
         Some((_, LineFilter::Regex(re))) => re.is_match(&line.text),
         Some((_, LineFilter::Json { filter, fallback })) => {
-            if let Some(j) = crate::ndjson::parse_line(&line.text) {
-                filter.matches_value(&j.value)
-            } else {
-                fallback.as_ref().is_some_and(|re| re.is_match(&line.text))
-            }
+            let parsed = crate::ndjson::parse_line(&line.text);
+            filter.matches_or_fallback(&line.text, parsed.as_ref(), fallback.as_ref())
         }
     }
 }
@@ -660,7 +657,7 @@ impl Follow {
         let compiled = match crate::ndjson::parse_filter(pat) {
             Some(filter) => LineFilter::Json {
                 filter,
-                fallback: build(pat).ok(),
+                fallback: crate::ndjson::compile_plain_fallback(pat),
             },
             None => LineFilter::Regex(build(pat)?),
         };
@@ -1502,9 +1499,9 @@ mod tests {
         let mut f = Follow::new();
         f.feed(
             b"ts=1 status=200 path=/ok\n\
-              ts=2 status=500 path=/boom\n\
+              ts=2 STATUS=500 path=/boom\n\
               {\"status\":500,\"msg\":\"json err\"}\n\
-              {\"status\":200,\"msg\":\"json ok\"}\n",
+              {\"status\":200,\"note\":\"status=500\"}\n",
         );
         f.set_filter("status=500").unwrap();
         while f.filtering() {
@@ -1513,10 +1510,10 @@ mod tests {
         assert_eq!(
             f.texts(),
             vec![
-                "ts=2 status=500 path=/boom",
+                "ts=2 STATUS=500 path=/boom",
                 "{\"status\":500,\"msg\":\"json err\"}"
             ]
         );
-        assert!(!f.filter_ranges("ts=2 status=500 path=/boom").is_empty());
+        assert!(!f.filter_ranges("ts=2 STATUS=500 path=/boom").is_empty());
     }
 }

@@ -541,6 +541,33 @@ impl FieldFilter {
             .ok()
             .is_some_and(|v| self.matches_value(&v))
     }
+
+    /// Evaluate a parsed JSON line against this field filter, or fall back to
+    /// `fallback` (case-insensitive regex) for non-JSON lines.
+    /// A valid JSON object that fails the field filter is NEVER passed to `fallback`.
+    pub fn matches_or_fallback(
+        &self,
+        raw: &str,
+        parsed: Option<&JsonLine>,
+        fallback: Option<&regex::Regex>,
+    ) -> bool {
+        if let Some(j) = parsed {
+            self.matches_value(&j.value)
+        } else {
+            fallback.is_some_and(|re| re.is_match(raw))
+        }
+    }
+}
+
+/// Compile a case-insensitive regex fallback for non-JSON lines when a field
+/// filter expression is active.
+pub fn compile_plain_fallback(pat: &str) -> Option<regex::Regex> {
+    regex::RegexBuilder::new(pat)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(2 << 20)
+        .build()
+        .ok()
 }
 
 #[cfg(test)]
@@ -643,6 +670,15 @@ mod tests {
         let bom_line = format!("\u{FEFF}{err_line}");
         assert!(parse_line(&bom_line).is_some());
         assert!(quoted.matches_line(&bom_line));
+
+        // Valid JSON that fails the field filter must NOT fall back to regex text match
+        let status_f = parse_filter("status=500").unwrap();
+        let fb = compile_plain_fallback("status=500");
+        let sneaky = r#"{"status":200,"note":"status=500"}"#;
+        let parsed_sneaky = parse_line(sneaky);
+        assert!(!status_f.matches_or_fallback(sneaky, parsed_sneaky.as_ref(), fb.as_ref()));
+        // Plain logfmt line falls back case-insensitively
+        assert!(status_f.matches_or_fallback("STATUS=500 err", None, fb.as_ref()));
     }
 
     #[test]

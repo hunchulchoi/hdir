@@ -174,17 +174,24 @@ impl NdjsonView {
         self.rows.clear();
         self.plain.clear();
         let parsed_filter = self.filter.as_deref().and_then(ndjson::parse_filter);
+        let fallback_re = parsed_filter
+            .as_ref()
+            .and(self.filter.as_deref())
+            .and_then(ndjson::compile_plain_fallback);
         let substr_filter = match (&self.filter, &parsed_filter) {
             (Some(q), None) if !q.is_empty() => Some(q.to_lowercase()),
             _ => None,
         };
+        let need_parse = parsed_filter.is_some() || self.mode != RenderMode::Raw;
         for raw in raw_lines {
-            // Parse at most once per line (used for both field filter and rendering).
-            let parsed_json = ndjson::parse_line(raw);
+            // Parse at most once per line, and skip parsing entirely in Raw mode with no field filter.
+            let parsed_json = if need_parse {
+                ndjson::parse_line(raw)
+            } else {
+                None
+            };
             let keep = if let Some(ff) = &parsed_filter {
-                parsed_json
-                    .as_ref()
-                    .is_some_and(|j| ff.matches_value(&j.value))
+                ff.matches_or_fallback(raw, parsed_json.as_ref(), fallback_re.as_ref())
             } else if let Some(sub) = &substr_filter {
                 raw.to_lowercase().contains(sub)
             } else {
@@ -458,7 +465,11 @@ impl Viewer {
     }
 
     /// Set or clear the NDJSON field filter (empty string clears it).
+    /// Ignored on Markdown files so the Markdown view is never shadowed.
     pub fn set_json_filter(&mut self, expr: &str) {
+        if self.md.is_some() {
+            return;
+        }
         if self.ndjson.is_none()
             && let Content::Text { lines, .. } = &self.content
         {
@@ -495,7 +506,9 @@ impl Viewer {
                 self.input_kind = ViewerInputKind::Search;
                 self.input = Some(String::new());
             }
-            Action::FollowFilter if matches!(self.content, Content::Text { .. }) => {
+            Action::FollowFilter
+                if self.md.is_none() && matches!(self.content, Content::Text { .. }) =>
+            {
                 self.notice = None;
                 self.input_kind = ViewerInputKind::Filter;
                 let cur = self
@@ -1611,7 +1624,7 @@ mod en_tests {
         v.apply(Action::ToggleJson);
         assert_eq!(v.json_mode(), Some(crate::ndjson::RenderMode::Summary));
 
-        // Pressing ToggleJson on a Markdown file must not hide the Markdown view
+        // Pressing ToggleJson or FollowFilter on a Markdown file must not hide the Markdown view
         let mut mdv = Viewer::loading(PathBuf::from("/docs/readme.md"));
         mdv.set_preview(Preview::Text {
             lines: vec!["# Title".into(), "body".into()],
@@ -1620,6 +1633,23 @@ mod en_tests {
         assert!(mdv.formatted());
         mdv.apply(Action::ToggleJson);
         assert_eq!(mdv.json_mode(), None);
+        mdv.apply(Action::FollowFilter);
+        assert!(mdv.input.is_none());
+        mdv.set_json_filter("level=error");
+        assert_eq!(mdv.json_mode(), None);
         assert!(mdv.formatted());
+
+        // Plain/logfmt file in F3 viewer falls back to regex for field-like filters
+        let mut logv = Viewer::loading(PathBuf::from("/var/log/plain.log"));
+        logv.set_preview(Preview::Text {
+            lines: vec![
+                "ts=1 status=200 ok".into(),
+                "ts=2 STATUS=500 boom".into(),
+                r#"{"status":200,"note":"status=500"}"#.into(),
+            ],
+            truncated: false,
+        });
+        logv.set_json_filter("status=500");
+        assert_eq!(logv.lines(), &["ts=2 STATUS=500 boom".to_string()]);
     }
 }
