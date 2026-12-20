@@ -61,6 +61,8 @@ pub enum Msg {
         errors: u32,
         done: bool,
     },
+    /// Entries of the folder itself that could not be read.
+    Unreadable(u32),
     /// The run is over: everything counted, or `cancelled`, or the folder
     /// itself could not be read (`error`).
     End {
@@ -110,6 +112,32 @@ fn link_key(md: &Metadata) -> Option<(u64, u64)> {
     }
 }
 
+/// What was counted already in one run: files with other names and
+/// folders (a folder seen twice is a bind mount or a loop).
+#[derive(Default)]
+pub struct Seen(Mutex<HashSet<(u64, u64)>>);
+
+impl Seen {
+    /// True the first time `key` is told (and always for `None`).
+    pub fn first(&self, key: Option<(u64, u64)>) -> bool {
+        key.is_none_or(|k| self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(k))
+    }
+}
+
+/// `(device, inode)` of a folder, so one reached twice is entered once.
+fn dir_key(md: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        None
+    }
+}
+
 /// Take `msg` into `rows`: sizes only grow, a finished row stays so.
 pub fn apply(rows: &mut Vec<Row>, msg: &Msg) {
     match msg {
@@ -128,7 +156,15 @@ pub fn apply(rows: &mut Vec<Row>, msg: &Msg) {
                 r.done = *done;
             }
         }
-        Msg::End { .. } => {}
+        Msg::Unreadable(_) | Msg::End { .. } => {}
+    }
+}
+
+/// [`apply`] that takes the message: a long listing is moved, not copied.
+pub fn apply_owned(rows: &mut Vec<Row>, msg: Msg) {
+    match msg {
+        Msg::Listed(list) => *rows = list,
+        other => apply(rows, &other),
     }
 }
 
@@ -186,10 +222,13 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
     };
     // only the root's device (a folder search may also enter the home's)
     let allowed: Vec<u64> = root_md.iter().filter_map(dev_of).collect();
-    let seen: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::new());
-    let first_sight = |md: &Metadata| {
-        link_key(md).is_none_or(|k| seen.lock().unwrap_or_else(|e| e.into_inner()).insert(k))
-    };
+    let seen = Seen::default();
+    // the root itself: a bind mount of it below it is a loop
+    if let Ok(md) = &root_md {
+        seen.first(dir_key(md));
+    }
+    let first_sight = |md: &Metadata| seen.first(link_key(md));
+    let mut root_errors = 0u32;
     let mut rows: Vec<Row> = Vec::new();
     let mut dirs: Vec<(usize, PathBuf)> = Vec::new();
     for ent in listing {
@@ -197,6 +236,7 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
             return send(end(None));
         }
         let Ok(ent) = ent else {
+            root_errors += 1;
             continue;
         };
         let path = ent.path();
@@ -213,9 +253,11 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
             Ok(md) => {
                 if md.is_dir() {
                     row.kind = Kind::Dir;
-                    row.size = entry_size(&md);
-                    let enter = pwalk::may_enter(&allowed, &|_| dev_of(&md), &path);
-                    row.other_dev = !enter;
+                    // a folder seen before (a bind mount, a loop) counts once
+                    let new = seen.first(dir_key(&md));
+                    row.size = if new { entry_size(&md) } else { 0 };
+                    let enter = new && pwalk::may_enter(&allowed, &|_| dev_of(&md), &path);
+                    row.other_dev = new && !enter;
                     row.done = !enter;
                     if enter {
                         dirs.push((rows.len(), path));
@@ -243,6 +285,9 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
     let outstanding = AtomicUsize::new(dirs.len());
     let stack = Mutex::new(dirs);
     send(Msg::Listed(rows));
+    if root_errors > 0 {
+        send(Msg::Unreadable(root_errors));
+    }
     let work = || {
         let mut last = Instant::now();
         loop {
@@ -277,6 +322,11 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
                             continue;
                         };
                         if md.is_dir() {
+                            // a folder seen before (a bind mount, a loop) is
+                            // not counted or entered again
+                            if !seen.first(dir_key(&md)) {
+                                continue;
+                            }
                             size += entry_size(&md);
                             if pwalk::may_enter(&allowed, &|_| dev_of(&md), &ent.path()) {
                                 sub.push((id, ent.path()));
@@ -552,7 +602,7 @@ mod tests {
                 // cancelled as soon as the children are known
                 Msg::Listed(_) => cancel.store(true, Relaxed),
                 Msg::End { .. } => *last.lock().unwrap() = Some(m.clone()),
-                Msg::Size { .. } => {}
+                Msg::Size { .. } | Msg::Unreadable(_) => {}
             }
             apply(&mut rows.lock().unwrap(), &m);
         });
@@ -591,6 +641,35 @@ mod tests {
         let cancel = Arc::clone(&scan.cancel);
         drop(scan);
         assert!(cancel.load(Relaxed), "dropping cancels");
+    }
+
+    #[test]
+    fn a_folder_or_file_is_first_seen_once_and_no_key_is_always_new() {
+        let seen = Seen::default();
+        assert!(seen.first(Some((1, 10))));
+        assert!(!seen.first(Some((1, 10))), "the same inode again");
+        assert!(seen.first(Some((2, 10))), "another device");
+        assert!(seen.first(Some((1, 11))));
+        assert!(seen.first(None) && seen.first(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folders_key_is_its_device_and_inode_and_differs_between_folders() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir(r.join("a")).unwrap();
+        fs::create_dir(r.join("b")).unwrap();
+        let md = |p: &str| fs::symlink_metadata(r.join(p)).unwrap();
+        let (a, b) = (md("a"), md("b"));
+        assert_eq!(dir_key(&a), Some((a.dev(), a.ino())));
+        assert_ne!(dir_key(&a), dir_key(&b));
+        assert_eq!(
+            dir_key(&a),
+            dir_key(&md("a")),
+            "the same folder, the same key"
+        );
     }
 
     #[test]

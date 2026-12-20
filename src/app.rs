@@ -8717,7 +8717,12 @@ impl App {
         if self.du.as_ref().is_none_or(|d| d.focused) {
             return false;
         }
-        let towards = match self.settings.keymap.lookup(Context::Panel, key) {
+        let ctx = if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        };
+        let towards = match self.settings.keymap.lookup(ctx, key) {
             Some(Action::SwitchPanel) => true,
             Some(Action::FocusRight) => self.active == 0,
             Some(Action::FocusLeft) => self.active == 1,
@@ -8727,6 +8732,13 @@ impl App {
             d.focused = true;
         }
         towards
+    }
+
+    /// A job or an undo changed the disk: the open pane counts again.
+    fn du_changed(&mut self) {
+        if let Some(du) = self.du.as_mut() {
+            du.refresh();
+        }
     }
 
     fn handle_du_key(&mut self, key: KeyEvent) {
@@ -10622,9 +10634,7 @@ impl App {
         let queued = self.task_job.take();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
-                if let Some(du) = self.du.as_mut() {
-                    du.refresh();
-                }
+                self.du_changed();
                 let TrackedDelete {
                     results,
                     undo,
@@ -10882,6 +10892,7 @@ impl App {
                 self.finish_trash_restore(panel, result, unknown, list);
             }
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
+                self.du_changed();
                 let _ = self.apply_trash_listing_all(panel, &list);
                 let skipped = report.skipped;
                 self.status = Some(match report.error {
@@ -10930,6 +10941,7 @@ impl App {
                 });
             }
             (BgKind::Undo, Some(BgResult::Undo(done))) => {
+                self.du_changed();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
                 }
@@ -11189,9 +11201,7 @@ impl App {
             return;
         };
         // what a delete or a move changed shows in the sizes
-        if let Some(du) = self.du.as_mut() {
-            du.refresh();
-        }
+        self.du_changed();
         self.pending_conflict = None;
         self.pending_large = None;
         self.ask_job = None;
@@ -41218,7 +41228,7 @@ mod tests {
         }
 
         #[test]
-        fn alt_u_opens_the_pane_in_the_other_panels_place_and_it_has_the_keys() {
+        fn alt_b_opens_the_pane_in_the_other_panels_place_and_it_has_the_keys() {
             let (_t, mut app, _f) = env();
             open(&mut app);
             let pane = app.du.as_ref().expect("opened");
@@ -41350,6 +41360,50 @@ mod tests {
             assert!(!names.contains(&"it's 한글.bin".to_string()), "{names:?}");
             assert!(names.contains(&"adir".to_string()));
             assert!(app.du.is_some(), "the pane stays");
+        }
+
+        fn has_row(app: &App, name: &str) -> bool {
+            app.du
+                .as_ref()
+                .unwrap()
+                .rows()
+                .iter()
+                .any(|r| r.name == name)
+        }
+
+        #[test]
+        fn an_undo_counts_the_folder_again() {
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            select(&mut app, "it's 한글.bin");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            settle_du(&mut app);
+            assert!(!has_row(&app, "it's 한글.bin"));
+            press(&mut app, KeyCode::Tab);
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            wait_idle(&mut app);
+            settle_du(&mut app);
+            assert!(
+                has_row(&app, "it's 한글.bin"),
+                "the file is back in the list"
+            );
+        }
+
+        #[test]
+        fn the_focus_key_follows_the_trash_views_table_when_the_panel_shows_it() {
+            let (_t, mut app) = configured(
+                "[keys.trash]\nswitch_panel = [\"Ctrl+G\"]\n",
+                Some("truecolor"),
+            );
+            open(&mut app);
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.du.as_ref().unwrap().focused);
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+            assert!(app.du.as_ref().unwrap().focused, "the trash table's key");
         }
 
         #[test]

@@ -24,6 +24,10 @@ use crate::ui::{fit_width, human_size, tail_width};
 /// One `tick` works about this long, so the screen keeps answering keys.
 const TICK_BUDGET: Duration = Duration::from_millis(15);
 
+/// Growing sizes change the order at most this often (a folder of 100k
+/// entries takes a while to sort).
+const SORT_EVERY: Duration = Duration::from_millis(100);
+
 /// What a key asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -55,6 +59,13 @@ pub struct DuPane {
     scan: Option<Scan>,
     running: bool,
     error: Option<String>,
+    /// Entries of the folder itself that could not be read.
+    root_errors: u32,
+    /// The order is older than the sizes.
+    needs_sort: bool,
+    last_sort: Instant,
+    /// The order follows growing sizes at most this often.
+    sort_every: Duration,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
     /// Keys go to the pane.
@@ -81,6 +92,10 @@ impl DuPane {
             scan: Some(scan),
             running: true,
             error: None,
+            root_errors: 0,
+            needs_sort: false,
+            last_sort: Instant::now(),
+            sort_every: SORT_EVERY,
             full: false,
             focused: false,
         }
@@ -93,21 +108,36 @@ impl DuPane {
         };
         let start = Instant::now();
         let mut changed = false;
+        let mut sort_now = false;
         loop {
             match scan.rx.try_recv() {
                 Ok(msg) => {
                     changed = true;
-                    if let Msg::End { error, .. } = &msg {
-                        self.running = false;
-                        self.error = error.clone();
+                    match &msg {
+                        Msg::End { error, .. } => {
+                            self.running = false;
+                            self.error = error.clone();
+                            sort_now = true;
+                        }
+                        Msg::Listed(_) => {
+                            self.root_errors = 0;
+                            sort_now = true;
+                        }
+                        Msg::Unreadable(n) => self.root_errors = *n,
+                        Msg::Size { .. } => self.needs_sort = true,
                     }
-                    du::apply(&mut self.rows, &msg);
+                    du::apply_owned(&mut self.rows, msg);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    // a worker that ended without saying so
-                    changed |= self.running;
-                    self.running = false;
+                    // a worker that ended without saying so: what is shown
+                    // is not the whole
+                    if self.running {
+                        self.running = false;
+                        self.error = Some(t("중단됨", "interrupted").into());
+                        changed = true;
+                        sort_now = true;
+                    }
                     break;
                 }
             }
@@ -116,7 +146,10 @@ impl DuPane {
             }
         }
         self.scan = Some(scan);
-        if changed {
+        // a listing and an end are ordered at once; growing sizes now and
+        // then, so a folder of 100k entries is not sorted on every tick
+        if sort_now || (self.needs_sort && self.last_sort.elapsed() >= self.sort_every) {
+            changed |= self.needs_sort;
             self.resort();
         }
         changed
@@ -128,6 +161,8 @@ impl DuPane {
             (Some(_), false) => self.keep.take(),
             _ => self.selected().map(|r| r.name.clone()),
         };
+        self.needs_sort = false;
+        self.last_sort = Instant::now();
         self.order = du::sort_order(&self.rows);
         self.cursor = want
             .and_then(|n| self.order.iter().position(|&i| self.rows[i].name == n))
@@ -349,7 +384,15 @@ fn title_text(p: &DuPane, width: usize) -> String {
     } else {
         t("완료", "done").to_string()
     };
-    let rest = format!(" · {kind} · {} · {progress} ", human_size(p.total()));
+    let unreadable = if p.root_errors > 0 {
+        format!(" · !{}", p.root_errors)
+    } else {
+        String::new()
+    };
+    let rest = format!(
+        " · {kind} · {}{unreadable} · {progress} ",
+        human_size(p.total())
+    );
     let label = t("디스크 사용량", "Disk usage");
     let room = width
         .saturating_sub(label.width() + rest.width() + 2)
@@ -453,7 +496,9 @@ mod tests {
     /// A pane fed by the returned sender instead of a worker.
     fn fed(root: &str) -> (DuPane, mpsc::Sender<Msg>) {
         let (tx, rx) = mpsc::channel();
-        (DuPane::with_scan(root.into(), Scan::detached(rx)), tx)
+        let mut p = DuPane::with_scan(root.into(), Scan::detached(rx));
+        p.sort_every = Duration::ZERO;
+        (p, tx)
     }
 
     fn names(p: &DuPane) -> Vec<String> {
@@ -579,6 +624,94 @@ mod tests {
         p.tick();
         assert!(!p.running());
         assert_eq!(p.error.as_deref(), Some("denied"));
+    }
+
+    #[test]
+    fn a_worker_that_dies_without_an_end_is_interrupted_not_done() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        drop(tx);
+        assert!(p.tick());
+        assert!(!p.running());
+        assert!(p.error.is_some());
+        let title = title_text(&p, 100);
+        assert!(title.contains(t("중단됨", "interrupted")), "{title}");
+        assert!(!title.contains(t("완료", "done")), "{title}");
+        // an end that did come is not an interruption
+        let (mut p, tx) = fed("/x");
+        tx.send(Msg::End {
+            cancelled: false,
+            error: None,
+        })
+        .unwrap();
+        drop(tx);
+        p.tick();
+        assert!(p.error.is_none());
+    }
+
+    #[test]
+    fn growing_sizes_reorder_the_rows_at_most_every_so_often() {
+        let (mut p, tx) = fed("/x");
+        p.sort_every = Duration::from_secs(3600);
+        tx.send(Msg::Listed(vec![
+            row("a", Kind::Dir, 1, false),
+            row("b", Kind::File, 50, true),
+        ]))
+        .unwrap();
+        p.tick();
+        assert_eq!(names(&p), ["b", "a"], "a listing is ordered at once");
+        tx.send(Msg::Size {
+            id: 0,
+            size: 500,
+            errors: 0,
+            done: false,
+        })
+        .unwrap();
+        assert!(p.tick(), "the size shows");
+        assert_eq!(p.rows()[0].size, 500);
+        assert_eq!(names(&p), ["b", "a"], "the order waits");
+        p.sort_every = Duration::ZERO;
+        assert!(
+            p.tick(),
+            "and comes when its time has come, with no message"
+        );
+        assert_eq!(names(&p), ["a", "b"]);
+        // the end orders at once
+        let (mut p, tx) = fed("/x");
+        p.sort_every = Duration::from_secs(3600);
+        tx.send(Msg::Listed(vec![
+            row("a", Kind::Dir, 1, false),
+            row("b", Kind::File, 50, true),
+        ]))
+        .unwrap();
+        tx.send(Msg::Size {
+            id: 0,
+            size: 500,
+            errors: 0,
+            done: true,
+        })
+        .unwrap();
+        tx.send(Msg::End {
+            cancelled: false,
+            error: None,
+        })
+        .unwrap();
+        p.tick();
+        assert_eq!(names(&p), ["a", "b"]);
+    }
+
+    #[test]
+    fn unreadable_entries_of_the_folder_itself_show_in_the_title() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        assert!(!title_text(&p, 100).contains('!'));
+        tx.send(Msg::Unreadable(2)).unwrap();
+        assert!(p.tick());
+        assert!(
+            title_text(&p, 100).contains("!2"),
+            "{}",
+            title_text(&p, 100)
+        );
     }
 
     #[test]
