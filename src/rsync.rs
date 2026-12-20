@@ -448,7 +448,13 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
 /// Decode rsync's `\#ooo` octal byte escapes (emitted in `-v` output for
 /// non-ASCII bytes when `-8` is not active) back into UTF-8.
 pub fn unescape_rsync_name(s: &str) -> String {
-    let bytes = s.as_bytes();
+    String::from_utf8_lossy(&unescape_rsync_bytes(s.as_bytes())).into_owned()
+}
+
+/// rsync's `\#ooo` escapes decoded on raw output bytes. openrsync escapes
+/// only some bytes of a UTF-8 character (the lead byte stays raw), so a line
+/// is valid UTF-8 only after this.
+pub fn unescape_rsync_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -459,22 +465,37 @@ pub fn unescape_rsync_name(s: &str) -> String {
             && (b'0'..=b'7').contains(&bytes[i + 3])
             && (b'0'..=b'7').contains(&bytes[i + 4])
         {
-            let val =
-                ((bytes[i + 2] - b'0') << 6) | ((bytes[i + 3] - b'0') << 3) | (bytes[i + 4] - b'0');
-            out.push(val);
+            out.push(
+                ((bytes[i + 2] - b'0') << 6) | ((bytes[i + 3] - b'0') << 3) | (bytes[i + 4] - b'0'),
+            );
             i += 5;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// One output line of `rsync -v --progress`, as raw bytes, to an event.
+pub fn classify_line(raw: &[u8]) -> Option<RsyncEvent> {
+    let dec = unescape_rsync_bytes(raw);
+    let s = std::str::from_utf8(&dec).ok()?;
+    if let Some(p) = parse_progress_line(s) {
+        return Some(RsyncEvent::Progress(p));
+    }
+    item_text(s).map(RsyncEvent::Item)
 }
 
 /// Parse a transferred item path line from `rsync -v --progress` stdout,
 /// ignoring status headers, summaries, and progress lines, and decoding
 /// rsync's `\#ooo` octal escapes for non-ASCII filenames.
 pub fn parse_item_line(line: &str) -> Option<String> {
+    item_text(line).map(|t| unescape_rsync_name(&t))
+}
+
+/// An item line already unescaped, or None for headers and summaries.
+fn item_text(line: &str) -> Option<String> {
     if line.is_empty() || line.starts_with(char::is_whitespace) {
         return None;
     }
@@ -496,7 +517,7 @@ pub fn parse_item_line(line: &str) -> Option<String> {
     {
         return None;
     }
-    Some(unescape_rsync_name(trimmed))
+    Some(trimmed.to_string())
 }
 
 /// Outcome of executing an rsync process.
@@ -606,12 +627,8 @@ pub fn run_program_polling(
         let mut buf = [0u8; 4096];
         let mut cur = Vec::new();
         let emit = |buf: &[u8], tx: &std::sync::mpsc::Sender<RsyncEvent>| {
-            if let Ok(s) = std::str::from_utf8(buf) {
-                if let Some(p) = parse_progress_line(s) {
-                    let _ = tx.send(RsyncEvent::Progress(p));
-                } else if let Some(item) = parse_item_line(s) {
-                    let _ = tx.send(RsyncEvent::Item(item));
-                }
+            if let Some(ev) = classify_line(buf) {
+                let _ = tx.send(ev);
             }
         };
         while let Ok(n) = out.read(&mut buf) {
@@ -941,6 +958,13 @@ mod tests {
                 .as_deref(),
             Some("한글 파일.txt")
         );
+        // openrsync keeps UTF-8 lead bytes raw and escapes only the
+        // continuation bytes, so the line is not UTF-8 until it is unescaped
+        let openrsync: &[u8] = b"\xed\\#225\\#234\xea\xb8\\#200 \xed\\#214\\#214\xec\\#235\xbc.txt";
+        match classify_line(openrsync) {
+            Some(RsyncEvent::Item(n)) => assert_eq!(n, "한글 파일.txt"),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(parse_item_line("sending incremental file list"), None);
         assert_eq!(
             parse_item_line("sent 100 bytes  received 20 bytes  240.00 bytes/sec"),
