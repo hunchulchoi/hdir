@@ -46,7 +46,7 @@ pub fn offer(action: Action) -> Offer {
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
         | UnselectSameExt | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog
-        | DiskUsage | Ports | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum
+        | DiskUsage | Monitor | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum
         | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
         | Hotlist9 | Properties | JobList | ShowFolder | GoHome | OpenIde | OpenTerminal
         | CopyPathMenu | DeletePermanent => Offer::Yes,
@@ -133,7 +133,7 @@ pub const ORDER: &[Action] = &{
         QuickView,
         FollowLog,
         DiskUsage,
-        Ports,
+        Monitor,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -530,7 +530,7 @@ mod tests {
             QuickView,
             FollowLog,
             DiskUsage,
-            Ports,
+            Monitor,
             FollowPause,
             FollowFilter,
             FollowFull,
