@@ -7,11 +7,253 @@ use std::io::{self, Stdout};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::config::KeyboardMode;
+
 use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
+
+/// What the environment says about the terminal, for [`keys_plan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TermEnv {
+    /// `KITTY_WINDOW_ID` is set.
+    pub kitty_window_id: bool,
+    pub term: String,
+    pub term_program: String,
+    /// `GHOSTTY_RESOURCES_DIR` is set.
+    pub ghostty_dir: bool,
+    /// `TMUX` is set.
+    pub tmux: bool,
+    /// `STY` (GNU screen) is set.
+    pub sty: bool,
+    /// `ZELLIJ` is set.
+    pub zellij: bool,
+    pub windows: bool,
+}
+
+impl TermEnv {
+    pub fn from_env() -> TermEnv {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        let text = |k: &str| std::env::var(k).unwrap_or_default();
+        TermEnv {
+            kitty_window_id: set("KITTY_WINDOW_ID"),
+            term: text("TERM"),
+            term_program: text("TERM_PROGRAM"),
+            ghostty_dir: set("GHOSTTY_RESOURCES_DIR"),
+            tmux: set("TMUX"),
+            sty: set("STY"),
+            zellij: set("ZELLIJ"),
+            windows: cfg!(windows),
+        }
+    }
+
+    /// A terminal known to have the kitty keyboard protocol: kitty,
+    /// WezTerm, Ghostty, foot.
+    pub fn knows_keyboard_protocol(&self) -> bool {
+        self.kitty_window_id
+            || self.ghostty_dir
+            || self.term == "xterm-kitty"
+            || self.term == "foot"
+            || self.term.starts_with("foot-")
+            || matches!(self.term_program.as_str(), "WezTerm" | "ghostty")
+    }
+}
+
+/// What to do about the key reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysPlan {
+    /// Leave the terminal alone.
+    Off,
+    /// Push the flags (a terminal known to have them: nothing is asked).
+    Push,
+    /// Ask the terminal if it can (it may take up to 2 s to give up), then
+    /// push.
+    Query,
+}
+
+/// The decision, from the config, `HDIR_NO_KEYBOARD_ENHANCEMENT` (anything
+/// but empty or `0` turns it off) and the environment. `auto` pays nothing
+/// anywhere: it never asks, and never in tmux or screen. `true` is the
+/// user's own say and asks anywhere (Windows cannot: the answer is no).
+pub fn keys_plan(mode: KeyboardMode, opt_out: Option<&str>, env: &TermEnv) -> KeysPlan {
+    if opt_out.is_some_and(|v| !v.is_empty() && v != "0") {
+        return KeysPlan::Off;
+    }
+    match mode {
+        KeyboardMode::Off => KeysPlan::Off,
+        KeyboardMode::On => KeysPlan::Query,
+        KeyboardMode::Auto if env.windows || env.tmux || env.sty || env.zellij => KeysPlan::Off,
+        KeyboardMode::Auto if env.knows_keyboard_protocol() => KeysPlan::Push,
+        KeyboardMode::Auto => KeysPlan::Off,
+    }
+}
+
+/// What is asked of the terminal: Escape and modified keys as unambiguous
+/// codes, key repeat and release events, the shifted character of a key
+/// (so Shift+1 stays `!`), and every key as a code (modifiers alone too).
+const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+    .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
+    .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+
+// The escape text itself: crossterm's `execute!` refuses these commands
+// on Windows (legacy console API) even when the output is not a console.
+fn write_ansi(w: &mut impl io::Write, cmd: impl crossterm::Command) -> io::Result<()> {
+    let mut s = String::new();
+    cmd.write_ansi(&mut s).map_err(io::Error::other)?;
+    w.write_all(s.as_bytes())?;
+    w.flush()
+}
+
+fn write_push(w: &mut impl io::Write, on: bool) -> io::Result<()> {
+    if on {
+        write_ansi(w, PushKeyboardEnhancementFlags(KEY_FLAGS))?;
+    }
+    Ok(())
+}
+
+fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
+    if pushed {
+        write_ansi(w, PopKeyboardEnhancementFlags)?;
+    }
+    Ok(())
+}
+
+/// The config's say on the key reporting (set once, before `init`): 0 auto,
+/// 1 on, 2 off.
+static KEYS_CONFIG: AtomicU8 = AtomicU8::new(0);
+/// A push is on the terminal's stack: the pop is ours to do.
+static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal can report the keys; asked once.
+static KEYS_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+/// Set what the config says on the key reporting (`[ui] keyboard_enhancement`).
+pub fn set_keyboard_enhancement(mode: KeyboardMode) {
+    let n = match mode {
+        KeyboardMode::Auto => 0,
+        KeyboardMode::On => 1,
+        KeyboardMode::Off => 2,
+    };
+    KEYS_CONFIG.store(n, Ordering::SeqCst);
+}
+
+fn keyboard_mode() -> KeyboardMode {
+    match KEYS_CONFIG.load(Ordering::SeqCst) {
+        1 => KeyboardMode::On,
+        2 => KeyboardMode::Off,
+        _ => KeyboardMode::Auto,
+    }
+}
+
+fn keys_supported() -> bool {
+    *KEYS_SUPPORTED.get_or_init(|| supports_keyboard_enhancement().unwrap_or(false))
+}
+
+/// A SIGTERM, SIGHUP or SIGINT came: the main loop ends and restores the
+/// terminal (the flags, the alternate screen, raw mode).
+static STOP_TERM: AtomicBool = AtomicBool::new(false);
+/// A SIGINT came (a `kill -INT`, or a Ctrl+C meant for a child).
+static STOP_INT: AtomicBool = AtomicBool::new(false);
+
+/// Has a termination signal come?
+pub fn termination_requested() -> bool {
+    STOP_TERM.load(Ordering::SeqCst) || STOP_INT.load(Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+extern "C" fn on_signal(sig: libc::c_int) {
+    // only atomic stores: async-signal-safe
+    if sig == libc::SIGINT {
+        STOP_INT.store(true, Ordering::SeqCst);
+    } else {
+        STOP_TERM.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The signals caught and what each one was before.
+#[cfg(unix)]
+const CAUGHT: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+
+/// What the signals were before they were caught; `Some` while caught.
+#[cfg(unix)]
+static SAVED: std::sync::Mutex<Option<Vec<(libc::c_int, libc::sigaction)>>> =
+    std::sync::Mutex::new(None);
+
+/// Catch SIGTERM, SIGHUP and SIGINT (outside raw mode Ctrl+C is SIGINT) so
+/// the app can leave the terminal as it found it. Calls interrupted by one
+/// are restarted (`SA_RESTART`). Only while hdir owns the screen: a child
+/// (editor, shell) and the exit wait get the old behaviour back with
+/// [`remove_signal_handlers`]. A second call changes nothing.
+#[cfg(unix)]
+pub fn install_signal_handlers() {
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if saved.is_some() {
+        return;
+    }
+    let mut old_all = Vec::new();
+    for sig in CAUGHT {
+        // SAFETY: a zeroed sigaction with a plain handler that only stores
+        // to an atomic, installed for a standard signal.
+        unsafe {
+            // ignored when hdir started (`(hdir &)`, a launcher): it stays
+            // so, and children inherit the ignore as they always did
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut cur);
+            if cur.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut act.sa_mask);
+            act.sa_flags = libc::SA_RESTART;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, &act, &mut old);
+            old_all.push((sig, old));
+        }
+    }
+    *saved = Some(old_all);
+}
+
+/// Put the signals back as [`install_signal_handlers`] found them.
+#[cfg(unix)]
+pub fn remove_signal_handlers() {
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(old_all) = saved.take() else {
+        return;
+    };
+    for (sig, old) in old_all {
+        // SAFETY: restores the action `install_signal_handlers` replaced
+        unsafe {
+            libc::sigaction(sig, &old, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_signal_handlers() {}
+
+#[cfg(not(unix))]
+pub fn remove_signal_handlers() {}
+
+/// A Ctrl+C that came during a child: forget it. (The child shares the
+/// terminal's process group, so the Ctrl+C reached hdir too, and hdir keeps
+/// its handler during the child: the default would kill it. A child started
+/// by `exec` has the default handlers and takes the Ctrl+C its own way.)
+/// So a deliberate `kill -INT` sent to hdir while an editor or shell runs is
+/// dropped as well: during a child SIGINT goes to that program; use SIGTERM
+/// to end hdir.
+pub fn forget_interrupt() {
+    STOP_INT.store(false, Ordering::SeqCst);
+}
 
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
@@ -22,6 +264,18 @@ trait TermOps {
     /// Leave the alternate screen and show the cursor.
     fn leave_screen(&mut self) -> io::Result<()>;
     fn clear_all(&mut self) -> io::Result<()>;
+    /// Ask for key release and modifier-only events, when wanted and the
+    /// terminal can. Best effort.
+    fn push_keys(&mut self) -> io::Result<()>;
+    /// Give the key reporting back (only if it was asked for).
+    fn pop_keys(&mut self) -> io::Result<()>;
+    /// Catch the termination signals (the screen is ours).
+    fn catch_signals(&mut self) -> io::Result<()>;
+    /// Give the signals back as they were (the app is over).
+    fn release_signals(&mut self) -> io::Result<()>;
+    /// A Ctrl+C that came while a child had the terminal was meant for the
+    /// child: forget it (a terminate or hangup stays).
+    fn forget_interrupt(&mut self) -> io::Result<()>;
 }
 
 /// The real terminal on stdout.
@@ -43,11 +297,49 @@ impl TermOps for CrosstermOps {
     fn clear_all(&mut self) -> io::Result<()> {
         execute!(io::stdout(), Clear(ClearType::All))
     }
+    fn push_keys(&mut self) -> io::Result<()> {
+        let opt_out = std::env::var("HDIR_NO_KEYBOARD_ENHANCEMENT").ok();
+        let wanted = match keys_plan(keyboard_mode(), opt_out.as_deref(), &TermEnv::from_env()) {
+            KeysPlan::Off => false,
+            KeysPlan::Push => true,
+            KeysPlan::Query => !cfg!(windows) && keys_supported(),
+        };
+        if wanted && !KEYS_PUSHED.load(Ordering::SeqCst) {
+            write_push(&mut io::stdout(), true)?;
+            KEYS_PUSHED.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn pop_keys(&mut self) -> io::Result<()> {
+        write_pop(&mut io::stdout(), KEYS_PUSHED.swap(false, Ordering::SeqCst))
+    }
+    fn catch_signals(&mut self) -> io::Result<()> {
+        install_signal_handlers();
+        Ok(())
+    }
+    fn release_signals(&mut self) -> io::Result<()> {
+        remove_signal_handlers();
+        Ok(())
+    }
+    fn forget_interrupt(&mut self) -> io::Result<()> {
+        forget_interrupt();
+        Ok(())
+    }
 }
 
 fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
+    // before leaving the alternate screen: each screen has its own key mode
+    let _ = ops.pop_keys();
     let _ = ops.disable_raw();
     ops.leave_screen()
+}
+
+/// The end of the app: [`restore_with`], then the signals back as they were
+/// (a suspend keeps them caught: see [`forget_interrupt`]).
+fn restore_final_with(ops: &mut impl TermOps) -> io::Result<()> {
+    let left = restore_with(ops);
+    let _ = ops.release_signals();
+    left
 }
 
 /// Enter raw mode and the alternate screen, then build the terminal. Anything
@@ -55,11 +347,13 @@ fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
 fn init_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     ops.enable_raw()?;
     if let Err(e) = ops.enter_screen() {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
         return Err(e);
     }
+    let _ = ops.push_keys();
+    let _ = ops.catch_signals();
     make().inspect_err(|_| {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
     })
 }
 
@@ -75,7 +369,7 @@ pub fn init() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 /// Idempotent: safe to call repeatedly or without a prior `init`. Raw-mode
 /// disable failures (e.g. no tty) are ignored as this is best-effort cleanup.
 pub fn restore() -> io::Result<()> {
-    restore_with(&mut CrosstermOps)
+    restore_final_with(&mut CrosstermOps)
 }
 
 /// Run `restore` first, then `previous`.
@@ -228,13 +522,16 @@ fn reenter_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>
     let entered = ops
         .enable_raw()
         .and_then(|_| ops.enter_screen())
-        .and_then(|_| ops.clear_all());
+        .and_then(|_| {
+            let _ = ops.push_keys();
+            ops.clear_all()
+        });
     if let Err(e) = entered {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
         return Err(e);
     }
     make().inspect_err(|_| {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
     })
 }
 
@@ -246,7 +543,12 @@ fn suspend_with<O: TermOps, T, R>(
 ) -> io::Result<(R, T)> {
     restore_with(ops)?;
     let result = f();
+    // a Ctrl+C that reached hdir as well was the child's
+    let _ = ops.forget_interrupt();
     let fresh = reenter_with(ops, make)?;
+    // once more: the signal a child's Ctrl+C sent to hdir can arrive a
+    // moment after the child is gone
+    let _ = ops.forget_interrupt();
     Ok((result, fresh))
 }
 
@@ -288,6 +590,10 @@ mod tests {
     use std::rc::Rc;
 
     type Log = Rc<RefCell<Vec<&'static str>>>;
+
+    /// The signal tests share process-wide state (the handlers, the flags):
+    /// one at a time, and so is anything that restores for real.
+    static SIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A backend that fails any cursor-position query, like a terminal that
     /// never answers the DSR request (slow ssh, tmux, `script`).
@@ -373,6 +679,21 @@ mod tests {
         fn clear_all(&mut self) -> io::Result<()> {
             self.step("clear_all")
         }
+        fn push_keys(&mut self) -> io::Result<()> {
+            self.step("push_keys")
+        }
+        fn pop_keys(&mut self) -> io::Result<()> {
+            self.step("pop_keys")
+        }
+        fn catch_signals(&mut self) -> io::Result<()> {
+            self.step("catch_signals")
+        }
+        fn release_signals(&mut self) -> io::Result<()> {
+            self.step("release_signals")
+        }
+        fn forget_interrupt(&mut self) -> io::Result<()> {
+            self.step("forget_interrupt")
+        }
     }
 
     #[test]
@@ -387,6 +708,7 @@ mod tests {
 
     #[test]
     fn restore_is_idempotent_without_init() {
+        let _lock = SIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(restore().is_ok());
         assert!(restore().is_ok());
     }
@@ -401,7 +723,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, 1);
-        assert_eq!(*log.borrow(), ["enable_raw", "enter_screen", "make"]);
+        assert_eq!(
+            *log.borrow(),
+            [
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "catch_signals",
+                "make"
+            ]
+        );
     }
 
     #[test]
@@ -418,7 +749,14 @@ mod tests {
         assert_eq!(err.to_string(), "enter_screen");
         assert_eq!(
             *log.borrow(),
-            ["enable_raw", "enter_screen", "disable_raw", "leave_screen"]
+            [
+                "enable_raw",
+                "enter_screen",
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "release_signals"
+            ]
         );
     }
 
@@ -429,7 +767,16 @@ mod tests {
         assert_eq!(err.to_string(), "make");
         assert_eq!(
             *log.borrow(),
-            ["enable_raw", "enter_screen", "disable_raw", "leave_screen"]
+            [
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "catch_signals",
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "release_signals"
+            ]
         );
     }
 
@@ -437,7 +784,7 @@ mod tests {
     fn restore_ignores_raw_failure_and_still_leaves_screen() {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(*log.borrow(), ["disable_raw", "leave_screen"]);
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
     }
 
     #[test]
@@ -548,13 +895,17 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "pop_keys",
                 "disable_raw",
                 "leave_screen",
                 "child",
+                "forget_interrupt",
                 "enable_raw",
                 "enter_screen",
+                "push_keys",
                 "clear_all",
-                "make"
+                "make",
+                "forget_interrupt"
             ]
         );
     }
@@ -570,7 +921,7 @@ mod tests {
         .unwrap();
         assert!(res.is_err());
         assert!(log.borrow().contains(&"enter_screen"));
-        assert_eq!(log.borrow().last(), Some(&"clear_all"));
+        assert_eq!(log.borrow().last(), Some(&"forget_interrupt"));
     }
 
     #[test]
@@ -581,13 +932,18 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "pop_keys",
                 "disable_raw",
                 "leave_screen",
+                "forget_interrupt",
                 "enable_raw",
                 "enter_screen",
+                "push_keys",
                 "clear_all",
+                "pop_keys",
                 "disable_raw",
-                "leave_screen"
+                "leave_screen",
+                "release_signals"
             ]
         );
     }
@@ -598,7 +954,10 @@ mod tests {
         let r = suspend_with::<_, (), _>(&mut ops, || (), || Err(io::Error::other("make")));
         assert!(r.is_err());
         let l = log.borrow();
-        assert_eq!(l[l.len() - 2..], ["disable_raw", "leave_screen"]);
+        assert_eq!(
+            l[l.len() - 4..],
+            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
+        );
     }
 
     #[test]
@@ -608,5 +967,404 @@ mod tests {
         assert!(suspend_with(&mut ops, || ran.set(true), || Ok(())).is_err());
         assert!(!ran.get());
         assert!(!log.borrow().contains(&"enable_raw"));
+    }
+
+    #[test]
+    fn a_failed_push_does_not_stop_init_or_reenter() {
+        let (mut ops, log) = Fake::new(Some("push_keys"));
+        assert!(init_with(&mut ops, || Ok(())).is_ok());
+        assert_eq!(log.borrow().last(), Some(&"catch_signals"));
+        assert!(log.borrow().contains(&"push_keys"));
+        let (mut ops, log) = Fake::new(Some("push_keys"));
+        assert!(reenter_with(&mut ops, || Ok(())).is_ok());
+        assert_eq!(log.borrow().last(), Some(&"clear_all"));
+    }
+
+    #[test]
+    fn a_failed_pop_does_not_stop_the_restore() {
+        let (mut ops, log) = Fake::new(Some("pop_keys"));
+        assert!(restore_with(&mut ops).is_ok());
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+    }
+
+    #[test]
+    fn the_push_and_pop_sequences_are_written_only_when_asked() {
+        let mut out = Vec::new();
+        write_push(&mut out, false).unwrap();
+        write_pop(&mut out, false).unwrap();
+        assert!(out.is_empty());
+        write_push(&mut out, true).unwrap();
+        assert_eq!(
+            out, b"\x1b[>15u",
+            "disambiguate, types, alternates, all keys"
+        );
+        out.clear();
+        write_pop(&mut out, true).unwrap();
+        assert_eq!(out, b"\x1b[<1u");
+    }
+
+    fn env(f: impl FnOnce(&mut TermEnv)) -> TermEnv {
+        let mut e = TermEnv::default();
+        f(&mut e);
+        e
+    }
+
+    #[test]
+    fn auto_pushes_only_in_known_terminals() {
+        let known = [
+            env(|e| e.kitty_window_id = true),
+            env(|e| e.term = "xterm-kitty".into()),
+            env(|e| e.term_program = "WezTerm".into()),
+            env(|e| e.term_program = "ghostty".into()),
+            env(|e| e.term = "foot".into()),
+            env(|e| e.term = "foot-extra".into()),
+            env(|e| e.ghostty_dir = true),
+        ];
+        for e in &known {
+            assert_eq!(
+                keys_plan(KeyboardMode::Auto, None, e),
+                KeysPlan::Push,
+                "{e:?}"
+            );
+        }
+        let unknown = [
+            env(|_| {}),
+            env(|e| e.term = "xterm-256color".into()),
+            env(|e| e.term_program = "Apple_Terminal".into()),
+            env(|e| e.term_program = "iTerm.app".into()),
+            env(|e| e.term = "screen-256color".into()),
+            env(|e| e.term = "footprint".into()),
+            env(|e| e.term = "foot2".into()),
+        ];
+        for e in &unknown {
+            assert_eq!(
+                keys_plan(KeyboardMode::Auto, None, e),
+                KeysPlan::Off,
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_never_runs_under_tmux_screen_or_windows() {
+        for f in [
+            (|e: &mut TermEnv| e.tmux = true) as fn(&mut TermEnv),
+            |e| e.sty = true,
+            |e| e.zellij = true,
+            |e| e.windows = true,
+        ] {
+            let e = env(|e| {
+                e.kitty_window_id = true;
+                f(e);
+            });
+            assert_eq!(keys_plan(KeyboardMode::Auto, None, &e), KeysPlan::Off);
+        }
+    }
+
+    #[test]
+    fn true_asks_anywhere_and_false_never_and_the_env_var_wins() {
+        let kitty = env(|e| e.kitty_window_id = true);
+        let tmux = env(|e| e.tmux = true);
+        assert_eq!(
+            keys_plan(KeyboardMode::On, None, &TermEnv::default()),
+            KeysPlan::Query
+        );
+        assert_eq!(keys_plan(KeyboardMode::On, None, &tmux), KeysPlan::Query);
+        assert_eq!(keys_plan(KeyboardMode::Off, None, &kitty), KeysPlan::Off);
+        for mode in [KeyboardMode::Auto, KeyboardMode::On] {
+            assert_eq!(keys_plan(mode, Some("1"), &kitty), KeysPlan::Off);
+            assert_eq!(keys_plan(mode, Some("yes"), &kitty), KeysPlan::Off);
+            assert_ne!(keys_plan(mode, Some(""), &kitty), KeysPlan::Off);
+            assert_ne!(keys_plan(mode, Some("0"), &kitty), KeysPlan::Off);
+        }
+    }
+
+    #[test]
+    fn a_suspend_keeps_the_signals_caught_and_forgets_an_interrupt() {
+        let (mut ops, log) = Fake::new(None);
+        let l = log.clone();
+        suspend_with(&mut ops, move || l.borrow_mut().push("child"), || Ok(())).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            [
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "child",
+                "forget_interrupt",
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "clear_all",
+                "forget_interrupt"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_final_restore_gives_the_signals_back() {
+        let (mut ops, log) = Fake::new(None);
+        restore_with(&mut ops).unwrap();
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+        let (mut ops, log) = Fake::new(None);
+        restore_final_with(&mut ops).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
+        );
+    }
+
+    #[cfg(unix)]
+    mod signals {
+        use super::*;
+        use std::sync::MutexGuard;
+
+        use super::SIG_LOCK as LOCK;
+
+        /// `sig` ignored as the "original" disposition, and put back (with
+        /// the flag cleared and our handlers removed) when dropped.
+        struct Original {
+            sig: libc::c_int,
+            old: libc::sigaction,
+            _lock: MutexGuard<'static, ()>,
+        }
+
+        fn original(sig: libc::c_int) -> Original {
+            original_as(sig, libc::SIG_DFL)
+        }
+
+        /// `sig` set to `disposition` as the "original" (SIG_DFL, or SIG_IGN
+        /// as inherited from a launcher).
+        fn original_as(sig: libc::c_int, disposition: libc::sighandler_t) -> Original {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: plain sigaction calls on a standard signal
+            let old = unsafe {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = disposition;
+                libc::sigemptyset(&mut ign.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, &ign, &mut old);
+                old
+            };
+            forget_all();
+            Original {
+                sig,
+                old,
+                _lock: lock,
+            }
+        }
+
+        impl Drop for Original {
+            fn drop(&mut self) {
+                remove_signal_handlers();
+                // SAFETY: puts back what `original` found
+                unsafe {
+                    libc::sigaction(self.sig, &self.old, std::ptr::null_mut());
+                }
+                forget_all();
+            }
+        }
+
+        fn forget_all() {
+            STOP_INT.store(false, Ordering::SeqCst);
+            STOP_TERM.store(false, Ordering::SeqCst);
+        }
+
+        fn raise(sig: libc::c_int) {
+            // SAFETY: raising a signal this test made harmless
+            unsafe {
+                libc::raise(sig);
+            }
+        }
+
+        fn current(sig: libc::c_int) -> libc::sigaction {
+            // SAFETY: reads the disposition
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut cur);
+                cur
+            }
+        }
+
+        #[test]
+        fn a_caught_signal_sets_the_flag() {
+            let _g = original(libc::SIGTERM);
+            install_signal_handlers();
+            raise(libc::SIGTERM);
+            assert!(termination_requested());
+        }
+
+        #[test]
+        fn removing_the_handlers_gives_the_old_disposition_back() {
+            let _g = original(libc::SIGTERM);
+            install_signal_handlers();
+            install_signal_handlers(); // twice: the old one is not lost
+            remove_signal_handlers();
+            assert_eq!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+        }
+
+        /// A signal that was ignored when hdir started (`(hdir &)`, a
+        /// launcher) stays ignored: children inherit the ignore as before.
+        #[test]
+        fn an_inherited_ignore_is_not_replaced() {
+            let _g = original_as(libc::SIGHUP, libc::SIG_IGN);
+            install_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
+            raise(libc::SIGHUP);
+            assert!(!termination_requested());
+            // the others are still caught
+            assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_IGN);
+            remove_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
+        }
+
+        #[test]
+        fn the_handlers_restart_interrupted_calls() {
+            let _g = original(libc::SIGHUP);
+            install_signal_handlers();
+            let cur = current(libc::SIGHUP);
+            assert_ne!(cur.sa_flags & libc::SA_RESTART, 0);
+            assert_ne!(cur.sa_sigaction, libc::SIG_IGN);
+        }
+
+        /// Ops whose signal steps are real.
+        struct Real(Vec<&'static str>);
+
+        impl TermOps for Real {
+            fn enable_raw(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn disable_raw(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn enter_screen(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn leave_screen(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear_all(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn push_keys(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn pop_keys(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn catch_signals(&mut self) -> io::Result<()> {
+                self.0.push("catch");
+                install_signal_handlers();
+                Ok(())
+            }
+            fn release_signals(&mut self) -> io::Result<()> {
+                self.0.push("release");
+                remove_signal_handlers();
+                Ok(())
+            }
+            fn forget_interrupt(&mut self) -> io::Result<()> {
+                forget_interrupt();
+                Ok(())
+            }
+        }
+
+        /// An interrupt that came during a child is forgotten; a terminate
+        /// or hangup is kept.
+        #[test]
+        fn forgetting_an_interrupt_keeps_a_terminate() {
+            let _g = original(libc::SIGINT);
+            install_signal_handlers();
+            raise(libc::SIGINT);
+            assert!(termination_requested());
+            forget_interrupt();
+            assert!(!termination_requested(), "the child's Ctrl+C is forgotten");
+            raise(libc::SIGTERM);
+            forget_interrupt();
+            assert!(termination_requested(), "a SIGTERM is not");
+        }
+
+        /// Run this test binary again as a child that does `mode`, so the
+        /// signal dispositions it starts with are the real defaults (the
+        /// test process itself may have them changed).
+        fn run_child(mode: &str) -> Option<std::process::ExitStatus> {
+            let exe = std::env::current_exe()
+                .inspect_err(|e| eprintln!("skipped: no test binary path: {e}"))
+                .ok()?;
+            std::process::Command::new(exe)
+                .args(["--exact", "term::tests::signals::child_mode", "--nocapture"])
+                .env("HDIR_SIGNAL_CHILD", mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .inspect_err(|e| eprintln!("skipped: cannot run the test binary: {e}"))
+                .ok()
+        }
+
+        /// The child half: not a test when run by hand.
+        #[test]
+        fn child_mode() {
+            let Ok(mode) = std::env::var("HDIR_SIGNAL_CHILD") else {
+                return;
+            };
+            let sig = match mode.as_str() {
+                "int" | "int_ign" => libc::SIGINT,
+                "term" => libc::SIGTERM,
+                _ => libc::SIGHUP,
+            };
+            // the default disposition, as from an interactive shell; or an
+            // ignore, as from `(hdir &)`
+            let start = if mode == "int_ign" {
+                libc::SIG_IGN
+            } else {
+                libc::SIG_DFL
+            };
+            // SAFETY: sets a disposition in this child process
+            unsafe {
+                libc::signal(sig, start);
+            }
+            let mut ops = Real(Vec::new());
+            init_with(&mut ops, || Ok(())).unwrap();
+            let kept = current(sig).sa_sigaction == start;
+            // a signal at the child: it reaches hdir's process too
+            suspend_with(&mut ops, || raise(sig), || Ok(())).unwrap();
+            let stopped = termination_requested();
+            restore_final_with(&mut ops).unwrap();
+            // the final restore gave the default back
+            let back = current(sig).sa_sigaction == start;
+            let code = match (mode.as_str(), stopped, back) {
+                ("int_ign", false, true) if kept => 30,
+                ("int", false, true) => 10,
+                (_, true, true) if mode != "int" => 20,
+                _ => 99,
+            };
+            std::process::exit(code);
+        }
+
+        /// Ctrl+C in an editor or a shell reaches hdir too (same foreground
+        /// group, and the disposition before hdir is the default): it must
+        /// not kill hdir, nor end it when the child returns.
+        #[test]
+        fn a_sigint_during_a_suspend_never_kills_or_stops_hdir() {
+            let Some(st) = run_child("int") else { return };
+            assert_eq!(st.code(), Some(10), "{st:?}");
+        }
+
+        /// Started with SIGINT ignored: it stays so, children inherit it.
+        #[test]
+        fn an_ignored_sigint_stays_ignored_through_a_suspend() {
+            let Some(st) = run_child("int_ign") else {
+                return;
+            };
+            assert_eq!(st.code(), Some(30), "{st:?}");
+        }
+
+        /// A terminate while a child runs still ends hdir afterwards.
+        #[test]
+        fn a_sigterm_or_sighup_during_a_suspend_still_stops_hdir() {
+            for mode in ["term", "hup"] {
+                let Some(st) = run_child(mode) else { return };
+                assert_eq!(st.code(), Some(20), "{mode}: {st:?}");
+            }
+        }
     }
 }

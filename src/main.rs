@@ -2,11 +2,13 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use hdir::app::App;
-use hdir::burst::Step;
+use hdir::burst::{Filter, Step};
 use hdir::config;
+use hdir::key_hints;
 use hdir::startup::{self, Prepared};
 use hdir::term;
-use ratatui::crossterm::event;
+use ratatui::crossterm::event::{self, Event};
+use std::cell::RefCell;
 
 fn main() -> ExitCode {
     // before any thread: the umask can only be read by setting it
@@ -26,6 +28,11 @@ fn main() -> ExitCode {
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
+    // before the screen: the terminal is asked for key release events (the
+    // key list of a held Alt/Ctrl) as it is set up
+    term::set_keyboard_enhancement(
+        config::load_ui(config::default_config_dir().as_deref()).keyboard_enhancement,
+    );
     let mut terminal = term::init()?;
     app.configure(
         config::default_config_dir(),
@@ -44,28 +51,50 @@ fn run(
     app: &mut App,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
+    // key releases and modifiers alone are set aside (see `burst::Filter`)
+    let filter = RefCell::new(Filter::<Event>::default());
+    let raw_poll = || event::poll(Duration::ZERO);
+    let is_noise = |e: &Event| key_hints::is_noise(e);
+    let mut poll = || {
+        filter
+            .borrow_mut()
+            .poll(&mut || raw_poll(), &mut event::read, &is_noise)
+    };
     while app.running {
+        if term::termination_requested() {
+            app.terminate();
+            break;
+        }
         // Between frames, so the escape sequence never lands inside a draw.
         while let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
         }
         // keys that were already waiting before this frame was drawn were
         // not answers to it (a paste, a key held down)
-        let queued_before_draw = dirty && event::poll(Duration::ZERO)?;
+        let queued_before_draw = dirty && poll()?;
         if dirty {
             terminal.draw(|f| app.draw(f))?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50))? {
+        // a key found by the poll above waits in the filter: no wait for it
+        let waiting = poll()? || (event::poll(Duration::from_millis(50))? && poll()?);
+        // what was set aside goes to the app first: it keeps the order
+        for ev in filter.borrow_mut().take_noise() {
+            dirty |= app.handle_event(ev);
+        }
+        if waiting {
             // Everything that is already there is read as one burst (see
             // `hdir::burst`): only its first key can be a person's own
             // decision, and it stops at work for the terminal or at quit.
             let r = hdir::burst::drain(
                 queued_before_draw,
                 &mut Instant::now,
-                &mut || event::poll(Duration::ZERO),
-                &mut event::read,
+                &mut poll,
+                &mut || filter.borrow_mut().read(&mut event::read),
                 &mut |ev, burst| {
+                    for noise in filter.borrow_mut().take_noise() {
+                        app.handle_event(noise);
+                    }
                     app.burst = burst;
                     let dirty = app.handle_event(ev);
                     Step {
@@ -79,6 +108,9 @@ fn run(
                 },
             );
             app.burst = false;
+            for ev in filter.borrow_mut().take_noise() {
+                dirty |= app.handle_event(ev);
+            }
             dirty |= r?;
         }
         if app.has_pending_edit() {

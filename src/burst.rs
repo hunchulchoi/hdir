@@ -59,6 +59,61 @@ pub fn drain<E>(
     }
 }
 
+/// Events that are not keys to act on (a key release, a modifier alone) are
+/// set aside as they are read, so they do not make a lone key look like part
+/// of a burst: with the keyboard protocol every key comes with a release.
+#[derive(Debug)]
+pub struct Filter<E> {
+    stash: Option<E>,
+    noise: Vec<E>,
+}
+
+impl<E> Default for Filter<E> {
+    fn default() -> Self {
+        Filter {
+            stash: None,
+            noise: Vec::new(),
+        }
+    }
+}
+
+impl<E> Filter<E> {
+    /// Is a real event waiting? Noise read on the way is kept for
+    /// [`take_noise`](Self::take_noise).
+    pub fn poll(
+        &mut self,
+        raw_poll: &mut dyn FnMut() -> io::Result<bool>,
+        raw_read: &mut dyn FnMut() -> io::Result<E>,
+        is_noise: &dyn Fn(&E) -> bool,
+    ) -> io::Result<bool> {
+        while self.stash.is_none() {
+            if !raw_poll()? {
+                return Ok(false);
+            }
+            let ev = raw_read()?;
+            if is_noise(&ev) {
+                self.noise.push(ev);
+            } else {
+                self.stash = Some(ev);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The real event `poll` found (else the next one the source gives).
+    pub fn read(&mut self, raw_read: &mut dyn FnMut() -> io::Result<E>) -> io::Result<E> {
+        match self.stash.take() {
+            Some(ev) => Ok(ev),
+            None => raw_read(),
+        }
+    }
+
+    /// The noise set aside so far, in the order it came.
+    pub fn take_noise(&mut self) -> Vec<E> {
+        std::mem::take(&mut self.noise)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +238,102 @@ mod tests {
             &mut |_, _| Step::default(),
         );
         assert!(r.is_err());
+    }
+
+    /// A source of ints where odd numbers are noise.
+    struct Src {
+        queue: RefCell<VecDeque<u32>>,
+    }
+
+    impl Src {
+        fn new(events: &[u32]) -> Src {
+            Src {
+                queue: RefCell::new(events.iter().copied().collect()),
+            }
+        }
+        fn poll(&self) -> io::Result<bool> {
+            Ok(!self.queue.borrow().is_empty())
+        }
+        fn read(&self) -> io::Result<u32> {
+            Ok(self.queue.borrow_mut().pop_front().unwrap())
+        }
+    }
+
+    fn noise(e: &u32) -> bool {
+        e % 2 == 1
+    }
+
+    fn fpoll(f: &mut Filter<u32>, s: &Src) -> bool {
+        f.poll(&mut || s.poll(), &mut || s.read(), &noise).unwrap()
+    }
+
+    #[test]
+    fn filter_sets_noise_aside_and_finds_the_real_event() {
+        let (mut f, s) = (Filter::default(), Src::new(&[1, 3, 4, 5]));
+        assert!(fpoll(&mut f, &s));
+        assert_eq!(f.read(&mut || s.read()).unwrap(), 4);
+        assert_eq!(f.take_noise(), vec![1, 3]);
+        assert!(!fpoll(&mut f, &s), "only noise was left");
+        assert_eq!(f.take_noise(), vec![5]);
+        assert!(f.take_noise().is_empty());
+    }
+
+    #[test]
+    fn filter_polling_twice_keeps_the_event() {
+        let (mut f, s) = (Filter::default(), Src::new(&[2, 4]));
+        assert!(fpoll(&mut f, &s));
+        assert!(fpoll(&mut f, &s));
+        assert_eq!(f.read(&mut || s.read()).unwrap(), 2);
+        assert!(fpoll(&mut f, &s));
+        assert_eq!(f.read(&mut || s.read()).unwrap(), 4);
+        assert!(!fpoll(&mut f, &s));
+    }
+
+    #[test]
+    fn filter_with_nothing_waiting_is_false() {
+        let (mut f, s) = (Filter::default(), Src::new(&[]));
+        assert!(!fpoll(&mut f, &s));
+        assert!(f.take_noise().is_empty());
+    }
+
+    /// The point: a key and its release, read together, are no burst.
+    #[test]
+    fn a_key_followed_by_its_release_is_no_burst() {
+        let (f, s) = (RefCell::new(Filter::default()), Src::new(&[2, 1]));
+        let mut seen = Vec::new();
+        assert!(fpoll(&mut f.borrow_mut(), &s));
+        drain(
+            false,
+            &mut Instant::now,
+            &mut || Ok(fpoll(&mut f.borrow_mut(), &s)),
+            &mut || f.borrow_mut().read(&mut || s.read()),
+            &mut |e, burst| {
+                seen.push((e, burst));
+                Step::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(2, false)]);
+        assert_eq!(f.borrow_mut().take_noise(), vec![1]);
+    }
+
+    #[test]
+    fn two_real_keys_are_still_a_burst() {
+        let (f, s) = (RefCell::new(Filter::default()), Src::new(&[1, 2, 1, 4, 3]));
+        let mut seen = Vec::new();
+        assert!(fpoll(&mut f.borrow_mut(), &s));
+        drain(
+            false,
+            &mut Instant::now,
+            &mut || Ok(fpoll(&mut f.borrow_mut(), &s)),
+            &mut || f.borrow_mut().read(&mut || s.read()),
+            &mut |e, burst| {
+                seen.push((e, burst));
+                Step::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![(2, true), (4, true)]);
+        assert_eq!(f.borrow_mut().take_noise(), vec![1, 1, 3]);
     }
 }
