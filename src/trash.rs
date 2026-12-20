@@ -749,7 +749,6 @@ impl TrashView {
         self.cursor = self.last_index();
     }
 
-    /// Toggle selection of the current entry and move down.
     /// Select every item; when all already are, clear the selection.
     /// Returns how many are selected afterwards.
     pub fn select_all(&mut self) -> usize {
@@ -763,6 +762,7 @@ impl TrashView {
         self.selected.len()
     }
 
+    /// Toggle selection of the current entry and move down.
     pub fn toggle_current(&mut self) {
         if let Some(id) = self.current().map(|e| e.id().to_os_string())
             && !self.selected.remove(&id)

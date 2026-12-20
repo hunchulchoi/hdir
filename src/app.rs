@@ -11906,7 +11906,9 @@ impl App {
         }
         self.status = None;
         let title = crate::i18n::t("영구 삭제", "Permanent delete");
-        let dialog = if strong {
+        // several items (Ctrl+A makes that one key away) get the red
+        // two-button question whose bare Enter cancels, like Shift+F8
+        let dialog = if strong || entries.len() > 1 {
             msg.insert(0, permanent_head(entries.len()));
             Dialog::danger_choice(
                 title,
@@ -25895,6 +25897,10 @@ mod tests {
         press(&mut app, KeyCode::Char(' ')); // select g.txt
         press(&mut app, KeyCode::Char(' ')); // select f.txt
         press(&mut app, KeyCode::F(8));
+        // several items: the two-button question, Delete is to the left
+        perm_delete::use_fake_time(&mut app);
+        press(&mut app, KeyCode::Left);
+        perm_delete::later(1000);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
         wait_idle(&mut app);
@@ -26102,6 +26108,9 @@ mod tests {
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::F(8));
+        perm_delete::use_fake_time(&mut app);
+        press(&mut app, KeyCode::Left);
+        perm_delete::later(1000);
         press(&mut app, KeyCode::Enter);
         wait_idle(&mut app);
         assert!(view_names(&app, 0).is_empty());
@@ -39556,12 +39565,12 @@ mod tests {
             BASE.with(|b| *b) + Duration::from_millis(CLOCK_MS.with(|c| c.get()))
         }
 
-        fn use_fake_time(app: &mut App) {
+        pub(super) fn use_fake_time(app: &mut App) {
             app.mono = fake_mono;
             app.mono_epoch = BASE.with(|b| *b);
         }
 
-        fn later(ms: u64) {
+        pub(super) fn later(ms: u64) {
             CLOCK_MS.with(|c| c.set(c.get() + ms));
         }
 
@@ -40821,6 +40830,50 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn f8_on_several_trash_items_asks_with_two_buttons_and_enter_cancels() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt"].iter().map(|n| root.join(n)).collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::F(8));
+            assert!(
+                matches!(
+                    &app.dialog,
+                    Some((
+                        Dialog::Choice {
+                            danger: true,
+                            selected: 1,
+                            ..
+                        },
+                        PendingAction::TrashPurge { .. }
+                    ))
+                ),
+                "several items: the two-button question"
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 2, "a bare Enter deleted nothing");
+        }
+
+        #[test]
+        fn ctrl_a_while_typing_a_command_or_a_filter_selects_nothing() {
+            let (_t, mut app, _fake) = fixture_trash();
+            app.trash_views = [None, None];
+            press(&mut app, KeyCode::Char(':'));
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty(), "command line");
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty(), "filter input");
         }
 
         #[test]
