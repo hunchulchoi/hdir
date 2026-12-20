@@ -13,6 +13,9 @@ const HOSTILE: &[&str] = &[
     "\"; echo PWNED; \"",
     "-rf",
     "한글 파일",
+    "path[$(echo PWNED)]",
+    "host:file",
+    "+!echo PWNED",
 ];
 
 fn have_sh() -> bool {
@@ -40,7 +43,11 @@ fn accepted_templates_hand_sh_exactly_the_name_whatever_it_holds() {
                 name: t(name),
                 quote,
             };
-            let lead = if name.starts_with('-') { "./" } else { "" };
+            let lead = if name.starts_with(['-', '+']) || name.contains(':') {
+                "./"
+            } else {
+                ""
+            };
             for (tpl, want) in [
                 ("echo {file}", vec![format!("[{lead}{name}]")]),
                 (
@@ -59,11 +66,17 @@ fn accepted_templates_hand_sh_exactly_the_name_whatever_it_holds() {
                 let code = format!(
                     "echo() {{ for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done; }}; {line}"
                 );
-                let out = Command::new("sh").args(["-c", &code]).output().unwrap();
-                let text = String::from_utf8_lossy(&out.stdout).to_string();
-                let got: Vec<&str> = text.lines().collect();
-                assert!(!got.contains(&"PWNED"), "{name} {line}\n{text}");
-                assert_eq!(got, want, "{line}");
+                for sh in ["sh", "bash", "zsh", "ksh"] {
+                    // only `sh` is sure to be there
+                    let Ok(out) = Command::new(sh).args(["-c", &code]).output() else {
+                        assert_ne!(sh, "sh");
+                        continue;
+                    };
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    let got: Vec<&str> = text.lines().collect();
+                    assert!(!got.contains(&"PWNED"), "{sh} {name} {line}\n{text}");
+                    assert_eq!(got, want, "{sh} {line}");
+                }
             }
         }
     }

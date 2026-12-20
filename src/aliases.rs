@@ -662,18 +662,21 @@ pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `value` for the command line of `quote`. A value that starts with `-`
 /// gets `./` in front so a command cannot read it as an option.
-/// Would a program read this as something else than a file name when it starts
-/// a word: an option (`-x`), an editor command (`+!cmd`), or `host:file` (tar)
-/// and `scheme:rest`? A Windows drive (`C:\\`) is none of these.
+/// Would a program read this file name as something else when it starts a
+/// word: an option (`-x`), an editor command (`+!cmd`), or `host:file` (tar)
+/// and `scheme:rest`?
 fn needs_dot_slash(value: &str) -> bool {
     value.starts_with(['-', '+']) || has_host(value)
 }
 
-/// A `:` before any folder, as in `host:file`, but not a drive.
+/// A `:` before any folder, as in `host:file`.
 fn has_host(value: &str) -> bool {
-    let b = value.as_bytes();
-    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b"/\\".contains(&b[2]);
-    !drive && value.split('/').next().is_some_and(|p| p.contains(':'))
+    value.split('/').next().is_some_and(|p| p.contains(':'))
+}
+
+/// Is this placeholder a whole path, which needs no `./`? (`C:\\` is a drive.)
+fn is_folder(placeholder: &str) -> bool {
+    matches!(placeholder, "{dir}" | "{other}")
 }
 
 /// `lead`: the value starts a word (or follows a `=`).
@@ -861,6 +864,15 @@ fn grammar_error(why: String) -> String {
 /// (inside a closed sh or fish single-quoted string it is only text).
 const CODE_STARTS: &[&str] = &["$(", "${", "$[", "$'", "$\"", "((", "<(", ">(", "<<"];
 const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\"", "<#", "--%"];
+/// PowerShell joins `-'-%'` into `--%`, which turns quoting off for the rest.
+fn glued_quote() -> String {
+    crate::i18n::t(
+        "PowerShell에서는 따옴표로 감싼 글자를 다른 글자에 붙일 수 없음",
+        "in PowerShell a quoted text cannot be glued to other text",
+    )
+    .into()
+}
+
 /// The variables a template with placeholders may use. `$PWD`, `$_` and the
 /// like hold the folder or the last argument, so a name would come back as
 /// text of the template. `rest` is what follows the `$`.
@@ -889,7 +901,12 @@ fn check_variable(rest: &str, ps: bool) -> Result<(), String> {
     } else {
         SH.contains(&name)
     };
-    if known {
+    // zsh evaluates `$HOME[...]` and `$HOME:h`, PowerShell `$HOME.x`
+    let alone = rest[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_whitespace() || "\"/\\;|&".contains(c));
+    if known && alone {
         return Ok(());
     }
     Err(crate::tr!(
@@ -956,7 +973,17 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String>
             Some(qc) => {
                 word.push(c);
                 if c == qc {
-                    open = None;
+                    let next = rest[step..].chars().next();
+                    if ps && next == Some(qc) {
+                        word.push(qc); // `''` is a quote inside the string
+                        step += 1;
+                    } else if ps
+                        && next.is_some_and(|n| !n.is_ascii_whitespace() && !";|&".contains(n))
+                    {
+                        return Err(glued_quote());
+                    } else {
+                        open = None;
+                    }
                 } else if c == '\\'
                     && !ps
                     && (qc == '"' || q == Quote::Fish)
@@ -973,6 +1000,9 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String>
                         word.push(n);
                         step += n.len_utf8();
                     }
+                }
+                '\'' | '"' if ps && !word.is_empty() && !word.ends_with('=') => {
+                    return Err(glued_quote());
                 }
                 '\'' | '"' => {
                     open = Some(c);
@@ -1068,7 +1098,9 @@ fn fully_quoted(w: &str) -> bool {
 
 /// Is this command nothing but `cd {dir}`?
 fn is_cd(part: &[String]) -> bool {
-    part.len() == 2 && ["cd", "set-location"].contains(&part[0].to_ascii_lowercase().as_str())
+    part.len() == 2
+        && ["cd", "set-location"].contains(&part[0].to_ascii_lowercase().as_str())
+        && (is_folder(&part[1]) || !has_placeholder(&part[1]))
 }
 
 /// One simple command of a template with placeholders: it must be on the list
@@ -1252,8 +1284,8 @@ fn expand_word(
         for (ph, t) in parts {
             if ph {
                 let v = single_value(ctx, t)?;
-                let lead = out.is_empty() || before.ends_with('=');
-                if !lead && !before.contains('/') {
+                let lead = !is_folder(t) && (out.is_empty() || before.ends_with('='));
+                if !lead && !is_folder(t) && !before.contains('/') {
                     refuse_tar_host(cmd, v)?;
                 }
                 out.push_str(&quote_arg(v, ctx.quote, lead)?);
@@ -1271,7 +1303,7 @@ fn expand_word(
         if *ph {
             let v = single_value(ctx, t)?;
             check_wildcards(v, prev)?;
-            if !joined.is_empty() && !joined.contains('/') {
+            if !joined.is_empty() && !is_folder(t) && !joined.contains(['/', '\\']) {
                 refuse_tar_host(cmd, v)?;
             }
             joined.push_str(v);
@@ -1279,7 +1311,7 @@ fn expand_word(
             joined.push_str(t);
         }
     }
-    if needs_dot_slash(&joined) && matches!(parts.first(), Some((true, _))) {
+    if needs_dot_slash(&joined) && matches!(parts.first(), Some((true, p)) if !is_folder(p)) {
         joined.insert_str(0, "./");
     }
     Ok(ps_single_quote(&joined))
@@ -2611,6 +2643,80 @@ mod tests {
             let r = expand_template(tpl, &with_quote(Quote::Sh));
             assert!(r.is_ok(), "{tpl}: {r:?}");
         }
+    }
+
+    #[test]
+    fn nothing_is_left_for_a_shell_to_evaluate_again() {
+        let all = [Quote::Sh, Quote::Fish, Quote::PowerShell];
+        for tpl in [
+            // zsh and ksh read these as arithmetic, which runs `a[$(cmd)]`
+            "printf '%d' {file}",
+            "test {file} -gt 0",
+            "[ {file} -eq 1 ]",
+            "let {name}",
+            "cat {file}; echo $HOME[_]",
+            "cat {file}; echo \"$HOME[_]\"",
+            "cat {file}; echo $HOME:h",
+            // the first word of tar is a group of options
+            "tar c{name} out.tar {file} b",
+            "tar {name} out.tar {file}",
+            "zip -T -qTT {file} a.zip b",
+            "mpv --scripts-append={file}",
+            "mpv -script {file}",
+            "cd {file} && make",
+        ] {
+            for q in all {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+        // PowerShell joins quoted and bare pieces into one option
+        let ps = with_quote(Quote::PowerShell);
+        for tpl in [
+            "tar -'-%' -tf {file}",
+            "tar -\"-%\" -tf {file}",
+            "tar '-'-% -tf {file}",
+            "tar '--'% -tf {file}",
+        ] {
+            assert!(expand_template(tpl, &ps).is_err(), "{tpl}");
+        }
+        for tpl in [
+            "grep 'it''s' {file}",
+            "grep --regexp='a b' {file}",
+            "echo 'a';cat {file}",
+            "echo \"a\"|cat; cat {file}",
+        ] {
+            let r = expand_template(tpl, &ps);
+            assert!(r.is_ok(), "{tpl}: {r:?}");
+        }
+        for q in all {
+            for tpl in [
+                "mpv --fs {file}",
+                "cat \"$HOME\"/x {file}",
+                "zip -qr x.zip {sel}",
+            ] {
+                // a quoted piece followed by text is one word for sh only
+                if q == Quote::PowerShell && tpl.contains("\"/") {
+                    continue;
+                }
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_ok(), "{q:?} {tpl}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_unix_name_that_looks_like_a_drive_is_still_a_name() {
+        let c = ExpandContext {
+            file: text("c:\\evil"),
+            quote: Quote::Sh,
+            ..ps_ctx()
+        };
+        assert_eq!(
+            expand_template("tar tf {file}", &c).unwrap(),
+            "tar tf './c:\\evil'"
+        );
+        assert_eq!(expand_template("ls {dir}", &c).unwrap(), "ls 'C:\\w d'");
     }
 
     #[test]

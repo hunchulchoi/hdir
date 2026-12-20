@@ -100,7 +100,6 @@ const COMMANDS: &[&str] = &[
     "notepad++",
     "nvim",
     "open",
-    "printf",
     "readlink",
     "realpath",
     "rm",
@@ -219,19 +218,7 @@ fn code_options(name: &str) -> (&'static [&'static str], &'static str) {
         "vi" | "view" | "vim" | "gvim" | "nvim" => {
             (&["--cmd", "--remote-expr", "--remote-send"], "cSsuUlW")
         }
-        "printf" => (&[], "v"),
         "nano" => (&["--speller", "--rcfile"], "sf"),
-        "mpv" => (
-            &[
-                "--script",
-                "--scripts",
-                "--include",
-                "--input-conf",
-                "--input-ipc-server",
-                "--config-dir",
-            ],
-            "",
-        ),
         _ => (&[], ""),
     }
 }
@@ -260,6 +247,23 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
             None => {}
         }
     }
+    if name == "mpv" {
+        // its options take one or two dashes, and many load a script
+        return args.iter().copied().find(|a| {
+            let a = a.trim_matches(['\'', '"']);
+            a.starts_with('-')
+                && ["script", "include", "conf", "ipc", "profile", "ytdl"]
+                    .iter()
+                    .any(|w| a.contains(w))
+        });
+    }
+    if name == "tar"
+        && let Some(a) = args.first()
+        && a.contains('{')
+        && !a.starts_with("--")
+    {
+        return Some(a); // the first word is a group of options
+    }
     let (long, short) = code_options(&name);
     args.iter().enumerate().find_map(|(n, raw)| {
         let a: String = raw
@@ -273,7 +277,9 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
                 && option != "--checkpoint"
                 && long.iter().any(|l| l.starts_with(option))
         } else if let Some(group) = option.strip_prefix('-') {
-            long.contains(&option) || group.contains(|c| short.contains(c))
+            long.contains(&option)
+                || group.contains(|c| short.contains(c))
+                || (name == "zip" && group.contains("TT"))
         } else {
             // `tar cIf prog a.tar`: the first word is a group without a dash
             n == 0 && name == "tar" && option.contains(|c| short.contains(c))
@@ -347,6 +353,7 @@ mod tests {
             "read",
             "let",
             "unset",
+            "printf",
             "convert",
             "magick",
             "scp",
@@ -397,7 +404,6 @@ mod tests {
             ("git", &["diff", "--ext-diff"]),
             ("vim", &["-c", "x"]),
             ("zip", &["-TT"]),
-            ("printf", &["-v", "x"]),
             ("gvim", &["-U", "x"]),
             ("mpv", &["--include=x"]),
             ("mpv", &["--input-conf=x"]),
