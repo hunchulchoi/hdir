@@ -273,8 +273,10 @@ pub fn render(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
 /// The help box: about 80% x 85% of the terminal, centred; the whole
 /// terminal when that would be too small to read.
 pub fn help_rect(area: Rect) -> Rect {
-    let w = (area.width * 80 / 100).max(60.min(area.width));
-    let h = (area.height * 85 / 100).max(12.min(area.height));
+    // u32: a big GUI grid times 80 does not fit in u16
+    let pct = |n: u16, p: u32| (u32::from(n) * p / 100) as u16;
+    let w = pct(area.width, 80).max(60.min(area.width));
+    let h = pct(area.height, 85).max(12.min(area.height));
     crate::dialog::centered(area, w, h)
 }
 
@@ -304,6 +306,7 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
     let accent = Style::default().fg(theme.title).bg(theme.dialog_bg);
     let hit = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
     let title = match screen.match_count() {
+        Some(1) => crate::tr!("{} · 1개 일치", "{} · 1 match", screen.title),
         Some(n) => crate::tr!("{} · {n}개 일치", "{} · {n} matches", screen.title),
         None => screen.title.clone(),
     };
@@ -1285,6 +1288,14 @@ mod tests {
     }
 
     #[test]
+    fn the_help_box_fits_a_huge_grid_without_overflow() {
+        let r = help_rect(Rect::new(0, 0, 1000, 900));
+        assert_eq!((r.width, r.height), (800, 765));
+        let r = help_rect(Rect::new(0, 0, u16::MAX, u16::MAX));
+        assert!(r.width > 50_000 && r.height > 50_000);
+    }
+
+    #[test]
     fn the_help_box_is_about_80_by_85_percent_and_fills_a_tiny_terminal() {
         let r = help_rect(Rect::new(0, 0, 100, 40));
         assert_eq!((r.width, r.height), (80, 34));
@@ -1329,7 +1340,8 @@ mod tests {
             s.type_char('7');
             let buf = draw_modal(&mut s, 100, 40);
             let title = row_text(&buf, 3);
-            assert!(title.contains("Help · 1 matches"), "{title}");
+            assert!(title.contains("Help · 1 match"), "{title}");
+            assert!(!title.contains("1 matches"), "{title}");
             assert!(row_text(&buf, 35).contains("f7"), "{}", row_text(&buf, 35));
             assert!(row_text(&buf, 36).contains("Esc"), "{}", row_text(&buf, 36));
             assert!(row_text(&buf, 4).contains("[Dialog]"));
