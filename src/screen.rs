@@ -416,6 +416,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::EmptyTrash => ("휴지통 비우기", "Empty trash"),
+        Action::SelectAll => (
+            "전체 선택 (다시 누르면 해제)",
+            "Select all (again to clear)",
+        ),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
         Action::Quit => ("종료", "Quit"),
