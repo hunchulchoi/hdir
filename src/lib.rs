@@ -23,6 +23,7 @@ pub mod dircmp_view;
 pub mod dirjump;
 pub mod dirjump_view;
 pub mod du;
+pub mod du_remote;
 pub mod du_view;
 pub mod editor;
 pub mod feed;

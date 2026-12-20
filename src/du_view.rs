@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use crate::compare_view::sanitize;
 use crate::du::{self, Kind, Msg, Row, Scan};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::session::RemoteSession;
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size, tail_width};
 
@@ -41,7 +43,16 @@ pub enum Outcome {
     Delete(PathBuf),
 }
 
+/// Where the folder is.
+#[derive(Clone)]
+enum Source {
+    Local,
+    /// On the server of this session.
+    Remote(Arc<RemoteSession>),
+}
+
 pub struct DuPane {
+    source: Source,
     /// The folder shown.
     pub root: PathBuf,
     /// Where the pane was opened: it does not go above.
@@ -79,8 +90,33 @@ impl DuPane {
         Self::with_scan(root, scan)
     }
 
+    /// Count the children of `root` on the server of `session`.
+    pub fn open_remote(session: Arc<RemoteSession>, root: PathBuf) -> Self {
+        let scan = crate::du_remote::spawn(Arc::clone(&session), root.clone());
+        let mut pane = Self::with_scan(root, scan);
+        pane.source = Source::Remote(session);
+        pane
+    }
+
+    /// The server the folder is on (`None`: this computer).
+    pub fn session(&self) -> Option<&Arc<RemoteSession>> {
+        match &self.source {
+            Source::Local => None,
+            Source::Remote(s) => Some(s),
+        }
+    }
+
+    /// A new run over `root` where this pane's folders are.
+    fn scan_of(&self, root: PathBuf) -> Scan {
+        match &self.source {
+            Source::Local => Scan::spawn(root),
+            Source::Remote(s) => crate::du_remote::spawn(Arc::clone(s), root),
+        }
+    }
+
     pub fn with_scan(root: PathBuf, scan: Scan) -> Self {
         Self {
+            source: Source::Local,
             start: root.clone(),
             root,
             rows: Vec::new(),
@@ -238,7 +274,7 @@ impl DuPane {
 
     /// A new folder: the old rows go, the old worker stops.
     fn begin(&mut self, root: PathBuf, keep: Option<OsString>) {
-        self.scan = Some(Scan::spawn(root.clone()));
+        self.scan = Some(self.scan_of(root.clone()));
         self.root = root;
         self.rows.clear();
         self.order.clear();
@@ -274,7 +310,7 @@ impl DuPane {
     /// stay on screen until the new ones are listed.
     pub fn refresh(&mut self) {
         self.keep = self.selected().map(|r| r.name.clone());
-        self.scan = Some(Scan::spawn(self.root.clone()));
+        self.scan = Some(self.scan_of(self.root.clone()));
         self.running = true;
         self.error = None;
         self.root_errors = 0;
@@ -421,7 +457,14 @@ fn title_text(p: &DuPane, width: usize) -> String {
     let room = width
         .saturating_sub(label.width() + rest.width() + 2)
         .max(8);
-    let path = tail_width(&sanitize(&p.root.to_string_lossy()), room);
+    let at = match &p.source {
+        Source::Local => String::new(),
+        Source::Remote(s) => format!("{}:", s.name),
+    };
+    let path = tail_width(
+        &format!("{}{}", sanitize(&at), sanitize(&p.root.to_string_lossy())),
+        room,
+    );
     format!(" {label}: {path}{rest}")
 }
 
@@ -837,6 +880,9 @@ mod tests {
         let mut p = DuPane::open(r.clone());
         settle(&mut p);
         assert_eq!(names(&p)[0], "big", "the biggest first");
+        // the cursor stays on the name it had when the rows came, which
+        // depends on timing: go to the top first
+        press(&mut p, KeyCode::Home);
         assert_eq!(press(&mut p, KeyCode::Enter), Outcome::None);
         assert_eq!(p.root, r.join("big"));
         assert!(p.rows().is_empty() || p.running(), "counted anew");
@@ -1024,6 +1070,104 @@ mod tests {
         assert!(s.contains("n29") && !s.contains("n00 "), "{s}");
         for (w, h) in [(0, 0), (1, 1), (3, 2), (10, 3)] {
             draw(&mut p, w, h);
+        }
+    }
+    mod remote {
+        use super::*;
+        use crate::testutil::FakeStreamCmd;
+        use std::time::Duration;
+
+        /// A pane on a fake server whose folder holds `dir` and `file`.
+        fn on_server() -> (Arc<FakeStreamCmd>, DuPane, crate::testutil::FakeChild) {
+            let cmd = FakeStreamCmd::new();
+            *cmd.run_out.lock().unwrap() =
+                b"d\t4096\t1.0\t755\t\tsub dir\0f\t10\t1.0\t644\t\tfile\0".to_vec();
+            let first = cmd.child();
+            let pane = DuPane::open_remote(cmd.session(), "/srv/it's".into());
+            (cmd, pane, first)
+        }
+
+        fn wait_rows(p: &mut DuPane) {
+            let start = Instant::now();
+            while p.rows().is_empty() {
+                p.tick();
+                assert!(start.elapsed() < Duration::from_secs(30), "no rows");
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn a_remote_pane_lists_the_servers_folder_and_names_the_server_in_its_title() {
+            let (_cmd, mut p, _child) = on_server();
+            assert!(p.session().is_some());
+            wait_rows(&mut p);
+            let names: Vec<_> = p
+                .rows()
+                .iter()
+                .map(|r| r.name.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["sub dir", "file"]);
+            let title = title_text(&p, 80);
+            assert!(title.contains("prod:/srv/it's"), "{title}");
+        }
+
+        #[test]
+        fn descending_and_going_up_run_a_new_remote_du_and_stop_at_the_start() {
+            let (cmd, mut p, _child) = on_server();
+            wait_rows(&mut p);
+            // the first run has started its du
+            let start = Instant::now();
+            while cmd.argvs.lock().unwrap().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            let before = cmd.argvs.lock().unwrap().len();
+            let sub = cmd.child();
+            // Enter on the folder
+            p.cursor = p
+                .order
+                .iter()
+                .position(|&i| p.rows[i].name == "sub dir")
+                .unwrap();
+            assert_eq!(press(&mut p, KeyCode::Enter), Outcome::None);
+            assert_eq!(p.root, PathBuf::from("/srv/it's/sub dir"));
+            assert!(p.session().is_some());
+            let start = Instant::now();
+            while cmd.argvs.lock().unwrap().len() == before {
+                p.tick();
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            let last = cmd.remote_cmds().last().cloned().unwrap();
+            assert_eq!(
+                last.as_bytes(),
+                crate::du_remote::du_cmd(b"/srv/it's/sub dir")
+            );
+            // up: back where it began, and no further
+            assert_eq!(press(&mut p, KeyCode::Backspace), Outcome::None);
+            assert_eq!(p.root, PathBuf::from("/srv/it's"));
+            press(&mut p, KeyCode::Backspace);
+            assert_eq!(p.root, PathBuf::from("/srv/it's"));
+            drop(sub);
+        }
+
+        #[test]
+        fn jump_and_delete_name_the_remote_path() {
+            let (_cmd, mut p, _child) = on_server();
+            wait_rows(&mut p);
+            p.cursor = p
+                .order
+                .iter()
+                .position(|&i| p.rows[i].name == "file")
+                .unwrap();
+            assert_eq!(
+                press(&mut p, KeyCode::Enter),
+                Outcome::Jump("/srv/it's/file".into())
+            );
+            assert_eq!(
+                press(&mut p, KeyCode::F(8)),
+                Outcome::Delete("/srv/it's/file".into())
+            );
         }
     }
 }

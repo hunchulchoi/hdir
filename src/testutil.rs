@@ -572,6 +572,8 @@ pub struct FakeStreamCmd {
     /// Held by a test to make `spawn_stream` wait before it answers.
     pub gate: Mutex<()>,
     entered: Mutex<Option<Sender<()>>>,
+    /// What `run` answers on stdout (a listing, for the tests of a pane).
+    pub run_out: Mutex<Vec<u8>>,
 }
 
 impl FakeStreamCmd {
@@ -581,6 +583,7 @@ impl FakeStreamCmd {
             argvs: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
             entered: Mutex::new(None),
+            run_out: Mutex::new(Vec::new()),
         })
     }
 
@@ -659,7 +662,11 @@ impl FakeStreamCmd {
 
 impl Cmd for FakeStreamCmd {
     fn run(&self, _argv: &[OsString]) -> CmdOutput {
-        ok("")
+        CmdOutput {
+            code: Some(0),
+            stdout: self.run_out.lock().unwrap().clone(),
+            stderr: Vec::new(),
+        }
     }
     fn run_interactive(&self, _argv: &[OsString]) -> CmdOutput {
         ok("")

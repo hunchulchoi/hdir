@@ -8955,12 +8955,7 @@ impl App {
         if self.du.take().is_some() {
             return;
         }
-        let why = if self.active_panel().location.is_remote() {
-            Some(crate::i18n::t(
-                "원격 패널은 다음 단계에서 지원",
-                "Remote panels: coming soon",
-            ))
-        } else if self.active_panel().location.is_archive() {
+        let why = if self.active_panel().location.is_archive() {
             Some(crate::i18n::t(
                 "압축 파일 안에서는 용량을 분석할 수 없음",
                 "Cannot measure the inside of an archive",
@@ -8979,7 +8974,12 @@ impl App {
         }
         self.status = None;
         self.follow = None;
-        let mut pane = DuPane::open(self.active_panel().cwd.clone());
+        let cwd = self.active_panel().cwd.clone();
+        // a remote panel: the same pane, counted by `du` on the server
+        let mut pane = match self.active_panel().location.session().cloned() {
+            Some(session) => DuPane::open_remote(session, cwd),
+            None => DuPane::open(cwd),
+        };
         pane.focused = true;
         self.du = Some(pane);
     }
@@ -9014,6 +9014,37 @@ impl App {
         }
     }
 
+    /// The active panel goes to `path` on the server of `session`: its
+    /// folder, with the cursor on it. Only when the panel is on that server.
+    fn go_remote_found(&mut self, session: &Arc<RemoteSession>, path: &Path) {
+        let idx = self.active;
+        let same = self.panels[idx].location.session().is_some_and(|s| {
+            s.target.host == session.target.host && s.target.port == session.target.port
+        });
+        if !same {
+            self.status = Some(
+                crate::i18n::t(
+                    "이 패널은 그 서버에 있지 않음",
+                    "This panel is not on that server",
+                )
+                .into(),
+            );
+            return;
+        }
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            self.status = None;
+            let id = self.next_id();
+            let req = self.panels[idx].begin_change_dir(
+                id,
+                dir.to_path_buf(),
+                Some(name.to_os_string()),
+                LoadKind::Enter,
+            );
+            self.dispatch(idx, req);
+            self.report_missing = Some(idx);
+        }
+    }
+
     fn handle_du_key(&mut self, key: KeyEvent) {
         let Some(pane) = self.du.as_mut() else {
             return;
@@ -9027,11 +9058,24 @@ impl App {
             du_view::Outcome::Jump(path) => {
                 pane.focused = false;
                 pane.full = false;
-                self.go_to_found(&path);
+                match pane.session().cloned() {
+                    // the panel is local: `go_to_found` would take it off the server
+                    Some(session) => self.go_remote_found(&session, &path),
+                    None => self.go_to_found(&path),
+                }
             }
-            du_view::Outcome::Delete(path) => {
-                self.ask_trash(vec![path.clone()], &[path.into_os_string()])
-            }
+            du_view::Outcome::Delete(path) => match pane.session().cloned() {
+                // a server has no trash: the same question as F8 in its panel
+                Some(session) => {
+                    let name = path.file_name().map(OsString::from);
+                    let cwd = path.parent().map(PathBuf::from);
+                    if let (Some(name), Some(cwd)) = (name, cwd) {
+                        // the two-button question: a bare Enter cancels
+                        self.ask_remote_delete(session, cwd, vec![name], true);
+                    }
+                }
+                None => self.ask_trash(vec![path.clone()], &[path.into_os_string()]),
+            },
             du_view::Outcome::None => {}
         }
     }
@@ -11111,6 +11155,7 @@ impl App {
                 }
             },
             (BgKind::RemoteDelete { panel, cwd, paths }, Some(BgResult::RemoteDelete(res))) => {
+                self.du_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
                 self.reload_both();
@@ -11706,41 +11751,7 @@ impl App {
         }
         let cwd = self.active_panel().cwd.clone();
         if let Some(session) = self.active_panel().location.session().cloned() {
-            // No trash on a remote host: a red permanent-delete confirmation.
-            let mut msg: Vec<String> = names
-                .iter()
-                .take(5)
-                .map(|n| n.to_string_lossy().into_owned())
-                .collect();
-            if names.len() > 5 {
-                msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
-            }
-            let title = crate::tr!(
-                "영구 삭제 (원격: {})",
-                "Permanent delete (remote: {})",
-                session.name
-            );
-            self.status = None;
-            let dialog = if strong {
-                msg.insert(0, permanent_head(names.len()));
-                Dialog::danger_choice(
-                    &title,
-                    msg,
-                    crate::i18n::t("삭제", "Delete"),
-                    crate::i18n::t("취소", "Cancel"),
-                )
-            } else {
-                Dialog::danger(&title, msg)
-            };
-            self.dialog = Some((
-                dialog,
-                PendingAction::RemoteDelete {
-                    panel: self.active,
-                    session,
-                    cwd,
-                    names,
-                },
-            ));
+            self.ask_remote_delete(session, cwd, names, strong);
             return;
         }
         let mut paths: Vec<PathBuf> = names
@@ -11758,6 +11769,64 @@ impl App {
                 .collect();
         }
         self.ask_trash(paths, &names);
+    }
+
+    /// No trash on a remote host: a red permanent-delete confirmation for
+    /// `names` in `cwd` on the server of `session` (for the active panel).
+    /// With `strong`, the two-button question whose bare Enter cancels.
+    fn ask_remote_delete(
+        &mut self,
+        session: Arc<RemoteSession>,
+        cwd: PathBuf,
+        names: Vec<OsString>,
+        strong: bool,
+    ) {
+        let mut msg: Vec<String> = names
+            .iter()
+            .take(5)
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        if names.len() > 5 {
+            msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
+        }
+        let title = crate::tr!(
+            "영구 삭제 (원격: {})",
+            "Permanent delete (remote: {})",
+            session.name
+        );
+        self.status = None;
+        // the du pane can ask while the keys are on the other panel: the
+        // delete belongs to the panel showing that server
+        let on_server = |i: usize| {
+            self.panels[i]
+                .location
+                .session()
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+        };
+        let panel = [self.active, 1 - self.active]
+            .into_iter()
+            .find(|&i| on_server(i))
+            .unwrap_or(self.active);
+        let dialog = if strong {
+            msg.insert(0, permanent_head(names.len()));
+            Dialog::danger_choice(
+                &title,
+                msg,
+                crate::i18n::t("삭제", "Delete"),
+                crate::i18n::t("취소", "Cancel"),
+            )
+        } else {
+            Dialog::danger(&title, msg)
+        };
+        self.dialog = Some((
+            dialog,
+            PendingAction::RemoteDelete {
+                panel,
+                session,
+                cwd,
+                names,
+            },
+        ));
     }
 
     /// The question before `paths` go to the trash; `names` are what it lists.
@@ -28400,19 +28469,16 @@ mod tests {
         }
 
         #[test]
-        fn disk_usage_on_a_remote_panel_says_it_is_coming_and_opens_nothing() {
+        fn disk_usage_on_a_remote_panel_opens_the_pane_on_that_server() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
             assert!(app.active_panel().location.is_remote());
             press_mods(&mut app, KeyCode::Char('b'), KeyModifiers::ALT);
-            assert!(app.du.is_none());
-            assert_eq!(
-                app.status.as_deref(),
-                Some(crate::i18n::t(
-                    "원격 패널은 다음 단계에서 지원",
-                    "Remote panels: coming soon"
-                ))
-            );
+            let pane = app.du.as_ref().expect("a pane opened");
+            let sess = app.active_panel().location.session().unwrap();
+            assert!(pane.session().is_some_and(|s| Arc::ptr_eq(s, sess)));
+            assert_eq!(pane.root, app.active_panel().cwd);
+            assert_eq!(app.status, None);
         }
 
         #[test]
@@ -41559,7 +41625,9 @@ mod tests {
                 "{right}"
             );
             assert!(left.contains("UpDir") && left.contains("bdir"), "{left}");
-            // the biggest folder is first, with its share
+            // the biggest folder is first, with its share (the cursor kept
+            // the name it had when the rows came: go to the top first)
+            press(&mut app, KeyCode::Home);
             assert_eq!(selected(&app), "adir");
             assert!(right.contains('%') && right.contains('█'), "{right}");
             // the keys go to the pane: Down moves in it, not in the panel
@@ -41621,6 +41689,8 @@ mod tests {
             open(&mut app);
             settle_du(&mut app);
             let root = app.panels[0].cwd.clone();
+            // the cursor kept the name it had when the rows came: top first
+            press(&mut app, KeyCode::Home);
             press(&mut app, KeyCode::Enter);
             assert_eq!(app.du.as_ref().unwrap().root, root.join("adir"));
             settle_du(&mut app);
@@ -41793,6 +41863,213 @@ mod tests {
                 right.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
                 "{right}"
             );
+        }
+
+        /// A remote panel on a fake server: `/srv/it's`, with a folder, a
+        /// file and a name that is not plain.
+        fn on_server(
+            app: &mut App,
+        ) -> (
+            Arc<crate::testutil::FakeStreamCmd>,
+            Arc<RemoteSession>,
+            crate::testutil::FakeChild,
+        ) {
+            let cmd = crate::testutil::FakeStreamCmd::new();
+            *cmd.run_out.lock().unwrap() = [
+                "d\t4096\t1.0\t755\t\tsub dir\0",
+                "f\t10\t1.0\t644\t\t한글 it's.txt\0",
+                "f\t10\t1.0\t644\t\t-rf\0",
+            ]
+            .concat()
+            .into_bytes();
+            let child = cmd.child();
+            let sess = cmd.session();
+            app.panels[0].location = Location::Remote(Arc::clone(&sess));
+            app.panels[0].cwd = PathBuf::from("/srv/it's");
+            (cmd, sess, child)
+        }
+
+        fn wait_rows(app: &mut App) {
+            let start = Instant::now();
+            while app.du.as_ref().is_some_and(|d| d.rows().is_empty()) {
+                assert!(start.elapsed() < Duration::from_secs(30), "no rows");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn alt_b_on_a_remote_panel_shows_the_servers_rows_then_their_sizes() {
+            let (_t, mut app, _f) = env();
+            let (cmd, _s, child) = on_server(&mut app);
+            open(&mut app);
+            assert!(app.du.as_ref().unwrap().session().is_some());
+            wait_rows(&mut app);
+            let right = cols(&mut app, 160, 20, 80, 160);
+            assert!(right.contains("prod:/srv/it's"), "{right}");
+            assert!(
+                right.contains("sub dir/") && right.contains("한글 it's.txt"),
+                "{right}"
+            );
+            assert!(right.contains('~'), "not counted yet: {right}");
+            child.stdout(b"hdir-du:0\n");
+            child.stdout("300\t/srv/it's/sub dir\0".as_bytes());
+            child.stdout(
+                "12\t/srv/it's/한글 it's.txt\x0012\t/srv/it's/-rf\x00324\t/srv/it's\0".as_bytes(),
+            );
+            child.end(Some(0));
+            settle_du(&mut app);
+            press(&mut app, KeyCode::Home);
+            assert_eq!(selected(&app), "sub dir", "the biggest first");
+            let right = cols(&mut app, 100, 20, 50, 100);
+            assert!(!right.contains('~'), "{right}");
+            assert_eq!(
+                cmd.remote_cmds()[0].as_bytes(),
+                crate::du_remote::du_cmd(b"/srv/it's")
+            );
+            // closing the pane stops the du on the server
+            let again = cmd.child();
+            press(&mut app, KeyCode::Esc);
+            assert!(app.du.is_none());
+            drop(again);
+        }
+
+        #[test]
+        fn closing_a_remote_pane_kills_the_child() {
+            let (_t, mut app, _f) = env();
+            let (_cmd, _s, child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            child.stdout(b"hdir-du:0\n");
+            std::thread::sleep(Duration::from_millis(50));
+            open(&mut app);
+            assert!(app.du.is_none());
+            child.wait_killed();
+        }
+
+        #[test]
+        fn jump_in_a_remote_pane_moves_the_remote_panel_not_a_local_one() {
+            let (_t, mut app, _f) = env();
+            let (_cmd, _s, _child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            select(&mut app, "sub dir");
+            press(&mut app, KeyCode::Char('o'));
+            let req = app.panels[0].loading.clone().expect("the panel is loading");
+            assert_eq!(req.dir, PathBuf::from("/srv/it's"));
+            assert_eq!(req.focus, Some(OsString::from("sub dir")));
+            assert!(app.panels[0].location.is_remote(), "still the server");
+            assert!(!app.du.as_ref().unwrap().focused);
+        }
+
+        #[test]
+        fn jump_does_nothing_when_the_panel_is_no_longer_on_that_server() {
+            let (_t, mut app, _f) = env();
+            let (_cmd, _s, _child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            select(&mut app, "sub dir");
+            app.panels[0].location = Location::Local;
+            let cwd = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char('o'));
+            assert_eq!(app.panels[0].cwd, cwd);
+            assert!(app.panels[0].loading.is_none());
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn a_remote_delete_belongs_to_the_panel_on_that_server_not_the_active_one() {
+            let (_t, mut app, _f) = env();
+            let (_cmd, sess, _child) = on_server(&mut app);
+            let server = (0..2)
+                .find(|&i| {
+                    app.panels[i]
+                        .location
+                        .session()
+                        .is_some_and(|s| Arc::ptr_eq(s, &sess))
+                })
+                .expect("a panel on the server");
+            // the keys went to the other (local) panel meanwhile
+            app.active = 1 - server;
+            app.ask_remote_delete(
+                Arc::clone(&sess),
+                PathBuf::from("/srv"),
+                vec![OsString::from("a.log")],
+                true,
+            );
+            match &app.dialog {
+                Some((_, PendingAction::RemoteDelete { panel, .. })) => assert_eq!(*panel, server),
+                other => panic!("a remote delete question: {:?}", other.is_some()),
+            }
+        }
+
+        #[test]
+        fn f8_in_a_remote_pane_asks_the_permanent_delete_question_and_recounts_after() {
+            let (_t, mut app, _f) = env();
+            let (cmd, sess, _child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            select(&mut app, "-rf");
+            press(&mut app, KeyCode::F(8));
+            // a bare Enter must not run `rm` on the server
+            assert!(
+                matches!(
+                    &app.dialog,
+                    Some((
+                        Dialog::Choice {
+                            danger: true,
+                            selected: 1,
+                            ..
+                        },
+                        _
+                    ))
+                ),
+                "the two-button question with Cancel chosen"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none() && app.task.is_none(), "cancelled");
+            // Left, a quiet moment, Enter deletes
+            thread_local! {
+                static BASE: Instant = Instant::now();
+                static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+            }
+            fn mono() -> Instant {
+                BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+            }
+            app.mono = mono;
+            app.mono_epoch = BASE.with(|b| *b);
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Left);
+            match &app.dialog {
+                Some((
+                    _,
+                    PendingAction::RemoteDelete {
+                        session,
+                        cwd,
+                        names,
+                        ..
+                    },
+                )) => {
+                    assert!(Arc::ptr_eq(session, &sess));
+                    assert_eq!(cwd, &PathBuf::from("/srv/it's"));
+                    assert_eq!(names, &[OsString::from("-rf")]);
+                }
+                other => panic!("a remote delete question: {:?}", other.is_some()),
+            }
+            let before = cmd.argvs.lock().unwrap().len();
+            let next = cmd.child();
+            MS.with(|m| m.set(m.get() + 1000));
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            // the pane counts again: its listing, then a new du
+            let start = Instant::now();
+            while cmd.argvs.lock().unwrap().len() <= before {
+                assert!(start.elapsed() < Duration::from_secs(30), "no new du");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.du.is_some(), "the pane stays");
+            drop(next);
         }
 
         #[test]

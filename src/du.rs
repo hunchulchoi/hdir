@@ -160,12 +160,14 @@ pub fn apply(rows: &mut Vec<Row>, msg: &Msg) {
             errors,
             done,
         } => {
-            if let Some(r) = rows.get_mut(*id)
-                && !r.done
-            {
-                r.size = r.size.max(*size);
+            if let Some(r) = rows.get_mut(*id) {
+                // a finished row keeps its size; an error found later (a
+                // remote run reads its errors apart from its sizes) counts
                 r.errors = r.errors.max(*errors);
-                r.done = *done;
+                if !r.done {
+                    r.size = r.size.max(*size);
+                    r.done = *done;
+                }
             }
         }
         Msg::Unreadable(_) | Msg::End { .. } => {}
@@ -399,6 +401,8 @@ pub fn run_with(
 pub struct Scan {
     pub rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    /// Also called on cancel: a remote run kills its `ssh` child with it.
+    stop: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Scan {
@@ -425,7 +429,25 @@ impl Scan {
                 error: Some(e.to_string()),
             });
         }
-        Self { rx, cancel }
+        Self {
+            rx,
+            cancel,
+            stop: None,
+        }
+    }
+
+    /// A scan run by someone else (the remote one): `stop` is called when
+    /// it is cancelled or dropped, besides setting `cancel`.
+    pub fn with_stop(
+        rx: Receiver<Msg>,
+        cancel: Arc<AtomicBool>,
+        stop: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            rx,
+            cancel,
+            stop: Some(Box::new(stop)),
+        }
     }
 
     /// A scan fed by hand (tests).
@@ -433,11 +455,15 @@ impl Scan {
         Self {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            stop: None,
         }
     }
 
     pub fn cancel(&self) {
         self.cancel.store(true, Relaxed);
+        if let Some(stop) = &self.stop {
+            stop();
+        }
     }
 }
 
@@ -806,5 +832,48 @@ mod tests {
         assert_eq!(bar_text(1, 1000, 4), "█░░░", "never empty when not zero");
         assert_eq!(bar_text(3, 0, 4), "░░░░");
         assert_eq!(bar_text(7, 10, 0), "");
+    }
+
+    #[test]
+    fn errors_found_after_a_row_is_done_still_count() {
+        let row = |done| Row {
+            name: "a".into(),
+            kind: Kind::Dir,
+            size: 4096,
+            errors: 0,
+            done,
+            other_dev: false,
+            dup: false,
+        };
+        let mut rows = vec![row(true)];
+        apply(
+            &mut rows,
+            &Msg::Size {
+                id: 0,
+                size: 0,
+                errors: 2,
+                done: false,
+            },
+        );
+        assert_eq!(rows[0].errors, 2);
+        assert_eq!(rows[0].size, 4096, "the size stays");
+        assert!(rows[0].done, "a finished row stays so");
+    }
+
+    #[test]
+    fn a_scan_with_a_stop_calls_it_when_cancelled_or_dropped() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_tx, rx) = mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&calls);
+        let scan = Scan::with_stop(rx, Arc::clone(&flag), move || {
+            c.fetch_add(1, Relaxed);
+        });
+        scan.cancel();
+        assert!(flag.load(Relaxed));
+        assert_eq!(calls.load(Relaxed), 1);
+        drop(scan);
+        assert_eq!(calls.load(Relaxed), 2, "dropping cancels too");
     }
 }
