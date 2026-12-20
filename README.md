@@ -188,7 +188,7 @@ a = "undo"
 [keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
 ```
 
-정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. (TOML에서는 `[keys]`의 `leader`가 표와 값을 함께 가질 수 없어, 키를 바꾸는 설정은 `leader_key`입니다. `leader = ","`처럼 값으로 쓴 것도 `[keys.leader]` 표가 없으면 같은 뜻으로 읽습니다.)
+정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. 메뉴를 여는 키는 `leader_key`로만 정합니다. TOML에서는 같은 이름의 값과 표를 함께 쓸 수 없으므로 `leader = ","`처럼 `leader`에 값을 쓰면 안 됩니다(쓰면 경고가 나오고 무시됩니다. `[keys.leader]` 표와 함께 쓰면 TOML 오류가 되어 설정 전체가 읽히지 않습니다). 다음은 경고입니다: 리더 키가 맨 위 메뉴의 키와 같을 때(그 그룹에 닿을 수 없음), 리더 키를 `[keys.bind]`·`[keys.trash]`·`[keys.viewer]`가 이미 묶었을 때(그 묶음이 이겨 메뉴가 열리지 않음), 휴지통·뷰어 메뉴에 그 화면이 쓰지 못하는 동작(정렬 등)을 넣었을 때.
 
 Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view and the viewer, and lists the keys at the bottom. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); Backspace goes up a level; Esc or `\` closes it; an unknown key closes it and says so. `\` is plain text wherever you type, and in the directory tree it keeps meaning Home. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 

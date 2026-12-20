@@ -418,3 +418,177 @@ fn the_overlay_predicates_agree_for_every_state() {
         );
     }
 }
+
+// ---- review fixes ----
+
+fn ctrl(app: &mut App, c: char) {
+    app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn trash_menu_d_asks_before_purging_and_r_restores() {
+    let (t, mut app, fake) = fixture_trash();
+    trash_files(&fake, &[t.path().join("f.txt")]);
+    enter_trash(&mut app);
+    assert!(!view_names(&app, 0).is_empty());
+    leader(&mut app);
+    keys(&mut app, "d");
+    assert!(app.dialog.is_some(), "a purge is asked first");
+    assert!(!open(&app));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    assert!(!view_names(&app, 0).is_empty(), "nothing was purged");
+    leader(&mut app);
+    keys(&mut app, "r");
+    assert!(
+        app.dialog.is_some() || app.job.is_some() || app.task.is_some(),
+        "the restore started"
+    );
+}
+
+#[test]
+fn trash_menu_e_asks_and_says_so_when_the_trash_is_empty() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app, _f) = fixture_trash();
+        enter_trash(&mut app);
+        leader(&mut app);
+        keys(&mut app, "e");
+        assert!(app.dialog.is_none());
+        assert!(
+            app.status.as_deref().is_some_and(|s| s.contains("비어")),
+            "{:?}",
+            app.status
+        );
+        let (t, mut app, fake) = fixture_trash();
+        trash_files(&fake, &[t.path().join("f.txt")]);
+        enter_trash(&mut app);
+        leader(&mut app);
+        keys(&mut app, "e");
+        assert!(app.dialog.is_some(), "emptying is asked first");
+    });
+}
+
+#[test]
+fn a_panel_action_the_archive_refuses_is_refused_through_the_menu_too() {
+    with_lang(Lang::Ko, || {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        super::archive_app::make_zip(&src.join("a.zip"));
+        let mut app = App::new(src.clone(), src);
+        settle(&mut app);
+        cursor_to(&mut app, "a.zip");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app);
+        assert!(app.panels[0].location.is_archive());
+        leader(&mut app);
+        keys(&mut app, "n");
+        assert!(app.rename.is_none(), "no rename form");
+        assert!(
+            app.status.as_deref().is_some_and(|s| s.contains("읽기만")),
+            "{:?}",
+            app.status
+        );
+    });
+}
+
+#[test]
+fn backslash_is_text_in_the_palette_the_jump_and_the_monitor_filter() {
+    let (_t, mut app) = fixture();
+    ctrl(&mut app, 'e');
+    assert!(app.palette.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+    assert!(app.palette.is_some());
+    press(&mut app, KeyCode::Esc);
+
+    let (_t, mut app) = fixture();
+    ctrl(&mut app, 'p');
+    assert!(app.jump.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+    assert!(app.jump.is_some());
+
+    let (_t, mut app) = fixture();
+    press_mods(&mut app, KeyCode::Char('m'), KeyModifiers::ALT);
+    assert!(app.monitor.is_some());
+    press(&mut app, KeyCode::Char('/'));
+    leader(&mut app);
+    assert!(!open(&app));
+    assert!(app.monitor.is_some());
+}
+
+#[test]
+fn backslash_opens_no_menu_in_the_compare_and_folder_compare_views() {
+    let (_t, mut app) = fixture();
+    cursor_to(&mut app, "f.txt");
+    let i = app.panels[0].cursor;
+    app.panels[1].cursor = i;
+    app.open_compare();
+    assert!(app.compare.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+    app.compare = None;
+
+    app.open_dircmp();
+    assert!(app.dircmp.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+}
+
+#[test]
+fn a_dialog_that_comes_up_under_the_menu_closes_it() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    assert!(open(&app));
+    app.open_mkdir();
+    assert!(app.dialog.is_some());
+    let text = draw_text(&mut app, 100, 30);
+    assert!(
+        !text.contains("키를 누르면 실행"),
+        "no stale menu over the dialog: {text}"
+    );
+    app.tick();
+    assert!(!open(&app), "the clock saw it");
+    // the dialog got its keys
+    leader(&mut app);
+    assert!(!open(&app));
+}
+
+#[test]
+fn leaving_the_trash_view_under_the_menu_closes_it() {
+    let (_t, mut app, _f) = fixture_trash();
+    enter_trash(&mut app);
+    leader(&mut app);
+    assert_eq!(app.leader.as_ref().unwrap().0, Context::Trash);
+    app.close_trash_view(0);
+    app.tick();
+    assert!(!open(&app), "a trash menu does not outlive the trash view");
+}
+
+#[test]
+fn a_command_the_screen_cannot_use_says_so() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app, _f) = fixture_trash();
+        enter_trash(&mut app);
+        app.run_leader(Context::Trash, crate::leader::Cmd::Sort(SortKey::Name));
+        assert!(
+            app.status.as_deref().is_some_and(|s| s.contains("못 씀")),
+            "{:?}",
+            app.status
+        );
+    });
+}
+
+#[test]
+fn the_menu_draws_on_a_tiny_terminal_without_panic() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    for (w, h) in [(10, 4), (1, 1), (3, 2), (20, 5)] {
+        let _ = draw_text(&mut app, w, h);
+    }
+    keys(&mut app, "s");
+    for (w, h) in [(10, 4), (20, 5)] {
+        let _ = draw_text(&mut app, w, h);
+    }
+}

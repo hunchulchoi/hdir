@@ -654,7 +654,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
-    let (leader, w) = crate::leader::build(&config.keys);
+    let (leader, w) = crate::leader::build(&config.keys, &keymap);
     warnings.extend(w);
     let (user_themes, w) = match dir {
         Some(d) => theme::load_user_themes(&d.join("themes")),
@@ -916,6 +916,45 @@ mod tests {
         assert_eq!(c.theme, ThemeConfig::default());
         let (_, w) = load_config(None);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn leader_key_beside_a_leader_table_keeps_the_other_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(
+            tmp.path(),
+            "[keys]\nleader_key = \";\"\n[keys.bind]\nhelp = [\"Ctrl+J\"]\n[keys.leader]\nz = \"undo\"\n",
+        );
+        let (c, w) = load_config(Some(tmp.path()));
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.keys.bind.contains_key("help"), "the bindings survived");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.leader.keys, vec![';']);
+        assert!(s.leader.panel.get('z').is_some());
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(
+            s.keymap.lookup(
+                crate::keymap::Context::Panel,
+                &ratatui::crossterm::event::KeyEvent::new(
+                    ratatui::crossterm::event::KeyCode::Char('j'),
+                    ratatui::crossterm::event::KeyModifiers::CONTROL
+                )
+            ),
+            Some(crate::keymap::Action::Help)
+        );
+    }
+
+    #[test]
+    fn a_plain_leader_value_warns_instead_of_setting_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cfg(tmp.path(), "[keys]\nleader = \";\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.leader.is_leader('\\'), "the default key stays");
+        assert!(
+            s.warnings.iter().any(|w| w.contains("leader_key")),
+            "{:?}",
+            s.warnings
+        );
     }
 
     #[test]

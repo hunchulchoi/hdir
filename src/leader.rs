@@ -6,7 +6,7 @@
 //! [`crate::key_hints::render_box`].
 
 use crate::i18n::t;
-use crate::keymap::{Action, Context, KeysConfig};
+use crate::keymap::{Action, Context, Keymap, KeysConfig};
 use crate::panel::SortKey;
 
 /// What a menu entry does.
@@ -123,6 +123,66 @@ impl Cmd {
             Cmd::Action(a) => crate::screen::action_label(*a).to_string(),
             Cmd::Sort(k) => k.label().to_string(),
             Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
+        }
+    }
+}
+
+impl Cmd {
+    /// Does the context's key handler do something with this command? The
+    /// panel runs any action and the sorts; the trash view and the viewer
+    /// only the actions they handle.
+    pub fn fits(&self, ctx: Context) -> bool {
+        use Action as A;
+        match (ctx, self) {
+            (Context::Panel, _) => true,
+            (Context::Trash, Cmd::Action(a)) => matches!(
+                a,
+                A::Cancel
+                    | A::Parent
+                    | A::SwitchPanel
+                    | A::FocusLeft
+                    | A::FocusRight
+                    | A::Quit
+                    | A::QuitNoCd
+                    | A::TrashView
+                    | A::JobList
+                    | A::QuickView
+                    | A::FollowLog
+                    | A::Delete
+                    | A::DeletePermanent
+                    | A::EmptyTrash
+                    | A::SelectAll
+                    | A::Copy
+                    | A::Enter
+                    | A::CursorUp
+                    | A::CursorDown
+                    | A::PageUp
+                    | A::PageDown
+                    | A::Home
+                    | A::End
+                    | A::ToggleSelect
+            ),
+            (Context::Viewer, Cmd::Action(a)) => matches!(
+                a,
+                A::Quit
+                    | A::Cancel
+                    | A::CursorUp
+                    | A::CursorDown
+                    | A::PageUp
+                    | A::PageDown
+                    | A::Home
+                    | A::End
+                    | A::ScrollLeft
+                    | A::ScrollRight
+                    | A::Search
+                    | A::SearchNext
+                    | A::FollowFilter
+                    | A::ToggleJson
+                    | A::ToggleMarkdown
+                    | A::Edit
+                    | A::Help
+            ),
+            _ => false,
         }
     }
 }
@@ -582,6 +642,7 @@ fn apply(
     group: &mut Group,
     table: &toml::Table,
     section: &str,
+    ctx: Context,
     keys: &[char],
     warns: &mut Vec<String>,
 ) {
@@ -612,6 +673,9 @@ fn apply(
         match value {
             toml::Value::String(s) if matches!(s.trim(), "" | "none") => group.remove(key),
             toml::Value::String(s) => match Cmd::from_name(s.trim()) {
+                Some(c) if !c.fits(ctx) => warns.push(format!(
+                    "[{section}] '{s}' does nothing in this menu; '{key}' ignored"
+                )),
                 Some(c) => group.put(cmd(key, c)),
                 None => warns.push(format!(
                     "[{section}] unknown action '{s}' for '{key}' ignored"
@@ -626,7 +690,7 @@ fn apply(
                         items: Vec::new(),
                     },
                 };
-                apply(&mut g, sub, &sub_section, keys, warns);
+                apply(&mut g, sub, &sub_section, ctx, keys, warns);
                 if g.items.is_empty() {
                     group.remove(key);
                 } else {
@@ -645,26 +709,60 @@ fn apply(
     }
 }
 
+/// Warn where a leader key would be hidden or never reach the menu: it is
+/// also a top-level menu key (the group behind it can not be reached), or
+/// the keymap binds it (the binding wins, the menu never opens there).
+fn check_leader_keys(l: &Leader, km: &Keymap, warns: &mut Vec<String>) {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for &c in &l.keys {
+        let hidden: Vec<&str> = [
+            ("keys.leader", &l.panel),
+            ("keys.leader_trash", &l.trash),
+            ("keys.leader_viewer", &l.viewer),
+        ]
+        .iter()
+        .filter(|(_, g)| g.get(c).is_some())
+        .map(|(n, _)| *n)
+        .collect();
+        if !hidden.is_empty() {
+            warns.push(format!(
+                "[keys] leader_key '{c}' is also an entry of {}: that entry can not be reached",
+                hidden.join(", ")
+            ));
+        }
+        for (ctx, section) in [
+            (Context::Panel, "keys.bind"),
+            (Context::Trash, "keys.trash"),
+            (Context::Viewer, "keys.viewer"),
+        ] {
+            if km
+                .lookup(ctx, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .is_some()
+            {
+                warns.push(format!(
+                    "[keys] leader_key '{c}' is bound in [{section}]: the binding wins and the menu does not open there"
+                ));
+            }
+        }
+    }
+}
+
 /// Build the menus from the `[keys]` config; problems are warnings and the
 /// offending entry is ignored.
-pub fn build(cfg: &KeysConfig) -> (Leader, Vec<String>) {
+pub fn build(cfg: &KeysConfig, km: &Keymap) -> (Leader, Vec<String>) {
     let mut warns = Vec::new();
     let mut l = Leader::default();
-    let key_value = cfg
-        .leader_key
-        .as_ref()
-        .map(|v| ("leader_key", v))
-        .or_else(|| {
-            cfg.leader
-                .as_ref()
-                .filter(|v| !v.is_table())
-                .map(|v| ("leader", v))
-        });
-    if let Some((name, v)) = key_value
-        && let Some(keys) = parse_keys(v, name, &mut warns)
+    if let Some(v) = &cfg.leader_key
+        && let Some(keys) = parse_keys(v, "leader_key", &mut warns)
     {
         l.keys = keys;
     }
+    if cfg.leader.as_ref().is_some_and(|v| !v.is_table()) {
+        warns.push(
+            "[keys] leader must be a table of entries; the key itself is leader_key".to_string(),
+        );
+    }
+    check_leader_keys(&l, km, &mut warns);
     let sections = [
         ("keys.leader", cfg.leader.as_ref(), Context::Panel),
         (
@@ -692,7 +790,7 @@ pub fn build(cfg: &KeysConfig) -> (Leader, Vec<String>) {
             Context::Viewer => &mut l.viewer,
             _ => &mut l.panel,
         };
-        apply(group, table, name, &keys, &mut warns);
+        apply(group, table, name, ctx, &keys, &mut warns);
     }
     (l, warns)
 }
@@ -771,6 +869,17 @@ mod tests {
             keys: KeysConfig,
         }
         toml::from_str::<Root>(src).unwrap().keys
+    }
+
+    fn build(c: &KeysConfig) -> (Leader, Vec<String>) {
+        super::build(c, &Keymap::preset("mdir").unwrap())
+    }
+
+    /// The leader menus and the keymap from the same config text.
+    fn build_both(src: &str) -> (Leader, Vec<String>) {
+        let c = cfg(src);
+        let (km, _) = crate::keymap::build(&c);
+        super::build(&c, &km)
     }
 
     fn panel() -> Group {
@@ -1157,12 +1266,78 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_string_or_list_under_leader_is_the_key_too() {
-        let (l, w) = build(&cfg("[keys]\nleader = \";\"\n"));
+    fn a_plain_value_under_leader_is_not_the_key_and_warns() {
+        for v in ["\";\"", "[]", "[\";\"]"] {
+            let (l, w) = build(&cfg(&format!("[keys]\nleader = {v}\n")));
+            assert_eq!(w.len(), 1, "{v}: {w:?}");
+            assert!(w[0].contains("leader_key"), "{w:?}");
+            assert_eq!(l, Leader::default(), "{v}: nothing changes");
+        }
+    }
+
+    #[test]
+    fn a_leader_key_that_is_a_top_level_menu_key_warns() {
+        let (l, w) = build(&cfg("[keys]\nleader_key = \"e\"\n"));
+        assert_eq!(l.keys, vec!['e']);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("leader_key") && w[0].contains('e'), "{w:?}");
+        // a key no menu uses is fine
+        let (_, w) = build(&cfg("[keys]\nleader_key = \";\"\n"));
         assert!(w.is_empty(), "{w:?}");
-        assert_eq!(l.keys, vec![';']);
-        let (l, _) = build(&cfg("[keys]\nleader = []\n"));
-        assert!(!l.enabled());
+        // the trash and viewer menus count too
+        let (_, w) = build(&cfg("[keys]\nleader_key = \"x\"\n"));
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn a_leader_key_the_keymap_binds_warns() {
+        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.bind]\nhelp = [\";\"]\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("leader_key") && w[0].contains("keys.bind"),
+            "{w:?}"
+        );
+        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.viewer]\nhelp = [\";\"]\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (_, w) = build_both("[keys]\nleader_key = \";\"\n[keys.trash]\nquick_view = [\";\"]\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        // the default keys are free in all three
+        let (_, w) = build_both("[keys]\n");
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn a_command_that_does_not_work_in_the_menu_warns_and_is_ignored() {
+        let c = cfg("[keys.leader_trash]\nz = \"sort_name\"\ny = \"monitor\"\n\
+             [keys.leader_viewer]\nz = \"sort_size\"\ny = \"copy\"\nx = \"help\"\n\
+             [keys.leader]\nz = \"sort_name\"\n");
+        let (l, w) = build(&c);
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w.iter().all(|s| s.contains("keys.leader_")), "{w:?}");
+        assert_eq!(l.trash.get('z'), None);
+        assert_eq!(l.trash.get('y'), None);
+        assert_eq!(l.viewer.get('z'), None);
+        assert_eq!(l.viewer.get('y'), None);
+        assert_eq!(
+            cmd_at(&l, Context::Viewer, "x"),
+            Some(Cmd::Action(Action::Help))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "z"),
+            Some(Cmd::Sort(SortKey::Name))
+        );
+    }
+
+    #[test]
+    fn every_default_entry_fits_its_menu() {
+        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+            let g = Leader::default_menu(ctx).unwrap();
+            walk(&g, &mut |_, it| {
+                if let Node::Cmd(c) = &it.node {
+                    assert!(c.fits(ctx), "{ctx:?} {c:?}");
+                }
+            });
+        }
     }
 
     #[test]

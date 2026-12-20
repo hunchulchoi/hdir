@@ -67,8 +67,21 @@ impl App {
         true
     }
 
+    /// Close the menu when the keys are no longer the context's own (a
+    /// dialog came up, the trash view or the viewer closed...). `true` when
+    /// it closed, so the screen is redrawn.
+    pub(super) fn sync_leader(&mut self) -> bool {
+        match &self.leader {
+            Some((ctx, _)) if self.hint_context() != Some(*ctx) => {
+                self.leader = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Run what a menu entry names, in the context the menu was opened in.
-    fn run_leader(&mut self, ctx: Context, cmd: Cmd) {
+    pub(super) fn run_leader(&mut self, ctx: Context, cmd: Cmd) {
         self.status = None;
         match (ctx, cmd) {
             (Context::Panel, Cmd::Action(a)) => self.panel_action(a),
@@ -82,8 +95,11 @@ impl App {
                     reverse: !now.reverse,
                 });
             }
-            // sorting has no meaning in the trash view or the viewer
-            _ => {}
+            // a configured command this screen has no use for
+            _ => {
+                self.status =
+                    Some(crate::i18n::t("이 화면에서 못 씀", "Not available here").into());
+            }
         }
     }
 

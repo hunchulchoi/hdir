@@ -5448,6 +5448,7 @@ impl App {
         }
         self.sync_filter();
         self.track_history();
+        self.sync_leader();
         // Any overlay opened by this key supersedes a pending text probe.
         if self.dialog.is_some()
             || self.screen.is_some()
@@ -11075,7 +11076,8 @@ impl App {
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
             | self.tick_monitor()
-            | self.tick_hints();
+            | self.tick_hints()
+            | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
