@@ -40,6 +40,7 @@ pub mod launcher;
 pub mod loader;
 pub mod markdown;
 pub mod menu;
+pub mod ndjson;
 pub mod nerdfont;
 pub mod palette;
 pub mod panel;
