@@ -1,0 +1,1879 @@
+//! The monitor pane: tabs (overview, processes, listening ports) over the
+//! samples of [`crate::monitor`] and the ports pane.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::compare_view::sanitize;
+use crate::i18n::t;
+use crate::keymap::{Action, Context, Keymap};
+use crate::monitor::{self, ProcSnap, Snapshot, SortKey, Worker};
+use crate::ports::{self, Platform, SystemRunner};
+use crate::ports_view::{self, Outcome, PortsPane, Reply};
+use crate::theme::Theme;
+use crate::ui::{fit_width, human_size};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Overview,
+    Processes,
+    Ports,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Overview, Tab::Processes, Tab::Ports];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => t("개요", "Overview"),
+            Tab::Processes => t("프로세스", "Processes"),
+            Tab::Ports => t("포트", "Ports"),
+        }
+    }
+
+    fn step(self, by: isize) -> Tab {
+        let at = Tab::ALL.iter().position(|&x| x == self).unwrap_or(0) as isize;
+        Tab::ALL[(at + by).rem_euclid(Tab::ALL.len() as isize) as usize]
+    }
+}
+
+pub struct MonitorPane {
+    worker: Worker,
+    ports: PortsPane,
+    tab: Tab,
+    snap: Option<Snapshot>,
+    sort: SortKey,
+    reverse: bool,
+    filter: String,
+    typing: bool,
+    /// Indexes into the processes of `snap` that pass the filter, sorted.
+    order: Vec<usize>,
+    cursor: usize,
+    top: usize,
+    /// Rows the last drawing showed (what PageUp / PageDown move by).
+    page: usize,
+    /// Full screen asked for (a narrow window shows it full anyway).
+    pub full: bool,
+    /// Keys go to the pane.
+    pub focused: bool,
+}
+
+impl MonitorPane {
+    /// The real thing: this computer, sampled every second on a worker.
+    pub fn open(tab: Tab) -> Self {
+        let worker = Worker::spawn(
+            monitor::system_sampler,
+            Duration::from_secs(1),
+            tab != Tab::Ports,
+        );
+        let ports = PortsPane::deferred(
+            Box::new(ports::spawn_collect),
+            Arc::new(SystemRunner::default()),
+            Platform::current(),
+        );
+        Self::with_parts(worker, ports, tab)
+    }
+
+    /// A pane over a worker and a ports pane of the caller's.
+    pub fn with_parts(worker: Worker, ports: PortsPane, tab: Tab) -> Self {
+        let mut pane = Self {
+            worker,
+            ports,
+            tab,
+            snap: None,
+            sort: SortKey::Cpu,
+            reverse: false,
+            filter: String::new(),
+            typing: false,
+            order: Vec::new(),
+            cursor: 0,
+            top: 0,
+            page: 10,
+            full: false,
+            focused: false,
+        };
+        pane.enter_tab();
+        pane
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snap.as_ref()
+    }
+
+    pub fn selected(&self) -> Option<&ProcSnap> {
+        let i = *self.order.get(self.cursor)?;
+        self.snap.as_ref()?.procs.get(i)
+    }
+
+    pub fn sort(&self) -> (SortKey, bool) {
+        (self.sort, self.reverse)
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
+    /// The pids of the process list as it shows.
+    pub fn shown_pids(&self) -> Vec<u32> {
+        let Some(snap) = &self.snap else {
+            return Vec::new();
+        };
+        self.order.iter().map(|&i| snap.procs[i].pid).collect()
+    }
+
+    pub fn ports(&self) -> &PortsPane {
+        &self.ports
+    }
+
+    /// Take what the workers sent; true when something visible changed.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(mut s) = self.worker.latest() {
+            let keep = self.selected().map(|p| p.pid);
+            // a sample taken without them: the list stays as it was
+            if s.procs_skipped
+                && let Some(old) = self.snap.as_mut()
+            {
+                s.procs = std::mem::take(&mut old.procs);
+            }
+            self.snap = Some(s);
+            self.rebuild(keep);
+            changed = true;
+        }
+        changed | self.ports.tick()
+    }
+
+    fn enter_tab(&mut self) {
+        // the processes cost a refresh of their own: only the tabs that
+        // show them ask for it
+        self.worker.want_procs(self.tab != Tab::Ports);
+        if self.tab == Tab::Ports {
+            self.ports.refresh();
+        }
+    }
+
+    fn step_tab(&mut self, by: isize) {
+        self.tab = self.tab.step(by);
+        self.enter_tab();
+    }
+
+    /// Order and filter the processes; the cursor stays on `keep`.
+    fn rebuild(&mut self, keep: Option<u32>) {
+        let needle = self.filter.to_lowercase();
+        self.order = match &self.snap {
+            Some(snap) => monitor::sort_order(&snap.procs, self.sort, self.reverse)
+                .into_iter()
+                .filter(|&i| monitor::matches(&snap.procs[i], &needle))
+                .collect(),
+            None => Vec::new(),
+        };
+        let at = keep.and_then(|pid| {
+            let snap = self.snap.as_ref()?;
+            self.order.iter().position(|&i| snap.procs[i].pid == pid)
+        });
+        self.cursor = at
+            .unwrap_or(self.cursor)
+            .min(self.order.len().saturating_sub(1));
+    }
+
+    fn typing_now(&self) -> bool {
+        match self.tab {
+            Tab::Overview => false,
+            Tab::Processes => self.typing,
+            Tab::Ports => self.ports.typing(),
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        if !self.typing_now() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char(']') => {
+                    self.step_tab(1);
+                    return Outcome::None;
+                }
+                KeyCode::Char('[') => {
+                    self.step_tab(-1);
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        }
+        match self.tab {
+            Tab::Overview => self.overview_key(&key, km),
+            Tab::Processes => self.processes_key(&key, km),
+            Tab::Ports => {
+                self.ports.full = self.full;
+                let out = self.ports.key(key, km);
+                self.full = self.ports.full;
+                out
+            }
+        }
+    }
+
+    /// What the keys every tab has do (the panel's table, with Esc for
+    /// closing); `None`: not one of them.
+    fn common_key(&mut self, action: Option<Action>) -> Option<Outcome> {
+        match action {
+            Some(Action::View) => self.full = !self.full,
+            Some(Action::Quit | Action::Monitor) => return Some(Outcome::Close),
+            Some(Action::Cancel) if self.full => self.full = false,
+            Some(Action::Cancel) => return Some(Outcome::Close),
+            Some(Action::SwitchPanel) => return Some(Outcome::Unfocus),
+            _ => return None,
+        }
+        Some(Outcome::None)
+    }
+
+    fn overview_key(&mut self, key: &KeyEvent, km: &Keymap) -> Outcome {
+        let action = lookup(key, km);
+        self.common_key(action).unwrap_or(Outcome::None)
+    }
+
+    fn processes_key(&mut self, key: &KeyEvent, km: &Keymap) -> Outcome {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if self.typing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.typing = false;
+                    self.set_filter(String::new());
+                    return Outcome::None;
+                }
+                KeyCode::Enter => {
+                    self.typing = false;
+                    return Outcome::None;
+                }
+                KeyCode::Backspace => {
+                    let mut f = self.filter.clone();
+                    if f.pop().is_none() {
+                        self.typing = false;
+                    }
+                    self.set_filter(f);
+                    return Outcome::None;
+                }
+                KeyCode::Char(c) if plain && !c.is_control() => {
+                    self.push_filter(c);
+                    return Outcome::None;
+                }
+                _ => {}
+            }
+        } else if plain {
+            match key.code {
+                KeyCode::Char('/') => {
+                    self.typing = true;
+                    return Outcome::None;
+                }
+                KeyCode::Char('>') => return self.step_sort(1),
+                KeyCode::Char('<') => return self.step_sort(-1),
+                KeyCode::Char('=') => return self.reverse_sort(),
+                KeyCode::F(8) | KeyCode::Delete => return self.kill_request(),
+                _ => {}
+            }
+        }
+        let action = lookup(key, km);
+        // a plain character is text for the filter, whatever the keymap
+        // makes of it (`q` quits and `d` deletes in some presets); only the
+        // cursor keys of a preset keep their job
+        if let KeyCode::Char(c) = key.code
+            && plain
+            && !c.is_control()
+            && !ports_view::is_cursor_action(action)
+        {
+            self.typing = true;
+            self.push_filter(c);
+            return Outcome::None;
+        }
+        match action {
+            Some(Action::CursorUp) => self.move_by(-1),
+            Some(Action::CursorDown) => self.move_by(1),
+            Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
+            Some(Action::PageDown) => self.move_by(self.page.max(1) as isize),
+            Some(Action::Home) => self.cursor = 0,
+            Some(Action::End) => self.cursor = self.order.len().saturating_sub(1),
+            Some(Action::Enter) => {
+                return match self.selected() {
+                    Some(p) => self.ports.cwd_outcome(Some(p.pid)),
+                    None => Outcome::None,
+                };
+            }
+            Some(Action::Delete) => return self.kill_request(),
+            other => return self.common_key(other).unwrap_or(Outcome::None),
+        }
+        Outcome::None
+    }
+
+    fn kill_request(&self) -> Outcome {
+        match self.selected() {
+            Some(p) => self.ports.kill_outcome(Some(p.pid), &p.name, None),
+            None => Outcome::None,
+        }
+    }
+
+    /// `>` and `<`: the next and the previous sort key (CPU, memory, PID,
+    /// name), each in its natural order.
+    fn step_sort(&mut self, by: isize) -> Outcome {
+        const KEYS: [SortKey; 4] = [SortKey::Cpu, SortKey::Mem, SortKey::Pid, SortKey::Name];
+        let at = KEYS.iter().position(|&k| k == self.sort).unwrap_or(0) as isize;
+        let keep = self.selected().map(|p| p.pid);
+        self.sort = KEYS[(at + by).rem_euclid(KEYS.len() as isize) as usize];
+        self.reverse = false;
+        self.rebuild(keep);
+        Outcome::None
+    }
+
+    /// `=`: the other direction.
+    fn reverse_sort(&mut self) -> Outcome {
+        let keep = self.selected().map(|p| p.pid);
+        self.reverse = !self.reverse;
+        self.rebuild(keep);
+        Outcome::None
+    }
+
+    fn push_filter(&mut self, c: char) {
+        let mut f = self.filter.clone();
+        f.push(c);
+        self.set_filter(f);
+    }
+
+    fn set_filter(&mut self, f: String) {
+        let keep = self.selected().map(|p| p.pid);
+        self.filter = f;
+        self.rebuild(keep);
+    }
+
+    fn move_by(&mut self, d: isize) {
+        let last = self.order.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(d).min(last);
+    }
+
+    pub fn take_reply(&mut self) -> Option<Reply> {
+        self.ports.take_reply()
+    }
+
+    /// Read the working folder of `pid` for `panel` on a worker.
+    pub fn start_cwd(&mut self, pid: u32, panel: usize) -> bool {
+        self.ports.start_cwd(pid, panel)
+    }
+
+    /// Ask `pid` (listed as `name`) to end on a worker, after checking
+    /// that it is still that process.
+    pub fn start_kill(&mut self, pid: u32, name: &str) -> bool {
+        self.ports.start_kill(pid, name)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.ports.busy()
+    }
+
+    /// The listing of ports is asked again (after an end request).
+    pub fn refresh(&mut self) {
+        if self.tab == Tab::Ports {
+            self.ports.refresh();
+        }
+    }
+}
+
+/// The key as the panel's table sees it, with Esc for "cancel": here it
+/// closes.
+fn lookup(key: &KeyEvent, km: &Keymap) -> Option<Action> {
+    if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Esc {
+        Some(Action::Cancel)
+    } else {
+        km.lookup(Context::Panel, key)
+    }
+}
+
+/// The key hint for the footer, from the live keymap: spelled out where it
+/// fits in `width` columns, else closer together, then with the least
+/// useful items left out.
+pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
+    let key = |a: Action| {
+        km.keys_for(Context::Panel, a)
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let view = (key(Action::View), t("전체", "full"));
+    let panel = (key(Action::SwitchPanel), t("패널", "panel"));
+    let close = ("Esc".to_string(), t("닫기", "close"));
+    let tabs = ("[ ]".to_string(), t("탭", "tab"));
+    // most important first
+    let items: Vec<(String, &str)> = match tab {
+        Tab::Overview => vec![close, tabs, view, panel],
+        Tab::Processes => vec![
+            close,
+            tabs,
+            ("F8".into(), t("종료", "end")),
+            ("/".into(), t("필터", "filter")),
+            ("Enter".into(), t("작업 폴더", "cwd")),
+            ("< > =".into(), t("정렬", "sort")),
+            view,
+            panel,
+        ],
+        Tab::Ports => vec![
+            close,
+            tabs,
+            ("F8".into(), t("종료", "end")),
+            ("/".into(), t("필터", "filter")),
+            ("Enter".into(), t("작업 폴더", "cwd")),
+            ("r".into(), t("새로고침", "refresh")),
+            view,
+            panel,
+        ],
+    };
+    // screen order: the keys of the tab first, how to leave last
+    let join = |n: usize, sep: &str, glue: &str| {
+        let mut shown: Vec<&(String, &str)> = items.iter().take(n).collect();
+        shown.sort_by_key(|(k, _)| match k.as_str() {
+            "Esc" => 2,
+            "[ ]" => 1,
+            _ => 0,
+        });
+        // the panel's and the full screen's keys stay behind the leaving ones
+        shown
+            .iter()
+            .map(|(k, what)| format!("{k}{glue}{what}"))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    for n in (1..=items.len()).rev() {
+        let long = join(n, " · ", " ");
+        if long.width() <= width {
+            return long;
+        }
+        let short = join(n, " ", ":");
+        if short.width() <= width {
+            return short;
+        }
+    }
+    fit_width(&join(1, " ", ":"), width)
+}
+
+/// `3d 04:12` / `04:12:05`.
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    if d > 0 {
+        format!("{d}d {h:02}:{m:02}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+// ------------------------------------------------------------- drawing
+
+/// The bars of the cores in as many columns as `width` allows, row by row.
+pub fn core_rows(cores: &[f32], width: usize) -> Vec<String> {
+    if cores.is_empty() || width == 0 {
+        return Vec::new();
+    }
+    let digits = (cores.len() - 1).to_string().len();
+    let label = digits + 1;
+    // "C12 [bar] 100%": label, a space, the bar, a space, the percent
+    let entry_w = |bar: usize| label + 1 + bar + 1 + 4;
+    let bar = (width.saturating_sub(entry_w(0))).clamp(0, 8);
+    let ew = entry_w(bar);
+    let cols = ((width + 1) / (ew + 1)).max(1);
+    let entry = |i: usize| {
+        let pct = cores[i].clamp(0.0, 100.0);
+        let text = format!(
+            "{:<label$} {} {pct:>3.0}%",
+            format!("C{i}"),
+            bar_text(pct / 100.0, bar)
+        );
+        fit_width(&text, ew.min(width))
+    };
+    (0..cores.len().div_ceil(cols))
+        .map(|row| {
+            (0..cols)
+                .map(|c| row * cols + c)
+                .filter(|&i| i < cores.len())
+                .map(entry)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn bar_text(frac: f32, width: usize) -> String {
+    let f = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (f * width as f32).round() as usize;
+    format!(
+        "{}{}",
+        "█".repeat(filled.min(width)),
+        "░".repeat(width - filled.min(width))
+    )
+}
+
+/// `label [bar] right` in exactly `w` columns (no bar when it would be tiny).
+fn usage_line(
+    label: &str,
+    lw: usize,
+    frac: Option<f32>,
+    right: &str,
+    w: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let head = format!("{} ", fit_width(&sanitize(label), lw));
+    let tail = format!(" {right}");
+    let fixed = head.width() + 2 + tail.width();
+    if w < fixed + 3 {
+        return Line::styled(fit_width(&format!("{head}{right}"), w), base);
+    }
+    let bw = w - fixed;
+    let f = frac.unwrap_or(0.0);
+    let filled = if f.is_finite() {
+        (f.clamp(0.0, 1.0) * bw as f32).round() as usize
+    } else {
+        0
+    };
+    let fill = base.fg(if f > 0.9 { theme.error } else { theme.dir });
+    Line::from(vec![
+        Span::styled(format!("{head}["), base),
+        Span::styled("█".repeat(filled.min(bw)), fill),
+        Span::styled("░".repeat(bw - filled.min(bw)), base.fg(theme.border)),
+        Span::styled(format!("]{tail}"), base),
+    ])
+}
+
+fn rate(n: u64) -> String {
+    format!("{}/s", human_size(n))
+}
+
+fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let head = base.add_modifier(Modifier::BOLD);
+    let plain = |s: String| Line::styled(fit_width(&s, w), base);
+    let wait = t("측정 중…", "measuring…");
+    let mut out: Vec<Line> = Vec::new();
+    if let Some(e) = &snap.error {
+        return vec![plain(sanitize(e))];
+    }
+    // CPU
+    if snap.measured {
+        let right = format!("{:.1}%", snap.cpu_total);
+        out.push(usage_line(
+            "CPU",
+            4,
+            Some(snap.cpu_total / 100.0),
+            &right,
+            w,
+            theme,
+        ));
+    } else {
+        out.push(usage_line("CPU", 4, None, wait, w, theme));
+    }
+    let ratio = |used: u64, total: u64| {
+        if total == 0 {
+            0.0
+        } else {
+            used as f32 / total as f32
+        }
+    };
+    let amount = |used: u64, total: u64| format!("{}/{}", human_size(used), human_size(total));
+    out.push(usage_line(
+        "Mem",
+        4,
+        Some(ratio(snap.mem_used, snap.mem_total)),
+        &amount(snap.mem_used, snap.mem_total),
+        w,
+        theme,
+    ));
+    if snap.swap_total > 0 {
+        out.push(usage_line(
+            "Swap",
+            4,
+            Some(ratio(snap.swap_used, snap.swap_total)),
+            &amount(snap.swap_used, snap.swap_total),
+            w,
+            theme,
+        ));
+    }
+    let up = format!("{} {}", t("가동", "Up"), fmt_uptime(snap.uptime));
+    out.push(plain(match snap.load {
+        Some((a, b, c)) => format!("Load {a:.2} {b:.2} {c:.2} · {up}"),
+        None => up,
+    }));
+    let (rx, tx) = snap.net_total();
+    out.push(plain(if snap.measured {
+        format!("Net  ↓ {} ↑ {}", rate(rx), rate(tx))
+    } else {
+        format!("Net  {wait}")
+    }));
+    if snap.measured {
+        out.extend(
+            core_rows(&snap.cpu_cores, w)
+                .into_iter()
+                .map(|l| Line::styled(l, base)),
+        );
+    }
+    if !snap.disks.is_empty() {
+        out.push(Line::styled(fit_width(t("디스크", "Disks"), w), head));
+        let lw = (w / 3).clamp(5, 24);
+        for d in &snap.disks {
+            out.push(usage_line(
+                &d.mount,
+                lw,
+                Some(ratio(d.used, d.total)),
+                &amount(d.used, d.total),
+                w,
+                theme,
+            ));
+        }
+    }
+    if !snap.procs.is_empty() {
+        out.push(Line::styled(
+            fit_width(t("CPU 상위 5", "Top 5 by CPU"), w),
+            head,
+        ));
+        for p in monitor::top_by_cpu(&snap.procs, 5) {
+            let cpu = if snap.measured {
+                format!("{:>5.1}%", p.cpu)
+            } else {
+                "     …".to_string()
+            };
+            out.push(plain(format!("{:>7} {cpu} {}", p.pid, sanitize(&p.name))));
+        }
+    }
+    if !snap.nets.is_empty() {
+        out.push(Line::styled(fit_width(t("네트워크", "Network"), w), head));
+        for n in &snap.nets {
+            let text = if snap.measured {
+                format!(
+                    "{:<10} ↓ {} ↑ {}",
+                    sanitize(&n.name),
+                    rate(n.rx),
+                    rate(n.tx)
+                )
+            } else {
+                format!("{:<10} {wait}", sanitize(&n.name))
+            };
+            out.push(plain(text));
+        }
+    }
+    out
+}
+
+fn proc_line(p: Option<&ProcSnap>, measured: bool, marks: [&str; 5], w: usize) -> String {
+    let (pid, user, cpu, mem, cmd) = match p {
+        Some(p) => (
+            p.pid.to_string(),
+            sanitize(&p.user),
+            if measured {
+                format!("{:.1}", p.cpu)
+            } else {
+                "…".into()
+            },
+            human_size(p.mem),
+            sanitize(if p.cmd.is_empty() { &p.name } else { &p.cmd }),
+        ),
+        None => (
+            marks[0].into(),
+            marks[1].into(),
+            marks[2].into(),
+            marks[3].into(),
+            marks[4].into(),
+        ),
+    };
+    let text = format!(" {pid:>7} {} {cpu:>6} {mem:>9} {cmd}", fit_width(&user, 9));
+    fit_width(&text, w)
+}
+
+fn title_text(pane: &MonitorPane, width: usize) -> String {
+    let tabs = Tab::ALL
+        .iter()
+        .map(|&t| {
+            if t == pane.tab {
+                format!("[{}]", t.label())
+            } else {
+                t.label().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let extra = match pane.tab {
+        Tab::Overview => String::new(),
+        Tab::Processes => {
+            let total = pane.snap.as_ref().map_or(0, |s| s.procs.len());
+            if pane.filter.is_empty() {
+                format!(" · {total}")
+            } else {
+                format!(
+                    " · /{} · {}/{total}",
+                    sanitize(&pane.filter),
+                    pane.order.len()
+                )
+            }
+        }
+        Tab::Ports => format!(" · {}", ports_view::summary(&pane.ports)),
+    };
+    fit_width(
+        &format!(" {}: {tabs}{extra} ", t("모니터", "Monitor")),
+        width,
+    )
+}
+
+pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &Theme, hint: &str) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let focused = pane.focused || pane.full;
+    let border = if focused {
+        theme.border_active
+    } else {
+        theme.border
+    };
+    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
+    if focused {
+        border_style = border_style.add_modifier(Modifier::BOLD);
+    }
+    let title = title_text(pane, usize::from(area.width).saturating_sub(2));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title.trim_end().to_string())
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    let body = usize::from(inner.height).saturating_sub(1);
+    let mut lines: Vec<Line> = match pane.tab {
+        Tab::Ports => {
+            pane.ports.full = pane.full;
+            pane.ports.focused = pane.focused;
+            ports_view::render_inner(frame, inner, &mut pane.ports, theme, hint);
+            return;
+        }
+        Tab::Overview => match &pane.snap {
+            Some(s) => overview_lines(s, w, theme),
+            None => vec![Line::styled(
+                fit_width(&format!(" {}", t("측정 중…", "measuring…")), w),
+                base,
+            )],
+        },
+        Tab::Processes => process_lines(pane, theme, body, w),
+    };
+    lines.truncate(body);
+    while lines.len() < body {
+        lines.push(Line::styled(" ".repeat(w), base));
+    }
+    let foot = if pane.tab == Tab::Processes && pane.typing {
+        format!(
+            " /{}_ · Enter {} · Esc {}",
+            sanitize(&pane.filter),
+            t("확인", "ok"),
+            t("지우기", "clear")
+        )
+    } else {
+        format!(" {hint}")
+    };
+    lines.push(Line::styled(fit_width(&foot, w), bar));
+    lines.truncate(inner.height.into());
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn process_lines(
+    pane: &mut MonitorPane,
+    theme: &Theme,
+    body: usize,
+    w: usize,
+) -> Vec<Line<'static>> {
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let Some(snap) = &pane.snap else {
+        return vec![Line::styled(
+            fit_width(&format!(" {}", t("측정 중…", "measuring…")), w),
+            base,
+        )];
+    };
+    if let Some(e) = &snap.error {
+        return vec![Line::styled(
+            fit_width(&format!(" {}", sanitize(e)), w),
+            base,
+        )];
+    }
+    let rows = body.saturating_sub(1);
+    pane.page = rows.max(1);
+    if pane.cursor < pane.top {
+        pane.top = pane.cursor;
+    } else if rows > 0 && pane.cursor >= pane.top + rows {
+        pane.top = pane.cursor + 1 - rows;
+    }
+    // the sorted column carries the direction
+    let arrow = |key: SortKey, natural_down: bool| -> &'static str {
+        if pane.sort != key {
+            ""
+        } else if natural_down != pane.reverse {
+            "▼"
+        } else {
+            "▲"
+        }
+    };
+    let marks = [
+        format!("PID{}", arrow(SortKey::Pid, false)),
+        "USER".to_string(),
+        format!("CPU%{}", arrow(SortKey::Cpu, true)),
+        format!("MEM{}", arrow(SortKey::Mem, true)),
+        format!("{}{}", t("명령", "COMMAND"), arrow(SortKey::Name, false)),
+    ];
+    let marks_ref = [
+        marks[0].as_str(),
+        marks[1].as_str(),
+        marks[2].as_str(),
+        marks[3].as_str(),
+        marks[4].as_str(),
+    ];
+    let mut lines = vec![Line::styled(
+        proc_line(None, snap.measured, marks_ref, w),
+        base.add_modifier(Modifier::BOLD),
+    )];
+    for pos in pane.top..(pane.top + rows).min(pane.order.len()) {
+        let p = &snap.procs[pane.order[pos]];
+        let style = if pos == pane.cursor {
+            Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg)
+        } else {
+            base
+        };
+        lines.push(Line::styled(
+            proc_line(Some(p), snap.measured, marks_ref, w),
+            style,
+        ));
+    }
+    if pane.order.is_empty() {
+        let msg = if pane.filter.is_empty() {
+            t("프로세스 없음", "No processes")
+        } else {
+            t("일치하는 항목 없음", "Nothing matches")
+        };
+        lines.push(Line::styled(fit_width(&format!(" {msg}"), w), base));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::Keymap;
+    use crate::monitor::{DiskSnap, NetSnap, Sampler};
+    use crate::ports::Snapshot as PortSnap;
+    use crate::ports::{Platform, PortRow, Proto, RunError, Runner};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use unicode_width::UnicodeWidthStr;
+
+    fn km() -> Keymap {
+        Keymap::preset("mdir").unwrap()
+    }
+
+    fn th() -> Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    fn me() -> u32 {
+        std::process::id()
+    }
+
+    fn proc(pid: u32, user: &str, name: &str, cpu: f32, mem: u64) -> ProcSnap {
+        ProcSnap::new(pid, user.into(), cpu, mem, name.into(), String::new())
+    }
+
+    fn procs() -> Vec<ProcSnap> {
+        vec![
+            proc(30, "root", "zsh", 1.0, 500),
+            proc(10, "hun", "Node 서버", 80.5, 9_000_000),
+            proc(20, "hun", "alpha", 80.5, 100),
+            proc(5, "root", "Beta", 0.0, 7_000_000),
+            proc(1, "root", "init", 0.1, 1),
+            proc(me(), "hun", "hdir", 0.2, 2),
+            proc(77, "hun", "gamma", 3.0, 50),
+        ]
+    }
+
+    fn snap(measured: bool) -> Snapshot {
+        Snapshot {
+            measured,
+            cpu_total: 37.5,
+            cpu_cores: vec![10.0, 90.0, 55.5, 0.0],
+            load: Some((1.5, 1.2, 0.9)),
+            mem_used: 6 << 30,
+            mem_total: 16 << 30,
+            swap_used: 1 << 30,
+            swap_total: 4 << 30,
+            disks: vec![
+                DiskSnap {
+                    name: "disk1".into(),
+                    mount: "/".into(),
+                    used: 100 << 30,
+                    total: 500 << 30,
+                },
+                DiskSnap {
+                    name: "usb".into(),
+                    mount: "/Volumes/한글 usb".into(),
+                    used: 1 << 30,
+                    total: 8 << 30,
+                },
+            ],
+            nets: vec![
+                NetSnap {
+                    name: "en0".into(),
+                    rx: 1_500_000,
+                    tx: 300_000,
+                },
+                NetSnap {
+                    name: "lo0".into(),
+                    rx: 10,
+                    tx: 10,
+                },
+            ],
+            uptime: 93_784,
+            procs: procs(),
+            error: None,
+            procs_skipped: false,
+        }
+    }
+
+    #[derive(Default)]
+    struct Spy {
+        asked: Mutex<Vec<Vec<String>>>,
+        answers: Mutex<std::collections::HashMap<String, Result<String, RunError>>>,
+    }
+
+    impl Runner for Spy {
+        fn run(&self, argv: &[String]) -> Result<String, RunError> {
+            self.asked.lock().unwrap().push(argv.to_vec());
+            self.answers
+                .lock()
+                .unwrap()
+                .get(&argv[0])
+                .cloned()
+                .unwrap_or(Ok(String::new()))
+        }
+    }
+
+    fn port_snap() -> PortSnap {
+        PortSnap {
+            rows: vec![
+                PortRow {
+                    proto: Proto::Tcp,
+                    addr: "0.0.0.0".into(),
+                    port: 22,
+                    pid: Some(100),
+                    name: "sshd".into(),
+                    exe: None,
+                },
+                PortRow {
+                    proto: Proto::Tcp,
+                    addr: "127.0.0.1".into(),
+                    port: 8080,
+                    pid: Some(4242),
+                    name: "Node 서버".into(),
+                    exe: None,
+                },
+            ],
+            notes: vec![],
+        }
+    }
+
+    struct Rig {
+        pane: MonitorPane,
+        tx: Sender<Snapshot>,
+        collects: Arc<AtomicUsize>,
+        spy: Arc<Spy>,
+    }
+
+    fn rig(tab: Tab) -> Rig {
+        let (tx, rx) = mpsc::channel();
+        let collects = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&collects);
+        let spy = Arc::new(Spy::default());
+        let ports = PortsPane::deferred(
+            Box::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                let (ptx, prx) = mpsc::channel();
+                ptx.send(port_snap()).unwrap();
+                prx
+            }),
+            Arc::clone(&spy) as Arc<dyn Runner>,
+            Platform::Linux,
+        );
+        let mut pane = MonitorPane::with_parts(Worker::detached(rx), ports, tab);
+        pane.focused = true;
+        Rig {
+            pane,
+            tx,
+            collects,
+            spy,
+        }
+    }
+
+    impl Rig {
+        fn feed(&mut self, s: Snapshot) {
+            self.tx.send(s).unwrap();
+            assert!(self.pane.tick(), "a new sample is a change");
+        }
+
+        fn key(&mut self, code: KeyCode) -> Outcome {
+            self.pane
+                .key(KeyEvent::new(code, KeyModifiers::NONE), &km())
+        }
+
+        fn chars(&mut self, s: &str) {
+            for c in s.chars() {
+                self.key(KeyCode::Char(c));
+            }
+        }
+
+        fn collected(&self) -> usize {
+            self.collects.load(Ordering::SeqCst)
+        }
+    }
+
+    fn draw(pane: &mut MonitorPane, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| {
+            let area = f.area();
+            let hint = hint(&km(), usize::from(w), pane.tab());
+            render(f, area, pane, &th(), &hint);
+        })
+        .unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += sym.width().max(1) as u16;
+                }
+                row.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn tab_name(tab: Tab) -> String {
+        format!("[{}]", tab.label())
+    }
+
+    fn pids(r: &Rig) -> Vec<u32> {
+        r.pane.shown_pids()
+    }
+
+    fn size(b: u64) -> String {
+        crate::ui::human_size(b)
+    }
+
+    // ------------------------------------------------------------ tabs
+
+    #[test]
+    fn the_title_shows_the_tab_and_the_bracket_keys_go_round() {
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(true));
+        let title = |r: &mut Rig| {
+            draw(&mut r.pane, 80, 12)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            title(&mut r).contains(&tab_name(Tab::Overview)),
+            "{}",
+            title(&mut r)
+        );
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Processes);
+        assert!(title(&mut r).contains(&tab_name(Tab::Processes)));
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Ports);
+        assert!(title(&mut r).contains(&tab_name(Tab::Ports)));
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Overview, "it goes round");
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::Ports);
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.pane.tab(), Tab::Processes);
+    }
+
+    #[test]
+    fn a_bracket_typed_into_a_filter_is_text_not_a_tab_change() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Char('/'));
+        r.chars("[a]");
+        assert_eq!(r.pane.tab(), Tab::Processes);
+        assert_eq!(r.pane.filter(), "[a]");
+        // the same in the ports tab
+        let mut r = rig(Tab::Ports);
+        r.key(KeyCode::Char('/'));
+        r.chars("]");
+        assert_eq!(r.pane.tab(), Tab::Ports);
+        assert_eq!(r.pane.ports().filter(), "]");
+    }
+
+    #[test]
+    fn the_ports_are_collected_on_entering_their_tab_and_on_r_only() {
+        let mut r = rig(Tab::Overview);
+        assert_eq!(r.collected(), 0, "not for the other tabs");
+        for _ in 0..3 {
+            r.feed(snap(true));
+        }
+        assert_eq!(r.collected(), 0, "not with every sample");
+        r.key(KeyCode::Char(']'));
+        r.key(KeyCode::Char(']'));
+        assert_eq!(r.pane.tab(), Tab::Ports);
+        assert_eq!(r.collected(), 1, "on entering");
+        r.pane.tick();
+        for _ in 0..3 {
+            r.feed(snap(true));
+        }
+        assert_eq!(r.collected(), 1, "the samples do not ask the ports");
+        r.key(KeyCode::Char('r'));
+        assert_eq!(r.collected(), 2, "r asks again");
+        // leaving and coming back asks again
+        r.pane.tick();
+        r.key(KeyCode::Char(']'));
+        r.key(KeyCode::Char('['));
+        assert_eq!(r.collected(), 3);
+        // a pane opened on the ports tab collects at once
+        let r = rig(Tab::Ports);
+        assert_eq!(r.collected(), 1);
+    }
+
+    // -------------------------------------------------------- overview
+
+    #[test]
+    fn the_overview_shows_every_section() {
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 100, 40);
+        assert!(s.contains("CPU") && s.contains("37.5%"), "{s}");
+        assert!(
+            s.contains("C0") && s.contains("C3") && s.contains("90"),
+            "{s}"
+        );
+        assert!(s.contains("1.50 1.20 0.90"), "{s}");
+        assert!(
+            s.contains(&format!("{}/{}", size(6 << 30), size(16 << 30))),
+            "{s}"
+        );
+        assert!(
+            s.contains(&format!("{}/{}", size(1 << 30), size(4 << 30))),
+            "{s}"
+        );
+        assert!(s.contains("/Volumes/한글 usb"), "{s}");
+        assert!(
+            s.contains(&format!("{}/{}", size(100 << 30), size(500 << 30))),
+            "{s}"
+        );
+        assert!(s.contains(&format!("{}/s", size(1_500_000))), "{s}");
+        assert!(s.contains("en0") && s.contains("lo0"), "{s}");
+        assert!(s.contains("1d 02:03"), "{s}");
+        // the five busiest, the others not
+        for name in ["Node 서버", "alpha", "gamma", "zsh", "hdir"] {
+            assert!(s.contains(name), "{name}\n{s}");
+        }
+        assert!(!s.contains("Beta") && !s.contains("init"), "{s}");
+    }
+
+    #[test]
+    fn before_the_second_sample_the_cpu_says_measuring_not_zero() {
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(false));
+        let s = draw(&mut r.pane, 100, 40);
+        assert!(s.contains(crate::i18n::t("측정 중…", "measuring…")), "{s}");
+        assert!(!s.contains("37.5%"), "{s}");
+        r.key(KeyCode::Char(']'));
+        let s = draw(&mut r.pane, 100, 20);
+        assert!(s.contains('…'), "{s}");
+        assert!(!s.contains("80.5"), "{s}");
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 100, 20);
+        assert!(s.contains("80.5") && !s.contains('…'), "{s}");
+    }
+
+    #[test]
+    fn no_sample_yet_and_a_failed_sampler_are_said_not_drawn_empty() {
+        let mut r = rig(Tab::Overview);
+        let s = draw(&mut r.pane, 80, 10);
+        assert!(s.contains(crate::i18n::t("측정 중…", "measuring…")), "{s}");
+        let bad = Snapshot {
+            error: Some("no access, 한글".into()),
+            ..Snapshot::default()
+        };
+        r.feed(bad);
+        let s = draw(&mut r.pane, 80, 10);
+        assert!(s.contains("no access, 한글"), "{s}");
+    }
+
+    #[test]
+    fn many_cores_wrap_into_columns() {
+        let cores: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let wide = core_rows(&cores, 100);
+        assert!(wide.len() <= 16 && wide.len() >= 8, "{}", wide.len());
+        assert!(wide.iter().all(|l| l.width() <= 100));
+        assert!(wide[0].contains("C0") && wide[0].contains("C"), "{wide:?}");
+        let narrow = core_rows(&cores, 20);
+        assert_eq!(narrow.len(), 64, "one column");
+        assert!(narrow.iter().all(|l| l.width() <= 20));
+        assert!(core_rows(&[], 80).is_empty());
+        assert_eq!(core_rows(&cores[..4], 80).len(), 1, "four fit in one row");
+        // a width too small for anything
+        assert!(core_rows(&cores, 0).iter().all(|l| l.is_empty()));
+        // the last core is there, with its number
+        assert!(wide.join("\n").contains("C63"));
+    }
+
+    #[test]
+    fn the_uptime_is_days_and_clock() {
+        assert_eq!(fmt_uptime(0), "00:00:00");
+        assert_eq!(fmt_uptime(59), "00:00:59");
+        assert_eq!(fmt_uptime(3_661), "01:01:01");
+        assert_eq!(fmt_uptime(86_400), "1d 00:00");
+        assert_eq!(fmt_uptime(93_784), "1d 02:03");
+        assert_eq!(fmt_uptime(40 * 86_400 + 5 * 3600 + 7 * 60 + 9), "40d 05:07");
+    }
+
+    #[test]
+    fn no_size_makes_any_tab_panic_and_a_short_window_keeps_the_top_lines() {
+        for tab in Tab::ALL {
+            let mut r = rig(tab);
+            r.feed(snap(true));
+            for (w, h) in [
+                (0, 0),
+                (1, 1),
+                (2, 2),
+                (5, 3),
+                (10, 4),
+                (20, 5),
+                (30, 6),
+                (40, 8),
+                (50, 24),
+                (80, 24),
+                (100, 40),
+                (200, 60),
+            ] {
+                let _ = draw(&mut r.pane, w, h);
+            }
+        }
+        // short: the CPU line is among the few rows
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 60, 6);
+        assert!(s.contains("CPU") && s.contains("37.5%"), "{s}");
+        // half-width and normal sizes keep their lines inside the width
+        for w in [40, 50, 100] {
+            for line in draw(&mut r.pane, w, 30).lines() {
+                assert!(line.width() <= usize::from(w), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_overview_with_no_load_average_and_no_disks_still_draws() {
+        let mut r = rig(Tab::Overview);
+        let mut s = snap(true);
+        s.load = None;
+        s.disks.clear();
+        s.nets.clear();
+        s.procs.clear();
+        s.swap_total = 0;
+        r.feed(s);
+        let out = draw(&mut r.pane, 80, 30);
+        assert!(out.contains("CPU") && out.contains("1d 02:03"), "{out}");
+    }
+
+    // ------------------------------------------------------- processes
+
+    #[test]
+    fn the_processes_are_listed_busiest_first_and_the_sort_keys_step_and_reverse() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        assert_eq!(pids(&r), [10, 20, 77, 30, me(), 1, 5]);
+        assert_eq!(r.pane.sort(), (SortKey::Cpu, false));
+        // = reverses
+        r.key(KeyCode::Char('='));
+        assert_eq!(r.pane.sort(), (SortKey::Cpu, true));
+        assert_eq!(pids(&r), [5, 1, me(), 30, 77, 20, 10]);
+        // > steps CPU -> MEM -> PID -> NAME, each in its natural order
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Mem, false));
+        assert_eq!(pids(&r)[..2], [10, 5]);
+        r.key(KeyCode::Char('='));
+        assert_eq!(r.pane.sort(), (SortKey::Mem, true));
+        assert_eq!(pids(&r)[0], 1);
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
+        assert_eq!(pids(&r)[..3], [1, 5, 10]);
+        r.key(KeyCode::Char('='));
+        assert_eq!(pids(&r)[0], 77.max(me()));
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Name, false));
+        assert_eq!(pids(&r)[0], 20, "alpha");
+        r.key(KeyCode::Char('='));
+        assert_eq!(pids(&r)[0], 30, "zsh");
+        // it goes round
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Cpu, false));
+        // < steps back
+        r.key(KeyCode::Char('<'));
+        assert_eq!(r.pane.sort(), (SortKey::Name, false));
+        r.key(KeyCode::Char('<'));
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
+        // the shifted keys of a keyboard come with the Shift flag
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.sort(), (SortKey::Mem, false));
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
+        assert!(r.pane.filter().is_empty() && !r.pane.typing());
+    }
+
+    #[test]
+    fn letters_and_digits_never_sort_they_start_the_filter() {
+        for word in ["nginx", "cmpn", "qemu", "mysql", "python3", "9p"] {
+            let mut r = rig(Tab::Processes);
+            r.feed(snap(true));
+            assert_eq!(
+                r.key(KeyCode::Char(word.chars().next().unwrap())),
+                Outcome::None
+            );
+            assert!(r.pane.typing(), "{word}");
+            r.chars(&word[1..]);
+            assert_eq!(r.pane.filter(), word);
+            assert_eq!(r.pane.sort(), (SortKey::Cpu, false), "{word}: no sort");
+            assert_eq!(r.pane.tab(), Tab::Processes, "{word}: the pane is open");
+        }
+        // typed text with a capital and a Shift flag
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.filter(), "N");
+    }
+
+    #[test]
+    fn q_and_the_other_keys_of_the_vim_preset_are_text_in_both_filter_tabs() {
+        let vim = Keymap::preset("vim").unwrap();
+        for tab in [Tab::Processes, Tab::Ports] {
+            for km in [km(), vim.clone()] {
+                // q (quit in both presets), d (delete in vim), v (view in vim)
+                for word in ["qemu", "dev", "vim"] {
+                    let mut r = rig(tab);
+                    r.feed(snap(true));
+                    r.pane.tick();
+                    for c in word.chars() {
+                        let out = r
+                            .pane
+                            .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &km);
+                        assert_eq!(out, Outcome::None, "{tab:?} {word} {c}");
+                    }
+                    assert!(!r.pane.full, "{tab:?} {word}: no full screen");
+                    let typed = match tab {
+                        Tab::Processes => r.pane.filter().to_string(),
+                        _ => r.pane.ports().filter().to_string(),
+                    };
+                    assert_eq!(typed, word, "{tab:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_keys_of_the_vim_preset_still_move() {
+        let vim = Keymap::preset("vim").unwrap();
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        let down = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        r.pane.key(down, &vim);
+        assert_eq!(r.pane.selected().unwrap().pid, 20);
+        assert!(!r.pane.typing());
+        let up = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        r.pane.key(up, &vim);
+        assert_eq!(r.pane.selected().unwrap().pid, 10);
+    }
+
+    #[test]
+    fn the_header_shows_the_sort_column_and_its_direction() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 100, 14);
+        assert!(s.contains("PID") && s.contains("CPU%▼"), "{s}");
+        r.key(KeyCode::Char('='));
+        assert!(draw(&mut r.pane, 100, 14).contains("CPU%▲"));
+        r.key(KeyCode::Char('>'));
+        r.key(KeyCode::Char('>'));
+        assert!(draw(&mut r.pane, 100, 14).contains("PID▲"));
+        r.key(KeyCode::Char('='));
+        assert!(draw(&mut r.pane, 100, 14).contains("PID▼"));
+    }
+
+    #[test]
+    fn the_rows_show_pid_user_cpu_memory_and_name() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        let s = draw(&mut r.pane, 100, 14);
+        let line = s.lines().find(|l| l.contains("Node 서버")).expect("row");
+        assert!(
+            line.contains("10") && line.contains("hun") && line.contains("80.5"),
+            "{line}"
+        );
+        assert!(line.contains(&size(9_000_000)), "{line}");
+        // a command line is shown when there is one
+        let mut s2 = snap(true);
+        s2.procs[0].cmd = "/bin/zsh -l --한글".into();
+        r.feed(s2);
+        assert!(draw(&mut r.pane, 100, 14).contains("/bin/zsh -l --한글"));
+    }
+
+    #[test]
+    fn slash_filters_by_name_or_pid_and_typing_starts_the_filter() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Char('/'));
+        assert!(r.pane.typing());
+        r.chars("NODE");
+        assert_eq!(pids(&r), [10]);
+        r.key(KeyCode::Esc);
+        assert!(!r.pane.typing() && r.pane.filter().is_empty());
+        assert_eq!(pids(&r).len(), 7);
+        // a pid
+        r.key(KeyCode::Char('/'));
+        r.chars("77");
+        // (our own pid may have 77 in it too)
+        assert!(pids(&r).contains(&77));
+        assert!(pids(&r).iter().all(|p| p.to_string().contains("77")));
+        r.key(KeyCode::Enter);
+        assert!(!r.pane.typing());
+        assert_eq!(r.pane.filter(), "77", "Enter keeps the filter");
+        // a digit starts typing without the slash
+        r.key(KeyCode::Esc); // closes: the filter was not being typed
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Char('2'));
+        assert!(r.pane.typing());
+        assert!(pids(&r).contains(&20));
+        assert!(pids(&r).len() < 7);
+        r.key(KeyCode::Backspace);
+        r.key(KeyCode::Backspace);
+        assert_eq!(pids(&r).len(), 7);
+        // the filter shows in the title and the footer
+        r.chars("hdir");
+        let s = draw(&mut r.pane, 100, 12);
+        assert!(s.contains("/hdir"), "{s}");
+        assert!(s.contains("1/7"), "{s}");
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_pid_when_the_order_changes() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Down);
+        r.key(KeyCode::Down);
+        assert_eq!(r.pane.selected().unwrap().pid, 77);
+        // 77 becomes the busiest and 10 the idlest
+        let mut s = snap(true);
+        s.procs.iter_mut().find(|p| p.pid == 77).unwrap().cpu = 99.0;
+        s.procs.iter_mut().find(|p| p.pid == 10).unwrap().cpu = 0.0;
+        r.feed(s);
+        assert_eq!(pids(&r)[0], 77);
+        assert_eq!(
+            r.pane.selected().unwrap().pid,
+            77,
+            "the cursor went with it"
+        );
+        // the process ended: the cursor stays inside the list
+        let mut s = snap(true);
+        s.procs.retain(|p| p.pid != 77);
+        r.feed(s);
+        assert!(r.pane.selected().is_some());
+        // an empty list has no selection
+        let mut s = snap(true);
+        s.procs.clear();
+        r.feed(s);
+        assert!(r.pane.selected().is_none());
+        assert_eq!(r.key(KeyCode::Enter), Outcome::None);
+        assert_eq!(r.key(KeyCode::F(8)), Outcome::None);
+    }
+
+    #[test]
+    fn the_cursor_moves_and_stops_at_both_ends() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Up);
+        assert_eq!(r.pane.selected().unwrap().pid, 10);
+        r.key(KeyCode::End);
+        assert_eq!(r.pane.selected().unwrap().pid, 5);
+        r.key(KeyCode::Down);
+        assert_eq!(r.pane.selected().unwrap().pid, 5);
+        r.key(KeyCode::Home);
+        assert_eq!(r.pane.selected().unwrap().pid, 10);
+        r.key(KeyCode::PageDown);
+        assert!(r.pane.selected().unwrap().pid != 10);
+    }
+
+    #[test]
+    fn enter_and_f8_go_through_the_same_checks_as_the_ports() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        assert_eq!(r.key(KeyCode::Enter), Outcome::Cwd(10));
+        assert_eq!(
+            r.key(KeyCode::F(8)),
+            Outcome::Kill {
+                pid: 10,
+                name: "Node 서버".into(),
+                port: None
+            }
+        );
+        assert!(matches!(
+            r.key(KeyCode::Delete),
+            Outcome::Kill { pid: 10, .. }
+        ));
+        // pid 1 and ourselves are refused with a message
+        r.key(KeyCode::End);
+        r.key(KeyCode::Up);
+        assert_eq!(r.pane.selected().unwrap().pid, 1);
+        assert!(matches!(r.key(KeyCode::F(8)), Outcome::Notice(_)));
+        r.key(KeyCode::Up);
+        assert_eq!(r.pane.selected().unwrap().pid, me());
+        assert!(matches!(r.key(KeyCode::F(8)), Outcome::Notice(_)));
+        // a request that has not answered yet: no second one
+        assert!(r.pane.start_cwd(10, 0));
+        assert!(r.pane.busy());
+        r.key(KeyCode::Home);
+        assert!(matches!(r.key(KeyCode::Enter), Outcome::Notice(_)));
+        assert!(matches!(r.key(KeyCode::F(8)), Outcome::Notice(_)));
+    }
+
+    #[test]
+    fn ending_a_listed_process_rechecks_its_name_on_a_worker() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.spy
+            .answers
+            .lock()
+            .unwrap()
+            .insert("ps".into(), Ok("bash\n".into()));
+        assert!(r.pane.start_kill(30, "zsh"));
+        let reply = wait_reply(&mut r.pane);
+        assert!(matches!(
+            reply,
+            Reply::Killed {
+                pid: 30,
+                result: Err(_)
+            }
+        ));
+        assert!(!r.spy.asked.lock().unwrap().iter().any(|a| a[0] == "kill"));
+        r.spy
+            .answers
+            .lock()
+            .unwrap()
+            .insert("ps".into(), Ok("zsh\n".into()));
+        assert!(r.pane.start_kill(30, "zsh"));
+        assert!(matches!(
+            wait_reply(&mut r.pane),
+            Reply::Killed {
+                pid: 30,
+                result: Ok(())
+            }
+        ));
+        assert!(
+            r.spy
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a == &["kill", "-TERM", "30"])
+        );
+        // and the folder, for the panel that asked
+        assert!(r.pane.start_cwd(30, 1));
+        assert!(matches!(
+            wait_reply(&mut r.pane),
+            Reply::Cwd { panel: 1, .. }
+        ));
+    }
+
+    fn wait_reply(p: &mut MonitorPane) -> Reply {
+        let start = Instant::now();
+        loop {
+            if let Some(r) = p.take_reply() {
+                return r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no reply");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // ------------------------------------------------------ the ports
+
+    #[test]
+    fn the_ports_tab_is_the_ports_pane() {
+        let mut r = rig(Tab::Ports);
+        r.pane.tick();
+        let s = draw(&mut r.pane, 100, 12);
+        assert!(s.contains(&tab_name(Tab::Ports)), "{s}");
+        assert!(
+            s.contains("sshd") && s.contains("8080") && s.contains("Node 서버"),
+            "{s}"
+        );
+        // its keys: the filter, the end question with the port in it
+        r.key(KeyCode::Down);
+        assert_eq!(
+            r.key(KeyCode::F(8)),
+            Outcome::Kill {
+                pid: 4242,
+                name: "Node 서버".into(),
+                port: Some(8080)
+            }
+        );
+        r.key(KeyCode::Char('/'));
+        r.chars("ssh");
+        assert_eq!(r.pane.ports().shown().len(), 1);
+        let s = draw(&mut r.pane, 100, 12);
+        assert!(s.contains("1/2"), "{s}");
+        r.key(KeyCode::Esc);
+        assert_eq!(r.key(KeyCode::Esc), Outcome::Close);
+    }
+
+    // ------------------------------------------------------- the rest
+
+    #[test]
+    fn every_tab_closes_with_esc_or_the_monitor_key_and_gives_the_focus_back_with_tab() {
+        let alt_m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT);
+        for tab in Tab::ALL {
+            let mut r = rig(tab);
+            r.feed(snap(true));
+            assert_eq!(r.key(KeyCode::Esc), Outcome::Close, "{tab:?}");
+            assert_eq!(r.pane.key(alt_m, &km()), Outcome::Close, "{tab:?}");
+            assert_eq!(r.key(KeyCode::Tab), Outcome::Unfocus, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn the_view_key_toggles_full_screen_and_esc_leaves_it_before_closing() {
+        for tab in Tab::ALL {
+            let mut r = rig(tab);
+            r.feed(snap(true));
+            assert!(!r.pane.full);
+            r.key(KeyCode::F(3));
+            assert!(r.pane.full, "{tab:?}");
+            assert_eq!(r.key(KeyCode::Esc), Outcome::None, "{tab:?}");
+            assert!(!r.pane.full);
+            r.key(KeyCode::F(3));
+            r.key(KeyCode::F(3));
+            assert!(!r.pane.full);
+        }
+    }
+
+    #[test]
+    fn the_hint_names_the_keys_of_the_tab_and_fits_its_width() {
+        for tab in Tab::ALL {
+            for w in [10, 30, 60, 120] {
+                let h = hint(&km(), w, tab);
+                assert!(h.width() <= w, "{tab:?} {w}: {h}");
+            }
+        }
+        let p = hint(&km(), 200, Tab::Processes);
+        assert!(
+            p.contains("F8") && p.contains('/') && p.contains("[ ]"),
+            "{p}"
+        );
+        assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
+        let o = hint(&km(), 200, Tab::Overview);
+        assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
+        assert!(hint(&km(), 200, Tab::Ports).contains("[ ]"));
+    }
+
+    struct Fake(Arc<AtomicUsize>);
+
+    impl Sampler for Fake {
+        fn sample(&mut self, _procs: bool) -> Snapshot {
+            snap(true)
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Remembers what each sample was asked for.
+    struct Rec(Arc<Mutex<Vec<bool>>>);
+
+    impl Sampler for Rec {
+        fn sample(&mut self, procs: bool) -> Snapshot {
+            self.0.lock().unwrap().push(procs);
+            Snapshot::default()
+        }
+    }
+
+    fn counting_pane(tab: Tab) -> (MonitorPane, Arc<Mutex<Vec<bool>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let worker = Worker::spawn(
+            move || Box::new(Rec(s)),
+            Duration::from_millis(5),
+            tab != Tab::Ports,
+        );
+        let ports = PortsPane::deferred(
+            Box::new(|| mpsc::channel::<PortSnap>().1),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        );
+        (MonitorPane::with_parts(worker, ports, tab), seen)
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn no_process_refresh_happens_while_the_ports_tab_is_shown() {
+        let (mut pane, seen) = counting_pane(Tab::Ports);
+        wait_until("samples", || seen.lock().unwrap().len() >= 3);
+        assert!(
+            seen.lock().unwrap().iter().all(|&p| !p),
+            "ports: no processes"
+        );
+        // the processes tab wants them
+        pane.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &km());
+        assert_eq!(pane.tab(), Tab::Overview);
+        wait_until("a sample with them", || {
+            seen.lock().unwrap().contains(&true)
+        });
+        // and the ports tab again does not
+        pane.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &km());
+        assert_eq!(pane.tab(), Tab::Ports);
+        std::thread::sleep(Duration::from_millis(40));
+        let n = seen.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(60));
+        let all = seen.lock().unwrap().clone();
+        assert!(all.len() > n && all[n..].iter().all(|&p| !p), "{all:?}");
+    }
+
+    #[test]
+    fn a_pane_that_starts_on_a_process_tab_wants_them_from_the_first_sample() {
+        let (_pane, seen) = counting_pane(Tab::Processes);
+        wait_until("a sample", || !seen.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap()[0]);
+    }
+
+    #[test]
+    fn a_sample_without_processes_keeps_the_list_the_pane_had() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Down);
+        let sel = r.pane.selected().unwrap().pid;
+        let mut later = snap(true);
+        later.procs.clear();
+        later.procs_skipped = true;
+        r.feed(later);
+        assert_eq!(pids(&r).len(), 7, "the list stays");
+        assert_eq!(r.pane.selected().unwrap().pid, sel);
+        // the overview numbers are the new ones
+        assert!(!r.pane.snapshot().unwrap().procs.is_empty());
+    }
+
+    #[test]
+    fn the_busiest_five_of_thousands_are_the_same_as_the_sorted_ones() {
+        let many: Vec<ProcSnap> = (0..5000u32)
+            .map(|i| {
+                proc(
+                    i + 1,
+                    "u",
+                    &format!("p{i}"),
+                    ((i * 7919) % 1000) as f32 / 10.0,
+                    1,
+                )
+            })
+            .collect();
+        let top: Vec<u32> = crate::monitor::top_by_cpu(&many, 5)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        let order = crate::monitor::sort_order(&many, SortKey::Cpu, false);
+        let want: Vec<u32> = order.iter().take(5).map(|&i| many[i].pid).collect();
+        assert_eq!(top, want);
+    }
+
+    #[test]
+    fn closing_the_pane_stops_the_sampling_thread() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&live);
+        let worker = Worker::spawn(
+            move || {
+                l.fetch_add(1, Ordering::SeqCst);
+                Box::new(Fake(l))
+            },
+            Duration::from_millis(5),
+            true,
+        );
+        let ports = PortsPane::deferred(
+            Box::new(|| mpsc::channel::<PortSnap>().1),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        );
+        let mut pane = MonitorPane::with_parts(worker, ports, Tab::Overview);
+        let start = Instant::now();
+        while pane.snapshot().is_none() {
+            pane.tick();
+            assert!(start.elapsed() < Duration::from_secs(10), "no sample");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(pane);
+        let start = Instant::now();
+        while live.load(Ordering::SeqCst) != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "thread still sampling"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
