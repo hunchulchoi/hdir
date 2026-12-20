@@ -2215,10 +2215,17 @@ impl App {
         self.screen = Some(TextScreen::new(title, lines, self.close_hint()));
     }
 
+    /// The help box: a searchable modal over the current screen.
+    fn open_help_box(&mut self, title: &str, lines: Vec<String>) {
+        self.status = None;
+        self.invalidate_probe();
+        self.screen = Some(TextScreen::help(title, lines, String::new()));
+    }
+
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
         let lines = screen::help_lines(&self.settings.keymap);
-        self.open_screen(crate::i18n::t("도움말", "Help"), lines);
+        self.open_help_box(crate::i18n::t("도움말", "Help"), lines);
     }
 
     /// Config file location plus the current bindings.
@@ -5211,10 +5218,16 @@ impl App {
     }
 
     fn handle_screen_key(&mut self, key: KeyEvent) {
-        let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+        let action = self.settings.keymap.lookup(Context::Viewer, &key);
+        let Some(scr) = self.screen.as_mut() else {
             return;
         };
-        if self.screen.as_mut().is_some_and(|s| s.apply(action)) {
+        let close = if scr.is_modal() {
+            scr.help_key(&key, action)
+        } else {
+            action.is_some_and(|a| scr.apply(a))
+        };
+        if close {
             self.screen = None;
         }
     }
@@ -6995,6 +7008,10 @@ impl App {
             Action::UnselectSameExt => self.select_same_extension(false),
             Action::InvertSelect => {
                 self.active_panel_mut().invert_selection();
+                self.selection_status();
+            }
+            Action::SelectAll => {
+                self.active_panel_mut().select_all();
                 self.selection_status();
             }
             Action::Confirm
@@ -9619,7 +9636,7 @@ impl App {
     /// F1 inside the viewer: help for the viewer keys only.
     fn open_viewer_help(&mut self) {
         let lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
-        self.open_screen(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
+        self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
     }
 
     fn handle_viewer_key(&mut self, key: KeyEvent) {
@@ -11831,6 +11848,12 @@ impl App {
             Action::Delete => self.open_trash_purge(false),
             Action::DeletePermanent => self.open_trash_purge(true),
             Action::EmptyTrash => self.open_trash_empty(),
+            Action::SelectAll => {
+                if let Some(v) = self.trash_views[idx].as_mut() {
+                    let n = v.select_all();
+                    self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
+                }
+            }
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -11920,7 +11943,9 @@ impl App {
         }
         self.status = None;
         let title = crate::i18n::t("영구 삭제", "Permanent delete");
-        let dialog = if strong {
+        // several items (Ctrl+A makes that one key away) get the red
+        // two-button question whose bare Enter cancels, like Shift+F8
+        let dialog = if strong || entries.len() > 1 {
             msg.insert(0, permanent_head(entries.len()));
             Dialog::danger_choice(
                 title,
@@ -13027,7 +13052,7 @@ impl App {
                 });
             }
             crate::tree::render(frame, tree, &self.theme, &hint, self.icons_on, &footer);
-        } else if let Some(scr) = self.screen.as_mut() {
+        } else if let Some(scr) = self.screen.as_mut().filter(|s| !s.is_modal()) {
             screen::render(frame, scr, &self.theme);
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
@@ -13101,6 +13126,9 @@ impl App {
         }
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
+        }
+        if let Some(scr) = self.screen.as_mut().filter(|s| s.is_modal()) {
+            screen::render_modal(frame, scr, &self.theme);
         }
         if let Some(dv) = self.dir_jump.as_mut() {
             let hint = crate::dirjump_view::hint_line(
@@ -13823,9 +13851,131 @@ mod tests {
         assert!(app.dialog.is_none(), "no copy dialog from help");
         press(&mut app, KeyCode::End);
         assert!(app.screen.as_ref().unwrap().scroll > 1);
-        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::F(1));
         assert!(app.screen.is_none());
-        assert!(app.running, "q only closes the help");
+        assert!(app.running, "F1 only closes the help");
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn f1_help_is_a_modal_box_over_the_panels() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        assert!(app.screen.as_ref().unwrap().is_modal());
+        let text = draw_text(&mut app, 100, 40);
+        let rows: Vec<&str> = text.lines().collect();
+        // the panels show above, below and beside the box
+        assert!(rows[0].contains("7새폴더"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("경로") && !rows[1].contains("도움말"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[3].contains("도움말"), "{}", rows[3]);
+        assert!(rows[4].contains("[패널]"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn other_text_screens_stay_full_screen_and_unsearchable() {
+        let (_t, mut app) = fixture();
+        app.open_key_settings();
+        assert!(!app.screen.as_ref().unwrap().is_modal());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.screen.as_ref().unwrap().query.is_empty());
+        assert!(app.screen.is_some());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_none(), "q still closes the key settings");
+    }
+
+    #[test]
+    fn typing_in_the_help_searches_and_does_not_close_it() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_some() && app.running);
+        assert_eq!(app.screen.as_ref().unwrap().query, "q");
+        assert_eq!(app.panels[0].cursor, 0, "the panel must not move");
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "F7 j?");
+        let s = app.screen.as_ref().unwrap();
+        assert_eq!(s.query, "F7 j?");
+        press_mods(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        type_text(&mut app, "ctrl+g");
+        let s = app.screen.as_ref().unwrap();
+        assert!(
+            s.shown().iter().any(|l| l.contains("Ctrl+G")),
+            "{:?}",
+            s.shown()
+        );
+        assert!(s.shown().len() < s.lines.len());
+    }
+
+    #[test]
+    fn esc_in_the_help_clears_the_search_first_and_then_closes() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "복사");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.screen.is_none());
+        // Enter closes too, even with a query
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.screen.is_none());
+    }
+
+    #[test]
+    fn the_help_scrolls_the_filtered_list_with_the_arrow_keys() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "a");
+        draw_text(&mut app, 80, 12);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
+        press(&mut app, KeyCode::End);
+        let s = app.screen.as_ref().unwrap();
+        assert_eq!(s.scroll, s.shown().len() - 9);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.screen.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn the_vim_help_takes_j_k_and_question_mark_as_search() {
+        let (_t, mut app) = configured("[keys]\npreset = \"vim\"\n", Some("truecolor"));
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "jk?");
+        assert!(app.screen.is_some());
+        assert_eq!(app.screen.as_ref().unwrap().query, "jk?");
+    }
+
+    #[test]
+    fn viewer_f1_opens_the_same_searchable_modal() {
+        let (_t, mut app) = fixture();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::F(3));
+        assert!(app.viewer.is_some());
+        press(&mut app, KeyCode::F(1));
+        assert!(app.screen.as_ref().unwrap().is_modal());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_some() && app.viewer.is_some());
+        assert_eq!(app.screen.as_ref().unwrap().query, "q");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            app.screen.is_none() && app.viewer.is_some(),
+            "back to the viewer"
+        );
     }
 
     #[test]
@@ -14909,7 +15059,8 @@ mod tests {
                 let (_t, mut app) = fixture();
                 press(&mut app, KeyCode::F(1));
                 assert!(app.screen.is_some());
-                press(&mut app, close);
+                // `q` is a search letter in the help box; Esc closes it
+                press(&mut app, KeyCode::Esc);
                 assert!(
                     app.screen.is_none() && app.dialog.is_none() && app.running,
                     "help {close:?}"
@@ -24552,6 +24703,22 @@ mod tests {
         }
 
         #[test]
+        fn ctrl_a_selects_everything_in_the_panel_and_again_clears_it() {
+            let (_t, mut app) = files_app();
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            let shown = app.panels[0]
+                .entries
+                .iter()
+                .filter(|e| e.name != "..")
+                .count();
+            assert!(shown > 0);
+            assert_eq!(app.panels[0].selected.len(), shown);
+            assert!(app.status.is_some(), "the count is said");
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty());
+        }
+
+        #[test]
         fn plus_selects_by_pattern_minus_unselects_star_inverts() {
             let (_t, mut app) = files_app();
             press(&mut app, KeyCode::Char('+'));
@@ -25900,6 +26067,10 @@ mod tests {
         press(&mut app, KeyCode::Char(' ')); // select g.txt
         press(&mut app, KeyCode::Char(' ')); // select f.txt
         press(&mut app, KeyCode::F(8));
+        // several items: the two-button question, Delete is to the left
+        perm_delete::use_fake_time(&mut app);
+        press(&mut app, KeyCode::Left);
+        perm_delete::later(1000);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
         wait_idle(&mut app);
@@ -26107,6 +26278,9 @@ mod tests {
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::F(8));
+        perm_delete::use_fake_time(&mut app);
+        press(&mut app, KeyCode::Left);
+        perm_delete::later(1000);
         press(&mut app, KeyCode::Enter);
         wait_idle(&mut app);
         assert!(view_names(&app, 0).is_empty());
@@ -39815,12 +39989,12 @@ mod tests {
             BASE.with(|b| *b) + Duration::from_millis(CLOCK_MS.with(|c| c.get()))
         }
 
-        fn use_fake_time(app: &mut App) {
+        pub(super) fn use_fake_time(app: &mut App) {
             app.mono = fake_mono;
             app.mono_epoch = BASE.with(|b| *b);
         }
 
-        fn later(ms: u64) {
+        pub(super) fn later(ms: u64) {
             CLOCK_MS.with(|c| c.set(c.get() + ms));
         }
 
@@ -41080,6 +41254,64 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn f8_on_several_trash_items_asks_with_two_buttons_and_enter_cancels() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt"].iter().map(|n| root.join(n)).collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            press(&mut app, KeyCode::F(8));
+            assert!(
+                matches!(
+                    &app.dialog,
+                    Some((
+                        Dialog::Choice {
+                            danger: true,
+                            selected: 1,
+                            ..
+                        },
+                        PendingAction::TrashPurge { .. }
+                    ))
+                ),
+                "several items: the two-button question"
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 2, "a bare Enter deleted nothing");
+        }
+
+        #[test]
+        fn ctrl_a_while_typing_a_command_or_a_filter_selects_nothing() {
+            let (_t, mut app, _fake) = fixture_trash();
+            app.trash_views = [None, None];
+            press(&mut app, KeyCode::Char(':'));
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty(), "command line");
+            press(&mut app, KeyCode::Esc);
+            press_mods(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty(), "filter input");
+        }
+
+        #[test]
+        fn ctrl_a_in_the_trash_view_selects_every_item_for_f8() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt"].iter().map(|n| root.join(n)).collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert_eq!(app.trash_targets(0).len(), 2);
         }
 
         #[test]

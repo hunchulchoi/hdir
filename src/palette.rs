@@ -44,12 +44,12 @@ pub fn offer(action: Action) -> Offer {
         | View | Edit | Copy | Move | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage
-        | Monitor | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
-        | CopyPathMenu | DeletePermanent => Offer::Yes,
+        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | UnselectSameExt | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog
+        | DiskUsage | Monitor | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum
+        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
+        | Hotlist9 | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde
+        | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -97,6 +97,7 @@ pub const ORDER: &[Action] = &{
         SelectPattern,
         UnselectPattern,
         InvertSelect,
+        SelectAll,
         SelectSameExt,
         UnselectSameExt,
         Filter,
@@ -521,6 +522,7 @@ mod tests {
             SelectPattern,
             UnselectPattern,
             InvertSelect,
+            SelectAll,
             SelectSameExt,
             UnselectSameExt,
             MultiRename,
