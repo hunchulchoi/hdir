@@ -17,11 +17,11 @@ end
 _hdir_load_aliases
 
 function h
-    set -l tmp (mktemp -t hdir.XXXXXX); or return
+    set -l tmp (command mktemp -t hdir.XXXXXX); or return
     command hdir --cwd-file $tmp $argv
     set -l rc $status
-    set -l dir (cat -- $tmp | string collect --no-trim-newlines)
-    rm -f -- $tmp
+    set -l dir (command cat -- $tmp | string collect --no-trim-newlines)
+    command rm -f -- $tmp
     if test -n "$dir"; and test -d "$dir"; and test "$dir" != "$PWD"
         cd -- $dir
     end

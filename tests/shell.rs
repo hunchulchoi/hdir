@@ -324,3 +324,86 @@ fn sourcing_survives_set_e_and_h_keeps_the_exit_code_of_hdir() {
         assert_eq!(out, "rc=3\n", "{sh}");
     }
 }
+
+#[test]
+fn h_still_works_when_cat_rm_and_mktemp_are_aliased_and_without_home_under_set_u() {
+    for sh in ["bash", "zsh"] {
+        if !available(sh) {
+            continue;
+        }
+        let e = env();
+        let target = e.start.parent().unwrap().join("target dir");
+        fs::create_dir(&target).unwrap();
+        let src = script(sh);
+        let code = format!(
+            "set -u; alias cat='false'; alias rm='false'; alias mktemp='false'; \
+             source '{}'; h; echo rc=$?; printf '%s' \"$PWD\"",
+            src.display()
+        );
+        let path = format!(
+            "{}:{}",
+            e.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut c = Command::new(sh);
+        c.args(["-c", &code])
+            .current_dir(&e.start)
+            .env("PATH", path)
+            .env("TMPDIR", &e.tmp)
+            .env_remove("HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("APPDATA")
+            .env("FAKE_ARGS", &e.args)
+            .env("FAKE_RC", "0")
+            .env("FAKE_DIR", &target);
+        if sh == "bash" {
+            c.arg0("bash");
+        }
+        let out = c.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "{sh}: {text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.starts_with("rc=0\n"), "{sh}: {text}");
+        assert_eq!(
+            fs::canonicalize(text.split_once('\n').unwrap().1).unwrap(),
+            fs::canonicalize(&target).unwrap(),
+            "{sh}"
+        );
+        assert_eq!(leftovers(&e), 0, "{sh}: temp file removed");
+    }
+}
+
+#[test]
+fn bash_and_zsh_load_the_aliases_from_appdata_when_the_usual_file_is_missing() {
+    for sh in ["bash", "zsh"] {
+        if !available(sh) {
+            continue;
+        }
+        let e = env();
+        let base = e.start.parent().unwrap();
+        let appdata = base.join("appdata");
+        fs::create_dir_all(appdata.join("hdir")).unwrap();
+        fs::write(
+            appdata.join("hdir/aliases.sh"),
+            "alias zz='echo from-appdata'\n",
+        )
+        .unwrap();
+        let code = format!("source '{}'; alias zz", script(sh).display());
+        let out = Command::new(sh)
+            .args(["-c", &code])
+            .current_dir(&e.start)
+            .env("XDG_CONFIG_HOME", base.join("no-xdg"))
+            .env("APPDATA", &appdata)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            text.contains("from-appdata"),
+            "{sh}: {text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

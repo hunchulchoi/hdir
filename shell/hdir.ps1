@@ -22,7 +22,12 @@ function _hdir_load_aliases {
     if ($cfgDir) {
         $cfg = Join-Path $cfgDir 'aliases.ps1'
         if (Test-Path -LiteralPath $cfg -PathType Leaf) {
-            . $cfg
+            # a broken file must neither end the profile nor stop `h`
+            try {
+                . $cfg
+            } catch {
+                Write-Warning "hdir: could not load ${cfg}: $($_.Exception.Message)"
+            }
         }
     }
 }

@@ -484,16 +484,23 @@ fn render_form(frame: &mut ratatui::Frame, form: &Form, theme: &crate::theme::Th
         "Enter 다음/저장 · Tab 전환 · Esc 취소",
         "Enter next/save · Tab switch · Esc cancel",
     );
+    let frame_style = crate::dialog::frame_style(theme);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border_active).bg(theme.dialog_bg))
-        .title(crate::ui::tail_width(
-            &format!(" {title} "),
-            (area.width as usize).saturating_sub(2),
+        .border_style(frame_style)
+        .title(ratatui::text::Span::styled(
+            crate::ui::tail_width(
+                &format!(" {title} "),
+                (area.width as usize).saturating_sub(2),
+            ),
+            frame_style,
         ))
-        .title_bottom(crate::ui::tail_width(
-            &format!(" {hint} "),
-            (area.width as usize).saturating_sub(2),
+        .title_bottom(ratatui::text::Span::styled(
+            crate::ui::tail_width(
+                &format!(" {hint} "),
+                (area.width as usize).saturating_sub(2),
+            ),
+            frame_style,
         ))
         .style(base);
     let inner = block.inner(area);
@@ -583,6 +590,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyEventKind;
+    use ratatui::style::Color;
 
     fn km() -> Keymap {
         Keymap::preset("mdir").unwrap()
@@ -1126,5 +1134,49 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// The (fg, bg) of the first cell showing `needle` on the screen.
+    fn style_of(t: &Terminal<TestBackend>, w: u16, h: u16, needle: &str) -> (Color, Color) {
+        let buf = t.backend().buffer().clone();
+        for y in 0..h {
+            let row: Vec<&str> = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            let line = row.concat();
+            if let Some(at) = line.find(needle) {
+                let col = unicode_width::UnicodeWidthStr::width(&line[..at]) as u16;
+                let c = &buf[(col, y)];
+                return (c.fg, c.bg);
+            }
+        }
+        panic!("{needle} not drawn");
+    }
+
+    #[test]
+    fn the_form_uses_the_colours_of_a_normal_dialog() {
+        let theme = crate::theme::resolve("mdir", &[]).0;
+        let (w, h) = (80, 24);
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let dlg = crate::dialog::Dialog::input("Zdlg", "prompt", "");
+        t.draw(|f| crate::dialog::render_themed(f, f.area(), &dlg, &theme))
+            .unwrap();
+        let dialog_title = style_of(&t, w, h, "Zdlg");
+        let dialog_border = style_of(&t, w, h, "┌");
+
+        let s = store(&[("gs", "git status")]);
+        let mut v = AliasView::open(0);
+        v.form = Some(Form::new(None, "", ""));
+        let (_, t) = with_lang(Lang::En, || draw_in(&mut v, &s, &km(), w, h));
+        // the form is the box drawn last: its top-left corner is the second one
+        let title = style_of(&t, w, h, "Add alias");
+        assert_eq!(title, dialog_title, "title");
+        let hint = style_of(&t, w, h, "Enter next/save");
+        assert_eq!(hint, dialog_title, "bottom hint");
+        let buf = t.backend().buffer().clone();
+        let corners: Vec<(Color, Color)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].symbol() == "┌")
+            .map(|(x, y)| (buf[(x, y)].fg, buf[(x, y)].bg))
+            .collect();
+        assert_eq!(corners.last(), Some(&dialog_border), "border");
     }
 }

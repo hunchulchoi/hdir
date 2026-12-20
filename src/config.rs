@@ -701,7 +701,7 @@ pub fn set_theme_in_text(text: &str, key: &str, name: &str) -> Result<String, St
 
 /// Resolve a symlinked `config.toml` to its real file so a save replaces the
 /// target and leaves the link intact.
-fn real_config_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn real_config_path(path: &Path) -> Result<PathBuf, String> {
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     if !is_link {
         return Ok(path.to_path_buf());

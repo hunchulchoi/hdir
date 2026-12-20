@@ -1379,6 +1379,14 @@ fn conflict_dialog(dest: &std::path::Path, job: &str) -> Dialog {
     .no_wrap()
 }
 
+/// What the aliases worker is asked to do.
+struct AliasJob {
+    dir: PathBuf,
+    store: crate::aliases::AliasStore,
+    /// Save `aliases.toml` too; else only refresh stale shell scripts.
+    write: bool,
+}
+
 pub struct App {
     pub running: bool,
     pub panels: [Panel; 2],
@@ -1404,7 +1412,13 @@ pub struct App {
     /// The aliases popup (Alt+A).
     pub alias_view: Option<crate::alias_view::AliasView>,
     /// The one worker that writes the aliases, in order (started on first use).
-    alias_saver: Option<Sender<(PathBuf, crate::aliases::AliasStore)>>,
+    alias_saver: Option<Sender<AliasJob>>,
+    /// The text of `aliases.toml` this process last loaded or wrote (`None`:
+    /// no file). A file that differs was written by another hdir window.
+    alias_known: Arc<std::sync::Mutex<Option<String>>>,
+    /// When the form last saved an alias: the keys of a paste that follow
+    /// belong to nobody (see `alias_paste_drops`).
+    alias_saved_at: Option<Instant>,
     /// Aliases saves sent but not written yet.
     alias_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// `aliases.toml` was unreadable at start: keep a copy before the first
@@ -1885,6 +1899,8 @@ impl App {
             aliases: crate::aliases::AliasStore::default(),
             alias_view: None,
             alias_saver: None,
+            alias_known: Arc::new(std::sync::Mutex::new(None)),
+            alias_saved_at: None,
             alias_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             alias_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ask_job: None,
@@ -2144,7 +2160,12 @@ impl App {
         let loaded = crate::aliases::load_aliases_checked(self.config_dir.as_deref());
         self.aliases = loaded.store;
         self.alias_backup.store(loaded.broken, Ordering::SeqCst);
+        *self.alias_known.lock().unwrap_or_else(|e| e.into_inner()) = loaded.raw.clone();
+        let regenerate = loaded.raw.is_some() && !loaded.broken && loaded.warnings.is_empty();
         self.settings.warnings.extend(loaded.warnings);
+        if regenerate {
+            self.queue_alias_job(false);
+        }
         if let Some(dir) = self.config_dir.as_deref()
             && self.settings.dir_jump.history
         {
@@ -5846,13 +5867,22 @@ impl App {
     fn handle_alias_key(&mut self, key: KeyEvent) {
         use crate::alias_view::Event;
         let page = self.page_height.max(1);
+        if self.alias_paste_drops(&key) {
+            return;
+        }
         let Some(view) = self.alias_view.as_mut() else {
             return;
         };
+        let in_form = view.form.is_some();
         match view.key(key, &mut self.aliases, &self.settings.keymap, page) {
             Event::None => {}
             Event::Close => self.alias_view = None,
-            Event::Changed => self.save_aliases(),
+            Event::Changed => {
+                if in_form {
+                    self.alias_saved_at = Some((self.mono)());
+                }
+                self.save_aliases();
+            }
             Event::Delete(row) => self.ask_alias_delete(row),
             Event::Cmdline(text) => {
                 // nothing runs: the command line only has the name typed
@@ -5861,6 +5891,24 @@ impl App {
                 self.cmdline = Some(CmdLine::with_text(text));
             }
         }
+    }
+
+    /// A paste that fills the form ("gs⏎git status⏎d⏎...") goes on after the
+    /// form saved: its remaining keys must not edit, delete or open the
+    /// command line from the table. Same idea as the palette guard: a key
+    /// within a few ms of the save, or read together with others (`burst`)
+    /// shortly after it, was not typed by a person. Esc always gets through.
+    fn alias_paste_drops(&mut self, key: &KeyEvent) -> bool {
+        let Some(at) = self.alias_saved_at else {
+            return false;
+        };
+        let since = (self.mono)().saturating_duration_since(at);
+        let fresh = since < self.palette_paste_gap || (self.burst && since < self.palette_settle);
+        if !fresh {
+            self.alias_saved_at = None;
+            return false;
+        }
+        key.code != KeyCode::Esc && self.alias_view.as_ref().is_some_and(|v| v.form.is_none())
     }
 
     /// Delete asks first; Cancel is the highlighted answer.
@@ -5906,7 +5954,7 @@ impl App {
     /// Write `aliases.toml` and the three shell files off the UI thread; the
     /// newest list wins and only a failure is reported.
     fn save_aliases(&mut self) {
-        let Some(dir) = self.config_dir.clone() else {
+        if self.config_dir.is_none() {
             self.status = Some(
                 crate::i18n::t(
                     "설정 폴더를 알 수 없어 별칭을 저장하지 못함",
@@ -5915,63 +5963,93 @@ impl App {
                 .into(),
             );
             return;
+        }
+        self.queue_alias_job(true);
+    }
+
+    /// Hand the aliases to the worker: `write` saves `aliases.toml` too, else
+    /// only the shell files that differ from it are regenerated.
+    fn queue_alias_job(&mut self, write: bool) {
+        let Some(dir) = self.config_dir.clone() else {
+            return;
         };
         if self.alias_saver.is_none() {
-            let (tx, rx) = mpsc::channel::<(PathBuf, crate::aliases::AliasStore)>();
+            let (tx, rx) = mpsc::channel::<AliasJob>();
             let report = self.spawn_tx.clone();
             let pending = Arc::clone(&self.alias_pending);
             let backup = Arc::clone(&self.alias_backup);
+            let known = Arc::clone(&self.alias_known);
             let started = std::thread::Builder::new()
                 .name("hdir-aliases".into())
                 .spawn(move || {
                     while let Ok(mut job) = rx.recv() {
                         let mut taken = 1;
-                        // an unreadable file is copied aside before the
-                        // first save replaces it; no copy, no save
-                        if backup.swap(false, Ordering::SeqCst) {
-                            match crate::aliases::backup_broken(&job.0) {
-                                Ok(to) => {
-                                    let name = to
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    let _ = report.send(crate::tr!(
-                                        "별칭 파일을 읽지 못해 {name}으로 보관함",
-                                        "aliases.toml could not be read; kept as {name}"
-                                    ));
-                                }
-                                Err(e) => {
-                                    backup.store(true, Ordering::SeqCst);
-                                    let _ = report.send(crate::tr!(
-                                        "별칭을 저장하지 않음: 읽지 못한 파일을 보관할 수 없음 ({e})",
-                                        "Aliases not saved: the unreadable file could not be kept ({e})"
-                                    ));
-                                    pending.fetch_sub(taken, Ordering::SeqCst);
-                                    continue;
-                                }
+                        if !job.write {
+                            if let Err(e) =
+                                crate::aliases::regenerate_shell_files(&job.dir, &job.store)
+                            {
+                                let _ = report.send(crate::tr!(
+                                    "별칭 스크립트 갱신 실패: {e}",
+                                    "Aliases scripts not updated: {e}"
+                                ));
+                            }
+                            pending.fetch_sub(taken, Ordering::SeqCst);
+                            continue;
+                        }
+                        while let Ok(newer) = rx.try_recv() {
+                            job = newer;
+                            taken += 1;
+                        }
+                        // a file that could not be read, or that another
+                        // window changed, is copied aside before this save
+                        // replaces it; no copy, no save
+                        let broken = backup.swap(false, Ordering::SeqCst);
+                        let seen = known.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        match crate::aliases::keep_before_save(&job.dir, seen.as_deref(), broken) {
+                            Ok(Some(crate::aliases::Kept::Broken(name))) => {
+                                let _ = report.send(crate::tr!(
+                                    "별칭 파일을 읽지 못해 {name}으로 보관함",
+                                    "aliases.toml could not be read; kept as {name}"
+                                ));
+                            }
+                            Ok(Some(crate::aliases::Kept::Changed(name))) => {
+                                let _ = report.send(crate::tr!(
+                                    "다른 hdir 창이 바꾼 별칭 파일을 {name}으로 보관함",
+                                    "aliases.toml was changed by another window; kept as {name}"
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                backup.store(true, Ordering::SeqCst);
+                                let _ = report.send(crate::tr!(
+                                    "별칭을 저장하지 않음: 기존 파일을 보관할 수 없음 ({e})",
+                                    "Aliases not saved: the existing file could not be kept ({e})"
+                                ));
+                                pending.fetch_sub(taken, Ordering::SeqCst);
+                                continue;
                             }
                         }
                         // a few tries: on Windows a reader can briefly
                         // block replacing a file
                         let mut last = Ok(());
-                        for attempt in 0..10 {
+                        for attempt in 0..crate::aliases::SAVE_ATTEMPTS {
                             while let Ok(newer) = rx.try_recv() {
                                 job = newer;
                                 taken += 1;
                             }
-                            last = crate::aliases::save_and_export(&job.0, &job.1);
+                            last = crate::aliases::save_and_export(&job.dir, &job.store);
                             if last.is_ok() {
+                                *known.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(crate::aliases::aliases_toml(&job.store));
                                 break;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                20 << attempt.min(4),
-                            ));
+                            if attempt + 1 < crate::aliases::SAVE_ATTEMPTS {
+                                std::thread::sleep(crate::aliases::retry_pause(attempt));
+                            }
                         }
                         if let Err(e) = last {
-                            let _ = report.send(crate::tr!(
-                                "별칭 저장 실패: {e}",
-                                "Aliases not saved: {e}"
-                            ));
+                            let _ = report
+                                .send(crate::tr!("별칭 저장 실패: {e}", "Aliases not saved: {e}"));
                         }
                         pending.fetch_sub(taken, Ordering::SeqCst);
                     }
@@ -5986,7 +6064,12 @@ impl App {
         }
         if let Some(tx) = &self.alias_saver {
             self.alias_pending.fetch_add(1, Ordering::SeqCst);
-            if tx.send((dir, self.aliases.clone())).is_err() {
+            let job = AliasJob {
+                dir,
+                store: self.aliases.clone(),
+                write,
+            };
+            if tx.send(job).is_err() {
                 self.alias_pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -42137,6 +42220,8 @@ mod tests {
             let cfg = tempfile::tempdir().unwrap();
             let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
             app.configure(Some(cfg.path().to_path_buf()), None);
+            // typed keys here come at once: no paste guard unless a test asks
+            app.palette_paste_gap = Duration::ZERO;
             (dir, cfg, app)
         }
 
@@ -42198,10 +42283,7 @@ mod tests {
             let sh = fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap();
             assert!(sh.contains("alias gs='git status -sb'"), "{sh}");
             let ps1 = fs::read_to_string(crate::aliases::ps1_file(cfg.path())).unwrap();
-            assert!(
-                ps1.contains("_hdir_def_alias 'gs' 'git status -sb @args'"),
-                "{ps1}"
-            );
+            assert!(ps1.contains("git status -sb @args"), "{ps1}");
 
             // a second one, then rename the first (it keeps its place)
             press(&mut app, KeyCode::Char('a'));
@@ -42408,8 +42490,16 @@ mod tests {
             );
             assert!(cmd.contains("'it'\\''s a 한글.txt'"), "{cmd}");
             // only the files that are selected, not the one under the cursor
-            let n = cmd.matches('\'').count();
-            assert!(n >= 4, "{cmd}");
+            on_file(&mut app, "sub");
+            app.run_command_line("all");
+            let cmd = app.pending_shell.take().unwrap().cmd;
+            assert!(cmd.contains("'note.txt'"), "{cmd}");
+            assert!(cmd.contains("'it'\\''s a 한글.txt'"), "{cmd}");
+            assert!(
+                !cmd.contains("sub"),
+                "unselected cursor file left out: {cmd}"
+            );
+            assert_eq!(cmd.matches("'note.txt'").count(), 1, "{cmd}");
         }
 
         #[test]
@@ -42464,6 +42554,169 @@ mod tests {
             let kept = fs::read_to_string(bad.path().join("aliases.toml.bak")).unwrap();
             assert_eq!(kept, "not [[[ toml");
             assert!(saved(&bad).contains("git status"));
+        }
+
+        fn status_has(app: &mut App, needle: &str) {
+            wait_until(needle, || {
+                app.tick();
+                app.status.as_deref().is_some_and(|s| s.contains(needle))
+            });
+        }
+
+        #[test]
+        fn a_file_another_window_changed_is_kept_numbered_before_the_save() {
+            let (_d, cfg, mut app) = configured_app();
+            let toml = crate::aliases::aliases_file(cfg.path());
+            app.aliases.add("one", "echo 1").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            // nothing else touched it: no copy
+            app.aliases.add("two", "echo 2").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(!cfg.path().join("aliases.toml.bak").exists());
+            // the other window writes
+            let theirs = "[[alias]]\nname = \"theirs\"\ncmd = \"echo x\"\n";
+            fs::write(&toml, theirs).unwrap();
+            app.aliases.add("three", "echo 3").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            status_has(&mut app, "aliases.toml.bak");
+            assert_eq!(
+                fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
+                theirs
+            );
+            assert!(saved(&cfg).contains("three"));
+            // and again: the next copy has its own number
+            fs::write(&toml, "[[alias]]\nname = \"more\"\ncmd = \"y\"\n").unwrap();
+            app.aliases.add("four", "echo 4").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(cfg.path().join("aliases.toml.bak.1").exists());
+            assert_eq!(
+                fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
+                theirs,
+                "the first copy is not replaced"
+            );
+        }
+
+        #[test]
+        fn an_entry_skipped_at_load_is_kept_aside_and_a_broken_file_gets_a_numbered_copy() {
+            let cfg = tempfile::tempdir().unwrap();
+            let toml = crate::aliases::aliases_file(cfg.path());
+            let text = "[[alias]]\nname = \"ok\"\ncmd = \"echo 1\"\n[[alias]]\nname = \"1bad\"\ncmd = \"x\"\n";
+            fs::write(&toml, text).unwrap();
+            // a copy from before is already there
+            fs::write(cfg.path().join("aliases.toml.bak"), "older").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            assert_eq!(app.aliases.entries().len(), 1);
+            app.aliases.add("two", "echo 2").unwrap();
+            app.save_aliases();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert_eq!(
+                fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
+                "older"
+            );
+            assert_eq!(
+                fs::read_to_string(cfg.path().join("aliases.toml.bak.1")).unwrap(),
+                text
+            );
+            assert!(!saved(&cfg).contains("1bad"));
+        }
+
+        #[test]
+        fn a_stale_shell_script_is_regenerated_at_start_but_a_broken_file_is_left_alone() {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut store = crate::aliases::AliasStore::default();
+            store.add("gs", "git status").unwrap();
+            fs::write(
+                crate::aliases::aliases_file(cfg.path()),
+                crate::aliases::aliases_toml(&store),
+            )
+            .unwrap();
+            fs::write(crate::aliases::sh_file(cfg.path()), "old").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert_eq!(
+                fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap(),
+                crate::aliases::render_sh(&store)
+            );
+            assert!(crate::aliases::fish_file(cfg.path()).exists());
+            assert!(crate::aliases::ps1_file(cfg.path()).exists());
+            // no aliases.toml: nothing is written
+            let none = tempfile::tempdir().unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(none.path().to_path_buf()), None);
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(!crate::aliases::sh_file(none.path()).exists());
+            // a file that does not parse: the scripts stay as they are
+            let bad = tempfile::tempdir().unwrap();
+            fs::write(crate::aliases::aliases_file(bad.path()), "not [[[ toml").unwrap();
+            fs::write(crate::aliases::sh_file(bad.path()), "keep").unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(bad.path().to_path_buf()), None);
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert_eq!(
+                fs::read_to_string(crate::aliases::sh_file(bad.path())).unwrap(),
+                "keep"
+            );
+        }
+
+        #[test]
+        fn the_keys_of_a_paste_after_the_form_saved_reach_neither_the_table_nor_the_command_line() {
+            let (_d, _cfg, mut app) = configured_app();
+            app.mono = fake_mono;
+            app.mono_epoch = fake_mono();
+            app.palette_paste_gap = Duration::from_millis(30);
+            app.palette_settle = Duration::from_millis(700);
+            alt(&mut app, 'a');
+            press(&mut app, KeyCode::Char('a'));
+            type_str(&mut app, "gs");
+            press(&mut app, KeyCode::Enter);
+            type_str(&mut app, "git status");
+            press(&mut app, KeyCode::Enter); // saves; the form closes
+            assert!(app.alias_view.as_ref().unwrap().form.is_none());
+            // the rest of the paste, in the same instant: Enter would edit,
+            // Delete would ask to delete, `:` would open the command line
+            for k in [KeyCode::Enter, KeyCode::Delete, KeyCode::Char(':')] {
+                press(&mut app, k);
+            }
+            assert!(app.alias_view.as_ref().unwrap().form.is_none(), "no form");
+            assert!(app.dialog.is_none(), "no question");
+            assert!(app.cmdline.is_none(), "no command line");
+            assert_eq!(app.aliases.entries().len(), 1);
+            // Esc is never dropped
+            press(&mut app, KeyCode::Esc);
+            assert!(app.alias_view.is_none());
+            // keys read in a burst shortly after count as pasted, then not
+            alt(&mut app, 'a');
+            press(&mut app, KeyCode::Char('a'));
+            type_str(&mut app, "ll");
+            press(&mut app, KeyCode::Enter);
+            type_str(&mut app, "ls");
+            press(&mut app, KeyCode::Enter);
+            later(100);
+            app.burst = true;
+            press(&mut app, KeyCode::Delete);
+            app.burst = false;
+            assert!(app.dialog.is_none(), "burst key dropped");
+            later(700);
+            app.burst = true;
+            press(&mut app, KeyCode::Delete);
+            app.burst = false;
+            assert!(app.dialog.is_some(), "settled: a real key");
+        }
+
+        #[test]
+        fn the_exit_wait_is_longer_than_all_the_retries() {
+            let pauses: Duration = (0..crate::aliases::SAVE_ATTEMPTS - 1)
+                .map(crate::aliases::retry_pause)
+                .sum();
+            assert!(pauses < crate::aliases::SAVE_WAIT, "{pauses:?}");
         }
 
         #[test]

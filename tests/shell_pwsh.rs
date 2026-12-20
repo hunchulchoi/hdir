@@ -214,9 +214,23 @@ exit 0
     assert_eq!(stdout, "hello-v1|True|hello-v2|extra-arg|False");
 }
 
-/// Run `code` in a fresh pwsh (no profile); returns stdout.
-fn pwsh_run(e: &Env, code: &str) -> String {
-    let out = Command::new("pwsh")
+/// The shells to try: pwsh, and Windows PowerShell 5.1 where Windows has it.
+fn hosts() -> Vec<&'static str> {
+    let mut v = vec!["pwsh"];
+    if cfg!(windows)
+        && Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "exit 0"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        v.push("powershell.exe");
+    }
+    v
+}
+
+/// Run `code` in a fresh `host` (no profile); returns stdout.
+fn host_run(host: &str, e: &Env, code: &str) -> String {
+    let out = Command::new(host)
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -230,10 +244,15 @@ fn pwsh_run(e: &Env, code: &str) -> String {
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(
         out.status.success(),
-        "{stdout}\n{}",
+        "{host}: {stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     stdout
+}
+
+/// Run `code` in a fresh pwsh (no profile); returns stdout.
+fn pwsh_run(e: &Env, code: &str) -> String {
+    host_run("pwsh", e, code)
 }
 
 /// Export `aliases` to a script in the test folder; returns its path.
@@ -347,4 +366,198 @@ fn reloading_replaces_the_aliases_in_the_session_and_keeps_them_global() {
         second.display()
     );
     assert_eq!(pwsh_run(&e, &code), "1/2 11/False");
+}
+
+#[test]
+fn expanded_lines_hand_programs_the_right_arguments() {
+    use hdir::aliases::{ExpandContext, Quote, Slot, expand_template};
+    if !pwsh() {
+        eprintln!("skipped: no pwsh");
+        return;
+    }
+    let t = |s: &str| Slot::Text(s.to_string());
+    let ctx = ExpandContext {
+        file: t("it's a 한글 file.txt"),
+        selected: vec![t("a b.txt"), t("c.txt")],
+        dir: t(r"C:\w d"),
+        other: t(r"D:\other dir"),
+        name: t("my file"),
+        quote: Quote::PowerShell,
+    };
+    for host in hosts() {
+        let e = env();
+        let script = e.start.join("args.ps1");
+        fs::write(&script, "$args | ForEach-Object { '[' + $_ + ']' }").unwrap();
+        // a native program (pwsh itself) and a function get the same arguments
+        let native = format!(
+            "pwsh -NoProfile -ExecutionPolicy Bypass -File '{}'",
+            script.display()
+        );
+        let func = "function f { $args | ForEach-Object { '[' + $_ + ']' } }; f";
+        for (tpl, want) in [
+            ("{dir}/{file}", vec!["[C:\\w d/it's a 한글 file.txt]"]),
+            ("{name}.bak", vec!["[my file.bak]"]),
+            (
+                "{file} {other}",
+                vec!["[it's a 한글 file.txt]", "[D:\\other dir]"],
+            ),
+            ("{sel}", vec!["[a b.txt]", "[c.txt]"]),
+            (
+                "out={dir}\\{name}.txt x",
+                vec!["[out=C:\\w d\\my file.txt]", "[x]"],
+            ),
+        ] {
+            let line = expand_template(tpl, &ctx).unwrap();
+            for prog in [native.as_str(), func] {
+                let out = host_run(
+                    host,
+                    &e,
+                    &format!("$ErrorActionPreference='Stop'; {prog} {line}"),
+                );
+                let got: Vec<&str> = out.lines().collect();
+                assert_eq!(got, want, "{host} {prog} {line}");
+            }
+        }
+    }
+}
+
+/// An aliases script exported for `items`, loaded inside a function like `h` does.
+fn load_code(files: &[&Path]) -> String {
+    let mut c = String::from("$ErrorActionPreference='Stop'; function load($p) { . $p }; ");
+    for f in files {
+        c.push_str(&format!("load '{}'; ", f.display()));
+    }
+    c
+}
+
+#[test]
+fn built_in_powershell_aliases_are_replaced_and_come_back() {
+    for host in hosts() {
+        let e = env();
+        let names = ["ls", "cat", "dir", "echo", "gc", "sort", "cp"];
+        let items: Vec<(String, String)> = names
+            .iter()
+            .map(|n| (n.to_string(), format!("Write-Output ours-{n}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = items
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let first = export_ps1(&e, &refs);
+        let keep = e.start.parent().unwrap().join("first.ps1");
+        fs::copy(&first, &keep).unwrap();
+        let second = export_ps1(&e, &[]);
+        let list = names.join("','");
+        let code = format!(
+            "{} foreach ($n in '{list}') {{ [Console]::WriteLine('on:' + $n + '=' + (& $n)) }}; \
+             load '{}'; \
+             foreach ($n in '{list}') {{ [Console]::WriteLine('off:' + $n + '=' + (Get-Command $n).CommandType + ':' + (Get-Command $n).Definition) }}",
+            load_code(&[&keep]),
+            second.display()
+        );
+        let out = host_run(host, &e, &code);
+        for n in names {
+            assert!(out.contains(&format!("on:{n}=ours-{n}")), "{host}\n{out}");
+        }
+        for (n, real) in [
+            ("ls", "Get-ChildItem"),
+            ("cat", "Get-Content"),
+            ("dir", "Get-ChildItem"),
+            ("echo", "Write-Output"),
+            ("gc", "Get-Content"),
+            ("sort", "Sort-Object"),
+            ("cp", "Copy-Item"),
+        ] {
+            assert!(
+                out.contains(&format!("off:{n}=Alias:{real}")),
+                "{host}\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_self_named_alias_calls_the_original_alias_or_function_and_survives_a_reload() {
+    for host in hosts() {
+        let e = env();
+        let ps1 = export_ps1(&e, &[("mkdir", "mkdir -Force"), ("ls", "ls -Name")]);
+        let keep = e.start.parent().unwrap().join("self.ps1");
+        fs::copy(&ps1, &keep).unwrap();
+        let empty = export_ps1(&e, &[]);
+        let code = format!(
+            "{} load '{}'; \
+             mkdir d1 | Out-Null; mkdir d1 | Out-Null; \
+             [Console]::WriteLine('ls=' + ((ls) -join '|')); \
+             load '{}'; \
+             mkdir d1 | Out-Null; [Console]::WriteLine('again=' + ((ls) -join '|')); \
+             load '{}'; \
+             [Console]::WriteLine('ls-off=' + (Get-Command ls).Definition + ' mkdir-off=' + (Get-Command mkdir).CommandType)",
+            load_code(&[&keep]),
+            keep.display(),
+            keep.display(),
+            empty.display()
+        );
+        let out = host_run(host, &e, &code);
+        assert!(out.contains("ls=d1"), "{host}\n{out}");
+        assert!(out.contains("again=d1"), "{host}\n{out}");
+        assert!(
+            out.contains("ls-off=Get-ChildItem mkdir-off=Function"),
+            "{host}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn pipe_input_reaches_the_command_of_an_alias() {
+    for host in hosts() {
+        let e = env();
+        let (cmd, want) = if cfg!(windows) {
+            ("findstr /i", "foo")
+        } else {
+            ("grep -i", "foo")
+        };
+        let ps1 = export_ps1(
+            &e,
+            &[("fs", cmd), ("two", "Write-Output a; Write-Output b")],
+        );
+        let code = format!(
+            "$ErrorActionPreference='Stop'; . '{}'; \
+             [Console]::WriteLine('piped=' + (('a','FOO','b') | fs foo)); \
+             [Console]::WriteLine('two=' + ((two) -join '|'))",
+            ps1.display()
+        );
+        let out = host_run(host, &e, &code);
+        assert!(
+            out.contains(&format!("piped={}", want.to_uppercase())),
+            "{host}\n{out}"
+        );
+        assert!(out.contains("two=a|b"), "{host}\n{out}");
+    }
+}
+
+#[test]
+fn h_is_defined_and_keeps_the_exit_code_when_the_aliases_file_throws() {
+    for host in hosts() {
+        let e = env();
+        let appdata = e.start.parent().unwrap().join("appdata");
+        fs::create_dir_all(appdata.join("hdir")).unwrap();
+        fs::write(appdata.join("hdir/aliases.ps1"), "throw 'boom'").unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/hdir.ps1");
+        let code = format!(
+            "$ErrorActionPreference='Stop'; $env:APPDATA='{}'; $env:FAKE_ARGS='{}'; $env:FAKE_RC='3'; \
+             $env:PATH='{}' + ';' + $env:PATH; \
+             $w = @(. '{}' 3>&1 | ForEach-Object {{ \"$_\" }}); \
+             h; $rc = $LASTEXITCODE; \
+             [Console]::WriteLine('rc=' + $rc + ' defined=' + [bool](Get-Command h -CommandType Function) + ' warned=' + ($w -join ' ').Contains('boom'))",
+            appdata.display(),
+            e.args.display(),
+            e.bin.display(),
+            src.display()
+        );
+        let out = host_run(host, &e, &code);
+        assert!(
+            out.contains("rc=3 defined=True warned=True"),
+            "{host}\n{out}"
+        );
+    }
 }

@@ -31,6 +31,9 @@ pub struct Loaded {
     /// True when an existing `aliases.toml` could not be read or parsed; the
     /// next save keeps a `.bak` copy before replacing it.
     pub broken: bool,
+    /// The text of `aliases.toml` as read; `None` when there is no such file
+    /// (or it could not be read).
+    pub raw: Option<String>,
 }
 
 /// One value an alias template can take from the panel.
@@ -105,7 +108,9 @@ const MAX_NAME_LEN: usize = 64;
 /// `hdir`'s own wrapper / built-in command-line verbs.
 const RESERVED_NAMES: &[&str] = &[
     "h", "hdir", "cd", "ssh", "local", "alias", "unalias", "function", "if", "else", "for",
-    "while", "exit", "return", "source", "set", "unset",
+    "while", "exit", "return", "source", "set", "unset", "do", "done", "then", "fi", "elif",
+    "case", "esac", "in", "until", "select", "time", "command", "builtin", "eval", "exec", "test",
+    "true", "false", "end", "begin", "switch", "and", "or", "not",
 ];
 
 /// Names the generated shell scripts use for themselves.
@@ -272,6 +277,7 @@ pub fn parse_aliases_checked(text: &str) -> Loaded {
                     "aliases.toml could not be parsed: {e}"
                 )],
                 broken: true,
+                raw: None,
             };
         }
     };
@@ -282,10 +288,13 @@ pub fn parse_aliases_checked(text: &str) -> Loaded {
             warnings.push(format!("aliases.toml ({:?}): {why}", entry.name));
         }
     }
+    // An entry that was skipped is lost at the next save: keep the file aside
+    let broken = !warnings.is_empty();
     Loaded {
         store,
         warnings,
-        broken: false,
+        broken,
+        raw: None,
     }
 }
 
@@ -294,7 +303,11 @@ pub fn load_aliases_checked(dir: Option<&Path>) -> Loaded {
         return Loaded::default();
     };
     match std::fs::read_to_string(aliases_file(dir)) {
-        Ok(t) => parse_aliases_checked(&t),
+        Ok(t) => {
+            let mut loaded = parse_aliases_checked(&t);
+            loaded.raw = Some(t);
+            loaded
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
         Err(e) => Loaded {
             store: AliasStore::default(),
@@ -303,6 +316,7 @@ pub fn load_aliases_checked(dir: Option<&Path>) -> Loaded {
                 "aliases.toml could not be read: {e}"
             )],
             broken: true,
+            raw: None,
         },
     }
 }
@@ -407,29 +421,44 @@ pub fn render_fish(store: &AliasStore) -> String {
     out
 }
 
+/// Whether `cmd` is one plain command: the pipe input of the alias can be
+/// handed to it. With `;`, `|`, `&` or a line break the input has no single
+/// place to go, so the alias then ignores it.
+fn ps_single_command(cmd: &str) -> bool {
+    !cmd.contains([';', '|', '&', '\n', '\r', '{', '}'])
+}
+
 /// The text of the function body of alias `name` in PowerShell: the command
-/// and the arguments the caller gave. An alias named like its own first word
-/// (`git` = `git --no-pager`) would call itself for ever: it calls the real
-/// application or cmdlet of that name instead.
-fn ps_body(name: &str, cmd: &str) -> String {
+/// and the arguments the caller gave. The second text is the same with the
+/// pipe input handed on when there is one (`None` for several parts).
+/// An alias named like its own first word (`git` = `git --no-pager`, `ls` =
+/// `ls -Force`) would call itself for ever: it calls the command that name
+/// meant before (`_hdir_real`).
+fn ps_body(name: &str, cmd: &str) -> (String, Option<String>) {
     let first = cmd.split_whitespace().next().unwrap_or_default();
-    if first.eq_ignore_ascii_case(name) {
+    let call = if first.eq_ignore_ascii_case(name) {
         let rest = &cmd[first.len()..];
-        format!(
-            "& (Get-Command -Name {} -CommandType Application,Cmdlet -ErrorAction SilentlyContinue | Select-Object -First 1){rest} @args",
-            ps_single_quote(first)
-        )
+        format!("& (_hdir_real {}){rest}", ps_single_quote(first))
     } else {
-        format!("{cmd} @args")
-    }
+        cmd.to_string()
+    };
+    let piped = ps_single_command(cmd).then(|| {
+        format!(
+            "if ($MyInvocation.ExpectingInput) {{ $input | {call} @args }} else {{ {call} @args }}"
+        )
+    });
+    (format!("{call} @args"), piped)
 }
 
 /// Generate a PowerShell script (with UTF-8 BOM for Windows PowerShell 5.1)
 /// sourced by `shell/hdir.ps1`. Each alias is made apart, in `try`/`catch`,
 /// from the text of its command: one with a syntax error (or a `#` that
 /// would hide the arguments) is skipped with a warning naming it, and the
-/// others still load. Functions are global, so reloading inside `function h`
-/// updates the caller's interactive session.
+/// others still load. The command is the function `_hdir_a_<name>` and
+/// `<name>` a global alias to it: an alias outranks the built-in aliases
+/// (`ls`, `cat`) and functions of that name. Reloading inside `function h`
+/// updates the caller's interactive session; removing an alias brings back
+/// the alias it had replaced.
 pub fn render_ps1(store: &AliasStore) -> String {
     let skipped = ps_single_quote(crate::i18n::t(
         "hdir: 별칭을 만들지 못해 건너뜀: ",
@@ -444,23 +473,55 @@ pub fn render_ps1(store: &AliasStore) -> String {
         "if (Test-Path Function:_hdir_clear_aliases) {".into(),
         "    _hdir_clear_aliases".into(),
         "}".into(),
+        "if (-not $global:_hdir_orig) { $global:_hdir_orig = @{} }".into(),
+        "function global:_hdir_undo_alias {".into(),
+        "    param([string]$Name)".into(),
+        "    $a = Get-Alias -Name $Name -ErrorAction SilentlyContinue".into(),
+        "    if ($a -and $a.Definition -like '_hdir_a_*') { Remove-Item -LiteralPath \"Alias:$Name\" -Force -ErrorAction SilentlyContinue }".into(),
+        "    Remove-Item -LiteralPath \"Function:\\_hdir_a_$Name\" -Force -ErrorAction SilentlyContinue".into(),
+        "    if ($global:_hdir_orig.ContainsKey($Name)) {".into(),
+        "        $o = $global:_hdir_orig[$Name]; $global:_hdir_orig.Remove($Name)".into(),
+        "        Set-Alias -Name $Name -Value $o.Def -Option $o.Opt -Scope Global -Force -ErrorAction SilentlyContinue".into(),
+        "    }".into(),
+        "}".into(),
+        "function global:_hdir_real {".into(),
+        "    param([string]$Name)".into(),
+        "    $c = $null".into(),
+        "    if ($global:_hdir_orig.ContainsKey($Name)) { $c = Get-Command -Name $global:_hdir_orig[$Name].Def -ErrorAction SilentlyContinue | Select-Object -First 1 }".into(),
+        "    if (-not $c) { $c = Get-Command -Name $Name -CommandType Function,Cmdlet,ExternalScript,Application -ErrorAction SilentlyContinue | Select-Object -First 1 }".into(),
+        "    if (-not $c) { throw \"${Name}: command not found\" }".into(),
+        "    $c".into(),
+        "}".into(),
         "function global:_hdir_clear_aliases {".into(),
     ];
     for e in exported_entries(store) {
-        lines.push(format!(
-            "    Remove-Item -Path 'Function:\\{}' -ErrorAction SilentlyContinue",
-            e.name
-        ));
+        lines.push(format!("    _hdir_undo_alias {}", ps_single_quote(&e.name)));
     }
     lines.push("}".into());
     lines.push("function global:_hdir_def_alias {".into());
-    lines.push("    param([string]$Name, [string]$Body)".into());
+    lines.push("    param([string]$Name, [string]$Body, [string]$Piped)".into());
     lines.push("    try {".into());
-    lines.push("        if (Test-Path -LiteralPath \"Alias:$Name\") { Remove-Item -LiteralPath \"Alias:$Name\" -Force -ErrorAction SilentlyContinue }".into());
     lines.push("        $sb = [scriptblock]::Create($Body)".into());
     lines.push("        $splat = $sb.Ast.Find({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Splatted -and $n.VariablePath.UserPath -eq 'args' }, $true)".into());
     lines.push(format!("        if (-not $splat) {{ throw {lost} }}"));
-    lines.push("        Set-Item -Path \"Function:\\global:$Name\" -Value $sb".into());
+    // the text of the command is checked alone; the wrapper that hands on
+    // the pipe input is only made from a command that parsed
+    lines.push("        if ($Piped) { $sb = [scriptblock]::Create($Piped) }".into());
+    lines.push("        $a = Get-Alias -Name $Name -ErrorAction SilentlyContinue".into());
+    // an alias with AllScope cannot be replaced by one without it; one
+    // without it is the only kind a function can remove again
+    lines.push("        $opt = 'None'".into());
+    lines.push("        if ($a -and $a.Definition -notlike '_hdir_a_*') {".into());
+    lines.push(
+        "            $global:_hdir_orig[$Name] = @{ Def = $a.Definition; Opt = $a.Options }".into(),
+    );
+    lines.push("            if ($a.Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) { $opt = 'AllScope' }".into());
+    lines.push("        }".into());
+    lines.push("        Set-Item -Path \"Function:\\global:_hdir_a_$Name\" -Value $sb".into());
+    lines.push(
+        "        Set-Alias -Name $Name -Value \"_hdir_a_$Name\" -Option $opt -Scope Global -Force"
+            .into(),
+    );
     lines.push("    } catch {".into());
     lines.push(format!(
         "        Write-Warning ({skipped} + \"'$Name': \" + $_.Exception.Message)"
@@ -468,41 +529,121 @@ pub fn render_ps1(store: &AliasStore) -> String {
     lines.push("    }".into());
     lines.push("}".into());
     for e in exported_entries(store) {
-        lines.push(format!(
+        let (plain, piped) = ps_body(&e.name, &e.cmd);
+        let mut call = format!(
             "_hdir_def_alias {} {}",
             ps_single_quote(&e.name),
-            ps_single_quote(&ps_body(&e.name, &e.cmd))
-        ));
+            ps_single_quote(&plain)
+        );
+        if let Some(p) = piped {
+            call.push(' ');
+            call.push_str(&ps_single_quote(&p));
+        }
+        lines.push(call);
     }
     let mut out = lines.join("\r\n");
     out.push_str("\r\n");
     out
 }
 
-/// Copy an unreadable `aliases.toml` aside as `aliases.toml.bak` (or `.bak.1`,
-/// ...) before a save replaces it.
-pub fn backup_broken(dir: &Path) -> Result<PathBuf, String> {
-    let src = aliases_file(dir);
-    let mut dst = dir.join("aliases.toml.bak");
-    let mut n = 1usize;
-    while dst.exists() {
-        dst = dir.join(format!("aliases.toml.bak.{n}"));
-        n += 1;
+/// Why [`keep_before_save`] copied `aliases.toml` aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// The file could not be read or had entries that were skipped.
+    Broken(String),
+    /// Another hdir window changed it since this one loaded or wrote it.
+    Changed(String),
+}
+
+/// Before a save replaces `aliases.toml`: keep a numbered copy
+/// (`aliases.toml.bak`, `.bak.1`, ...) when `broken`, or when the file is not
+/// what this process last loaded or wrote (`known`, `None` for no file): what
+/// another window wrote is then not lost silently. `Err` when the copy could
+/// not be made: the save must not go on.
+pub fn keep_before_save(
+    dir: &Path,
+    known: Option<&str>,
+    broken: bool,
+) -> Result<Option<Kept>, String> {
+    let current = match std::fs::read_to_string(aliases_file(dir)) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // unreadable (or not text): keep what is there before replacing it
+        Err(_) => {
+            return crate::places::backup_named(dir, "aliases.toml")
+                .map(|to| Some(Kept::Broken(file_label(&to))));
+        }
+    };
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if broken {
+        return crate::places::backup_named(dir, "aliases.toml")
+            .map(|to| Some(Kept::Broken(file_label(&to))));
     }
-    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-    Ok(dst)
+    if known != Some(current.as_str()) {
+        return crate::places::backup_named(dir, "aliases.toml")
+            .map(|to| Some(Kept::Changed(file_label(&to))));
+    }
+    Ok(None)
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Persist `aliases.toml` and regenerate all three shell helper scripts
-/// (`aliases.sh`, `aliases.fish`, `aliases.ps1`) atomically.
+/// (`aliases.sh`, `aliases.fish`, `aliases.ps1`) atomically. A symlinked
+/// file is written through, the link stays.
 pub fn save_and_export(dir: &Path, store: &AliasStore) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    crate::config::write_atomic(&aliases_file(dir), &aliases_toml(store))?;
-    crate::config::write_atomic(&sh_file(dir), &render_sh(store))?;
-    crate::config::write_atomic(&fish_file(dir), &render_fish(store))?;
-    crate::config::write_atomic(&ps1_file(dir), &render_ps1(store))?;
-    Ok(())
+    write_through(&aliases_file(dir), &aliases_toml(store))?;
+    write_shell_files(dir, store, false).map(|_| ())
 }
+
+fn write_through(path: &Path, text: &str) -> Result<(), String> {
+    let real = crate::config::real_config_path(path)?;
+    crate::config::write_atomic(&real, text)
+}
+
+/// Write the three shell scripts; with `only_stale`, just those that differ
+/// from what `store` gives. Returns how many were written.
+fn write_shell_files(dir: &Path, store: &AliasStore, only_stale: bool) -> Result<usize, String> {
+    let mut written = 0;
+    for (path, text) in [
+        (sh_file(dir), render_sh(store)),
+        (fish_file(dir), render_fish(store)),
+        (ps1_file(dir), render_ps1(store)),
+    ] {
+        if only_stale && std::fs::read(&path).is_ok_and(|have| have == text.as_bytes()) {
+            continue;
+        }
+        write_through(&path, &text)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// At start: bring the shell scripts in line with `aliases.toml` (a script
+/// from an older hdir, or one that was deleted). Only when the file exists
+/// and was read without problems.
+pub fn regenerate_shell_files(dir: &Path, store: &AliasStore) -> Result<usize, String> {
+    write_shell_files(dir, store, true)
+}
+
+/// Attempts to write the aliases and the pause after attempt `n` (0-based):
+/// the sum of all pauses is far below [`SAVE_WAIT`].
+pub const SAVE_ATTEMPTS: u32 = 6;
+
+pub fn retry_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(20 << attempt.min(4))
+}
+
+/// How long the program waits at its end for a save still in flight: longer
+/// than all the retries of the worker.
+pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `value` for the command line of `quote`. A value that starts with `-`
 /// gets `./` in front so a command cannot read it as an option.
@@ -563,43 +704,163 @@ fn slot_text<'a>(slot: &'a Slot, what: &str) -> Result<&'a str, String> {
     }
 }
 
+/// The text of one placeholder other than `{sel}`.
+fn single_value<'a>(ctx: &'a ExpandContext, p: &str) -> Result<&'a str, String> {
+    let slot = match p {
+        "{file}" => &ctx.file,
+        "{dir}" => &ctx.dir,
+        "{other}" => &ctx.other,
+        _ => &ctx.name,
+    };
+    slot_text(slot, p)
+}
+
+/// The values `{sel}` stands for: the selection, else the cursor file.
+fn sel_values(ctx: &ExpandContext) -> Result<Vec<&str>, String> {
+    let items: &[Slot] = if ctx.selected.is_empty() {
+        std::slice::from_ref(&ctx.file)
+    } else {
+        &ctx.selected
+    };
+    items.iter().map(|i| slot_text(i, "{sel}")).collect()
+}
+
+/// Split `word` into literal text and the placeholders in it.
+fn word_parts(word: &str) -> Vec<(bool, &str)> {
+    let mut parts = Vec::new();
+    let mut lit_from = 0;
+    let mut i = 0;
+    'scan: while i < word.len() {
+        for p in PLACEHOLDERS {
+            if word[i..].starts_with(p) {
+                if lit_from < i {
+                    parts.push((false, &word[lit_from..i]));
+                }
+                parts.push((true, &word[i..i + p.len()]));
+                i += p.len();
+                lit_from = i;
+                continue 'scan;
+            }
+        }
+        i += word[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if lit_from < word.len() {
+        parts.push((false, &word[lit_from..]));
+    }
+    parts
+}
+
+/// Characters of a literal that PowerShell reads the same inside and outside
+/// quotes once the whole word is quoted.
+fn ps_plain_literal(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '\\' | ':' | '=' | '-'))
+}
+
+fn has_ps_wildcard(s: &str) -> bool {
+    s.contains(['[', ']', '*', '?'])
+}
+
+/// One whitespace-delimited word of the template that holds placeholders,
+/// expanded for `ctx.quote`. `prev` is the word before it, if any.
+fn expand_word(word: &str, prev: Option<&str>, ctx: &ExpandContext) -> Result<String, String> {
+    let parts = word_parts(word);
+    if parts.iter().any(|(ph, t)| *ph && *t == "{sel}") {
+        // a list of arguments cannot be glued to other text
+        if parts.len() != 1 {
+            return Err(crate::tr!(
+                "{{sel}}는 다른 글자와 붙이지 말고 따로 쓸 것: {word}",
+                "{{sel}} must be a word of its own, not joined to other text: {word}"
+            ));
+        }
+        let values = sel_values(ctx)?;
+        let mut out = Vec::with_capacity(values.len());
+        for v in values {
+            out.push(quote_value(v, ctx, prev)?);
+        }
+        return Ok(out.join(" "));
+    }
+    if ctx.quote != Quote::PowerShell {
+        let mut out = String::new();
+        for (ph, t) in parts {
+            if ph {
+                out.push_str(&quote_arg(single_value(ctx, t)?, ctx.quote)?);
+            } else {
+                out.push_str(t);
+            }
+        }
+        return Ok(out);
+    }
+    // PowerShell reads 'a'/'b' as two arguments and 'a'.bak as a method
+    // call: the whole word is built from raw text and quoted once.
+    let mut joined = String::new();
+    for (ph, t) in &parts {
+        if *ph {
+            let v = single_value(ctx, t)?;
+            check_wildcards(v, prev)?;
+            joined.push_str(v);
+        } else if ps_plain_literal(t) {
+            joined.push_str(t);
+        } else {
+            return Err(crate::tr!(
+                "PowerShell에서는 {word} 처럼 따옴표·기호가 붙은 자리표시자를 쓸 수 없음 (공백으로 떼어 쓸 것)",
+                "In PowerShell a placeholder cannot sit inside a word with quotes or symbols ({word}); give it a word of its own"
+            ));
+        }
+    }
+    if joined.starts_with('-') && matches!(parts.first(), Some((true, _))) {
+        joined.insert_str(0, "./");
+    }
+    Ok(ps_single_quote(&joined))
+}
+
+fn check_wildcards(value: &str, prev: Option<&str>) -> Result<(), String> {
+    if has_ps_wildcard(value) && !prev.is_some_and(|p| p.eq_ignore_ascii_case("-LiteralPath")) {
+        return Err(crate::tr!(
+            "PowerShell은 {value} 의 [ ] * ? 를 와일드카드로 읽어 다른 파일에 닿을 수 있어 실행하지 않음 (-LiteralPath 를 앞에 쓸 것)",
+            "PowerShell would read the [ ] * ? in {value} as wildcards and could touch other files, so nothing was run (put -LiteralPath before it)"
+        ));
+    }
+    Ok(())
+}
+
+/// A whole value as one argument (a `{sel}` item).
+fn quote_value(value: &str, ctx: &ExpandContext, prev: Option<&str>) -> Result<String, String> {
+    if ctx.quote == Quote::PowerShell {
+        check_wildcards(value, prev)?;
+    }
+    quote_arg(value, ctx.quote)
+}
+
 /// Expand `template` with panel context placeholders (`{file}`, `{sel}`,
 /// `{dir}`, `{other}`, `{name}`), quoting each substituted value for the
 /// target shell. A placeholder with no value refuses the whole command line
 /// instead of leaving a hole in it (`rm -rf {dir}/{file}`); `{sel}` falls back
-/// to the cursor file. Anything else, `{}` included, stays as typed.
+/// to the cursor file and must be a word of its own. In PowerShell the whole
+/// word around a placeholder is quoted once, and wildcard characters in a
+/// value are refused unless `-LiteralPath` comes just before. Anything else,
+/// `{}` included, stays as typed.
 pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, String> {
     let mut out = String::with_capacity(template.len());
+    let mut prev: Option<&str> = None;
     let mut rest = template;
-    'next: while !rest.is_empty() {
-        for p in PLACEHOLDERS {
-            let Some(after) = rest.strip_prefix(p) else {
-                continue;
-            };
-            match *p {
-                "{file}" => out.push_str(&quote_arg(slot_text(&ctx.file, p)?, ctx.quote)?),
-                "{dir}" => out.push_str(&quote_arg(slot_text(&ctx.dir, p)?, ctx.quote)?),
-                "{other}" => out.push_str(&quote_arg(slot_text(&ctx.other, p)?, ctx.quote)?),
-                "{name}" => out.push_str(&quote_arg(slot_text(&ctx.name, p)?, ctx.quote)?),
-                _ => {
-                    let items: &[Slot] = if ctx.selected.is_empty() {
-                        std::slice::from_ref(&ctx.file)
-                    } else {
-                        &ctx.selected
-                    };
-                    let mut quoted = Vec::with_capacity(items.len());
-                    for item in items {
-                        quoted.push(quote_arg(slot_text(item, p)?, ctx.quote)?);
-                    }
-                    out.push_str(&quoted.join(" "));
-                }
+    while !rest.is_empty() {
+        let ws = rest.starts_with(char::is_whitespace);
+        let end = rest
+            .find(|c: char| c.is_whitespace() != ws)
+            .unwrap_or(rest.len());
+        let (seg, tail) = rest.split_at(end);
+        if ws {
+            out.push_str(seg);
+        } else {
+            if word_parts(seg).iter().any(|(ph, _)| *ph) {
+                out.push_str(&expand_word(seg, prev, ctx)?);
+            } else {
+                out.push_str(seg);
             }
-            rest = after;
-            continue 'next;
+            prev = Some(seg);
         }
-        let c = rest.chars().next().expect("non-empty");
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
+        rest = tail;
     }
     Ok(out)
 }
@@ -749,7 +1010,8 @@ mod tests {
         let loaded = parse_aliases_checked(
             "[[alias]]\nname = \"gs\"\ncmd = \"a\"\n[[alias]]\nname = \"GS\"\ncmd = \"b\"\n",
         );
-        assert!(!loaded.broken);
+        // the skipped one is lost at the next save: the file is kept aside
+        assert!(loaded.broken);
         assert_eq!(loaded.store.entries().len(), 1);
         assert_eq!(loaded.store.get("gs").unwrap().cmd, "a");
         assert_eq!(loaded.warnings.len(), 1);
@@ -811,8 +1073,10 @@ mod tests {
         let ps1 = render_ps1(&s);
         assert!(ps1.starts_with('\u{feff}'));
         assert!(ps1.contains("function global:_hdir_clear_aliases"));
-        assert!(ps1.contains("Remove-Item -Path 'Function:\\gs'"));
-        assert!(ps1.contains("_hdir_def_alias 'gs' 'git status -sb @args'"));
+        assert!(ps1.contains("_hdir_undo_alias 'gs'"));
+        assert!(ps1.contains(
+            "_hdir_def_alias 'gs' 'git status -sb @args' 'if ($MyInvocation.ExpectingInput) { $input | git status -sb @args } else { git status -sb @args }'"
+        ));
         assert!(!ps1.contains("'diff'"));
     }
 
@@ -831,11 +1095,11 @@ mod tests {
             );
         }
         // the text of a command is only ever inside a string, made apart
-        assert_eq!(ps1.matches("[scriptblock]::Create(").count(), 1);
+        assert_eq!(ps1.matches("[scriptblock]::Create(").count(), 2);
         assert!(ps1.contains("catch {"));
         assert!(ps1.contains("Write-Warning"));
         assert!(!ps1.contains("function global:good"));
-        assert!(ps1.contains("'echo it''s fine @args'"));
+        assert!(ps1.contains("echo it''s fine @args"));
         // curly quotes also end a single-quoted PowerShell string
         let mut c = AliasStore::default();
         c.upsert("say", "echo \u{2018}x\u{2019}").unwrap();
@@ -849,11 +1113,16 @@ mod tests {
         s.upsert("GREP", "grep -n").unwrap();
         s.upsert("gg", "git --no-pager").unwrap();
         let ps1 = render_ps1(&s);
-        assert!(ps1.contains("Get-Command -Name ''git'' -CommandType Application,Cmdlet"));
-        assert!(ps1.contains("Get-Command -Name ''grep'' -CommandType Application,Cmdlet"));
-        assert!(ps1.contains("Select-Object -First 1) --no-pager @args'"));
+        assert!(ps1.contains("& (_hdir_real ''git'') --no-pager @args"));
+        assert!(
+            ps1.contains("& (_hdir_real ''GREP'') -n @args")
+                || ps1.contains("& (_hdir_real ''grep'') -n @args")
+        );
         // another name keeps the plain text
-        assert!(ps1.contains("_hdir_def_alias 'gg' 'git --no-pager @args'"));
+        assert!(
+            ps1.contains("else { git --no-pager @args } }'")
+                || ps1.contains("else { git --no-pager @args }'")
+        );
     }
 
     #[test]
@@ -1060,6 +1329,239 @@ mod tests {
         // a missing value is an error, not a shorter command
         let empty = expand_cmdline("diff", &s, ExpandContext::default);
         assert!(empty.is_err());
+    }
+
+    fn ps_ctx() -> ExpandContext {
+        ExpandContext {
+            file: text("my file.txt"),
+            selected: vec![text("a b.txt"), text("it's.rs")],
+            dir: text("C:\\w d"),
+            other: text("D:\\other"),
+            name: text("my file"),
+            quote: Quote::PowerShell,
+        }
+    }
+
+    #[test]
+    fn powershell_joins_the_word_around_a_placeholder_and_quotes_it_once() {
+        let c = ps_ctx();
+        assert_eq!(
+            expand_template("cp {dir}/{file} x", &c).unwrap(),
+            "cp 'C:\\w d/my file.txt' x"
+        );
+        assert_eq!(
+            expand_template("cp {file} {name}.bak", &c).unwrap(),
+            "cp 'my file.txt' 'my file.bak'"
+        );
+        assert_eq!(
+            expand_template("tool --out={dir}\\{name}.txt", &c).unwrap(),
+            "tool '--out=C:\\w d\\my file.txt'"
+        );
+        // sh keeps its own joining
+        let sh = ExpandContext {
+            quote: Quote::Sh,
+            ..ps_ctx()
+        };
+        assert_eq!(
+            expand_template("cp {dir}/{file}", &sh).unwrap(),
+            "cp 'C:\\w d'/'my file.txt'"
+        );
+        // a value that starts a word and a dash
+        let dash = ExpandContext {
+            file: text("-rf"),
+            ..ps_ctx()
+        };
+        assert_eq!(
+            expand_template("rm {file}.x", &dash).unwrap(),
+            "rm './-rf.x'"
+        );
+        assert_eq!(
+            expand_template("rm --f={file}", &dash).unwrap(),
+            "rm '--f=-rf'"
+        );
+    }
+
+    #[test]
+    fn powershell_refuses_a_word_it_cannot_join_safely() {
+        let c = ps_ctx();
+        for tpl in [
+            "echo \"{file}\"",
+            "echo '{file}'",
+            "echo ${file}",
+            "echo ({file})",
+            "echo $({dir})/x",
+            "echo {dir}|x",
+            "echo {dir}*",
+            "echo a,{file}",
+        ] {
+            let err = with_lang(Lang::En, || expand_template(tpl, &c).unwrap_err());
+            assert!(err.contains("PowerShell"), "{tpl}: {err}");
+        }
+        // words with no placeholder are left alone, whatever they hold
+        assert_eq!(
+            expand_template("echo 'a b' \"c\" $x {file}", &c).unwrap(),
+            "echo 'a b' \"c\" $x 'my file.txt'"
+        );
+    }
+
+    #[test]
+    fn sel_must_be_a_word_of_its_own_in_every_shell() {
+        for quote in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+            let one = ExpandContext {
+                selected: vec![text("only.txt")],
+                quote,
+                ..ps_ctx()
+            };
+            for tpl in [
+                "cp {other}/{sel}",
+                "cp {sel}x",
+                "cp x{sel}",
+                "echo \"{sel}\"",
+                "cp {sel}{sel}",
+            ] {
+                let err = with_lang(Lang::En, || expand_template(tpl, &one).unwrap_err());
+                assert!(err.contains("{sel}"), "{quote:?} {tpl}: {err}");
+            }
+            assert!(
+                expand_template("cp {sel} {other}", &one).is_ok(),
+                "{quote:?}"
+            );
+            assert!(expand_template("{sel}", &one).is_ok(), "{quote:?}");
+            assert!(expand_template("cp\t{sel}\n", &one).is_ok(), "{quote:?}");
+        }
+    }
+
+    #[test]
+    fn powershell_wildcards_are_refused_unless_literalpath_comes_just_before() {
+        let c = ExpandContext {
+            file: text("a[1].txt"),
+            selected: vec![text("x*.txt")],
+            ..ps_ctx()
+        };
+        let err = with_lang(Lang::En, || {
+            expand_template("Remove-Item {file}", &c).unwrap_err()
+        });
+        assert!(
+            err.contains("a[1].txt") && err.contains("-LiteralPath"),
+            "{err}"
+        );
+        assert!(expand_template("Remove-Item {sel}", &c).is_err());
+        assert!(expand_template("Remove-Item -Path {file}", &c).is_err());
+        assert!(expand_template("echo {dir}/{file}", &c).is_err());
+        assert_eq!(
+            expand_template("Remove-Item -literalpath {file}", &c).unwrap(),
+            "Remove-Item -literalpath 'a[1].txt'"
+        );
+        assert_eq!(
+            expand_template("Remove-Item -LiteralPath {sel}", &c).unwrap(),
+            "Remove-Item -LiteralPath 'x*.txt'"
+        );
+        // the other shells have no such wildcards
+        let sh = ExpandContext {
+            quote: Quote::Sh,
+            ..c
+        };
+        assert_eq!(expand_template("rm {file}", &sh).unwrap(), "rm 'a[1].txt'");
+    }
+
+    #[test]
+    fn the_words_of_shells_and_keywords_are_reserved_in_any_case() {
+        for bad in [
+            "do", "done", "then", "else", "fi", "elif", "case", "esac", "in", "until", "while",
+            "for", "if", "select", "function", "time", "command", "builtin", "eval", "exec",
+            "test", "true", "false", "source", "alias", "unalias", "set", "return", "exit", "end",
+            "begin", "switch", "and", "or", "not", "DONE", "Eval", "Begin",
+        ] {
+            assert!(validate_name(bad).is_err(), "should reject {bad:?}");
+        }
+        assert!(validate_name("done2").is_ok() && validate_name("tests").is_ok());
+    }
+
+    #[test]
+    fn an_entry_skipped_as_invalid_or_duplicate_marks_the_file_for_backup() {
+        let dup = parse_aliases_checked(
+            "[[alias]]\nname = \"a\"\ncmd = \"x\"\n[[alias]]\nname = \"A\"\ncmd = \"y\"\n",
+        );
+        assert!(dup.broken && dup.warnings.len() == 1);
+        let bad = parse_aliases_checked("[[alias]]\nname = \"1x\"\ncmd = \"x\"\n");
+        assert!(bad.broken && bad.store.is_empty());
+        let ok = parse_aliases_checked("[[alias]]\nname = \"a\"\ncmd = \"x\"\n");
+        assert!(!ok.broken && ok.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_powershell_script_replaces_builtin_aliases_and_passes_pipe_input() {
+        let mut s = AliasStore::default();
+        s.add("fs", "findstr /i").unwrap();
+        s.add("ls", "ls -Force").unwrap();
+        s.add("two", "echo a; echo b").unwrap();
+        let ps1 = render_ps1(&s);
+        assert!(ps1.contains("Set-Alias -Name $Name"), "{ps1}");
+        assert!(ps1.contains("-Scope Global"), "{ps1}");
+        assert!(ps1.contains("_hdir_orig"), "{ps1}");
+        assert!(
+            ps1.contains("'if ($MyInvocation.ExpectingInput) { $input | findstr /i @args } else { findstr /i @args }'"),
+            "{ps1}"
+        );
+        assert!(ps1.contains("_hdir_real ''ls''"), "{ps1}");
+        // several parts cannot take the input: plain
+        assert!(
+            ps1.contains("_hdir_def_alias 'two' 'echo a; echo b @args'"),
+            "{ps1}"
+        );
+    }
+
+    fn try_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_symlinked_aliases_file_is_written_through_and_the_link_stays() {
+        let real_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let real = real_dir.path().join("aliases.toml");
+        std::fs::write(&real, "").unwrap();
+        if !try_symlink(&real, &aliases_file(dir.path())) {
+            eprintln!("skipped: no symlink permission");
+            return;
+        }
+        let mut s = AliasStore::default();
+        s.add("gs", "git status").unwrap();
+        save_and_export(dir.path(), &s).unwrap();
+        assert!(
+            std::fs::symlink_metadata(aliases_file(dir.path()))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), aliases_toml(&s));
+        assert!(
+            std::fs::read_to_string(sh_file(dir.path()))
+                .unwrap()
+                .contains("alias gs=")
+        );
+    }
+
+    #[test]
+    fn only_the_scripts_that_differ_are_rewritten_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = AliasStore::default();
+        s.add("gs", "git status").unwrap();
+        std::fs::write(sh_file(dir.path()), render_sh(&s)).unwrap();
+        assert_eq!(regenerate_shell_files(dir.path(), &s).unwrap(), 2);
+        assert_eq!(regenerate_shell_files(dir.path(), &s).unwrap(), 0);
+        std::fs::write(fish_file(dir.path()), "old").unwrap();
+        assert_eq!(regenerate_shell_files(dir.path(), &s).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_save_never_waits_longer_than_the_exit_does() {
+        let total: std::time::Duration = (0..SAVE_ATTEMPTS - 1).map(retry_pause).sum();
+        assert!(total < SAVE_WAIT, "{total:?}");
     }
 
     #[test]

@@ -117,7 +117,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
-    if !app.flush_aliases(Duration::from_secs(2)) {
+    if !app.flush_aliases(crate::aliases::SAVE_WAIT) {
         eprintln!(
             "hdir: {}",
             crate::tr!(
