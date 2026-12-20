@@ -28,7 +28,6 @@ fn main() -> ExitCode {
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
-    term::install_signal_handlers();
     // before the screen: the terminal is asked for key release events (the
     // key list of a held Alt/Ctrl) as it is set up
     term::set_keyboard_enhancement(

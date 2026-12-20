@@ -98,6 +98,7 @@ impl App {
             // a dialog or the like opened meanwhile has the Esc
             return self.hint_context().is_some();
         }
+        self.hints.key_mods(key.modifiers);
         self.hints.other_key();
         false
     }

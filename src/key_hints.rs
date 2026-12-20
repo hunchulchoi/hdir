@@ -23,9 +23,9 @@ use crate::keymap::{Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
-/// A modifier not heard of for this long is taken as let go: its release got
-/// lost (focus left the window, a terminal that skips it).
-pub const STUCK_AFTER: Duration = Duration::from_secs(5);
+/// A modifier not heard of for this long is taken as let go: a safety net for
+/// a release that got lost (a key without the modifier says so sooner).
+pub const STUCK_AFTER: Duration = Duration::from_secs(30);
 
 /// How long a modifier is held alone before its list shows.
 pub const HOLD_DELAY: Duration = Duration::from_millis(500);
@@ -140,7 +140,9 @@ pub fn is_state_key(code: KeyCode) -> bool {
 
 /// A letter typed with Shift only, as the capital it types. The keyboard
 /// protocol may report the key itself (`a` with Shift) where the old way
-/// reported the capital; text fields insert what the char says.
+/// reported the capital; text fields insert what the char says. Only ASCII
+/// letters are layout-safe this way; symbols come from the terminal's
+/// alternate key (crossterm applies it) and are not guessed.
 pub fn shifted(key: KeyEvent) -> KeyEvent {
     let KeyCode::Char(c) = key.code else {
         return key;
@@ -148,13 +150,6 @@ pub fn shifted(key: KeyEvent) -> KeyEvent {
     let m = key.modifiers;
     if !m.contains(KeyModifiers::SHIFT) || m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
         return key;
-    }
-    // no alternate key from the terminal: Shift with a digit or symbol key is
-    // what a US keyboard types (a terminal that sends it clears Shift)
-    if m == KeyModifiers::SHIFT
-        && let Some(sym) = us_shifted(c)
-    {
-        return KeyEvent::new_with_kind(KeyCode::Char(sym), KeyModifiers::NONE, key.kind);
     }
     if !c.is_lowercase() {
         return key;
@@ -198,35 +193,6 @@ pub fn altgr_text(key: KeyEvent) -> KeyEvent {
         }
         _ => key,
     }
-}
-
-/// What Shift makes of a key on a US keyboard, for the keys that are not
-/// letters.
-fn us_shifted(c: char) -> Option<char> {
-    Some(match c {
-        '1' => '!',
-        '2' => '@',
-        '3' => '#',
-        '4' => '$',
-        '5' => '%',
-        '6' => '^',
-        '7' => '&',
-        '8' => '*',
-        '9' => '(',
-        '0' => ')',
-        '`' => '~',
-        '-' => '_',
-        '=' => '+',
-        '[' => '{',
-        ']' => '}',
-        '\\' => '|',
-        ';' => ':',
-        '\'' => '"',
-        ',' => '<',
-        '.' => '>',
-        '/' => '?',
-        _ => return None,
-    })
 }
 
 /// What is shown and why.
@@ -283,6 +249,16 @@ impl Hints {
             self.suppressed = false;
         }
         self.shown.take_if(|s| *s == Shown::Hold(m)).is_some()
+    }
+
+    /// A real key arrived with `mods`: if the held modifier is not among
+    /// them it was let go (its release got lost). Returns whether the list
+    /// closed.
+    pub fn key_mods(&mut self, mods: KeyModifiers) -> bool {
+        match self.held {
+            Some((m, _)) if !mods.contains(m.flag()) => self.up(m),
+            _ => false,
+        }
     }
 
     /// Any real key: closes the list. Returns whether it was open.
@@ -1032,41 +1008,23 @@ mod tests {
         assert_eq!(legacy_ctrl(rel).code, KeyCode::Enter);
     }
 
+    /// Which symbol Shift makes depends on the layout (German: Shift+2 is
+    /// `"`): with no alternate from the terminal it is not guessed.
     #[test]
-    fn shift_with_a_digit_or_symbol_gives_the_us_shifted_char() {
+    fn shift_with_a_digit_or_symbol_is_left_as_sent() {
         let k = |ch, m| KeyEvent::new(KeyCode::Char(ch), m);
         let s = KeyModifiers::SHIFT;
-        let n = KeyModifiers::NONE;
-        for (from, to) in [
-            ('1', '!'),
-            ('2', '@'),
-            ('9', '('),
-            ('0', ')'),
-            ('`', '~'),
-            ('-', '_'),
-            ('=', '+'),
-            ('[', '{'),
-            (']', '}'),
-            ('\\', '|'),
-            (';', ':'),
-            ('\'', '"'),
-            (',', '<'),
-            ('.', '>'),
-            ('/', '?'),
-        ] {
-            assert_eq!(shifted(k(from, s)), k(to, n), "{from}");
+        for ch in ['1', '2', '0', '`', '-', '=', '[', ';', '\'', ',', '.', '/'] {
+            assert_eq!(shifted(k(ch, s)), k(ch, s), "{ch}");
+            assert_eq!(
+                shifted(k(ch, KeyModifiers::NONE)),
+                k(ch, KeyModifiers::NONE)
+            );
         }
-        // already shifted (the terminal sent the alternate): left alone
-        assert_eq!(shifted(k('!', n)), k('!', n));
-        assert_eq!(shifted(k('1', n)), k('1', n));
-        // a command: no change
+        // the terminal sent the alternate: crossterm already made it `!`
         assert_eq!(
-            shifted(k('1', KeyModifiers::ALT | s)),
-            k('1', KeyModifiers::ALT | s)
-        );
-        assert_eq!(
-            shifted(k('/', KeyModifiers::CONTROL | s)),
-            k('/', KeyModifiers::CONTROL | s)
+            shifted(k('!', KeyModifiers::NONE)),
+            k('!', KeyModifiers::NONE)
         );
     }
 
@@ -1090,18 +1048,16 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_release_is_given_up_after_a_while() {
+    fn a_lost_release_is_given_up_only_after_a_long_while() {
         let (mut h, t) = (Hints::default(), t0());
         h.down(Mod::Alt, t);
         h.tick(ms(t, 600));
-        assert_eq!(h.visible(), Some(Mod::Alt));
-        assert!(!h.tick(ms(t, 4999)));
-        assert!(h.tick(ms(t, 5000)), "the screen changes: the list goes");
+        assert!(!h.tick(ms(t, 29_999)), "a list held open for reading stays");
+        assert!(h.tick(ms(t, 30_000)), "the safety net");
         assert_eq!(h.visible(), None);
-        assert!(!h.tick(ms(t, 9000)), "and does not come back by itself");
-        // a new press works again
-        h.down(Mod::Alt, ms(t, 10_000));
-        assert!(h.tick(ms(t, 10_500)));
+        assert!(!h.tick(ms(t, 60_000)), "and does not come back by itself");
+        h.down(Mod::Alt, ms(t, 70_000));
+        assert!(h.tick(ms(t, 70_500)));
     }
 
     #[test]
@@ -1109,10 +1065,37 @@ mod tests {
         let (mut h, t) = (Hints::default(), t0());
         h.down(Mod::Alt, t);
         h.tick(ms(t, 600));
-        h.down(Mod::Alt, ms(t, 4000)); // a repeat
-        assert!(!h.tick(ms(t, 6000)));
+        h.down(Mod::Alt, ms(t, 20_000)); // a repeat
+        assert!(!h.tick(ms(t, 40_000)));
         assert_eq!(h.visible(), Some(Mod::Alt));
-        assert!(h.tick(ms(t, 9000)));
+        assert!(h.tick(ms(t, 50_000)));
+    }
+
+    #[test]
+    fn a_key_without_the_modifier_proves_it_was_let_go() {
+        let (mut h, t) = (Hints::default(), t0());
+        h.down(Mod::Alt, t);
+        h.tick(ms(t, 600));
+        assert!(!h.key_mods(KeyModifiers::ALT), "Alt still in the mods");
+        assert!(!h.key_mods(KeyModifiers::ALT | KeyModifiers::SHIFT));
+        assert_eq!(h.visible(), Some(Mod::Alt));
+        assert!(h.key_mods(KeyModifiers::NONE), "the list closes");
+        assert_eq!(h.visible(), None);
+        assert!(!h.tick(ms(t, 5000)), "no longer held");
+        // Ctrl held, a key with Alt only: Ctrl was let go
+        let mut h = Hints::default();
+        h.down(Mod::Ctrl, t);
+        h.tick(ms(t, 600));
+        assert!(h.key_mods(KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn a_key_without_the_modifier_leaves_a_sticky_list_and_nothing_held_alone() {
+        let mut h = Hints::default();
+        h.show_sticky(Mod::Ctrl);
+        assert!(!h.key_mods(KeyModifiers::NONE));
+        assert_eq!(h.visible(), Some(Mod::Ctrl));
+        assert!(!Hints::default().key_mods(KeyModifiers::NONE));
     }
 
     #[test]

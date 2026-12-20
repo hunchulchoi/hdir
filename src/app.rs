@@ -5344,7 +5344,14 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         // the keyboard protocol reports some keys otherwise than the old way
         // did: bring them to the old form here, once
-        let key = crate::key_hints::shifted(crate::key_hints::legacy_ctrl(key));
+        // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
+        // text field has no commands: there they stay Enter/Tab/Esc)
+        let key = if self.typing_text() || !self.settings.keymap.is_bound(&key) {
+            crate::key_hints::legacy_ctrl(key)
+        } else {
+            key
+        };
+        let key = crate::key_hints::shifted(key);
         let key = if self.typing_text() {
             crate::key_hints::altgr_text(key)
         } else {

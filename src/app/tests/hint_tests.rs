@@ -456,12 +456,14 @@ fn ctrl_h_stays_ctrl_h_as_it_always_was() {
 }
 
 #[test]
-fn shift_with_a_digit_types_the_symbol() {
+fn a_symbol_the_terminal_shifted_is_typed_and_one_it_did_not_is_not_guessed() {
     let (_t, mut app) = app();
     press(&mut app, KeyCode::F(7));
+    // the terminal sent the alternate key: crossterm gives `!`, no Shift
+    key_in(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    // no alternate: `1` with Shift, which no layout is assumed for
     key_in(&mut app, KeyCode::Char('1'), KeyModifiers::SHIFT);
-    key_in(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
-    assert_eq!(input_text(&mut app), "!?");
+    assert_eq!(input_text(&mut app), "!1");
 }
 
 #[test]
@@ -534,4 +536,58 @@ fn a_signal_stops_the_app_without_a_question() {
     let (_t, mut app) = app();
     app.terminate();
     assert!(!app.running);
+}
+
+#[test]
+fn a_plain_key_while_the_list_is_held_proves_the_release_was_lost() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+    // no Release came, but a key without Alt did
+    press(&mut app, KeyCode::Down);
+    assert_eq!(shown(&app), None);
+    later(5000);
+    app.tick();
+    assert_eq!(shown(&app), None, "not held any more");
+    hold_alt(&mut app);
+    assert_eq!(shown(&app), Some(Mod::Alt), "a new press works");
+}
+
+#[test]
+fn a_list_held_open_for_a_long_time_stays() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    later(20_000);
+    app.tick();
+    assert_eq!(shown(&app), Some(Mod::Alt));
+}
+
+#[test]
+fn a_user_binding_on_ctrl_i_is_not_turned_into_tab() {
+    let (_t, mut app) = configured("[keys.bind]\nmonitor = [\"Ctrl+I\"]\n", Some("truecolor"));
+    let was = app.active;
+    key_in(&mut app, KeyCode::Char('i'), CTRL);
+    assert!(app.monitor.is_some(), "the user's key ran");
+    assert_eq!(app.active, was, "and was not a Tab");
+}
+
+#[test]
+fn a_user_binding_on_ctrl_m_or_ctrl_bracket_works_on_the_panel_but_types_in_a_field() {
+    let (_t, mut app) = configured(
+        "[keys.bind]\nmonitor = [\"Ctrl+M\"]\nhelp = [\"Ctrl+[\"]\n",
+        Some("truecolor"),
+    );
+    key_in(&mut app, KeyCode::Char('['), CTRL);
+    assert!(app.screen.is_some(), "the user's help key ran, not an Esc");
+    press(&mut app, KeyCode::Esc);
+    app.screen = None;
+    key_in(&mut app, KeyCode::Char('m'), CTRL);
+    assert!(app.monitor.is_some());
+    app.monitor = None;
+    // in a text field they are still Enter and Esc
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    key_in(&mut app, KeyCode::Char('m'), CTRL);
+    assert!(app.dialog.is_none(), "submitted like an Enter");
+    assert!(app.monitor.is_none());
 }
