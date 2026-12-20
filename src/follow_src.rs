@@ -23,6 +23,8 @@ pub const POLL_MS: u64 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
+    /// A follow that had ended was started again.
+    Reopened,
     /// Another file (or the same name made again) was started from its start.
     Replaced,
     /// The file became shorter than what was read.

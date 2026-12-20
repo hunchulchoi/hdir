@@ -760,8 +760,8 @@ impl RemoteSession {
     }
 
     /// Start `remote_cmd` as a long-lived child (see [`Cmd::spawn_stream`]).
-    /// A dead session refuses; ssh's own failure (exit 255) is for the caller
-    /// to turn into [`set_alive`](Self::set_alive)`(false)`.
+    /// A dead session refuses; ssh's own failure (exit 255) does not mark it
+    /// dead, since the child may have had a connection of its own.
     pub fn follow_stream(&self, remote_cmd: &[u8]) -> Result<Stream, SessionError> {
         if !self.is_alive() {
             return Err(SessionError::Disconnected);

@@ -8577,40 +8577,30 @@ impl App {
                 ))
         };
         // by name alone: asking the disk could block the screen
-        let open = self.follow.as_ref();
+        let open = self.follow.as_mut();
         match here {
             Ok((session, path)) => {
-                let same = open.is_some_and(|f| f.same_file(session.as_ref(), &path));
-                // the same file closes it, unless the follow had ended: then
-                // the key starts it again
-                if same && open.is_some_and(|f| !f.can_reopen()) {
-                    self.close_follow();
-                    return;
+                self.status = None;
+                match open {
+                    Some(f) if f.same_file(session.as_ref(), &path) => {
+                        // the panel's session, should it be a newer one
+                        f.session = session;
+                        // the same file closes it, unless the follow had
+                        // ended: then the key starts it again
+                        if f.can_reopen() {
+                            f.reopen();
+                        } else {
+                            self.close_follow();
+                        }
+                    }
+                    // the old pane's worker stops as it is dropped
+                    _ => self.follow = Some(FollowPane::open_on(session, path)),
                 }
-                let (full, focused) = open
-                    .filter(|_| same)
-                    .map_or((false, false), |f| (f.full, f.focused));
-                self.show_follow(session, path, full, focused);
             }
             Err(why) if open.is_none() => self.status = Some(why.into()),
             // nothing here to switch to
             Err(_) => self.close_follow(),
         }
-    }
-
-    fn show_follow(
-        &mut self,
-        session: Option<Arc<RemoteSession>>,
-        path: PathBuf,
-        full: bool,
-        focused: bool,
-    ) {
-        self.status = None;
-        let mut pane = FollowPane::open_on(session, path);
-        pane.full = full;
-        pane.focused = focused;
-        // the old pane's worker stops as it is dropped
-        self.follow = Some(pane);
     }
 
     fn close_follow(&mut self) {
@@ -8646,18 +8636,6 @@ impl App {
         };
         match pane.key(key, &self.settings.keymap) {
             follow_view::Outcome::Close => self.close_follow(),
-            follow_view::Outcome::Reopen => {
-                let (path, full, focused) = (pane.path.clone(), pane.full, pane.focused);
-                // a panel that has reconnected holds the new session
-                let session = self
-                    .panels
-                    .iter()
-                    .filter_map(|p| p.location.session())
-                    .find(|s| s.is_alive() && pane.same_file(Some(s), &path))
-                    .or(pane.session.as_ref())
-                    .cloned();
-                self.show_follow(session, path, full, focused);
-            }
             follow_view::Outcome::Unfocus => {
                 pane.focused = false;
                 pane.full = false;
@@ -31964,33 +31942,51 @@ mod tests {
         fn a_follow_that_ended_is_opened_again_by_the_same_key() {
             let (_t, mut app) = env();
             let (cmd, sess) = on_server(&mut app);
-            let first = cmd.child();
-            open_key(&mut app);
-            first.end(Some(255));
-            let gone = worker_exit(&mut app);
-            wait_exited(&gone);
-            app.tick();
-            assert_eq!(
-                app.follow.as_ref().unwrap().state,
-                crate::follow_src::State::Lost
-            );
-            assert!(!sess.is_alive(), "the connection is marked dead");
-            // Enter on the panel makes a new session with the same server; the
-            // key then opens the file again, as it was shown
-            assert!(app.follow.as_ref().unwrap().can_reopen());
-            app.follow.as_mut().unwrap().full = true;
-            app.panels[0].location = Location::Remote(cmd.session());
-            let again = cmd.child();
-            let entered = cmd.entered();
-            open_key(&mut app);
-            entered.recv_timeout(Duration::from_secs(30)).unwrap();
-            let pane = app.follow.as_ref().expect("opened again, not closed");
-            assert_eq!(pane.state, crate::follow_src::State::Connecting);
-            assert!(pane.full, "shown as it was");
-            assert!(pane.session.as_ref().is_some_and(|s| s.is_alive()));
-            open_key(&mut app);
-            assert!(app.follow.is_none(), "now it runs: the key closes it");
-            again.wait_killed();
+            for full in [false, true] {
+                let first = cmd.child();
+                open_key(&mut app);
+                first.stdout(b"last words\n");
+                first.end(Some(255));
+                let gone = worker_exit(&mut app);
+                wait_exited(&gone);
+                app.tick();
+                let pane = app.follow.as_mut().unwrap();
+                assert_eq!(pane.state, crate::follow_src::State::Lost);
+                // in the full screen the pane itself takes the key
+                pane.full = full;
+                let again = cmd.child();
+                let entered = cmd.entered();
+                open_key(&mut app);
+                entered.recv_timeout(Duration::from_secs(30)).unwrap();
+                let pane = app.follow.as_ref().expect("opened again, not closed");
+                assert_eq!(pane.state, crate::follow_src::State::Connecting);
+                assert_eq!(pane.full, full, "shown as it was");
+                let text = cols(&mut app, 100, 12, 0, 100);
+                assert!(text.contains("last words"), "the old lines stay: {text}");
+                open_key(&mut app);
+                assert!(app.follow.is_none(), "now it runs: the key closes it");
+                again.wait_killed();
+            }
+            assert!(sess.is_alive());
+        }
+
+        #[test]
+        fn a_lost_follow_is_closed_by_the_key_while_the_panel_is_disconnected() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            for full in [false, true] {
+                let child = cmd.child();
+                open_key(&mut app);
+                child.end(Some(255));
+                let gone = worker_exit(&mut app);
+                wait_exited(&gone);
+                app.tick();
+                app.follow.as_mut().unwrap().full = full;
+                sess.set_alive(false); // what the panel found out
+                open_key(&mut app);
+                assert!(app.follow.is_none(), "nothing to open it with");
+                sess.set_alive(true);
+            }
         }
 
         #[test]

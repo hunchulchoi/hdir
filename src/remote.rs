@@ -1185,6 +1185,16 @@ mod tests {
                 .read_to_string(&mut err)
                 .unwrap();
             assert!(!err.contains(FOLLOW_READY), "refused before it started");
+
+            let p = t.path().join("secret.log");
+            std::fs::write(&p, "x\n").unwrap();
+            let none = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+            std::fs::set_permissions(&p, none).unwrap();
+            // root reads everything: there it would be followed
+            if std::fs::File::open(&p).is_err() {
+                let code = start(&p).wait().unwrap().code();
+                assert_eq!(code, Some(FOLLOW_NOT_READABLE));
+            }
         }
     }
 

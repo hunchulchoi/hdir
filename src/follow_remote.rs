@@ -27,6 +27,8 @@ pub enum Note {
     Ready,
     /// The file is gone.
     Waiting,
+    /// The file is there but cannot be read.
+    Denied,
     /// Another file (or the same name made again) is followed from its start.
     Replaced,
     Truncated,
@@ -36,15 +38,19 @@ pub enum Note {
 }
 
 pub fn classify(line: &str) -> Note {
+    // by the end of the line: the file name in it may hold any words
+    let closed = line.contains("has become inaccessible") || line.contains("cannot open");
     if line == FOLLOW_READY {
         Note::Ready
-    } else if line.contains("has become inaccessible") || line.contains("cannot open") {
+    } else if closed && line.ends_with("No such file or directory") {
         Note::Waiting
-    } else if line.contains("following new file") || line.contains("has become accessible") {
+    } else if closed && line.ends_with("Permission denied") {
+        Note::Denied
+    } else if line.ends_with("following new file") || line.ends_with("has become accessible") {
         Note::Replaced
-    } else if line.contains("file truncated") {
+    } else if line.ends_with(": file truncated") {
         Note::Truncated
-    } else if line.contains("Terminated") {
+    } else if !line.starts_with("tail") && line.contains("Terminated") {
         Note::Noise
     } else {
         Note::Other
@@ -130,11 +136,16 @@ impl Shared {
 
     /// Data arriving while still connecting: it is following.
     fn first_data(&self) -> bool {
-        let connecting = self
-            .state
-            .lock()
-            .is_ok_and(|s| matches!(*s, State::Connecting));
-        !connecting || self.say(State::Following)
+        {
+            let Ok(mut cur) = self.state.lock() else {
+                return false;
+            };
+            if *cur != State::Connecting {
+                return true;
+            }
+            *cur = State::Following;
+        }
+        self.send(Event::State(State::Following))
     }
 
     fn note(&self, line: &str) -> bool {
@@ -147,6 +158,7 @@ impl Shared {
                 self.say(State::Following)
             }
             Note::Waiting => self.say(State::Waiting),
+            Note::Denied => self.say(State::Error(line.to_string())),
             Note::Replaced => {
                 self.send(Event::Marker(Marker::Replaced)) && self.say(State::Following)
             }
@@ -245,7 +257,7 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
     if shared.kill.is_closed() {
         return; // our own kill shows nothing
     }
-    end_state(session, shared, code);
+    end_state(shared, code);
 }
 
 fn read_stderr(mut stderr: Box<dyn Read + Send>, shared: &Shared) {
@@ -265,22 +277,23 @@ fn read_stderr(mut stderr: Box<dyn Read + Send>, shared: &Shared) {
 }
 
 /// The child ended by itself with `code`.
-fn end_state(session: &RemoteSession, shared: &Shared, code: Option<i32>) {
+fn end_state(shared: &Shared, code: Option<i32>) {
     let why = match code {
         Some(255) => {
-            // ssh's own failure code: the connection is gone
-            session.set_alive(false);
+            // ssh's own failure code. The session is not marked: this may have
+            // been a connection of its own, or one from before a reconnect;
+            // the panel finds out by itself
             State::Lost
         }
         Some(c) if c == FOLLOW_NOT_FILE || c == FOLLOW_NOT_READABLE => {
             State::Refused(refusal(c).into())
         }
         other => {
-            let line = shared
-                .kept
-                .lock()
-                .ok()
-                .and_then(|k| k.iter().find(|l| !l.trim().is_empty()).cloned());
+            let line = shared.kept.lock().ok().and_then(|k| {
+                let useful =
+                    |l: &&String| !l.trim().is_empty() && !l.ends_with("no files remaining");
+                k.iter().rfind(useful).cloned()
+            });
             State::Error(line.unwrap_or_else(|| match other {
                 Some(c) => crate::tr!("tail이 끝남 (종료 코드 {c})", "tail ended (exit code {c})"),
                 None => crate::i18n::t("tail이 끝남", "tail ended").into(),
@@ -379,6 +392,25 @@ mod tests {
             ("Terminated", Note::Noise),
             ("sh: line 1:  1234 Terminated   tail -n 200 -F", Note::Noise),
             ("tail: something else", Note::Other),
+            // back, but not readable: not "gone"
+            (
+                "tail: 'a.log' has become inaccessible: Permission denied",
+                Note::Denied,
+            ),
+            (
+                "tail: cannot open 'a.log' for reading: Permission denied",
+                Note::Denied,
+            ),
+            // the words of a message inside a file name
+            (
+                "tail: 'file truncated.log' has become inaccessible: No such file or directory",
+                Note::Waiting,
+            ),
+            (
+                "tail: 'Terminated.log' has appeared;  following new file",
+                Note::Replaced,
+            ),
+            ("tail: error reading 'file truncated.log': x", Note::Other),
         ] {
             assert_eq!(classify(line), want, "{line}");
         }
@@ -462,6 +494,11 @@ mod tests {
         assert_eq!(next(&f), Event::Marker(Marker::Truncated));
         child.stderr(b"tail: '/a.log' has been replaced;  following new file\n");
         assert_eq!(next(&f), Event::Marker(Marker::Replaced));
+        child.stderr(b"tail: '/a.log' has become inaccessible: Permission denied\n");
+        assert!(matches!(next(&f), Event::State(State::Error(m)) if m.contains("denied")));
+        child.stderr(b"tail: '/a.log' has become accessible\n");
+        assert_eq!(next(&f), Event::Marker(Marker::Replaced));
+        assert_eq!(next(&f), Event::State(State::Following));
         // "Terminated" and the repeated Following made nothing
         assert_eq!(f.rx.try_recv().ok(), None);
     }
@@ -516,11 +553,13 @@ mod tests {
     }
 
     #[test]
-    fn exit_255_marks_the_session_dead_and_says_the_connection_is_lost() {
+    fn exit_255_says_the_connection_is_lost_and_leaves_the_panels_session_alone() {
         let (_c, s, child, mut f) = start(b"/a.log");
         child.end(Some(255));
         let rest = ended(&mut f);
-        assert!(!s.is_alive());
+        // this child may have had a connection of its own, and the panel may
+        // have reconnected (the same session) before it gave up
+        assert!(s.is_alive());
         let mut all = vec![];
         all.extend(rest);
         assert!(all.contains(&Event::State(State::Lost)), "{all:?}");
@@ -561,7 +600,8 @@ mod tests {
         // a login banner comes before the follow starts: it is not the error
         let (_c, _s, child, mut f) = start(b"/a.log");
         child.stderr(b"Welcome to prod\n");
-        child.stderr(format!("{FOLLOW_READY}\ntail: read error\n").as_bytes());
+        child.stderr(format!("{FOLLOW_READY}\ntail: inotify cannot be used\n").as_bytes());
+        child.stderr(b"tail: read error\ntail: no files remaining\n");
         child.end(Some(1));
         let all = ended(&mut f);
         assert!(

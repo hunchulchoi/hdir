@@ -40,8 +40,6 @@ pub enum Outcome {
     Close,
     /// Focus goes back to the file panel (and full screen ends).
     Unfocus,
-    /// The follow had ended: open the same file again.
-    Reopen,
 }
 
 /// An open pane: the core, the worker that feeds it, and how it is shown.
@@ -99,7 +97,19 @@ impl FollowPane {
     /// The follow ended by itself (the connection was lost, or it failed):
     /// the same key opens it again rather than closing it.
     pub fn can_reopen(&self) -> bool {
-        self.worker_gone && matches!(self.state, State::Lost | State::Error(_))
+        self.worker_gone
+            && matches!(self.state, State::Lost | State::Error(_))
+            && self.session.as_ref().is_some_and(|s| s.is_alive())
+    }
+
+    /// Follow the same file again. The lines, the filter and the search stay;
+    /// a marker shows where it started anew.
+    pub fn reopen(&mut self) {
+        let mut fresh = Self::open_on(self.session.clone(), self.path.clone());
+        self.follower = fresh.follower.take();
+        self.state = fresh.state;
+        self.worker_gone = false;
+        self.core.marker(&marker_text(&Marker::Reopened));
     }
 
     pub fn with_follower(path: PathBuf, follower: Follower) -> Self {
@@ -217,7 +227,10 @@ impl FollowPane {
             Action::FollowFull => self.full = !self.full,
             Action::SwitchPanel => return Outcome::Unfocus,
             Action::Cancel if self.full => self.full = false,
-            Action::FollowLog if self.can_reopen() => return Outcome::Reopen,
+            Action::FollowLog if self.can_reopen() => {
+                self.reopen();
+                return Outcome::None;
+            }
             Action::Cancel | Action::Quit | Action::FollowLog => return Outcome::Close,
             _ => {}
         }
@@ -241,6 +254,11 @@ impl FollowPane {
 /// The text of a marker line.
 pub fn marker_text(m: &Marker) -> String {
     match m {
+        Marker::Reopened => crate::i18n::t(
+            "── 다시 엶: 마지막 200줄부터 ──",
+            "── opened again: from the last 200 lines ──",
+        )
+        .into(),
         Marker::Replaced => crate::i18n::t(
             "── 파일이 교체됨: 새 파일을 처음부터 읽음 ──",
             "── file was replaced: reading the new one from its start ──",
@@ -364,6 +382,10 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
     }
     match &p.state {
         State::Following | State::Connecting => format!(" {hint}"),
+        State::Lost if p.session.as_ref().is_some_and(|s| s.is_alive()) => crate::tr!(
+            " 연결이 끊김: 같은 키로 다시 엽니다 · {hint}",
+            " Connection lost: the same key opens it again · {hint}"
+        ),
         State::Lost => crate::tr!(
             " 연결이 끊김: 패널에서 다시 연결한 뒤 같은 키로 엽니다 · {hint}",
             " Connection lost: reconnect in the panel, then the same key · {hint}"
@@ -931,6 +953,12 @@ mod tests {
         assert!(!r[0].contains(t("따라가는 중", "following")), "{r:?}");
         p.ingest(Event::State(State::Lost));
         let r = draw(&mut p, 70, 6);
+        assert!(
+            r[4].contains(t("같은 키로 다시", "same key opens")),
+            "{r:?}"
+        );
+        p.session.as_ref().unwrap().set_alive(false);
+        let r = draw(&mut p, 70, 6);
         assert!(r[0].contains(t("연결 끊김", "connection lost")), "{r:?}");
         assert!(
             r[4].contains(t("패널에서 다시 연결", "reconnect in the panel")),
@@ -965,12 +993,16 @@ mod tests {
             PathBuf::from("a.log"),
             crate::follow_src::Follower::detached(rx),
         );
+        p.session = Some(crate::testutil::FakeStreamCmd::new().session());
         tx.send(Event::State(State::Lost)).unwrap();
         p.tick_for(HOUR);
         assert!(!p.can_reopen(), "the worker may still be there");
         drop(tx);
         assert!(p.tick_for(HOUR), "the end is a change");
         assert!(p.can_reopen());
+        p.session.as_ref().unwrap().set_alive(false);
+        assert!(!p.can_reopen(), "nothing to open it with");
+        p.session.as_ref().unwrap().set_alive(true);
         p.ingest(Event::State(State::Error("x".into())));
         assert!(p.can_reopen());
         p.ingest(Event::State(State::Refused("x".into())));
