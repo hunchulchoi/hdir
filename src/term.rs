@@ -176,7 +176,8 @@ const CAUGHT: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
 /// What the signals were before they were caught; `Some` while caught.
 #[cfg(unix)]
-static SAVED: std::sync::Mutex<Option<Vec<libc::sigaction>>> = std::sync::Mutex::new(None);
+static SAVED: std::sync::Mutex<Option<Vec<(libc::c_int, libc::sigaction)>>> =
+    std::sync::Mutex::new(None);
 
 /// Catch SIGTERM, SIGHUP and SIGINT (outside raw mode Ctrl+C is SIGINT) so
 /// the app can leave the terminal as it found it. Calls interrupted by one
@@ -194,13 +195,20 @@ pub fn install_signal_handlers() {
         // SAFETY: a zeroed sigaction with a plain handler that only stores
         // to an atomic, installed for a standard signal.
         unsafe {
+            // ignored when hdir started (`(hdir &)`, a launcher): it stays
+            // so, and children inherit the ignore as they always did
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut cur);
+            if cur.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
             let mut act: libc::sigaction = std::mem::zeroed();
             act.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
             libc::sigemptyset(&mut act.sa_mask);
             act.sa_flags = libc::SA_RESTART;
             let mut old: libc::sigaction = std::mem::zeroed();
             libc::sigaction(sig, &act, &mut old);
-            old_all.push(old);
+            old_all.push((sig, old));
         }
     }
     *saved = Some(old_all);
@@ -213,7 +221,7 @@ pub fn remove_signal_handlers() {
     let Some(old_all) = saved.take() else {
         return;
     };
-    for (sig, old) in CAUGHT.into_iter().zip(old_all) {
+    for (sig, old) in old_all {
         // SAFETY: restores the action `install_signal_handlers` replaced
         unsafe {
             libc::sigaction(sig, &old, std::ptr::null_mut());
@@ -231,6 +239,9 @@ pub fn remove_signal_handlers() {}
 /// terminal's process group, so the Ctrl+C reached hdir too, and hdir keeps
 /// its handler during the child: the default would kill it. A child started
 /// by `exec` has the default handlers and takes the Ctrl+C its own way.)
+/// So a deliberate `kill -INT` sent to hdir while an editor or shell runs is
+/// dropped as well: during a child SIGINT goes to that program; use SIGTERM
+/// to end hdir.
 pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
@@ -526,6 +537,9 @@ fn suspend_with<O: TermOps, T, R>(
     // a Ctrl+C that reached hdir as well was the child's
     let _ = ops.forget_interrupt();
     let fresh = reenter_with(ops, make)?;
+    // once more: the signal a child's Ctrl+C sent to hdir can arrive a
+    // moment after the child is gone
+    let _ = ops.forget_interrupt();
     Ok((result, fresh))
 }
 
@@ -881,7 +895,8 @@ mod tests {
                 "enter_screen",
                 "push_keys",
                 "clear_all",
-                "make"
+                "make",
+                "forget_interrupt"
             ]
         );
     }
@@ -897,7 +912,7 @@ mod tests {
         .unwrap();
         assert!(res.is_err());
         assert!(log.borrow().contains(&"enter_screen"));
-        assert_eq!(log.borrow().last(), Some(&"clear_all"));
+        assert_eq!(log.borrow().last(), Some(&"forget_interrupt"));
     }
 
     #[test]
@@ -1071,7 +1086,8 @@ mod tests {
                 "enable_raw",
                 "enter_screen",
                 "push_keys",
-                "clear_all"
+                "clear_all",
+                "forget_interrupt"
             ]
         );
     }
@@ -1105,11 +1121,17 @@ mod tests {
         }
 
         fn original(sig: libc::c_int) -> Original {
+            original_as(sig, libc::SIG_DFL)
+        }
+
+        /// `sig` set to `disposition` as the "original" (SIG_DFL, or SIG_IGN
+        /// as inherited from a launcher).
+        fn original_as(sig: libc::c_int, disposition: libc::sighandler_t) -> Original {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: plain sigaction calls on a standard signal
             let old = unsafe {
                 let mut ign: libc::sigaction = std::mem::zeroed();
-                ign.sa_sigaction = libc::SIG_IGN;
+                ign.sa_sigaction = disposition;
                 libc::sigemptyset(&mut ign.sa_mask);
                 let mut old: libc::sigaction = std::mem::zeroed();
                 libc::sigaction(sig, &ign, &mut old);
@@ -1169,9 +1191,22 @@ mod tests {
             install_signal_handlers();
             install_signal_handlers(); // twice: the old one is not lost
             remove_signal_handlers();
-            assert_eq!(current(libc::SIGTERM).sa_sigaction, libc::SIG_IGN);
-            raise(libc::SIGTERM);
+            assert_eq!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+        }
+
+        /// A signal that was ignored when hdir started (`(hdir &)`, a
+        /// launcher) stays ignored: children inherit the ignore as before.
+        #[test]
+        fn an_inherited_ignore_is_not_replaced() {
+            let _g = original_as(libc::SIGHUP, libc::SIG_IGN);
+            install_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
+            raise(libc::SIGHUP);
             assert!(!termination_requested());
+            // the others are still caught
+            assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_IGN);
+            remove_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
         }
 
         #[test]
@@ -1242,14 +1277,18 @@ mod tests {
         /// Run this test binary again as a child that does `mode`, so the
         /// signal dispositions it starts with are the real defaults (the
         /// test process itself may have them changed).
-        fn run_child(mode: &str) -> std::process::ExitStatus {
-            std::process::Command::new(std::env::current_exe().unwrap())
+        fn run_child(mode: &str) -> Option<std::process::ExitStatus> {
+            let exe = std::env::current_exe()
+                .inspect_err(|e| eprintln!("skipped: no test binary path: {e}"))
+                .ok()?;
+            std::process::Command::new(exe)
                 .args(["--exact", "term::tests::signals::child_mode", "--nocapture"])
                 .env("HDIR_SIGNAL_CHILD", mode)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .unwrap()
+                .inspect_err(|e| eprintln!("skipped: cannot run the test binary: {e}"))
+                .ok()
         }
 
         /// The child half: not a test when run by hand.
@@ -1259,23 +1298,32 @@ mod tests {
                 return;
             };
             let sig = match mode.as_str() {
-                "int" => libc::SIGINT,
+                "int" | "int_ign" => libc::SIGINT,
                 "term" => libc::SIGTERM,
                 _ => libc::SIGHUP,
             };
-            // SAFETY: the default disposition, as from an interactive shell
+            // the default disposition, as from an interactive shell; or an
+            // ignore, as from `(hdir &)`
+            let start = if mode == "int_ign" {
+                libc::SIG_IGN
+            } else {
+                libc::SIG_DFL
+            };
+            // SAFETY: sets a disposition in this child process
             unsafe {
-                libc::signal(sig, libc::SIG_DFL);
+                libc::signal(sig, start);
             }
             let mut ops = Real(Vec::new());
             init_with(&mut ops, || Ok(())).unwrap();
+            let kept = current(sig).sa_sigaction == start;
             // a signal at the child: it reaches hdir's process too
             suspend_with(&mut ops, || raise(sig), || Ok(())).unwrap();
             let stopped = termination_requested();
             restore_final_with(&mut ops).unwrap();
             // the final restore gave the default back
-            let back = current(sig).sa_sigaction == libc::SIG_DFL;
+            let back = current(sig).sa_sigaction == start;
             let code = match (mode.as_str(), stopped, back) {
+                ("int_ign", false, true) if kept => 30,
                 ("int", false, true) => 10,
                 (_, true, true) if mode != "int" => 20,
                 _ => 99,
@@ -1288,15 +1336,24 @@ mod tests {
         /// not kill hdir, nor end it when the child returns.
         #[test]
         fn a_sigint_during_a_suspend_never_kills_or_stops_hdir() {
-            let st = run_child("int");
+            let Some(st) = run_child("int") else { return };
             assert_eq!(st.code(), Some(10), "{st:?}");
+        }
+
+        /// Started with SIGINT ignored: it stays so, children inherit it.
+        #[test]
+        fn an_ignored_sigint_stays_ignored_through_a_suspend() {
+            let Some(st) = run_child("int_ign") else {
+                return;
+            };
+            assert_eq!(st.code(), Some(30), "{st:?}");
         }
 
         /// A terminate while a child runs still ends hdir afterwards.
         #[test]
         fn a_sigterm_or_sighup_during_a_suspend_still_stops_hdir() {
             for mode in ["term", "hup"] {
-                let st = run_child(mode);
+                let Some(st) = run_child(mode) else { return };
                 assert_eq!(st.code(), Some(20), "{mode}: {st:?}");
             }
         }
