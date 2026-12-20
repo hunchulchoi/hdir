@@ -1080,6 +1080,10 @@ enum BgKind {
         remote: PathBuf,
         purpose: FetchPurpose,
     },
+    /// Look a typed path up on the disk (Ctrl+G).
+    LocalGoto {
+        panel: usize,
+    },
     /// Resolve a remote `cd` on the server.
     RemoteCd {
         panel: usize,
@@ -1122,6 +1126,7 @@ impl BgKind {
             | BgKind::TrashPurge { .. } => true,
             BgKind::RemoteFetch { .. }
             | BgKind::RemoteCd { .. }
+            | BgKind::LocalGoto { .. }
             | BgKind::OpenOsTrash
             | BgKind::ConfigReload
             | BgKind::TrashList { .. } => false,
@@ -1151,6 +1156,7 @@ enum BgResult {
     RemoteDelete(Result<(), String>),
     RemoteFetch(Result<EditCopy, String>),
     RemoteCd(Result<remote_ops::Goto, String>),
+    LocalGoto(Result<crate::goto::Landing, String>),
 }
 
 /// The F3 viewer's own load slot (independent of the shared [`BgTask`]).
@@ -1654,6 +1660,9 @@ pub struct App {
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
+    /// Ctrl+G turned hidden files on for this panel: undone if the folder
+    /// then cannot be read.
+    goto_hidden: Option<usize>,
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -2041,6 +2050,7 @@ impl App {
             zox_inflight: false,
             zox_add_tx: None,
             report_missing: None,
+            goto_hidden: None,
             compare: None,
             dircmp: None,
             tree_gen: 0,
@@ -6252,7 +6262,9 @@ impl App {
             return;
         }
         if let Some(target) = cmdline::parse_cd(cmd, self.home_dir.as_deref()) {
-            self.change_dir_to(&cwd, &target);
+            // (an archive or list panel's `cwd` is no folder: go from the real one)
+            let base = self.active_panel().real_cwd();
+            self.change_dir_to(&base, &target);
             return;
         }
         if let Err(why) = crate::platform::plain_only(&cwd) {
@@ -6298,7 +6310,7 @@ impl App {
                     },
                     CdTarget::Path(p) => p.to_string_lossy().into_owned(),
                 };
-                self.spawn_remote_goto(session, cwd, text, false);
+                self.spawn_remote_goto(session, cwd, vec![text], false);
             }
         }
     }
@@ -6322,15 +6334,18 @@ impl App {
     }
 
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
+        // `cd path` reads the disk on the UI thread, as `cd` always did (the
+        // tests and the habit of `:cd x` followed by a keypress rely on the
+        // folder being chosen at once); Ctrl+G is the one on a worker
         let resolved = if let CdTarget::Path(p) = target {
             // `cd file`: the file's folder, the cursor on the file
-            match cmdline::reach(cwd, p) {
-                Ok(cmdline::Reached::Dir(dir)) => Ok(dir),
-                Ok(cmdline::Reached::Entry { dir, name }) => {
-                    self.go_local_entry(self.active, dir, name);
+            match crate::goto::land(cwd, p) {
+                Ok(crate::goto::Landing::Dir(dir)) => Ok(dir),
+                Ok(crate::goto::Landing::Entry { dir, name, hidden }) => {
+                    self.go_local_entry(self.active, dir, name, hidden);
                     return;
                 }
-                Ok(cmdline::Reached::Missing { err, .. }) | Err(err) => Err(err),
+                Ok(crate::goto::Landing::Missing { err, .. }) | Err(err) => Err(err),
             }
         } else {
             let prev = self.prev_dirs[self.active].as_deref();
@@ -10533,6 +10548,11 @@ impl App {
                 {
                     self.status = Some(disconnected_msg().into());
                 }
+                if self.goto_hidden.take_if(|i| *i == idx).is_some()
+                    && self.panels[idx].error.is_some()
+                {
+                    self.panels[idx].show_hidden = false;
+                }
                 let missed = self.panels[idx].focus_missed.take();
                 if self.report_missing == Some(idx) {
                     self.report_missing = None;
@@ -10929,6 +10949,9 @@ impl App {
                 },
                 Some(BgResult::RemoteFetch(res)),
             ) => self.finish_fetch(panel, session, remote, purpose, res),
+            (BgKind::LocalGoto { panel }, Some(BgResult::LocalGoto(res))) => {
+                self.finish_local_goto(panel, res)
+            }
             (BgKind::RemoteCd { panel, session }, Some(BgResult::RemoteCd(res))) => {
                 self.finish_remote_goto(panel, &session, res)
             }
@@ -29714,7 +29737,7 @@ mod tests {
                 crate::testutil::remote_cmd(a)
                     .filter(|c| c.contains("&& cd -- "))
                     .map(|c| {
-                        if c.contains("'nope'") {
+                        if c.contains("nope'") {
                             CmdOutput {
                                 code: Some(1),
                                 stdout: Vec::new(),
@@ -29733,7 +29756,7 @@ mod tests {
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
             assert_eq!(names(&app, 1), vec!["..", "deep.txt"]);
             assert!(all_cmds(&f).contains(
-                &"cd -- '/srv/data' && cd -- 'sub' && printf '%s\\0' \"$PWD\"".to_string()
+                &"cd -- '/srv/data' && cd -- './sub' && printf '%s\\0' \"$PWD\"".to_string()
             ));
             // cd - returns, cd to a missing dir reports the server's reason
             submit(&mut app, "cd -");
@@ -29775,7 +29798,7 @@ mod tests {
         fn script_goto(f: &FakeSsh, kind: &'static str) {
             script(f, move |a| {
                 let c = crate::testutil::remote_cmd(a)?;
-                if c.contains("&& cd -- 'sub' &&") {
+                if c.contains("&& cd -- './sub' &&") {
                     Some(out(0, "/srv/data/sub\0"))
                 } else if c.contains("&& cd -- ") && c.ends_with("\"$PWD\"") {
                     Some(CmdOutput {
@@ -29784,15 +29807,15 @@ mod tests {
                         stderr: b"sh: cd: Not a directory\n".to_vec(),
                     })
                 } else if c.contains("t=") && c.contains("printf") {
+                    // only the name as the server has it exists
+                    let exact = c.contains("{ t='sub/deep.txt'; ");
                     Some(out(
                         0,
-                        &format!("{kind}\0/srv/data/sub\0{}\0", {
-                            if c.contains("nope") {
-                                "nope"
-                            } else {
-                                "deep.txt"
-                            }
-                        }),
+                        &match (kind, exact) {
+                            ("f", true) => "f\0/srv/data/sub\0deep.txt\0".to_string(),
+                            _ if c.contains("nope") => "m\0/srv/data/sub\0nope\0".to_string(),
+                            _ => "m\0/srv/data/sub\0whatever\0".to_string(),
+                        },
                     ))
                 } else {
                     None
@@ -29861,7 +29884,7 @@ mod tests {
             let (_t, mut app, f) = env();
             script(&f, |a| {
                 let c = crate::testutil::remote_cmd(a)?;
-                c.contains("'zzz").then(|| CmdOutput {
+                c.contains("zzz").then(|| CmdOutput {
                     code: Some(1),
                     stdout: Vec::new(),
                     stderr: b"sh: cd: zzz: No such file or directory\n".to_vec(),
@@ -29872,6 +29895,50 @@ mod tests {
             wait_idle(&mut app);
             assert!(app.status.as_deref().unwrap().contains("No such file"));
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+        }
+
+        #[test]
+        fn a_server_gets_the_typed_text_as_it_is_and_never_a_backslash_unescaped() {
+            let (_t, mut app, f) = env();
+            script(&f, |a| {
+                let c = crate::testutil::remote_cmd(a)?;
+                c.contains("&& cd -- ").then(|| CmdOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"sh: cd: x: No such file or directory\n".to_vec(),
+                })
+            });
+            connect_prod(&mut app);
+            ctrl_g(&mut app, "no/a\\ b");
+            wait_idle(&mut app);
+            let cmds = all_cmds(&f);
+            assert!(
+                cmds.iter().any(|c| c.contains("cd -- './no/a\\ b'")),
+                "{cmds:?}"
+            );
+            assert!(!cmds.iter().any(|c| c.contains("no/a b")), "{cmds:?}");
+        }
+
+        #[test]
+        fn ctrl_g_to_the_folder_the_remote_panel_shows_keeps_the_cursor_and_the_selection() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char(' '));
+            let (cursor, selected) = (app.panels[1].cursor, app.panels[1].selected.clone());
+            assert!(!selected.is_empty());
+            let listings =
+                |f: &FakeSsh| all_cmds(f).iter().filter(|c| c.contains("find .")).count();
+            let before = listings(&f);
+            for typed in ["/srv/data", "."] {
+                ctrl_g(&mut app, typed);
+                wait_idle(&mut app);
+                wait_remote(&mut app);
+                assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"), "{typed}");
+                assert_eq!(app.panels[1].cursor, cursor, "{typed}");
+                assert_eq!(app.panels[1].selected, selected, "{typed}");
+            }
+            assert_eq!(listings(&f), before, "no reload");
         }
 
         #[test]
@@ -31289,6 +31356,10 @@ mod tests {
             press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
             type_str(&mut app, "plain.txt");
             press(&mut app, KeyCode::Enter);
+            while app.task.is_some() {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             settle(&mut app);
             assert!(!app.panels[0].location.is_archive());
             assert_eq!(app.panels[0].cwd, src);
@@ -31297,6 +31368,10 @@ mod tests {
             press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
             type_str(&mut app, &dst.to_string_lossy());
             press(&mut app, KeyCode::Enter);
+            while app.task.is_some() {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             settle(&mut app);
             assert!(!app.panels[0].location.is_archive());
             assert_eq!(app.panels[0].cwd, dst);
@@ -37900,6 +37975,24 @@ mod tests {
                 &mut f.app,
                 &f.root.join("d").join("in.txt").to_string_lossy(),
             );
+            press(&mut f.app, KeyCode::Enter);
+            while f.app.task.is_some() {
+                f.app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            settle(&mut f.app);
+            assert!(!f.app.panels[0].is_list());
+            assert_eq!(f.app.panels[0].cwd, f.root.join("d"));
+            assert_eq!(f.app.panels[0].current().unwrap().name, "in.txt");
+        }
+
+        #[test]
+        fn cd_to_a_file_from_a_list_leaves_it_for_the_folder_with_the_cursor_on_the_file() {
+            let mut f = fx();
+            feed(&mut f, "*.txt");
+            assert!(f.app.panels[0].is_list());
+            press(&mut f.app, KeyCode::Char(':'));
+            type_str(&mut f.app, "cd d/in.txt");
             press(&mut f.app, KeyCode::Enter);
             settle(&mut f.app);
             assert!(!f.app.panels[0].is_list());

@@ -298,3 +298,94 @@ fn cd_to_a_hidden_file_shows_hidden_files_with_a_note() {
     assert_eq!(on(&app), ".h");
     assert!(app.panels[0].show_hidden);
 }
+
+#[test]
+fn the_lookup_runs_on_a_worker_and_the_load_follows() {
+    let (_t, mut app, root) = env();
+    press_mods(&mut app, KeyCode::Char('g'), CTRL);
+    type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.task.is_some(), "the disk is read off the UI thread");
+    assert!(at(&app, &root), "nothing moved yet");
+    settle(&mut app);
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+}
+
+#[test]
+fn a_task_already_running_is_said_and_nothing_is_started() {
+    let (_t, mut app, root) = env();
+    let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+    app.task = Some(BgTask {
+        rx,
+        kind: BgKind::OpenOsTrash,
+    });
+    go_no_wait(&mut app, "adir");
+    assert!(app.status.is_some(), "{:?}", app.status);
+    assert!(at(&app, &root));
+    drop(tx);
+}
+
+fn go_no_wait(app: &mut App, text: &str) {
+    press_mods(app, KeyCode::Char('g'), CTRL);
+    type_str(app, text);
+    press(app, KeyCode::Enter);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_named_with_a_backslash_or_quotes_wins_over_the_cleaner_name() {
+    let (_t, mut app, root) = env();
+    for n in ["My\\ File", "'draft'"] {
+        fs::write(root.join("adir").join(n), "x").unwrap();
+    }
+    fs::write(root.join("adir/My File"), "y").unwrap();
+    fs::write(root.join("adir/draft"), "y").unwrap();
+    for (typed, want) in [
+        (format!("{}/adir/My\\ File", root.display()), "My\\ File"),
+        (format!("{}/adir/'draft'", root.display()), "'draft'"),
+    ] {
+        go(&mut app, "~");
+        go(&mut app, &typed);
+        assert!(at(&app, &root.join("adir")), "{typed}");
+        assert_eq!(on(&app), want, "{typed}");
+    }
+}
+
+#[test]
+fn the_cursor_goes_to_the_name_the_disk_has() {
+    let (_t, mut app, root) = env();
+    fs::write(root.join("adir/readme.md"), "x").unwrap();
+    let blind = root.join("adir/README.MD").exists();
+    go(&mut app, &root.join("adir/README.MD").to_string_lossy());
+    assert!(at(&app, &root.join("adir")));
+    if blind {
+        assert_eq!(on(&app), "readme.md");
+        assert!(app.status.is_none(), "{:?}", app.status);
+    } else {
+        // a disk that tells the cases apart: not there
+        let note = app.status.clone().unwrap_or_default();
+        assert!(note.contains("README.MD"), "{note}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hidden_files_are_not_left_on_when_the_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, mut app, root) = env();
+    let dir = root.join("noread");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(".h"), "x").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+    if fs::read_dir(&dir).is_ok() {
+        // (root reads it anyway)
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    go(&mut app, &dir.join(".h").to_string_lossy());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!app.panels[0].show_hidden, "turned back off");
+    assert!(app.status.is_some());
+    assert!(at(&app, &root));
+}
