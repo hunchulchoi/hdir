@@ -110,9 +110,11 @@ pub enum Action {
     /// Show what takes the disk space (ncdu style) in the other panel's
     /// place: open or close (Alt+B).
     DiskUsage,
-    /// List the listening ports and their processes in the other panel's
-    /// place: open or close (Alt+M).
-    Ports,
+    /// The system monitor (overview, processes, listening ports) in the
+    /// other panel's place: open or close (Alt+M). `ports` was its name when
+    /// it showed only the listening ports.
+    #[serde(alias = "ports")]
+    Monitor,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).
@@ -468,7 +470,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::FollowLog, &["Shift+F3", "Alt+V"]),
     (A::DiskUsage, &["Alt+B"]),
-    (A::Ports, &["Alt+M"]),
+    (A::Monitor, &["Alt+M"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     (A::Pack, &["Alt+F5"]),
@@ -2540,24 +2542,26 @@ mod follow_keys_tests {
     }
 
     #[test]
-    fn the_ports_key_is_in_every_preset_and_takes_no_other_actions_key() {
+    fn the_monitor_key_is_in_every_preset_and_takes_no_other_actions_key() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
             assert_eq!(
                 look(&km, Context::Panel, KeyCode::Char('m'), ALT),
-                Some(Action::Ports),
+                Some(Action::Monitor),
                 "{name}"
             );
-            assert_eq!(km.keys_for(Context::Panel, Action::Ports).len(), 1);
+            assert_eq!(km.keys_for(Context::Panel, Action::Monitor).len(), 1);
             let others = km
                 .describe(Context::Panel)
                 .into_iter()
-                .filter(|(keys, a)| *a != Action::Ports && keys.contains("Alt+M"))
+                .filter(|(keys, a)| *a != Action::Monitor && keys.contains("Alt+M"))
                 .count();
             assert_eq!(others, 0, "{name}");
         }
-        assert_eq!(Action::from_name("ports"), Some(Action::Ports));
-        assert_eq!(Action::Ports.name(), "ports");
+        assert_eq!(Action::from_name("monitor"), Some(Action::Monitor));
+        assert_eq!(Action::Monitor.name(), "monitor");
+        // the name of the first version (the ports pane) in a config file still works
+        assert_eq!(Action::from_name("ports"), Some(Action::Monitor));
         let (_, warns) = build(&KeysConfig::default());
         assert!(warns.is_empty(), "{warns:?}");
     }

@@ -1,7 +1,10 @@
-//! Alt+M: the listening ports pane in the app.
+//! Alt+M: the system monitor pane in the app (its ports tab is the old
+//! ports pane, the processes tab ends and finds processes the same way).
 
 use super::*;
 use crate::follow_src::Follower;
+use crate::monitor::{ProcSnap, Snapshot as Sample, Worker};
+use crate::monitor_view::{MonitorPane, Tab};
 use crate::ports::{PortRow, Proto, RunError, Runner, Snapshot};
 use crate::ports_view::PortsPane;
 use std::sync::Mutex;
@@ -59,7 +62,17 @@ fn snap() -> Snapshot {
     }
 }
 
-fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> PortsPane {
+fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> MonitorPane {
+    let mut p = MonitorPane::with_parts(
+        Worker::detached(std::sync::mpsc::channel().1),
+        ports_pane(snap, spy, platform),
+        Tab::Ports,
+    );
+    p.focused = true;
+    p
+}
+
+fn ports_pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> PortsPane {
     let mut p = PortsPane::with_source(
         Box::new(move || {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -73,10 +86,43 @@ fn pane(snap: Snapshot, spy: &Arc<Spy>, platform: crate::ports::Platform) -> Por
     p
 }
 
+/// The processes tab over `procs`, as the app has it: the keys are the pane's.
+fn procs_env(procs: Vec<ProcSnap>) -> (TempDir, App, Arc<Spy>, std::sync::mpsc::Sender<Sample>) {
+    let (t, mut app, _f) = fixture_trash();
+    let spy = Arc::new(Spy::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut p = MonitorPane::with_parts(
+        Worker::detached(rx),
+        ports_pane(snap(), &spy, crate::ports::Platform::Mac),
+        Tab::Processes,
+    );
+    p.focused = true;
+    app.monitor = Some(p);
+    tx.send(Sample {
+        measured: true,
+        procs,
+        ..Sample::default()
+    })
+    .unwrap();
+    app.tick();
+    (t, app, spy, tx)
+}
+
+fn proc(pid: u32, name: &str) -> ProcSnap {
+    ProcSnap {
+        pid,
+        user: "hun".into(),
+        cpu: 1.0 + pid as f32 / 1000.0,
+        mem: 1000,
+        name: name.into(),
+        cmd: String::new(),
+    }
+}
+
 fn env_with(snap: Snapshot) -> (TempDir, App, Arc<Spy>) {
     let (t, mut app, _f) = fixture_trash();
     let spy = Arc::new(Spy::default());
-    app.ports = Some(pane(snap, &spy, crate::ports::Platform::Linux));
+    app.monitor = Some(pane(snap, &spy, crate::ports::Platform::Linux));
     app.tick();
     (t, app, spy)
 }
@@ -127,20 +173,20 @@ fn wait_status(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
 fn alt_m_opens_and_closes_the_pane_and_it_has_the_keys() {
     let (_t, mut app, _f) = fixture_trash();
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    let p = app.ports.as_ref().expect("opened");
+    let p = app.monitor.as_ref().expect("opened");
     assert!(p.focused);
     assert!(app.du.is_none() && app.follow.is_none());
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.ports.is_none(), "the key again closes it");
+    assert!(app.monitor.is_none(), "the key again closes it");
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     press(&mut app, KeyCode::Esc);
-    assert!(app.ports.is_none() && app.running, "Esc closes it");
+    assert!(app.monitor.is_none() && app.running, "Esc closes it");
     // Alt+M from the file panel closes it too
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     press(&mut app, KeyCode::Tab);
-    assert!(!app.ports.as_ref().unwrap().focused);
+    assert!(!app.monitor.as_ref().unwrap().focused);
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.ports.is_none());
+    assert!(app.monitor.is_none());
 }
 
 #[test]
@@ -151,11 +197,11 @@ fn it_excludes_the_disk_usage_and_follow_panes_both_ways() {
     // the du pane has the keys: the panel's key needs the focus there first
     press(&mut app, KeyCode::Tab);
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.ports.is_some() && app.du.is_none());
+    assert!(app.monitor.is_some() && app.du.is_none());
     // the pane has the keys: close it, then the du key from the panel
     press(&mut app, KeyCode::Tab);
     press_mods(&mut app, KeyCode::Char('b'), ALT);
-    assert!(app.du.is_some() && app.ports.is_none());
+    assert!(app.du.is_some() && app.monitor.is_none());
     press(&mut app, KeyCode::Tab);
     press_mods(&mut app, KeyCode::Char('m'), ALT);
     assert!(app.du.is_none());
@@ -168,7 +214,7 @@ fn it_excludes_the_disk_usage_and_follow_panes_both_ways() {
         Follower::detached(rx),
     ));
     press_mods(&mut app, KeyCode::Char('m'), ALT);
-    assert!(app.ports.is_some() && app.follow.is_none());
+    assert!(app.monitor.is_some() && app.follow.is_none());
 }
 
 #[test]
@@ -177,7 +223,7 @@ fn the_rows_show_in_the_other_panels_place_beside_the_file_panel() {
     let right = cols(&mut app, 100, 20, 50, 100);
     let left = cols(&mut app, 100, 20, 0, 50);
     assert!(
-        right.contains(crate::i18n::t("열린 포트", "Listening ports")),
+        right.contains(&format!("[{}]", Tab::Ports.label())),
         "{right}"
     );
     assert!(
@@ -192,11 +238,11 @@ fn the_rows_show_in_the_other_panels_place_beside_the_file_panel() {
 fn full_screen_comes_with_the_view_key_and_a_narrow_window() {
     let (_t, mut app, _spy) = env_with(snap());
     press(&mut app, KeyCode::F(3));
-    assert!(app.ports.as_ref().unwrap().full);
+    assert!(app.monitor.as_ref().unwrap().full);
     let all = cols(&mut app, 100, 20, 0, 100);
     assert!(all.contains("sshd") && !all.contains("SubDir"), "{all}");
     press(&mut app, KeyCode::Esc);
-    assert!(!app.ports.as_ref().unwrap().full && app.ports.is_some());
+    assert!(!app.monitor.as_ref().unwrap().full && app.monitor.is_some());
     // too narrow for two halves
     let narrow = cols(&mut app, 50, 20, 0, 50);
     assert!(narrow.contains("sshd"), "{narrow}");
@@ -223,8 +269,11 @@ fn f8_asks_with_cancel_chosen_and_a_bare_enter_runs_nothing() {
     );
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
-    assert!(app.ports.is_some());
-    assert!(!app.ports.as_ref().unwrap().busy(), "no worker was started");
+    assert!(app.monitor.is_some());
+    assert!(
+        !app.monitor.as_ref().unwrap().busy(),
+        "no worker was started"
+    );
     assert!(spy.asked.lock().unwrap().is_empty(), "nothing ran");
 }
 
@@ -290,23 +339,23 @@ fn enter_moves_the_file_panel_to_the_working_folder_of_the_process() {
     let (t, mut app, spy) = env_with(snap());
     let dir = t.path().join("adir");
     spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
-    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
     app.tick();
     press(&mut app, KeyCode::Enter);
     wait_status(&mut app, "no move", |a| {
         crate::platform::same_dir(&a.panels[a.active].cwd, &dir)
     });
     assert!(
-        !app.ports.as_ref().unwrap().focused,
+        !app.monitor.as_ref().unwrap().focused,
         "the keys are the panel's again"
     );
-    assert!(app.ports.is_some(), "the pane stays");
+    assert!(app.monitor.is_some(), "the pane stays");
 }
 
 #[test]
 fn a_working_folder_that_cannot_be_read_is_said_in_the_status_line() {
     let (_t, mut app, spy) = env_with(snap());
-    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Windows));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Windows));
     app.tick();
     let here = app.panels[app.active].cwd.clone();
     press(&mut app, KeyCode::Enter);
@@ -319,14 +368,14 @@ fn a_working_folder_that_cannot_be_read_is_said_in_the_status_line() {
 
 #[test]
 fn the_key_is_in_the_command_palette_and_can_be_remapped() {
-    let (_t, mut app) = configured("[keys.bind]\nports = [\"Ctrl+G\"]\n", Some("truecolor"));
+    let (_t, mut app) = configured("[keys.bind]\nmonitor = [\"Ctrl+G\"]\n", Some("truecolor"));
     press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
-    assert!(app.ports.is_some());
+    assert!(app.monitor.is_some());
     assert_eq!(
-        crate::palette::offer(Action::Ports),
+        crate::palette::offer(Action::Monitor),
         crate::palette::Offer::Yes
     );
-    assert!(crate::palette::ORDER.contains(&Action::Ports));
+    assert!(crate::palette::ORDER.contains(&Action::Monitor));
 }
 
 #[test]
@@ -360,7 +409,7 @@ fn the_folder_goes_to_the_panel_that_asked_even_if_the_focus_moved_on() {
     let (t, mut app, spy) = env_with(snap());
     let dir = t.path().join("adir");
     spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
-    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
     app.tick();
     let other_before = app.panels[1].cwd.clone();
     assert_eq!(app.active, 0);
@@ -379,7 +428,7 @@ fn a_remote_or_trash_panel_is_not_switched_to_a_local_folder() {
     let (t, mut app, spy) = env_with(snap());
     let dir = t.path().join("adir");
     spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
-    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
     app.tick();
     let cmd = crate::testutil::FakeStreamCmd::new();
     app.panels[0].location = Location::Remote(cmd.session());
@@ -392,13 +441,206 @@ fn a_remote_or_trash_panel_is_not_switched_to_a_local_folder() {
     let (t, mut app, spy) = env_with(snap());
     let dir = t.path().join("adir");
     spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
-    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.monitor = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
     app.tick();
     app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
     let here = app.panels[0].cwd.clone();
-    app.ports.as_mut().unwrap().focused = true;
+    app.monitor.as_mut().unwrap().focused = true;
     press(&mut app, KeyCode::Enter);
     wait_status(&mut app, "no message", |a| a.status.is_some());
     assert!(app.trash_views[0].is_some(), "the trash view stays");
     assert!(crate::platform::same_dir(&app.panels[0].cwd, &here));
+}
+
+#[test]
+fn the_first_versions_name_of_the_key_in_a_config_still_binds_it() {
+    let (_t, mut app) = configured("[keys.bind]\nports = [\"Ctrl+G\"]\n", Some("truecolor"));
+    press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+    assert!(app.monitor.is_some());
+}
+
+#[test]
+fn a_new_pane_opens_on_the_overview_and_on_the_tab_it_had_last() {
+    let (_t, mut app, _f) = fixture_trash();
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Overview);
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Processes);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_none());
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Processes);
+    // the same when it is closed with its key from the panel
+    press(&mut app, KeyCode::Char(']'));
+    press(&mut app, KeyCode::Tab);
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert!(app.monitor.is_none());
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert_eq!(app.monitor.as_ref().unwrap().tab(), Tab::Ports);
+}
+
+#[test]
+fn the_overview_is_drawn_in_the_other_panels_place_with_the_tab_in_the_title() {
+    let (_t, mut app, _f) = fixture_trash();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spy = Arc::new(Spy::default());
+    let mut p = MonitorPane::with_parts(
+        Worker::detached(rx),
+        ports_pane(snap(), &spy, crate::ports::Platform::Linux),
+        Tab::Overview,
+    );
+    p.focused = true;
+    app.monitor = Some(p);
+    // nothing sampled yet: it says so
+    let right = cols(&mut app, 100, 24, 50, 100);
+    assert!(
+        right.contains(crate::i18n::t("측정 중…", "measuring…")),
+        "{right}"
+    );
+    tx.send(Sample {
+        measured: true,
+        cpu_total: 42.5,
+        cpu_cores: vec![10.0, 20.0],
+        mem_total: 8 << 30,
+        mem_used: 2 << 30,
+        procs: vec![proc(77, "gamma")],
+        ..Sample::default()
+    })
+    .unwrap();
+    app.tick();
+    let right = cols(&mut app, 100, 24, 50, 100);
+    let left = cols(&mut app, 100, 24, 0, 50);
+    assert!(
+        right.contains("[개요]") || right.contains("[Overview]"),
+        "{right}"
+    );
+    assert!(
+        right.contains("42.5%") && right.contains("gamma"),
+        "{right}"
+    );
+    assert!(left.contains("adir") && left.contains("SubDir"), "{left}");
+}
+
+#[test]
+fn f8_in_the_process_list_asks_with_cancel_chosen_and_a_bare_enter_runs_nothing() {
+    let (_t, mut app, spy, _tx) = procs_env(vec![proc(500, "alpha"), proc(600, "beta")]);
+    press(&mut app, KeyCode::F(8));
+    assert!(
+        matches!(
+            &app.dialog,
+            Some((
+                Dialog::Choice {
+                    danger: true,
+                    selected: 1,
+                    ..
+                },
+                PendingAction::KillProcess { pid: 600, .. }
+            ))
+        ),
+        "the busiest first, the two-button question with Cancel chosen"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none() && app.monitor.is_some());
+    assert!(
+        !app.monitor.as_ref().unwrap().busy(),
+        "no worker was started"
+    );
+    assert!(spy.asked.lock().unwrap().is_empty(), "nothing ran");
+}
+
+#[test]
+fn confirming_in_the_process_list_rechecks_the_name_then_sends_the_signal() {
+    let (_t, mut app, spy, _tx) = procs_env(vec![proc(500, "alpha"), proc(600, "beta")]);
+    // 600 is somebody else now
+    spy.answer("ps", Ok("bash\n".into()));
+    press(&mut app, KeyCode::F(8));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no answer", |a| a.status.is_some());
+    assert!(!spy.ran("kill"), "no signal for a reused pid");
+    // the same process: the signal goes
+    app.status = None;
+    spy.answer("ps", Ok("beta\n".into()));
+    press(&mut app, KeyCode::F(8));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no answer", |a| a.status.is_some());
+    assert_eq!(
+        spy.asked.lock().unwrap().last().unwrap(),
+        &["kill", "-TERM", "600"]
+    );
+}
+
+#[test]
+fn the_guarded_processes_in_the_list_are_refused_without_a_question() {
+    let me = std::process::id();
+    let (_t, mut app, spy, _tx) = procs_env(vec![proc(1, "init"), proc(me, "hdir")]);
+    for _ in 0..2 {
+        app.status = None;
+        press(&mut app, KeyCode::F(8));
+        assert!(app.dialog.is_none() && app.status.is_some());
+        press(&mut app, KeyCode::Down);
+    }
+    assert!(spy.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn enter_in_the_process_list_moves_the_panel_that_asked() {
+    let (t, mut app, spy, _tx) = procs_env(vec![proc(700, "alpha")]);
+    let dir = t.path().join("adir");
+    spy.answer("lsof", Ok(format!("p700\nfcwd\nn{}\n", dir.display())));
+    let other_before = app.panels[1].cwd.clone();
+    assert_eq!(app.active, 0);
+    press(&mut app, KeyCode::Enter);
+    // the answer is not taken yet: the user switches panels meanwhile
+    app.active = 1;
+    wait_status(&mut app, "no move", |a| {
+        crate::platform::same_dir(&a.panels[0].cwd, &dir)
+    });
+    assert!(crate::platform::same_dir(&app.panels[1].cwd, &other_before));
+    assert!(app.monitor.is_some(), "the pane stays");
+}
+
+#[test]
+fn closing_the_monitor_ends_its_sampling_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Live(Arc<AtomicUsize>);
+    impl crate::monitor::Sampler for Live {
+        fn sample(&mut self) -> Sample {
+            Sample::default()
+        }
+    }
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let (_t, mut app, _f) = fixture_trash();
+    let live = Arc::new(AtomicUsize::new(0));
+    let l = Arc::clone(&live);
+    let worker = Worker::spawn(
+        move || {
+            l.fetch_add(1, Ordering::SeqCst);
+            Box::new(Live(l))
+        },
+        Duration::from_millis(5),
+    );
+    let spy = Arc::new(Spy::default());
+    let mut p = MonitorPane::with_parts(
+        worker,
+        ports_pane(snap(), &spy, crate::ports::Platform::Linux),
+        Tab::Overview,
+    );
+    p.focused = true;
+    app.monitor = Some(p);
+    wait_status(&mut app, "no thread", |_| live.load(Ordering::SeqCst) == 1);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.monitor.is_none());
+    wait_status(&mut app, "thread still sampling", |_| {
+        live.load(Ordering::SeqCst) == 0
+    });
 }

@@ -1,0 +1,571 @@
+//! The system monitor's data: what one sample of the machine looks like
+//! (CPU, memory, disks, network, processes), the trait that takes a sample,
+//! the real sampler (sysinfo) and the worker thread that samples every
+//! second while the pane is open.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+/// Disk (volume) usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSnap {
+    pub name: String,
+    pub mount: String,
+    pub used: u64,
+    pub total: u64,
+}
+
+/// One network interface: bytes per second since the last sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetSnap {
+    pub name: String,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcSnap {
+    pub pid: u32,
+    pub user: String,
+    /// Percent of one core (above 100 with several busy threads).
+    pub cpu: f32,
+    /// Resident memory, bytes.
+    pub mem: u64,
+    pub name: String,
+    /// The command line (empty when the system does not tell).
+    pub cmd: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    /// CPU and rates need two samples: false for the first.
+    pub measured: bool,
+    pub cpu_total: f32,
+    pub cpu_cores: Vec<f32>,
+    /// Load average (1, 5, 15 minutes); unix only.
+    pub load: Option<(f64, f64, f64)>,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    pub disks: Vec<DiskSnap>,
+    pub nets: Vec<NetSnap>,
+    pub uptime: u64,
+    pub procs: Vec<ProcSnap>,
+    /// The sampler could not start (the text says why).
+    pub error: Option<String>,
+}
+
+impl Snapshot {
+    /// Bytes per second received and sent, summed over the interfaces
+    /// that go outside (not the loopback).
+    pub fn net_total(&self) -> (u64, u64) {
+        let outside = self.nets.iter().filter(|n| !is_loopback(&n.name));
+        outside.fold((0, 0), |(r, t), n| (r + n.rx, t + n.tx))
+    }
+}
+
+pub fn is_loopback(name: &str) -> bool {
+    name == "lo" || name == "lo0" || name.starts_with("Loopback")
+}
+
+/// Takes samples. It runs on the worker thread only.
+pub trait Sampler: Send {
+    fn sample(&mut self) -> Snapshot;
+}
+
+/// The worker that samples every `every` while it is alive. Dropping it
+/// tells the thread to end; the thread ends when its sample in hand is done.
+pub struct Worker {
+    rx: Receiver<Snapshot>,
+    _stop: Sender<()>,
+}
+
+impl Worker {
+    /// `make` runs on the new thread: starting a sampler asks the system
+    /// for lists, and the screen does not wait for that.
+    pub fn spawn(
+        make: impl FnOnce() -> Box<dyn Sampler> + Send + 'static,
+        every: Duration,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut sampler = make();
+            loop {
+                if tx.send(sampler.sample()).is_err() {
+                    break;
+                }
+                // the wait ends at once when the worker is dropped
+                match stopped.recv_timeout(every) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+            }
+        });
+        Self { rx, _stop: stop }
+    }
+
+    /// A worker fed by the test, not by a thread.
+    #[cfg(test)]
+    pub fn detached(rx: Receiver<Snapshot>) -> Self {
+        let (stop, _) = mpsc::channel();
+        Self { rx, _stop: stop }
+    }
+
+    /// The newest sample that came since the last call.
+    pub fn latest(&self) -> Option<Snapshot> {
+        let mut last = None;
+        while let Ok(s) = self.rx.try_recv() {
+            last = Some(s);
+        }
+        last
+    }
+}
+
+/// The real sampler: sysinfo.
+pub struct SysinfoSampler {
+    sys: sysinfo::System,
+    disks: sysinfo::Disks,
+    nets: sysinfo::Networks,
+    users: sysinfo::Users,
+    last_net: Option<std::time::Instant>,
+    samples: u32,
+}
+
+impl SysinfoSampler {
+    pub fn new() -> Result<Self, String> {
+        let err = |e: sysinfo::Error| e.to_string();
+        Ok(Self {
+            sys: sysinfo::System::new().map_err(err)?,
+            disks: sysinfo::Disks::new_with_refreshed_list().map_err(err)?,
+            nets: sysinfo::Networks::new_with_refreshed_list().map_err(err)?,
+            users: sysinfo::Users::new_with_refreshed_list().map_err(err)?,
+            last_net: None,
+            samples: 0,
+        })
+    }
+}
+
+impl Sampler for SysinfoSampler {
+    fn sample(&mut self) -> Snapshot {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+        self.samples += 1;
+        let measured = self.samples > 1;
+        self.sys.refresh_cpu_all();
+        self.sys.refresh_memory();
+        let kind = ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_cpu()
+            .with_memory()
+            .with_user(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet);
+        self.sys
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        // the list of volumes changes rarely; the numbers now and then
+        if self.samples.is_multiple_of(5) {
+            self.disks.refresh(true);
+        }
+        self.nets.refresh(true);
+        let now = std::time::Instant::now();
+        let secs = self
+            .last_net
+            .replace(now)
+            .map_or(1.0, |t| t.elapsed().as_secs_f64().max(0.2));
+        let per_sec = |n: u64| (n as f64 / secs) as u64;
+        let mut nets: Vec<NetSnap> = self
+            .nets
+            .iter()
+            .map(|(name, d)| NetSnap {
+                name: name.to_string_lossy().into_owned(),
+                rx: if measured { per_sec(d.received()) } else { 0 },
+                tx: if measured {
+                    per_sec(d.transmitted())
+                } else {
+                    0
+                },
+            })
+            .collect();
+        nets.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut disks: Vec<DiskSnap> = Vec::new();
+        for d in &self.disks {
+            let total = d.total_space();
+            let used = total.saturating_sub(d.available_space());
+            // volumes of one container report the same numbers
+            if total == 0 || disks.iter().any(|x| x.total == total && x.used == used) {
+                continue;
+            }
+            disks.push(DiskSnap {
+                name: d.name().to_string_lossy().into_owned(),
+                mount: d.mount_point().to_string_lossy().into_owned(),
+                used,
+                total,
+            });
+        }
+        let procs = self
+            .sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| ProcSnap {
+                pid: pid.as_u32(),
+                user: p
+                    .user_id()
+                    .map(|uid| {
+                        self.users
+                            .get_user_by_id(uid)
+                            .map_or_else(|| uid.to_string(), |u| u.name().to_string())
+                    })
+                    .unwrap_or_default(),
+                cpu: if measured { p.cpu_usage() } else { 0.0 },
+                mem: p.memory(),
+                name: p.name().to_string_lossy().into_owned(),
+                cmd: p
+                    .cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(300)
+                    .collect(),
+            })
+            .collect();
+        Snapshot {
+            measured,
+            cpu_total: self.sys.global_cpu_usage(),
+            cpu_cores: self.sys.cpus().iter().map(|c| c.usage()).collect(),
+            load: load_average(),
+            mem_used: self.sys.used_memory(),
+            mem_total: self.sys.total_memory(),
+            swap_used: self.sys.used_swap(),
+            swap_total: self.sys.total_swap(),
+            disks,
+            nets,
+            uptime: sysinfo::System::uptime().unwrap_or(0),
+            procs,
+            error: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn load_average() -> Option<(f64, f64, f64)> {
+    sysinfo::System::load_average()
+        .ok()
+        .map(|l| (l.one, l.five, l.fifteen))
+}
+
+#[cfg(not(unix))]
+fn load_average() -> Option<(f64, f64, f64)> {
+    None
+}
+
+/// What the pane uses when sampling cannot start: a snapshot that says why.
+struct Failed(String);
+
+impl Sampler for Failed {
+    fn sample(&mut self) -> Snapshot {
+        Snapshot {
+            error: Some(self.0.clone()),
+            ..Snapshot::default()
+        }
+    }
+}
+
+/// The sampler of this computer, made on the worker thread.
+pub fn system_sampler() -> Box<dyn Sampler> {
+    match SysinfoSampler::new() {
+        Ok(s) => Box::new(s),
+        Err(e) => Box::new(Failed(e)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Cpu,
+    Mem,
+    Pid,
+    Name,
+}
+
+/// Indexes of `procs` in the order of `key` (biggest first for CPU and
+/// memory, smallest first for PID and name), reversed when asked.
+pub fn sort_order(procs: &[ProcSnap], key: SortKey, reverse: bool) -> Vec<usize> {
+    use std::cmp::Ordering;
+    let mut order: Vec<usize> = (0..procs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (x, y) = (&procs[a], &procs[b]);
+        let by = match key {
+            SortKey::Cpu => y.cpu.total_cmp(&x.cpu),
+            SortKey::Mem => y.mem.cmp(&x.mem),
+            SortKey::Pid => Ordering::Equal,
+            SortKey::Name => x.name.to_lowercase().cmp(&y.name.to_lowercase()),
+        };
+        by.then(x.pid.cmp(&y.pid))
+    });
+    if reverse {
+        order.reverse();
+    }
+    order
+}
+
+/// Whether the process shows for the filter (`needle` lowercase): its name
+/// or its PID contains it.
+pub fn matches(p: &ProcSnap, needle: &str) -> bool {
+    needle.is_empty()
+        || p.pid.to_string().contains(needle)
+        || p.name.to_lowercase().contains(needle)
+}
+
+/// The `n` busiest processes.
+pub fn top_by_cpu(procs: &[ProcSnap], n: usize) -> Vec<&ProcSnap> {
+    let order = sort_order(procs, SortKey::Cpu, false);
+    order.into_iter().take(n).map(|i| &procs[i]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    fn proc(pid: u32, name: &str, cpu: f32, mem: u64) -> ProcSnap {
+        ProcSnap {
+            pid,
+            user: "u".into(),
+            cpu,
+            mem,
+            name: name.into(),
+            cmd: String::new(),
+        }
+    }
+
+    fn procs() -> Vec<ProcSnap> {
+        vec![
+            proc(30, "zsh", 1.0, 500),
+            proc(10, "Node 서버", 80.5, 9000),
+            proc(20, "alpha", 80.5, 100),
+            proc(5, "Beta", 0.0, 7000),
+        ]
+    }
+
+    fn pids(p: &[ProcSnap], order: &[usize]) -> Vec<u32> {
+        order.iter().map(|&i| p[i].pid).collect()
+    }
+
+    /// Counts its samples; the live count goes down when the thread lets it go.
+    struct Fake {
+        n: u32,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl Fake {
+        fn new(live: &Arc<AtomicUsize>) -> Box<Self> {
+            live.fetch_add(1, Ordering::SeqCst);
+            Box::new(Self {
+                n: 0,
+                live: Arc::clone(live),
+            })
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Sampler for Fake {
+        fn sample(&mut self) -> Snapshot {
+            self.n += 1;
+            Snapshot {
+                measured: self.n > 1,
+                uptime: u64::from(self.n),
+                ..Snapshot::default()
+            }
+        }
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_worker_samples_at_once_and_then_every_interval() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let w = Worker::spawn(
+            {
+                let live = Arc::clone(&live);
+                move || Fake::new(&live)
+            },
+            Duration::from_millis(20),
+        );
+        let mut seen = Vec::new();
+        wait_for("three samples", || {
+            seen.extend(w.latest().map(|s| s.uptime));
+            seen.len() >= 3
+        });
+        assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
+    }
+
+    #[test]
+    fn the_first_sample_is_not_measured_and_the_next_is() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let w = Worker::spawn(
+            {
+                let live = Arc::clone(&live);
+                move || Fake::new(&live)
+            },
+            Duration::from_millis(5),
+        );
+        let mut first = None;
+        let mut later = None;
+        wait_for("two samples", || {
+            if let Some(s) = w.latest() {
+                if s.uptime == 1 {
+                    first = Some(s.measured);
+                } else if s.uptime >= 2 {
+                    later = Some(s.measured);
+                }
+            }
+            first.is_some() && later.is_some()
+        });
+        assert_eq!((first, later), (Some(false), Some(true)));
+    }
+
+    #[test]
+    fn dropping_the_worker_ends_its_thread_and_lets_the_sampler_go() {
+        let live = Arc::new(AtomicUsize::new(0));
+        // an interval that would sleep for an hour: the stop must wake it
+        let w = Worker::spawn(
+            {
+                let live = Arc::clone(&live);
+                move || Fake::new(&live)
+            },
+            Duration::from_secs(3600),
+        );
+        wait_for("a sample", || w.latest().is_some());
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(w);
+        wait_for("the thread is gone", || live.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn processes_sort_by_each_key_and_reverse() {
+        let p = procs();
+        // CPU: busiest first, ties by pid
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Cpu, false)),
+            [10, 20, 30, 5]
+        );
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Cpu, true)),
+            [5, 30, 20, 10]
+        );
+        // memory: biggest first
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Mem, false)),
+            [10, 5, 30, 20]
+        );
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Mem, true)),
+            [20, 30, 5, 10]
+        );
+        // PID: smallest first
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Pid, false)),
+            [5, 10, 20, 30]
+        );
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Pid, true)),
+            [30, 20, 10, 5]
+        );
+        // name: a to z without regard to case
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Name, false)),
+            [20, 5, 10, 30]
+        );
+        assert_eq!(
+            pids(&p, &sort_order(&p, SortKey::Name, true)),
+            [30, 10, 5, 20]
+        );
+        assert!(sort_order(&[], SortKey::Cpu, false).is_empty());
+    }
+
+    #[test]
+    fn the_filter_matches_a_name_in_any_case_or_a_pid() {
+        let p = procs();
+        assert!(matches(&p[1], "node"));
+        assert!(matches(&p[1], "서버"));
+        assert!(matches(&p[1], "10"));
+        assert!(matches(&p[3], "beta"));
+        assert!(!matches(&p[3], "zsh"));
+        assert!(matches(&p[0], ""));
+    }
+
+    #[test]
+    fn the_top_processes_are_the_busiest_ones() {
+        let p = procs();
+        let top: Vec<u32> = top_by_cpu(&p, 3).iter().map(|x| x.pid).collect();
+        assert_eq!(top, [10, 20, 30]);
+        assert_eq!(top_by_cpu(&p, 10).len(), 4);
+        assert!(top_by_cpu(&[], 5).is_empty());
+    }
+
+    /// The real thing, once: two samples of this computer.
+    #[test]
+    fn the_system_sampler_sees_this_computer_and_this_process() {
+        let mut s = SysinfoSampler::new().expect("sysinfo starts");
+        let first = s.sample();
+        assert!(!first.measured, "the first sample has no CPU yet");
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let snap = s.sample();
+        assert!(snap.measured);
+        assert!(snap.error.is_none());
+        assert!(!snap.cpu_cores.is_empty());
+        assert!(snap.cpu_total >= 0.0);
+        assert!(snap.mem_total > 0 && snap.mem_used <= snap.mem_total);
+        assert!(snap.swap_used <= snap.swap_total);
+        assert!(snap.uptime > 0);
+        assert_eq!(snap.load.is_some(), cfg!(unix));
+        assert!(snap.disks.iter().all(|d| d.total > 0 && d.used <= d.total));
+        let me = snap
+            .procs
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("this process is listed");
+        assert!(!me.name.is_empty() && me.mem > 0);
+        assert!(!me.user.is_empty());
+    }
+
+    #[test]
+    fn a_sampler_that_cannot_start_says_why_in_its_snapshot() {
+        let snap = Failed("no access".into()).sample();
+        assert_eq!(snap.error.as_deref(), Some("no access"));
+        assert!(!snap.measured);
+    }
+
+    #[test]
+    fn the_net_total_sums_the_interfaces_except_the_loopback() {
+        let net = |name: &str, rx, tx| NetSnap {
+            name: name.into(),
+            rx,
+            tx,
+        };
+        let s = Snapshot {
+            nets: vec![
+                net("a", 1, 2),
+                net("b", 10, 20),
+                net("lo", 1000, 1000),
+                net("lo0", 5, 5),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(s.net_total(), (11, 22));
+    }
+}
