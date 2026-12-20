@@ -1014,26 +1014,37 @@ fn rsync_transfers_special_names_and_conflicts() {
         .trim_end()
         .to_string();
     assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
-    let names = [
+    let safe_names = [
         "space name.txt",
         "it's quote.txt",
-        "report[1].txt",
-        "star*name.txt",
         "-leading-dash.txt",
         "한글 파일.txt",
     ];
+    let glob_names = ["report[1].txt", "star*name.txt"];
+    let decoy = "report1.txt";
+    let mut all_remote_files: Vec<String> = safe_names
+        .iter()
+        .chain(glob_names.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+    all_remote_files.push(decoy.to_string());
     let _x = RsyncTmp {
         cmd: Arc::clone(&cmd),
         target: target.clone(),
         dir: dir.clone(),
-        files: names.iter().map(|s| (*s).to_string()).collect(),
+        files: all_remote_files,
     };
     let q = |p: &str| String::from_utf8(sh_quote(p.as_bytes())).unwrap();
     assert_eq!(
         remote(
             &cmd,
             &target,
-            format!("cd -- {} && mkdir up", q(&dir)).as_bytes()
+            format!(
+                "cd -- {} && mkdir up && printf 'decoy' > up/{}",
+                q(&dir),
+                q(decoy)
+            )
+            .as_bytes()
         )
         .code,
         Some(0)
@@ -1041,7 +1052,7 @@ fn rsync_transfers_special_names_and_conflicts() {
 
     let local_src = tempfile::tempdir().unwrap();
     let local_dst = tempfile::tempdir().unwrap();
-    for (i, n) in names.iter().enumerate() {
+    for (i, n) in safe_names.iter().chain(glob_names.iter()).enumerate() {
         std::fs::write(local_src.path().join(n), format!("body-{i}")).unwrap();
     }
     let rsync_cfg = RsyncConfig {
@@ -1052,12 +1063,12 @@ fn rsync_transfers_special_names_and_conflicts() {
         exclude: Vec::new(),
     };
 
-    // Upload all special names
-    let up_spec = TransferSpec {
+    // 1. Rsync-safe batch: must actually run via rsync on both upload and download.
+    let up_safe = TransferSpec {
         kind: JobKind::Copy,
         src: Side::Local,
         src_dir: local_src.path().to_path_buf(),
-        names: names.iter().map(OsString::from).collect(),
+        names: safe_names.iter().map(OsString::from).collect(),
         dst: Side::Remote(Arc::clone(&s)),
         dest_dir: PathBuf::from(&dir).join("up"),
         trash: hdir::trash::system_store(),
@@ -1067,10 +1078,14 @@ fn rsync_transfers_special_names_and_conflicts() {
         cancel: AtomicBool::new(false),
         conflicts: 0,
     };
-    let r_up = run(&up_spec, &mut c_up);
+    let r_up = run(&up_safe, &mut c_up);
     assert_eq!(r_up.outcome, OpOutcome::Done, "{:?}", r_up.warnings);
-    assert_eq!(r_up.copied, names.len(), "{r_up:?}");
-    for (i, n) in names.iter().enumerate() {
+    assert!(
+        hdir::transfer::last_run_used_rsync(),
+        "rsync-safe upload should use rsync"
+    );
+    assert_eq!(r_up.copied, safe_names.len(), "{r_up:?}");
+    for (i, n) in safe_names.iter().enumerate() {
         let got = remote(
             &cmd,
             &target,
@@ -1079,12 +1094,11 @@ fn rsync_transfers_special_names_and_conflicts() {
         assert_eq!(got.stdout, format!("body-{i}").as_bytes(), "remote {n}");
     }
 
-    // Download all special names into fresh local dir
-    let down_spec = TransferSpec {
+    let down_safe = TransferSpec {
         kind: JobKind::Copy,
         src: Side::Remote(Arc::clone(&s)),
         src_dir: PathBuf::from(&dir).join("up"),
-        names: names.iter().map(OsString::from).collect(),
+        names: safe_names.iter().map(OsString::from).collect(),
         dst: Side::Local,
         dest_dir: local_dst.path().to_path_buf(),
         trash: hdir::trash::system_store(),
@@ -1094,10 +1108,14 @@ fn rsync_transfers_special_names_and_conflicts() {
         cancel: AtomicBool::new(false),
         conflicts: 0,
     };
-    let r_down = run(&down_spec, &mut c_down);
+    let r_down = run(&down_safe, &mut c_down);
     assert_eq!(r_down.outcome, OpOutcome::Done, "{:?}", r_down.warnings);
-    assert_eq!(r_down.copied, names.len(), "{r_down:?}");
-    for (i, n) in names.iter().enumerate() {
+    assert!(
+        hdir::transfer::last_run_used_rsync(),
+        "rsync-safe download should use rsync"
+    );
+    assert_eq!(r_down.copied, safe_names.len(), "{r_down:?}");
+    for (i, n) in safe_names.iter().enumerate() {
         assert_eq!(
             std::fs::read_to_string(local_dst.path().join(n)).unwrap(),
             format!("body-{i}"),
@@ -1105,8 +1123,62 @@ fn rsync_transfers_special_names_and_conflicts() {
         );
     }
 
-    // Existing-destination conflict: must NOT silently overwrite; falls back to
-    // built-in conflict flow and respects Skip.
+    // 2. Glob batch: upload then download; download must fall back to built-in
+    // so server-side globbing never pulls decoy `report1.txt`.
+    let up_glob = TransferSpec {
+        kind: JobKind::Copy,
+        src: Side::Local,
+        src_dir: local_src.path().to_path_buf(),
+        names: glob_names.iter().map(OsString::from).collect(),
+        dst: Side::Remote(Arc::clone(&s)),
+        dest_dir: PathBuf::from(&dir).join("up"),
+        trash: hdir::trash::system_store(),
+        rsync: rsync_cfg.clone(),
+    };
+    let mut c_ug = SkipCtl {
+        cancel: AtomicBool::new(false),
+        conflicts: 0,
+    };
+    let r_ug = run(&up_glob, &mut c_ug);
+    assert_eq!(r_ug.outcome, OpOutcome::Done, "{:?}", r_ug.warnings);
+    assert_eq!(r_ug.copied, glob_names.len(), "{r_ug:?}");
+
+    let down_glob = TransferSpec {
+        kind: JobKind::Copy,
+        src: Side::Remote(Arc::clone(&s)),
+        src_dir: PathBuf::from(&dir).join("up"),
+        names: glob_names.iter().map(OsString::from).collect(),
+        dst: Side::Local,
+        dest_dir: local_dst.path().to_path_buf(),
+        trash: hdir::trash::system_store(),
+        rsync: rsync_cfg.clone(),
+    };
+    let mut c_dg = SkipCtl {
+        cancel: AtomicBool::new(false),
+        conflicts: 0,
+    };
+    let r_dg = run(&down_glob, &mut c_dg);
+    assert_eq!(r_dg.outcome, OpOutcome::Done, "{:?}", r_dg.warnings);
+    assert!(
+        !hdir::transfer::last_run_used_rsync(),
+        "glob download must fall back to built-in transfer"
+    );
+    assert_eq!(r_dg.copied, glob_names.len(), "{r_dg:?}");
+    assert!(
+        !local_dst.path().join(decoy).exists(),
+        "decoy report1.txt must not be pulled by report[1].txt"
+    );
+    for (idx, n) in glob_names.iter().enumerate() {
+        let i = safe_names.len() + idx;
+        assert_eq!(
+            std::fs::read_to_string(local_dst.path().join(n)).unwrap(),
+            format!("body-{i}"),
+            "local {n}"
+        );
+    }
+
+    // 3. Existing-destination conflict: must NOT silently overwrite; falls back
+    // to built-in conflict flow and respects Skip.
     std::fs::write(local_dst.path().join("space name.txt"), "local-newer").unwrap();
     let mut c_conflict = SkipCtl {
         cancel: AtomicBool::new(false),
@@ -1124,6 +1196,7 @@ fn rsync_transfers_special_names_and_conflicts() {
     };
     let r_conflict = run(&conflict_spec, &mut c_conflict);
     assert_eq!(r_conflict.outcome, OpOutcome::Done);
+    assert!(!hdir::transfer::last_run_used_rsync());
     assert_eq!(c_conflict.conflicts, 1, "must prompt on existing dest");
     assert_eq!(r_conflict.skipped, 1);
     assert_eq!(

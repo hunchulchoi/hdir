@@ -70,8 +70,9 @@ pub enum Transport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteArgsMode {
     /// Both client and server support `-s` (`--protect-args`, rsync >= 3.0.0):
-    /// paths are sent verbatim over the protocol without remote shell parsing
-    /// or server-side glob expansion.
+    /// paths are sent over the protocol without remote shell parsing.
+    /// Note: `-s` still allows rsync's own wildcard expansion on remote
+    /// sources, so paths containing glob metacharacters fall back in both modes.
     ProtectArgs,
     /// Legacy mode (e.g. macOS openrsync / rsync 2.6.9): remote shell parses
     /// arguments so paths must be POSIX-quoted, and paths with glob
@@ -130,18 +131,23 @@ pub fn remote_probe_cmd() -> &'static [u8] {
 
 /// Parse `(major, minor, patch)` from `rsync --version` stdout.
 /// Handles GNU rsync (`rsync  version 3.2.7  protocol version 31`) and
-/// macOS openrsync (`rsync version 2.6.9 compatible`).
+/// macOS openrsync (`rsync version 2.6.9 compatible`). Only inspects lines
+/// starting with `rsync` or `openrsync` so SSH login banners cannot fool it.
 pub fn parse_rsync_version(output: &str) -> Option<(u32, u32, u32)> {
     for line in output.lines() {
-        let lower = line.to_ascii_lowercase();
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("rsync") && !lower.starts_with("openrsync") {
+            continue;
+        }
         let Some(idx) = lower.find("version ") else {
             continue;
         };
-        // Skip "protocol version 29" lines; look for rsync version.
+        // Skip "openrsync: protocol version 29" lines; look for rsync version.
         if lower[..idx].ends_with("protocol ") {
             continue;
         }
-        let rest = line[idx + "version ".len()..].trim_start();
+        let rest = trimmed[idx + "version ".len()..].trim_start();
         let token = rest.split_ascii_whitespace().next()?;
         let mut nums = token.split('.');
         let major: u32 = nums.next()?.parse().ok()?;
@@ -287,6 +293,18 @@ pub fn remote_operand(
     if trailing_slash && !raw.ends_with(b"/") {
         raw.push(b'/');
     }
+    // Even with `-s` (--protect-args), rsync still expands wildcards on remote
+    // source paths on the server side, so fall back whenever glob metacharacters
+    // appear in a remote operand.
+    if has_glob_meta(path) {
+        return Err(BuildError::Fallback(
+            crate::i18n::t(
+                "glob 문자가 든 원격 경로는 내장 전송으로 폴백",
+                "Remote paths containing glob characters fall back to built-in transfer",
+            )
+            .to_string(),
+        ));
+    }
     match mode {
         RemoteArgsMode::ProtectArgs => {
             let s = std::str::from_utf8(&raw).map_err(|_| {
@@ -297,15 +315,6 @@ pub fn remote_operand(
             Ok(OsString::from(format!("{host}:{s}")))
         }
         RemoteArgsMode::OldArgs { .. } => {
-            if has_glob_meta(path) {
-                return Err(BuildError::Fallback(
-                    crate::i18n::t(
-                        "구버전 rsync는 glob 문자가 든 원격 경로를 안전하게 처리할 수 없어 폴백",
-                        "Legacy rsync falls back on remote paths containing glob characters",
-                    )
-                    .to_string(),
-                ));
-            }
             let quoted = String::from_utf8(sh_quote(&raw)).map_err(|_| {
                 BuildError::Fallback(
                     crate::i18n::t("UTF-8이 아닌 원격 경로", "Non-UTF-8 remote path").to_string(),
@@ -478,13 +487,13 @@ pub fn parse_item_line(line: &str) -> Option<String> {
         "receiving incremental file list",
         "building file list",
         "created directory ",
-        "deleting ",
-        "sent ",
         "total size is ",
         "rsync:",
         "rsync error:",
     ];
-    if IGNORED_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+    if IGNORED_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        || (trimmed.starts_with("sent ") && trimmed.contains(" bytes  received "))
+    {
         return None;
     }
     Some(unescape_rsync_name(trimmed))
@@ -525,6 +534,40 @@ pub fn run_program(
         }
         cancel.load(Ordering::Relaxed)
     })
+}
+
+/// Terminate `child` (and its process group on Unix). When `graceful` is true,
+/// send `SIGTERM` first and wait briefly so rsync can clean up temporary files
+/// before falling back to `SIGKILL`.
+fn terminate_child(child: &mut std::process::Child, graceful: bool) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            if graceful {
+                // SAFETY: child was spawned with process_group(0), so its pid is
+                // the process group leader; SIGTERM lets rsync clean up temp files.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                for _ in 0..32 {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            // SAFETY: pgid is the child's own process group created via process_group(0).
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = graceful;
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Like [`run_program`], driven by a single callback `poll(Option<RsyncEvent>) -> bool`
@@ -604,20 +647,7 @@ pub fn run_program_polling(
             cancelled |= poll(Some(ev));
         }
         if cancelled || poll(None) {
-            #[cfg(unix)]
-            {
-                let pgid = child.id() as libc::pid_t;
-                if pgid > 0 {
-                    // SAFETY: child was spawned with process_group(0), so its
-                    // pid is the process group leader; killing -pgid terminates
-                    // rsync and any ssh child it spawned.
-                    unsafe {
-                        libc::kill(-pgid, libc::SIGKILL);
-                    }
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child, true);
             // Do not join stdout/stderr reader threads on cancel so a
             // grandchild still holding an inherited fd can never block cancel.
             drop(out_handle);
@@ -625,9 +655,14 @@ pub fn run_program_polling(
             return RunOutcome::Cancelled;
         }
         match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
+            Ok(Some(st)) => break st,
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => break Err(e),
+            Err(e) => {
+                terminate_child(&mut child, false);
+                drop(out_handle);
+                drop(err_handle);
+                return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+            }
         }
     };
     let _ = out_handle.join();
@@ -639,8 +674,8 @@ pub fn run_program_polling(
     }
     let stderr_bytes = err_handle.join().unwrap_or_default();
     match status {
-        Ok(st) if st.success() => RunOutcome::Done { last_bytes },
-        Ok(st) if st.code() == Some(24) => {
+        st if st.success() => RunOutcome::Done { last_bytes },
+        st if st.code() == Some(24) => {
             let msg = crate::session::first_line(
                 &stderr_bytes,
                 crate::i18n::t(
@@ -653,7 +688,7 @@ pub fn run_program_polling(
                 message: msg,
             }
         }
-        Ok(st) if st.code() == Some(23) => {
+        st if st.code() == Some(23) => {
             let msg = crate::session::first_line(
                 &stderr_bytes,
                 crate::i18n::t(
@@ -666,7 +701,7 @@ pub fn run_program_polling(
                 message: msg,
             }
         }
-        Ok(st) => {
+        st => {
             let msg = crate::session::first_line(
                 &stderr_bytes,
                 &crate::tr!(
@@ -677,7 +712,6 @@ pub fn run_program_polling(
             );
             RunOutcome::Failed(msg)
         }
-        Err(e) => RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy())),
     }
 }
 
@@ -738,6 +772,13 @@ mod tests {
         assert_eq!(parse_rsync_version(gnu_new), Some((3, 2, 7)));
         assert_eq!(parse_rsync_version(gnu_old), Some((3, 2, 3)));
         assert_eq!(parse_rsync_version(openrsync), Some((2, 6, 9)));
+        assert_eq!(
+            parse_rsync_version(
+                "Welcome! Server version 9.9.9\nrsync  version 3.2.7  protocol version 31"
+            ),
+            Some((3, 2, 7))
+        );
+        assert_eq!(parse_rsync_version("Welcome! Server version 9.9.9\n"), None);
         assert_eq!(parse_rsync_version("nonsense"), None);
 
         assert_eq!(
@@ -767,7 +808,7 @@ mod tests {
             respect_gitignore: true,
             exclude: vec!["node_modules".into(), ".git".into()],
         };
-        // ProtectArgs: -s, unquoted remote path, glob characters allowed
+        // ProtectArgs: -s, unquoted remote path; glob metacharacters still fall back
         let up_s = build_argv(
             Direction::Upload,
             &target(),
@@ -796,7 +837,7 @@ mod tests {
         let down_s = build_argv(
             Direction::Download,
             &target(),
-            &[PathBuf::from("/srv/한 글/report[1].txt")],
+            &[PathBuf::from("/srv/한 글/a'b.log")],
             Path::new("/tmp/dst"),
             &cfg,
             RemoteArgsMode::ProtectArgs,
@@ -806,7 +847,19 @@ mod tests {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(dstrs.contains(&"web:/srv/한 글/report[1].txt".to_string()));
+        assert!(dstrs.contains(&"web:/srv/한 글/a'b.log".to_string()));
+
+        // Glob metacharacters fall back in ProtectArgs as well as OldArgs
+        let glob_protect = build_argv(
+            Direction::Download,
+            &target(),
+            &[PathBuf::from("/srv/report[1].txt")],
+            Path::new("/tmp/dst"),
+            &cfg,
+            RemoteArgsMode::ProtectArgs,
+        )
+        .unwrap_err();
+        assert!(matches!(glob_protect, BuildError::Fallback(_)));
 
         // OldArgs: POSIX sh_quote, --old-args when requested, glob chars fall back
         let up_old = build_argv(
@@ -940,17 +993,32 @@ mod tests {
         );
         assert!(matches!(out23, RunOutcome::Partial { .. }));
 
-        // Cancel stops a long-running child promptly without hanging on stderr
+        // Cancel stops a long-running child with a backgrounded grandchild
+        // inheriting stderr (reproducing dash / ssh-under-rsync) promptly and
+        // kills the grandchild too.
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("gc.pid");
         let c_bg = std::sync::Arc::new(AtomicBool::new(false));
         let c_trigger = std::sync::Arc::clone(&c_bg);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(120));
             c_trigger.store(true, Ordering::Relaxed);
         });
-        let slow = vec![OsString::from("-c"), OsString::from("exec sleep 10")];
+        let slow = vec![
+            OsString::from("-c"),
+            OsString::from(format!("sleep 10 & echo $! > {}; wait", pidfile.display())),
+        ];
         let start = std::time::Instant::now();
         let out2 = run_program("/bin/sh", &slow, &c_bg, |_| {});
         assert_eq!(out2, RunOutcome::Cancelled);
         assert!(start.elapsed() < Duration::from_secs(3));
+        if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: kill(pid, 0) only checks whether the process exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "grandchild pid {pid} should have been terminated");
+        }
     }
 }

@@ -3440,6 +3440,14 @@ fn delete_remote_source(
     Step::Done
 }
 
+static LAST_RUN_USED_RSYNC: AtomicBool = AtomicBool::new(false);
+
+/// Test/diagnostic hook: whether the most recent [`run`] call executed `rsync`.
+#[doc(hidden)]
+pub fn last_run_used_rsync() -> bool {
+    LAST_RUN_USED_RSYNC.load(Ordering::Relaxed)
+}
+
 fn try_rsync(
     spec: &TransferSpec,
     route: &Route<'_>,
@@ -3469,14 +3477,13 @@ fn try_rsync_with_bin(
     if !spec.rsync.enabled || spec.kind != JobKind::Copy {
         return None;
     }
-    // Check destination existence before using rsync so existing files/folders
-    // always go through the built-in conflict prompt (ctl.on_conflict) and
-    // folder-overwrite protection instead of being silently overwritten/merged.
+    // Fall back if the batch contains names that collide case-insensitively
+    // (on case-folding destinations like APFS/NTFS one would overwrite another).
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(spec.names.len());
     for name in &spec.names {
-        let dest = spec.dest_dir.join(name);
-        match kind(&spec.dst, &dest) {
-            Ok(Kind::Missing) => {}
-            Ok(_) | Err(_) => return None,
+        let lower = name.to_string_lossy().to_lowercase();
+        if !seen_lower.insert(lower) {
+            return None;
         }
     }
 
@@ -3537,6 +3544,20 @@ fn try_rsync_with_bin(
         Err(BuildError::Fallback(_)) => return None,
         Err(BuildError::Invalid(e)) => return Some(OpReport::failed(e)),
     };
+
+    // Check destination existence right before spawning rsync (after all SSH
+    // version probes) so existing files/folders/dangling links always go
+    // through the built-in conflict prompt (ctl.on_conflict) instead of being
+    // silently overwritten or merged.
+    for name in &spec.names {
+        let dest = spec.dest_dir.join(name);
+        match kind(&spec.dst, &dest) {
+            Ok(Kind::Missing) => {}
+            Ok(_) | Err(_) => return None,
+        }
+    }
+
+    LAST_RUN_USED_RSYNC.store(true, Ordering::Relaxed);
     let count = spec.names.len() as u64;
     ctl.started(Totals {
         files: count,
@@ -3569,11 +3590,23 @@ fn try_rsync_with_bin(
         }
         ctl.is_cancelled()
     });
+    // On Partial/Cancelled outcomes, a directory with any transferred line may
+    // still have failed or uncopied children, so only count non-directory items
+    // as completed.
+    let incomplete = matches!(outcome, RunOutcome::Partial { .. } | RunOutcome::Cancelled);
     let done_sources: Vec<PathBuf> = spec
         .names
         .iter()
         .zip(&sources)
-        .filter(|(n, _)| transferred_top.contains(*n))
+        .filter(|(n, s)| {
+            if !transferred_top.contains(*n) {
+                return false;
+            }
+            if incomplete && kind(&spec.src, s) == Ok(Kind::Dir) {
+                return false;
+            }
+            true
+        })
         .map(|(_, s)| s.clone())
         .collect();
     for s in &done_sources {
@@ -3624,7 +3657,13 @@ fn try_rsync_with_bin(
             copied: done_sources.len(),
             partial: 0,
             removed_dirs: Vec::new(),
-            warnings: Vec::new(),
+            warnings: vec![
+                crate::i18n::t(
+                    "전송이 취소되어 대상에 일부 부분 파일이 남을 수 있음",
+                    "Transfer cancelled; partial files may remain at the destination",
+                )
+                .to_string(),
+            ],
             done_sources,
             changed: 0,
         }),
@@ -3634,6 +3673,7 @@ fn try_rsync_with_bin(
 
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
+    LAST_RUN_USED_RSYNC.store(false, Ordering::Relaxed);
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
     }
@@ -3641,9 +3681,6 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(r) => r,
         Err(e) => return OpReport::failed(e),
     };
-    if let Some(report) = try_rsync(spec, &route, ctl) {
-        return report;
-    }
     let same_target = match route {
         Route::SameHost(_) => true,
         Route::Between(a, b) => a.target.host == b.target.host && a.target.port == b.target.port,
@@ -3679,6 +3716,9 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(c) => c,
         Err(e) => return OpReport::failed(e),
     };
+    if let Some(report) = try_rsync(spec, &route, ctl) {
+        return report;
+    }
     let scanned = match scan(spec, &route, ctl.cancel_flag()) {
         Ok(Some(v)) => v,
         Ok(None) => return report(OpOutcome::Cancelled),
@@ -10161,6 +10201,49 @@ mod rsync_transfer_tests {
                 .is_none()
         );
         assert!(!marker.exists(), "rsync must not run when dest exists");
+
+        // 3. Existing directory, dangling symlink, and case-folding batch also fall back
+        fs::create_dir(dst.join("existing_dir")).unwrap();
+        std::os::unix::fs::symlink("/no/such/target", dst.join("dangling")).unwrap();
+        for names in [
+            vec![OsString::from("existing_dir")],
+            vec![OsString::from("dangling")],
+            vec![OsString::from("Foo.txt"), OsString::from("foo.txt")],
+        ] {
+            let s = TransferSpec {
+                kind: JobKind::Copy,
+                src: Side::Remote(Arc::clone(&sess)),
+                src_dir: PathBuf::from("/srv"),
+                names,
+                dst: Side::Local,
+                dest_dir: dst.clone(),
+                trash: Arc::new(crate::trash::FakeTrash::new()),
+                rsync: RsyncConfig {
+                    enabled: true,
+                    ..RsyncConfig::default()
+                },
+            };
+            let rt = route(&s).unwrap();
+            assert!(try_rsync_with_bin(&s, &rt, &mut ctl, fake_rsync.as_os_str(), false).is_none());
+        }
+        assert!(!marker.exists(), "rsync must not run on any fallback case");
+
+        // 4. Missing destination directory fails up front in run() even with rsync enabled
+        let spec_missing_dst = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("a.txt")],
+            dst: Side::Local,
+            dest_dir: tmp.path().join("no_such_dest"),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+        let rep_missing = run(&spec_missing_dst, &mut ctl);
+        assert!(matches!(rep_missing.outcome, OpOutcome::Failed(_)));
     }
 
     #[test]
