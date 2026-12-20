@@ -127,6 +127,55 @@ fn open_source_with(
     Ok(Some(f))
 }
 
+/// Open a log for following: reading only, links followed (the user picked
+/// this name), never blocking on a FIFO, and on Windows without holding the
+/// file against its writer: others may still write to it, rename it and
+/// delete it.
+#[cfg(unix)]
+pub fn open_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(windows)]
+pub fn open_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    fs::OpenOptions::new().read(true).share_mode(7).open(path)
+}
+
+/// Which file an open handle is: volume and file number (Unix: device and
+/// inode), the same numbers `permdel::file_id` gives for a path.
+#[cfg(unix)]
+pub fn handle_key(f: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+pub fn handle_key(f: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: plain data, filled in by the call; a live handle.
+    let info = unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info
+    };
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    ))
+}
+
 /// New file, private (0600) until complete on unix.
 #[cfg(unix)]
 pub fn create_private_file(path: &Path) -> io::Result<fs::File> {

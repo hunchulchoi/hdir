@@ -28,6 +28,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
+use crate::follow_view::{self, FollowPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
@@ -519,12 +520,13 @@ const MENU_RENAME: usize = 11;
 const MENU_COMPARE: usize = 12;
 const MENU_DIRCMP: usize = 13;
 const MENU_QUICK: usize = 14;
-const MENU_COLUMNS: usize = 15;
-const MENU_JUMP: usize = 16;
-const MENU_DIRJUMP: usize = 17;
-const MENU_JOBS: usize = 18;
-const MENU_PALETTE: usize = 19;
-const MENU_PURGE: usize = 20;
+const MENU_FOLLOW: usize = 15;
+const MENU_COLUMNS: usize = 16;
+const MENU_JUMP: usize = 17;
+const MENU_DIRJUMP: usize = 18;
+const MENU_JOBS: usize = 19;
+const MENU_PALETTE: usize = 20;
+const MENU_PURGE: usize = 21;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -1509,6 +1511,9 @@ pub struct App {
     viewer_session: Option<Arc<RemoteSession>>,
     /// The viewer shows a file inside an archive: no editing.
     viewer_readonly: bool,
+    /// The log follow pane (`tail -f`): the other panel's half, or the whole
+    /// screen. Read-only, so quitting never asks because of it.
+    pub follow: Option<FollowPane>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -1921,6 +1926,7 @@ impl App {
             viewer_load: None,
             viewer_session: None,
             viewer_readonly: false,
+            follow: None,
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -2235,6 +2241,7 @@ impl App {
         items.push(crate::i18n::t("파일 내용 비교 (Ctrl+K)", "Compare files (Ctrl+K)").to_string());
         items.push(crate::i18n::t("폴더 비교 (Ctrl+Y)", "Compare folders (Ctrl+Y)").to_string());
         items.push(crate::i18n::t("빠른 보기 (Ctrl+Q)", "Quick view (Ctrl+Q)").to_string());
+        items.push(crate::i18n::t("로그 따라가기 (Alt+V)", "Follow log (Alt+V)").to_string());
         items.push(crate::i18n::t("열 구성 전환 (Ctrl+L)", "Next column set (Ctrl+L)").to_string());
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
@@ -3786,6 +3793,7 @@ impl App {
             || self.filter_input.is_some()
             || self.screen.is_some()
             || self.viewer.is_some()
+            || self.follow_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5150,6 +5158,7 @@ impl App {
                     MENU_COMPARE => self.panel_action(Action::CompareFiles),
                     MENU_DIRCMP => self.panel_action(Action::CompareDirs),
                     MENU_QUICK => self.panel_action(Action::QuickView),
+                    MENU_FOLLOW => self.panel_action(Action::FollowLog),
                     MENU_COLUMNS => self.panel_action(Action::CycleColumns),
                     MENU_JUMP => self.panel_action(Action::FileJump),
                     MENU_DIRJUMP => self.panel_action(Action::DirJump),
@@ -5309,6 +5318,7 @@ impl App {
         if self.dialog.is_some()
             || self.screen.is_some()
             || self.viewer.is_some()
+            || self.follow_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5408,6 +5418,13 @@ impl App {
         }
         if self.menu.is_some() {
             self.handle_menu_key(key);
+            return;
+        }
+        if self.follow_takes_keys() {
+            self.handle_follow_key(key);
+            return;
+        }
+        if self.follow_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6092,6 +6109,7 @@ impl App {
         let other_window = self.dialog.is_some()
             || self.screen.is_some()
             || self.viewer.is_some()
+            || self.follow_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -6888,6 +6906,7 @@ impl App {
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
+            Action::FollowLog => self.toggle_follow(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -6910,6 +6929,9 @@ impl App {
             }
             Action::Confirm
             | Action::Cancel
+            | Action::FollowPause
+            | Action::FollowFilter
+            | Action::FollowFull
             | Action::ScrollLeft
             | Action::ScrollRight
             | Action::Expand
@@ -7081,7 +7103,10 @@ impl App {
 
     /// Quick View is on and the window is wide enough to show it.
     fn quick_live(&self) -> bool {
-        self.quick_view && self.mode == Mode::Classic && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
+        self.quick_view
+            && self.mode == Mode::Classic
+            && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
+            && self.follow.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -8505,6 +8530,102 @@ impl App {
             crate::i18n::t("빠른 보기 켜짐", "Quick view on").into()
         });
         self.preview_refresh();
+    }
+
+    /// Full screen: asked for, or the window is too narrow for two halves
+    /// (then the panels show while the command line or the quick filter,
+    /// which have the keys, are open).
+    fn follow_full(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| {
+            f.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
+        })
+    }
+
+    /// A narrow window shows the panels, not the pane, while an input line
+    /// below them is open.
+    fn follow_makes_way(&self) -> bool {
+        self.cmdline.is_some() || self.filter_input.is_some()
+    }
+
+    /// The pane has the keys: full screen, or the focus is on it.
+    fn follow_takes_keys(&self) -> bool {
+        self.follow.is_some()
+            && (self.follow_full() || self.follow.as_ref().is_some_and(|f| f.focused))
+    }
+
+    /// Shift+F3 / Alt+V: follow the cursor file. Another file switches the
+    /// pane to it; the same file, or no file to follow here, closes it.
+    fn toggle_follow(&mut self) {
+        let loc = &self.active_panel().location;
+        let here = if self.trash_views[self.active].is_some() {
+            Err(crate::i18n::t(
+                "휴지통에서는 로그를 따라갈 수 없음",
+                "Cannot follow a log in the trash view",
+            ))
+        } else if loc.is_archive() || loc.is_remote() {
+            Err(crate::i18n::t(
+                "로그 따라가기는 아직 로컬 파일만 됨 (원격·압축 파일 안은 안 됨)",
+                "Following a log works on local files only for now (not remote or in an archive)",
+            ))
+        } else {
+            self.current_file().ok_or(crate::i18n::t(
+                "따라갈 파일을 고르세요 (폴더는 안 됨)",
+                "Choose a file to follow (not a folder)",
+            ))
+        };
+        // by path alone: asking the disk could block the screen
+        let open = self.follow.as_ref().map(|f| &f.path);
+        match here {
+            Ok(path) if open != Some(&path) => {
+                self.status = None;
+                // the old pane's worker stops as it is dropped
+                self.follow = Some(FollowPane::open(path));
+            }
+            Err(why) if open.is_none() => self.status = Some(why.into()),
+            // the same file, or nothing here to switch to
+            _ => self.close_follow(),
+        }
+    }
+
+    fn close_follow(&mut self) {
+        self.follow = None;
+    }
+
+    /// While the focus is on the file panel and the pane is beside it: Tab,
+    /// and the arrow towards the pane, move the focus to the pane.
+    fn follow_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if self.follow.as_ref().is_none_or(|f| f.focused) {
+            return false;
+        }
+        let ctx = if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        };
+        let towards = match self.settings.keymap.lookup(ctx, key) {
+            Some(Action::SwitchPanel) => true,
+            Some(Action::FocusRight) => self.active == 0,
+            Some(Action::FocusLeft) => self.active == 1,
+            _ => false,
+        };
+        if towards && let Some(f) = self.follow.as_mut() {
+            f.focused = true;
+        }
+        towards
+    }
+
+    fn handle_follow_key(&mut self, key: KeyEvent) {
+        let Some(pane) = self.follow.as_mut() else {
+            return;
+        };
+        match pane.key(key, &self.settings.keymap) {
+            follow_view::Outcome::Close => self.close_follow(),
+            follow_view::Outcome::Unfocus => {
+                pane.focused = false;
+                pane.full = false;
+            }
+            follow_view::Outcome::None => {}
+        }
     }
 
     /// Run the queued edit: `suspend` leaves the TUI, calls the closure (which
@@ -10247,7 +10368,8 @@ impl App {
             | self.tick_checksum()
             | self.tick_perm()
             | self.props.tick()
-            | self.tick_watch();
+            | self.tick_watch()
+            | self.follow.as_mut().is_some_and(FollowPane::tick);
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -11030,6 +11152,8 @@ impl App {
             && self.tree.is_none()
             && self.screen.is_none()
             && self.viewer.is_none()
+            && !self.follow_full()
+            && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
             && self.palette.is_none()
@@ -11419,6 +11543,8 @@ impl App {
                 );
             }
             Action::QuickView => self.toggle_quick_view(),
+            // closes an open pane, or says there is nothing to follow here
+            Action::FollowLog => self.toggle_follow(),
             // Shift+F8 is the same as F8 here: the trash view only purges
             Action::Delete => self.open_trash_purge(false),
             Action::DeletePermanent => self.open_trash_purge(true),
@@ -12436,6 +12562,19 @@ impl App {
             ],
         };
         let feed = self.search_feed_keys();
+        let follow_full = self.follow_full();
+        let follow_rect = (self.follow.is_some()
+            && !follow_full
+            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
+        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+        // the box and the leading space are not for the hint
+        let follow_width = follow_rect.unwrap_or(frame.area()).width.saturating_sub(3);
+        let follow_hint = follow_view::hint(&self.settings.keymap, follow_width.into());
+        // a job's question is not seen under a full screen pane otherwise
+        let follow_hint = match (&notice, follow_full) {
+            (Some(n), true) => format!("{n} · {follow_hint}"),
+            _ => follow_hint,
+        };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -12569,8 +12708,17 @@ impl App {
             crate::dircmp_view::render(frame, dv, &self.theme, &hint);
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
+        } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
+            follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
         } else {
             ui::draw(frame, &view);
+            if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
+                follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
+                let name = pane.path.file_name().map_or_else(String::new, |n| {
+                    crate::compare_view::sanitize(&n.to_string_lossy())
+                });
+                ui::draw_follow_path(frame, self.mode, self.active, &name, &self.theme);
+            }
         }
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
@@ -13441,6 +13589,7 @@ mod tests {
                 "파일 내용 비교 (Ctrl+K)",
                 "폴더 비교 (Ctrl+Y)",
                 "빠른 보기 (Ctrl+Q)",
+                "로그 따라가기 (Alt+V)",
                 "열 구성 전환 (Ctrl+L)",
                 "파일 점프 (Ctrl+P)",
                 "폴더 점프 (Alt+Z)",
@@ -27778,6 +27927,20 @@ mod tests {
         }
 
         #[test]
+        fn following_a_log_on_a_remote_panel_says_it_is_local_only_for_now() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+            assert!(app.follow.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(
+                status.contains(crate::i18n::t("로컬 파일만", "local files only")),
+                "{status}"
+            );
+        }
+
+        #[test]
         fn ctrl_p_on_a_remote_panel_says_it_is_not_available_yet() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
@@ -31441,6 +31604,656 @@ mod tests {
             settle_preview(&mut app);
             let rows = draw_app(&mut app, 100, 14).join("\n").replace(' ', "");
             assert!(rows.contains("quote"), "{rows}");
+        }
+    }
+
+    /// HDIR-184: the log follow pane (`tail -f`).
+    mod follow_log {
+        use super::*;
+        use crate::follow_src::{Event as FEvent, Follower};
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+        const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+        /// The usual folder plus `a.log` and a log with a hard name.
+        fn env() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            fs::write(t.path().join("a.log"), "from the file\n").unwrap();
+            fs::write(t.path().join("it's 한글 로그.log"), "x\n").unwrap();
+            app.panels[0].reload();
+            (t, app)
+        }
+
+        /// A pane on `name` fed by the returned sender instead of a worker.
+        fn attach(app: &mut App, name: &str) -> mpsc::Sender<FEvent> {
+            let (tx, rx) = mpsc::channel();
+            let path = app.panels[0].cwd.join(name);
+            app.follow = Some(FollowPane::with_follower(path, Follower::detached(rx)));
+            tx
+        }
+
+        fn send(app: &mut App, tx: &mpsc::Sender<FEvent>, text: &str) {
+            tx.send(FEvent::Data(text.as_bytes().to_vec())).unwrap();
+            app.tick();
+        }
+
+        fn key_mods(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+            press_mods(app, code, mods);
+        }
+
+        fn open_key(app: &mut App) {
+            key_mods(app, KeyCode::F(3), SHIFT);
+        }
+
+        fn cols(app: &mut App, w: u16, h: u16, from: u16, to: u16) -> String {
+            use unicode_width::UnicodeWidthStr;
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..h)
+                .map(|y| {
+                    let mut row = String::new();
+                    let mut x = from;
+                    while x < to {
+                        let sym = buf[(x, y)].symbol();
+                        row.push_str(sym);
+                        x += sym.width().max(1) as u16;
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        /// The end of the open pane's worker; waiting on it blocks, no polling.
+        fn worker_exit(app: &mut App) -> mpsc::Receiver<()> {
+            app.follow.as_mut().unwrap().take_worker_exit().unwrap()
+        }
+
+        fn wait_exited(gone: &mpsc::Receiver<()>) {
+            assert_eq!(
+                gone.recv_timeout(Duration::from_secs(30)),
+                Err(mpsc::RecvTimeoutError::Disconnected),
+                "the worker did not stop"
+            );
+        }
+
+        #[test]
+        fn the_key_closes_an_open_pane_when_the_cursor_is_not_on_a_file() {
+            let (_t, mut app) = env();
+            let _tx = attach(&mut app, "a.log");
+            app.panels[0].cursor = 0;
+            assert!(app.current_file().is_none(), "on `..`");
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            // nothing open: it only says what it needs
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn shift_f3_and_alt_v_open_the_pane_on_the_cursor_file_and_the_panel_keeps_the_keys() {
+            for (code, mods) in [(KeyCode::F(3), SHIFT), (KeyCode::Char('v'), ALT)] {
+                let (_t, mut app) = env();
+                cursor_to(&mut app, "it's 한글 로그.log");
+                key_mods(&mut app, code, mods);
+                let pane = app.follow.as_ref().expect("opened");
+                assert_eq!(pane.path, app.panels[0].cwd.join("it's 한글 로그.log"));
+                assert!(!pane.focused && !pane.full);
+                let before = app.panels[0].cursor;
+                press(&mut app, KeyCode::Up);
+                assert_ne!(app.panels[0].cursor, before, "the panel still takes keys");
+                assert!(app.follow.is_some());
+            }
+        }
+
+        #[test]
+        fn the_same_file_closes_another_file_switches_and_the_old_worker_stops() {
+            let (_t, mut app) = env();
+            cursor_to(&mut app, "a.log");
+            open_key(&mut app);
+            let first = worker_exit(&mut app);
+            key_mods(&mut app, KeyCode::Char('v'), ALT);
+            assert!(app.follow.is_none(), "the same file closes it");
+            wait_exited(&first);
+            open_key(&mut app);
+            let second = worker_exit(&mut app);
+            cursor_to(&mut app, "f.txt");
+            open_key(&mut app);
+            assert_eq!(
+                app.follow.as_ref().unwrap().path,
+                app.panels[0].cwd.join("f.txt")
+            );
+            wait_exited(&second);
+            let third = worker_exit(&mut app);
+            assert_eq!(
+                third.try_recv(),
+                Err(mpsc::TryRecvError::Empty),
+                "the new worker runs"
+            );
+            drop(app);
+            wait_exited(&third);
+        }
+
+        #[test]
+        fn a_folder_the_parent_entry_and_the_trash_view_open_nothing() {
+            let (_t, mut app) = env();
+            for name in ["adir", ".."] {
+                cursor_to(&mut app, name);
+                open_key(&mut app);
+                assert!(app.follow.is_none(), "{name}");
+                assert!(app.status.is_some(), "{name}: says why");
+            }
+            app.status = None;
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(
+                status.contains(crate::i18n::t("휴지통에서는 로그를", "in the trash view")),
+                "the trash message: {status}"
+            );
+        }
+
+        #[test]
+        fn the_follow_keys_in_the_trash_view_close_an_open_pane_or_say_why_not() {
+            for (code, mods) in [(KeyCode::F(3), SHIFT), (KeyCode::Char('v'), ALT)] {
+                let (_t, mut app) = env();
+                attach(&mut app, "a.log");
+                app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+                key_mods(&mut app, code, mods);
+                // with the pane beside it the keys went to the pane (closed it)
+                // or, when the pane has no focus, the trash view closes it
+                assert!(app.follow.is_none(), "{code:?}: closed");
+                app.status = None;
+                key_mods(&mut app, code, mods);
+                assert!(app.follow.is_none());
+                let status = app.status.clone().unwrap_or_default();
+                assert!(
+                    status.contains(crate::i18n::t("휴지통에서는 로그를", "in the trash view")),
+                    "{code:?}: {status}"
+                );
+                assert!(
+                    !status.contains(crate::i18n::t("사용할 수 없음", "Not available")),
+                    "{code:?}: {status}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_job_waiting_for_an_answer_shows_in_the_full_screen_pane() {
+            let (_tmp, mut app) = super::queue::question_at_t0();
+            press(&mut app, KeyCode::F(3)); // the question goes back to the list
+            app.dialog = None;
+            app.viewer = None;
+            assert!(app.ask_notice().is_some());
+            let tx = attach(&mut app, "a.log");
+            app.follow.as_mut().unwrap().full = true;
+            send(&mut app, &tx, "log line\n");
+            let text = cols(&mut app, 100, 12, 0, 100);
+            assert!(text.contains("log line"), "{text}");
+            assert!(
+                text.contains(crate::i18n::t("답 대기", "needs an answer")),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_pane_filter_input_keeps_a_question_from_taking_the_keys() {
+            for full in [false, true] {
+                let (_t, mut app) = env();
+                attach(&mut app, "a.log");
+                {
+                    let f = app.follow.as_mut().unwrap();
+                    f.full = full;
+                    f.focused = true;
+                }
+                assert_eq!(app.calm(), !full, "full {full}");
+                press(&mut app, KeyCode::Char('f'));
+                assert!(app.follow.as_ref().unwrap().core.input.is_some());
+                assert!(!app.calm(), "typing a filter: full {full}");
+                press(&mut app, KeyCode::Esc);
+                assert_eq!(app.calm(), !full, "full {full}");
+            }
+        }
+
+        #[test]
+        fn a_narrow_window_shows_the_panels_while_the_command_line_or_filter_is_open() {
+            for open in ["cmdline", "filter"] {
+                let (_t, mut app) = env();
+                let tx = attach(&mut app, "a.log");
+                send(&mut app, &tx, "pane text here\n");
+                let narrow = cols(&mut app, 50, 12, 0, 50);
+                assert!(narrow.contains("pane text here"), "full when narrow");
+                match open {
+                    "cmdline" => {
+                        app.cmdline = Some(CmdLine::default());
+                    }
+                    _ => {
+                        app.filter_input = Some(FilterInput::default());
+                    }
+                }
+                assert!(!app.follow_takes_keys(), "{open}: the input has the keys");
+                let text = cols(&mut app, 50, 12, 0, 50);
+                assert!(!text.contains("pane text here"), "{open}: {text}");
+                assert!(text.contains("adir"), "{open}: panels shown: {text}");
+                app.cmdline = None;
+                app.filter_input = None;
+                let text = cols(&mut app, 50, 12, 0, 50);
+                assert!(text.contains("pane text here"), "{open}: back");
+            }
+        }
+
+        #[test]
+        fn a_remote_panel_and_an_archive_say_it_is_local_only_for_now() {
+            let (_t, mut app) = env();
+            app.status = None;
+            let want = crate::i18n::t("로컬 파일만", "local files only");
+            // an archive
+            let zip = app.panels[0].cwd.join("z.zip");
+            {
+                let f = fs::File::create(&zip).unwrap();
+                let mut w = zip::ZipWriter::new(f);
+                w.start_file("in.log", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                std::io::Write::write_all(&mut w, b"inside\n").unwrap();
+                w.finish().unwrap();
+            }
+            app.panels[0].reload();
+            cursor_to(&mut app, "z.zip");
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app);
+            assert!(app.panels[0].location.is_archive());
+            cursor_to(&mut app, "in.log");
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains(want), "{status}");
+        }
+
+        #[test]
+        fn the_pane_covers_the_inactive_half_and_the_panel_keeps_its_half() {
+            let (_t, mut app) = env();
+            let tx = attach(&mut app, "a.log");
+            send(&mut app, &tx, "one\ntwo 한글\n");
+            let left = cols(&mut app, 100, 20, 0, 50);
+            let right = cols(&mut app, 100, 20, 50, 100);
+            assert!(left.contains("bdir") && left.contains("adir"), "{left}");
+            assert!(
+                right.contains("two 한글") && right.contains("a.log"),
+                "{right}"
+            );
+            assert!(!right.contains("bdir"), "{right}");
+        }
+
+        #[test]
+        fn the_covered_halfs_path_row_names_the_followed_file() {
+            let (_t, mut app) = env();
+            let tx = attach(&mut app, "it's 한글 로그.log");
+            send(&mut app, &tx, "x\n");
+            let left = cols(&mut app, 100, 20, 0, 50)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string();
+            let right = cols(&mut app, 100, 20, 50, 100)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string();
+            assert!(left.contains(crate::i18n::t("경로", "Path")), "{left}");
+            assert!(
+                right.contains(crate::i18n::t("로그 따라가기", "Log follow"))
+                    && right.contains("it's 한글 로그.log"),
+                "{right}"
+            );
+            assert!(!right.contains(crate::i18n::t("경로", "Path")), "{right}");
+        }
+
+        #[test]
+        fn dev_mode_covers_the_inactive_panels_area() {
+            let (_t, mut app) = env();
+            app.set_mode(Mode::Dev);
+            let tx = attach(&mut app, "a.log");
+            send(&mut app, &tx, "dev line\n");
+            let left = cols(&mut app, 100, 30, 0, 50);
+            let right = cols(&mut app, 100, 30, 50, 100);
+            assert!(right.contains("dev line"), "{right}");
+            assert!(
+                left.contains("adir") && !left.contains("dev line"),
+                "{left}"
+            );
+            // the preview area below is the preview's, not the pane's
+            let all = cols(&mut app, 100, 30, 0, 100);
+            assert!(all.contains(crate::i18n::t("미리보기", "Preview")), "{all}");
+        }
+
+        #[test]
+        fn the_pane_wins_over_quick_view_and_quick_view_returns_when_it_closes() {
+            let (_t, mut app) = env();
+            app.preview_debounce = Duration::ZERO;
+            cursor_to(&mut app, "f.txt");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            settle_preview(&mut app);
+            assert!(cols(&mut app, 100, 20, 50, 100).contains("미리보기"));
+            let tx = attach(&mut app, "f.txt");
+            send(&mut app, &tx, "follow wins\n");
+            let right = cols(&mut app, 100, 20, 50, 100);
+            assert!(
+                right.contains("follow wins") && !right.contains("미리보기"),
+                "{right}"
+            );
+            assert!(app.quick_view, "still on, only covered");
+            // the same file again: closes
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            settle_preview(&mut app);
+            let right = cols(&mut app, 100, 20, 50, 100);
+            assert!(right.contains("미리보기"), "{right}");
+        }
+
+        #[test]
+        fn tab_and_the_arrow_towards_the_pane_move_the_focus_and_tab_comes_back() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            assert!(!app.follow.as_ref().unwrap().focused);
+            press(&mut app, KeyCode::Tab);
+            assert!(app.follow.as_ref().unwrap().focused);
+            assert_eq!(app.active, 0, "the active panel did not change");
+            // the arrows scroll sideways in the pane: the focus stays
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Left);
+            assert!(app.follow.as_ref().unwrap().focused);
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.follow.as_ref().unwrap().focused);
+            // Left is away from the pane (the active panel is the left one)
+            press(&mut app, KeyCode::Left);
+            assert!(!app.follow.as_ref().unwrap().focused);
+            press(&mut app, KeyCode::Right);
+            assert!(app.follow.as_ref().unwrap().focused);
+        }
+
+        #[test]
+        fn with_the_right_panel_active_left_goes_to_the_pane() {
+            let (_t, mut app) = env();
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(app.active, 1);
+            let (tx, rx) = mpsc::channel::<FEvent>();
+            app.follow = Some(FollowPane::with_follower(
+                app.panels[1].cwd.join("a.log"),
+                Follower::detached(rx),
+            ));
+            send(&mut app, &tx, "text fed into the pane\n");
+            let left = cols(&mut app, 100, 20, 0, 50);
+            assert!(
+                left.contains("text fed into the pane"),
+                "the pane covers the left half: {left}"
+            );
+            let right = cols(&mut app, 100, 20, 50, 100);
+            assert!(!right.contains("text fed into the pane"), "{right}");
+            press(&mut app, KeyCode::Right);
+            assert!(!app.follow.as_ref().unwrap().focused);
+            press(&mut app, KeyCode::Left);
+            assert!(app.follow.as_ref().unwrap().focused);
+        }
+
+        #[test]
+        fn the_focused_pane_takes_the_keys_and_q_f10_esc_close_it() {
+            for close in [KeyCode::Char('q'), KeyCode::F(10), KeyCode::Esc] {
+                let (_t, mut app) = env();
+                attach(&mut app, "a.log");
+                press(&mut app, KeyCode::Tab);
+                let cursor = app.panels[0].cursor;
+                press(&mut app, KeyCode::Down); // scrolls the pane, not the panel
+                assert_eq!(app.panels[0].cursor, cursor);
+                press(&mut app, close);
+                assert!(app.follow.is_none() && app.running, "{close:?}");
+            }
+            for (code, mods) in [(KeyCode::F(3), SHIFT), (KeyCode::Char('v'), ALT)] {
+                let (_t, mut app) = env();
+                attach(&mut app, "a.log");
+                press(&mut app, KeyCode::Tab);
+                key_mods(&mut app, code, mods);
+                assert!(app.follow.is_none() && app.running);
+            }
+        }
+
+        #[test]
+        fn a_focused_pane_looks_focused_and_an_unfocused_one_does_not() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            let corner = |app: &mut App| {
+                let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+                t.draw(|f| app.draw(f)).unwrap();
+                let buf = t.backend().buffer().clone();
+                let y = (0..20)
+                    .find(|y| buf[(50, *y)].symbol() == "┌")
+                    .expect("the pane's corner");
+                buf[(50, y)].fg
+            };
+            let off = corner(&mut app);
+            press(&mut app, KeyCode::Tab);
+            assert_ne!(corner(&mut app), off);
+        }
+
+        #[test]
+        fn enter_and_f3_toggle_full_screen_and_esc_goes_back_to_half() {
+            for toggle in [KeyCode::Enter, KeyCode::F(3)] {
+                let (_t, mut app) = env();
+                let tx = attach(&mut app, "a.log");
+                send(&mut app, &tx, "whole screen\n");
+                assert!(app.calm(), "a half pane is calm");
+                press(&mut app, KeyCode::Tab);
+                press(&mut app, toggle);
+                assert!(app.follow.as_ref().unwrap().full);
+                assert!(!app.calm(), "full screen is not calm");
+                let all = cols(&mut app, 100, 20, 0, 100);
+                assert!(
+                    all.contains("whole screen") && !all.contains("bdir"),
+                    "{all}"
+                );
+                press(&mut app, KeyCode::Esc);
+                assert!(app.follow.is_some() && !app.follow.as_ref().unwrap().full);
+                assert!(app.calm());
+                assert!(cols(&mut app, 100, 20, 0, 50).contains("bdir"));
+                press(&mut app, toggle);
+                press(&mut app, toggle);
+                assert!(!app.follow.as_ref().unwrap().full);
+            }
+        }
+
+        #[test]
+        fn full_screen_takes_every_key_like_the_viewer() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Enter);
+            let cursor = app.panels[0].cursor;
+            for code in [
+                KeyCode::Down,
+                KeyCode::F(8),
+                KeyCode::F(5),
+                KeyCode::Char('x'),
+            ] {
+                press(&mut app, code);
+            }
+            assert_eq!(app.panels[0].cursor, cursor);
+            assert!(app.dialog.is_none() && app.follow.is_some());
+        }
+
+        #[test]
+        fn a_narrow_window_shows_the_pane_full_screen_and_esc_closes_it() {
+            let (_t, mut app) = env();
+            let tx = attach(&mut app, "a.log");
+            send(&mut app, &tx, "narrow log\n");
+            let all = cols(&mut app, 50, 20, 0, 50);
+            assert!(all.contains("narrow log") && !all.contains("bdir"), "{all}");
+            assert!(!app.calm());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.follow.is_none());
+            assert!(app.calm());
+        }
+
+        #[test]
+        fn text_typed_into_the_filter_or_search_never_reaches_the_panel() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::Tab);
+            let cursor = app.panels[0].cursor;
+            press(&mut app, KeyCode::Char('f'));
+            for code in [
+                KeyCode::Char('q'),
+                KeyCode::Char('j'),
+                KeyCode::Char(' '),
+                KeyCode::Char('.'),
+                KeyCode::F(8),
+                KeyCode::F(10),
+                KeyCode::Tab,
+                KeyCode::Down,
+                KeyCode::Char(':'),
+            ] {
+                press(&mut app, code);
+            }
+            let pane = app.follow.as_ref().unwrap();
+            assert_eq!(pane.core.input.as_ref().unwrap().text, "qj .:");
+            assert!(app.running && app.dialog.is_none() && app.cmdline.is_none());
+            assert_eq!(app.panels[0].cursor, cursor);
+            assert!(!app.panels[0].show_hidden);
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('/'));
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.running && app.follow.is_some());
+        }
+
+        #[test]
+        fn a_dialog_and_the_menu_take_keys_before_the_pane() {
+            let (_t, mut app) = env();
+            attach(&mut app, "a.log");
+            press(&mut app, KeyCode::F(9));
+            assert!(app.menu.is_some(), "the panel's F9 works beside the pane");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.menu.is_none() && app.follow.is_some());
+            // the pane has the focus and a dialog opens over it
+            press(&mut app, KeyCode::Tab);
+            app.panel_action(Action::Mkdir);
+            assert!(app.dialog.is_some());
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.running && app.follow.is_some(), "q went to the dialog");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none(), "Esc closed the dialog only");
+            assert!(app.follow.is_some());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.follow.is_none(), "now the pane");
+        }
+
+        #[test]
+        fn tick_is_quiet_for_an_idle_log_and_for_lines_the_filter_hides() {
+            let (_t, mut app) = env();
+            let tx = attach(&mut app, "a.log");
+            settle(&mut app);
+            for _ in 0..100 {
+                if !app.tick() {
+                    break;
+                }
+            }
+            assert!(!app.tick(), "idle");
+            app.follow
+                .as_mut()
+                .unwrap()
+                .core
+                .set_filter("keep")
+                .unwrap();
+            while app.tick() {}
+            tx.send(FEvent::Data(b"drop this\nand this\n".to_vec()))
+                .unwrap();
+            assert!(!app.tick(), "all filtered out: nothing to redraw");
+            tx.send(FEvent::Data(b"keep this\n".to_vec())).unwrap();
+            assert!(app.tick());
+        }
+
+        #[test]
+        fn an_open_pane_is_read_only_so_quitting_never_asks_because_of_it() {
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            let (tx, rx) = mpsc::channel::<FEvent>();
+            tx.send(FEvent::Data(b"busy log\n".to_vec())).unwrap();
+            app.follow = Some(FollowPane::with_follower(
+                app.panels[0].cwd.join("a.log"),
+                Follower::detached(rx),
+            ));
+            app.tick();
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.dialog.is_none());
+            assert!(!app.running, "quit at once");
+            // and with the pane full screen, the close request does the same
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            let (_tx, rx) = mpsc::channel::<FEvent>();
+            app.follow = Some(FollowPane::with_follower(
+                app.panels[0].cwd.join("a.log"),
+                Follower::detached(rx),
+            ));
+            app.follow.as_mut().unwrap().full = true;
+            app.request_quit();
+            assert!(app.dialog.is_none() && !app.running);
+        }
+
+        #[test]
+        fn the_worker_stops_when_the_pane_closes_and_when_the_app_ends() {
+            let (_t, mut app) = env();
+            cursor_to(&mut app, "a.log");
+            open_key(&mut app);
+            let w = worker_exit(&mut app);
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Char('q'));
+            assert!(app.follow.is_none());
+            wait_exited(&w);
+        }
+
+        #[test]
+        fn the_keys_are_in_the_help_the_menu_and_the_follow_section_can_be_remapped() {
+            let (_t, mut app) = env();
+            app.open_help();
+            let help = draw_text(&mut app, 100, 400);
+            assert!(help.contains("Shift+F3, Alt+V"), "{help}");
+            let (_t, mut app) =
+                configured("[keys.follow]\nfollow_pause = [\"p\"]\n", Some("truecolor"));
+            let tx = attach_in(&mut app);
+            tx.send(FEvent::Data(lines(30).into_bytes())).unwrap();
+            app.tick();
+            draw_text(&mut app, 100, 10);
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Char(' '));
+            assert!(
+                app.follow.as_ref().unwrap().core.following(),
+                "Space is not pause now"
+            );
+            press(&mut app, KeyCode::Char('p'));
+            assert!(!app.follow.as_ref().unwrap().core.following());
+        }
+
+        fn lines(n: usize) -> String {
+            (0..n).map(|i| format!("line {i}\n")).collect()
+        }
+
+        fn attach_in(app: &mut App) -> mpsc::Sender<FEvent> {
+            let (tx, rx) = mpsc::channel();
+            let path = app.panels[0].cwd.join("a.log");
+            app.follow = Some(FollowPane::with_follower(path, Follower::detached(rx)));
+            tx
+        }
+
+        #[test]
+        fn the_pane_in_the_key_bar_text_does_not_break_tiny_windows() {
+            let (_t, mut app) = env();
+            let tx = attach(&mut app, "a.log");
+            send(&mut app, &tx, "한글 줄\n");
+            for (w, h) in [(1, 1), (5, 3), (30, 4), (59, 10), (60, 6), (100, 3)] {
+                let _ = draw_text(&mut app, w, h);
+            }
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Enter);
+            for (w, h) in [(1, 1), (5, 3), (30, 4)] {
+                let _ = draw_text(&mut app, w, h);
+            }
         }
     }
 

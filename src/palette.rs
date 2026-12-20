@@ -45,10 +45,11 @@ pub fn offer(action: Action) -> Offer {
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | CycleColumns | CopyPath | Pack
-        | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
-        | GoHome | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
+        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | CycleColumns
+        | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties
+        | JobList | ShowFolder | GoHome | OpenIde | OpenTerminal | CopyPathMenu
+        | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -56,7 +57,8 @@ pub fn offer(action: Action) -> Offer {
         | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
         | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand | Collapse
         | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp
-        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel => Offer::No,
+        | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel
+        | FollowPause | FollowFilter | FollowFull => Offer::No,
     }
 }
 
@@ -128,6 +130,7 @@ pub const ORDER: &[Action] = &{
         ToggleHidden,
         CycleColumns,
         QuickView,
+        FollowLog,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -520,6 +523,10 @@ mod tests {
             CompareFiles,
             CompareDirs,
             QuickView,
+            FollowLog,
+            FollowPause,
+            FollowFilter,
+            FollowFull,
             CycleColumns,
             CopyPath,
             Pack,

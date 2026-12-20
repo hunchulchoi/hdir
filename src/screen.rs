@@ -165,6 +165,13 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::FollowLog => (
+            "로그 따라가기 (tail -f, 커서 파일)",
+            "Follow the file as it grows (tail -f)",
+        ),
+        Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
+        Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
+        Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
         Action::GoHome => (
             "홈 폴더로 (서버에서는 원격 홈)",
             "Go to the home folder (remote home on a server)",
@@ -270,6 +277,7 @@ fn context_label(c: Context) -> &'static str {
         Context::Search => t("파일 찾기 결과", "Find results"),
         Context::Compare => t("파일 비교", "File compare"),
         Context::DirCompare => t("폴더 비교", "Folder compare"),
+        Context::Follow => t("로그 따라가기", "Log follow"),
     }
 }
 
@@ -289,6 +297,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
             Context::Search,
             Context::Compare,
             Context::DirCompare,
+            Context::Follow,
         ],
     );
     out.push(String::new());

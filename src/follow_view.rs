@@ -1,0 +1,944 @@
+//! The log follow pane on the screen: the state around one followed file
+//! (the core, the worker, focus, full screen) and its drawing.
+
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::KeyEvent;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::follow::{Follow, InputKind, LineKind};
+use crate::follow_src::{Event, Follower, Marker, State};
+use crate::i18n::t;
+use crate::keymap::{Action, Context, Keymap};
+use crate::theme::Theme;
+use crate::ui::{fit_width, human_size, tail_width};
+
+/// One `tick` takes about this much text from the worker, so a flooding log
+/// cannot hold the UI.
+const TICK_BYTES: usize = 1024 * 1024;
+/// One `tick` works about this long, so the screen keeps answering keys.
+const TICK_BUDGET: Duration = Duration::from_millis(15);
+/// Lines a new filter looks at between two looks at the clock.
+const REFILTER_STEP: usize = 8;
+
+/// What a key asks of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    None,
+    /// Close the pane.
+    Close,
+    /// Focus goes back to the file panel (and full screen ends).
+    Unfocus,
+}
+
+/// An open pane: the core, the worker that feeds it, and how it is shown.
+pub struct FollowPane {
+    pub core: Follow,
+    pub path: PathBuf,
+    follower: Option<Follower>,
+    pub state: State,
+    /// Full screen asked for (a narrow window shows it full anyway).
+    pub full: bool,
+    /// Keys go to the pane.
+    pub focused: bool,
+    /// How far the longest visible line lets the text scroll sideways.
+    max_hscroll: usize,
+}
+
+impl FollowPane {
+    /// Follow `path` on a new worker thread.
+    pub fn open(path: PathBuf) -> Self {
+        let follower = Follower::spawn(path.clone());
+        Self::with_follower(path, follower)
+    }
+
+    pub fn with_follower(path: PathBuf, follower: Follower) -> Self {
+        let mut p = Self::detached(path);
+        p.follower = Some(follower);
+        p
+    }
+
+    /// A pane without a worker (it shows only what `ingest` is given).
+    pub fn detached(path: PathBuf) -> Self {
+        Self {
+            core: Follow::new(),
+            path,
+            follower: None,
+            state: State::Following,
+            full: false,
+            focused: false,
+            max_hscroll: 0,
+        }
+    }
+
+    /// Disconnects when the worker has ended (tests).
+    #[cfg(test)]
+    pub fn take_worker_exit(&mut self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.follower.as_mut().and_then(Follower::take_exit)
+    }
+
+    /// Take one event of the worker. True when the screen changes.
+    pub fn ingest(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::Data(d) => self.core.feed(&d),
+            Event::Marker(m) => self.core.marker(&marker_text(&m)),
+            Event::State(s) if s != self.state => {
+                self.state = s;
+                true
+            }
+            Event::State(_) => false,
+        }
+    }
+
+    /// Take what the worker has sent (about 1 MiB at most); true when
+    /// something visible changed.
+    pub fn tick(&mut self) -> bool {
+        self.tick_for(TICK_BUDGET)
+    }
+
+    /// [`FollowPane::tick`] with its time: takes events and looks through
+    /// lines for a new filter until `budget` has passed (at least one piece
+    /// of work each call, so it always moves on).
+    pub fn tick_for(&mut self, budget: Duration) -> bool {
+        let start = Instant::now();
+        let filtering = self.core.filtering();
+        let mut changed = false;
+        let mut taken = 0;
+        while taken < TICK_BYTES && (taken == 0 || start.elapsed() < budget) {
+            let Some(f) = self.follower.as_ref() else {
+                break;
+            };
+            let ev = match f.rx.try_recv() {
+                Ok(ev) => ev,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            if let Event::Data(d) = &ev {
+                taken += d.len();
+            }
+            changed |= self.ingest(ev);
+        }
+        // the older lines for a new filter, until the time is used up
+        while self.core.filtering() {
+            changed |= self.core.refilter(REFILTER_STEP);
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        // the title says "filtering" until it is done
+        changed || filtering != self.core.filtering()
+    }
+
+    pub fn apply(&mut self, action: Action) -> Outcome {
+        match action {
+            Action::CursorUp => self.core.scroll_up(1),
+            Action::CursorDown => self.core.scroll_down(1),
+            Action::PageUp => self.core.page_up(),
+            Action::PageDown => self.core.page_down(),
+            Action::Home => self.core.home(),
+            Action::End => self.core.end(),
+            Action::ScrollLeft => self.core.scroll_left(self.max_hscroll),
+            Action::ScrollRight => self.core.scroll_right(self.max_hscroll),
+            Action::FollowPause => self.core.toggle_pause(),
+            Action::Search => self.core.open_input(InputKind::Search),
+            Action::SearchNext => {
+                if self.core.query().is_none() {
+                    self.core.notice = Some(
+                        crate::i18n::t(
+                            "먼저 /로 검색어를 입력하세요",
+                            "Type a search with / first",
+                        )
+                        .into(),
+                    );
+                } else {
+                    self.core.search_next();
+                }
+            }
+            Action::FollowFilter => self.core.open_input(InputKind::Filter),
+            Action::FollowFull => self.full = !self.full,
+            Action::SwitchPanel => return Outcome::Unfocus,
+            Action::Cancel if self.full => self.full = false,
+            Action::Cancel | Action::Quit | Action::FollowLog => return Outcome::Close,
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    /// A key for the pane: the input line takes every key while it is open.
+    pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
+        if self.core.input.is_some() {
+            self.core.input_key(key);
+            return Outcome::None;
+        }
+        self.core.notice = None;
+        match km.lookup(Context::Follow, &key) {
+            Some(action) => self.apply(action),
+            None => Outcome::None,
+        }
+    }
+}
+
+/// The text of a marker line.
+pub fn marker_text(m: &Marker) -> String {
+    match m {
+        Marker::Replaced => crate::i18n::t(
+            "── 파일이 교체됨: 새 파일을 처음부터 읽음 ──",
+            "── file was replaced: reading the new one from its start ──",
+        )
+        .into(),
+        Marker::Truncated => crate::i18n::t(
+            "── 파일이 잘림: 처음부터 다시 읽음 ──",
+            "── file was truncated: reading from its start ──",
+        )
+        .into(),
+        Marker::Skipped(n) => {
+            let size = human_size(*n);
+            crate::tr!(
+                "── {size} 건너뜀: 한꺼번에 너무 많이 쌓임 ──",
+                "── {size} skipped: too much came at once ──"
+            )
+        }
+    }
+}
+
+/// The key hint for the footer, from the live keymap: spelled out where it
+/// fits in `width` columns, else closer together.
+pub fn hint(km: &Keymap, width: usize) -> String {
+    let key = |a: Action| {
+        km.keys_for(Context::Follow, a)
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let items = [
+        (Action::FollowPause, t("멈춤", "pause")),
+        (Action::Search, t("검색", "find")),
+        (Action::FollowFilter, t("필터", "filter")),
+        (Action::FollowFull, t("전체", "full")),
+        (Action::SwitchPanel, t("패널", "panel")),
+        (Action::Quit, t("닫기", "close")),
+    ]
+    .map(|(a, what)| (key(a), what));
+    let long = items
+        .iter()
+        .map(|(k, what)| format!("{k} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if long.width() <= width {
+        return long;
+    }
+    // too narrow: how to leave matters more than how to look around
+    let mut short = String::new();
+    for drop in [&[][..], &[1], &[0, 1], &[0, 1, 2]] {
+        short = items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, (k, what))| format!("{k}:{what}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if short.width() <= width {
+            break;
+        }
+    }
+    short
+}
+
+fn title_text(p: &FollowPane) -> String {
+    let core = &p.core;
+    let state = if let Some(why) = match &p.state {
+        State::Following => None,
+        State::Waiting => Some(t("파일 없음", "file is gone")),
+        State::Error(_) => Some(t("읽기 오류", "read error")),
+        State::Refused(_) => Some(t("열 수 없음", "cannot follow")),
+    } {
+        why.to_string()
+    } else if core.following() {
+        crate::i18n::t("따라가는 중", "following").to_string()
+    } else {
+        let n = core.new_count();
+        let paused = crate::i18n::t("멈춤", "paused");
+        if n > 0 {
+            crate::tr!("{paused} (+{n}줄)", "{paused} (+{n} lines)")
+        } else {
+            paused.to_string()
+        }
+    };
+    let name = p
+        .path
+        .file_name()
+        .map_or_else(|| p.path.to_string_lossy(), |n| n.to_string_lossy());
+    let name = crate::compare_view::sanitize(&name);
+    let mut t = format!(" {state} · {name}");
+    if let Some(f) = core.filter() {
+        let f = crate::compare_view::sanitize(f);
+        t.push_str(&crate::tr!(" · 필터: {f}", " · filter: {f}"));
+        if core.filtering() {
+            t.push_str(&crate::tr!(" (찾는 중…)", " (still filtering…)"));
+        }
+    }
+    t.push(' ');
+    t
+}
+
+/// The footer text: the input line, a notice, the file's state or the hint.
+fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
+    if let Some(input) = &p.core.input {
+        let prefix = match input.kind {
+            InputKind::Filter => crate::tr!(" 필터: ", " Filter: "),
+            InputKind::Search => " /".to_string(),
+        };
+        let room = width.saturating_sub(prefix.width() + 1);
+        let text = crate::compare_view::sanitize(&input.text);
+        return format!("{prefix}{}_", tail_width(&text, room));
+    }
+    if let Some(n) = &p.core.notice {
+        return format!(" {}", crate::compare_view::sanitize(n));
+    }
+    match &p.state {
+        State::Following => format!(" {hint}"),
+        State::Waiting => crate::tr!(
+            " 파일 없음: 다시 생길 때까지 기다림 · {hint}",
+            " The file is gone: waiting for it to return · {hint}"
+        ),
+        State::Error(e) => {
+            let e = crate::compare_view::sanitize(e);
+            crate::tr!(" 읽기 오류: {e} · {hint}", " Read error: {e} · {hint}")
+        }
+        State::Refused(e) => format!(" {}", crate::compare_view::sanitize(e)),
+    }
+}
+
+/// `text` from display column `from`, `width` columns wide exactly. A wide
+/// character cut by either edge becomes spaces, so nothing leaves the box.
+fn window(
+    text: &str,
+    from: usize,
+    width: usize,
+    style_at: &dyn Fn(usize) -> Style,
+    pad: Style,
+) -> Vec<Span<'static>> {
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut push = |s: &str, st: Style| match out.last_mut() {
+        Some((t, last)) if *last == st => t.push_str(s),
+        _ => out.push((s.to_string(), st)),
+    };
+    let (mut col, mut used) = (0, 0);
+    for (b, g) in text.grapheme_indices(true) {
+        let w = g.width();
+        let end = col + w;
+        if end <= from {
+            col = end;
+            continue;
+        }
+        if col < from {
+            let n = (end - from).min(width - used);
+            push(&" ".repeat(n), style_at(b));
+            used += n;
+            col = end;
+            continue;
+        }
+        if used + w > width {
+            break;
+        }
+        push(g, style_at(b));
+        used += w;
+        col = end;
+    }
+    if used < width {
+        push(&" ".repeat(width - used), pad);
+    }
+    out.into_iter().map(|(t, s)| Span::styled(t, s)).collect()
+}
+
+fn covers(ranges: &[Range<usize>], at: usize) -> bool {
+    ranges.iter().any(|r| r.contains(&at))
+}
+
+/// Draw the pane in `area` (half the screen or all of it).
+pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Theme, hint: &str) {
+    let area = area.intersection(frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
+    let focused = pane.focused || pane.full;
+    let border = if focused {
+        theme.border_active
+    } else {
+        theme.border
+    };
+    let mut border_style = Style::default().fg(border).bg(theme.preview_bg);
+    let title = title_text(pane);
+    let title = fit_width(&title, usize::from(area.width).saturating_sub(2));
+    if focused {
+        border_style = border_style.add_modifier(Modifier::BOLD);
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(title.trim_end().to_string())
+        .style(base);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let body_rows = usize::from(inner.height).saturating_sub(1);
+    pane.core.set_rows(body_rows.max(1));
+    let top = pane.core.top();
+    let widest = (top..top + body_rows)
+        .filter_map(|i| pane.core.shown(i))
+        .map(|l| l.text.width())
+        .max()
+        .unwrap_or(0);
+    pane.max_hscroll = widest.saturating_sub(w);
+    // the wanted position stays; only the drawing is held to the text
+    let from = pane.core.hscroll.min(pane.max_hscroll);
+    let visible: Vec<&crate::follow::Line> = (top..top + body_rows)
+        .filter_map(|i| pane.core.shown(i))
+        .collect();
+
+    let filter_style = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    let search_style = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+    let marker_style = base.fg(theme.dir).add_modifier(Modifier::BOLD);
+    let current = pane.core.current_match().map(|i| i.wrapping_sub(top));
+    let mut rows: Vec<Line> = Vec::with_capacity(inner.height.into());
+    for (row, line) in visible.iter().enumerate() {
+        let (filter, search) = match line.kind {
+            LineKind::Text => (
+                pane.core.filter_ranges(&line.text),
+                pane.core.search_ranges(&line.text),
+            ),
+            LineKind::Marker => (Vec::new(), Vec::new()),
+        };
+        let line_style = if line.kind == LineKind::Marker {
+            marker_style
+        } else {
+            base
+        };
+        let is_current = current == Some(row);
+        let style_at = |b: usize| {
+            if covers(&search, b) {
+                let s = search_style;
+                if is_current {
+                    s.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    s
+                }
+            } else if covers(&filter, b) {
+                filter_style
+            } else {
+                line_style
+            }
+        };
+        rows.push(Line::from(window(
+            &line.text, from, w, &style_at, line_style,
+        )));
+    }
+    while rows.len() < body_rows {
+        rows.push(Line::styled(" ".repeat(w), base));
+    }
+    let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
+    rows.push(Line::styled(fit_width(&footer_text(pane, hint, w), w), bar));
+    rows.truncate(inner.height.into());
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::follow_src::{Event, Marker, State};
+    use crate::keymap::{Action, Keymap};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use unicode_width::UnicodeWidthStr;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn th() -> crate::theme::Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    fn pane() -> FollowPane {
+        FollowPane::detached(PathBuf::from("/var/log/한글 app.log"))
+    }
+
+    fn feed(p: &mut FollowPane, s: &str) {
+        p.ingest(Event::Data(s.as_bytes().to_vec()));
+    }
+
+    fn lines_text(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    /// The rows of the screen as text (wide characters counted once).
+    fn draw(p: &mut FollowPane, w: u16, h: u16) -> Vec<String> {
+        draw_in(p, w, h, Rect::new(0, 0, w, h))
+    }
+
+    fn draw_in(p: &mut FollowPane, w: u16, h: u16, area: Rect) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, area, p, &th(), "hint text")).unwrap();
+        rows(t.backend().buffer(), w, h)
+    }
+
+    fn rows(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> Vec<String> {
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += sym.width().max(1) as u16;
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// Let a new filter look through everything.
+    fn settle(p: &mut FollowPane) {
+        while p.core.filtering() {
+            p.core.refilter(1000);
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn the_hint_names_the_way_out_in_half_a_screen() {
+        let km = Keymap::preset("mdir").unwrap();
+        // 100, 80 and 60 columns: half of each less the box and a space
+        for width in [47, 37, 27] {
+            let h = hint(&km, width);
+            assert!(h.width() <= width, "{width}: {h}");
+            assert!(h.contains(&format!("Tab:{}", t("패널", "panel"))), "{h}");
+            assert!(h.contains(&format!("q:{}", t("닫기", "close"))), "{h}");
+        }
+        assert!(hint(&km, 47).contains("f:"), "the filter still fits");
+        let full = hint(&km, 90);
+        assert!(full.contains("Space ") && full.contains("/ "), "{full}");
+        // what cannot fit is cut by the row, it does not panic
+        hint(&km, 0);
+    }
+
+    #[test]
+    fn follow_view_draws_the_title_the_newest_lines_and_the_hint() {
+        let mut p = pane();
+        feed(&mut p, &lines_text(30));
+        let r = draw(&mut p, 40, 8);
+        assert!(r[0].starts_with('┌') && r[0].ends_with('┐'), "{r:?}");
+        assert!(r[0].contains("app.log"), "{r:?}");
+        assert!(
+            r[0].contains(crate::i18n::t("따라가는 중", "following")),
+            "{r:?}"
+        );
+        assert!(r[1].contains("line 25"), "{r:?}");
+        assert!(r[5].contains("line 29"), "{r:?}");
+        assert!(r[6].contains("hint text"), "{r:?}");
+        assert!(r[7].starts_with('└') && r[7].ends_with('┘'));
+    }
+
+    #[test]
+    fn follow_view_paused_shows_the_count_of_new_lines_and_the_filter() {
+        let mut p = pane();
+        feed(&mut p, &lines_text(30));
+        p.apply(Action::CursorUp);
+        feed(&mut p, &lines_text(3));
+        p.core.set_filter("line 1").unwrap();
+        settle(&mut p);
+        let r = draw(&mut p, 60, 8);
+        assert!(r[0].contains(crate::i18n::t("멈춤", "paused")), "{r:?}");
+        assert!(r[0].contains("line 1"), "the filter is in the title: {r:?}");
+        assert!(r[0].contains('+'), "{r:?}");
+    }
+
+    #[test]
+    fn follow_view_korean_and_wide_characters_never_break_the_border() {
+        for hscroll in 0..6 {
+            for w in [9u16, 10, 11, 17, 20] {
+                let mut p = pane();
+                feed(
+                    &mut p,
+                    "한글로그 가나다라마바사 abc 한\n😀😀😀 이모지 줄\n짧음\n",
+                );
+                p.core.hscroll = hscroll;
+                let r = draw(&mut p, w, 7);
+                for (y, row) in r.iter().enumerate().skip(1).take(5) {
+                    assert_eq!(row.width(), w as usize, "row {y} at {w}/{hscroll}: {row:?}");
+                    assert!(row.ends_with('│') && row.starts_with('│'), "{row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follow_view_nothing_panics_at_tiny_sizes() {
+        for w in 0..8u16 {
+            for h in 0..8u16 {
+                let mut p = pane();
+                feed(&mut p, "한글 line\nsecond\n");
+                p.core.open_input(crate::follow::InputKind::Filter);
+                draw(&mut p, w.max(1), h.max(1));
+                let _ = draw_in(&mut p, 10, 10, Rect::new(0, 0, w.min(10), h.min(10)));
+                let _ = draw_in(&mut p, 10, 10, Rect::new(8, 8, w, h));
+            }
+        }
+    }
+
+    #[test]
+    fn follow_view_draws_only_inside_its_rect() {
+        let mut p = pane();
+        feed(&mut p, &lines_text(10));
+        let r = draw_in(&mut p, 30, 10, Rect::new(10, 2, 20, 6));
+        assert!(r[0].trim().is_empty() && r[9].trim().is_empty(), "{r:?}");
+        assert!(r[2].starts_with("          ┌"), "{r:?}");
+        assert!(r[7].trim_start().starts_with('└'), "{r:?}");
+        assert!(r[3].starts_with("          │"), "{r:?}");
+        assert_eq!(r[3].width(), 30);
+    }
+
+    #[test]
+    fn follow_view_a_focused_pane_looks_focused() {
+        let mut p = pane();
+        feed(&mut p, "x\n");
+        let border = |p: &mut FollowPane| {
+            let mut t = Terminal::new(TestBackend::new(20, 6)).unwrap();
+            t.draw(|f| render(f, f.area(), p, &th(), "h")).unwrap();
+            let b = t.backend().buffer();
+            (b[(0, 0)].fg, b[(0, 0)].bg)
+        };
+        let off = border(&mut p);
+        p.focused = true;
+        let on = border(&mut p);
+        assert_ne!(off, on);
+        assert_eq!(on.0, th().border_active);
+    }
+
+    #[test]
+    fn follow_view_matches_are_highlighted_and_markers_look_different() {
+        let mut p = pane();
+        feed(&mut p, "an error here\nplain line\n");
+        p.ingest(Event::Marker(Marker::Replaced));
+        p.core.set_filter("error").unwrap();
+        settle(&mut p);
+        p.core.search("here");
+        let mut t = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        t.draw(|f| render(f, f.area(), &mut p, &th(), "h")).unwrap();
+        let b = t.backend().buffer().clone();
+        let row = rows(&b, 40, 8);
+        let y = row
+            .iter()
+            .position(|r| r.contains("an error here"))
+            .unwrap() as u16;
+        let x_err = row[y as usize].find("error").unwrap() as u16;
+        let x_here = row[y as usize].find("here").unwrap() as u16;
+        let x_an = row[y as usize].find("an ").unwrap() as u16;
+        assert_ne!(b[(x_err, y)].bg, b[(x_an, y)].bg, "filter match");
+        assert_ne!(b[(x_here, y)].bg, b[(x_an, y)].bg, "search match");
+        assert_ne!(b[(x_here, y)].bg, b[(x_err, y)].bg, "the two differ");
+        let m = row
+            .iter()
+            .position(|r| r.contains(crate::i18n::t("교체", "replaced")))
+            .unwrap() as u16;
+        assert_ne!(
+            b[(3, m)].fg,
+            b[(x_an, y)].fg,
+            "a marker line looks different"
+        );
+    }
+
+    #[test]
+    fn follow_view_the_footer_shows_the_input_line_then_a_notice() {
+        let mut p = pane();
+        feed(&mut p, "a\n");
+        let km = Keymap::preset("mdir").unwrap();
+        p.key(key(KeyCode::Char('f')), &km);
+        for c in "한x".chars() {
+            p.key(key(KeyCode::Char(c)), &km);
+        }
+        let r = draw(&mut p, 40, 6);
+        assert!(r[4].contains("한x_"), "{r:?}");
+        assert!(!r[4].contains("hint text"));
+        p.key(key(KeyCode::Char('(')), &km);
+        p.key(key(KeyCode::Enter), &km);
+        let r = draw(&mut p, 60, 6);
+        assert!(
+            r[4].contains(crate::i18n::t("잘못된 패턴", "Bad pattern")),
+            "{r:?}"
+        );
+        p.key(key(KeyCode::Char('x')), &km);
+        let r = draw(&mut p, 60, 6);
+        assert!(r[4].contains("hint text"), "a key clears the notice: {r:?}");
+    }
+
+    #[test]
+    fn follow_view_a_missing_file_says_so_in_the_footer() {
+        let mut p = pane();
+        p.ingest(Event::State(State::Waiting));
+        let r = draw(&mut p, 50, 6);
+        assert!(
+            r[4].contains(crate::i18n::t("파일 없음", "file is gone")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn follow_view_horizontal_scroll_moves_the_text_and_stops_at_the_longest_line() {
+        let mut p = pane();
+        feed(&mut p, &format!("{}\n", "0123456789".repeat(5)));
+        let km = Keymap::preset("mdir").unwrap();
+        draw(&mut p, 20, 6);
+        p.key(key(KeyCode::Right), &km);
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].starts_with("│89012"), "{r:?}");
+        for _ in 0..20 {
+            p.key(key(KeyCode::Right), &km);
+        }
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].contains("9"), "never past the end: {r:?}");
+        for _ in 0..20 {
+            p.key(key(KeyCode::Left), &km);
+        }
+        assert_eq!(p.core.hscroll, 0);
+    }
+
+    // ---- events and ticks
+
+    #[test]
+    fn follow_view_events_become_lines_markers_and_state() {
+        let mut p = pane();
+        assert!(p.ingest(Event::Data(b"one\n".to_vec())));
+        assert!(p.ingest(Event::Marker(Marker::Truncated)));
+        assert!(p.ingest(Event::Marker(Marker::Skipped(5000))));
+        let t = p.core.texts();
+        assert_eq!(t[0], "one");
+        assert!(t[1].contains(crate::i18n::t("잘림", "truncated")), "{t:?}");
+        assert!(t[2].contains("4.9K") || t[2].contains("5000"), "{t:?}");
+        assert!(p.ingest(Event::State(State::Waiting)));
+        assert!(
+            !p.ingest(Event::State(State::Waiting)),
+            "no change: no redraw"
+        );
+    }
+
+    #[test]
+    fn follow_view_a_tick_takes_at_most_about_one_mib_and_is_quiet_when_idle() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("a.log"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        assert!(!p.tick(), "nothing came");
+        let chunk = format!("{}\n", "x".repeat(1023)).repeat(64); // 64 KiB
+        for _ in 0..40 {
+            tx.send(Event::Data(chunk.clone().into_bytes())).unwrap();
+        }
+        assert!(p.tick_for(HOUR));
+        let taken = p.core.text_bytes();
+        assert!(taken > 1_000_000 && taken <= 1 << 20, "{taken}");
+        assert!(p.tick_for(HOUR), "the rest is still waiting");
+        assert!(p.tick_for(HOUR));
+        assert!(!p.tick_for(HOUR), "all taken");
+    }
+
+    #[test]
+    fn follow_view_a_tick_with_only_filtered_out_lines_is_quiet() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("a.log"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        p.core.set_filter("keep").unwrap();
+        settle(&mut p);
+        tx.send(Event::Data(b"drop 1\ndrop 2\n".to_vec())).unwrap();
+        assert!(!p.tick());
+        tx.send(Event::Data(b"keep 1\n".to_vec())).unwrap();
+        assert!(p.tick());
+    }
+
+    #[test]
+    fn follow_view_a_zero_budget_tick_does_one_piece_of_work_each_time() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("a.log"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        for i in 0..3 {
+            tx.send(Event::Data(format!("line {i}\n").into_bytes()))
+                .unwrap();
+        }
+        assert!(p.tick_for(Duration::ZERO));
+        assert_eq!(p.core.texts(), ["line 0"]);
+        assert!(p.tick_for(Duration::ZERO));
+        assert_eq!(p.core.texts(), ["line 0", "line 1"]);
+    }
+
+    #[test]
+    fn follow_view_a_new_filter_is_worked_through_by_ticks_and_the_title_says_so() {
+        let mut p = pane();
+        feed(&mut p, &lines_text(500));
+        p.core.set_filter("line").unwrap();
+        let r = draw(&mut p, 70, 6);
+        assert!(r[0].contains(t("찾는 중", "still filtering")), "{r:?}");
+        let mut ticks = 0;
+        while p.core.filtering() {
+            assert!(p.tick_for(Duration::ZERO), "every step changes something");
+            ticks += 1;
+            assert!(ticks < 100);
+        }
+        assert!(ticks > 1, "not all at once: {ticks}");
+        assert_eq!(p.core.texts().len(), 500);
+        let r = draw(&mut p, 70, 6);
+        assert!(!r[0].contains(t("찾는 중", "still filtering")), "{r:?}");
+        assert!(!p.tick_for(Duration::ZERO), "done: quiet");
+    }
+
+    #[test]
+    fn follow_view_the_title_names_a_missing_unreadable_or_refused_file() {
+        for (state, word) in [
+            (State::Waiting, t("파일 없음", "file is gone")),
+            (State::Error("x".into()), t("읽기 오류", "read error")),
+            (State::Refused("y".into()), t("열 수 없음", "cannot follow")),
+        ] {
+            let mut p = pane();
+            feed(&mut p, "a\n");
+            p.ingest(Event::State(state));
+            let r = draw(&mut p, 70, 6);
+            assert!(r[0].contains(word), "{r:?}");
+            assert!(!r[0].contains(t("따라가는 중", "following")), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn follow_view_a_wanted_scroll_position_survives_a_moment_of_short_lines() {
+        let mut p = pane();
+        feed(&mut p, &format!("{}\n", "0123456789".repeat(5)));
+        draw(&mut p, 20, 6);
+        p.core.hscroll = 24;
+        feed(&mut p, "ab\ncd\nef\ngh\nij\nkl\n");
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].starts_with("│gh"), "shown from the start: {r:?}");
+        assert_eq!(p.core.hscroll, 24, "but not forgotten");
+        p.core.home();
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].contains('4'), "{r:?}");
+        // a step left starts from what is seen, not from the wanted place
+        p.core.hscroll = 400;
+        draw(&mut p, 20, 6);
+        let seen = p.max_hscroll;
+        p.apply(Action::ScrollLeft);
+        assert!(p.core.hscroll < seen, "{} < {seen}", p.core.hscroll);
+    }
+
+    // ---- keys
+
+    #[test]
+    fn follow_view_keys_scroll_pause_search_and_filter() {
+        let km = Keymap::preset("mdir").unwrap();
+        let mut p = pane();
+        feed(&mut p, &lines_text(100));
+        draw(&mut p, 40, 10);
+        assert!(p.core.following());
+        p.key(key(KeyCode::Up), &km);
+        assert!(!p.core.following());
+        p.key(key(KeyCode::End), &km);
+        assert!(p.core.following());
+        p.key(key(KeyCode::Char(' ')), &km);
+        assert!(!p.core.following());
+        p.key(key(KeyCode::Char(' ')), &km);
+        assert!(p.core.following());
+        p.key(key(KeyCode::Char('/')), &km);
+        assert!(p.core.input.is_some());
+        for c in "line 5".chars() {
+            p.key(key(KeyCode::Char(c)), &km);
+        }
+        p.key(key(KeyCode::Enter), &km);
+        assert!(p.core.current_match().is_some());
+        p.key(key(KeyCode::Char('n')), &km);
+        assert!(p.core.current_match().is_some());
+        p.key(key(KeyCode::Char('f')), &km);
+        assert_eq!(
+            p.core.input.as_ref().unwrap().kind,
+            crate::follow::InputKind::Filter
+        );
+    }
+
+    #[test]
+    fn follow_view_typed_text_never_acts_as_a_command() {
+        let km = Keymap::preset("mdir").unwrap();
+        let mut p = pane();
+        feed(&mut p, "a\n");
+        p.key(key(KeyCode::Char('/')), &km);
+        for c in "qnf /".chars() {
+            assert_eq!(p.key(key(KeyCode::Char(c)), &km), Outcome::None);
+        }
+        assert_eq!(p.core.input.as_ref().unwrap().text, "qnf /");
+        assert_eq!(p.key(key(KeyCode::Tab), &km), Outcome::None);
+        assert_eq!(p.key(key(KeyCode::F(10)), &km), Outcome::None);
+        assert!(p.core.input.is_some());
+        assert_eq!(
+            p.key(key(KeyCode::Esc), &km),
+            Outcome::None,
+            "closes the input only"
+        );
+        assert!(p.core.input.is_none());
+    }
+
+    #[test]
+    fn follow_view_close_full_screen_and_focus_keys() {
+        let km = Keymap::preset("mdir").unwrap();
+        let mut p = pane();
+        for code in [KeyCode::Char('q'), KeyCode::F(10), KeyCode::Esc] {
+            assert_eq!(p.key(key(code), &km), Outcome::Close, "{code:?}");
+        }
+        let shift = KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT);
+        let alt = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        assert_eq!(p.key(shift, &km), Outcome::Close);
+        assert_eq!(p.key(alt, &km), Outcome::Close);
+        assert_eq!(p.key(key(KeyCode::Tab), &km), Outcome::Unfocus);
+        assert!(!p.full);
+        p.key(key(KeyCode::Enter), &km);
+        assert!(p.full);
+        assert_eq!(p.key(key(KeyCode::Esc), &km), Outcome::None, "back to half");
+        assert!(!p.full);
+        p.key(key(KeyCode::F(3)), &km);
+        assert!(p.full);
+        p.key(key(KeyCode::F(3)), &km);
+        assert!(!p.full);
+        assert_eq!(p.key(key(KeyCode::Char('x')), &km), Outcome::None);
+    }
+
+    #[test]
+    fn follow_view_the_vim_preset_adds_j_k_g_and_capital_g() {
+        let km = Keymap::preset("vim").unwrap();
+        let mut p = pane();
+        feed(&mut p, &lines_text(100));
+        draw(&mut p, 40, 10);
+        p.key(key(KeyCode::Char('k')), &km);
+        assert!(!p.core.following());
+        p.key(key(KeyCode::Char('g')), &km);
+        assert_eq!(p.core.top(), 0);
+        p.key(key(KeyCode::Char('j')), &km);
+        assert_eq!(p.core.top(), 1);
+        p.key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT), &km);
+        assert!(p.core.following());
+    }
+}
