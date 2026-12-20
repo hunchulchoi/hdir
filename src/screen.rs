@@ -183,6 +183,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "선택 파일 압축 (.zip, .tar.gz)",
             "Create archive (.zip, .tar.gz)",
         ),
+        Action::ToggleExec => ("실행 권한 빠른 토글 (+x)", "Toggle execute permission (+x)"),
+        Action::Chmod => ("권한 변경 (chmod)", "Change permissions (chmod)"),
+        Action::Chown => ("소유자 변경 (chown)", "Change owner (chown)"),
+        Action::MakeSymlink => ("심볼릭 링크 생성 (ln -s)", "Create symbolic link (ln -s)"),
         Action::Checksum => (
             "파일 체크섬 계산 (SHA-256, MD5)",
             "Calculate checksum (SHA-256, MD5)",
