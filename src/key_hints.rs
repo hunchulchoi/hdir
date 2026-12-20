@@ -23,6 +23,10 @@ use crate::keymap::{Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
+/// A modifier not heard of for this long is taken as let go: its release got
+/// lost (focus left the window, a terminal that skips it).
+pub const STUCK_AFTER: Duration = Duration::from_secs(5);
+
 /// How long a modifier is held alone before its list shows.
 pub const HOLD_DELAY: Duration = Duration::from_millis(500);
 
@@ -142,10 +146,17 @@ pub fn shifted(key: KeyEvent) -> KeyEvent {
         return key;
     };
     let m = key.modifiers;
-    if !m.contains(KeyModifiers::SHIFT)
-        || m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        || !c.is_lowercase()
+    if !m.contains(KeyModifiers::SHIFT) || m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return key;
+    }
+    // no alternate key from the terminal: Shift with a digit or symbol key is
+    // what a US keyboard types (a terminal that sends it clears Shift)
+    if m == KeyModifiers::SHIFT
+        && let Some(sym) = us_shifted(c)
     {
+        return KeyEvent::new_with_kind(KeyCode::Char(sym), KeyModifiers::NONE, key.kind);
+    }
+    if !c.is_lowercase() {
         return key;
     }
     let mut up = c.to_uppercase();
@@ -156,6 +167,66 @@ pub fn shifted(key: KeyEvent) -> KeyEvent {
         },
         _ => key,
     }
+}
+
+/// Ctrl+M, Ctrl+I and Ctrl+[ as the Enter, Tab and Esc the old way of
+/// reporting keys gave for them (the keyboard protocol tells them apart).
+/// Ctrl+H stays as it is: the old way reported it as Ctrl+H too.
+pub fn legacy_ctrl(key: KeyEvent) -> KeyEvent {
+    if key.modifiers != KeyModifiers::CONTROL {
+        return key;
+    }
+    let code = match key.code {
+        KeyCode::Char('m') => KeyCode::Enter,
+        KeyCode::Char('i') => KeyCode::Tab,
+        KeyCode::Char('[') => KeyCode::Esc,
+        _ => return key,
+    };
+    KeyEvent::new_with_kind(code, KeyModifiers::NONE, key.kind)
+}
+
+/// AltGr on some systems arrives as a character with Alt and Shift: in a
+/// text field that is the text it makes. ASCII letters and digits keep their
+/// modifiers (Alt+Shift+A is a command, not text).
+pub fn altgr_text(key: KeyEvent) -> KeyEvent {
+    match key.code {
+        KeyCode::Char(c)
+            if key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+                && !c.is_ascii_alphanumeric() =>
+        {
+            KeyEvent::new_with_kind(key.code, KeyModifiers::NONE, key.kind)
+        }
+        _ => key,
+    }
+}
+
+/// What Shift makes of a key on a US keyboard, for the keys that are not
+/// letters.
+fn us_shifted(c: char) -> Option<char> {
+    Some(match c {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '`' => '~',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        _ => return None,
+    })
 }
 
 /// What is shown and why.
@@ -171,6 +242,8 @@ enum Shown {
 #[derive(Debug, Default)]
 pub struct Hints {
     held: Option<(Mod, Instant)>,
+    /// The last time the held modifier was heard of (a repeat counts).
+    seen: Option<Instant>,
     /// A key was pressed while held: no popup until it is let go.
     suppressed: bool,
     shown: Option<Shown>,
@@ -192,9 +265,11 @@ impl Hints {
     /// A modifier went down. Returns whether the screen changed.
     pub fn down(&mut self, m: Mod, now: Instant) -> bool {
         if self.held.is_some_and(|(h, _)| h == m) {
+            self.seen = Some(now);
             return false;
         }
         self.held = Some((m, now));
+        self.seen = Some(now);
         self.suppressed = false;
         let was = self.shown.take_if(|s| matches!(s, Shown::Hold(_)));
         was.is_some()
@@ -204,6 +279,7 @@ impl Hints {
     pub fn up(&mut self, m: Mod) -> bool {
         if self.held.is_some_and(|(h, _)| h == m) {
             self.held = None;
+            self.seen = None;
             self.suppressed = false;
         }
         self.shown.take_if(|s| *s == Shown::Hold(m)).is_some()
@@ -222,6 +298,18 @@ impl Hints {
         let Some((m, since)) = self.held else {
             return false;
         };
+        if self
+            .seen
+            .is_some_and(|s| now.saturating_duration_since(s) >= STUCK_AFTER)
+        {
+            self.held = None;
+            self.seen = None;
+            self.suppressed = false;
+            return self
+                .shown
+                .take_if(|s| matches!(s, Shown::Hold(_)))
+                .is_some();
+        }
         if self.suppressed
             || self.shown.is_some()
             || now.saturating_duration_since(since) < HOLD_DELAY
@@ -901,7 +989,6 @@ mod tests {
             shifted(k('a', KeyModifiers::NONE)),
             k('a', KeyModifiers::NONE)
         );
-        assert_eq!(shifted(k('1', s)), k('1', s));
         assert_eq!(shifted(k('한', s)), k('한', s));
         assert_eq!(shifted(k('ß', s)), k('ß', s), "no single capital");
         let cs = KeyModifiers::CONTROL | s;
@@ -912,5 +999,127 @@ mod tests {
         );
         let enter = KeyEvent::new(KeyCode::Enter, s);
         assert_eq!(shifted(enter), enter);
+    }
+
+    #[test]
+    fn legacy_ctrl_keys_become_enter_tab_and_esc() {
+        let c = KeyModifiers::CONTROL;
+        let k = |ch, m| KeyEvent::new(KeyCode::Char(ch), m);
+        assert_eq!(
+            legacy_ctrl(k('m', c)),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        );
+        assert_eq!(
+            legacy_ctrl(k('i', c)),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+        );
+        assert_eq!(
+            legacy_ctrl(k('[', c)),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        );
+        // the old way gave Ctrl+H as Ctrl+H (crossterm reads 0x08 so)
+        assert_eq!(legacy_ctrl(k('h', c)), k('h', c));
+        assert_eq!(
+            legacy_ctrl(k('m', KeyModifiers::NONE)),
+            k('m', KeyModifiers::NONE)
+        );
+        let more = c | KeyModifiers::ALT;
+        assert_eq!(legacy_ctrl(k('m', more)), k('m', more));
+        let shift = c | KeyModifiers::SHIFT;
+        assert_eq!(legacy_ctrl(k('i', shift)), k('i', shift));
+        let rel = KeyEvent::new_with_kind(KeyCode::Char('m'), c, KeyEventKind::Repeat);
+        assert_eq!(legacy_ctrl(rel).kind, KeyEventKind::Repeat);
+        assert_eq!(legacy_ctrl(rel).code, KeyCode::Enter);
+    }
+
+    #[test]
+    fn shift_with_a_digit_or_symbol_gives_the_us_shifted_char() {
+        let k = |ch, m| KeyEvent::new(KeyCode::Char(ch), m);
+        let s = KeyModifiers::SHIFT;
+        let n = KeyModifiers::NONE;
+        for (from, to) in [
+            ('1', '!'),
+            ('2', '@'),
+            ('9', '('),
+            ('0', ')'),
+            ('`', '~'),
+            ('-', '_'),
+            ('=', '+'),
+            ('[', '{'),
+            (']', '}'),
+            ('\\', '|'),
+            (';', ':'),
+            ('\'', '"'),
+            (',', '<'),
+            ('.', '>'),
+            ('/', '?'),
+        ] {
+            assert_eq!(shifted(k(from, s)), k(to, n), "{from}");
+        }
+        // already shifted (the terminal sent the alternate): left alone
+        assert_eq!(shifted(k('!', n)), k('!', n));
+        assert_eq!(shifted(k('1', n)), k('1', n));
+        // a command: no change
+        assert_eq!(
+            shifted(k('1', KeyModifiers::ALT | s)),
+            k('1', KeyModifiers::ALT | s)
+        );
+        assert_eq!(
+            shifted(k('/', KeyModifiers::CONTROL | s)),
+            k('/', KeyModifiers::CONTROL | s)
+        );
+    }
+
+    #[test]
+    fn altgr_text_is_text_but_alt_shift_letters_are_commands() {
+        let k = |ch, m| KeyEvent::new(KeyCode::Char(ch), m);
+        let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        assert_eq!(altgr_text(k('€', both)), k('€', KeyModifiers::NONE));
+        assert_eq!(altgr_text(k('@', both)), k('@', KeyModifiers::NONE));
+        assert_eq!(altgr_text(k('é', both)), k('é', KeyModifiers::NONE));
+        assert_eq!(altgr_text(k('A', both)), k('A', both));
+        assert_eq!(altgr_text(k('5', both)), k('5', both));
+        assert_eq!(
+            altgr_text(k('€', KeyModifiers::ALT)),
+            k('€', KeyModifiers::ALT)
+        );
+        let all = both | KeyModifiers::CONTROL;
+        assert_eq!(altgr_text(k('€', all)), k('€', all));
+        let enter = KeyEvent::new(KeyCode::Enter, both);
+        assert_eq!(altgr_text(enter), enter);
+    }
+
+    #[test]
+    fn a_lost_release_is_given_up_after_a_while() {
+        let (mut h, t) = (Hints::default(), t0());
+        h.down(Mod::Alt, t);
+        h.tick(ms(t, 600));
+        assert_eq!(h.visible(), Some(Mod::Alt));
+        assert!(!h.tick(ms(t, 4999)));
+        assert!(h.tick(ms(t, 5000)), "the screen changes: the list goes");
+        assert_eq!(h.visible(), None);
+        assert!(!h.tick(ms(t, 9000)), "and does not come back by itself");
+        // a new press works again
+        h.down(Mod::Alt, ms(t, 10_000));
+        assert!(h.tick(ms(t, 10_500)));
+    }
+
+    #[test]
+    fn hearing_of_the_modifier_again_keeps_it_held() {
+        let (mut h, t) = (Hints::default(), t0());
+        h.down(Mod::Alt, t);
+        h.tick(ms(t, 600));
+        h.down(Mod::Alt, ms(t, 4000)); // a repeat
+        assert!(!h.tick(ms(t, 6000)));
+        assert_eq!(h.visible(), Some(Mod::Alt));
+        assert!(h.tick(ms(t, 9000)));
+    }
+
+    #[test]
+    fn a_sticky_list_is_not_given_up_with_the_modifier() {
+        let (mut h, t) = (Hints::default(), t0());
+        h.show_sticky(Mod::Ctrl);
+        assert!(!h.tick(ms(t, 60_000)));
+        assert_eq!(h.visible(), Some(Mod::Ctrl));
     }
 }

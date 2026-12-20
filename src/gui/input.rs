@@ -129,6 +129,14 @@ pub fn modifier_events(old: GuiMods, new: GuiMods) -> Vec<Event> {
     out
 }
 
+/// Is this a modifier key being let go?
+pub fn is_modifier_release(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(k) if matches!(k.code, KeyCode::Modifier(_)) && k.kind == KeyEventKind::Release
+    )
+}
+
 /// The char a typed character stands for. With Ctrl held some layouts report
 /// the control code (Ctrl+X as U+0018): that is the letter again. A control
 /// char otherwise is not text.
@@ -400,6 +408,18 @@ mod tests {
         assert_eq!(modifier_events(both, NONE).len(), 2);
         assert!(modifier_events(ALT, ALT).is_empty());
         assert!(modifier_events(NONE, NONE).is_empty());
+    }
+
+    #[test]
+    fn only_a_modifier_release_is_told_apart() {
+        let down = modifier_events(NONE, ALT).remove(0);
+        let up = modifier_events(ALT, NONE).remove(0);
+        assert!(!is_modifier_release(&down));
+        assert!(is_modifier_release(&up));
+        assert!(!is_modifier_release(&press(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        )));
     }
 
     #[test]

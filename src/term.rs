@@ -8,7 +8,9 @@ use std::io::{self, Stdout};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::config::KeyboardMode;
 
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::event::{
@@ -20,12 +22,75 @@ use ratatui::crossterm::terminal::{
     enable_raw_mode, supports_keyboard_enhancement,
 };
 
-/// Whether to ask the terminal for key release and modifier-only events:
-/// the config allows it, `HDIR_NO_KEYBOARD_ENHANCEMENT` is not set (to
-/// anything but empty or `0`) and the terminal can.
-pub fn keys_wanted(config: bool, env: Option<&str>, supported: bool) -> bool {
-    let env_off = env.is_some_and(|v| !v.is_empty() && v != "0");
-    config && !env_off && supported
+/// What the environment says about the terminal, for [`keys_plan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TermEnv {
+    /// `KITTY_WINDOW_ID` is set.
+    pub kitty_window_id: bool,
+    pub term: String,
+    pub term_program: String,
+    /// `GHOSTTY_RESOURCES_DIR` is set.
+    pub ghostty_dir: bool,
+    /// `TMUX` is set.
+    pub tmux: bool,
+    /// `STY` (GNU screen) is set.
+    pub sty: bool,
+    pub windows: bool,
+}
+
+impl TermEnv {
+    pub fn from_env() -> TermEnv {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        let text = |k: &str| std::env::var(k).unwrap_or_default();
+        TermEnv {
+            kitty_window_id: set("KITTY_WINDOW_ID"),
+            term: text("TERM"),
+            term_program: text("TERM_PROGRAM"),
+            ghostty_dir: set("GHOSTTY_RESOURCES_DIR"),
+            tmux: set("TMUX"),
+            sty: set("STY"),
+            windows: cfg!(windows),
+        }
+    }
+
+    /// A terminal known to have the kitty keyboard protocol: kitty,
+    /// WezTerm, Ghostty, foot.
+    pub fn knows_keyboard_protocol(&self) -> bool {
+        self.kitty_window_id
+            || self.ghostty_dir
+            || self.term == "xterm-kitty"
+            || self.term.starts_with("foot")
+            || matches!(self.term_program.as_str(), "WezTerm" | "ghostty")
+    }
+}
+
+/// What to do about the key reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysPlan {
+    /// Leave the terminal alone.
+    Off,
+    /// Push the flags (a terminal known to have them: nothing is asked).
+    Push,
+    /// Ask the terminal if it can (it may take up to 2 s to give up), then
+    /// push.
+    Query,
+}
+
+/// The decision, from the config, `HDIR_NO_KEYBOARD_ENHANCEMENT` (anything
+/// but empty or `0` turns it off) and the environment. `auto` pays nothing
+/// anywhere: it never asks, and never in tmux or screen. `true` is the
+/// user's own say and asks anywhere (Windows cannot: the answer is no).
+pub fn keys_plan(mode: KeyboardMode, opt_out: Option<&str>, env: &TermEnv) -> KeysPlan {
+    if opt_out.is_some_and(|v| !v.is_empty() && v != "0") {
+        return KeysPlan::Off;
+    }
+    match mode {
+        KeyboardMode::Off => KeysPlan::Off,
+        KeyboardMode::On => KeysPlan::Query,
+        KeyboardMode::Auto if env.windows || env.tmux || env.sty => KeysPlan::Off,
+        KeyboardMode::Auto if env.knows_keyboard_protocol() => KeysPlan::Push,
+        KeyboardMode::Auto => KeysPlan::Off,
+    }
 }
 
 /// What is asked of the terminal: Escape and modified keys as unambiguous
@@ -50,21 +115,71 @@ fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The config's say on the key reporting (set once, before `init`).
-static KEYS_CONFIG: AtomicBool = AtomicBool::new(true);
+/// The config's say on the key reporting (set once, before `init`): 0 auto,
+/// 1 on, 2 off.
+static KEYS_CONFIG: AtomicU8 = AtomicU8::new(0);
 /// A push is on the terminal's stack: the pop is ours to do.
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal can report the keys; asked once.
 static KEYS_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
 /// Set what the config says on the key reporting (`[ui] keyboard_enhancement`).
-pub fn set_keyboard_enhancement(config: bool) {
-    KEYS_CONFIG.store(config, Ordering::SeqCst);
+pub fn set_keyboard_enhancement(mode: KeyboardMode) {
+    let n = match mode {
+        KeyboardMode::Auto => 0,
+        KeyboardMode::On => 1,
+        KeyboardMode::Off => 2,
+    };
+    KEYS_CONFIG.store(n, Ordering::SeqCst);
+}
+
+fn keyboard_mode() -> KeyboardMode {
+    match KEYS_CONFIG.load(Ordering::SeqCst) {
+        1 => KeyboardMode::On,
+        2 => KeyboardMode::Off,
+        _ => KeyboardMode::Auto,
+    }
 }
 
 fn keys_supported() -> bool {
     *KEYS_SUPPORTED.get_or_init(|| supports_keyboard_enhancement().unwrap_or(false))
 }
+
+/// A SIGTERM, SIGHUP or SIGINT came: the main loop ends and restores the
+/// terminal (the flags, the alternate screen, raw mode).
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Has a termination signal come?
+pub fn termination_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+extern "C" fn on_signal(_sig: libc::c_int) {
+    // only an atomic store: async-signal-safe
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Catch SIGTERM, SIGHUP and SIGINT (outside raw mode Ctrl+C is SIGINT) so
+/// the app can leave the terminal as it found it. Children started by `exec`
+/// get the default handlers back.
+#[cfg(unix)]
+pub fn install_signal_handlers() {
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: a zeroed sigaction with a plain handler that only stores
+        // to an atomic, installed for a standard signal.
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut act.sa_mask);
+            act.sa_flags = 0;
+            libc::sigaction(sig, &act, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_signal_handlers() {}
 
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
@@ -102,12 +217,15 @@ impl TermOps for CrosstermOps {
         execute!(io::stdout(), Clear(ClearType::All))
     }
     fn push_keys(&mut self) -> io::Result<()> {
-        let config = KEYS_CONFIG.load(Ordering::SeqCst);
-        let env = std::env::var("HDIR_NO_KEYBOARD_ENHANCEMENT").ok();
-        // the terminal is only asked when the config and the env allow it
-        let wanted = keys_wanted(config, env.as_deref(), true) && keys_supported();
-        if wanted && !KEYS_PUSHED.swap(true, Ordering::SeqCst) {
+        let opt_out = std::env::var("HDIR_NO_KEYBOARD_ENHANCEMENT").ok();
+        let wanted = match keys_plan(keyboard_mode(), opt_out.as_deref(), &TermEnv::from_env()) {
+            KeysPlan::Off => false,
+            KeysPlan::Push => true,
+            KeysPlan::Query => !cfg!(windows) && keys_supported(),
+        };
+        if wanted && !KEYS_PUSHED.load(Ordering::SeqCst) {
             write_push(&mut io::stdout(), true)?;
+            KEYS_PUSHED.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -735,28 +853,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_asked_for_only_when_wanted_and_supported() {
-        // (config, env, terminal can)
-        let table = [
-            (true, None, true, true),
-            (false, None, true, false),
-            (true, None, false, false),
-            (true, Some(""), true, true),
-            (true, Some("0"), true, true),
-            (true, Some("1"), true, false),
-            (true, Some("yes"), true, false),
-            (false, Some("0"), true, false),
-        ];
-        for (cfg, env, supported, want) in table {
-            assert_eq!(
-                keys_wanted(cfg, env, supported),
-                want,
-                "{cfg} {env:?} {supported}"
-            );
-        }
-    }
-
-    #[test]
     fn the_push_and_pop_sequences_are_written_only_when_asked() {
         let mut out = Vec::new();
         write_push(&mut out, false).unwrap();
@@ -770,5 +866,93 @@ mod tests {
         out.clear();
         write_pop(&mut out, true).unwrap();
         assert_eq!(out, b"\x1b[<1u");
+    }
+
+    fn env(f: impl FnOnce(&mut TermEnv)) -> TermEnv {
+        let mut e = TermEnv::default();
+        f(&mut e);
+        e
+    }
+
+    #[test]
+    fn auto_pushes_only_in_known_terminals() {
+        let known = [
+            env(|e| e.kitty_window_id = true),
+            env(|e| e.term = "xterm-kitty".into()),
+            env(|e| e.term_program = "WezTerm".into()),
+            env(|e| e.term_program = "ghostty".into()),
+            env(|e| e.term = "foot".into()),
+            env(|e| e.term = "foot-extra".into()),
+            env(|e| e.ghostty_dir = true),
+        ];
+        for e in &known {
+            assert_eq!(
+                keys_plan(KeyboardMode::Auto, None, e),
+                KeysPlan::Push,
+                "{e:?}"
+            );
+        }
+        let unknown = [
+            env(|_| {}),
+            env(|e| e.term = "xterm-256color".into()),
+            env(|e| e.term_program = "Apple_Terminal".into()),
+            env(|e| e.term_program = "iTerm.app".into()),
+            env(|e| e.term = "screen-256color".into()),
+        ];
+        for e in &unknown {
+            assert_eq!(
+                keys_plan(KeyboardMode::Auto, None, e),
+                KeysPlan::Off,
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_never_runs_under_tmux_screen_or_windows() {
+        for f in [
+            (|e: &mut TermEnv| e.tmux = true) as fn(&mut TermEnv),
+            |e| e.sty = true,
+            |e| e.windows = true,
+        ] {
+            let e = env(|e| {
+                e.kitty_window_id = true;
+                f(e);
+            });
+            assert_eq!(keys_plan(KeyboardMode::Auto, None, &e), KeysPlan::Off);
+        }
+    }
+
+    #[test]
+    fn true_asks_anywhere_and_false_never_and_the_env_var_wins() {
+        let kitty = env(|e| e.kitty_window_id = true);
+        let tmux = env(|e| e.tmux = true);
+        assert_eq!(
+            keys_plan(KeyboardMode::On, None, &TermEnv::default()),
+            KeysPlan::Query
+        );
+        assert_eq!(keys_plan(KeyboardMode::On, None, &tmux), KeysPlan::Query);
+        assert_eq!(keys_plan(KeyboardMode::Off, None, &kitty), KeysPlan::Off);
+        for mode in [KeyboardMode::Auto, KeyboardMode::On] {
+            assert_eq!(keys_plan(mode, Some("1"), &kitty), KeysPlan::Off);
+            assert_eq!(keys_plan(mode, Some("yes"), &kitty), KeysPlan::Off);
+            assert_ne!(keys_plan(mode, Some(""), &kitty), KeysPlan::Off);
+            assert_ne!(keys_plan(mode, Some("0"), &kitty), KeysPlan::Off);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_termination_signal_sets_the_flag_and_the_restore_undoes_everything() {
+        install_signal_handlers();
+        // SAFETY: raising a signal this process now handles
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        assert!(termination_requested());
+        // what the main loop does next: the restore, flags first
+        let (mut ops, log) = Fake::new(None);
+        restore_with(&mut ops).unwrap();
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
     }
 }

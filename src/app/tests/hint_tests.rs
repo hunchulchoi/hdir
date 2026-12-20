@@ -405,3 +405,133 @@ fn a_shifted_letter_reported_as_the_key_types_the_capital() {
     assert!(text.contains("│ Q "), "{text}");
     assert!(!text.contains("│ q "), "{text}");
 }
+
+fn key_in(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        code,
+        mods,
+        KeyEventKind::Press,
+    )));
+}
+
+fn input_text(app: &mut App) -> String {
+    match &app.dialog {
+        Some((Dialog::Input { value, .. }, _)) => value.clone(),
+        other => panic!("no input dialog: {:?}", other.is_some()),
+    }
+}
+
+#[test]
+fn ctrl_m_ctrl_i_and_ctrl_bracket_work_as_enter_tab_and_esc() {
+    // Ctrl+M submits a dialog, Ctrl+[ cancels it
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    key_in(&mut app, KeyCode::Char('m'), CTRL);
+    assert!(app.dialog.is_none(), "submitted");
+    press(&mut app, KeyCode::F(7));
+    assert!(app.dialog.is_some());
+    key_in(&mut app, KeyCode::Char('['), CTRL);
+    assert!(app.dialog.is_none(), "cancelled");
+    // Ctrl+I is Tab: it switches the panel
+    let was = app.active;
+    key_in(&mut app, KeyCode::Char('i'), CTRL);
+    assert_ne!(app.active, was);
+    assert_eq!(shown(&app), None, "no key list for these");
+}
+
+#[test]
+fn ctrl_h_stays_ctrl_h_as_it_always_was() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    key_in(&mut app, KeyCode::Char('h'), CTRL);
+    assert_eq!(input_text(&mut app), "a", "not a Backspace");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter); // into adir
+    let at = app.active_panel().cwd.clone();
+    key_in(&mut app, KeyCode::Char('h'), CTRL);
+    assert_eq!(app.active_panel().cwd, at, "not the parent folder");
+}
+
+#[test]
+fn shift_with_a_digit_types_the_symbol() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('1'), KeyModifiers::SHIFT);
+    key_in(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
+    assert_eq!(input_text(&mut app), "!?");
+}
+
+#[test]
+fn altgr_text_is_typed_into_a_text_field_but_stays_a_chord_elsewhere() {
+    let (_t, mut app) = app();
+    let altgr = KeyModifiers::ALT | KeyModifiers::SHIFT;
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('€'), altgr);
+    key_in(&mut app, KeyCode::Char('@'), altgr);
+    assert_eq!(input_text(&mut app), "€@");
+    press(&mut app, KeyCode::Esc);
+    // on the panel it is no text: an unbound chord shows the key list
+    key_in(&mut app, KeyCode::Char('€'), altgr);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+}
+
+#[test]
+fn a_dialog_that_opened_under_the_key_list_gets_the_esc() {
+    let (_t, mut app) = app();
+    let c = unbound_ctrl(&app);
+    chord(&mut app, c, CTRL);
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    app.dialog = Some((
+        Dialog::danger_choice("t", vec!["m".into()], "Delete", "Cancel"),
+        PendingAction::Notice,
+    ));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none(), "the dialog took the Esc");
+    assert_eq!(shown(&app), None);
+}
+
+/// Holding a key down, then letting go, is activity: an Enter soon after is
+/// not a decision on a red question.
+#[test]
+fn a_release_restarts_the_settle_time_of_a_red_question() {
+    let (_t, mut app) = app();
+    app.dialog = Some((
+        Dialog::danger_choice("t", vec!["m".into()], "Delete", "Cancel"),
+        PendingAction::Notice,
+    ));
+    later(1000);
+    key_in(&mut app, KeyCode::Char('y'), KeyModifiers::NONE); // on Delete
+    later(1000);
+    key_in(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    later(500);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )));
+    later(500);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Down,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )));
+    later(100);
+    key_in(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        app.dialog.is_some(),
+        "100 ms after the release: not a decision"
+    );
+    later(400);
+    key_in(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.dialog.is_none(), "after the settle time it is");
+}
+
+#[test]
+fn a_signal_stops_the_app_without_a_question() {
+    let (_t, mut app) = app();
+    app.terminate();
+    assert!(!app.running);
+}

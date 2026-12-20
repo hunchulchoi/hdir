@@ -5331,13 +5331,25 @@ impl App {
                 self.handle_key(key);
                 true
             }
+            // a key let go is activity too: a red question counts it
+            Event::Key(_) => {
+                self.note_release();
+                false
+            }
             Event::Resize(..) => true,
             _ => false,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        let key = crate::key_hints::shifted(key);
+        // the keyboard protocol reports some keys otherwise than the old way
+        // did: bring them to the old form here, once
+        let key = crate::key_hints::shifted(crate::key_hints::legacy_ctrl(key));
+        let key = if self.typing_text() {
+            crate::key_hints::altgr_text(key)
+        } else {
+            key
+        };
         if self.hint_key(&key) {
             return;
         }
@@ -5509,6 +5521,12 @@ impl App {
             return;
         };
         self.panel_action(action);
+    }
+
+    /// Stop at once for a signal (SIGTERM, SIGHUP, SIGINT): like a quit key
+    /// without the question, and the shell does not follow.
+    pub fn terminate(&mut self) {
+        self.quit(false);
     }
 
     /// Stop the app; `cd` = the shell should follow the active panel.
@@ -12286,12 +12304,7 @@ impl App {
         let key = self.dialog_key(key);
         let perm_ready = self.perm_ready();
         // monotonic: a wall clock set back or forward changes nothing here
-        let now_ms = u64::try_from(
-            (self.mono)()
-                .saturating_duration_since(self.mono_epoch)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
+        let now_ms = self.mono_ms();
         let burst = self.burst;
         let Some((dlg, act)) = self.dialog.as_mut() else {
             return;

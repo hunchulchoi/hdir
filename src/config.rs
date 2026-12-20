@@ -388,20 +388,25 @@ pub fn resolve_dir_jump(v: Option<&toml::Value>) -> (DirJumpConfig, Vec<String>)
     (out, warnings)
 }
 
-/// `[ui]`: how the terminal is driven.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UiConfig {
-    /// Ask the terminal for key release and modifier-only events (kitty
-    /// keyboard protocol), for the held-modifier key list (default true).
-    pub keyboard_enhancement: bool,
+/// `[ui] keyboard_enhancement`: asking the terminal for key release and
+/// modifier-only events (kitty keyboard protocol), for the held-modifier key
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardMode {
+    /// `"auto"` (default): only in terminals known to have it, never in
+    /// tmux or screen, and without waiting for an answer.
+    #[default]
+    Auto,
+    /// `true`: ask in any terminal (and wait up to 2 s for the answer).
+    On,
+    /// `false`: never ask.
+    Off,
 }
 
-impl Default for UiConfig {
-    fn default() -> Self {
-        UiConfig {
-            keyboard_enhancement: true,
-        }
-    }
+/// `[ui]`: how the terminal is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UiConfig {
+    pub keyboard_enhancement: KeyboardMode,
 }
 
 /// Read `[ui]`; a wrong type or an unknown key is a warning and the default
@@ -422,10 +427,14 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
     for (key, val) in table {
         match key.as_str() {
             "keyboard_enhancement" => match val.as_bool() {
-                Some(b) => out.keyboard_enhancement = b,
+                None if val.as_str() == Some("auto") => {
+                    out.keyboard_enhancement = KeyboardMode::Auto
+                }
+                Some(true) => out.keyboard_enhancement = KeyboardMode::On,
+                Some(false) => out.keyboard_enhancement = KeyboardMode::Off,
                 None => warnings.push(crate::tr!(
-                    "config: [ui] keyboard_enhancement는 true/false여야 함, 무시",
-                    "config: [ui] keyboard_enhancement must be true or false, ignored"
+                    "config: [ui] keyboard_enhancement는 \"auto\"/true/false여야 함, 무시",
+                    "config: [ui] keyboard_enhancement must be \"auto\", true or false, ignored"
                 )),
             },
             other => warnings.push(crate::tr!(
@@ -1591,20 +1600,6 @@ cmd = "x {}"
 
     // ---- HDIR-176: [dir_jump] ----
 
-    #[test]
-    fn load_ui_reads_only_the_ui_table_and_defaults_without_a_file() {
-        assert!(load_ui(None).keyboard_enhancement);
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_ui(Some(dir.path())).keyboard_enhancement);
-        write_cfg(dir.path(), "[ui]\nkeyboard_enhancement = false\n");
-        assert!(!load_ui(Some(dir.path())).keyboard_enhancement);
-        write_cfg(dir.path(), "[ui\n");
-        assert!(
-            load_ui(Some(dir.path())).keyboard_enhancement,
-            "bad file: default"
-        );
-    }
-
     fn ui_of(text: &str) -> (UiConfig, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         write_cfg(dir.path(), text);
@@ -1613,29 +1608,58 @@ cmd = "x {}"
     }
 
     #[test]
-    fn ui_keyboard_enhancement_is_on_by_default_and_can_be_turned_off() {
-        assert!(ui_of("").0.keyboard_enhancement);
-        assert!(load_settings(None).ui.keyboard_enhancement);
-        let (ui, w) = ui_of("[ui]\nkeyboard_enhancement = false\n");
-        assert!(!ui.keyboard_enhancement);
-        assert!(w.is_empty(), "{w:?}");
-        assert!(
-            ui_of("[ui]\nkeyboard_enhancement = true\n")
-                .0
-                .keyboard_enhancement
+    fn load_ui_reads_only_the_ui_table_and_defaults_without_a_file() {
+        assert_eq!(load_ui(None).keyboard_enhancement, KeyboardMode::Auto);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Auto
+        );
+        write_cfg(dir.path(), "[ui]\nkeyboard_enhancement = false\n");
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Off
+        );
+        write_cfg(dir.path(), "[ui\n");
+        assert_eq!(
+            load_ui(Some(dir.path())).keyboard_enhancement,
+            KeyboardMode::Auto,
+            "bad file: default"
         );
     }
 
     #[test]
+    fn ui_keyboard_enhancement_is_auto_by_default_and_takes_auto_true_false() {
+        assert_eq!(ui_of("").0.keyboard_enhancement, KeyboardMode::Auto);
+        assert_eq!(
+            load_settings(None).ui.keyboard_enhancement,
+            KeyboardMode::Auto
+        );
+        for (text, want) in [
+            ("false", KeyboardMode::Off),
+            ("true", KeyboardMode::On),
+            ("\"auto\"", KeyboardMode::Auto),
+        ] {
+            let (ui, w) = ui_of(&format!("[ui]\nkeyboard_enhancement = {text}\n"));
+            assert_eq!(ui.keyboard_enhancement, want, "{text}");
+            assert!(w.is_empty(), "{text}: {w:?}");
+        }
+    }
+
+    #[test]
     fn ui_wrong_types_and_unknown_keys_warn_and_keep_the_rest() {
-        let (ui, w) = ui_of("icons = \"none\"\n[ui]\nkeyboard_enhancement = \"no\"\n");
-        assert!(ui.keyboard_enhancement, "the default stays");
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].contains("keyboard_enhancement"));
+        for bad in ["\"no\"", "3", "\"On\" "] {
+            let (ui, w) = ui_of(&format!(
+                "icons = \"none\"\n[ui]\nkeyboard_enhancement = {bad}\n"
+            ));
+            assert_eq!(ui.keyboard_enhancement, KeyboardMode::Auto, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+            assert!(w[0].contains("keyboard_enhancement"));
+        }
         let (_, w) = ui_of("[ui]\nnope = 1\n");
         assert!(w.iter().any(|m| m.contains("nope")), "{w:?}");
         let (ui, w) = ui_of("ui = 3\n");
-        assert!(ui.keyboard_enhancement);
+        assert_eq!(ui.keyboard_enhancement, KeyboardMode::Auto);
         assert_eq!(w.len(), 1, "{w:?}");
     }
 

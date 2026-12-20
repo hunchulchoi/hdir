@@ -42,6 +42,39 @@ impl App {
         Some(Context::Panel)
     }
 
+    /// Milliseconds on the monotonic clock since the app started.
+    pub(super) fn mono_ms(&self) -> u64 {
+        u64::try_from(
+            (self.mono)()
+                .saturating_duration_since(self.mono_epoch)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// A key was let go: for a red question that is a key just used, so the
+    /// Enter right after it is not yet a decision.
+    pub(super) fn note_release(&mut self) {
+        let now = self.mono_ms();
+        if let Some((dlg, _)) = self.dialog.as_mut() {
+            dlg.note_key(now);
+        }
+    }
+
+    /// Keys go into a text field, so a character is text (AltGr).
+    pub(super) fn typing_text(&self) -> bool {
+        self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.palette.is_some()
+            || self.rename.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.dir_jump.is_some()
+            || self.screen.is_some()
+            || self.viewer.as_ref().is_some_and(|v| v.input.is_some())
+            || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
+    }
+
     /// A key for the list before anything else sees it. `true` = used up
     /// (a modifier alone, a lock key, Esc closing the list).
     pub(super) fn hint_key(&mut self, key: &KeyEvent) -> bool {
@@ -62,7 +95,8 @@ impl App {
         }
         if self.hints.is_sticky() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.hints.close();
-            return true;
+            // a dialog or the like opened meanwhile has the Esc
+            return self.hint_context().is_some();
         }
         self.hints.other_key();
         false

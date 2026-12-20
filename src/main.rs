@@ -28,6 +28,7 @@ fn main() -> ExitCode {
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
+    term::install_signal_handlers();
     // before the screen: the terminal is asked for key release events (the
     // key list of a held Alt/Ctrl) as it is set up
     term::set_keyboard_enhancement(
@@ -61,6 +62,10 @@ fn run(
             .poll(&mut || raw_poll(), &mut event::read, &is_noise)
     };
     while app.running {
+        if term::termination_requested() {
+            app.terminate();
+            break;
+        }
         // Between frames, so the escape sequence never lands inside a draw.
         while let Some(bytes) = app.take_osc52() {
             let _ = hdir::clipboard::write_osc52(&mut std::io::stdout(), &bytes);
