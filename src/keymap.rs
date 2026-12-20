@@ -533,6 +533,8 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::ToggleSelect, &["Space", "Insert"]),
     (A::TrashView, &["Alt+F8"]),
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
+    // closes an open pane there, or says why there is none to open
+    (A::FollowLog, &["Shift+F3", "Alt+V"]),
     // the trash view says it cannot open the palette
     (A::CommandPalette, &["Ctrl+E", "Alt+X"]),
     (A::JobList, &["Alt+J"]),
@@ -906,15 +908,21 @@ pub fn build(cfg: &KeysConfig) -> (Keymap, Vec<String>) {
     for (ctx, name, section) in sections {
         apply_section(&mut km, ctx, name, section, &mut warns);
     }
-    // The trash view follows the panel's Quick View key unless it has its own.
-    if cfg.bind.contains_key("quick_view") && !cfg.trash.contains_key("quick_view") {
-        let keys = km.keys_for(Context::Panel, Action::QuickView);
-        let list = km.maps.entry(Context::Trash).or_default();
-        list.retain(|(_, a)| *a != Action::QuickView);
-        for k in keys {
-            // a key the trash view uses for something else stays with that
-            if !list.iter().any(|(o, _)| *o == k) {
-                list.push((k, Action::QuickView));
+    // The trash view follows the panel's Quick View and log follow keys
+    // unless it has its own.
+    for (name, action) in [
+        ("quick_view", Action::QuickView),
+        ("follow_log", Action::FollowLog),
+    ] {
+        if cfg.bind.contains_key(name) && !cfg.trash.contains_key(name) {
+            let keys = km.keys_for(Context::Panel, action);
+            let list = km.maps.entry(Context::Trash).or_default();
+            list.retain(|(_, a)| *a != action);
+            for k in keys {
+                // a key the trash view uses for something else stays with that
+                if !list.iter().any(|(o, _)| *o == k) {
+                    list.push((k, action));
+                }
             }
         }
     }
@@ -2462,7 +2470,6 @@ mod follow_keys_tests {
                 Context::Viewer,
                 Context::Dialog,
                 Context::Menu,
-                Context::Trash,
                 Context::Tree,
                 Context::Search,
                 Context::Compare,
@@ -2486,6 +2493,44 @@ mod follow_keys_tests {
         }
         let (_, warns) = build(&KeysConfig::default());
         assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn the_trash_context_has_the_follow_keys_to_close_a_pane_or_say_why_not() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Trash, KeyCode::F(3), SHIFT),
+                Some(Action::FollowLog),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Trash, KeyCode::Char('v'), ALT),
+                Some(Action::FollowLog),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_follow_log_key_reaches_the_trash_context_unless_it_has_its_own() {
+        let (km, warns) = build(&cfg("[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('g', KeyModifiers::CONTROL), Some(Action::FollowLog));
+        assert_eq!(t('v', ALT), None, "the preset key is gone there too");
+        assert_eq!(
+            look(&km, Context::Trash, KeyCode::F(3), SHIFT),
+            None,
+            "the preset key is gone there too"
+        );
+        let (km, warns) = build(&cfg(
+            "[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n[keys.trash]\nfollow_log = [\"Ctrl+B\"]\n",
+        ));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+        assert_eq!(t('b', KeyModifiers::CONTROL), Some(Action::FollowLog));
+        assert_eq!(t('g', KeyModifiers::CONTROL), None);
     }
 
     #[test]

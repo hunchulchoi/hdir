@@ -86,6 +86,9 @@ pub struct Follow {
     cur_w: usize,
 
     filter: Option<(String, Regex)>,
+    /// A new filter is still going through the older lines: those below this
+    /// number have not been looked at (and are not in `shown`).
+    scan_low: Option<u64>,
     query: Option<(String, Regex)>,
     match_seq: Option<u64>,
 
@@ -159,6 +162,7 @@ impl Follow {
             cut: false,
             cur_w: 0,
             filter: None,
+            scan_low: None,
             query: None,
             match_seq: None,
             rows: 24,
@@ -268,9 +272,13 @@ impl Follow {
         if let Some(line) = self.lines.back()
             && line.open
         {
+            let seq = self.next_seq() - 1;
+            // an open line the new filter has not got to is left to it
+            if self.scan_low.is_some_and(|low| seq < low) {
+                return;
+            }
             self.scans += 1;
             if passes(&self.filter, line) {
-                let seq = self.next_seq() - 1;
                 self.shown.push_back(seq);
             }
         }
@@ -289,7 +297,7 @@ impl Follow {
         self.scans += 1;
         let ok = passes(&self.filter, line);
         let seq = self.next_seq() - 1;
-        if ok {
+        if ok && self.scan_low.is_none_or(|low| seq >= low) {
             self.shown.push_back(seq);
         }
     }
@@ -332,6 +340,9 @@ impl Follow {
                 self.shown.pop_front();
             }
             self.base += 1;
+        }
+        if self.scan_low.is_some_and(|low| low <= self.base) {
+            self.scan_low = None;
         }
     }
 
@@ -488,6 +499,15 @@ impl Follow {
             .get(usize::try_from(seq.checked_sub(self.base)?).ok()?)
     }
 
+    /// Every line of the ring, shown or not (tests).
+    #[cfg(test)]
+    pub fn all_lines(&self) -> Vec<(String, LineKind)> {
+        self.lines
+            .iter()
+            .map(|l| (l.text.clone(), l.kind))
+            .collect()
+    }
+
     pub fn texts(&self) -> Vec<String> {
         (0..self.shown.len())
             .filter_map(|i| self.shown(i))
@@ -589,34 +609,69 @@ impl Follow {
         }
     }
 
-    pub fn scroll_left(&mut self) {
-        self.hscroll = self.hscroll.saturating_sub(HSTEP);
+    /// Left by a step from what is seen (`max` is as far as it can show now).
+    pub fn scroll_left(&mut self, max: usize) {
+        self.hscroll = self.hscroll.min(max).saturating_sub(HSTEP);
     }
 
+    /// Right by a step, up to `max` (what the screen can show now). A wanted
+    /// position beyond it stays: a moment of short lines must not lose it.
     pub fn scroll_right(&mut self, max: usize) {
-        self.hscroll = (self.hscroll + HSTEP).min(max);
+        self.hscroll = self.hscroll.max((self.hscroll + HSTEP).min(max));
     }
 
     // -------------------------------------------------------------- filter
 
     /// A new filter (empty: none). A pattern that does not compile is
-    /// refused and the old filter stays.
+    /// refused and the old filter stays. This only compiles and starts:
+    /// [`Follow::refilter`] looks through the lines a little at a time.
     pub fn set_filter(&mut self, pat: &str) -> Result<(), String> {
         if pat.is_empty() {
             self.filter = None;
-        } else {
-            self.filter = Some((pat.to_string(), build(pat)?));
+            self.scan_low = None;
+            self.shown = (0..self.lines.len() as u64)
+                .map(|i| self.base + i)
+                .collect();
+            return Ok(());
         }
+        self.filter = Some((pat.to_string(), build(pat)?));
         self.shown.clear();
-        let mut scans = 0;
-        for (i, line) in self.lines.iter().enumerate() {
-            scans += 1;
+        self.scan_low = Some(self.next_seq());
+        Ok(())
+    }
+
+    /// Look at up to `max` more lines for the filter, newest first, so the
+    /// bottom is right at once and older matches are added in front. True
+    /// when the shown lines changed.
+    pub fn refilter(&mut self, max: usize) -> bool {
+        let Some(low) = self.scan_low else {
+            return false;
+        };
+        let stop = low.saturating_sub(max as u64).max(self.base);
+        let mut found = Vec::new();
+        for seq in (stop..low).rev() {
+            let Some(line) = usize::try_from(seq - self.base)
+                .ok()
+                .and_then(|i| self.lines.get(i))
+            else {
+                continue;
+            };
+            self.scans += 1;
             if passes(&self.filter, line) {
-                self.shown.push_back(self.base + i as u64);
+                found.push(seq);
             }
         }
-        self.scans += scans;
-        Ok(())
+        // found newest first: each goes in front of the one before
+        for seq in &found {
+            self.shown.push_front(*seq);
+        }
+        self.scan_low = (stop > self.base).then_some(stop);
+        !found.is_empty()
+    }
+
+    /// The filter is still looking through the older lines.
+    pub fn filtering(&self) -> bool {
+        self.scan_low.is_some()
     }
 
     pub fn filter(&self) -> Option<&str> {
@@ -773,6 +828,14 @@ mod tests {
             .filter_map(|i| f.shown(i))
             .map(|l| l.text.clone())
             .collect()
+    }
+
+    /// Set a filter and let it look through everything.
+    fn filter(f: &mut Follow, pat: &str) {
+        f.set_filter(pat).unwrap();
+        while f.filtering() {
+            f.refilter(1000);
+        }
     }
 
     fn many(f: &mut Follow, from: usize, to: usize) {
@@ -945,7 +1008,7 @@ mod tests {
     fn follow_markers_always_pass_the_filter() {
         let mut f = Follow::new();
         feed_str(&mut f, "error one\nfine\n");
-        f.set_filter("error").unwrap();
+        filter(&mut f, "error");
         f.marker("-- truncated --");
         feed_str(&mut f, "fine again\nerror two\n");
         assert_eq!(lines(&f), ["error one", "-- truncated --", "error two"]);
@@ -957,13 +1020,13 @@ mod tests {
     fn follow_the_filter_narrows_old_lines_and_new_ones_as_they_arrive() {
         let mut f = Follow::new();
         feed_str(&mut f, "alpha\nbeta\nalpha2\n");
-        f.set_filter("alpha").unwrap();
+        filter(&mut f, "alpha");
         assert_eq!(lines(&f), ["alpha", "alpha2"]);
         let scans = f.scans;
         feed_str(&mut f, "gamma\nalpha3\n");
         assert_eq!(lines(&f), ["alpha", "alpha2", "alpha3"]);
         assert_eq!(f.scans - scans, 2, "only the new lines are looked at");
-        f.set_filter("").unwrap();
+        filter(&mut f, "");
         assert_eq!(f.shown_len(), 5);
         assert_eq!(f.filter(), None);
     }
@@ -972,11 +1035,11 @@ mod tests {
     fn follow_the_filter_uses_smart_case() {
         let mut f = Follow::new();
         feed_str(&mut f, "ERROR a\nerror b\nError c\n");
-        f.set_filter("error").unwrap();
+        filter(&mut f, "error");
         assert_eq!(f.shown_len(), 3);
-        f.set_filter("Error").unwrap();
+        filter(&mut f, "Error");
         assert_eq!(lines(&f), ["Error c"]);
-        f.set_filter(r"\bERROR\b").unwrap();
+        filter(&mut f, r"\bERROR\b");
         assert_eq!(lines(&f), ["ERROR a"]);
     }
 
@@ -984,7 +1047,7 @@ mod tests {
     fn follow_a_bad_pattern_is_refused_and_keeps_the_old_filter() {
         let mut f = Follow::new();
         feed_str(&mut f, "a1\nb2\n");
-        f.set_filter("a").unwrap();
+        filter(&mut f, "a");
         assert!(f.set_filter("(").is_err());
         assert_eq!(f.filter(), Some("a"));
         assert_eq!(lines(&f), ["a1"]);
@@ -998,7 +1061,7 @@ mod tests {
     #[test]
     fn follow_an_unfinished_line_is_looked_at_again_as_it_grows() {
         let mut f = Follow::new();
-        f.set_filter("ERROR").unwrap();
+        filter(&mut f, "ERROR");
         feed_str(&mut f, "ERR");
         assert!(lines(&f).is_empty());
         feed_str(&mut f, "OR here");
@@ -1010,7 +1073,7 @@ mod tests {
     #[test]
     fn follow_filter_and_search_ranges_are_on_char_boundaries() {
         let mut f = Follow::new();
-        f.set_filter("글").unwrap();
+        filter(&mut f, "글");
         let text = "한글 로그 한글";
         let r = f.filter_ranges(text);
         assert_eq!(r.len(), 2);
@@ -1046,7 +1109,7 @@ mod tests {
             "line 1",
             "wraps"
         );
-        f.set_filter("2").unwrap();
+        filter(&mut f, "2");
         assert!(f.search("line 2"));
         let m = f.current_match().unwrap();
         assert!(f.shown(m).unwrap().text.contains('2'));
@@ -1159,7 +1222,7 @@ mod tests {
         let mut f = Follow::new();
         f.set_rows(2);
         many(&mut f, 0, 5);
-        f.set_filter("keep").unwrap();
+        filter(&mut f, "keep");
         feed_str(&mut f, "keep a\n");
         f.toggle_pause();
         assert!(!f.following());
@@ -1172,7 +1235,7 @@ mod tests {
     #[test]
     fn follow_feed_says_whether_anything_visible_changed() {
         let mut f = Follow::new();
-        f.set_filter("keep").unwrap();
+        filter(&mut f, "keep");
         assert!(!f.feed(b"drop\n"));
         assert!(!f.feed(b"drop more"));
         assert!(f.feed(b"keep\n"));
@@ -1194,6 +1257,9 @@ mod tests {
         f.input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(f.input.is_none());
         assert_eq!(f.filter(), Some("fo"));
+        while f.filtering() {
+            f.refilter(10);
+        }
         assert_eq!(lines(&f), ["foo"]);
     }
 
@@ -1201,7 +1267,7 @@ mod tests {
     fn follow_a_bad_pattern_typed_gives_a_notice_and_keeps_the_filter() {
         let mut f = Follow::new();
         feed_str(&mut f, "foo\nbar\n");
-        f.set_filter("foo").unwrap();
+        filter(&mut f, "foo");
         f.open_input(InputKind::Filter);
         assert_eq!(
             f.input.as_ref().unwrap().text,
@@ -1215,5 +1281,144 @@ mod tests {
         f.open_input(InputKind::Filter);
         f.input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(f.input.is_none());
+    }
+
+    // ---- the filter works a little at a time
+
+    #[test]
+    fn follow_set_filter_only_starts_and_the_newest_lines_come_first() {
+        let mut f = Follow::new();
+        f.set_rows(5);
+        many(&mut f, 0, 100);
+        let scans = f.scans;
+        f.set_filter("line").unwrap();
+        assert_eq!(f.scans, scans, "compiling looks at no line");
+        assert!(f.filtering());
+        assert_eq!(f.shown_len(), 0);
+        assert!(f.refilter(10));
+        assert_eq!(f.scans - scans, 10);
+        assert_eq!(f.texts().first().unwrap(), "line 90");
+        assert_eq!(f.texts().last().unwrap(), "line 99");
+        assert_eq!(
+            visible(&f, 5),
+            ["line 95", "line 96", "line 97", "line 98", "line 99"]
+        );
+        while f.filtering() {
+            f.refilter(30);
+        }
+        assert_eq!(f.shown_len(), 100);
+        assert_eq!(f.texts().first().unwrap(), "line 0");
+        assert!(!f.refilter(10), "nothing left: nothing changed");
+    }
+
+    #[test]
+    fn follow_a_bad_pattern_does_not_start_a_refilter_and_clearing_is_at_once() {
+        let mut f = Follow::new();
+        many(&mut f, 0, 10);
+        filter(&mut f, "line 1");
+        assert!(f.set_filter("(").is_err());
+        assert!(!f.filtering());
+        assert_eq!(f.texts(), ["line 1"]);
+        f.set_filter("").unwrap();
+        assert!(!f.filtering());
+        assert_eq!(f.shown_len(), 10);
+    }
+
+    /// The lines of the ring that pass `pat`, the way a full filter would.
+    fn expected(f: &Follow, pat: &str) -> Vec<String> {
+        let re = regex::RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        f.all_lines()
+            .into_iter()
+            .filter(|(t, k)| *k == LineKind::Marker || re.is_match(t))
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    #[test]
+    fn follow_a_refilter_with_lines_arriving_and_leaving_equals_a_full_filter() {
+        for seed in [1u64, 7, 12345] {
+            let mut rng = seed;
+            let mut next = move |n: u64| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (rng >> 33) % n
+            };
+            let mut f = Follow::new();
+            f.set_rows(7);
+            many(&mut f, 0, 9_500);
+            let mut pat = "7";
+            f.set_filter(pat).unwrap();
+            let mut n = 9_500;
+            for _ in 0..200 {
+                match next(8) {
+                    0..=2 => {
+                        f.refilter(next(400) as usize + 1);
+                    }
+                    3 => {
+                        feed_str(&mut f, &format!("line {n}\n"));
+                        n += 1;
+                    }
+                    4 => feed_str(&mut f, &format!("line {n}")), // unfinished
+                    5 => feed_str(&mut f, "7\n"),                // completes it
+                    6 => {
+                        f.marker("-- marker --");
+                    }
+                    _ => {
+                        let to = n + next(700) as usize;
+                        many(&mut f, n, to);
+                        n = to;
+                    }
+                }
+                if next(40) == 0 {
+                    pat = if pat == "7" { "3" } else { "7" };
+                    f.set_filter(pat).unwrap();
+                }
+                // the lines that are shown are always in order and the right ones
+                let t = f.texts();
+                let want = expected(&f, pat);
+                assert!(
+                    t.len() <= want.len() && want.ends_with(&t) || f.filtering(),
+                    "seed {seed}: only the old end may be missing"
+                );
+                if !f.filtering() {
+                    assert_eq!(t, want, "seed {seed}");
+                }
+            }
+            while f.filtering() {
+                f.refilter(333);
+            }
+            assert_eq!(f.texts(), expected(&f, pat), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn follow_scroll_right_keeps_a_wanted_position_that_the_screen_cannot_show_now() {
+        let mut f = Follow::new();
+        f.hscroll = 40;
+        f.scroll_right(10);
+        assert_eq!(f.hscroll, 40, "never pulled back by a short screen");
+        f.scroll_left(usize::MAX);
+        assert_eq!(f.hscroll, 32);
+        f.hscroll = 0;
+        f.scroll_right(10);
+        assert_eq!(f.hscroll, 8);
+        f.scroll_right(10);
+        assert_eq!(f.hscroll, 10);
+    }
+
+    #[test]
+    fn follow_a_paused_view_moves_on_once_its_top_line_has_left_the_ring() {
+        let mut f = Follow::new();
+        f.set_rows(3);
+        many(&mut f, 0, MAX_LINES);
+        f.home();
+        assert_eq!(visible(&f, 3), ["line 0", "line 1", "line 2"]);
+        many(&mut f, MAX_LINES, MAX_LINES + 5);
+        // line 0 is gone: nothing can keep it, the view starts at what is left
+        assert_eq!(visible(&f, 3), ["line 5", "line 6", "line 7"]);
     }
 }

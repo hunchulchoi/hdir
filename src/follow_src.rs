@@ -56,7 +56,25 @@ enum Opened {
     Failed(String),
 }
 
+fn refused() -> Opened {
+    Opened::Refused(
+        crate::i18n::t(
+            "일반 파일만 따라갈 수 있음 (폴더·FIFO·장치는 안 됨)",
+            "Only regular files can be followed (not folders, FIFOs or devices)",
+        )
+        .into(),
+    )
+}
+
 fn open(path: &std::path::Path) -> Opened {
+    // the type first, so a FIFO or a device is never opened (and a folder is
+    // refused on Windows too, where opening it only fails)
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => return refused(),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Opened::Missing,
+        Err(e) => return Opened::Failed(e.to_string()),
+    }
     let file = match crate::platform::open_follow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Opened::Missing,
@@ -67,13 +85,7 @@ fn open(path: &std::path::Path) -> Opened {
         Err(e) => return Opened::Failed(e.to_string()),
     };
     if !meta.is_file() {
-        return Opened::Refused(
-            crate::i18n::t(
-                "일반 파일만 따라갈 수 있음 (폴더·FIFO·장치는 안 됨)",
-                "Only regular files can be followed (not folders, FIFOs or devices)",
-            )
-            .into(),
-        );
+        return refused();
     }
     match crate::platform::handle_key(&file) {
         Ok(id) => Opened::File(file, id),
@@ -81,19 +93,111 @@ fn open(path: &std::path::Path) -> Opened {
     }
 }
 
+/// How the bytes of a file are to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enc {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// The start of a file: its encoding and the length of its BOM. Reads from
+/// the current position (the start) and leaves the position anywhere.
+fn sniff(file: &mut File) -> (Enc, u64) {
+    let mut b = [0u8; 3];
+    let mut n = 0;
+    while n < b.len() {
+        match file.read(&mut b[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    match &b[..n] {
+        [0xff, 0xfe, ..] => (Enc::Utf16Le, 2),
+        [0xfe, 0xff, ..] => (Enc::Utf16Be, 2),
+        [0xef, 0xbb, 0xbf] => (Enc::Utf8, 3),
+        _ => (Enc::Utf8, 0),
+    }
+}
+
+/// Turns the bytes read into UTF-8; UTF-16 is decoded across reads (an odd
+/// byte or half a surrogate pair waits for the next one). UTF-8 passes
+/// through: the core copes with a split character.
+#[derive(Debug)]
+struct Decode {
+    enc: Enc,
+    carry: Vec<u8>,
+}
+
+impl Decode {
+    fn new(enc: Enc) -> Self {
+        Self {
+            enc,
+            carry: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.enc == Enc::Utf8 {
+            return bytes.to_vec();
+        }
+        self.carry.extend_from_slice(bytes);
+        let le = self.enc == Enc::Utf16Le;
+        let mut end = self.carry.len() & !1;
+        let unit = |c: &[u8]| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        };
+        // a high surrogate at the end waits for its partner
+        if end >= 2 && (0xD800..0xDC00).contains(&unit(&self.carry[end - 2..end])) {
+            end -= 2;
+        }
+        let units: Vec<u16> = self.carry[..end].chunks_exact(2).map(unit).collect();
+        let text: String = char::decode_utf16(units)
+            .map(|r| r.unwrap_or('\u{fffd}'))
+            .collect();
+        self.carry.drain(..end);
+        text.into_bytes()
+    }
+}
+
+/// How much of a line that was cut at the start is shown.
+const LINE_TAIL: usize = 4096;
+
 pub struct FollowSource {
     path: PathBuf,
     file: Option<File>,
-    /// Which file `file` is.
+    /// Which file `file` is (or was, when it was let go after an error).
     id: (u64, u64),
     /// Bytes of `file` taken so far (also where its cursor stands).
     offset: u64,
     /// The next bytes start inside a line: drop up to the first newline.
     drop_partial: bool,
+    dec: Decode,
+    /// The handle was let go after an error: the same file, as long as it
+    /// has not got shorter, goes on from `offset` with no marker.
+    resume: bool,
     /// A file was followed before: the next one is "replaced".
     followed: bool,
     /// The last state sent.
     state: Option<State>,
+    /// Tests: the next look at the held file fails.
+    #[cfg(test)]
+    fault: bool,
+}
+
+/// Where the path leads now, compared with the file held.
+enum Path {
+    Same,
+    /// Another file.
+    Moved,
+    Gone,
+    /// Windows: a file deleted while open answers "access denied".
+    Denied,
+    Unknown,
 }
 
 impl FollowSource {
@@ -104,8 +208,12 @@ impl FollowSource {
             id: (0, 0),
             offset: 0,
             drop_partial: false,
+            dec: Decode::new(Enc::Utf8),
+            resume: false,
             followed: false,
             state: None,
+            #[cfg(test)]
+            fault: false,
         }
     }
 
@@ -115,6 +223,23 @@ impl FollowSource {
         }
         self.state = Some(state.clone());
         sink(Event::State(state))
+    }
+
+    /// Let go of the handle but remember where it was.
+    fn release(&mut self) {
+        self.resume = self.file.take().is_some();
+    }
+
+    fn where_is_path(&self) -> Path {
+        match crate::permdel::file_id(&self.path, true) {
+            Ok(id) if (id.0, id.1) == self.id => Path::Same,
+            Ok(_) => Path::Moved,
+            Err(e) => match e.kind() {
+                io::ErrorKind::NotFound => Path::Gone,
+                io::ErrorKind::PermissionDenied => Path::Denied,
+                _ => Path::Unknown,
+            },
+        }
     }
 
     /// One look at the file; events go to `sink`, which says whether to go
@@ -132,31 +257,32 @@ impl FollowSource {
             }
             match self.drain(sink) {
                 Drain::Stop => return false,
-                Drain::Failed => return true,
+                Drain::Failed => {
+                    // a handle that cannot be read is not kept: it may hold
+                    // the name of a deleted file
+                    self.release();
+                    return true;
+                }
                 Drain::Ok => {}
             }
-            // the path again: is it still the file we hold?
-            let there = crate::permdel::file_id(&self.path, true);
-            let moved = match &there {
-                Ok(id) => (id.0, id.1) != self.id,
-                Err(e) => e.kind() == io::ErrorKind::NotFound,
-            };
-            if !moved {
+            let there = self.where_is_path();
+            if matches!(there, Path::Same | Path::Unknown) {
                 return true;
             }
             // what the old file got before it was moved, then let go of it:
             // a handle kept on a deleted file may hold its name on Windows
-            match self.drain(sink) {
-                Drain::Stop => return false,
-                Drain::Failed | Drain::Ok => {}
-            }
-            self.file = None;
-            if there.is_err() && !self.say_state(State::Waiting, sink) {
+            if matches!(self.drain(sink), Drain::Stop) {
                 return false;
             }
-            if there.is_err() {
-                return true;
+            match there {
+                Path::Moved => self.file = None,
+                Path::Denied => self.release(),
+                _ => self.file = None,
             }
+            if matches!(there, Path::Moved) {
+                continue;
+            }
+            return self.say_state(State::Waiting, sink);
         }
         true
     }
@@ -165,6 +291,7 @@ impl FollowSource {
         let (mut file, id) = match open(&self.path) {
             Opened::File(f, id) => (f, id),
             Opened::Missing => {
+                self.resume = false;
                 return if self.say_state(State::Waiting, sink) {
                     Start::Waiting
                 } else {
@@ -184,17 +311,30 @@ impl FollowSource {
             }
         };
         let len = file.metadata().map_or(0, |m| m.len());
-        if self.followed {
-            self.offset = 0;
-            self.drop_partial = false;
-            if !sink(Event::Marker(Marker::Replaced)) {
-                return Start::Done;
-            }
+        let resumed = std::mem::take(&mut self.resume) && id == self.id && len >= self.offset;
+        let to = if resumed {
+            self.offset
         } else {
-            self.offset = len.saturating_sub(START_TAIL);
-            self.drop_partial = self.offset > 0;
-        }
-        if self.offset > 0 && file.seek(SeekFrom::Start(self.offset)).is_err() {
+            let (enc, bom) = sniff(&mut file);
+            self.dec = Decode::new(enc);
+            if self.followed {
+                self.begin(bom);
+                if !sink(Event::Marker(Marker::Replaced)) {
+                    return Start::Done;
+                }
+            } else {
+                // a new follow starts near the end, at an even offset
+                let tail = len.saturating_sub(START_TAIL) & !1;
+                if tail > bom {
+                    self.offset = tail;
+                    self.drop_partial = true;
+                } else {
+                    self.begin(bom);
+                }
+            }
+            self.offset
+        };
+        if file.seek(SeekFrom::Start(to)).is_err() {
             return if self.say_state(
                 State::Error(
                     crate::i18n::t("파일 위치를 옮기지 못함", "Could not seek in the file").into(),
@@ -216,13 +356,32 @@ impl FollowSource {
         }
     }
 
-    /// Read what the held file has beyond `offset`, as it was when this
-    /// began.
+    /// From the start of a file, after its `bom` bytes.
+    fn begin(&mut self, bom: u64) {
+        self.offset = bom;
+        self.drop_partial = false;
+    }
+
     fn drain(&mut self, sink: &mut dyn FnMut(Event) -> bool) -> Drain {
-        let Some(file) = self.file.as_mut() else {
+        let Some(mut file) = self.file.take() else {
             return Drain::Ok;
         };
-        let len = match file.metadata() {
+        let r = self.drain_file(&mut file, sink);
+        self.file = Some(file);
+        r
+    }
+
+    /// Read what `file` has beyond `offset`, as it was when this began.
+    fn drain_file(&mut self, file: &mut File, sink: &mut dyn FnMut(Event) -> bool) -> Drain {
+        #[cfg(test)]
+        let meta = if std::mem::take(&mut self.fault) {
+            Err(io::Error::other("injected"))
+        } else {
+            file.metadata()
+        };
+        #[cfg(not(test))]
+        let meta = file.metadata();
+        let len = match meta {
             Ok(m) => m.len(),
             Err(e) => {
                 let ok = self.say_state(State::Error(e.to_string()), sink);
@@ -234,25 +393,41 @@ impl FollowSource {
             if file.seek(SeekFrom::Start(0)).is_err() {
                 return Drain::Failed;
             }
-            self.offset = 0;
-            self.drop_partial = false;
+            let (enc, bom) = sniff(file);
+            self.dec = Decode::new(enc);
+            self.begin(bom);
+            if file.seek(SeekFrom::Start(self.offset)).is_err() {
+                return Drain::Failed;
+            }
             if !sink(Event::Marker(Marker::Truncated)) {
                 return Drain::Stop;
             }
         }
+        if self.offset == 0 && len > 0 {
+            // nothing taken yet: the file may have been empty until now
+            let (enc, bom) = sniff(file);
+            self.dec = Decode::new(enc);
+            self.begin(bom);
+            if file.seek(SeekFrom::Start(bom)).is_err() {
+                return Drain::Failed;
+            }
+        }
         if len - self.offset > SKIP_OVER {
-            let to = len - START_TAIL;
+            let to = (len - START_TAIL) & !1;
             if file.seek(SeekFrom::Start(to)).is_err() {
                 return Drain::Failed;
             }
             let skipped = to - self.offset;
             self.offset = to;
             self.drop_partial = true;
+            self.dec.carry.clear();
             if !sink(Event::Marker(Marker::Skipped(skipped))) {
                 return Drain::Stop;
             }
         }
         let mut buf = vec![0u8; CHUNK];
+        // while a cut line's start is dropped: the end of it so far
+        let mut tail: Vec<u8> = Vec::new();
         while self.offset < len {
             let want = usize::try_from(len - self.offset).map_or(CHUNK, |n| n.min(CHUNK));
             let n = match file.read(&mut buf[..want]) {
@@ -265,17 +440,39 @@ impl FollowSource {
                 }
             };
             self.offset += n as u64;
-            let mut chunk = &buf[..n];
+            let decoded = self.dec.push(&buf[..n]);
+            let mut chunk = decoded.as_slice();
             if self.drop_partial {
                 match chunk.iter().position(|b| *b == b'\n') {
                     Some(i) => {
                         chunk = &chunk[i + 1..];
                         self.drop_partial = false;
+                        tail.clear();
                     }
-                    None => continue,
+                    None => {
+                        tail.extend_from_slice(chunk);
+                        if tail.len() > 2 * LINE_TAIL {
+                            tail.drain(..tail.len() - LINE_TAIL);
+                        }
+                        continue;
+                    }
                 }
             }
             if !chunk.is_empty() && !sink(Event::Data(chunk.to_vec())) {
+                return Drain::Stop;
+            }
+        }
+        if self.drop_partial && !tail.is_empty() {
+            // no newline up to the end: show the end of that line, cut on a
+            // character boundary and marked as cut, and go on from there
+            let from = tail.len().saturating_sub(LINE_TAIL);
+            let from = (from..tail.len())
+                .find(|i| (tail[*i] & 0xC0) != 0x80)
+                .unwrap_or(tail.len());
+            let mut shown = "…".as_bytes().to_vec();
+            shown.extend_from_slice(&tail[from..]);
+            self.drop_partial = false;
+            if !sink(Event::Data(shown)) {
                 return Drain::Stop;
             }
         }
@@ -576,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn follow_src_a_folder_is_refused_without_a_stream_of_events() {
+    fn follow_src_a_folder_is_refused_and_polling_ends() {
         let t = tempfile::tempdir().unwrap();
         let mut s = FollowSource::new(t.path().to_path_buf());
         let mut events = Vec::new();
@@ -585,13 +782,10 @@ mod tests {
             true
         });
         assert!(
-            events
-                .iter()
-                .all(|e| matches!(e, Event::State(State::Refused(_) | State::Error(_)))),
+            matches!(events.as_slice(), [Event::State(State::Refused(_))]),
             "{events:?}"
         );
-        assert!(!events.is_empty());
-        let _ = keep;
+        assert!(!keep, "nothing more can come");
     }
 
     #[cfg(unix)]
@@ -693,5 +887,190 @@ mod tests {
         );
         assert_eq!(rx.try_recv().unwrap(), Event::Data(vec![1]));
         assert!(rx.try_recv().is_err(), "the second was not queued");
+    }
+
+    // ---- review fixes
+
+    fn utf16(s: &str, be: bool, bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if bom {
+            out.extend(if be { [0xfe, 0xff] } else { [0xff, 0xfe] });
+        }
+        for u in s.encode_utf16() {
+            out.extend(if be { u.to_be_bytes() } else { u.to_le_bytes() });
+        }
+        out
+    }
+
+    fn append_bytes(p: &Path, b: &[u8]) {
+        let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
+        f.write_all(b).unwrap();
+    }
+
+    #[test]
+    fn follow_src_a_failed_read_lets_go_of_the_handle_and_resumes_without_a_marker() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "a\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        s.fault = true;
+        append(&p, "b\n");
+        let ev = poll(&mut s);
+        assert!(matches!(ev[..], [Event::State(State::Error(_))]), "{ev:?}");
+        assert!(s.file.is_none(), "the handle is let go");
+        let ev = poll(&mut s);
+        assert_eq!(
+            flat(&ev),
+            ("b\n".into(), vec![Event::State(State::Following)])
+        );
+        assert!(poll(&mut s).is_empty());
+    }
+
+    #[test]
+    fn follow_src_after_a_failed_read_another_file_or_a_shorter_one_is_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "one\ntwo\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        s.fault = true;
+        poll(&mut s);
+        fs::rename(&p, t.path().join("a.log.1")).unwrap();
+        fs::write(&p, "new file that is longer than before\n").unwrap();
+        let ev = poll(&mut s);
+        assert!(ev.contains(&Event::Marker(Marker::Replaced)), "{ev:?}");
+        assert_eq!(flat(&ev).0, "new file that is longer than before\n");
+        // the same file, cut shorter while it was let go
+        s.fault = true;
+        poll(&mut s);
+        fs::write(&p, "x\n").unwrap();
+        let ev = poll(&mut s);
+        assert!(ev.contains(&Event::Marker(Marker::Replaced)), "{ev:?}");
+        assert_eq!(flat(&ev).0, "x\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn follow_src_a_delete_pending_file_is_let_go_so_the_name_can_be_made_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "old\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        // delete it the classic way: it stays, delete pending, while we hold it
+        drop(
+            fs::OpenOptions::new()
+                .access_mode(0x0001_0000) // DELETE
+                .share_mode(7)
+                .custom_flags(0x0400_0000) // FILE_FLAG_DELETE_ON_CLOSE
+                .open(&p)
+                .unwrap(),
+        );
+        assert!(fs::write(&p, "too early\n").is_err(), "the name is held");
+        let ev = poll(&mut s);
+        assert!(ev.contains(&Event::State(State::Waiting)), "{ev:?}");
+        assert!(s.file.is_none(), "our handle is let go");
+        fs::write(&p, "new\n").expect("the name can be made again");
+        let ev = poll(&mut s);
+        assert!(ev.contains(&Event::Marker(Marker::Replaced)), "{ev:?}");
+        assert_eq!(flat(&ev).0, "new\n");
+    }
+
+    #[test]
+    fn follow_src_utf16_with_a_bom_is_sent_as_utf8_and_the_bom_is_dropped() {
+        for be in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("a.log");
+            fs::write(&p, utf16("한글 줄\r\nline 😀\n", be, true)).unwrap();
+            let mut s = FollowSource::new(p);
+            assert_eq!(flat(&poll(&mut s)).0, "한글 줄\r\nline 😀\n", "be={be}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, b"\xef\xbb\xbfplain\n").unwrap();
+        let mut s = FollowSource::new(p);
+        assert_eq!(flat(&poll(&mut s)).0, "plain\n");
+    }
+
+    #[test]
+    fn follow_src_a_file_that_was_empty_gets_its_encoding_from_what_comes_first() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, b"").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        append_bytes(&p, &utf16("한글\n", false, true));
+        assert_eq!(flat(&poll(&mut s)).0, "한글\n");
+        // emptied, then written again in another encoding
+        fs::write(&p, b"").unwrap();
+        poll(&mut s);
+        append_bytes(&p, b"plain\n");
+        assert_eq!(flat(&poll(&mut s)).0, "plain\n");
+    }
+
+    #[test]
+    fn follow_src_utf16_split_at_odd_bytes_and_inside_a_surrogate_pair_is_put_together() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, utf16("", false, true)).unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        let bytes = utf16("a😀한\n", false, false);
+        let mut got = String::new();
+        for b in &bytes {
+            append_bytes(&p, &[*b]);
+            got.push_str(&flat(&poll(&mut s)).0);
+        }
+        assert_eq!(got, "a😀한\n");
+    }
+
+    #[test]
+    fn follow_src_a_big_utf16_file_starts_aligned_at_a_line_start() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, utf16(&big(60_000), false, true)).unwrap();
+        let mut s = FollowSource::new(p);
+        let (data, _) = flat(&poll(&mut s));
+        assert!(data.starts_with("line "), "{:?}", &data[..20]);
+        assert!(data.ends_with("line 0059999\n"));
+        assert!(!data.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn follow_src_a_cut_start_without_a_newline_shows_the_end_of_that_line() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        // one line of 400 KiB, no newline: the tail start finds none
+        let line = "한".repeat(140_000);
+        fs::write(&p, &line).unwrap();
+        let mut s = FollowSource::new(p.clone());
+        let (data, _) = flat(&poll(&mut s));
+        assert!(data.starts_with('…'), "cut visibly at the front");
+        assert!(data.len() <= 4096 + 3, "{}", data.len());
+        assert!(data.len() > 4000);
+        assert!(data.chars().skip(1).all(|c| c == '한'), "a char boundary");
+        // and it carries on normally
+        append(&p, "end\nnext\n");
+        assert_eq!(flat(&poll(&mut s)).0, "end\nnext\n");
+    }
+
+    #[test]
+    fn follow_src_a_skip_without_a_newline_also_shows_the_line_end() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "start\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        append(&p, &"x".repeat(5 * 1024 * 1024));
+        let ev = poll(&mut s);
+        assert!(matches!(ev[0], Event::Marker(Marker::Skipped(_))));
+        let (data, _) = flat(&ev);
+        assert!(
+            data.starts_with('…') && data.len() <= 4096 + 3,
+            "{}",
+            data.len()
+        );
     }
 }

@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
@@ -24,6 +25,10 @@ use crate::ui::{fit_width, human_size, tail_width};
 /// One `tick` takes about this much text from the worker, so a flooding log
 /// cannot hold the UI.
 const TICK_BYTES: usize = 1024 * 1024;
+/// One `tick` works about this long, so the screen keeps answering keys.
+const TICK_BUDGET: Duration = Duration::from_millis(15);
+/// Lines a new filter looks at between two looks at the clock.
+const REFILTER_STEP: usize = 8;
 
 /// What a key asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +102,18 @@ impl FollowPane {
     /// Take what the worker has sent (about 1 MiB at most); true when
     /// something visible changed.
     pub fn tick(&mut self) -> bool {
+        self.tick_for(TICK_BUDGET)
+    }
+
+    /// [`FollowPane::tick`] with its time: takes events and looks through
+    /// lines for a new filter until `budget` has passed (at least one piece
+    /// of work each call, so it always moves on).
+    pub fn tick_for(&mut self, budget: Duration) -> bool {
+        let start = Instant::now();
+        let filtering = self.core.filtering();
         let mut changed = false;
         let mut taken = 0;
-        while taken < TICK_BYTES {
+        while taken < TICK_BYTES && (taken == 0 || start.elapsed() < budget) {
             let Some(f) = self.follower.as_ref() else {
                 break;
             };
@@ -112,7 +126,15 @@ impl FollowPane {
             }
             changed |= self.ingest(ev);
         }
-        changed
+        // the older lines for a new filter, until the time is used up
+        while self.core.filtering() {
+            changed |= self.core.refilter(REFILTER_STEP);
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        // the title says "filtering" until it is done
+        changed || filtering != self.core.filtering()
     }
 
     pub fn apply(&mut self, action: Action) -> Outcome {
@@ -123,7 +145,7 @@ impl FollowPane {
             Action::PageDown => self.core.page_down(),
             Action::Home => self.core.home(),
             Action::End => self.core.end(),
-            Action::ScrollLeft => self.core.scroll_left(),
+            Action::ScrollLeft => self.core.scroll_left(self.max_hscroll),
             Action::ScrollRight => self.core.scroll_right(self.max_hscroll),
             Action::FollowPause => self.core.toggle_pause(),
             Action::Search => self.core.open_input(InputKind::Search),
@@ -232,7 +254,14 @@ pub fn hint(km: &Keymap, width: usize) -> String {
 
 fn title_text(p: &FollowPane) -> String {
     let core = &p.core;
-    let state = if core.following() {
+    let state = if let Some(why) = match &p.state {
+        State::Following => None,
+        State::Waiting => Some(t("파일 없음", "file is gone")),
+        State::Error(_) => Some(t("읽기 오류", "read error")),
+        State::Refused(_) => Some(t("열 수 없음", "cannot follow")),
+    } {
+        why.to_string()
+    } else if core.following() {
         crate::i18n::t("따라가는 중", "following").to_string()
     } else {
         let n = core.new_count();
@@ -252,6 +281,9 @@ fn title_text(p: &FollowPane) -> String {
     if let Some(f) = core.filter() {
         let f = crate::compare_view::sanitize(f);
         t.push_str(&crate::tr!(" · 필터: {f}", " · filter: {f}"));
+        if core.filtering() {
+            t.push_str(&crate::tr!(" (찾는 중…)", " (still filtering…)"));
+        }
     }
     t.push(' ');
     t
@@ -370,8 +402,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
         .max()
         .unwrap_or(0);
     pane.max_hscroll = widest.saturating_sub(w);
-    pane.core.hscroll = pane.core.hscroll.min(pane.max_hscroll);
-    let from = pane.core.hscroll;
+    // the wanted position stays; only the drawing is held to the text
+    let from = pane.core.hscroll.min(pane.max_hscroll);
     let visible: Vec<&crate::follow::Line> = (top..top + body_rows)
         .filter_map(|i| pane.core.shown(i))
         .collect();
@@ -435,6 +467,8 @@ mod tests {
     use std::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
 
+    const HOUR: Duration = Duration::from_secs(3600);
+
     fn th() -> crate::theme::Theme {
         crate::theme::builtin("mdir").unwrap()
     }
@@ -475,6 +509,13 @@ mod tests {
                 row
             })
             .collect()
+    }
+
+    /// Let a new filter look through everything.
+    fn settle(p: &mut FollowPane) {
+        while p.core.filtering() {
+            p.core.refilter(1000);
+        }
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -522,6 +563,7 @@ mod tests {
         p.apply(Action::CursorUp);
         feed(&mut p, &lines_text(3));
         p.core.set_filter("line 1").unwrap();
+        settle(&mut p);
         let r = draw(&mut p, 60, 8);
         assert!(r[0].contains(crate::i18n::t("멈춤", "paused")), "{r:?}");
         assert!(r[0].contains("line 1"), "the filter is in the title: {r:?}");
@@ -596,6 +638,7 @@ mod tests {
         feed(&mut p, "an error here\nplain line\n");
         p.ingest(Event::Marker(Marker::Replaced));
         p.core.set_filter("error").unwrap();
+        settle(&mut p);
         p.core.search("here");
         let mut t = Terminal::new(TestBackend::new(40, 8)).unwrap();
         t.draw(|f| render(f, f.area(), &mut p, &th(), "h")).unwrap();
@@ -708,12 +751,12 @@ mod tests {
         for _ in 0..40 {
             tx.send(Event::Data(chunk.clone().into_bytes())).unwrap();
         }
-        assert!(p.tick());
+        assert!(p.tick_for(HOUR));
         let taken = p.core.text_bytes();
         assert!(taken > 1_000_000 && taken <= 1 << 20, "{taken}");
-        assert!(p.tick(), "the rest is still waiting");
-        assert!(p.tick());
-        assert!(!p.tick(), "all taken");
+        assert!(p.tick_for(HOUR), "the rest is still waiting");
+        assert!(p.tick_for(HOUR));
+        assert!(!p.tick_for(HOUR), "all taken");
     }
 
     #[test]
@@ -724,10 +767,85 @@ mod tests {
             crate::follow_src::Follower::detached(rx),
         );
         p.core.set_filter("keep").unwrap();
+        settle(&mut p);
         tx.send(Event::Data(b"drop 1\ndrop 2\n".to_vec())).unwrap();
         assert!(!p.tick());
         tx.send(Event::Data(b"keep 1\n".to_vec())).unwrap();
         assert!(p.tick());
+    }
+
+    #[test]
+    fn follow_view_a_zero_budget_tick_does_one_piece_of_work_each_time() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("a.log"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        for i in 0..3 {
+            tx.send(Event::Data(format!("line {i}\n").into_bytes()))
+                .unwrap();
+        }
+        assert!(p.tick_for(Duration::ZERO));
+        assert_eq!(p.core.texts(), ["line 0"]);
+        assert!(p.tick_for(Duration::ZERO));
+        assert_eq!(p.core.texts(), ["line 0", "line 1"]);
+    }
+
+    #[test]
+    fn follow_view_a_new_filter_is_worked_through_by_ticks_and_the_title_says_so() {
+        let mut p = pane();
+        feed(&mut p, &lines_text(500));
+        p.core.set_filter("line").unwrap();
+        let r = draw(&mut p, 70, 6);
+        assert!(r[0].contains(t("찾는 중", "still filtering")), "{r:?}");
+        let mut ticks = 0;
+        while p.core.filtering() {
+            assert!(p.tick_for(Duration::ZERO), "every step changes something");
+            ticks += 1;
+            assert!(ticks < 100);
+        }
+        assert!(ticks > 1, "not all at once: {ticks}");
+        assert_eq!(p.core.texts().len(), 500);
+        let r = draw(&mut p, 70, 6);
+        assert!(!r[0].contains(t("찾는 중", "still filtering")), "{r:?}");
+        assert!(!p.tick_for(Duration::ZERO), "done: quiet");
+    }
+
+    #[test]
+    fn follow_view_the_title_names_a_missing_unreadable_or_refused_file() {
+        for (state, word) in [
+            (State::Waiting, t("파일 없음", "file is gone")),
+            (State::Error("x".into()), t("읽기 오류", "read error")),
+            (State::Refused("y".into()), t("열 수 없음", "cannot follow")),
+        ] {
+            let mut p = pane();
+            feed(&mut p, "a\n");
+            p.ingest(Event::State(state));
+            let r = draw(&mut p, 70, 6);
+            assert!(r[0].contains(word), "{r:?}");
+            assert!(!r[0].contains(t("따라가는 중", "following")), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn follow_view_a_wanted_scroll_position_survives_a_moment_of_short_lines() {
+        let mut p = pane();
+        feed(&mut p, &format!("{}\n", "0123456789".repeat(5)));
+        draw(&mut p, 20, 6);
+        p.core.hscroll = 24;
+        feed(&mut p, "ab\ncd\nef\ngh\nij\nkl\n");
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].starts_with("│gh"), "shown from the start: {r:?}");
+        assert_eq!(p.core.hscroll, 24, "but not forgotten");
+        p.core.home();
+        let r = draw(&mut p, 20, 6);
+        assert!(r[1].contains('4'), "{r:?}");
+        // a step left starts from what is seen, not from the wanted place
+        p.core.hscroll = 400;
+        draw(&mut p, 20, 6);
+        let seen = p.max_hscroll;
+        p.apply(Action::ScrollLeft);
+        assert!(p.core.hscroll < seen, "{} < {seen}", p.core.hscroll);
     }
 
     // ---- keys
