@@ -521,6 +521,8 @@ pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec
 pub struct Settings {
     pub config: Config,
     pub keymap: Keymap,
+    /// The leader key menus (`[keys.leader]`); see [`crate::leader`].
+    pub leader: crate::leader::Leader,
     pub user_themes: Vec<Theme>,
     pub classic: Theme,
     pub dev: Theme,
@@ -652,6 +654,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     };
     let (keymap, w) = keymap::build(&config.keys);
     warnings.extend(w);
+    let (leader, w) = crate::leader::build(&config.keys);
+    warnings.extend(w);
     let (user_themes, w) = match dir {
         Some(d) => theme::load_user_themes(&d.join("themes")),
         None => (Vec::new(), Vec::new()),
@@ -678,6 +682,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     Settings {
         config,
         keymap,
+        leader,
         user_themes,
         classic,
         dev,

@@ -1,0 +1,1312 @@
+//! The leader key menu (HDIR-247): `\` opens a popup of single-key commands
+//! and groups, for terminals where a multiplexer (herdr, tmux, zellij) takes
+//! the Ctrl and Alt chords first. This module is pure: the menu tree, the
+//! default menus, the config merge and the navigation state machine. The app
+//! glue is `app/leader_glue.rs`; the popup is drawn by
+//! [`crate::key_hints::render_box`].
+
+use crate::i18n::t;
+use crate::keymap::{Action, Context, KeysConfig};
+use crate::panel::SortKey;
+
+/// What a menu entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    /// Run a keymap action in the menu's context.
+    Action(Action),
+    /// Order the active panel by this key (again on the same key: reversed).
+    Sort(SortKey),
+    /// Reverse the active panel's order.
+    SortReverse,
+}
+
+/// How an entry is named on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Label {
+    /// The command's own name.
+    Auto,
+    /// Korean and English.
+    Text(&'static str, &'static str),
+    /// A name from the config.
+    Raw(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Cmd(Cmd),
+    Group(Group),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub key: char,
+    pub label: Label,
+    pub node: Node,
+}
+
+/// A list of entries: the menu itself or a submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub title: Label,
+    pub items: Vec<Item>,
+}
+
+/// The resolved menus and the keys that open them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leader {
+    /// Empty = the menu is off.
+    pub keys: Vec<char>,
+    pub panel: Group,
+    pub trash: Group,
+    pub viewer: Group,
+}
+
+/// A key as the menu sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    Char(char),
+    Esc,
+    Backspace,
+    /// Anything else (a function key, Enter, an Alt chord...).
+    Other,
+}
+
+/// What a key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The menu stays (a group was entered or left).
+    Stay,
+    /// Close the menu and run this.
+    Run(Cmd),
+    /// Close the menu, nothing else.
+    Close,
+    /// A key with no entry: close and say so.
+    Unknown,
+}
+
+/// Where in the menu tree the user is: the keys pressed after the leader.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Nav {
+    pub path: Vec<char>,
+}
+
+pub const DEFAULT_KEYS: [char; 2] = ['\\', '₩'];
+
+impl Cmd {
+    /// The snake_case name `config.toml` uses: an action's own name, or
+    /// `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`.
+    pub fn name(&self) -> String {
+        match self {
+            Cmd::Action(a) => a.name(),
+            Cmd::Sort(SortKey::Name) => "sort_name".into(),
+            Cmd::Sort(SortKey::Ext) => "sort_ext".into(),
+            Cmd::Sort(SortKey::Size) => "sort_size".into(),
+            Cmd::Sort(SortKey::Time) => "sort_date".into(),
+            Cmd::SortReverse => "sort_reverse".into(),
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Cmd> {
+        match s {
+            "sort_name" => Some(Cmd::Sort(SortKey::Name)),
+            "sort_ext" => Some(Cmd::Sort(SortKey::Ext)),
+            "sort_size" => Some(Cmd::Sort(SortKey::Size)),
+            "sort_date" => Some(Cmd::Sort(SortKey::Time)),
+            "sort_reverse" => Some(Cmd::SortReverse),
+            _ => Action::from_name(s).map(Cmd::Action),
+        }
+    }
+
+    /// The name shown when the entry has no label of its own.
+    pub fn label(&self) -> String {
+        match self {
+            Cmd::Action(a) => crate::screen::action_label(*a).to_string(),
+            Cmd::Sort(k) => k.label().to_string(),
+            Cmd::SortReverse => t("뒤집기", "Reverse").to_string(),
+        }
+    }
+}
+
+impl Label {
+    /// The text shown; `Auto` is the command's own name.
+    pub fn text(&self, cmd: Option<&Cmd>) -> String {
+        match self {
+            Label::Auto => cmd.map(Cmd::label).unwrap_or_default(),
+            Label::Text(ko, en) => t(ko, en).to_string(),
+            Label::Raw(s) => s.clone(),
+        }
+    }
+}
+
+impl Item {
+    /// The label as the popup shows it (a group's ends in `▸`).
+    pub fn text(&self) -> String {
+        match &self.node {
+            Node::Cmd(c) => self.label.text(Some(c)),
+            Node::Group(g) => {
+                let l = match self.label {
+                    Label::Auto => &g.title,
+                    _ => &self.label,
+                };
+                format!("{} {GROUP_MARK}", l.text(None))
+            }
+        }
+    }
+}
+
+/// Ends a group's label in the popup.
+const GROUP_MARK: &str = "▸";
+
+impl Group {
+    pub fn get(&self, c: char) -> Option<&Item> {
+        self.items.iter().find(|i| i.key == c)
+    }
+
+    fn get_mut(&mut self, c: char) -> Option<&mut Item> {
+        self.items.iter_mut().find(|i| i.key == c)
+    }
+
+    /// The submenu reached by `path` (empty = this one).
+    pub fn at(&self, path: &[char]) -> Option<&Group> {
+        let Some((first, rest)) = path.split_first() else {
+            return Some(self);
+        };
+        match &self.get(*first)?.node {
+            Node::Group(g) => g.at(rest),
+            Node::Cmd(_) => None,
+        }
+    }
+
+    /// `(key, label)` rows for the popup; a group's label ends in `▸`.
+    pub fn rows(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .map(|i| (i.key.to_string(), i.text()))
+            .collect()
+    }
+
+    fn remove(&mut self, c: char) {
+        self.items.retain(|i| i.key != c);
+    }
+
+    fn put(&mut self, item: Item) {
+        match self.get_mut(item.key) {
+            Some(old) => *old = item,
+            None => self.items.push(item),
+        }
+    }
+}
+
+fn cmd(key: char, c: Cmd) -> Item {
+    Item {
+        key,
+        label: Label::Auto,
+        node: Node::Cmd(c),
+    }
+}
+
+/// An action, under its short menu name where the usual label is long.
+fn act(key: char, a: Action) -> Item {
+    match short_name(a) {
+        Some((ko, en)) => named(key, a, ko, en),
+        None => cmd(key, Cmd::Action(a)),
+    }
+}
+
+/// A name that fits the narrow columns of the popup.
+fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
+    use Action as A;
+    Some(match a {
+        A::FindFiles => ("찾기", "Find"),
+        A::Filter => ("필터", "Filter"),
+        A::FileJump => ("파일 점프", "Jump to file"),
+        A::CommandPalette => ("명령 팔레트", "Commands"),
+        A::CommandLine => ("명령줄", "Command line"),
+        A::Undo => ("되돌리기", "Undo"),
+        A::Properties => ("속성", "Properties"),
+        A::OpenWith => ("연결 프로그램", "Open with"),
+        A::CopyPathMenu => ("경로 복사", "Copy path"),
+        A::MultiRename => ("일괄 이름 변경", "Batch rename"),
+        A::TrashView => ("휴지통", "Trash"),
+        A::Monitor => ("모니터", "Monitor"),
+        A::Help => ("도움말", "Help"),
+        A::SelectAll => ("전체 선택", "Select all"),
+        A::SelectPattern => ("패턴 선택", "Select by pattern"),
+        A::UnselectPattern => ("패턴 해제", "Unselect by pattern"),
+        A::InvertSelect => ("선택 반전", "Invert selection"),
+        A::SelectSameExt => ("같은 확장자 선택", "Select same ext"),
+        A::UnselectSameExt => ("같은 확장자 해제", "Unselect same ext"),
+        A::QuickView => ("빠른 보기", "Quick view"),
+        A::CycleColumns => ("열 전환", "Columns"),
+        A::ToggleHidden => ("숨김 파일", "Hidden files"),
+        A::ToggleMode => ("모드 전환", "Mode"),
+        A::DiskUsage => ("디스크 사용량", "Disk usage"),
+        A::FollowLog => ("로그 따라가기", "Follow log"),
+        A::CompareFiles => ("파일 비교", "Compare files"),
+        A::CompareDirs => ("폴더 비교", "Compare folders"),
+        A::Checksum => ("체크섬", "Checksum"),
+        A::CompareChecksum => ("체크섬 비교", "Compare checksums"),
+        A::Pack => ("압축", "Pack"),
+        A::OpenIde => ("IDE 열기", "Open IDE"),
+        A::OpenTerminal => ("터미널 열기", "Open terminal"),
+        A::ToggleExec => ("실행 권한", "Exec bit"),
+        A::MakeSymlink => ("심볼릭 링크", "Symlink"),
+        A::GoToPath => ("경로로 이동", "Go to path"),
+        A::GoHome => ("홈", "Home"),
+        A::History => ("최근 경로", "History"),
+        A::Favorites => ("즐겨찾기", "Favorites"),
+        A::Tree => ("디렉터리 트리", "Tree"),
+        A::DirJump => ("폴더 점프", "Jump to folder"),
+        A::Hotlist1 => ("즐겨찾기 1", "Favorite 1"),
+        A::Hotlist2 => ("즐겨찾기 2", "Favorite 2"),
+        A::Hotlist3 => ("즐겨찾기 3", "Favorite 3"),
+        A::Hotlist4 => ("즐겨찾기 4", "Favorite 4"),
+        A::Hotlist5 => ("즐겨찾기 5", "Favorite 5"),
+        A::Hotlist6 => ("즐겨찾기 6", "Favorite 6"),
+        A::Hotlist7 => ("즐겨찾기 7", "Favorite 7"),
+        A::Hotlist8 => ("즐겨찾기 8", "Favorite 8"),
+        A::Hotlist9 => ("즐겨찾기 9", "Favorite 9"),
+        _ => return None,
+    })
+}
+
+/// An action under a name of its own (the trash view's Copy restores).
+fn named(key: char, a: Action, ko: &'static str, en: &'static str) -> Item {
+    Item {
+        label: Label::Text(ko, en),
+        ..cmd(key, Cmd::Action(a))
+    }
+}
+
+fn group(key: char, ko: &'static str, en: &'static str, items: Vec<Item>) -> Item {
+    Item {
+        key,
+        label: Label::Text(ko, en),
+        node: Node::Group(Group {
+            title: Label::Text(ko, en),
+            items,
+        }),
+    }
+}
+
+fn root(items: Vec<Item>) -> Group {
+    Group {
+        title: Label::Text("메뉴", "Menu"),
+        items,
+    }
+}
+
+fn panel_menu() -> Group {
+    use Action as A;
+    let hotlist = [
+        A::Hotlist1,
+        A::Hotlist2,
+        A::Hotlist3,
+        A::Hotlist4,
+        A::Hotlist5,
+        A::Hotlist6,
+        A::Hotlist7,
+        A::Hotlist8,
+        A::Hotlist9,
+    ];
+    let mut go = vec![
+        act('g', A::GoToPath),
+        act('h', A::GoHome),
+        act('r', A::History),
+        act('f', A::Favorites),
+        act('t', A::Tree),
+        act('z', A::DirJump),
+    ];
+    go.extend(hotlist.iter().zip('1'..='9').map(|(a, k)| act(k, *a)));
+    root(vec![
+        act('/', A::FindFiles),
+        act('f', A::Filter),
+        act('j', A::FileJump),
+        act('p', A::CommandPalette),
+        act('c', A::CommandLine),
+        act('u', A::Undo),
+        act('i', A::Properties),
+        act('o', A::OpenWith),
+        act('y', A::CopyPathMenu),
+        act('n', A::MultiRename),
+        act('t', A::TrashView),
+        act('m', A::Monitor),
+        act('?', A::Help),
+        group(
+            's',
+            "정렬",
+            "Sort",
+            vec![
+                cmd('n', Cmd::Sort(SortKey::Name)),
+                cmd('s', Cmd::Sort(SortKey::Size)),
+                cmd('d', Cmd::Sort(SortKey::Time)),
+                cmd('e', Cmd::Sort(SortKey::Ext)),
+                cmd('r', Cmd::SortReverse),
+            ],
+        ),
+        group(
+            'e',
+            "선택",
+            "Select",
+            vec![
+                act('a', A::SelectAll),
+                act('+', A::SelectPattern),
+                act('-', A::UnselectPattern),
+                act('*', A::InvertSelect),
+                act('x', A::SelectSameExt),
+                act('u', A::UnselectSameExt),
+            ],
+        ),
+        group(
+            'v',
+            "보기",
+            "View",
+            vec![
+                act('q', A::QuickView),
+                act('c', A::CycleColumns),
+                act('h', A::ToggleHidden),
+                act('m', A::ToggleMode),
+            ],
+        ),
+        group('g', "이동", "Go", go),
+        group(
+            'x',
+            "도구",
+            "Tools",
+            vec![
+                act('m', A::Monitor),
+                act('d', A::DiskUsage),
+                act('l', A::FollowLog),
+                act('c', A::CompareFiles),
+                act('r', A::CompareDirs),
+                act('s', A::Checksum),
+                act('v', A::CompareChecksum),
+                act('p', A::Pack),
+                act('i', A::OpenIde),
+                act('t', A::OpenTerminal),
+                act('x', A::ToggleExec),
+                act('y', A::MakeSymlink),
+            ],
+        ),
+        group(
+            'r',
+            "원격",
+            "Remote",
+            vec![
+                named(
+                    'l',
+                    A::ConnectLeft,
+                    "왼쪽 패널에 연결",
+                    "Connect the left panel",
+                ),
+                named(
+                    'r',
+                    A::ConnectRight,
+                    "오른쪽 패널에 연결",
+                    "Connect the right panel",
+                ),
+            ],
+        ),
+    ])
+}
+
+fn trash_menu() -> Group {
+    use Action as A;
+    root(vec![
+        named('r', A::Copy, "복원", "Restore"),
+        named('d', A::Delete, "영구 삭제", "Purge"),
+        named('e', A::EmptyTrash, "휴지통 비우기", "Empty the trash"),
+        named('a', A::SelectAll, "전체 선택", "Select all"),
+        named('s', A::ToggleSelect, "선택 토글", "Toggle selection"),
+        act('q', A::QuickView),
+        act('j', A::JobList),
+        named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
+    ])
+}
+
+fn viewer_menu() -> Group {
+    use Action as A;
+    root(vec![
+        act('/', A::Search),
+        act('n', A::SearchNext),
+        act('f', A::FollowFilter),
+        act('e', A::Edit),
+        act('m', A::ToggleMarkdown),
+        act('j', A::ToggleJson),
+        named('t', A::Home, "맨 위로", "Top"),
+        named('b', A::End, "맨 아래로", "Bottom"),
+        act('?', A::Help),
+        named('x', A::Quit, "닫기", "Close"),
+    ])
+}
+
+impl Leader {
+    /// The built-in menu of a context; `None` for a context without one.
+    pub fn default_menu(ctx: Context) -> Option<Group> {
+        match ctx {
+            Context::Panel => Some(panel_menu()),
+            Context::Trash => Some(trash_menu()),
+            Context::Viewer => Some(viewer_menu()),
+            _ => None,
+        }
+    }
+
+    /// The menu of a context (also what a context's command candidates are
+    /// read from); `None` where the leader key does nothing.
+    pub fn menu_for(&self, ctx: Context) -> Option<&Group> {
+        match ctx {
+            Context::Panel => Some(&self.panel),
+            Context::Trash => Some(&self.trash),
+            Context::Viewer => Some(&self.viewer),
+            _ => None,
+        }
+    }
+
+    /// The menu is on (a leader key is set).
+    pub fn enabled(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    pub fn is_leader(&self, c: char) -> bool {
+        self.keys.contains(&c)
+    }
+}
+
+impl Default for Leader {
+    fn default() -> Self {
+        Leader {
+            keys: DEFAULT_KEYS.to_vec(),
+            panel: panel_menu(),
+            trash: trash_menu(),
+            viewer: viewer_menu(),
+        }
+    }
+}
+
+impl Nav {
+    /// Take a key: enter a group, go back, or finish.
+    pub fn press(&mut self, root: &Group, leader: &[char], key: NavKey) -> Step {
+        match key {
+            NavKey::Esc => Step::Close,
+            NavKey::Char(c) if leader.contains(&c) => Step::Close,
+            NavKey::Backspace => {
+                if self.path.pop().is_some() {
+                    Step::Stay
+                } else {
+                    Step::Close
+                }
+            }
+            NavKey::Char(c) => match self.group(root).get(c).map(|i| &i.node) {
+                Some(Node::Cmd(cmd)) => Step::Run(*cmd),
+                Some(Node::Group(_)) => {
+                    self.path.push(c);
+                    Step::Stay
+                }
+                None => Step::Unknown,
+            },
+            NavKey::Other => Step::Unknown,
+        }
+    }
+
+    /// The group on screen.
+    pub fn group<'a>(&self, root: &'a Group) -> &'a Group {
+        root.at(&self.path).unwrap_or(root)
+    }
+
+    /// The popup title: the leader, the keys so far and the group's name.
+    pub fn title(&self, root: &Group, leader: char) -> String {
+        let mut out = leader.to_string();
+        for c in &self.path {
+            out.push(' ');
+            out.push(*c);
+        }
+        out.push(' ');
+        out.push_str(&self.group(root).title.text(None));
+        out
+    }
+}
+
+/// The keys of `[keys] leader_key` (or a plain `leader`): `None` when the
+/// value is not usable (warned).
+fn parse_keys(v: &toml::Value, name: &str, warns: &mut Vec<String>) -> Option<Vec<char>> {
+    let one = |s: &str| -> Option<char> {
+        let mut it = s.chars();
+        match (it.next(), it.next()) {
+            (Some(c), None) if !c.is_whitespace() && !c.is_control() => Some(c),
+            _ => None,
+        }
+    };
+    let mut keys = match v {
+        toml::Value::String(s) if matches!(s.trim(), "" | "none" | "off") => Vec::new(),
+        toml::Value::String(s) => match one(s) {
+            Some(c) => vec![c],
+            None => {
+                warns.push(format!(
+                    "[keys] {name} '{s}': one character, \"none\" or [] expected; using the default"
+                ));
+                return None;
+            }
+        },
+        toml::Value::Array(a) => {
+            let mut keys = Vec::new();
+            for e in a {
+                match e.as_str().and_then(one) {
+                    Some(c) => keys.push(c),
+                    None => warns.push(format!(
+                        "[keys] {name}: '{e}' is not one character; ignored"
+                    )),
+                }
+            }
+            if keys.is_empty() && !a.is_empty() {
+                return None;
+            }
+            keys
+        }
+        _ => {
+            warns.push(format!(
+                "[keys] {name} must be a string or a list; using the default"
+            ));
+            return None;
+        }
+    };
+    if keys.contains(&'\\') && !keys.contains(&'₩') {
+        keys.push('₩');
+    }
+    Some(keys)
+}
+
+/// Merge one `[keys.leader*]` table into `group`.
+fn apply(
+    group: &mut Group,
+    table: &toml::Table,
+    section: &str,
+    keys: &[char],
+    warns: &mut Vec<String>,
+) {
+    let mut names: Vec<&String> = table.keys().collect();
+    names.sort();
+    for name in names {
+        let value = &table[name];
+        if name == "title" {
+            match value {
+                toml::Value::String(s) => group.title = Label::Raw(s.clone()),
+                _ => warns.push(format!("[{section}] title must be a string; ignored")),
+            }
+            continue;
+        }
+        let mut chars = name.chars();
+        let (Some(key), None) = (chars.next(), chars.next()) else {
+            warns.push(format!(
+                "[{section}] '{name}': a key is one character; ignored"
+            ));
+            continue;
+        };
+        if keys.contains(&key) || key.is_whitespace() || key.is_control() {
+            warns.push(format!(
+                "[{section}] '{name}' cannot be an entry (the leader key closes the menu)"
+            ));
+            continue;
+        }
+        match value {
+            toml::Value::String(s) if matches!(s.trim(), "" | "none") => group.remove(key),
+            toml::Value::String(s) => match Cmd::from_name(s.trim()) {
+                Some(c) => group.put(cmd(key, c)),
+                None => warns.push(format!(
+                    "[{section}] unknown action '{s}' for '{key}' ignored"
+                )),
+            },
+            toml::Value::Table(sub) => {
+                let sub_section = format!("{section}.{key}");
+                let mut g = match group.get(key).map(|i| i.node.clone()) {
+                    Some(Node::Group(g)) => g,
+                    _ => Group {
+                        title: Label::Raw(key.to_string()),
+                        items: Vec::new(),
+                    },
+                };
+                apply(&mut g, sub, &sub_section, keys, warns);
+                if g.items.is_empty() {
+                    group.remove(key);
+                } else {
+                    let label = g.title.clone();
+                    group.put(Item {
+                        key,
+                        label,
+                        node: Node::Group(g),
+                    });
+                }
+            }
+            _ => warns.push(format!(
+                "[{section}] '{key}' must be an action name or a table; ignored"
+            )),
+        }
+    }
+}
+
+/// Build the menus from the `[keys]` config; problems are warnings and the
+/// offending entry is ignored.
+pub fn build(cfg: &KeysConfig) -> (Leader, Vec<String>) {
+    let mut warns = Vec::new();
+    let mut l = Leader::default();
+    let key_value = cfg
+        .leader_key
+        .as_ref()
+        .map(|v| ("leader_key", v))
+        .or_else(|| {
+            cfg.leader
+                .as_ref()
+                .filter(|v| !v.is_table())
+                .map(|v| ("leader", v))
+        });
+    if let Some((name, v)) = key_value
+        && let Some(keys) = parse_keys(v, name, &mut warns)
+    {
+        l.keys = keys;
+    }
+    let sections = [
+        ("keys.leader", cfg.leader.as_ref(), Context::Panel),
+        (
+            "keys.leader_trash",
+            cfg.leader_trash.as_ref(),
+            Context::Trash,
+        ),
+        (
+            "keys.leader_viewer",
+            cfg.leader_viewer.as_ref(),
+            Context::Viewer,
+        ),
+    ];
+    for (name, value, ctx) in sections {
+        let Some(value) = value else { continue };
+        let Some(table) = value.as_table() else {
+            if ctx != Context::Panel {
+                warns.push(format!("[{name}] must be a table; ignored"));
+            }
+            continue;
+        };
+        let keys = l.keys.clone();
+        let group = match ctx {
+            Context::Trash => &mut l.trash,
+            Context::Viewer => &mut l.viewer,
+            _ => &mut l.panel,
+        };
+        apply(group, table, name, &keys, &mut warns);
+    }
+    (l, warns)
+}
+
+/// Draw the menu popup over the bottom of the screen.
+pub fn render(
+    frame: &mut ratatui::Frame,
+    nav: &Nav,
+    root: &Group,
+    leader: char,
+    theme: &crate::theme::Theme,
+) {
+    let hint = if nav.path.is_empty() {
+        t("키를 누르면 실행 · Esc 닫기", "a key runs it · Esc closes")
+    } else {
+        t("Backspace 뒤로 · Esc 닫기", "Backspace back · Esc closes")
+    };
+    crate::key_hints::render_box(
+        frame,
+        &nav.title(root, leader),
+        hint,
+        &nav.group(root).rows(),
+        t("항목 없음", "No entries"),
+        theme,
+    );
+}
+
+/// The help page section of the panel menu: every leader key.
+pub fn help_lines(l: &Leader) -> Vec<String> {
+    help_lines_for(l, Context::Panel)
+}
+
+/// The help page section of one context's menu.
+pub fn help_lines_for(l: &Leader, ctx: Context) -> Vec<String> {
+    let (Some(lead), Some(menu)) = (l.keys.first(), l.menu_for(ctx)) else {
+        return Vec::new();
+    };
+    let mut out = vec![
+        format!(
+            "[{}]",
+            crate::tr!("리더 키 메뉴 ({lead})", "Leader key menu ({lead})")
+        ),
+        format!(
+            "  {}",
+            t(
+                "터미널 멀티플렉서가 Ctrl/Alt를 가로챌 때: 리더 키를 누른 뒤 키 하나",
+                "When a multiplexer takes Ctrl/Alt: press the leader key, then one key",
+            )
+        ),
+    ];
+    fn rows(g: &Group, prefix: &str, out: &mut Vec<String>) {
+        for it in &g.items {
+            let keys = format!("{prefix} {}", it.key);
+            out.push(format!(
+                "  {}{}",
+                crate::ui::fit_width(&keys, 14),
+                it.text()
+            ));
+            if let Node::Group(sub) = &it.node {
+                rows(sub, &keys, out);
+            }
+        }
+    }
+    rows(menu, &lead.to_string(), &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn cfg(src: &str) -> KeysConfig {
+        #[derive(serde::Deserialize)]
+        struct Root {
+            keys: KeysConfig,
+        }
+        toml::from_str::<Root>(src).unwrap().keys
+    }
+
+    fn panel() -> Group {
+        Leader::default().panel
+    }
+
+    fn walk(g: &Group, f: &mut dyn FnMut(&Group, &Item)) {
+        for it in &g.items {
+            f(g, it);
+            if let Node::Group(sub) = &it.node {
+                walk(sub, f);
+            }
+        }
+    }
+
+    fn cmd_at(l: &Leader, ctx: Context, path: &str) -> Option<Cmd> {
+        let chars: Vec<char> = path.chars().collect();
+        let (last, parents) = chars.split_last()?;
+        let g = l.menu_for(ctx)?.at(parents)?;
+        match &g.get(*last)?.node {
+            Node::Cmd(c) => Some(*c),
+            Node::Group(_) => None,
+        }
+    }
+
+    #[test]
+    fn default_keys_are_backslash_and_won_sign() {
+        let l = Leader::default();
+        assert!(l.enabled());
+        assert!(l.is_leader('\\'));
+        assert!(l.is_leader('₩'));
+        assert!(!l.is_leader('/'));
+    }
+
+    #[test]
+    fn default_menu_keys_are_unique_at_every_level_and_never_a_leader_key() {
+        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+            let g = Leader::default_menu(ctx).unwrap();
+            assert!(!g.items.is_empty(), "{ctx:?}");
+            let mut stack = vec![&g];
+            while let Some(g) = stack.pop() {
+                let keys: HashSet<char> = g.items.iter().map(|i| i.key).collect();
+                assert_eq!(keys.len(), g.items.len(), "{ctx:?} {:?}", g.title);
+                for k in keys {
+                    assert!(!DEFAULT_KEYS.contains(&k), "{k}");
+                }
+                for it in &g.items {
+                    if let Node::Group(s) = &it.node {
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_in_the_default_menus_has_a_config_name() {
+        for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+            let g = Leader::default_menu(ctx).unwrap();
+            walk(&g, &mut |_, it| {
+                if let Node::Cmd(c) = &it.node {
+                    let name = c.name();
+                    assert!(!name.is_empty(), "{:?}", it.key);
+                    assert_eq!(Cmd::from_name(&name), Some(*c), "{name}");
+                    assert!(!c.label().is_empty());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_default_panel_menu_has_the_planned_groups_and_commands() {
+        let l = Leader::default();
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "m"),
+            Some(Cmd::Action(Action::Monitor))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "/"),
+            Some(Cmd::Action(Action::FindFiles))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "t"),
+            Some(Cmd::Action(Action::TrashView))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "sn"),
+            Some(Cmd::Sort(SortKey::Name))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "ss"),
+            Some(Cmd::Sort(SortKey::Size))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "sd"),
+            Some(Cmd::Sort(SortKey::Time))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "se"),
+            Some(Cmd::Sort(SortKey::Ext))
+        );
+        assert_eq!(cmd_at(&l, Context::Panel, "sr"), Some(Cmd::SortReverse));
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "ea"),
+            Some(Cmd::Action(Action::SelectAll))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "e+"),
+            Some(Cmd::Action(Action::SelectPattern))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "e-"),
+            Some(Cmd::Action(Action::UnselectPattern))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "e*"),
+            Some(Cmd::Action(Action::InvertSelect))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "vq"),
+            Some(Cmd::Action(Action::QuickView))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "vc"),
+            Some(Cmd::Action(Action::CycleColumns))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "vh"),
+            Some(Cmd::Action(Action::ToggleHidden))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "vm"),
+            Some(Cmd::Action(Action::ToggleMode))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xm"),
+            Some(Cmd::Action(Action::Monitor))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xd"),
+            Some(Cmd::Action(Action::DiskUsage))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xl"),
+            Some(Cmd::Action(Action::FollowLog))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xc"),
+            Some(Cmd::Action(Action::CompareFiles))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xs"),
+            Some(Cmd::Action(Action::Checksum))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xp"),
+            Some(Cmd::Action(Action::Pack))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "gg"),
+            Some(Cmd::Action(Action::GoToPath))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "gh"),
+            Some(Cmd::Action(Action::GoHome))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "gr"),
+            Some(Cmd::Action(Action::History))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "gf"),
+            Some(Cmd::Action(Action::Favorites))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "gt"),
+            Some(Cmd::Action(Action::Tree))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "g1"),
+            Some(Cmd::Action(Action::Hotlist1))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "rl"),
+            Some(Cmd::Action(Action::ConnectLeft))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "rr"),
+            Some(Cmd::Action(Action::ConnectRight))
+        );
+    }
+
+    #[test]
+    fn menu_for_picks_the_context_and_other_contexts_have_none() {
+        let l = Leader::default();
+        assert_eq!(l.menu_for(Context::Panel), Some(&l.panel));
+        assert_eq!(l.menu_for(Context::Trash), Some(&l.trash));
+        assert_eq!(l.menu_for(Context::Viewer), Some(&l.viewer));
+        assert_eq!(l.menu_for(Context::Tree), None);
+        assert_eq!(l.menu_for(Context::Dialog), None);
+    }
+
+    #[test]
+    fn trash_and_viewer_have_their_own_small_menus() {
+        let l = Leader::default();
+        assert_eq!(
+            cmd_at(&l, Context::Trash, "r"),
+            Some(Cmd::Action(Action::Copy))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Trash, "e"),
+            Some(Cmd::Action(Action::EmptyTrash))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Viewer, "/"),
+            Some(Cmd::Action(Action::Search))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Viewer, "e"),
+            Some(Cmd::Action(Action::Edit))
+        );
+    }
+
+    #[test]
+    fn rows_show_key_and_label_and_mark_groups() {
+        let rows = panel().rows();
+        let m = rows.iter().find(|(k, _)| k == "m").unwrap();
+        assert_eq!(
+            m.1,
+            t("모니터", "Monitor"),
+            "a short name, not the long label"
+        );
+        let s = rows.iter().find(|(k, _)| k == "s").unwrap();
+        assert!(s.1.ends_with('▸'), "{s:?}");
+    }
+
+    // ---- config ----
+
+    #[test]
+    fn no_config_gives_the_defaults() {
+        let (l, w) = build(&KeysConfig::default());
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(l, Leader::default());
+    }
+
+    #[test]
+    fn config_overrides_adds_and_removes_entries() {
+        let c = cfg("[keys.leader]\nm = \"disk_usage\"\nz = \"checksum\"\nt = \"none\"\n");
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "m"),
+            Some(Cmd::Action(Action::DiskUsage))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "z"),
+            Some(Cmd::Action(Action::Checksum))
+        );
+        assert_eq!(l.panel.get('t'), None, "removed");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "sn"),
+            Some(Cmd::Sort(SortKey::Name))
+        );
+    }
+
+    #[test]
+    fn config_reaches_into_groups_with_dotted_keys_and_tables() {
+        let c = cfg("[keys.leader]\ns.n = \"sort_size\"\n[keys.leader.x]\nz = \"pack\"\n");
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "sn"),
+            Some(Cmd::Sort(SortKey::Size))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xz"),
+            Some(Cmd::Action(Action::Pack))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xm"),
+            Some(Cmd::Action(Action::Monitor)),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn config_makes_a_new_group_with_a_title() {
+        let c = cfg("[keys.leader.q]\ntitle = \"내 것\"\na = \"undo\"\n");
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "qa"),
+            Some(Cmd::Action(Action::Undo))
+        );
+        let q = l.panel.get('q').unwrap();
+        assert_eq!(q.label, Label::Raw("내 것".into()));
+        let Node::Group(g) = &q.node else { panic!() };
+        assert_eq!(g.items.len(), 1, "title is not an entry");
+    }
+
+    #[test]
+    fn the_readme_example_builds_without_warnings() {
+        let c = cfg(
+            "[keys]\nleader_key = \"\\\\\"\n[keys.leader]\nm = \"disk_usage\"\nz = \"checksum\"\nt = \"none\"\ns.n = \"sort_size\"\ns.title = \"정렬 방식\"\n[keys.leader.q]\ntitle = \"내 것\"\na = \"undo\"\n[keys.leader_trash]\nz = \"quick_view\"\n",
+        );
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        let s = l.panel.get('s').unwrap();
+        assert_eq!(s.label, Label::Raw("정렬 방식".into()));
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "sn"),
+            Some(Cmd::Sort(SortKey::Size))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "ss"),
+            Some(Cmd::Sort(SortKey::Size))
+        );
+    }
+
+    #[test]
+    fn removing_the_last_entry_of_a_group_removes_the_group() {
+        let c = cfg("[keys.leader.r]\nl = \"none\"\nr = \"none\"\n");
+        let (l, _) = build(&c);
+        assert_eq!(l.panel.get('r'), None);
+    }
+
+    #[test]
+    fn trash_and_viewer_menus_are_set_in_their_own_tables() {
+        let c =
+            cfg("[keys.leader_trash]\nz = \"quick_view\"\n[keys.leader_viewer]\nz = \"help\"\n");
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            cmd_at(&l, Context::Trash, "z"),
+            Some(Cmd::Action(Action::QuickView))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Viewer, "z"),
+            Some(Cmd::Action(Action::Help))
+        );
+        assert_eq!(cmd_at(&l, Context::Panel, "z"), None);
+    }
+
+    #[test]
+    fn bad_entries_warn_and_are_ignored() {
+        let c = cfg(
+            "[keys.leader]\nm = \"no_such_action\"\nab = \"undo\"\nq = 5\n\"\\\\\" = \"undo\"\n",
+        );
+        let (l, w) = build(&c);
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w.iter().all(|s| s.contains("keys.leader")), "{w:?}");
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "m"),
+            Some(Cmd::Action(Action::Monitor)),
+            "kept"
+        );
+        assert_eq!(l.panel.get('q'), None);
+        assert_eq!(l.panel.get('\\'), None);
+    }
+
+    #[test]
+    fn the_leader_key_can_be_changed_or_turned_off() {
+        let (l, w) = build(&cfg("[keys]\nleader_key = \",\"\n"));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(l.keys, vec![',']);
+        let (l, _) = build(&cfg("[keys]\nleader_key = [\"\\\\\"]\n"));
+        assert_eq!(l.keys, vec!['\\', '₩'], "the won sign comes along");
+        for off in [
+            "leader_key = []",
+            "leader_key = \"none\"",
+            "leader_key = \"\"",
+        ] {
+            let (l, w) = build(&cfg(&format!("[keys]\n{off}\n")));
+            assert!(w.is_empty(), "{off}: {w:?}");
+            assert!(!l.enabled(), "{off}");
+        }
+        let (l, w) = build(&cfg("[keys]\nleader_key = \"ab\"\n"));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(l.keys, DEFAULT_KEYS.to_vec(), "default stays");
+    }
+
+    #[test]
+    fn a_plain_string_or_list_under_leader_is_the_key_too() {
+        let (l, w) = build(&cfg("[keys]\nleader = \";\"\n"));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(l.keys, vec![';']);
+        let (l, _) = build(&cfg("[keys]\nleader = []\n"));
+        assert!(!l.enabled());
+    }
+
+    #[test]
+    fn an_entry_on_the_leader_key_warns() {
+        let (_, w) = build(&cfg(
+            "[keys]\nleader_key = \",\"\n[keys.leader]\n\",\" = \"undo\"\n",
+        ));
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    // ---- navigation ----
+
+    fn press(nav: &mut Nav, root: &Group, k: NavKey) -> Step {
+        nav.press(root, &DEFAULT_KEYS, k)
+    }
+
+    #[test]
+    fn a_command_key_runs_it() {
+        let root = panel();
+        let mut nav = Nav::default();
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Char('m')),
+            Step::Run(Cmd::Action(Action::Monitor))
+        );
+    }
+
+    #[test]
+    fn a_group_key_enters_it_and_backspace_goes_back() {
+        let root = panel();
+        let mut nav = Nav::default();
+        assert_eq!(press(&mut nav, &root, NavKey::Char('s')), Step::Stay);
+        assert_eq!(nav.path, vec!['s']);
+        assert!(nav.group(&root).get('n').is_some());
+        assert_eq!(press(&mut nav, &root, NavKey::Backspace), Step::Stay);
+        assert!(nav.path.is_empty());
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Backspace),
+            Step::Close,
+            "top: closes"
+        );
+        assert_eq!(press(&mut nav, &root, NavKey::Char('s')), Step::Stay);
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Char('n')),
+            Step::Run(Cmd::Sort(SortKey::Name))
+        );
+    }
+
+    #[test]
+    fn esc_and_the_leader_keys_close() {
+        let root = panel();
+        for k in [NavKey::Esc, NavKey::Char('\\'), NavKey::Char('₩')] {
+            let mut nav = Nav::default();
+            press(&mut nav, &root, NavKey::Char('s'));
+            assert_eq!(press(&mut nav, &root, k), Step::Close, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_closes_with_a_note() {
+        let root = panel();
+        for k in [NavKey::Char('!'), NavKey::Other, NavKey::Char('가')] {
+            let mut nav = Nav::default();
+            assert_eq!(press(&mut nav, &root, k), Step::Unknown, "{k:?}");
+        }
+        let mut nav = Nav::default();
+        press(&mut nav, &root, NavKey::Char('s'));
+        assert_eq!(
+            press(&mut nav, &root, NavKey::Char('m')),
+            Step::Unknown,
+            "not in the group"
+        );
+    }
+
+    #[test]
+    fn the_title_is_the_path() {
+        let root = panel();
+        let mut nav = Nav::default();
+        assert_eq!(nav.title(&root, '\\'), "\\ 메뉴");
+        press(&mut nav, &root, NavKey::Char('s'));
+        assert_eq!(nav.title(&root, '\\'), "\\ s 정렬");
+    }
+
+    // ---- help ----
+
+    #[test]
+    fn help_lists_the_menu_and_is_empty_when_off() {
+        let text = help_lines(&Leader::default()).join("\n");
+        assert!(text.contains("\\ m"), "{text}");
+        assert!(text.contains("\\ s n"), "{text}");
+        let (off, _) = build(&cfg("[keys]\nleader_key = []\n"));
+        assert!(help_lines(&off).is_empty());
+    }
+
+    // ---- the popup ----
+
+    fn draw(w: u16, h: u16, nav: &Nav, root: &Group) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use unicode_width::UnicodeWidthStr;
+        let theme = crate::theme::builtin("mdir").unwrap();
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, nav, root, '\\', &theme)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += u16::try_from(sym.width().max(1)).unwrap();
+                }
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_top_level_popup_snapshot() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let rows = draw(80, 14, &Nav::default(), &panel());
+            let text = rows.join("\n");
+            assert!(text.contains("\\ Menu"), "{text}");
+            assert!(text.contains("m Monitor"), "{text}");
+            assert!(text.contains("/ Find"), "{text}");
+            assert!(text.contains("s Sort \u{25b8}"), "{text}");
+            assert!(text.contains("Esc"), "{text}");
+            // bottom anchored: the last row (the key bar) stays free
+            assert_eq!(rows[13], "");
+            assert!(rows[12].contains('\u{2514}'), "{text}");
+        });
+    }
+
+    #[test]
+    fn the_group_popup_snapshot_shows_the_path_and_its_entries() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let root = panel();
+            let mut nav = Nav::default();
+            nav.press(&root, &DEFAULT_KEYS, NavKey::Char('s'));
+            let text = draw(80, 14, &nav, &root).join("\n");
+            assert!(text.contains("\\ s Sort"), "{text}");
+            assert!(text.contains("n Name"), "{text}");
+            assert!(text.contains("r Reverse"), "{text}");
+            assert!(!text.contains("Monitor"), "only the group: {text}");
+            assert!(text.contains("Backspace"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_tiny_screen_draws_nothing_and_does_not_panic() {
+        let _ = draw(10, 3, &Nav::default(), &panel());
+    }
+}

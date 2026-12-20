@@ -1,0 +1,326 @@
+//! HDIR-247: the leader key (`\`) menu.
+
+use super::*;
+use crate::i18n::{Lang, with_lang};
+use crate::panel::{Sort, SortKey};
+
+fn leader(app: &mut App) {
+    press(app, KeyCode::Char('\\'));
+}
+
+fn keys(app: &mut App, s: &str) {
+    for c in s.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn open(app: &App) -> bool {
+    app.leader.is_some()
+}
+
+#[test]
+fn backslash_opens_the_menu_and_m_runs_the_monitor() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    assert!(open(&app));
+    assert!(app.monitor.is_none());
+    press(&mut app, KeyCode::Char('m'));
+    assert!(app.monitor.is_some(), "the action ran");
+    assert!(!open(&app), "and the menu closed");
+}
+
+#[test]
+fn the_won_sign_opens_it_too() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::Char('₩'));
+    assert!(open(&app));
+    keys(&mut app, "m");
+    assert!(app.monitor.is_some());
+}
+
+#[test]
+fn backslash_s_n_sorts_by_name_and_s_s_by_size() {
+    let (_t, mut app) = fixture();
+    app.panels[0].set_sort(Sort {
+        key: SortKey::Time,
+        reverse: false,
+    });
+    leader(&mut app);
+    keys(&mut app, "s");
+    assert!(open(&app), "a group keeps the menu open");
+    keys(&mut app, "n");
+    assert!(!open(&app));
+    assert_eq!(app.panels[0].sort.key, SortKey::Name);
+    leader(&mut app);
+    keys(&mut app, "ss");
+    assert_eq!(app.panels[0].sort.key, SortKey::Size);
+    assert!(!app.panels[0].sort.reverse);
+}
+
+#[test]
+fn backslash_s_r_reverses_the_order() {
+    let (_t, mut app) = fixture();
+    let before = app.panels[0].sort;
+    leader(&mut app);
+    keys(&mut app, "sr");
+    assert_eq!(app.panels[0].sort.key, before.key);
+    assert_eq!(app.panels[0].sort.reverse, !before.reverse);
+}
+
+#[test]
+fn esc_closes_without_doing_anything() {
+    let (_t, mut app) = fixture();
+    let at = name_at(&app, 0);
+    leader(&mut app);
+    press(&mut app, KeyCode::Esc);
+    assert!(!open(&app));
+    assert_eq!(name_at(&app, 0), at);
+    assert!(app.monitor.is_none() && app.dialog.is_none());
+    assert!(app.running, "Esc was not a quit");
+}
+
+#[test]
+fn the_leader_key_again_closes_it() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    press(&mut app, KeyCode::Char('₩'));
+    assert!(!open(&app));
+    assert!(app.status.is_none());
+}
+
+#[test]
+fn backspace_goes_up_one_level_then_closes() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    keys(&mut app, "s");
+    assert_eq!(app.leader.as_ref().unwrap().1.path, vec!['s']);
+    press(&mut app, KeyCode::Backspace);
+    assert!(open(&app));
+    assert!(app.leader.as_ref().unwrap().1.path.is_empty());
+    press(&mut app, KeyCode::Backspace);
+    assert!(!open(&app));
+}
+
+#[test]
+fn an_unknown_key_closes_says_so_and_is_not_handled_as_a_key() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = fixture();
+        let at = name_at(&app, 0);
+        leader(&mut app);
+        press(&mut app, KeyCode::Down);
+        assert!(!open(&app));
+        assert_eq!(name_at(&app, 0), at, "the cursor did not move");
+        assert!(
+            app.status.as_deref().is_some_and(|s| s.contains("없는 키")),
+            "{:?}",
+            app.status
+        );
+        leader(&mut app);
+        press(&mut app, KeyCode::F(5));
+        assert!(app.dialog.is_none(), "F5 did not start a copy");
+        assert!(!open(&app));
+    });
+}
+
+#[test]
+fn a_key_with_ctrl_is_not_a_menu_key() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+    assert!(!open(&app));
+    assert!(app.monitor.is_none());
+}
+
+#[test]
+fn backslash_in_the_command_line_is_text() {
+    let (_t, mut app) = fixture();
+    app.set_mode(Mode::Dev);
+    press(&mut app, KeyCode::Char(':'));
+    assert!(app.cmdline.is_some());
+    keys(&mut app, "a\\b");
+    assert!(!open(&app));
+    assert_eq!(app.cmdline.as_ref().unwrap().value, "a\\b");
+}
+
+#[test]
+fn backslash_in_the_filter_input_is_text() {
+    let (_t, mut app) = fixture();
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(app.filter_input.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+    assert_eq!(app.filter_input.as_ref().unwrap().value, "\\");
+}
+
+#[test]
+fn backslash_in_a_dialog_input_is_text() {
+    let (_t, mut app) = fixture();
+    press(&mut app, KeyCode::F(7));
+    assert!(app.dialog.is_some());
+    leader(&mut app);
+    assert!(!open(&app));
+    match &app.dialog {
+        Some((Dialog::Input { value, .. }, _)) => assert!(value.ends_with('\\'), "{value}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn backslash_in_the_help_search_is_text_and_in_the_tree_it_goes_home() {
+    let (_t, mut app) = fixture();
+    app.open_help();
+    leader(&mut app);
+    assert!(!open(&app));
+    assert_eq!(app.screen.as_ref().unwrap().query, "\\");
+    app.screen = None;
+    alt_f10(&mut app);
+    settle_tree(&mut app);
+    assert!(app.tree.is_some());
+    leader(&mut app);
+    assert!(!open(&app), "no leader in the tree");
+    assert!(app.tree.is_some());
+}
+
+#[test]
+fn the_trash_menu_works() {
+    let (_t, mut app, _f) = fixture_trash();
+    enter_trash(&mut app);
+    assert!(app.trash_views[0].is_some());
+    leader(&mut app);
+    assert!(open(&app));
+    assert_eq!(app.leader.as_ref().unwrap().0, Context::Trash);
+    keys(&mut app, "x");
+    assert!(app.trash_views[0].is_none(), "left the trash view");
+    assert!(!open(&app));
+}
+
+#[test]
+fn the_viewer_menu_works() {
+    let (_t, mut app) = fixture();
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    leader(&mut app);
+    assert_eq!(app.leader.as_ref().unwrap().0, Context::Viewer);
+    keys(&mut app, "?");
+    assert!(app.screen.is_some(), "the viewer help opened");
+    app.screen = None;
+    leader(&mut app);
+    keys(&mut app, "x");
+    assert!(app.viewer.is_none(), "closed");
+}
+
+#[test]
+fn backslash_in_the_viewer_search_box_is_text() {
+    let (_t, mut app) = fixture();
+    open_view(&mut app, "f.txt");
+    settle_view(&mut app);
+    press(&mut app, KeyCode::Char('/'));
+    leader(&mut app);
+    assert!(!open(&app));
+    assert_eq!(app.viewer.as_ref().unwrap().input.as_deref(), Some("\\"));
+}
+
+#[test]
+fn a_leader_key_set_off_disables_the_menu() {
+    let (_t, mut app) = configured("[keys]\nleader_key = []\n", None);
+    leader(&mut app);
+    assert!(!open(&app));
+    press(&mut app, KeyCode::Char('₩'));
+    assert!(!open(&app));
+}
+
+#[test]
+fn another_leader_key_replaces_the_backslash() {
+    let (_t, mut app) = configured("[keys]\nleader_key = \",\"\n", None);
+    leader(&mut app);
+    assert!(!open(&app));
+    press(&mut app, KeyCode::Char(','));
+    assert!(open(&app));
+}
+
+#[test]
+fn a_config_entry_runs_and_a_removed_one_is_unknown() {
+    let (_t, mut app) = configured("[keys.leader]\nm = \"disk_usage\"\nt = \"none\"\n", None);
+    leader(&mut app);
+    keys(&mut app, "m");
+    assert!(app.du.is_some() && app.monitor.is_none());
+    leader(&mut app);
+    keys(&mut app, "t");
+    assert!(app.trash_views[0].is_none() && app.task.is_none());
+    assert!(!open(&app));
+}
+
+#[test]
+fn a_bad_config_entry_is_a_config_warning() {
+    let (_t, app) = configured("[keys.leader]\nm = \"no_such\"\n", None);
+    assert!(
+        app.settings
+            .warnings
+            .iter()
+            .any(|w| w.contains("keys.leader")),
+        "{:?}",
+        app.settings.warnings
+    );
+}
+
+#[test]
+fn a_user_binding_of_the_key_wins_over_the_menu() {
+    let (_t, mut app) = configured("[keys.bind]\nhelp = [\"\\\\\"]\n", None);
+    leader(&mut app);
+    assert!(!open(&app));
+    assert!(app.screen.is_some(), "the bound action ran");
+}
+
+#[test]
+fn the_popup_is_drawn_for_the_top_level_and_for_a_group() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = fixture();
+        leader(&mut app);
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("\\ 메뉴"), "{text}");
+        assert!(text.contains("m 모니터"), "{text}");
+        assert!(text.contains("s 정렬"), "{text}");
+        keys(&mut app, "s");
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("\\ s 정렬"), "{text}");
+        assert!(text.contains("n 이름"), "{text}");
+        assert!(!text.contains("m 모니터"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        assert!(!draw_text(&mut app, 100, 30).contains("\\ s 정렬"));
+    });
+}
+
+#[test]
+fn the_status_line_shows_where_the_menu_is() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = fixture();
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("\\ 메뉴"), "{text}");
+        let (_t, mut off) = configured("[keys]\nleader_key = []\n", None);
+        assert!(!draw_text(&mut off, 100, 30).contains("\\ 메뉴"));
+        let (_t, mut dev) = fixture();
+        dev.set_mode(Mode::Dev);
+        assert!(draw_text(&mut dev, 100, 30).contains("\\ 메뉴"));
+    });
+}
+
+#[test]
+fn help_has_a_leader_section() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = fixture();
+        app.open_help();
+        let lines = app.screen.as_ref().unwrap().lines.join("\n");
+        assert!(lines.contains("리더 키"), "{lines}");
+        assert!(lines.contains("\\ s n"), "{lines}");
+    });
+}
+
+#[test]
+fn the_unbound_ctrl_popup_points_to_the_menu() {
+    with_lang(Lang::Ko, || {
+        let (_t, mut app) = fixture();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("\\ 로 메뉴"), "{text}");
+    });
+}

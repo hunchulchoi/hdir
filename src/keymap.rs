@@ -828,6 +828,14 @@ pub struct KeysConfig {
     pub compare: HashMap<String, StringOrVec>,
     pub dircompare: HashMap<String, StringOrVec>,
     pub follow: HashMap<String, StringOrVec>,
+    /// `[keys.leader]` (the panel's leader menu: entries and groups) or, as a
+    /// plain string / list, the leader key itself; read by [`crate::leader`].
+    pub leader: Option<toml::Value>,
+    /// `leader_key = "\\"`, `[]` or `"none"`: the key that opens the menu.
+    pub leader_key: Option<toml::Value>,
+    /// `[keys.leader_trash]` / `[keys.leader_viewer]`: the other two menus.
+    pub leader_trash: Option<toml::Value>,
+    pub leader_viewer: Option<toml::Value>,
 }
 
 /// Dialog keys that can never be removed or rebound (prevents lock-out).

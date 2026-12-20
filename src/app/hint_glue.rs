@@ -188,6 +188,13 @@ impl App {
             return;
         };
         let items = key_hints::modifier_bindings(&self.settings.keymap, ctx, m);
-        key_hints::render(frame, m, &items, self.hints.is_sticky(), &self.theme);
+        key_hints::render(
+            frame,
+            m,
+            &items,
+            self.hints.is_sticky(),
+            self.leader_hint_key(ctx),
+            &self.theme,
+        );
     }
 }
