@@ -335,6 +335,15 @@ pub struct CmdLine {
 }
 
 impl CmdLine {
+    /// A command line with `text` typed and the cursor after it.
+    pub fn with_text(text: String) -> Self {
+        CmdLine {
+            cursor: text.chars().count(),
+            value: text,
+            ..CmdLine::default()
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent, history: &History) -> CmdEvent {
         use ratatui::crossterm::event::KeyCode;
         match key.code {
@@ -659,18 +668,38 @@ mod tests {
     }
 }
 
-/// Argv running the command line `cmd` with `shell`: PowerShell gets
-/// `-NoProfile -Command`, cmd.exe `/C`, anything else POSIX `-c`.
-pub fn shell_argv(shell: &OsStr, cmd: &str) -> Vec<OsString> {
+/// The kind of a shell, by its file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    PowerShell,
+    Cmd,
+    /// fish: `-c`, but it quotes differently from sh.
+    Fish,
+    /// sh, bash, zsh and the like: `-c`.
+    Posix,
+}
+
+pub fn shell_kind(shell: &OsStr) -> ShellKind {
     // last component by either separator (a Windows path read on unix too)
     let name = shell.to_string_lossy().to_ascii_lowercase();
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let stem = base.strip_suffix(".exe").unwrap_or(base);
-    let mut v = vec![shell.to_os_string()];
     match stem {
-        "pwsh" | "powershell" => v.extend(["-NoProfile", "-Command"].map(OsString::from)),
-        "cmd" => v.push(OsString::from("/C")),
-        _ => v.push(OsString::from("-c")),
+        "pwsh" | "powershell" => ShellKind::PowerShell,
+        "cmd" => ShellKind::Cmd,
+        "fish" => ShellKind::Fish,
+        _ => ShellKind::Posix,
+    }
+}
+
+/// Argv running the command line `cmd` with `shell`: PowerShell gets
+/// `-NoProfile -Command`, cmd.exe `/C`, anything else POSIX `-c`.
+pub fn shell_argv(shell: &OsStr, cmd: &str) -> Vec<OsString> {
+    let mut v = vec![shell.to_os_string()];
+    match shell_kind(shell) {
+        ShellKind::PowerShell => v.extend(["-NoProfile", "-Command"].map(OsString::from)),
+        ShellKind::Cmd => v.push(OsString::from("/C")),
+        ShellKind::Posix | ShellKind::Fish => v.push(OsString::from("-c")),
     }
     v.push(OsString::from(cmd));
     v
@@ -702,6 +731,25 @@ mod shell_tests {
 
     fn s(v: &[OsString]) -> Vec<String> {
         v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn the_kind_of_a_shell_comes_from_its_file_name() {
+        for (shell, kind) in [
+            ("pwsh", ShellKind::PowerShell),
+            (
+                "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+                ShellKind::PowerShell,
+            ),
+            ("PowerShell.EXE", ShellKind::PowerShell),
+            ("C:\\Windows\\System32\\cmd.exe", ShellKind::Cmd),
+            ("/bin/zsh", ShellKind::Posix),
+            ("/usr/bin/fish", ShellKind::Fish),
+            ("C:\\Program Files\\Git\\bin\\bash.exe", ShellKind::Posix),
+            ("", ShellKind::Posix),
+        ] {
+            assert_eq!(shell_kind(OsStr::new(shell)), kind, "{shell}");
+        }
     }
 
     #[test]
