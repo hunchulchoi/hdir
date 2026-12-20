@@ -1,0 +1,300 @@
+//! Ctrl+G: go to a typed path, on a local panel.
+
+use super::*;
+use crate::platform::same_dir;
+
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+/// The usual folder (adir/inner.txt, bdir, f.txt, .h) plus a few odd names;
+/// `home_dir` is `bdir`. The root is the canonical spelling.
+fn env() -> (TempDir, App, PathBuf) {
+    let (t, mut app) = fixture();
+    let root = crate::platform::canonicalize(t.path()).unwrap();
+    fs::write(root.join("adir/한글 'q' 파일.txt"), "x").unwrap();
+    fs::write(root.join("bdir/in home.txt"), "x").unwrap();
+    app.home_dir = Some(root.join("bdir"));
+    app.panels[0].reload();
+    (t, app, root)
+}
+
+fn settle(app: &mut App) {
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if app.panels.iter().all(|p| p.loading.is_none()) && app.task.is_none() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Ctrl+G, the text, Enter.
+fn go(app: &mut App, text: &str) {
+    press_mods(app, KeyCode::Char('g'), CTRL);
+    type_str(app, text);
+    press(app, KeyCode::Enter);
+    settle(app);
+}
+
+fn at(app: &App, dir: &Path) -> bool {
+    same_dir(&app.panels[0].cwd, dir)
+}
+
+fn on(app: &App) -> String {
+    app.panels[0]
+        .current()
+        .map(|e| e.name.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn ctrl_g_opens_an_empty_input_and_esc_leaves_everything_as_it_was() {
+    for preset in ["mdir", "vim"] {
+        let (_t, mut app, root) = env();
+        app.settings.keymap = crate::keymap::Keymap::preset(preset).unwrap();
+        let before = app.panels[0].cwd.clone();
+        press_mods(&mut app, KeyCode::Char('g'), CTRL);
+        match &app.dialog {
+            Some((Dialog::Input { title, value, .. }, PendingAction::GoToPath)) => {
+                assert!(title.contains("경로"), "{title}");
+                assert_eq!(value, "", "{preset}");
+            }
+            other => panic!("{preset}: {:?}", other.as_ref().map(|d| &d.1)),
+        }
+        type_str(&mut app, "adir");
+        press(&mut app, KeyCode::Esc);
+        settle(&mut app);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.panels[0].cwd, before);
+        assert!(at(&app, &root));
+    }
+}
+
+#[test]
+fn an_empty_or_blank_path_goes_nowhere() {
+    let (_t, mut app, root) = env();
+    go(&mut app, "");
+    assert!(app.dialog.is_some(), "an empty Enter is ignored");
+    press(&mut app, KeyCode::Esc);
+    go(&mut app, "   ");
+    assert!(at(&app, &root));
+    assert!(app.status.is_some(), "{:?}", app.status);
+}
+
+#[test]
+fn a_folder_path_goes_there_and_cd_dash_comes_back() {
+    let (_t, mut app, root) = env();
+    let other = app.panels[1].cwd.clone();
+    go(&mut app, &root.join("adir").to_string_lossy());
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(app.panels[1].cwd, other, "only the active panel");
+    assert!(
+        app.prev_dirs[0]
+            .as_deref()
+            .is_some_and(|p| same_dir(p, &root))
+    );
+    assert!(app.status.is_none(), "{:?}", app.status);
+}
+
+#[test]
+fn a_file_path_goes_to_its_folder_with_the_cursor_on_it() {
+    let (_t, mut app, root) = env();
+    go(&mut app, &root.join("adir/inner.txt").to_string_lossy());
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+    assert!(app.status.is_none(), "{:?}", app.status);
+    // from where it is: the cursor moves to another file of the same folder
+    go(
+        &mut app,
+        &root.join("adir/한글 'q' 파일.txt").to_string_lossy(),
+    );
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "한글 'q' 파일.txt");
+}
+
+#[test]
+fn relative_and_tilde_paths_are_taken_from_the_cwd_and_the_home_folder() {
+    let (_t, mut app, root) = env();
+    go(&mut app, "adir/inner.txt");
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+    go(&mut app, "../bdir");
+    assert!(at(&app, &root.join("bdir")));
+    go(&mut app, "~");
+    assert!(at(&app, &root.join("bdir")));
+    go(&mut app, "~/in home.txt");
+    assert!(at(&app, &root.join("bdir")));
+    assert_eq!(on(&app), "in home.txt");
+    go(
+        &mut app,
+        &format!(
+            "~{}..{}adir",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        ),
+    );
+    assert!(at(&app, &root.join("adir")));
+}
+
+#[test]
+fn tilde_without_a_known_home_says_so_and_stays() {
+    let (_t, mut app, root) = env();
+    app.home_dir = None;
+    go(&mut app, "~/x");
+    assert_eq!(app.status.as_deref(), Some("홈 디렉터리를 알 수 없음"));
+    assert!(at(&app, &root));
+}
+
+#[test]
+fn quotes_and_trailing_blanks_around_the_path_are_dropped() {
+    let (_t, mut app, root) = env();
+    for text in [
+        format!("'{}' ", root.join("adir/inner.txt").display()),
+        format!("\"{}\"  ", root.join("adir/inner.txt").display()),
+        format!("  {}", root.join("adir/inner.txt").display()),
+    ] {
+        go(&mut app, "~");
+        assert!(at(&app, &root.join("bdir")), "{text}");
+        go(&mut app, &text);
+        assert!(at(&app, &root.join("adir")), "{text}");
+    }
+    go(&mut app, &format!("\"{}\"", root.join("bdir").display()));
+    assert!(at(&app, &root.join("bdir")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_url_and_a_terminal_drop_are_understood() {
+    let (_t, mut app, root) = env();
+    go(
+        &mut app,
+        &format!("file://{}/adir/inner.txt", root.display()),
+    );
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+    go(&mut app, "~");
+    go(
+        &mut app,
+        &format!(
+            "file://{}/adir/%ED%95%9C%EA%B8%80%20'q'%20%ED%8C%8C%EC%9D%BC.txt",
+            root.display()
+        ),
+    );
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "한글 'q' 파일.txt");
+    go(&mut app, "~");
+    let dropped = format!("{}/adir/한글\\ \\'q\\'\\ 파일.txt ", root.display());
+    go(&mut app, &dropped);
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "한글 'q' 파일.txt");
+}
+
+#[test]
+fn a_hidden_file_is_shown_and_selected_with_a_note() {
+    let (_t, mut app, root) = env();
+    go(&mut app, "adir");
+    assert!(!app.panels[0].show_hidden);
+    go(&mut app, &root.join(".h").to_string_lossy());
+    assert!(at(&app, &root));
+    assert!(app.panels[0].show_hidden, "turned on for the panel");
+    assert_eq!(on(&app), ".h");
+    let note = app.status.clone().unwrap_or_default();
+    assert!(note.contains(".h"), "{note}");
+    // with hidden files already shown there is nothing to say
+    go(&mut app, "adir");
+    go(&mut app, &root.join(".h").to_string_lossy());
+    assert_eq!(on(&app), ".h");
+    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(app.panels[0].show_hidden);
+    assert!(!app.panels[1].show_hidden, "the other panel keeps its own");
+}
+
+#[test]
+fn a_missing_name_goes_to_its_folder_and_says_so() {
+    let (_t, mut app, root) = env();
+    go(&mut app, "adir/nope.txt");
+    assert!(at(&app, &root.join("adir")));
+    let note = app.status.clone().unwrap_or_default();
+    assert!(note.contains("없음") && note.contains("nope.txt"), "{note}");
+}
+
+#[test]
+fn a_missing_folder_is_an_error_and_nothing_moves() {
+    let (_t, mut app, root) = env();
+    go(&mut app, "adir");
+    go(&mut app, "no/such/file.txt");
+    assert!(at(&app, &root.join("adir")));
+    assert!(app.status.is_some());
+    assert!(app.dialog.is_none());
+    go(&mut app, "f.txt/inside");
+    assert!(at(&app, &root.join("adir")), "a file is no folder");
+    assert!(app.status.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_is_the_cursor_entry_and_a_link_to_a_folder_is_entered() {
+    let (_t, mut app, root) = env();
+    std::os::unix::fs::symlink(root.join("adir/inner.txt"), root.join("bdir/link.txt")).unwrap();
+    std::os::unix::fs::symlink(root.join("adir"), root.join("bdir/dirlink")).unwrap();
+    std::os::unix::fs::symlink(root.join("gone"), root.join("bdir/dangling")).unwrap();
+    go(&mut app, &root.join("bdir/link.txt").to_string_lossy());
+    assert!(at(&app, &root.join("bdir")));
+    assert_eq!(on(&app), "link.txt");
+    go(&mut app, &root.join("bdir/dirlink").to_string_lossy());
+    assert!(at(&app, &root.join("adir")));
+    go(&mut app, &root.join("bdir/dangling").to_string_lossy());
+    assert!(at(&app, &root.join("bdir")));
+    assert_eq!(on(&app), "dangling");
+}
+
+#[test]
+fn it_acts_on_the_active_panel_only() {
+    let (_t, mut app, root) = env();
+    app.active = 1;
+    go(&mut app, &root.join("adir/inner.txt").to_string_lossy());
+    assert!(same_dir(&app.panels[1].cwd, &root.join("adir")));
+    assert!(!same_dir(&app.panels[0].cwd, &root.join("adir")));
+    assert_eq!(app.active, 1);
+}
+
+fn submit(app: &mut App, cmd: &str) {
+    press(app, KeyCode::Char(':'));
+    type_str(app, cmd);
+    press(app, KeyCode::Enter);
+    settle(app);
+}
+
+#[test]
+fn cd_to_a_file_goes_to_its_folder_with_the_cursor_on_it() {
+    let (_t, mut app, root) = env();
+    submit(&mut app, "cd adir/inner.txt");
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+    assert!(app.status.is_none(), "{:?}", app.status);
+    submit(&mut app, "cd \"한글 'q' 파일.txt\"");
+    assert_eq!(on(&app), "한글 'q' 파일.txt");
+    assert!(!app.has_pending_shell(), "never the shell");
+}
+
+#[test]
+fn cd_to_a_missing_name_is_still_an_error_and_stays() {
+    let (_t, mut app, root) = env();
+    submit(&mut app, "cd adir/nope.txt");
+    assert!(at(&app, &root));
+    assert!(app.status.is_some());
+    submit(&mut app, "cd f.txt/inside");
+    assert!(at(&app, &root));
+    assert!(app.status.is_some());
+}
+
+#[test]
+fn cd_to_a_hidden_file_shows_hidden_files_with_a_note() {
+    let (_t, mut app, root) = env();
+    submit(&mut app, "cd adir");
+    submit(&mut app, &format!("cd {}", root.join(".h").display()));
+    assert!(at(&app, &root));
+    assert_eq!(on(&app), ".h");
+    assert!(app.panels[0].show_hidden);
+}

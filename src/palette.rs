@@ -48,8 +48,8 @@ pub fn offer(action: Action) -> Offer {
         | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage | Ports
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Properties | JobList | ShowFolder | GoHome | OpenIde | OpenTerminal | CopyPathMenu
-        | DeletePermanent => Offer::Yes,
+        | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
+        | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -109,6 +109,7 @@ pub const ORDER: &[Action] = &{
         Favorites,
         History,
         GoHome,
+        GoToPath,
         Parent,
         Enter,
         Hotlist1,
@@ -585,6 +586,7 @@ mod tests {
             Hotlist8,
             Hotlist9,
             GoHome,
+            GoToPath,
             Properties,
             JobList,
             Confirm,

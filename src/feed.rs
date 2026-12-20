@@ -247,8 +247,9 @@ fn when_here(action: Action) -> Option<ListBlock> {
         ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
         // a list has no folder whose children could be measured
         DiskUsage => Some(ListBlock::Unsupported),
-        // the ports are the system's, not the folder's
-        Ports => None,
+        // the ports are the system's, not the folder's; a typed path leads
+        // away from the list, as `~` does
+        Ports | GoToPath => None,
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -282,7 +283,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
         | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | FollowLog | DiskUsage | Ports | FollowPause | FollowFilter | FollowFull
+        | FollowLog | DiskUsage | Ports | GoToPath | FollowPause | FollowFilter | FollowFull
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk

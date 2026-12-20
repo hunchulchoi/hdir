@@ -240,6 +240,56 @@ pub fn resolve_cd(
     }
 }
 
+/// Where a typed path ends up: a folder, a file (its folder and name), or a
+/// name that is not there in a folder that is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reached {
+    Dir(PathBuf),
+    Entry {
+        dir: PathBuf,
+        name: OsString,
+    },
+    /// `err` is why the whole path is no folder (`cd` reports it).
+    Missing {
+        dir: PathBuf,
+        name: OsString,
+        err: String,
+    },
+}
+
+/// Like the folder case of [`resolve_cd`], but a path that names a file (or
+/// anything that is no folder) reaches its folder and name instead of failing.
+pub fn reach(cwd: &Path, p: &Path) -> Result<Reached, String> {
+    let p = &drive_root(p, cfg!(windows));
+    let full = join_raw(cwd, p);
+    let err = match canonical_dir(&full) {
+        Ok(dir) => return Ok(Reached::Dir(dir)),
+        Err(e) => format!("{}: {e}", p.display()),
+    };
+    // (no name: `..`, a root; no folder above: nothing to go to)
+    let (Some(name), Some(parent)) = (full.file_name(), full.parent()) else {
+        return Err(err);
+    };
+    let Ok(dir) = canonical_dir(parent) else {
+        return Err(err);
+    };
+    let entry = dir.join(name);
+    let entry = crate::platform::try_exact(&entry).unwrap_or(entry);
+    match std::fs::symlink_metadata(&entry) {
+        // a folder that could not be entered is the error `cd` gave
+        Ok(_) if std::fs::metadata(&entry).is_ok_and(|m| m.is_dir()) => Err(err),
+        Ok(_) => Ok(Reached::Entry {
+            dir,
+            name: name.to_os_string(),
+        }),
+        Err(_) => Ok(Reached::Missing {
+            dir,
+            name: name.to_os_string(),
+            err,
+        }),
+    }
+}
+
 /// In-memory command history: newest last, consecutive duplicates dropped.
 #[derive(Debug, Clone, Default)]
 pub struct History {
@@ -745,5 +795,104 @@ mod drive_tests {
             assert_eq!(kids, [inner], "{name:?} -> {got:?}");
         }
         assert!(canonical_dir(&d.root().join("nope.")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+    use crate::platform::same_dir;
+
+    fn base() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let b = crate::platform::canonicalize(d.path()).unwrap();
+        (d, b)
+    }
+
+    #[test]
+    fn reach_a_folder_is_the_folder() {
+        let (_d, b) = base();
+        std::fs::create_dir(b.join("sub dir")).unwrap();
+        match reach(&b, Path::new("sub dir")).unwrap() {
+            Reached::Dir(d) => assert!(same_dir(&d, &b.join("sub dir"))),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reach_a_file_gives_its_folder_and_name() {
+        let (_d, b) = base();
+        std::fs::create_dir(b.join("a")).unwrap();
+        std::fs::write(b.join("a").join("한글 '파일.txt"), "x").unwrap();
+        let want = OsString::from("한글 '파일.txt");
+        for p in [
+            b.join("a").join(&want),
+            PathBuf::from("a").join(&want),
+            PathBuf::from("a/../a").join(&want),
+        ] {
+            match reach(&b, &p).unwrap() {
+                Reached::Entry { dir, name } => {
+                    assert!(same_dir(&dir, &b.join("a")), "{p:?}");
+                    assert_eq!(name, want);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reach_a_missing_name_in_an_existing_folder_is_missing() {
+        let (_d, b) = base();
+        match reach(&b, Path::new("nope.txt")).unwrap() {
+            Reached::Missing { dir, name, err } => {
+                assert!(same_dir(&dir, &b));
+                assert_eq!(name, OsString::from("nope.txt"));
+                assert!(err.contains("nope.txt"), "{err}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reach_fails_when_the_parent_is_missing_or_there_is_no_name() {
+        let (_d, b) = base();
+        assert!(reach(&b, Path::new("no/such/file")).is_err());
+        assert!(reach(&b, Path::new("missing/..")).is_err());
+        // a file in the place of a folder
+        std::fs::write(b.join("f"), "x").unwrap();
+        assert!(reach(&b, Path::new("f/g")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reach_a_symlink_to_a_file_stops_at_the_link_and_a_dangling_one_is_an_entry() {
+        let (_d, b) = base();
+        std::fs::write(b.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(b.join("real.txt"), b.join("ln")).unwrap();
+        std::os::unix::fs::symlink(b.join("gone"), b.join("dangling")).unwrap();
+        for n in ["ln", "dangling"] {
+            match reach(&b, Path::new(n)).unwrap() {
+                Reached::Entry { dir, name } => {
+                    assert!(same_dir(&dir, &b));
+                    assert_eq!(name, OsString::from(n));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reach_on_windows_takes_drive_forms_and_slashes() {
+        let (_d, b) = base();
+        std::fs::write(b.join("f.txt"), "x").unwrap();
+        let fwd = b.to_string_lossy().replace('\\', "/");
+        match reach(Path::new("C:\\"), Path::new(&format!("{fwd}/f.txt"))).unwrap() {
+            Reached::Entry { dir, name } => {
+                assert!(same_dir(&dir, &b));
+                assert_eq!(name, OsString::from("f.txt"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

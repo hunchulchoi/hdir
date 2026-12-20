@@ -179,6 +179,9 @@ pub enum Action {
     JobList,
     /// Go to the home folder (the server's own on a remote panel).
     GoHome,
+    /// Type a path and go there: a folder is entered, a file's folder is
+    /// entered with the cursor on the file (Ctrl+G).
+    GoToPath,
     /// Viewer: horizontal scroll.
     ScrollLeft,
     ScrollRight,
@@ -487,8 +490,8 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::JobList, &["Alt+J"]),
 ];
 
-/// `~` goes home in every preset.
-const GO_HOME_KEYS: &[(Action, &[&str])] = &[(A::GoHome, &["~"])];
+/// `~` goes home and Ctrl+G asks for a path to go to, in every preset.
+const GO_HOME_KEYS: &[(Action, &[&str])] = &[(A::GoHome, &["~"]), (A::GoToPath, &["Ctrl+G"])];
 
 /// The properties popup, the same in every preset: Alt+I first (Windows
 /// Terminal keeps Alt+Enter for full screen).
@@ -1577,10 +1580,10 @@ mod tests {
             assert_eq!(km.keys_for(Context::Panel, Action::QuickView).len(), 2);
         }
         assert_eq!(Action::from_name("quick_view"), Some(Action::QuickView));
-        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+W\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(
-            look(&km, Context::Panel, KeyCode::Char('g'), CTRL),
+            look(&km, Context::Panel, KeyCode::Char('w'), CTRL),
             Some(Action::QuickView)
         );
     }
@@ -1607,20 +1610,20 @@ mod tests {
 
     #[test]
     fn a_user_quick_view_key_reaches_the_trash_context_unless_it_has_its_own() {
-        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+G\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\nquick_view = [\"Ctrl+W\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
-        assert_eq!(t('g', CTRL), Some(Action::QuickView));
+        assert_eq!(t('w', CTRL), Some(Action::QuickView));
         assert_eq!(t('q', CTRL), None, "the preset key is gone there too");
         assert_eq!(t('q', ALT), None);
         // a trash section of its own wins
         let (km, warns) = build(&cfg(
-            "[keys.bind]\nquick_view = [\"Ctrl+G\"]\n[keys.trash]\nquick_view = [\"Ctrl+B\"]\n",
+            "[keys.bind]\nquick_view = [\"Ctrl+W\"]\n[keys.trash]\nquick_view = [\"Ctrl+B\"]\n",
         ));
         assert!(warns.is_empty(), "{warns:?}");
         let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
         assert_eq!(t('b', CTRL), Some(Action::QuickView));
-        assert_eq!(t('g', CTRL), None);
+        assert_eq!(t('w', CTRL), None);
         // nothing set: the presets stay as they are
         let (km, _) = build(&cfg("[keys]\npreset = \"vim\"\n"));
         let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
@@ -2540,6 +2543,34 @@ mod follow_keys_tests {
     }
 
     #[test]
+    fn the_go_to_path_key_is_in_every_preset_and_takes_no_other_actions_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(
+                    &km,
+                    Context::Panel,
+                    KeyCode::Char('g'),
+                    KeyModifiers::CONTROL
+                ),
+                Some(Action::GoToPath),
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::GoToPath).len(), 1);
+            let others = km
+                .describe(Context::Panel)
+                .into_iter()
+                .filter(|(keys, a)| *a != Action::GoToPath && keys.contains("Ctrl+G"))
+                .count();
+            assert_eq!(others, 0, "{name}");
+        }
+        assert_eq!(Action::from_name("go_to_path"), Some(Action::GoToPath));
+        assert_eq!(Action::GoToPath.name(), "go_to_path");
+        let (_, warns) = build(&KeysConfig::default());
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
     fn the_ports_key_is_in_every_preset_and_takes_no_other_actions_key() {
         for name in ["mdir", "vim"] {
             let km = Keymap::preset(name).unwrap();
@@ -2581,10 +2612,10 @@ mod follow_keys_tests {
 
     #[test]
     fn a_user_follow_log_key_reaches_the_trash_context_unless_it_has_its_own() {
-        let (km, warns) = build(&cfg("[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n"));
+        let (km, warns) = build(&cfg("[keys.bind]\nfollow_log = [\"Ctrl+W\"]\n"));
         assert!(warns.is_empty(), "{warns:?}");
         let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
-        assert_eq!(t('g', KeyModifiers::CONTROL), Some(Action::FollowLog));
+        assert_eq!(t('w', KeyModifiers::CONTROL), Some(Action::FollowLog));
         assert_eq!(t('v', ALT), None, "the preset key is gone there too");
         assert_eq!(
             look(&km, Context::Trash, KeyCode::F(3), SHIFT),
@@ -2592,12 +2623,12 @@ mod follow_keys_tests {
             "the preset key is gone there too"
         );
         let (km, warns) = build(&cfg(
-            "[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n[keys.trash]\nfollow_log = [\"Ctrl+B\"]\n",
+            "[keys.bind]\nfollow_log = [\"Ctrl+W\"]\n[keys.trash]\nfollow_log = [\"Ctrl+B\"]\n",
         ));
         assert!(warns.is_empty(), "{warns:?}");
         let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
         assert_eq!(t('b', KeyModifiers::CONTROL), Some(Action::FollowLog));
-        assert_eq!(t('g', KeyModifiers::CONTROL), None);
+        assert_eq!(t('w', KeyModifiers::CONTROL), None);
     }
 
     #[test]
@@ -2649,7 +2680,7 @@ mod follow_keys_tests {
             assert_eq!(a.name(), name);
         }
         let (km, warns) = build(&cfg(
-            "[keys.follow]\nfollow_pause = [\"p\"]\nfollow_filter = \"Ctrl+F\"\n[keys.bind]\nfollow_log = [\"Ctrl+G\"]\n",
+            "[keys.follow]\nfollow_pause = [\"p\"]\nfollow_filter = \"Ctrl+F\"\n[keys.bind]\nfollow_log = [\"Ctrl+W\"]\n",
         ));
         assert!(warns.is_empty(), "{warns:?}");
         let f = |c, m| look(&km, Context::Follow, c, m);
@@ -2663,7 +2694,7 @@ mod follow_keys_tests {
             look(
                 &km,
                 Context::Panel,
-                KeyCode::Char('g'),
+                KeyCode::Char('w'),
                 KeyModifiers::CONTROL
             ),
             Some(Action::FollowLog)
