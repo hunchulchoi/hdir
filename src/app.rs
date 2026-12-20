@@ -11519,6 +11519,18 @@ impl App {
             session.name
         );
         self.status = None;
+        // the du pane can ask while the keys are on the other panel: the
+        // delete belongs to the panel showing that server
+        let on_server = |i: usize| {
+            self.panels[i]
+                .location
+                .session()
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+        };
+        let panel = [self.active, 1 - self.active]
+            .into_iter()
+            .find(|&i| on_server(i))
+            .unwrap_or(self.active);
         let dialog = if strong {
             msg.insert(0, permanent_head(names.len()));
             Dialog::danger_choice(
@@ -11533,7 +11545,7 @@ impl App {
         self.dialog = Some((
             dialog,
             PendingAction::RemoteDelete {
-                panel: self.active,
+                panel,
                 session,
                 cwd,
                 names,
@@ -41678,6 +41690,32 @@ mod tests {
             assert_eq!(app.panels[0].cwd, cwd);
             assert!(app.panels[0].loading.is_none());
             assert!(app.status.is_some());
+        }
+
+        #[test]
+        fn a_remote_delete_belongs_to_the_panel_on_that_server_not_the_active_one() {
+            let (_t, mut app, _f) = env();
+            let (_cmd, sess, _child) = on_server(&mut app);
+            let server = (0..2)
+                .find(|&i| {
+                    app.panels[i]
+                        .location
+                        .session()
+                        .is_some_and(|s| Arc::ptr_eq(s, &sess))
+                })
+                .expect("a panel on the server");
+            // the keys went to the other (local) panel meanwhile
+            app.active = 1 - server;
+            app.ask_remote_delete(
+                Arc::clone(&sess),
+                PathBuf::from("/srv"),
+                vec![OsString::from("a.log")],
+                true,
+            );
+            match &app.dialog {
+                Some((_, PendingAction::RemoteDelete { panel, .. })) => assert_eq!(*panel, server),
+                other => panic!("a remote delete question: {:?}", other.is_some()),
+            }
         }
 
         #[test]
