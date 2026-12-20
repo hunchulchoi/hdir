@@ -530,6 +530,24 @@ fn digits(mut n: usize) -> usize {
     d
 }
 
+/// WCAG contrast ratio of two colours (1 to 21); `None` for the terminal's own.
+pub fn contrast(a: ratatui::style::Color, b: ratatui::style::Color) -> Option<f64> {
+    let lum = |c| {
+        let (r, g, b) = rgb_of(c)?;
+        let l = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Some(0.2126 * l(r) + 0.7152 * l(g) + 0.0722 * l(b))
+    };
+    let (a, b) = (lum(a)?, lum(b)?);
+    Some((a.max(b) + 0.05) / (a.min(b) + 0.05))
+}
+
 /// A colour as RGB, whatever way the theme holds it (truecolor, xterm-256
 /// index, one of the 16 ANSI colours).
 fn rgb_of(c: ratatui::style::Color) -> Option<(u8, u8, u8)> {

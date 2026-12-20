@@ -16,11 +16,12 @@ use winit::dpi::PhysicalSize;
 use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::font::{self, FONT_ENV, FontChoice};
 use super::fontset::FontSet;
 use super::grid::{self, CellSize};
+use super::icon;
 use super::input;
 use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
@@ -141,13 +142,8 @@ impl Gui<'_> {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> anyhow::Result<(Arc<Window>, Surface, Terminal<Raster>)> {
-        let window = Arc::new(
-            event_loop.create_window(
-                WindowAttributes::default()
-                    .with_title("hdir")
-                    .with_inner_size(PhysicalSize::new(1000u32, 600u32)),
-            )?,
-        );
+        let attrs = window_attributes();
+        let window = Arc::new(event_loop.create_window(attrs)?);
         window.set_ime_allowed(true);
         let fonts = self.fonts.take().context("the fonts were already used")?;
         let mut set = FontSet::new(
@@ -267,6 +263,24 @@ impl Gui<'_> {
 /// Softbuffer's error is not `Send`, so it goes through its message.
 fn sb_err(e: softbuffer::SoftBufferError) -> anyhow::Error {
     anyhow!("{e}")
+}
+
+fn load_winit_icon(preferred_size: u32) -> Option<Icon> {
+    let decoded = icon::app_icon(preferred_size)?;
+    Icon::from_rgba(decoded.rgba, decoded.width, decoded.height).ok()
+}
+
+fn window_attributes() -> WindowAttributes {
+    let attrs = WindowAttributes::default()
+        .with_title("hdir")
+        .with_inner_size(PhysicalSize::new(1000u32, 600u32))
+        .with_window_icon(load_winit_icon(32));
+    #[cfg(windows)]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attrs.with_taskbar_icon(load_winit_icon(64))
+    };
+    attrs
 }
 
 /// Copy what changed to the surface and show it. Only what softbuffer reports
