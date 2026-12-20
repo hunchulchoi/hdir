@@ -1072,7 +1072,18 @@ pub fn start_master(cmd: &dyn Cmd, t: &SshTarget) -> Result<(), String> {
 /// Remote shell command that prints the absolute form (NUL-terminated) of `path` (`~` and
 /// `~/x` mean the remote home; empty/`.` the login directory).
 pub fn start_path_cmd(path: &str) -> Vec<u8> {
-    let target: Vec<u8> = match path {
+    // NUL-terminated so newlines and non-UTF-8 bytes in the path survive.
+    [
+        b"cd -- ".as_slice(),
+        &path_expr(path),
+        b" && printf '%s\\0' \"$PWD\"",
+    ]
+    .concat()
+}
+
+/// The shell word for `path` (see [`start_path_cmd`] for the forms).
+fn path_expr(path: &str) -> Vec<u8> {
+    match path {
         "" | "." => b".".to_vec(),
         "~" => b"\"$HOME\"".to_vec(),
         p => match p.strip_prefix("~/") {
@@ -1083,14 +1094,7 @@ pub fn start_path_cmd(path: &str) -> Vec<u8> {
             .concat(),
             None => sh_quote(p.as_bytes()),
         },
-    };
-    // NUL-terminated so newlines and non-UTF-8 bytes in the path survive.
-    [
-        b"cd -- ".as_slice(),
-        &target,
-        b" && printf '%s\\0' \"$PWD\"",
-    ]
-    .concat()
+    }
 }
 
 /// Remote command that changes to `cwd`, then to `target` (see
@@ -1107,7 +1111,50 @@ pub fn cd_cmd(cwd: &[u8], target: &str) -> Vec<u8> {
         b"cd -- ".as_slice(),
         &sh_quote(cwd),
         b" && ",
-        &start_path_cmd(target),
+        &start_path_cmd(&anchored(target)),
+    ]
+    .concat()
+}
+
+/// `target` as a path `cd` takes literally: a relative one gets `./` in
+/// front, because the shell looks any other relative name up in `CDPATH`
+/// first, which the server's login files may set.
+fn anchored(target: &str) -> std::borrow::Cow<'_, str> {
+    let first = target.split('/').next().unwrap_or("");
+    if target.is_empty() || target.starts_with('/') || matches!(first, "." | ".." | "~") {
+        target.into()
+    } else {
+        format!("./{target}").into()
+    }
+}
+
+/// Remote command for a typed path that is no folder: it prints, NUL-terminated,
+/// `f` (the name is there) or `m` (it is not), the absolute folder above it
+/// and its name. Forms and `cwd` as for [`cd_cmd`]. Fails when that folder
+/// is not there.
+pub fn goto_cmd(cwd: &[u8], target: &str) -> Vec<u8> {
+    let body = [
+        b"t=".as_slice(),
+        &path_expr(target),
+        // `a/b//` names `b`
+        b"; while [ \"${t%/}\" != \"$t\" ] && [ -n \"${t#/}\" ]; do t=${t%/}; done",
+        b"; if [ -e \"$t\" ] || [ -L \"$t\" ]; then k=f; else k=m; fi",
+        b"; case \"$t\" in */*) d=${t%/*}; b=${t##*/};; *) d=.; b=$t;; esac",
+        b"; [ -n \"$d\" ] || d=/",
+        // (a relative name would be looked up in CDPATH first)
+        b"; case \"$d\" in /*|.|..|./*|../*) ;; *) d=./$d;; esac",
+        b"; cd -- \"$d\" && printf '%s\\0%s\\0%s\\0' \"$k\" \"$PWD\" \"$b\"",
+    ]
+    .concat();
+    if target == "~" || target.starts_with("~/") {
+        return body;
+    }
+    [
+        b"cd -- ".as_slice(),
+        &sh_quote(cwd),
+        b" && { ",
+        &body,
+        b"; }",
     ]
     .concat()
 }
@@ -1760,12 +1807,138 @@ mod tests {
         let tail = r#" && printf '%s\0' "$PWD""#;
         assert_eq!(
             s("/srv/it's", "sub dir"),
-            format!("cd -- '/srv/it'\\''s' && cd -- 'sub dir'{tail}")
+            format!("cd -- '/srv/it'\\''s' && cd -- './sub dir'{tail}")
         );
         // home does not depend on the current folder, which may be gone
         assert_eq!(s("/x", "~"), format!("cd -- \"$HOME\"{tail}"));
         assert_eq!(s("/x", "~/a b"), format!("cd -- \"$HOME\"'/a b'{tail}"));
-        assert_eq!(s("/x", "-v"), format!("cd -- '/x' && cd -- '-v'{tail}"));
+        assert_eq!(s("/x", "-v"), format!("cd -- '/x' && cd -- './-v'{tail}"));
+    }
+
+    /// Run the command on this machine's `sh`, in `cwd` as the remote login
+    /// folder, and split what it printed at the NULs.
+    #[cfg(unix)]
+    fn sh_goto(home: &std::path::Path, cwd: &std::path::Path, target: &str) -> Option<Vec<String>> {
+        use std::os::unix::ffi::OsStrExt;
+        let cmd = goto_cmd(cwd.as_os_str().as_bytes(), target);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(&cmd))
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        let mut f: Vec<String> = out
+            .stdout
+            .split(|&b| b == 0)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        assert_eq!(f.pop().as_deref(), Some(""), "NUL-terminated");
+        Some(f)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goto_cmd_run_by_sh_names_the_folder_and_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(h.join("sub dir")).unwrap();
+        for n in ["it's \"q\" 한글.txt", "-dash", ".hid", "plain"] {
+            std::fs::write(h.join("sub dir").join(n), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(h.join("gone"), h.join("sub dir/dangling")).unwrap();
+        let dir = h.join("sub dir").to_string_lossy().into_owned();
+        let want = |k: &str, n: &str| Some(vec![k.to_string(), dir.clone(), n.to_string()]);
+        // absolute, relative to cwd and under the home
+        for n in ["it's \"q\" 한글.txt", "-dash", ".hid", "plain"] {
+            assert_eq!(sh_goto(&h, &h, &format!("{dir}/{n}")), want("f", n), "{n}");
+            assert_eq!(
+                sh_goto(&h, &h, &format!("sub dir/{n}")),
+                want("f", n),
+                "{n}"
+            );
+            assert_eq!(
+                sh_goto(&h, &h, &format!("~/sub dir/{n}")),
+                want("f", n),
+                "{n}"
+            );
+        }
+        assert_eq!(sh_goto(&h, &h, "sub dir/dangling"), want("f", "dangling"));
+        // a missing name in a folder that is there; trailing slashes go
+        assert_eq!(sh_goto(&h, &h, "sub dir/nope"), want("m", "nope"));
+        assert_eq!(sh_goto(&h, &h, "sub dir/plain//"), want("f", "plain"));
+        // a name in the cwd, and one at the root
+        assert_eq!(sh_goto(&h, &h.join("sub dir"), "plain"), want("f", "plain"));
+        assert_eq!(
+            sh_goto(&h, &h, "/etc"),
+            Some(vec!["f".into(), "/".into(), "etc".into()])
+        );
+        // no folder above it: no answer
+        assert_eq!(sh_goto(&h, &h, "no/such/file"), None);
+        assert_eq!(sh_goto(&h, &h, "~/no/such/file"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cdpath_on_the_server_cannot_redirect_cd_or_goto() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(d.path()).unwrap();
+        let (cwd, decoy) = (h.join("cwd"), h.join("decoy"));
+        for base in [&cwd, &decoy] {
+            std::fs::create_dir_all(base.join("sub")).unwrap();
+            std::fs::write(base.join("sub/f.txt"), "x").unwrap();
+        }
+        let run = |cmd: Vec<u8>| -> String {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&cmd))
+                .env("CDPATH", &decoy)
+                .env("HOME", &h)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).replace('\0', "|")
+        };
+        let cwd_b = cwd.as_os_str().as_bytes();
+        let sub = cwd.join("sub").to_string_lossy().into_owned();
+        assert_eq!(run(cd_cmd(cwd_b, "sub")), format!("{sub}|"));
+        assert_eq!(run(cd_cmd(cwd_b, "sub/../sub")), format!("{sub}|"));
+        assert_eq!(run(goto_cmd(cwd_b, "sub/f.txt")), format!("f|{sub}|f.txt|"));
+        assert_eq!(run(goto_cmd(cwd_b, "sub/nope")), format!("m|{sub}|nope|"));
+        // a name in the cwd itself
+        assert_eq!(
+            run(goto_cmd(cwd.join("sub").as_os_str().as_bytes(), "f.txt")),
+            format!("f|{sub}|f.txt|")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goto_cmd_does_not_need_the_cwd_for_home() {
+        let d = tempfile::tempdir().unwrap();
+        let h = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::write(h.join("f"), "x").unwrap();
+        let gone = h.join("deleted");
+        assert_eq!(
+            sh_goto(&h, &gone, "~/f"),
+            Some(vec![
+                "f".into(),
+                h.to_string_lossy().into_owned(),
+                "f".into()
+            ])
+        );
+        assert_eq!(
+            sh_goto(&h, &gone, "f"),
+            None,
+            "a relative path needs the cwd"
+        );
     }
 
     fn establish_fake(ssh_v: &'static str, uname: &'static str, pwd: &'static [u8]) -> Arc<Fake> {

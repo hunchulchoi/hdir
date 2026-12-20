@@ -336,7 +336,7 @@ fn h_still_works_when_cat_rm_and_mktemp_are_aliased_and_without_home_under_set_u
         fs::create_dir(&target).unwrap();
         let src = script(sh);
         let code = format!(
-            "set -u; alias cat='false'; alias rm='false'; alias mktemp='false'; \
+            "shopt -s expand_aliases 2>/dev/null || :; set -u; alias cat='false'; alias rm='false'; alias mktemp='false'; \
              source '{}'; h; echo rc=$?; printf '%s' \"$PWD\"",
             src.display()
         );
@@ -356,9 +356,6 @@ fn h_still_works_when_cat_rm_and_mktemp_are_aliased_and_without_home_under_set_u
             .env("FAKE_ARGS", &e.args)
             .env("FAKE_RC", "0")
             .env("FAKE_DIR", &target);
-        if sh == "bash" {
-            c.arg0("bash");
-        }
         let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(

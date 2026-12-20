@@ -34,6 +34,7 @@ pub mod follow_view;
 pub mod frecency;
 pub mod fs_ops;
 pub mod fuzzy;
+pub mod goto;
 pub mod gui;
 pub mod i18n;
 pub mod icons;

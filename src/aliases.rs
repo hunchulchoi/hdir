@@ -875,6 +875,37 @@ const SHELLS: &[&str] = &[
     "pwsh",
     "powershell",
 ];
+/// Programs, besides the shells, that run code read from their input.
+const INTERPRETERS: &[&str] = &[
+    "python",
+    "pypy",
+    "perl",
+    "ruby",
+    "irb",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "php",
+    "lua",
+    "luajit",
+    "tclsh",
+    "osascript",
+    "r",
+    "rscript",
+    "julia",
+    "ghci",
+    "at",
+    "batch",
+    "busybox",
+];
+
+/// A shell or an interpreter, with or without a version (`python3.12`).
+fn runs_input(base: &str) -> bool {
+    let name = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    SHELLS.contains(&name) || CODE_WORDS.contains(&base) || INTERPRETERS.contains(&name)
+}
+
 const WRAPPERS: &[&str] = &[
     "sudo",
     "doas",
@@ -1129,12 +1160,19 @@ fn check_command(part: &[String], q: Quote, piped: bool) -> Result<String, Strin
             "{what} reads what it gets as code"
         ))
     };
+    // `echo rm {file} | sh`: what comes through the pipe may be run, also by
+    // way of `sh -c 'sh'` or `sh /dev/stdin`
+    if piped
+        && (runs_input(&base)
+            || (WRAPPERS.contains(&base.as_str())
+                && rest.iter().any(|w| runs_input(&command_base(w)))))
+    {
+        return Err(crate::tr!(
+            "파이프로 받은 글자를 코드로 읽을 수 있는 명령은 쓸 수 없음",
+            "a command after | that can run what it reads is not allowed"
+        ));
+    }
     if SH_LIKE.contains(&base.as_str()) {
-        // `echo rm {file} | sh`: the commands come from the pipe
-        let stdin = |a: &&str| a.starts_with('-') && !a.starts_with("--") && a.contains('s');
-        if piped && (rest.iter().all(|a| a.starts_with('-')) || rest.iter().any(|a| stdin(&a))) {
-            return code("");
-        }
         let flag = rest
             .iter()
             .position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'));
@@ -2439,19 +2477,45 @@ mod tests {
             "echo rm {file} | sh",
             "echo rm {file} | bash -s",
             "echo rm {file} | bash -s x",
+            "echo rm {file} | sh -c 'sh'",
+            "echo rm {file} | sh /dev/stdin",
+            "echo rm {file} | bash /dev/fd/0",
+            "echo {file} |python3",
+            "echo {file} | /usr/bin/python3.12 -",
+            "echo {file} | perl -w",
+            "echo {file} | node",
+            "echo {file} | sudo ruby",
+            "echo {file} | env A=1 php",
         ] {
             assert!(
                 expand_template(tpl, &with_quote(Quote::Sh)).is_err(),
                 "{tpl}"
             );
         }
-        for tpl in ["bash {file}", "cd {dir} && bash", "cat {file}&"] {
+        for tpl in [
+            "bash {file}",
+            "cd {dir} && bash",
+            "cat {file}&",
+            "python3 {file}",
+            "python3 {file} | less",
+            "cat {file} | grep python",
+        ] {
             assert!(
                 expand_template(tpl, &with_quote(Quote::Sh)).is_ok(),
                 "{tpl}"
             );
         }
         assert!(expand_template("cat {file}&", &with_quote(Quote::PowerShell)).is_err());
+        for tpl in [
+            "echo {file} | pwsh -File -",
+            "echo {file} | python",
+            "echo {file} | node.exe",
+        ] {
+            assert!(
+                expand_template(tpl, &with_quote(Quote::PowerShell)).is_err(),
+                "{tpl}"
+            );
+        }
         let err = with_lang(Lang::En, || {
             expand_template("eval echo {file}", &with_quote(Quote::Sh)).unwrap_err()
         });
