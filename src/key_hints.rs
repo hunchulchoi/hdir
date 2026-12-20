@@ -23,10 +23,6 @@ use crate::keymap::{Context, Keymap};
 use crate::theme::Theme;
 use crate::ui::fit_width;
 
-/// A modifier not heard of for this long is taken as let go: a safety net for
-/// a release that got lost (a key without the modifier says so sooner).
-pub const STUCK_AFTER: Duration = Duration::from_secs(30);
-
 /// How long a modifier is held alone before its list shows.
 pub const HOLD_DELAY: Duration = Duration::from_millis(500);
 
@@ -208,8 +204,6 @@ enum Shown {
 #[derive(Debug, Default)]
 pub struct Hints {
     held: Option<(Mod, Instant)>,
-    /// The last time the held modifier was heard of (a repeat counts).
-    seen: Option<Instant>,
     /// A key was pressed while held: no popup until it is let go.
     suppressed: bool,
     shown: Option<Shown>,
@@ -231,11 +225,9 @@ impl Hints {
     /// A modifier went down. Returns whether the screen changed.
     pub fn down(&mut self, m: Mod, now: Instant) -> bool {
         if self.held.is_some_and(|(h, _)| h == m) {
-            self.seen = Some(now);
             return false;
         }
         self.held = Some((m, now));
-        self.seen = Some(now);
         self.suppressed = false;
         let was = self.shown.take_if(|s| matches!(s, Shown::Hold(_)));
         was.is_some()
@@ -245,7 +237,6 @@ impl Hints {
     pub fn up(&mut self, m: Mod) -> bool {
         if self.held.is_some_and(|(h, _)| h == m) {
             self.held = None;
-            self.seen = None;
             self.suppressed = false;
         }
         self.shown.take_if(|s| *s == Shown::Hold(m)).is_some()
@@ -274,18 +265,6 @@ impl Hints {
         let Some((m, since)) = self.held else {
             return false;
         };
-        if self
-            .seen
-            .is_some_and(|s| now.saturating_duration_since(s) >= STUCK_AFTER)
-        {
-            self.held = None;
-            self.seen = None;
-            self.suppressed = false;
-            return self
-                .shown
-                .take_if(|s| matches!(s, Shown::Hold(_)))
-                .is_some();
-        }
         if self.suppressed
             || self.shown.is_some()
             || now.saturating_duration_since(since) < HOLD_DELAY
@@ -1048,27 +1027,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_release_is_given_up_only_after_a_long_while() {
+    fn a_held_list_never_times_out() {
         let (mut h, t) = (Hints::default(), t0());
         h.down(Mod::Alt, t);
         h.tick(ms(t, 600));
-        assert!(!h.tick(ms(t, 29_999)), "a list held open for reading stays");
-        assert!(h.tick(ms(t, 30_000)), "the safety net");
-        assert_eq!(h.visible(), None);
-        assert!(!h.tick(ms(t, 60_000)), "and does not come back by itself");
-        h.down(Mod::Alt, ms(t, 70_000));
-        assert!(h.tick(ms(t, 70_500)));
-    }
-
-    #[test]
-    fn hearing_of_the_modifier_again_keeps_it_held() {
-        let (mut h, t) = (Hints::default(), t0());
-        h.down(Mod::Alt, t);
-        h.tick(ms(t, 600));
-        h.down(Mod::Alt, ms(t, 20_000)); // a repeat
-        assert!(!h.tick(ms(t, 40_000)));
+        assert!(!h.tick(ms(t, 120_000)), "still being read");
         assert_eq!(h.visible(), Some(Mod::Alt));
-        assert!(h.tick(ms(t, 50_000)));
+        assert!(h.up(Mod::Alt));
     }
 
     #[test]

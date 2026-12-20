@@ -42,6 +42,59 @@ impl App {
         Some(Context::Panel)
     }
 
+    /// The keymap context the next key is looked up in, in the order
+    /// `handle_key_inner` gives the keys; `None` where the keys are not
+    /// looked up in a table (the palette and the other boxes, the panes).
+    pub(super) fn dispatch_context(&self) -> Option<Context> {
+        if self.cmdline.is_some() || self.filter_input.is_some() {
+            return None;
+        }
+        if self.dialog.is_some() {
+            return Some(Context::Dialog);
+        }
+        if self.palette.is_some() || self.job_list.is_some() || self.props.open.is_some() {
+            return None;
+        }
+        if self.tree.is_some() {
+            return Some(Context::Tree);
+        }
+        if self.screen.is_some() || self.viewer.is_some() {
+            return Some(Context::Viewer);
+        }
+        if self.search.is_some() {
+            return Some(Context::Search);
+        }
+        if self.jump.is_some() || self.dir_jump.is_some() || self.rename.is_some() {
+            return None;
+        }
+        if self.compare.is_some() {
+            return Some(Context::Compare);
+        }
+        if self.dircmp.is_some() {
+            return Some(Context::DirCompare);
+        }
+        if self.menu.is_some() {
+            return Some(Context::Menu);
+        }
+        if self.follow_takes_keys() {
+            return Some(Context::Follow);
+        }
+        if self.du_takes_keys() || self.monitor_takes_keys() {
+            return None;
+        }
+        if self.trash_views[self.active].is_some() {
+            return Some(Context::Trash);
+        }
+        Some(Context::Panel)
+    }
+
+    /// Is `key` a chord bound in the context it
+    /// goes to? Then it is not turned into Enter, Tab or Esc.
+    pub(super) fn bound_here(&self, key: &KeyEvent) -> bool {
+        self.dispatch_context()
+            .is_some_and(|c| self.settings.keymap.lookup(c, key).is_some())
+    }
+
     /// Milliseconds on the monotonic clock since the app started.
     pub(super) fn mono_ms(&self) -> u64 {
         u64::try_from(

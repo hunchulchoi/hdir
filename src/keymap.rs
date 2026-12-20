@@ -777,13 +777,6 @@ impl Keymap {
             .unwrap_or_default()
     }
 
-    /// Is `ev` bound in any context?
-    pub fn is_bound(&self, ev: &KeyEvent) -> bool {
-        self.maps
-            .values()
-            .any(|l| l.iter().any(|(k, _)| k.matches(ev)))
-    }
-
     /// Every binding of `ctx`, in binding order.
     pub fn bindings(&self, ctx: Context) -> &[(KeySpec, Action)] {
         self.maps.get(&ctx).map_or(&[], Vec::as_slice)

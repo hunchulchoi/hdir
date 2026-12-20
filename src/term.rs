@@ -151,17 +151,23 @@ fn keys_supported() -> bool {
 
 /// A SIGTERM, SIGHUP or SIGINT came: the main loop ends and restores the
 /// terminal (the flags, the alternate screen, raw mode).
-static STOP: AtomicBool = AtomicBool::new(false);
+static STOP_TERM: AtomicBool = AtomicBool::new(false);
+/// A SIGINT came (a `kill -INT`, or a Ctrl+C meant for a child).
+static STOP_INT: AtomicBool = AtomicBool::new(false);
 
 /// Has a termination signal come?
 pub fn termination_requested() -> bool {
-    STOP.load(Ordering::SeqCst)
+    STOP_TERM.load(Ordering::SeqCst) || STOP_INT.load(Ordering::SeqCst)
 }
 
 #[cfg(unix)]
-extern "C" fn on_signal(_sig: libc::c_int) {
-    // only an atomic store: async-signal-safe
-    STOP.store(true, Ordering::SeqCst);
+extern "C" fn on_signal(sig: libc::c_int) {
+    // only atomic stores: async-signal-safe
+    if sig == libc::SIGINT {
+        STOP_INT.store(true, Ordering::SeqCst);
+    } else {
+        STOP_TERM.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The signals caught and what each one was before.
@@ -221,6 +227,14 @@ pub fn install_signal_handlers() {}
 #[cfg(not(unix))]
 pub fn remove_signal_handlers() {}
 
+/// A Ctrl+C that came during a child: forget it. (The child shares the
+/// terminal's process group, so the Ctrl+C reached hdir too, and hdir keeps
+/// its handler during the child: the default would kill it. A child started
+/// by `exec` has the default handlers and takes the Ctrl+C its own way.)
+pub fn forget_interrupt() {
+    STOP_INT.store(false, Ordering::SeqCst);
+}
+
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
     fn enable_raw(&mut self) -> io::Result<()>;
@@ -237,9 +251,11 @@ trait TermOps {
     fn pop_keys(&mut self) -> io::Result<()>;
     /// Catch the termination signals (the screen is ours).
     fn catch_signals(&mut self) -> io::Result<()>;
-    /// Give the signals back as they were (a child or the exit wait is in
-    /// the foreground: Ctrl+C is theirs).
+    /// Give the signals back as they were (the app is over).
     fn release_signals(&mut self) -> io::Result<()>;
+    /// A Ctrl+C that came while a child had the terminal was meant for the
+    /// child: forget it (a terminate or hangup stays).
+    fn forget_interrupt(&mut self) -> io::Result<()>;
 }
 
 /// The real terminal on stdout.
@@ -285,14 +301,23 @@ impl TermOps for CrosstermOps {
         remove_signal_handlers();
         Ok(())
     }
+    fn forget_interrupt(&mut self) -> io::Result<()> {
+        forget_interrupt();
+        Ok(())
+    }
 }
 
 fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
     // before leaving the alternate screen: each screen has its own key mode
     let _ = ops.pop_keys();
     let _ = ops.disable_raw();
-    let left = ops.leave_screen();
-    // last: a Ctrl+C in a child or the exit wait is not ours
+    ops.leave_screen()
+}
+
+/// The end of the app: [`restore_with`], then the signals back as they were
+/// (a suspend keeps them caught: see [`forget_interrupt`]).
+fn restore_final_with(ops: &mut impl TermOps) -> io::Result<()> {
+    let left = restore_with(ops);
     let _ = ops.release_signals();
     left
 }
@@ -302,13 +327,13 @@ fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
 fn init_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     ops.enable_raw()?;
     if let Err(e) = ops.enter_screen() {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
         return Err(e);
     }
     let _ = ops.push_keys();
     let _ = ops.catch_signals();
     make().inspect_err(|_| {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
     })
 }
 
@@ -324,7 +349,7 @@ pub fn init() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 /// Idempotent: safe to call repeatedly or without a prior `init`. Raw-mode
 /// disable failures (e.g. no tty) are ignored as this is best-effort cleanup.
 pub fn restore() -> io::Result<()> {
-    restore_with(&mut CrosstermOps)
+    restore_final_with(&mut CrosstermOps)
 }
 
 /// Run `restore` first, then `previous`.
@@ -479,15 +504,14 @@ fn reenter_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>
         .and_then(|_| ops.enter_screen())
         .and_then(|_| {
             let _ = ops.push_keys();
-            let _ = ops.catch_signals();
             ops.clear_all()
         });
     if let Err(e) = entered {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
         return Err(e);
     }
     make().inspect_err(|_| {
-        let _ = restore_with(ops);
+        let _ = restore_final_with(ops);
     })
 }
 
@@ -499,6 +523,8 @@ fn suspend_with<O: TermOps, T, R>(
 ) -> io::Result<(R, T)> {
     restore_with(ops)?;
     let result = f();
+    // a Ctrl+C that reached hdir as well was the child's
+    let _ = ops.forget_interrupt();
     let fresh = reenter_with(ops, make)?;
     Ok((result, fresh))
 }
@@ -541,6 +567,10 @@ mod tests {
     use std::rc::Rc;
 
     type Log = Rc<RefCell<Vec<&'static str>>>;
+
+    /// The signal tests share process-wide state (the handlers, the flags):
+    /// one at a time, and so is anything that restores for real.
+    static SIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A backend that fails any cursor-position query, like a terminal that
     /// never answers the DSR request (slow ssh, tmux, `script`).
@@ -638,6 +668,9 @@ mod tests {
         fn release_signals(&mut self) -> io::Result<()> {
             self.step("release_signals")
         }
+        fn forget_interrupt(&mut self) -> io::Result<()> {
+            self.step("forget_interrupt")
+        }
     }
 
     #[test]
@@ -652,6 +685,7 @@ mod tests {
 
     #[test]
     fn restore_is_idempotent_without_init() {
+        let _lock = SIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(restore().is_ok());
         assert!(restore().is_ok());
     }
@@ -727,10 +761,7 @@ mod tests {
     fn restore_ignores_raw_failure_and_still_leaves_screen() {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(
-            *log.borrow(),
-            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
-        );
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
     }
 
     #[test]
@@ -844,12 +875,11 @@ mod tests {
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
-                "release_signals",
                 "child",
+                "forget_interrupt",
                 "enable_raw",
                 "enter_screen",
                 "push_keys",
-                "catch_signals",
                 "clear_all",
                 "make"
             ]
@@ -881,11 +911,10 @@ mod tests {
                 "pop_keys",
                 "disable_raw",
                 "leave_screen",
-                "release_signals",
+                "forget_interrupt",
                 "enable_raw",
                 "enter_screen",
                 "push_keys",
-                "catch_signals",
                 "clear_all",
                 "pop_keys",
                 "disable_raw",
@@ -931,10 +960,7 @@ mod tests {
     fn a_failed_pop_does_not_stop_the_restore() {
         let (mut ops, log) = Fake::new(Some("pop_keys"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(
-            *log.borrow(),
-            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
-        );
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
     }
 
     #[test]
@@ -1030,9 +1056,33 @@ mod tests {
     }
 
     #[test]
-    fn the_restore_gives_the_signals_back_last() {
+    fn a_suspend_keeps_the_signals_caught_and_forgets_an_interrupt() {
+        let (mut ops, log) = Fake::new(None);
+        let l = log.clone();
+        suspend_with(&mut ops, move || l.borrow_mut().push("child"), || Ok(())).unwrap();
+        assert_eq!(
+            *log.borrow(),
+            [
+                "pop_keys",
+                "disable_raw",
+                "leave_screen",
+                "child",
+                "forget_interrupt",
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "clear_all"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_final_restore_gives_the_signals_back() {
         let (mut ops, log) = Fake::new(None);
         restore_with(&mut ops).unwrap();
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+        let (mut ops, log) = Fake::new(None);
+        restore_final_with(&mut ops).unwrap();
         assert_eq!(
             *log.borrow(),
             ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
@@ -1042,10 +1092,9 @@ mod tests {
     #[cfg(unix)]
     mod signals {
         use super::*;
-        use std::sync::{Mutex, MutexGuard};
+        use std::sync::MutexGuard;
 
-        /// The signal tests share process-wide state: one at a time.
-        static LOCK: Mutex<()> = Mutex::new(());
+        use super::SIG_LOCK as LOCK;
 
         /// `sig` ignored as the "original" disposition, and put back (with
         /// the flag cleared and our handlers removed) when dropped.
@@ -1066,7 +1115,7 @@ mod tests {
                 libc::sigaction(sig, &ign, &mut old);
                 old
             };
-            STOP.store(false, Ordering::SeqCst);
+            forget_all();
             Original {
                 sig,
                 old,
@@ -1081,8 +1130,13 @@ mod tests {
                 unsafe {
                     libc::sigaction(self.sig, &self.old, std::ptr::null_mut());
                 }
-                STOP.store(false, Ordering::SeqCst);
+                forget_all();
             }
+        }
+
+        fn forget_all() {
+            STOP_INT.store(false, Ordering::SeqCst);
+            STOP_TERM.store(false, Ordering::SeqCst);
         }
 
         fn raise(sig: libc::c_int) {
@@ -1164,21 +1218,87 @@ mod tests {
                 remove_signal_handlers();
                 Ok(())
             }
+            fn forget_interrupt(&mut self) -> io::Result<()> {
+                forget_interrupt();
+                Ok(())
+            }
+        }
+
+        /// An interrupt that came during a child is forgotten; a terminate
+        /// or hangup is kept.
+        #[test]
+        fn forgetting_an_interrupt_keeps_a_terminate() {
+            let _g = original(libc::SIGINT);
+            install_signal_handlers();
+            raise(libc::SIGINT);
+            assert!(termination_requested());
+            forget_interrupt();
+            assert!(!termination_requested(), "the child's Ctrl+C is forgotten");
+            raise(libc::SIGTERM);
+            forget_interrupt();
+            assert!(termination_requested(), "a SIGTERM is not");
+        }
+
+        /// Run this test binary again as a child that does `mode`, so the
+        /// signal dispositions it starts with are the real defaults (the
+        /// test process itself may have them changed).
+        fn run_child(mode: &str) -> std::process::ExitStatus {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "term::tests::signals::child_mode", "--nocapture"])
+                .env("HDIR_SIGNAL_CHILD", mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+        }
+
+        /// The child half: not a test when run by hand.
+        #[test]
+        fn child_mode() {
+            let Ok(mode) = std::env::var("HDIR_SIGNAL_CHILD") else {
+                return;
+            };
+            let sig = match mode.as_str() {
+                "int" => libc::SIGINT,
+                "term" => libc::SIGTERM,
+                _ => libc::SIGHUP,
+            };
+            // SAFETY: the default disposition, as from an interactive shell
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut ops = Real(Vec::new());
+            init_with(&mut ops, || Ok(())).unwrap();
+            // a signal at the child: it reaches hdir's process too
+            suspend_with(&mut ops, || raise(sig), || Ok(())).unwrap();
+            let stopped = termination_requested();
+            restore_final_with(&mut ops).unwrap();
+            // the final restore gave the default back
+            let back = current(sig).sa_sigaction == libc::SIG_DFL;
+            let code = match (mode.as_str(), stopped, back) {
+                ("int", false, true) => 10,
+                (_, true, true) if mode != "int" => 20,
+                _ => 99,
+            };
+            std::process::exit(code);
         }
 
         /// Ctrl+C in an editor or a shell reaches hdir too (same foreground
-        /// group): it must not end hdir when the child returns.
+        /// group, and the disposition before hdir is the default): it must
+        /// not kill hdir, nor end it when the child returns.
         #[test]
-        fn a_sigint_during_a_suspend_never_stops_hdir() {
-            let _g = original(libc::SIGINT);
-            let mut ops = Real(Vec::new());
-            init_with(&mut ops, || Ok(())).unwrap();
-            let (_, _) = suspend_with(&mut ops, || raise(libc::SIGINT), || Ok(())).unwrap();
-            assert!(!termination_requested());
-            assert_eq!(ops.0, ["catch", "release", "catch"]);
-            // and back on the screen the signal is caught again
-            raise(libc::SIGINT);
-            assert!(termination_requested());
+        fn a_sigint_during_a_suspend_never_kills_or_stops_hdir() {
+            let st = run_child("int");
+            assert_eq!(st.code(), Some(10), "{st:?}");
+        }
+
+        /// A terminate while a child runs still ends hdir afterwards.
+        #[test]
+        fn a_sigterm_or_sighup_during_a_suspend_still_stops_hdir() {
+            for mode in ["term", "hup"] {
+                let st = run_child(mode);
+                assert_eq!(st.code(), Some(20), "{mode}: {st:?}");
+            }
         }
     }
 }

@@ -557,7 +557,7 @@ fn a_plain_key_while_the_list_is_held_proves_the_release_was_lost() {
 fn a_list_held_open_for_a_long_time_stays() {
     let (_t, mut app) = app();
     hold_alt(&mut app);
-    later(20_000);
+    later(120_000);
     app.tick();
     assert_eq!(shown(&app), Some(Mod::Alt));
 }
@@ -590,4 +590,33 @@ fn a_user_binding_on_ctrl_m_or_ctrl_bracket_works_on_the_panel_but_types_in_a_fi
     key_in(&mut app, KeyCode::Char('m'), CTRL);
     assert!(app.dialog.is_none(), "submitted like an Enter");
     assert!(app.monitor.is_none());
+}
+
+#[test]
+fn a_binding_in_another_context_does_not_stop_the_enter_tab_esc_mapping() {
+    let (_t, mut app) = configured(
+        "[keys.tree]\ncursor_up = [\"Ctrl+I\"]\n[keys.viewer]\ncursor_up = [\"Ctrl+M\"]\n",
+        Some("truecolor"),
+    );
+    let ev = KeyEvent::new(KeyCode::Char('i'), CTRL);
+    assert!(app.settings.keymap.lookup(Context::Tree, &ev).is_some());
+    let was = app.active;
+    key_in(&mut app, KeyCode::Char('i'), CTRL);
+    assert_ne!(app.active, was, "on the panel Ctrl+I is still a Tab");
+    // and a dialog still takes Ctrl+M as Enter
+    press(&mut app, KeyCode::F(7));
+    key_in(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    key_in(&mut app, KeyCode::Char('m'), CTRL);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn a_trash_binding_does_not_reach_the_panel() {
+    let (_t, mut app) = configured("[keys.trash]\nhelp = [\"Ctrl+I\"]\n", Some("truecolor"));
+    let ev = KeyEvent::new(KeyCode::Char('i'), CTRL);
+    assert!(app.settings.keymap.lookup(Context::Trash, &ev).is_some());
+    // on the panel (not the trash view) that binding is not in play
+    let was = app.active;
+    key_in(&mut app, KeyCode::Char('i'), CTRL);
+    assert_ne!(app.active, was);
 }
