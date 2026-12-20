@@ -9,6 +9,25 @@
 # functions: drop it so `h` runs hdir.
 if (Test-Path Alias:h) { Remove-Item Alias:h -Force }
 
+function _hdir_load_aliases {
+    $cfgDir = if ($env:APPDATA) {
+        Join-Path $env:APPDATA 'hdir'
+    } elseif ($env:XDG_CONFIG_HOME) {
+        Join-Path $env:XDG_CONFIG_HOME 'hdir'
+    } elseif ($HOME) {
+        Join-Path (Join-Path $HOME '.config') 'hdir'
+    } else {
+        $null
+    }
+    if ($cfgDir) {
+        $cfg = Join-Path $cfgDir 'aliases.ps1'
+        if (Test-Path -LiteralPath $cfg -PathType Leaf) {
+            . $cfg
+        }
+    }
+}
+_hdir_load_aliases
+
 function h {
     $tmp = [System.IO.Path]::GetTempFileName()
     $dir = ''
@@ -24,5 +43,6 @@ function h {
         $dir -ne (Get-Location).ProviderPath) {
         Set-Location -LiteralPath $dir
     }
+    _hdir_load_aliases
     $global:LASTEXITCODE = $rc
 }

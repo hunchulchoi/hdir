@@ -43,7 +43,7 @@ pub fn offer(action: Action) -> Offer {
         Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden
         | View | Edit | Copy | Move | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Sort | Filter
+        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
         | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
@@ -103,6 +103,7 @@ pub const ORDER: &[Action] = &{
         // finding and going somewhere
         FileJump,
         DirJump,
+        Aliases,
         FindFiles,
         ShowFolder,
         Tree,
@@ -510,6 +511,7 @@ mod tests {
             FindFiles,
             FileJump,
             CommandPalette,
+            Aliases,
             DirJump,
             FeedPanel,
             ShowFolder,

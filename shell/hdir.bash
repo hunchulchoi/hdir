@@ -4,6 +4,18 @@
 #
 # Install: add to ~/.bashrc
 #   source /path/to/hdir/shell/hdir.bash
+# Load the aliases hdir keeps (Alt+A). Always succeeds: a missing file, or a
+# failing one, must not end a profile that runs under `set -e`, nor change the
+# exit code `h` returns.
+_hdir_load_aliases() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/hdir/aliases.sh"
+  if [[ -f $cfg ]]; then
+    source "$cfg" || :
+  fi
+  return 0
+}
+_hdir_load_aliases
+
 h() {
   local tmp dir rc
   tmp=$(mktemp -t hdir.XXXXXX) || return
@@ -16,5 +28,6 @@ h() {
   if [[ -n $dir && -d $dir && $dir != "$PWD" ]]; then
     cd -- "$dir" || return
   fi
+  _hdir_load_aliases
   return $rc
 }

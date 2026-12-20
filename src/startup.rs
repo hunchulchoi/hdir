@@ -117,6 +117,15 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             )
         );
     }
+    if !app.flush_aliases(Duration::from_secs(2)) {
+        eprintln!(
+            "hdir: {}",
+            crate::tr!(
+                "별칭이 저장되지 않았을 수 있음",
+                "aliases may not have been saved"
+            )
+        );
+    }
     // The place both panels were at (`restore`): only after a normal end, and
     // a failure never stops the exit.
     if result.is_ok()

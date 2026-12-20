@@ -74,6 +74,8 @@ pub enum Action {
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
+    /// Manage command aliases synced to shell profiles (Alt+A).
+    Aliases,
     /// Jump the panel to a favorite or often-visited folder, found by a
     /// fuzzy name (Alt+Z; hdir's own history and, if installed, zoxide).
     DirJump,
@@ -481,6 +483,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
     (A::JobList, &["Alt+J"]),
+    (A::Aliases, &["Alt+A"]),
 ];
 
 /// `~` goes home in every preset.
@@ -526,6 +529,8 @@ const MDIR_MENU: &[(Action, &[&str])] = &[
     (A::AddLabeled, &["a", "Shift+Enter"]),
     (A::AddPair, &["p"]),
     (A::AddPairLabeled, &["P"]),
+    // the aliases list: leave it and type the alias into the command line
+    (A::CommandLine, &[":"]),
     (A::Cancel, &["Esc", "F9"]),
 ];
 
@@ -2642,5 +2647,43 @@ mod follow_keys_tests {
             Some(Action::FollowLog)
         );
         assert_eq!(look(&km, Context::Panel, KeyCode::F(3), SHIFT), None);
+    }
+
+    #[test]
+    fn menus_have_alt_a_for_the_aliases_and_a_colon_for_the_command_line() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('a'), ALT),
+                Some(Action::Aliases),
+                "{name}"
+            );
+            assert_eq!(
+                look(&km, Context::Menu, KeyCode::Char(':'), NONE),
+                Some(Action::CommandLine),
+                "{name}"
+            );
+            // the keys the aliases popup lists come from the menu keys
+            assert_eq!(
+                km.keys_for(Context::Menu, Action::AddLabeled)
+                    .first()
+                    .map(|k| k.to_string()),
+                Some("a".to_string()),
+                "{name}"
+            );
+        }
+        // a user can rebind it
+        let (km, warns) = build(&cfg("[keys.menu]\ncommand_line = [\"Ctrl+O\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(look(&km, Context::Menu, KeyCode::Char(':'), NONE), None);
+        assert_eq!(
+            look(
+                &km,
+                Context::Menu,
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL
+            ),
+            Some(Action::CommandLine)
+        );
     }
 }

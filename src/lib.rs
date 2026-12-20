@@ -1,5 +1,7 @@
 //! hdir: Mdir-style dual-panel TUI file manager.
 
+pub mod alias_view;
+pub mod aliases;
 pub mod app;
 pub mod archive;
 pub mod archive_io;
