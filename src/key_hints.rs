@@ -545,11 +545,11 @@ mod tests {
     #[test]
     fn a_user_bound_key_shows_up() {
         let cfg: crate::config::Config =
-            toml::from_str("[keys.bind]\nmonitor = [\"Ctrl+G\"]\n").unwrap();
+            toml::from_str("[keys.bind]\nmonitor = [\"Ctrl+W\"]\n").unwrap();
         let (km, warns) = crate::keymap::build(&cfg.keys);
         assert!(warns.is_empty(), "{warns:?}");
         let l = modifier_bindings(&km, Context::Panel, Mod::Ctrl);
-        assert!(has(&l, "Ctrl+G"), "{l:?}");
+        assert!(has(&l, "Ctrl+W"), "{l:?}");
     }
 
     #[test]

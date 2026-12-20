@@ -16,7 +16,7 @@ use crate::remote::{
     resolve_cmd, rm_file_cmd, rmdir_cmd, stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
-use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line};
+use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
 
 /// Resolve `target` (as typed after `cd`) against `cwd` on the host.
 pub fn resolve_cd(s: &RemoteSession, cwd: &Path, target: &str) -> Result<PathBuf, String> {
@@ -29,6 +29,85 @@ pub fn resolve_cd(s: &RemoteSession, cwd: &Path, target: &str) -> Result<PathBuf
         ));
     }
     Ok(PathBuf::from(os_from_bytes(out.stdout[..end].to_vec())))
+}
+
+/// Where a typed path ends up on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Goto {
+    pub dir: PathBuf,
+    /// The entry the cursor goes to: the typed path named a file.
+    pub focus: Option<OsString>,
+    /// The typed name is not there (`dir` is the folder it would be in).
+    pub missing: bool,
+}
+
+/// [`resolve_cd`], and when `target` is no folder, its folder and name
+/// instead (a name that is not there too, when `missing_ok`).
+pub fn resolve_goto(
+    s: &RemoteSession,
+    cwd: &Path,
+    target: &str,
+    missing_ok: bool,
+) -> Result<Goto, String> {
+    let err = match resolve_cd(s, cwd, target) {
+        Ok(dir) => {
+            return Ok(Goto {
+                dir,
+                focus: None,
+                missing: false,
+            });
+        }
+        Err(e) => e,
+    };
+    if !s.is_alive() || err == crate::session::disconnected_msg() {
+        return Err(err);
+    }
+    // not a folder: its folder and the name in it, or the folder's own error
+    let Ok(out) = s.exec(&goto_cmd(&remote_bytes(cwd.as_os_str()), target)) else {
+        return Err(err);
+    };
+    if out.code != Some(0) {
+        return Err(err);
+    }
+    let mut fields = out.stdout.split(|&b| b == 0);
+    let (Some(kind), Some(dir), Some(name)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(err);
+    };
+    let missing = kind == b"m";
+    if (kind != b"f" && !missing) || dir.first() != Some(&b'/') || name.is_empty() {
+        return Err(err);
+    }
+    if missing && !missing_ok {
+        return Err(err);
+    }
+    Ok(Goto {
+        dir: PathBuf::from(os_from_bytes(dir.to_vec())),
+        focus: Some(os_from_bytes(name.to_vec())),
+        missing,
+    })
+}
+
+/// [`resolve_goto`] for each of `forms` (see [`crate::goto::candidates`]) in
+/// turn: the first that names something wins; else the last name that is
+/// missing from a folder that is there (when `missing_ok`); else the last
+/// error.
+pub fn resolve_goto_any(
+    s: &RemoteSession,
+    cwd: &Path,
+    forms: &[String],
+    missing_ok: bool,
+) -> Result<Goto, String> {
+    let mut missing = None;
+    let mut error = crate::tr!("경로가 비어 있음", "The path is empty");
+    for form in forms {
+        match resolve_goto(s, cwd, form, missing_ok) {
+            Ok(g) if g.missing => missing = Some(g),
+            Ok(g) => return Ok(g),
+            Err(e) if !s.is_alive() || e == crate::session::disconnected_msg() => return Err(e),
+            Err(e) => error = e,
+        }
+    }
+    missing.ok_or(error)
 }
 
 /// Text shown for a FIFO, socket or device (same as the local Enter message).
@@ -2440,7 +2519,7 @@ mod tests {
         );
         assert_eq!(
             f.remote_cmds(),
-            vec!["cd -- '/srv/data' && cd -- 'sub' && printf '%s\\0' \"$PWD\"".to_string()]
+            vec!["cd -- '/srv/data' && cd -- './sub' && printf '%s\\0' \"$PWD\"".to_string()]
         );
     }
 
@@ -2459,6 +2538,167 @@ mod tests {
             resolve_cd(&session(f), &p("/srv"), "x").unwrap_err(),
             crate::session::disconnected_msg()
         );
+    }
+
+    fn goto_fake(file_reply: &'static str) -> Arc<FakeCmd> {
+        FakeCmd::new(move |a| {
+            let c = crate::testutil::remote_cmd(a).unwrap_or("");
+            if c.contains("t=") {
+                ok(file_reply)
+            } else {
+                fail(1, "sh: cd: x: Not a directory\nmore\n")
+            }
+        })
+    }
+
+    #[test]
+    fn resolve_goto_on_a_folder_is_one_round_trip() {
+        let f = FakeCmd::new(|_| ok("/srv/data/sub\0"));
+        let g = resolve_goto(&session(Arc::clone(&f)), &p("/srv/data"), "sub", true).unwrap();
+        assert_eq!(
+            g,
+            Goto {
+                dir: p("/srv/data/sub"),
+                focus: None,
+                missing: false
+            }
+        );
+        assert_eq!(f.remote_cmds().len(), 1);
+    }
+
+    #[test]
+    fn resolve_goto_on_a_file_gives_its_folder_and_name() {
+        let f = goto_fake("f\0/srv/data\0it's\n.txt\0");
+        let g = resolve_goto(
+            &session(Arc::clone(&f)),
+            &p("/srv/data"),
+            "it's\n.txt",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            g,
+            Goto {
+                dir: p("/srv/data"),
+                focus: Some("it's\n.txt".into()),
+                missing: false
+            }
+        );
+        let cmds = f.remote_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(
+            cmds[0].ends_with("&& cd -- './it'\\''s\n.txt' && printf '%s\\0' \"$PWD\""),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds[1].starts_with("cd -- '/srv/data' && { t='it'\\''s\n.txt';"),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_goto_on_a_missing_name_is_missing_only_when_allowed() {
+        let f = goto_fake("m\0/srv/data\0nope\0");
+        let g = resolve_goto(&session(Arc::clone(&f)), &p("/srv/data"), "nope", true).unwrap();
+        assert!(g.missing);
+        assert_eq!(g.focus, Some("nope".into()));
+        assert_eq!(g.dir, p("/srv/data"));
+        let e = resolve_goto(&session(f), &p("/srv/data"), "nope", false).unwrap_err();
+        assert_eq!(e, "sh: cd: x: Not a directory");
+    }
+
+    #[test]
+    fn resolve_goto_keeps_the_folder_error_when_there_is_no_answer() {
+        // no folder above it either
+        let f = FakeCmd::new(|_| fail(1, "sh: cd: nope: No such file or directory\n"));
+        let e = resolve_goto(&session(Arc::clone(&f)), &p("/srv"), "nope/x", true).unwrap_err();
+        assert_eq!(e, "sh: cd: nope: No such file or directory");
+        assert_eq!(f.remote_cmds().len(), 2);
+        // a dead connection is not asked twice
+        let f = FakeCmd::new(|_| code(255));
+        let e = resolve_goto(&session(Arc::clone(&f)), &p("/srv"), "x", true).unwrap_err();
+        assert_eq!(e, crate::session::disconnected_msg());
+        assert_eq!(f.remote_cmds().len(), 1);
+        // an answer that makes no sense
+        for reply in ["", "f\0", "f\0relative\0x\0", "x\0/a\0b\0", "f\0/a\0\0"] {
+            let f = goto_fake(reply);
+            assert!(
+                resolve_goto(&session(f), &p("/srv"), "x", true).is_err(),
+                "{reply:?}"
+            );
+        }
+    }
+
+    fn forms_fake() -> Arc<FakeCmd> {
+        FakeCmd::new(|a| {
+            let c = crate::testutil::remote_cmd(a).unwrap_or("");
+            if c.contains("{ t='x';") {
+                ok("f\0/srv\0x\0")
+            } else if c.contains("{ t=") {
+                ok("m\0/srv\0'x'\0")
+            } else {
+                fail(1, "sh: cd: Not a directory\n")
+            }
+        })
+    }
+
+    fn forms(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_goto_any_takes_the_first_form_that_names_something() {
+        let f = forms_fake();
+        let g = resolve_goto_any(
+            &session(Arc::clone(&f)),
+            &p("/srv"),
+            &forms(&["'x'", "x"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.focus, Some("x".into()));
+        assert!(!g.missing);
+        // the text as typed named a file: the others are not asked
+        let f = forms_fake();
+        let g = resolve_goto_any(
+            &session(Arc::clone(&f)),
+            &p("/srv"),
+            &forms(&["x", "'x'"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.focus, Some("x".into()));
+        assert_eq!(f.remote_cmds().len(), 2, "one folder try, one file try");
+    }
+
+    #[test]
+    fn resolve_goto_any_falls_back_to_the_last_missing_name_then_the_last_error() {
+        let f = forms_fake();
+        // neither exists as a file here: the scripted server says missing
+        let g = resolve_goto_any(&session(f), &p("/srv"), &forms(&["'x'", "'y'"]), true).unwrap();
+        assert!(g.missing);
+        let f = forms_fake();
+        let e =
+            resolve_goto_any(&session(f), &p("/srv"), &forms(&["'x'", "'y'"]), false).unwrap_err();
+        assert_eq!(e, "sh: cd: Not a directory");
+        let f = FakeCmd::new(|_| fail(1, "sh: cd: nope: No such file or directory\n"));
+        let e = resolve_goto_any(&session(f), &p("/srv"), &forms(&["a/b", "b"]), true).unwrap_err();
+        assert_eq!(e, "sh: cd: nope: No such file or directory");
+        assert!(resolve_goto_any(&session(forms_fake()), &p("/srv"), &[], true).is_err());
+    }
+
+    #[test]
+    fn resolve_goto_any_stops_at_a_dead_connection() {
+        let f = FakeCmd::new(|_| code(255));
+        let e = resolve_goto_any(
+            &session(Arc::clone(&f)),
+            &p("/srv"),
+            &forms(&["a", "b", "c"]),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(e, crate::session::disconnected_msg());
+        assert_eq!(f.remote_cmds().len(), 1);
     }
 
     #[test]
