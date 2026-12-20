@@ -436,9 +436,36 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     })
 }
 
+/// Decode rsync's `\#ooo` octal byte escapes (emitted in `-v` output for
+/// non-ASCII bytes when `-8` is not active) back into UTF-8.
+pub fn unescape_rsync_name(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 4 < bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'#'
+            && (b'0'..=b'3').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+            && (b'0'..=b'7').contains(&bytes[i + 4])
+        {
+            let val =
+                ((bytes[i + 2] - b'0') << 6) | ((bytes[i + 3] - b'0') << 3) | (bytes[i + 4] - b'0');
+            out.push(val);
+            i += 5;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Parse a transferred item path line from `rsync -v --progress` stdout,
-/// ignoring status headers, summaries, and progress lines.
-pub fn parse_item_line(line: &str) -> Option<&str> {
+/// ignoring status headers, summaries, and progress lines, and decoding
+/// rsync's `\#ooo` octal escapes for non-ASCII filenames.
+pub fn parse_item_line(line: &str) -> Option<String> {
     if line.is_empty() || line.starts_with(char::is_whitespace) {
         return None;
     }
@@ -460,7 +487,7 @@ pub fn parse_item_line(line: &str) -> Option<&str> {
     if IGNORED_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
         return None;
     }
-    Some(trimmed)
+    Some(unescape_rsync_name(trimmed))
 }
 
 /// Outcome of executing an rsync process.
@@ -540,7 +567,7 @@ pub fn run_program_polling(
                 if let Some(p) = parse_progress_line(s) {
                     let _ = tx.send(RsyncEvent::Progress(p));
                 } else if let Some(item) = parse_item_line(s) {
-                    let _ = tx.send(RsyncEvent::Item(item.to_string()));
+                    let _ = tx.send(RsyncEvent::Item(item));
                 }
             }
         };
@@ -850,8 +877,17 @@ mod tests {
         assert!(parse_progress_line("foo.txt").is_none());
         assert!(parse_progress_line("100 105% 1MB/s 0:00:00").is_none());
 
-        assert_eq!(parse_item_line("foo.txt"), Some("foo.txt"));
-        assert_eq!(parse_item_line("dir/sub.txt"), Some("dir/sub.txt"));
+        assert_eq!(parse_item_line("foo.txt").as_deref(), Some("foo.txt"));
+        assert_eq!(
+            parse_item_line("dir/sub.txt").as_deref(),
+            Some("dir/sub.txt")
+        );
+        // Octal-escaped non-ASCII ("한글 파일.txt") emitted by rsync -v without -8
+        assert_eq!(
+            parse_item_line(r"\#355\#225\#234\#352\#270\#200 \#355\#214\#214\#354\#235\#274.txt")
+                .as_deref(),
+            Some("한글 파일.txt")
+        );
         assert_eq!(parse_item_line("sending incremental file list"), None);
         assert_eq!(
             parse_item_line("sent 100 bytes  received 20 bytes  240.00 bytes/sec"),
