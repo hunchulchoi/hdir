@@ -750,6 +750,19 @@ impl TrashView {
     }
 
     /// Toggle selection of the current entry and move down.
+    /// Select every item; when all already are, clear the selection.
+    /// Returns how many are selected afterwards.
+    pub fn select_all(&mut self) -> usize {
+        let all =
+            !self.entries.is_empty() && self.entries.iter().all(|e| self.selected.contains(e.id()));
+        self.selected.clear();
+        if !all {
+            let ids: Vec<OsString> = self.entries.iter().map(|e| e.id().to_os_string()).collect();
+            self.selected.extend(ids);
+        }
+        self.selected.len()
+    }
+
     pub fn toggle_current(&mut self) {
         if let Some(id) = self.current().map(|e| e.id().to_os_string())
             && !self.selected.remove(&id)
@@ -1075,6 +1088,37 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_all_in_the_trash_view_takes_every_item_and_again_clears() {
+        let mut v = TrashView::new(PathBuf::from("/prev"));
+        v.set_entries(vec![
+            TrashEntry::new(
+                TrashItem {
+                    id: "1".into(),
+                    name: "a".into(),
+                    original_parent: PathBuf::from("/x"),
+                    time_deleted: 0,
+                },
+                None,
+                false,
+            ),
+            TrashEntry::new(
+                TrashItem {
+                    id: "2".into(),
+                    name: "b".into(),
+                    original_parent: PathBuf::from("/x"),
+                    time_deleted: 0,
+                },
+                None,
+                false,
+            ),
+        ]);
+        assert_eq!(v.select_all(), 2);
+        assert_eq!(v.targets().len(), 2);
+        assert_eq!(v.select_all(), 0);
+        assert!(v.selected.is_empty());
+    }
+
     use super::*;
     use std::cell::RefCell;
 

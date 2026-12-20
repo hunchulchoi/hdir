@@ -6973,6 +6973,10 @@ impl App {
                 self.active_panel_mut().invert_selection();
                 self.selection_status();
             }
+            Action::SelectAll => {
+                self.active_panel_mut().select_all();
+                self.selection_status();
+            }
             Action::Confirm
             | Action::Cancel
             | Action::FollowPause
@@ -11807,6 +11811,12 @@ impl App {
             Action::Delete => self.open_trash_purge(false),
             Action::DeletePermanent => self.open_trash_purge(true),
             Action::EmptyTrash => self.open_trash_empty(),
+            Action::SelectAll => {
+                if let Some(v) = self.trash_views[idx].as_mut() {
+                    let n = v.select_all();
+                    self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
+                }
+            }
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -24518,6 +24528,22 @@ mod tests {
             ));
             assert!(!app.panels[0].editing);
             assert!(selected(&app).is_empty());
+        }
+
+        #[test]
+        fn ctrl_a_selects_everything_in_the_panel_and_again_clears_it() {
+            let (_t, mut app) = files_app();
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            let shown = app.panels[0]
+                .entries
+                .iter()
+                .filter(|e| e.name != "..")
+                .count();
+            assert!(shown > 0);
+            assert_eq!(app.panels[0].selected.len(), shown);
+            assert!(app.status.is_some(), "the count is said");
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert!(app.panels[0].selected.is_empty());
         }
 
         #[test]
@@ -40795,6 +40821,20 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn ctrl_a_in_the_trash_view_selects_every_item_for_f8() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt"].iter().map(|n| root.join(n)).collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+            assert_eq!(app.trash_targets(0).len(), 2);
         }
 
         #[test]

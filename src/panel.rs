@@ -615,6 +615,24 @@ impl Panel {
         Some(n)
     }
 
+    /// Select every shown item (files and folders, not `..`); when all of
+    /// them already are, clear the selection instead. Returns how many are
+    /// selected afterwards.
+    pub fn select_all(&mut self) -> usize {
+        let shown: Vec<OsString> = self
+            .entries
+            .iter()
+            .filter(|e| e.kind != EntryKind::Parent)
+            .map(|e| e.os_name.clone())
+            .collect();
+        let all = !shown.is_empty() && shown.iter().all(|n| self.selected.contains(n));
+        self.selected.clear();
+        if !all {
+            self.selected.extend(shown);
+        }
+        self.selected.len()
+    }
+
     /// Swap selected and unselected among the shown files (not folders).
     pub fn invert_selection(&mut self) {
         for e in &self.entries {
@@ -2601,6 +2619,24 @@ mod tests {
             assert_eq!(names(&p), vec![".."]);
             p.clear_filter();
             assert!(names(&p).contains(&"a.rs"), "the listing was not replaced");
+        }
+
+        #[test]
+        fn select_all_takes_every_shown_item_but_the_parent_and_again_clears() {
+            let t = dir_with(&["a.rs", "b.md"]);
+            let mut p = Panel::new(t.path());
+            p.selected.insert("gone.txt".into());
+            assert_eq!(p.select_all(), 3, "a.rs, b.md and the folder dirs");
+            assert_eq!(p.selected.len(), 3, "{:?}", p.selected);
+            assert!(!p.selected.contains(std::ffi::OsStr::new("..")));
+            assert!(p.selected.contains(std::ffi::OsStr::new("dirs")));
+            // everything already selected: the same key clears it
+            assert_eq!(p.select_all(), 0);
+            assert!(p.selected.is_empty());
+            // a filter limits it to what is shown ("rs" would show dirs too)
+            p.set_filter("a.r");
+            assert_eq!(p.select_all(), 1);
+            assert!(p.selected.contains(std::ffi::OsStr::new("a.rs")));
         }
 
         #[test]

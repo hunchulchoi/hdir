@@ -52,6 +52,8 @@ pub enum Action {
     /// Delete for good, skipping the trash (Shift+F8).
     DeletePermanent,
     TrashView,
+    /// Select every item, or clear when all are (Ctrl+A).
+    SelectAll,
     /// Purge everything the trash view lists (F7 there).
     EmptyTrash,
     Menu,
@@ -483,6 +485,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::SelectPattern, &["+"]),
     (A::UnselectPattern, &["-"]),
     (A::InvertSelect, &["*"]),
+    (A::SelectAll, &["Ctrl+A"]),
     (A::SelectSameExt, &["Alt+="]),
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
@@ -546,6 +549,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Copy, &["F5"]),
     (A::Delete, &["F8"]),
     (A::EmptyTrash, &["F7"]),
+    (A::SelectAll, &["Ctrl+A"]),
     // the trash view only has the permanent delete: the same as F8 there
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::Parent, &["Backspace"]),
@@ -1290,6 +1294,20 @@ mod tests {
         assert_eq!(t(KeyCode::Char('q'), NONE), Some(Action::Quit));
         assert_eq!(t(KeyCode::F(8), ALT), Some(Action::TrashView));
         assert_eq!(t(KeyCode::F(5), NONE), Some(Action::Copy));
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_in_the_panel_and_the_trash_view_in_every_preset() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            for ctx in [Context::Panel, Context::Trash] {
+                assert_eq!(
+                    look(&km, ctx, KeyCode::Char('a'), CTRL),
+                    Some(Action::SelectAll),
+                    "{name} {ctx:?}"
+                );
+            }
+        }
     }
 
     #[test]

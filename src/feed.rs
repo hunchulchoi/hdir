@@ -258,17 +258,17 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft
         | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
         | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
-        | CompareFiles | QuickView | FollowLog | FollowPause | FollowFilter | FollowFull
-        | CycleColumns | CopyPath | Checksum | CompareChecksum | OpenIde | OpenTerminal
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
-        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
-        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
-        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-        | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel | CopyPathMenu
-        | ToggleExec | Chmod | Chown => None,
+        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
+        | Properties | CompareFiles | QuickView | FollowLog | FollowPause | FollowFilter
+        | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | OpenIde
+        | OpenTerminal | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
+        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
+        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
+        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel
+        | CopyPathMenu | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -283,8 +283,8 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
         | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
-        | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | FollowLog | DiskUsage | Ports | FollowPause | FollowFilter | FollowFull
+        | SelectAll | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles
+        | QuickView | FollowLog | DiskUsage | Ports | FollowPause | FollowFilter | FollowFull
         | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft
         | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame
         | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk
