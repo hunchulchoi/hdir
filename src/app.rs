@@ -8562,28 +8562,44 @@ impl App {
                 "휴지통에서는 로그를 따라갈 수 없음",
                 "Cannot follow a log in the trash view",
             ))
-        } else if loc.is_archive() || loc.is_remote() {
+        } else if loc.is_archive() {
             Err(crate::i18n::t(
-                "로그 따라가기는 아직 로컬 파일만 됨 (원격·압축 파일 안은 안 됨)",
-                "Following a log works on local files only for now (not remote or in an archive)",
+                "압축 파일 안의 파일은 따라갈 수 없음",
+                "Cannot follow a file inside an archive",
             ))
         } else {
-            self.current_file().ok_or(crate::i18n::t(
-                "따라갈 파일을 고르세요 (폴더는 안 됨)",
-                "Choose a file to follow (not a folder)",
-            ))
+            let session = loc.session().cloned();
+            self.current_file()
+                .map(|p| (session, p))
+                .ok_or(crate::i18n::t(
+                    "따라갈 파일을 고르세요 (폴더는 안 됨)",
+                    "Choose a file to follow (not a folder)",
+                ))
         };
-        // by path alone: asking the disk could block the screen
-        let open = self.follow.as_ref().map(|f| &f.path);
+        // by name alone: asking the disk could block the screen
+        let open = self.follow.as_mut();
         match here {
-            Ok(path) if open != Some(&path) => {
+            Ok((session, path)) => {
                 self.status = None;
-                // the old pane's worker stops as it is dropped
-                self.follow = Some(FollowPane::open(path));
+                match open {
+                    Some(f) if f.same_file(session.as_ref(), &path) => {
+                        // the panel's session, should it be a newer one
+                        f.session = session;
+                        // the same file closes it, unless the follow had
+                        // ended: then the key starts it again
+                        if f.can_reopen() {
+                            f.reopen();
+                        } else {
+                            self.close_follow();
+                        }
+                    }
+                    // the old pane's worker stops as it is dropped
+                    _ => self.follow = Some(FollowPane::open_on(session, path)),
+                }
             }
             Err(why) if open.is_none() => self.status = Some(why.into()),
-            // the same file, or nothing here to switch to
-            _ => self.close_follow(),
+            // nothing here to switch to
+            Err(_) => self.close_follow(),
         }
     }
 
@@ -27927,17 +27943,15 @@ mod tests {
         }
 
         #[test]
-        fn following_a_log_on_a_remote_panel_says_it_is_local_only_for_now() {
+        fn following_a_log_on_a_remote_panel_opens_a_pane_on_that_server() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
             assert!(app.active_panel().location.is_remote());
+            cursor_to(&mut app, "a.txt");
             press_mods(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
-            assert!(app.follow.is_none());
-            let status = app.status.clone().unwrap_or_default();
-            assert!(
-                status.contains(crate::i18n::t("로컬 파일만", "local files only")),
-                "{status}"
-            );
+            let pane = app.follow.as_ref().expect("a pane opened");
+            let sess = app.active_panel().location.session().unwrap();
+            assert!(pane.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, sess)));
         }
 
         #[test]
@@ -31844,11 +31858,175 @@ mod tests {
             }
         }
 
+        /// The active panel shows a (fake) server; `a.log` is its cursor file.
+        fn on_server(app: &mut App) -> (Arc<crate::testutil::FakeStreamCmd>, Arc<RemoteSession>) {
+            let cmd = crate::testutil::FakeStreamCmd::new();
+            let sess = cmd.session();
+            app.panels[0].location = Location::Remote(Arc::clone(&sess));
+            cursor_to(app, "a.log");
+            (cmd, sess)
+        }
+
+        fn remote_path(app: &App, name: &str) -> Vec<u8> {
+            crate::platform::remote_bytes(app.panels[0].cwd.join(name).as_os_str()).into_owned()
+        }
+
         #[test]
-        fn a_remote_panel_and_an_archive_say_it_is_local_only_for_now() {
+        fn a_remote_file_opens_a_pane_that_follows_it_over_ssh() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            let child = cmd.child();
+            let entered = cmd.entered();
+            open_key(&mut app);
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            let pane = app.follow.as_ref().unwrap();
+            assert!(pane.session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sess)));
+            assert_eq!(pane.state, crate::follow_src::State::Connecting);
+            assert_eq!(
+                cmd.remote_cmds()[0].as_bytes(),
+                crate::remote::follow_cmd(&remote_path(&app, "a.log"))
+            );
+            child.stdout("한글 원격 줄\n".as_bytes());
+            let text = loop {
+                app.tick();
+                let t = cols(&mut app, 100, 12, 50, 100);
+                if t.contains("원격 줄") {
+                    break t;
+                }
+                // the worker thread is real: give it the processor
+                std::thread::yield_now();
+            };
+            assert!(
+                text.contains("prod:a.log"),
+                "the host is in the title: {text}"
+            );
+            // the same key closes it, and the child is killed at once
+            open_key(&mut app);
+            assert!(app.follow.is_none());
+            child.wait_killed();
+        }
+
+        #[test]
+        fn the_same_path_on_another_server_or_here_switches_instead_of_closing() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            let first = cmd.child();
+            let entered = cmd.entered();
+            open_key(&mut app);
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            // the same file again closes it
+            let second_cmd = crate::testutil::FakeStreamCmd::new();
+            let second = second_cmd.child();
+            let other = second_cmd.session_at("choi@other.example.com");
+            app.panels[0].location = Location::Remote(Arc::clone(&other));
+            let entered = second_cmd.entered();
+            open_key(&mut app);
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            let pane = app.follow.as_ref().expect("switched, not closed");
+            assert!(
+                pane.session
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &other))
+            );
+            first.wait_killed(); // the old pane's child is gone
+            // and local with the same path is a third file
+            app.panels[0].location = Location::Local;
+            open_key(&mut app);
+            let pane = app.follow.as_ref().expect("switched to the local file");
+            assert!(pane.session.is_none());
+            second.wait_killed();
+            drop(sess);
+        }
+
+        #[test]
+        fn a_follow_that_ended_is_opened_again_by_the_same_key() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            for full in [false, true] {
+                let first = cmd.child();
+                open_key(&mut app);
+                first.stdout(b"last words\n");
+                first.end(Some(255));
+                let gone = worker_exit(&mut app);
+                wait_exited(&gone);
+                app.tick();
+                let pane = app.follow.as_mut().unwrap();
+                assert_eq!(pane.state, crate::follow_src::State::Lost);
+                // in the full screen the pane itself takes the key
+                pane.full = full;
+                let again = cmd.child();
+                let entered = cmd.entered();
+                open_key(&mut app);
+                entered.recv_timeout(Duration::from_secs(30)).unwrap();
+                let pane = app.follow.as_ref().expect("opened again, not closed");
+                assert_eq!(pane.state, crate::follow_src::State::Connecting);
+                assert_eq!(pane.full, full, "shown as it was");
+                let text = cols(&mut app, 100, 12, 0, 100);
+                assert!(text.contains("last words"), "the old lines stay: {text}");
+                open_key(&mut app);
+                assert!(app.follow.is_none(), "now it runs: the key closes it");
+                again.wait_killed();
+            }
+            assert!(sess.is_alive());
+        }
+
+        #[test]
+        fn a_lost_follow_is_closed_by_the_key_while_the_panel_is_disconnected() {
+            let (_t, mut app) = env();
+            let (cmd, sess) = on_server(&mut app);
+            for full in [false, true] {
+                let child = cmd.child();
+                open_key(&mut app);
+                child.end(Some(255));
+                let gone = worker_exit(&mut app);
+                wait_exited(&gone);
+                app.tick();
+                app.follow.as_mut().unwrap().full = full;
+                sess.set_alive(false); // what the panel found out
+                open_key(&mut app);
+                assert!(app.follow.is_none(), "nothing to open it with");
+                sess.set_alive(true);
+            }
+        }
+
+        #[test]
+        fn leaving_the_server_panel_does_not_stop_a_running_follow() {
+            let (_t, mut app) = env();
+            let (cmd, _sess) = on_server(&mut app);
+            let child = cmd.child();
+            let entered = cmd.entered();
+            open_key(&mut app);
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.panels[0].location = Location::Local;
+            app.tick();
+            assert!(app.follow.is_some());
+            assert!(!child.killed());
+            drop(app);
+            child.wait_killed();
+        }
+
+        #[test]
+        fn a_remote_pane_never_makes_quitting_ask() {
+            let (_t, mut app) = configured("confirm_quit = false\n", Some("truecolor"));
+            fs::write(app.panels[0].cwd.join("a.log"), "x\n").unwrap();
+            app.panels[0].reload();
+            let (cmd, _sess) = on_server(&mut app);
+            let child = cmd.child();
+            let entered = cmd.entered();
+            open_key(&mut app);
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.follow.as_mut().unwrap().focused = false;
+            app.request_quit();
+            assert!(app.dialog.is_none() && !app.running, "no question");
+            drop(app);
+            child.wait_killed();
+        }
+
+        #[test]
+        fn a_file_inside_an_archive_says_it_cannot_be_followed() {
             let (_t, mut app) = env();
             app.status = None;
-            let want = crate::i18n::t("로컬 파일만", "local files only");
+            let want = crate::i18n::t("압축 파일 안", "inside an archive");
             // an archive
             let zip = app.panels[0].cwd.join("z.zip");
             {

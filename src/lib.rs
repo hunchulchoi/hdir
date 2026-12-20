@@ -23,6 +23,7 @@ pub mod dirjump_view;
 pub mod editor;
 pub mod feed;
 pub mod follow;
+pub mod follow_remote;
 pub mod follow_src;
 pub mod follow_view;
 pub mod frecency;

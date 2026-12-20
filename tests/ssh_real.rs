@@ -857,3 +857,95 @@ fn transfers_round_trip() {
     assert!(s.is_alive(), "cancelling scp keeps the connection");
     assert!(s.list(&rdir, true).is_ok(), "the master still works");
 }
+
+// ---- following a file (HDIR-184): Follower -> ssh -> sh/tail on the server
+
+/// Waits (a generous limit) until `seen` has `want`.
+fn follow_until(f: &hdir::follow_src::Follower, want: &str, seen: &mut String) {
+    use hdir::follow_src::Event;
+    while !seen.contains(want) {
+        match f.rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Event::Data(d)) => seen.push_str(&String::from_utf8_lossy(&d)),
+            Ok(_) => {}
+            Err(e) => panic!("waiting for {want:?}: {e}; seen {seen:?}"),
+        }
+    }
+}
+
+/// How many `tail` processes on the server follow `file` (the pattern's
+/// `[t]` keeps this check from counting itself).
+fn follow_tails(cmd: &Arc<dyn Cmd>, target: &SshTarget, file: &str) -> usize {
+    // the check's own shell has the file name in its arguments, so the word
+    // `tail` is split in the pattern (`[t]ail`); a mktemp name has no regexp
+    // characters
+    let script = format!("ps -ax -o args= | grep -c \"[t]ail -n 200 -F -- {file}\"; true");
+    let out = cmd.run(&exec_argv(target, script.as_bytes()));
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("ps/grep gave {:?} {:?}", out.stdout, out.stderr))
+}
+
+/// Removes exactly what the follow test made, then its folder.
+struct FollowTmp(Arc<dyn Cmd>, SshTarget, String);
+
+impl Drop for FollowTmp {
+    fn drop(&mut self) {
+        let q = String::from_utf8(sh_quote(self.2.as_bytes())).unwrap();
+        let s = format!("cd -- {q} && rm -f -- follow.log follow.log.1; cd / && rmdir -- {q}");
+        let _ = self.0.run(&exec_argv(&self.1, s.as_bytes()));
+    }
+}
+
+fn follow_a_file(cmd: Arc<dyn Cmd>, session: Arc<hdir::session::RemoteSession>) {
+    let target = session.target.clone();
+    let made = cmd.run(&exec_argv(&target, b"mktemp -d"));
+    assert_eq!(made.code, Some(0), "mktemp -d failed");
+    let dir = String::from_utf8(made.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string();
+    assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
+    let _cleanup = FollowTmp(Arc::clone(&cmd), target.clone(), dir.clone());
+    let qd = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
+    let on_server = |script: String| {
+        let out = cmd.run(&exec_argv(&target, script.as_bytes()));
+        assert_eq!(out.code, Some(0), "{script}: {:?}", out.stderr);
+    };
+    on_server(format!("cd -- {qd} && printf 'first\\n' > follow.log"));
+
+    let file = format!("{dir}/follow.log");
+    let f = hdir::follow_remote::spawn(Arc::clone(&session), file.clone().into_bytes());
+    let mut seen = String::new();
+    follow_until(&f, "first", &mut seen);
+    on_server(format!("cd -- {qd} && printf 'second\\n' >> follow.log"));
+    follow_until(&f, "second", &mut seen);
+    // a rotation: the new file's line comes
+    on_server(format!(
+        "cd -- {qd} && mv follow.log follow.log.1 && printf 'new file\\n' > follow.log"
+    ));
+    follow_until(&f, "new file", &mut seen);
+    assert!(follow_tails(&cmd, &target, &file) >= 1, "it is running");
+
+    // dropping the follower leaves no tail behind
+    drop(f);
+    let start = std::time::Instant::now();
+    loop {
+        if follow_tails(&cmd, &target, &file) == 0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "a tail for {file} is still running on the server"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn follows_a_remote_file_and_leaves_no_tail_behind() {
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    let (_cleanup, cmd, est) = connect(host);
+    follow_a_file(cmd, Arc::clone(&est.session));
+}

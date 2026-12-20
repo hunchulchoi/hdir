@@ -439,3 +439,218 @@ impl Drop for AliasDir {
         let _ = std::fs::remove_dir_all(self.at(""));
     }
 }
+
+// ---- long-lived children (log follow)
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::Condvar;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use crate::session::{Stream, StreamHandle};
+
+struct ChildState {
+    /// `Some(code)` once it has ended (by itself or killed).
+    ended: Mutex<Option<Option<i32>>>,
+    cv: Condvar,
+    killed: Mutex<bool>,
+    killed_cv: Condvar,
+}
+
+/// Reads what a test sends; an empty message is the end of the stream.
+struct ChanReader {
+    rx: Receiver<Vec<u8>>,
+    rest: Vec<u8>,
+    eof: bool,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.rest.is_empty() && !self.eof {
+            match self.rx.recv() {
+                Ok(m) if !m.is_empty() => self.rest = m,
+                _ => self.eof = true,
+            }
+        }
+        let n = self.rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.rest[..n]);
+        self.rest.drain(..n);
+        Ok(n)
+    }
+}
+
+struct FakeHandle {
+    st: Arc<ChildState>,
+    out: Sender<Vec<u8>>,
+    err: Sender<Vec<u8>>,
+}
+
+impl StreamHandle for FakeHandle {
+    fn kill(&self) {
+        *self.st.killed.lock().unwrap() = true;
+        self.st.killed_cv.notify_all();
+        finish(&self.st, &self.out, &self.err, Some(137));
+    }
+    fn wait(&self) -> Option<i32> {
+        let mut ended = self.st.ended.lock().unwrap();
+        while ended.is_none() {
+            ended = self.st.cv.wait(ended).unwrap();
+        }
+        (*ended).flatten()
+    }
+}
+
+fn finish(st: &ChildState, out: &Sender<Vec<u8>>, err: &Sender<Vec<u8>>, code: Option<i32>) {
+    {
+        let mut ended = st.ended.lock().unwrap();
+        if ended.is_none() {
+            *ended = Some(code);
+        }
+    }
+    st.cv.notify_all();
+    let _ = out.send(Vec::new());
+    let _ = err.send(Vec::new());
+}
+
+/// The test's end of a fake long-lived child.
+pub struct FakeChild {
+    st: Arc<ChildState>,
+    out: Sender<Vec<u8>>,
+    err: Sender<Vec<u8>>,
+}
+
+impl FakeChild {
+    pub fn stdout(&self, bytes: &[u8]) {
+        let _ = self.out.send(bytes.to_vec());
+    }
+    pub fn stderr(&self, bytes: &[u8]) {
+        let _ = self.err.send(bytes.to_vec());
+    }
+    /// The child ends by itself with `code`.
+    pub fn end(&self, code: Option<i32>) {
+        finish(&self.st, &self.out, &self.err, code);
+    }
+    /// Blocks until the child was killed (it never returns if it is not).
+    pub fn wait_killed(&self) {
+        let mut k = self.st.killed.lock().unwrap();
+        while !*k {
+            k = self.st.killed_cv.wait(k).unwrap();
+        }
+    }
+    pub fn killed(&self) -> bool {
+        *self.st.killed.lock().unwrap()
+    }
+}
+
+/// A [`Cmd`] whose `spawn_stream` hands out the fake children queued with
+/// [`FakeStreamCmd::child`], in order.
+pub struct FakeStreamCmd {
+    queue: Mutex<VecDeque<Stream>>,
+    pub argvs: Mutex<Vec<Vec<String>>>,
+    /// Held by a test to make `spawn_stream` wait before it answers.
+    pub gate: Mutex<()>,
+    entered: Mutex<Option<Sender<()>>>,
+}
+
+impl FakeStreamCmd {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            argvs: Mutex::new(Vec::new()),
+            gate: Mutex::new(()),
+            entered: Mutex::new(None),
+        })
+    }
+
+    /// The next `spawn_stream` starts this child.
+    pub fn child(&self) -> FakeChild {
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        let st = Arc::new(ChildState {
+            ended: Mutex::new(None),
+            cv: Condvar::new(),
+            killed: Mutex::new(false),
+            killed_cv: Condvar::new(),
+        });
+        self.queue.lock().unwrap().push_back(Stream {
+            stdout: Box::new(ChanReader {
+                rx: out_rx,
+                rest: Vec::new(),
+                eof: false,
+            }),
+            stderr: Box::new(ChanReader {
+                rx: err_rx,
+                rest: Vec::new(),
+                eof: false,
+            }),
+            handle: Arc::new(FakeHandle {
+                st: Arc::clone(&st),
+                out: out_tx.clone(),
+                err: err_tx.clone(),
+            }),
+        });
+        FakeChild {
+            st,
+            out: out_tx,
+            err: err_tx,
+        }
+    }
+
+    /// Tells (once) when `spawn_stream` is entered, before the gate.
+    pub fn entered(&self) -> Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        *self.entered.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// The remote commands of the `spawn_stream` calls.
+    pub fn remote_cmds(&self) -> Vec<String> {
+        self.argvs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|a| remote_cmd(a).map(str::to_string))
+            .collect()
+    }
+
+    /// A session on this runner.
+    pub fn session(self: &Arc<Self>) -> Arc<RemoteSession> {
+        self.session_at("choi@example.com")
+    }
+
+    /// A session on this runner with another server.
+    pub fn session_at(self: &Arc<Self>, host: &str) -> Arc<RemoteSession> {
+        Arc::new(RemoteSession::new(
+            "prod".into(),
+            SshTarget {
+                host: host.into(),
+                port: None,
+                control_path: PathBuf::from("/tmp/hdir-1/cm-%C"),
+            },
+            RemoteOs::Linux,
+            ScpMode::Sftp,
+            Arc::clone(self) as Arc<dyn Cmd>,
+        ))
+    }
+}
+
+impl Cmd for FakeStreamCmd {
+    fn run(&self, _argv: &[OsString]) -> CmdOutput {
+        ok("")
+    }
+    fn run_interactive(&self, _argv: &[OsString]) -> CmdOutput {
+        ok("")
+    }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        self.argvs.lock().unwrap().push(strs(argv));
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        drop(self.gate.lock().unwrap());
+        self.queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| "no child was queued".to_string())
+    }
+}

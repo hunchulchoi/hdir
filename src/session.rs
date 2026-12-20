@@ -61,6 +61,12 @@ pub trait Cmd: Send + Sync {
     fn run_cancellable(&self, argv: &[OsString], _cancel: &AtomicBool) -> CmdOutput {
         self.run_transfer(argv)
     }
+    /// Start a command that keeps running (a log being followed): stdin is a
+    /// pipe that stays open and is never written to, so closing it (or
+    /// [`StreamHandle::kill`]) is the stop signal.
+    fn spawn_stream(&self, _argv: &[OsString]) -> Result<Stream, String> {
+        Err(crate::i18n::t("지원하지 않음", "Not supported").into())
+    }
     /// `from | to`, stopped when `cancel` is set (see [`run_pipe_cancellable`]).
     fn run_pipe(
         &self,
@@ -71,6 +77,22 @@ pub trait Cmd: Send + Sync {
         let no = spawn_failed("pipe not supported");
         (no.clone(), no)
     }
+}
+
+/// A command that is still running; its output is read as it comes.
+pub trait StreamHandle: Send + Sync {
+    /// Stop it now (and what it started). Never waits, may be called from any
+    /// thread and more than once.
+    fn kill(&self);
+    /// Wait for it to end and give its exit code (`None`: no code).
+    fn wait(&self) -> Option<i32>;
+}
+
+/// A long-lived child: what it prints, and the handle to stop it.
+pub struct Stream {
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Box<dyn Read + Send>,
+    pub handle: Arc<dyn StreamHandle>,
 }
 
 /// Stderr text of a command stopped through its cancel flag.
@@ -477,9 +499,97 @@ fn kill_tree(child: &mut std::process::Child, group: bool) {
     let _ = child.kill();
 }
 
+/// A child until it is reaped, then only its exit code: its pid may belong to
+/// another process by then and must not be signalled.
+enum Running {
+    Child(std::process::Child),
+    Ended(Option<i32>),
+}
+
+/// The real long-lived child of [`Cmd::spawn_stream`].
+struct ChildHandle {
+    child: std::sync::Mutex<Running>,
+    /// Kept so the child's stdin stays open until it is killed.
+    stdin: std::sync::Mutex<Option<std::process::ChildStdin>>,
+    group: bool,
+}
+
+impl StreamHandle for ChildHandle {
+    fn kill(&self) {
+        if let Ok(mut child) = self.child.lock()
+            && let Running::Child(c) = &mut *child
+        {
+            kill_tree(c, self.group);
+        }
+        if let Ok(mut stdin) = self.stdin.lock() {
+            stdin.take();
+        }
+    }
+
+    fn wait(&self) -> Option<i32> {
+        loop {
+            {
+                let mut child = self.child.lock().ok()?;
+                let ended = match &mut *child {
+                    Running::Ended(code) => return *code,
+                    Running::Child(c) => match c.try_wait() {
+                        Ok(Some(st)) => Some(st.code()),
+                        Ok(None) => None,
+                        Err(_) => Some(None),
+                    },
+                };
+                if let Some(code) = ended {
+                    *child = Running::Ended(code);
+                    return code;
+                }
+            }
+            // kill() takes the lock between two looks
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn spawn_stream(argv: &[OsString]) -> Result<Stream, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("empty command".into());
+    };
+    let mut command = Command::new(prog);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{}: {e}", prog.to_string_lossy()))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_tree(&mut child, cfg!(unix));
+        let _ = child.wait();
+        return Err("no pipes".into());
+    };
+    let handle = ChildHandle {
+        stdin: std::sync::Mutex::new(child.stdin.take()),
+        child: std::sync::Mutex::new(Running::Child(child)),
+        group: cfg!(unix),
+    };
+    Ok(Stream {
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        handle: Arc::new(handle),
+    })
+}
+
 impl Cmd for SystemCmd {
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, CMD_TIMEOUT)
+    }
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        spawn_stream(argv)
     }
     fn run_transfer(&self, argv: &[OsString]) -> CmdOutput {
         run_limited(argv, TRANSFER_TIMEOUT)
@@ -647,6 +757,18 @@ impl RemoteSession {
         }
         let out = self.cmd.run(&exec_argv(&self.target, remote_cmd));
         self.exec_result(out)
+    }
+
+    /// Start `remote_cmd` as a long-lived child (see [`Cmd::spawn_stream`]).
+    /// A dead session refuses; ssh's own failure (exit 255) does not mark it
+    /// dead, since the child may have had a connection of its own.
+    pub fn follow_stream(&self, remote_cmd: &[u8]) -> Result<Stream, SessionError> {
+        if !self.is_alive() {
+            return Err(SessionError::Disconnected);
+        }
+        self.cmd
+            .spawn_stream(&exec_argv(&self.target, remote_cmd))
+            .map_err(SessionError::Spawn)
     }
 
     /// Like [`exec`](Self::exec) for a command that reads or writes a whole
@@ -1827,5 +1949,92 @@ mod tests {
             );
             assert_eq!(disconnected_msg(), "Disconnected · Enter to reconnect");
         });
+    }
+
+    // ---- long-lived children
+
+    #[test]
+    fn follow_stream_refuses_a_dead_session_and_passes_the_argv_of_exec() {
+        struct Streamy(Mutex<Vec<Vec<String>>>);
+        impl Cmd for Streamy {
+            fn run(&self, _: &[OsString]) -> CmdOutput {
+                CmdOutput::default()
+            }
+            fn run_interactive(&self, _: &[OsString]) -> CmdOutput {
+                CmdOutput::default()
+            }
+            fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+                self.0.lock().unwrap().push(strs(argv));
+                Err("no ssh here".into())
+            }
+        }
+        let cmd = Arc::new(Streamy(Mutex::new(Vec::new())));
+        let s = RemoteSession::new(
+            "prod".into(),
+            target(),
+            RemoteOs::Linux,
+            ScpMode::Sftp,
+            Arc::clone(&cmd) as Arc<dyn Cmd>,
+        );
+        let err = s.follow_stream(b"sh -c 'x'").err().unwrap();
+        assert_eq!(err, SessionError::Spawn("no ssh here".into()));
+        assert_eq!(
+            cmd.0.lock().unwrap()[0],
+            strs(&exec_argv(&target(), b"sh -c 'x'"))
+        );
+        s.set_alive(false);
+        let n = cmd.0.lock().unwrap().len();
+        assert_eq!(
+            s.follow_stream(b"x").err().unwrap(),
+            SessionError::Disconnected
+        );
+        assert_eq!(cmd.0.lock().unwrap().len(), n, "nothing was started");
+    }
+
+    #[test]
+    fn the_default_cmd_cannot_stream() {
+        let f = Fake::new(|_| out(0, ""));
+        assert!(f.spawn_stream(&[OsString::from("x")]).is_err());
+    }
+
+    #[test]
+    fn a_real_long_lived_child_gives_its_output_and_is_killed_without_waiting() {
+        let argv: Vec<OsString> = if cfg!(windows) {
+            ["ping", "-n", "30", "127.0.0.1"]
+                .map(OsString::from)
+                .to_vec()
+        } else {
+            ["sh", "-c", "echo hi; exec cat"]
+                .map(OsString::from)
+                .to_vec()
+        };
+        let mut stream = SystemCmd.spawn_stream(&argv).unwrap();
+        let mut first = [0u8; 1];
+        stream.stdout.read_exact(&mut first).unwrap();
+        stream.handle.kill();
+        stream.handle.kill(); // twice is fine
+        let mut rest = Vec::new();
+        stream.stdout.read_to_end(&mut rest).unwrap(); // EOF: it is dead
+        assert!(stream.handle.wait().is_some() || cfg!(unix));
+    }
+
+    #[test]
+    fn a_child_that_ends_by_itself_gives_its_exit_code() {
+        let argv: Vec<OsString> = if cfg!(windows) {
+            ["cmd", "/c", "exit 7"].map(OsString::from).to_vec()
+        } else {
+            ["sh", "-c", "exit 7"].map(OsString::from).to_vec()
+        };
+        let mut stream = SystemCmd.spawn_stream(&argv).unwrap();
+        let mut rest = Vec::new();
+        stream.stdout.read_to_end(&mut rest).unwrap();
+        assert_eq!(stream.handle.wait(), Some(7));
+        assert_eq!(stream.handle.wait(), Some(7), "still known");
+        stream.handle.kill(); // long over: nothing is signalled
+        assert!(
+            SystemCmd
+                .spawn_stream(&[OsString::from("hdir-no-such-program-xyz")])
+                .is_err()
+        );
     }
 }

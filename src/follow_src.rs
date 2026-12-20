@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ pub const POLL_MS: u64 = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
+    /// A follow that had ended was started again.
+    Reopened,
     /// Another file (or the same name made again) was started from its start.
     Replaced,
     /// The file became shorter than what was read.
@@ -32,6 +35,8 @@ pub enum Marker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
+    /// A remote follow started and has not answered yet.
+    Connecting,
     Following,
     /// The file is gone; it is taken up when it returns.
     Waiting,
@@ -39,6 +44,8 @@ pub enum State {
     Error(String),
     /// Not a file that can be followed; nothing more comes.
     Refused(String),
+    /// The connection to the server went away; nothing more comes.
+    Lost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,6 +516,8 @@ enum Drain {
 /// (it is never waited for).
 pub struct Follower {
     pub rx: Receiver<Event>,
+    /// A remote follow: dropping the follower stops its child at once.
+    kill: Option<Arc<Kill>>,
     /// Dropping this is the stop signal: the worker's waits end at once.
     _stop: Sender<()>,
     /// Disconnects when the worker has ended (tests wait on it).
@@ -544,8 +553,19 @@ impl Follower {
         }
         Follower {
             rx,
+            kill: None,
             _stop: stop_tx,
             exit: Some(exit_rx),
+        }
+    }
+
+    /// A follower whose worker is run by the caller (the remote one).
+    pub fn with_worker(rx: Receiver<Event>, kill: Arc<Kill>, exit: Receiver<()>) -> Follower {
+        Follower {
+            rx,
+            kill: Some(kill),
+            _stop: mpsc::channel().0,
+            exit: Some(exit),
         }
     }
 
@@ -554,9 +574,16 @@ impl Follower {
     pub fn detached(rx: Receiver<Event>) -> Follower {
         Follower {
             rx,
+            kill: None,
             _stop: mpsc::channel().0,
             exit: None,
         }
+    }
+
+    /// The kill switch of a remote follow (tests).
+    #[cfg(test)]
+    pub fn kill_handle(&self) -> Arc<Kill> {
+        Arc::clone(self.kill.as_ref().unwrap())
     }
 
     /// The end of the worker: `recv_timeout` on it gives `Disconnected` once
@@ -564,6 +591,62 @@ impl Follower {
     #[cfg(test)]
     pub fn take_exit(&mut self) -> Option<Receiver<()>> {
         self.exit.take()
+    }
+}
+
+impl Drop for Follower {
+    /// Kill only: the worker reaps the child, the UI thread never waits.
+    fn drop(&mut self) {
+        if let Some(k) = &self.kill {
+            k.close();
+        }
+    }
+}
+
+/// Stops the child of a remote follow from any thread: shared by the
+/// follower (which closes it as it is dropped) and the worker (which
+/// registers the child once it has started, or finds it already closed).
+#[derive(Default)]
+pub struct Kill {
+    state: std::sync::Mutex<KillState>,
+}
+
+#[derive(Default)]
+struct KillState {
+    closed: bool,
+    handle: Option<Arc<dyn crate::session::StreamHandle>>,
+}
+
+impl Kill {
+    /// Closed: kill the child if there is one, and let no later one run.
+    pub fn close(&self) {
+        let handle = {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            st.closed = true;
+            st.handle.clone()
+        };
+        if let Some(h) = handle {
+            h.kill();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.closed)
+    }
+
+    /// The child has started. False: closed meanwhile, the caller must kill
+    /// it itself.
+    pub fn register(&self, handle: Arc<dyn crate::session::StreamHandle>) -> bool {
+        let Ok(mut st) = self.state.lock() else {
+            return false;
+        };
+        if st.closed {
+            return false;
+        }
+        st.handle = Some(handle);
+        true
     }
 }
 

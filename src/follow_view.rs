@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use crate::follow::{Follow, InputKind, LineKind};
 use crate::follow_src::{Event, Follower, Marker, State};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
+use crate::session::RemoteSession;
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size, tail_width};
 
@@ -46,6 +48,10 @@ pub struct FollowPane {
     pub path: PathBuf,
     follower: Option<Follower>,
     pub state: State,
+    /// The server the file is on (`None`: a local file).
+    pub session: Option<Arc<RemoteSession>>,
+    /// The worker has ended and nothing more will come.
+    worker_gone: bool,
     /// Full screen asked for (a narrow window shows it full anyway).
     pub full: bool,
     /// Keys go to the pane.
@@ -61,6 +67,51 @@ impl FollowPane {
         Self::with_follower(path, follower)
     }
 
+    /// Follow `path` on `session`'s server (a local file when `None`).
+    pub fn open_on(session: Option<Arc<RemoteSession>>, path: PathBuf) -> Self {
+        let Some(session) = session else {
+            return Self::open(path);
+        };
+        let bytes = crate::platform::remote_bytes(path.as_os_str()).into_owned();
+        let follower = crate::follow_remote::spawn(Arc::clone(&session), bytes);
+        let mut p = Self::with_follower(path, follower);
+        p.session = Some(session);
+        p.state = State::Connecting;
+        p
+    }
+
+    /// Whether this pane follows `path` on `session` (the same name on
+    /// another server, or here, is another file).
+    pub fn same_file(&self, session: Option<&Arc<RemoteSession>>, path: &std::path::Path) -> bool {
+        self.path == path
+            && match (&self.session, session) {
+                (None, None) => true,
+                // a reconnect makes a new session with the same server
+                (Some(a), Some(b)) => {
+                    a.target.host == b.target.host && a.target.port == b.target.port
+                }
+                _ => false,
+            }
+    }
+
+    /// The follow ended by itself (the connection was lost, or it failed):
+    /// the same key opens it again rather than closing it.
+    pub fn can_reopen(&self) -> bool {
+        self.worker_gone
+            && matches!(self.state, State::Lost | State::Error(_))
+            && self.session.as_ref().is_some_and(|s| s.is_alive())
+    }
+
+    /// Follow the same file again. The lines, the filter and the search stay;
+    /// a marker shows where it started anew.
+    pub fn reopen(&mut self) {
+        let mut fresh = Self::open_on(self.session.clone(), self.path.clone());
+        self.follower = fresh.follower.take();
+        self.state = fresh.state;
+        self.worker_gone = false;
+        self.core.marker(&marker_text(&Marker::Reopened));
+    }
+
     pub fn with_follower(path: PathBuf, follower: Follower) -> Self {
         let mut p = Self::detached(path);
         p.follower = Some(follower);
@@ -74,6 +125,8 @@ impl FollowPane {
             path,
             follower: None,
             state: State::Following,
+            session: None,
+            worker_gone: false,
             full: false,
             focused: false,
             max_hscroll: 0,
@@ -119,7 +172,15 @@ impl FollowPane {
             };
             let ev = match f.rx.try_recv() {
                 Ok(ev) => ev,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // everything the worker sent has been taken
+                    if !self.worker_gone {
+                        self.worker_gone = true;
+                        changed = true;
+                    }
+                    break;
+                }
             };
             if let Event::Data(d) = &ev {
                 taken += d.len();
@@ -166,6 +227,10 @@ impl FollowPane {
             Action::FollowFull => self.full = !self.full,
             Action::SwitchPanel => return Outcome::Unfocus,
             Action::Cancel if self.full => self.full = false,
+            Action::FollowLog if self.can_reopen() => {
+                self.reopen();
+                return Outcome::None;
+            }
             Action::Cancel | Action::Quit | Action::FollowLog => return Outcome::Close,
             _ => {}
         }
@@ -189,6 +254,11 @@ impl FollowPane {
 /// The text of a marker line.
 pub fn marker_text(m: &Marker) -> String {
     match m {
+        Marker::Reopened => crate::i18n::t(
+            "── 다시 엶: 마지막 200줄부터 ──",
+            "── opened again: from the last 200 lines ──",
+        )
+        .into(),
         Marker::Replaced => crate::i18n::t(
             "── 파일이 교체됨: 새 파일을 처음부터 읽음 ──",
             "── file was replaced: reading the new one from its start ──",
@@ -256,6 +326,8 @@ fn title_text(p: &FollowPane) -> String {
     let core = &p.core;
     let state = if let Some(why) = match &p.state {
         State::Following => None,
+        State::Connecting => Some(t("연결 중…", "connecting…")),
+        State::Lost => Some(t("연결 끊김", "connection lost")),
         State::Waiting => Some(t("파일 없음", "file is gone")),
         State::Error(_) => Some(t("읽기 오류", "read error")),
         State::Refused(_) => Some(t("열 수 없음", "cannot follow")),
@@ -277,6 +349,11 @@ fn title_text(p: &FollowPane) -> String {
         .file_name()
         .map_or_else(|| p.path.to_string_lossy(), |n| n.to_string_lossy());
     let name = crate::compare_view::sanitize(&name);
+    // a remote file is named with its server
+    let name = match &p.session {
+        Some(s) => format!("{}:{name}", crate::compare_view::sanitize(&s.name)),
+        None => name,
+    };
     let mut t = format!(" {state} · {name}");
     if let Some(f) = core.filter() {
         let f = crate::compare_view::sanitize(f);
@@ -304,7 +381,15 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
         return format!(" {}", crate::compare_view::sanitize(n));
     }
     match &p.state {
-        State::Following => format!(" {hint}"),
+        State::Following | State::Connecting => format!(" {hint}"),
+        State::Lost if p.session.as_ref().is_some_and(|s| s.is_alive()) => crate::tr!(
+            " 연결이 끊김: 같은 키로 다시 엽니다 · {hint}",
+            " Connection lost: the same key opens it again · {hint}"
+        ),
+        State::Lost => crate::tr!(
+            " 연결이 끊김: 패널에서 다시 연결한 뒤 같은 키로 엽니다 · {hint}",
+            " Connection lost: reconnect in the panel, then the same key · {hint}"
+        ),
         State::Waiting => crate::tr!(
             " 파일 없음: 다시 생길 때까지 기다림 · {hint}",
             " The file is gone: waiting for it to return · {hint}"
@@ -846,6 +931,87 @@ mod tests {
         let seen = p.max_hscroll;
         p.apply(Action::ScrollLeft);
         assert!(p.core.hscroll < seen, "{} < {seen}", p.core.hscroll);
+    }
+
+    // ---- remote files
+
+    fn remote_pane(cmd: &Arc<crate::testutil::FakeStreamCmd>, path: &str) -> FollowPane {
+        FollowPane::open_on(Some(cmd.session()), PathBuf::from(path))
+    }
+
+    #[test]
+    fn follow_view_the_title_names_the_server_and_says_connecting_then_lost() {
+        let cmd = crate::testutil::FakeStreamCmd::new();
+        let child = cmd.child();
+        let entered = cmd.entered();
+        let mut p = remote_pane(&cmd, "/var/log/한글 app.log");
+        entered.recv_timeout(HOUR).expect("the child is started");
+        assert_eq!(p.state, State::Connecting);
+        let r = draw(&mut p, 70, 6);
+        assert!(r[0].contains("prod:한글 app.log"), "{r:?}");
+        assert!(r[0].contains(t("연결 중", "connecting")), "{r:?}");
+        assert!(!r[0].contains(t("따라가는 중", "following")), "{r:?}");
+        p.ingest(Event::State(State::Lost));
+        let r = draw(&mut p, 70, 6);
+        assert!(
+            r[4].contains(t("같은 키로 다시", "same key opens")),
+            "{r:?}"
+        );
+        p.session.as_ref().unwrap().set_alive(false);
+        let r = draw(&mut p, 70, 6);
+        assert!(r[0].contains(t("연결 끊김", "connection lost")), "{r:?}");
+        assert!(
+            r[4].contains(t("패널에서 다시 연결", "reconnect in the panel")),
+            "{r:?}"
+        );
+        drop(p);
+        child.wait_killed();
+    }
+
+    #[test]
+    fn follow_view_the_same_path_on_another_server_or_here_is_another_file() {
+        let cmd = crate::testutil::FakeStreamCmd::new();
+        let one = cmd.session();
+        let other = crate::testutil::FakeStreamCmd::new().session_at("choi@other.example.com");
+        let again = cmd.session();
+        let path = PathBuf::from("/var/log/a.log");
+        let mut p = FollowPane::detached(path.clone());
+        assert!(p.same_file(None, &path));
+        assert!(!p.same_file(Some(&one), &path));
+        p.session = Some(Arc::clone(&one));
+        assert!(p.same_file(Some(&one), &path));
+        assert!(p.same_file(Some(&again), &path), "reconnected");
+        assert!(!p.same_file(Some(&other), &path));
+        assert!(!p.same_file(None, &path));
+        assert!(!p.same_file(Some(&one), std::path::Path::new("/var/log/b.log")));
+    }
+
+    #[test]
+    fn follow_view_an_ended_follow_can_be_reopened_but_a_running_or_refused_one_cannot() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("a.log"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        p.session = Some(crate::testutil::FakeStreamCmd::new().session());
+        tx.send(Event::State(State::Lost)).unwrap();
+        p.tick_for(HOUR);
+        assert!(!p.can_reopen(), "the worker may still be there");
+        drop(tx);
+        assert!(p.tick_for(HOUR), "the end is a change");
+        assert!(p.can_reopen());
+        p.session.as_ref().unwrap().set_alive(false);
+        assert!(!p.can_reopen(), "nothing to open it with");
+        p.session.as_ref().unwrap().set_alive(true);
+        p.ingest(Event::State(State::Error("x".into())));
+        assert!(p.can_reopen());
+        p.ingest(Event::State(State::Refused("x".into())));
+        assert!(
+            !p.can_reopen(),
+            "reopening a refusal would only refuse again"
+        );
+        p.ingest(Event::State(State::Following));
+        assert!(!p.can_reopen());
     }
 
     // ---- keys
