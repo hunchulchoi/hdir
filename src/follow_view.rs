@@ -98,8 +98,25 @@ impl FollowPane {
     /// the same key opens it again rather than closing it.
     pub fn can_reopen(&self) -> bool {
         self.worker_gone
-            && matches!(self.state, State::Lost | State::Error(_))
+            && matches!(self.state, State::Lost(_) | State::Error(_))
             && self.session.as_ref().is_some_and(|s| s.is_alive())
+    }
+
+    /// The pane's session is gone for good: take the one of a panel that has
+    /// connected to the same server again. True: taken.
+    pub fn take_session<'a>(
+        &mut self,
+        mut open: impl Iterator<Item = &'a Arc<RemoteSession>>,
+    ) -> bool {
+        if self.session.as_ref().is_none_or(|s| s.is_alive()) {
+            return false;
+        }
+        let new = open.find(|s| s.is_alive() && self.same_file(Some(s), &self.path));
+        let found = new.is_some();
+        if found {
+            self.session = new.cloned();
+        }
+        found
     }
 
     /// Follow the same file again. The lines, the filter and the search stay;
@@ -330,7 +347,7 @@ fn title_text(p: &FollowPane) -> String {
     let state = if let Some(why) = match &p.state {
         State::Following => None,
         State::Connecting => Some(t("연결 중…", "connecting…")),
-        State::Lost => Some(t("연결 끊김", "connection lost")),
+        State::Lost(_) => Some(t("연결 끊김", "connection lost")),
         State::Waiting => Some(t("파일 없음", "file is gone")),
         State::Error(_) => Some(t("읽기 오류", "read error")),
         State::Refused(_) => Some(t("열 수 없음", "cannot follow")),
@@ -386,15 +403,20 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
     if let Some(n) = &p.core.notice {
         return format!(" {}", crate::compare_view::sanitize(n));
     }
+    // what ssh said about a lost connection
+    let why = match &p.state {
+        State::Lost(Some(why)) => format!(" · {}", crate::compare_view::sanitize(why)),
+        _ => String::new(),
+    };
     match &p.state {
         State::Following | State::Connecting => format!(" {hint}"),
-        State::Lost if p.session.as_ref().is_some_and(|s| s.is_alive()) => crate::tr!(
-            " 연결이 끊김: 같은 키로 다시 엽니다 · {hint}",
-            " Connection lost: the same key opens it again · {hint}"
+        State::Lost(_) if p.session.as_ref().is_some_and(|s| s.is_alive()) => crate::tr!(
+            " 연결이 끊김: 같은 키로 다시 엽니다{why} · {hint}",
+            " Connection lost: the same key opens it again{why} · {hint}"
         ),
-        State::Lost => crate::tr!(
-            " 연결이 끊김: 패널에서 다시 연결한 뒤 같은 키로 엽니다 · {hint}",
-            " Connection lost: reconnect in the panel, then the same key · {hint}"
+        State::Lost(_) => crate::tr!(
+            " 연결이 끊김: 패널에서 다시 연결한 뒤 같은 키로 엽니다{why} · {hint}",
+            " Connection lost: reconnect in the panel, then the same key{why} · {hint}"
         ),
         State::Waiting => crate::tr!(
             " 파일 없음: 다시 생길 때까지 기다림 · {hint}",
@@ -1014,7 +1036,18 @@ mod tests {
         assert!(r[0].contains("prod:한글 app.log"), "{r:?}");
         assert!(r[0].contains(t("연결 중", "connecting")), "{r:?}");
         assert!(!r[0].contains(t("따라가는 중", "following")), "{r:?}");
-        p.ingest(Event::State(State::Lost));
+        p.ingest(Event::State(State::Lost(Some(
+            "Permission denied\x1b[31m (publickey)".into(),
+        ))));
+        let r = draw(&mut p, 140, 6);
+        assert!(r[4].contains("Permission denied?[31m (publickey)"), "{r:?}");
+        // what to do comes first: a long reason must not push it out
+        let r = draw(&mut p, 50, 6);
+        assert!(
+            r[4].contains(t("같은 키로 다시", "same key opens")),
+            "{r:?}"
+        );
+        p.ingest(Event::State(State::Lost(None)));
         let r = draw(&mut p, 70, 6);
         assert!(
             r[4].contains(t("같은 키로 다시", "same key opens")),
@@ -1057,7 +1090,7 @@ mod tests {
             crate::follow_src::Follower::detached(rx),
         );
         p.session = Some(crate::testutil::FakeStreamCmd::new().session());
-        tx.send(Event::State(State::Lost)).unwrap();
+        tx.send(Event::State(State::Lost(None))).unwrap();
         p.tick_for(HOUR);
         assert!(!p.can_reopen(), "the worker may still be there");
         drop(tx);
