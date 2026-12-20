@@ -445,6 +445,7 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
             dst: Side::Local,
             dest_dir: shared.clone(),
             trash: hdir::trash::system_store(),
+            rsync: Default::default(),
         },
         &mut Ctl(AtomicBool::new(false)),
     );
