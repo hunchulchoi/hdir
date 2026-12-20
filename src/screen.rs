@@ -112,6 +112,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Delete permanently (skips the trash)",
         ),
         Action::TrashView => ("휴지통 보기", "View trash"),
+        Action::EmptyTrash => ("휴지통 비우기", "Empty trash"),
         Action::Menu => ("메뉴", "Menu"),
         Action::Help => ("도움말", "Help"),
         Action::Quit => ("종료", "Quit"),
@@ -176,6 +177,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::DiskUsage => (
             "디스크 사용량 분석 (큰 항목 찾기)",
             "Disk usage (find what is big)",
+        ),
+        Action::Ports => (
+            "열린 포트와 프로세스",
+            "Listening ports and their processes",
         ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),

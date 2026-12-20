@@ -30,6 +30,7 @@ use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
+use crate::ports_view::{self, PortsPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
 use crate::remote::{self, SshTarget};
@@ -155,6 +156,11 @@ pub enum PendingAction {
     },
     /// The aliases popup asked: delete this alias? (Cancel is the default.)
     AliasDelete {
+        name: String,
+    },
+    /// End a process listed by the ports pane (a bare Enter cancels).
+    KillProcess {
+        pid: u32,
         name: String,
     },
     /// Folder compare, Apply: the copies, confirmed once before they start.
@@ -1557,6 +1563,8 @@ pub struct App {
     /// The disk usage pane: in the same place as the follow pane, so only
     /// one of the two is open.
     pub du: Option<DuPane>,
+    /// The listening ports pane (Alt+M), in the other panel's place.
+    pub ports: Option<PortsPane>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -1979,6 +1987,7 @@ impl App {
             viewer_readonly: false,
             follow: None,
             du: None,
+            ports: None,
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -3857,6 +3866,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_takes_keys()
             || self.du_takes_keys()
+            || self.ports_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5385,6 +5395,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_full()
             || self.du_full()
+            || self.ports_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5503,6 +5514,13 @@ impl App {
             return;
         }
         if self.du_focus_key(&key) {
+            return;
+        }
+        if self.ports_takes_keys() {
+            self.handle_ports_key(key);
+            return;
+        }
+        if self.ports_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6492,6 +6510,7 @@ impl App {
             || self.viewer.is_some()
             || self.follow_full()
             || self.du_full()
+            || self.ports_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -7196,6 +7215,16 @@ impl App {
             Action::Mkdir => self.open_mkdir(),
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
+            // the trash view has it (F7 there)
+            Action::EmptyTrash => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통 보기(Alt+F8)에서 비울 수 있음",
+                        "Empty it from the trash view (Alt+F8)",
+                    )
+                    .into(),
+                );
+            }
             Action::Delete => self.open_trash(false),
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(true),
@@ -7303,6 +7332,7 @@ impl App {
             Action::QuickView => self.toggle_quick_view(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
+            Action::Ports => self.toggle_ports(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -7505,6 +7535,7 @@ impl App {
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
             && self.du.is_none()
+            && self.ports.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -8995,6 +9026,7 @@ impl App {
                     // the old pane's worker stops as it is dropped
                     _ => {
                         self.du = None;
+                        self.ports = None;
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -9083,6 +9115,7 @@ impl App {
         }
         self.status = None;
         self.follow = None;
+        self.ports = None;
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -10939,7 +10972,8 @@ impl App {
                 let sessions = self.panels.iter().filter_map(|p| p.location.session());
                 f.tick() | f.take_session(sessions)
             })
-            | self.du.as_mut().is_some_and(DuPane::tick);
+            | self.du.as_mut().is_some_and(DuPane::tick)
+            | self.tick_ports();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -11731,6 +11765,7 @@ impl App {
             && self.viewer.is_none()
             && !self.follow_full()
             && !self.du_full()
+            && !self.ports_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
@@ -12156,6 +12191,7 @@ impl App {
             // Shift+F8 is the same as F8 here: the trash view only purges
             Action::Delete => self.open_trash_purge(false),
             Action::DeletePermanent => self.open_trash_purge(true),
+            Action::EmptyTrash => self.open_trash_empty(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -12256,6 +12292,53 @@ impl App {
         } else {
             Dialog::danger(title, msg)
         };
+        self.dialog = Some((
+            dialog,
+            PendingAction::TrashPurge {
+                panel: idx,
+                entries,
+            },
+        ));
+    }
+
+    /// F7 in the trash view: every item it lists goes for good, after the red
+    /// two-button question whose bare Enter cancels. Items trashed after the
+    /// listing are not touched.
+    fn open_trash_empty(&mut self) {
+        let idx = self.active;
+        let Some(view) = self.trash_views[idx].as_ref() else {
+            return;
+        };
+        // an unread or failed listing is not an empty trash
+        if view.loading {
+            self.status = Some(crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into());
+            return;
+        }
+        if let Some(err) = &view.error {
+            self.status = Some(err.clone());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let entries: Vec<TrashEntry> = view.entries.clone();
+        if entries.is_empty() {
+            self.status = Some(crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into());
+            return;
+        }
+        let mut msg: Vec<String> = entries.iter().take(5).map(TrashEntry::name).collect();
+        if entries.len() > 5 {
+            msg.push(crate::tr!("외 {}개", "and {} more", entries.len() - 5));
+        }
+        msg.insert(0, permanent_head(entries.len()));
+        self.status = None;
+        let dialog = Dialog::danger_choice(
+            crate::i18n::t("휴지통 비우기", "Empty trash"),
+            msg,
+            crate::i18n::t("비우기", "Empty"),
+            crate::i18n::t("취소", "Cancel"),
+        );
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {
@@ -12878,6 +12961,9 @@ impl App {
                 self.copy_raw_text(&md5, crate::i18n::t("MD5 복사됨", "MD5 copied").into());
             }
             (PendingAction::Checksum { .. }, _) => {}
+            (PendingAction::KillProcess { pid, name }, DialogResult::Chosen(0)) => {
+                self.run_kill(pid, &name)
+            }
             (
                 PendingAction::RemoteDelete {
                     panel,
@@ -13198,6 +13284,17 @@ impl App {
             (Some(n), true) => format!("{n} · {du_hint}"),
             _ => du_hint,
         };
+        let ports_full = self.ports_full();
+        let ports_rect = (self.ports.is_some()
+            && !ports_full
+            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
+        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+        let ports_width = ports_rect.unwrap_or(frame.area()).width.saturating_sub(3);
+        let ports_hint = ports_view::hint(&self.settings.keymap, ports_width.into());
+        let ports_hint = match (&notice, ports_full) {
+            (Some(n), true) => format!("{n} · {ports_hint}"),
+            _ => ports_hint,
+        };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -13335,8 +13432,15 @@ impl App {
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
         } else if let (true, Some(pane)) = (du_full, self.du.as_mut()) {
             du_view::render(frame, frame.area(), pane, &self.theme, &du_hint);
+        } else if let (true, Some(pane)) = (ports_full, self.ports.as_mut()) {
+            ports_view::render(frame, frame.area(), pane, &self.theme, &ports_hint);
         } else {
             ui::draw(frame, &view);
+            if let (Some(rect), Some(pane)) = (ports_rect, self.ports.as_mut()) {
+                ports_view::render(frame, rect, pane, &self.theme, &ports_hint);
+                let label = crate::i18n::t("열린 포트", "Listening ports");
+                ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
+            }
             if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
                 du_view::render(frame, rect, pane, &self.theme, &du_hint);
                 let label = crate::i18n::t("디스크 사용량", "Disk usage");
@@ -13766,6 +13870,8 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     }
     lines
 }
+
+mod ports_glue;
 
 #[cfg(test)]
 mod tests {
@@ -26227,7 +26333,8 @@ mod tests {
         let root = app.panels[0].cwd.clone();
         trash_files(&fake, &[root.join("f.txt")]);
         enter_trash(&mut app);
-        for n in [1, 2, 3, 4, 6, 7, 9] {
+        // F5 restores, F7 empties, F8 purges
+        for n in [1, 2, 3, 4, 6, 9] {
             app.status = None;
             press(&mut app, KeyCode::F(n));
             assert_eq!(
@@ -31285,6 +31392,9 @@ mod tests {
             let off = hours * 3600 + i64::from(at.minute) * 60;
             std::time::UNIX_EPOCH + Duration::from_secs((utc - off).unsigned_abs())
         };
+        for v in app.trash_views.iter_mut().flatten() {
+            v.prev_cwd = "/w".into();
+        }
         for p in &mut app.panels {
             p.cwd = "/w".into();
             p.space = None;
@@ -31366,8 +31476,8 @@ mod tests {
             alt_f8(&mut app);
             wait_idle(&mut app);
             assert_eq!(stable_text(&mut app, 80, 24), [
-                    "0        │0        │0        │0Restore │0        │0        │0Purge   │EscBack",
-                    " Path Trash                              Path /w",
+                    "0        │0        │0        │0Restore │0        │0Empty   │0Purge   │EscBack",
+                    " Path Trash · Esc ← w                    Path /w",
                     "────────────────────────────────────────────────────────────────────────────────",
                     " f.txt         0000-00-00 00:00      0B▲..            [ UpDir ]                ▲",
                     "                                        adir         [ SubDir ]",
@@ -31395,7 +31505,7 @@ mod tests {
             assert_eq!(
                 stable_text(&mut app, 40, 12),
                 [
-                    "0   │0   │0   │0Re…│0   │0   │0Pu…│EscB…",
+                    "0   │0   │0   │0Re…│0   │0Em…│0Pu…│EscB…",
                     " Path Trash          Path /w",
                     "────────────────────────────────────────",
                     " f.txt             ▲..        [ UpDir ]▲",
@@ -41039,6 +41149,80 @@ mod tests {
             assert_eq!(fake.count(), 0);
         }
 
+        // ---- F7 in the trash view empties it, behind the safe question ----
+
+        #[test]
+        fn f7_in_the_trash_view_empties_all_of_it_after_the_safe_question() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+                .iter()
+                .map(|n| root.join(n))
+                .collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            // one row selected: emptying still takes all of them
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(7));
+            match &app.dialog {
+                Some((
+                    Dialog::Choice {
+                        danger: true,
+                        selected: 1,
+                        ..
+                    },
+                    PendingAction::TrashPurge { entries, .. },
+                )) => assert_eq!(entries.len(), 3, "every item"),
+                other => panic!("the two-button question: {:?}", other.is_some()),
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 3, "a bare Enter deleted nothing");
+            press(&mut app, KeyCode::F(7));
+            use_fake_time(&mut app);
+            press(&mut app, KeyCode::Left);
+            later(1000);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn f7_while_the_trash_is_still_read_or_failed_does_not_say_empty() {
+            let (_t, mut app, _fake) = fixture_trash();
+            enter_trash(&mut app);
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = true;
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("읽는 중"), "{status}");
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = false;
+            v.error = Some("권한 없음".into());
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("권한 없음"), "{status}");
+        }
+
+        #[test]
+        fn f7_on_an_empty_trash_says_so_and_asks_nothing() {
+            let (_t, mut app, _fake) = fixture_trash();
+            enter_trash(&mut app);
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(
+                status.contains("비어") || status.contains("empty"),
+                "{status}"
+            );
+        }
+
         // ---- round 3: monotonic time, bursts, stale listings ----
 
         #[test]
@@ -41649,6 +41833,9 @@ mod tests {
             assert!(root.join("g.txt").exists());
         }
     }
+
+    #[path = "ports_tests.rs"]
+    mod ports_pane;
 
     mod disk_usage {
         use super::*;

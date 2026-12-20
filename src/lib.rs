@@ -54,6 +54,8 @@ pub mod permdel;
 pub mod perms;
 pub mod places;
 pub mod platform;
+pub mod ports;
+pub mod ports_view;
 pub mod preview;
 pub mod preview_sched;
 pub mod props;

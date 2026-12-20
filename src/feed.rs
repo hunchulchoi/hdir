@@ -247,6 +247,10 @@ fn when_here(action: Action) -> Option<ListBlock> {
         ToggleHidden | MultiRename | DeletePermanent => Some(ListBlock::Unsupported),
         // a list has no folder whose children could be measured
         DiskUsage => Some(ListBlock::Unsupported),
+        // the ports are the system's, not the folder's
+        Ports => None,
+        // only the trash view has it
+        EmptyTrash => None,
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -280,7 +284,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases
         | FeedPanel | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern
         | InvertSelect | SelectSameExt | UnselectSameExt | Properties | MultiRename
-        | CompareFiles | QuickView | FollowLog | DiskUsage | FollowPause | FollowFilter
+        | CompareFiles | QuickView | FollowLog | DiskUsage | Ports | FollowPause | FollowFilter
         | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight
         | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
         | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
@@ -289,7 +293,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
         | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
         | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod
-        | Chown | MakeSymlink | Confirm | Cancel => None,
+        | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
     }
 }
 

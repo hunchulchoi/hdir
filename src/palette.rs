@@ -45,7 +45,7 @@ pub fn offer(action: Action) -> Offer {
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases | Sort | Filter
         | SelectPattern | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt
-        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage
+        | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog | DiskUsage | Ports
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | OpenIde | OpenTerminal | CopyPathMenu
@@ -58,7 +58,7 @@ pub fn offer(action: Action) -> Offer {
         | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
         | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel
-        | FollowPause | FollowFilter | FollowFull => Offer::No,
+        | FollowPause | FollowFilter | FollowFull | EmptyTrash => Offer::No,
     }
 }
 
@@ -133,6 +133,7 @@ pub const ORDER: &[Action] = &{
         QuickView,
         FollowLog,
         DiskUsage,
+        Ports,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -495,6 +496,7 @@ mod tests {
             Delete,
             DeletePermanent,
             TrashView,
+            EmptyTrash,
             Menu,
             Help,
             Quit,
@@ -528,6 +530,7 @@ mod tests {
             QuickView,
             FollowLog,
             DiskUsage,
+            Ports,
             FollowPause,
             FollowFilter,
             FollowFull,

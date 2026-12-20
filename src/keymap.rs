@@ -52,6 +52,8 @@ pub enum Action {
     /// Delete for good, skipping the trash (Shift+F8).
     DeletePermanent,
     TrashView,
+    /// Purge everything the trash view lists (F7 there).
+    EmptyTrash,
     Menu,
     Help,
     Quit,
@@ -112,6 +114,9 @@ pub enum Action {
     /// Show what takes the disk space (ncdu style) in the other panel's
     /// place: open or close (Alt+B).
     DiskUsage,
+    /// List the listening ports and their processes in the other panel's
+    /// place: open or close (Alt+M).
+    Ports,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).
@@ -467,6 +472,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::FollowLog, &["Shift+F3", "Alt+V"]),
     (A::DiskUsage, &["Alt+B"]),
+    (A::Ports, &["Alt+M"]),
     (A::CycleColumns, &["Ctrl+L", "Alt+L"]),
     (A::CopyPath, &["Ctrl+Insert", "Alt+C"]),
     (A::Pack, &["Alt+F5"]),
@@ -544,6 +550,7 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Enter, &["Enter"]),
     (A::Copy, &["F5"]),
     (A::Delete, &["F8"]),
+    (A::EmptyTrash, &["F7"]),
     // the trash view only has the permanent delete: the same as F8 there
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::Parent, &["Backspace"]),
@@ -1288,6 +1295,23 @@ mod tests {
         assert_eq!(t(KeyCode::Char('q'), NONE), Some(Action::Quit));
         assert_eq!(t(KeyCode::F(8), ALT), Some(Action::TrashView));
         assert_eq!(t(KeyCode::F(5), NONE), Some(Action::Copy));
+    }
+
+    #[test]
+    fn f7_empties_the_trash_in_every_preset_and_only_there() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Trash, KeyCode::F(7), NONE),
+                Some(Action::EmptyTrash),
+                "{name}"
+            );
+            assert_ne!(
+                look(&km, Context::Panel, KeyCode::F(7), NONE),
+                Some(Action::EmptyTrash),
+                "{name}: F7 in a panel still makes a folder"
+            );
+        }
     }
 
     #[test]
@@ -2536,6 +2560,29 @@ mod follow_keys_tests {
         }
         assert_eq!(Action::from_name("disk_usage"), Some(Action::DiskUsage));
         assert_eq!(Action::DiskUsage.name(), "disk_usage");
+        let (_, warns) = build(&KeysConfig::default());
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn the_ports_key_is_in_every_preset_and_takes_no_other_actions_key() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert_eq!(
+                look(&km, Context::Panel, KeyCode::Char('m'), ALT),
+                Some(Action::Ports),
+                "{name}"
+            );
+            assert_eq!(km.keys_for(Context::Panel, Action::Ports).len(), 1);
+            let others = km
+                .describe(Context::Panel)
+                .into_iter()
+                .filter(|(keys, a)| *a != Action::Ports && keys.contains("Alt+M"))
+                .count();
+            assert_eq!(others, 0, "{name}");
+        }
+        assert_eq!(Action::from_name("ports"), Some(Action::Ports));
+        assert_eq!(Action::Ports.name(), "ports");
         let (_, warns) = build(&KeysConfig::default());
         assert!(warns.is_empty(), "{warns:?}");
     }

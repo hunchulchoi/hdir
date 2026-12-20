@@ -849,7 +849,7 @@ fn grammar_error(q: Quote, why: String) -> String {
 /// Text that starts code, refused anywhere in a template with placeholders
 /// (inside a closed sh or fish single-quoted string it is only text).
 const CODE_STARTS: &[&str] = &["$(", "${", "$[", "$'", "$\"", "((", "<(", ">(", "<<"];
-const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\""];
+const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\"", "<#"];
 const CODE_WORDS: &[&str] = &[
     "eval",
     "iex",
@@ -1007,6 +1007,13 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<Vec<String>>, String> {
                         "{c} outside quotes is not allowed"
                     ));
                 }
+                // a name with a newline (or `#>`) could end the comment
+                '#' if word.is_empty() || word.ends_with(['<', '>', '&']) => {
+                    return Err(crate::tr!(
+                        "주석(#)은 쓸 수 없음",
+                        "a comment (#) is not allowed"
+                    ));
+                }
                 '[' if rest.starts_with("[[") => {
                     return Err(crate::tr!(
                         "[[ 는 쓸 수 없음",
@@ -1056,7 +1063,9 @@ fn fully_quoted(w: &str) -> bool {
 
 /// One simple command: its command word must be plain text and not one that
 /// runs its arguments as code.
-fn check_command(part: &[String], q: Quote) -> Result<(), String> {
+/// The name of the command (no folder, quotes or `.exe`), when it is allowed.
+/// `first_part`: nothing is piped or run before it.
+fn check_command(part: &[String], q: Quote, first_part: bool) -> Result<String, String> {
     let ps = q == Quote::PowerShell;
     let mut words: Vec<&str> = Vec::new();
     let mut skip_target = false;
@@ -1076,7 +1085,7 @@ fn check_command(part: &[String], q: Quote) -> Result<(), String> {
         k += 1;
     }
     let Some(&first) = words.get(k) else {
-        return Ok(());
+        return Ok(String::new());
     };
     let (cw, from) = if ps && first == "&" {
         match words.get(k + 1) {
@@ -1106,13 +1115,19 @@ fn check_command(part: &[String], q: Quote) -> Result<(), String> {
         ));
     }
     let rest = &words[from..];
-    let code = |why: &str| {
+    let code = |option: &str| {
+        let what = format!("{base} {option}");
+        let what = what.trim_end();
         Err(crate::tr!(
-            "{why}: {base} 는 받은 인자를 코드로 읽음",
-            "{why}: {base} reads its arguments as code"
+            "{what} 는 받은 글자를 코드로 읽음",
+            "{what} reads what it gets as code"
         ))
     };
     if SH_LIKE.contains(&base.as_str()) {
+        // `echo rm {file} | sh`: the commands come from the pipe
+        if !first_part && rest.iter().all(|a| a.starts_with('-')) {
+            return code("");
+        }
         let flag = rest
             .iter()
             .position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'));
@@ -1137,7 +1152,8 @@ fn check_command(part: &[String], q: Quote) -> Result<(), String> {
         return code("");
     }
     if WRAPPERS.contains(&base.as_str()) {
-        for w in rest {
+        // `.` after a wrapper is the folder (`find .`, `sudo cp {file} .`)
+        for w in rest.iter().filter(|w| **w != ".") {
             let b = command_base(w);
             if CODE_WORDS.contains(&b.as_str()) || SHELLS.contains(&b.as_str()) {
                 return Err(crate::tr!(
@@ -1147,19 +1163,23 @@ fn check_command(part: &[String], q: Quote) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(base)
 }
 
 /// A template with placeholders must be simple commands joined by `;` `|`
 /// `||` `&&` (and a final `&`), with plain words, whole quoted strings and
 /// words made of placeholders. Anything else (substitutions, subshells,
 /// blocks, keywords, commands that run their arguments as code) is refused.
-fn check_grammar(template: &str, q: Quote) -> Result<(), String> {
+/// Returns the command name for each `{sel}`, in order.
+fn check_grammar(template: &str, q: Quote) -> Result<Vec<String>, String> {
     let parts = split_commands(template, q).map_err(|why| grammar_error(q, why))?;
-    for part in &parts {
-        check_command(part, q).map_err(|why| grammar_error(q, why))?;
+    let mut sel_commands = Vec::new();
+    for (n, part) in parts.iter().enumerate() {
+        let name = check_command(part, q, n == 0).map_err(|why| grammar_error(q, why))?;
+        let sels: usize = part.iter().map(|w| w.matches("{sel}").count()).sum();
+        sel_commands.extend(std::iter::repeat_n(name, sels));
     }
-    Ok(())
+    Ok(sel_commands)
 }
 
 /// One whitespace-delimited word of the template that holds placeholders,
@@ -1277,13 +1297,17 @@ fn quote_value(value: &str, ctx: &ExpandContext, prev: Option<&str>) -> Result<S
 /// value are refused unless `-LiteralPath` comes just before. Anything else,
 /// `{}` included, stays as typed.
 pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, String> {
-    if has_placeholder(template) && ctx.quote != Quote::Unsupported {
-        check_grammar(template, ctx.quote)?;
+    if !has_placeholder(template) {
+        return Ok(template.to_string());
     }
+    let mut sel_commands = if ctx.quote == Quote::Unsupported {
+        Vec::new()
+    } else {
+        check_grammar(template, ctx.quote)?
+    }
+    .into_iter();
     let mut out = String::with_capacity(template.len());
     let mut prev: Option<&str> = None;
-    let mut cmd: Option<&str> = None;
-    let mut new_part = true;
     let mut rest = template;
     while !rest.is_empty() {
         let ws = rest.starts_with(|c: char| c.is_ascii_whitespace());
@@ -1293,21 +1317,19 @@ pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, St
         let (seg, tail) = rest.split_at(end);
         if ws {
             out.push_str(seg);
-            if seg.contains('\n') {
-                new_part = true;
-            }
         } else {
-            if new_part {
-                cmd = Some(seg);
-                new_part = false;
-            }
-            if word_parts(seg).iter().any(|(ph, _)| *ph) {
-                out.push_str(&expand_word(seg, prev, cmd, ctx)?);
+            if has_placeholder(seg) {
+                // `{dir};`: the separator is not part of the word
+                let word = seg.trim_end_matches([';', '|', '&']);
+                let cmd = if word.contains("{sel}") {
+                    sel_commands.next()
+                } else {
+                    None
+                };
+                out.push_str(&expand_word(word, prev, cmd.as_deref(), ctx)?);
+                out.push_str(&seg[word.len()..]);
             } else {
                 out.push_str(seg);
-            }
-            if seg.ends_with([';', '|', '&']) || matches!(seg, ";" | "|" | "||" | "&&" | "&") {
-                new_part = true;
             }
             prev = Some(seg);
         }
@@ -2038,7 +2060,6 @@ mod tests {
             "echo $(cat {file})",
             "cat x{file}\"",
             "cat ({file})",
-            "cat {file};",
             "cat {file}|wc",
             "cat {file}&",
             "cat >{file}",
@@ -2328,6 +2349,88 @@ mod tests {
             expand_template("for i in 1 2; do echo $(date); done", &ps).unwrap(),
             "for i in 1 2; do echo $(date); done"
         );
+    }
+
+    #[test]
+    fn a_comment_cannot_hold_a_placeholder() {
+        for tpl in [
+            "cp {file} /tmp/b # backup {file}",
+            "cat {file} ;# {name}",
+            "# {file}",
+            "cat {file} ># {name}",
+        ] {
+            for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+                assert!(expand_template(tpl, &with_quote(q)).is_err(), "{q:?} {tpl}");
+            }
+        }
+        let ps = with_quote(Quote::PowerShell);
+        assert!(expand_template("echo a <# {file} #>", &ps).is_err());
+        assert!(expand_template("echo a<# {file} #>", &ps).is_err());
+        // a # inside a word or inside quotes is only text
+        for q in [Quote::Sh, Quote::PowerShell] {
+            for tpl in ["grep '# x' {file}", "echo a#b {file}"] {
+                assert!(expand_template(tpl, &with_quote(q)).is_ok(), "{q:?} {tpl}");
+            }
+        }
+    }
+
+    #[test]
+    fn several_files_are_refused_for_a_cmdlet_however_its_command_is_written() {
+        let ps = with_quote(Quote::PowerShell);
+        for tpl in [
+            "echo a;Copy-Item {sel}",
+            "echo a|Copy-Item {sel}",
+            "echo a&&Copy-Item {sel}",
+            "& 'Copy-Item' {sel}",
+            "& \"Copy-Item\" {sel}",
+            "&'Copy-Item' {sel}",
+            "Copy-Item \"x; y\" {sel}",
+            "> out.txt Copy-Item {sel}",
+            "Microsoft.PowerShell.Management\\Copy-Item {sel}",
+            "tar cf a.tar {sel}; Copy-Item {sel}",
+        ] {
+            let r = expand_template(tpl, &ps);
+            assert!(r.is_err(), "{tpl}: {r:?}");
+        }
+        assert_eq!(
+            expand_template("Copy-Item x y;tar cf out.tar {sel}", &ps).unwrap(),
+            "Copy-Item x y;tar cf out.tar 'a b.txt' 'it''s.rs'"
+        );
+    }
+
+    #[test]
+    fn a_separator_may_touch_a_placeholder_and_a_dot_is_a_folder_after_a_wrapper() {
+        for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+            for tpl in [
+                "cd {dir}; git status",
+                "cat {file}| less",
+                "sudo cp {file} .",
+                "find . -name {file}",
+            ] {
+                let r = expand_template(tpl, &with_quote(q));
+                assert!(r.is_ok(), "{q:?} {tpl}: {r:?}");
+            }
+            assert!(expand_template("{file}; ls", &with_quote(q)).is_err());
+        }
+        assert_eq!(
+            expand_template("cat {file}; ls", &with_quote(Quote::Sh)).unwrap(),
+            "cat 'my file.txt'; ls"
+        );
+    }
+
+    #[test]
+    fn a_shell_that_reads_its_commands_from_a_pipe_is_refused() {
+        for tpl in ["echo rm {file} | sh", "echo rm {file} | bash -s"] {
+            assert!(
+                expand_template(tpl, &with_quote(Quote::Sh)).is_err(),
+                "{tpl}"
+            );
+        }
+        assert!(expand_template("bash {file}", &with_quote(Quote::Sh)).is_ok());
+        let err = with_lang(Lang::En, || {
+            expand_template("eval echo {file}", &with_quote(Quote::Sh)).unwrap_err()
+        });
+        assert!(err.contains("only: eval reads"), "{err}");
     }
 
     #[test]
