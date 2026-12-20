@@ -1,0 +1,1067 @@
+//! Listening ports: which process holds which port. The commands that ask
+//! the system, the parsers of what they print (pure functions, tested on
+//! captured output) and the collection that runs on a worker thread.
+//!
+//! This is the first tab of the system monitor pane (HDIR-187).
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+
+use crate::i18n::t;
+
+/// The transport and the address family of a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Proto {
+    Tcp,
+    Tcp6,
+    Udp,
+    Udp6,
+}
+
+impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Proto::Tcp => "tcp",
+            Proto::Tcp6 => "tcp6",
+            Proto::Udp => "udp",
+            Proto::Udp6 => "udp6",
+        }
+    }
+
+    fn new(udp: bool, v6: bool) -> Self {
+        match (udp, v6) {
+            (false, false) => Proto::Tcp,
+            (false, true) => Proto::Tcp6,
+            (true, false) => Proto::Udp,
+            (true, true) => Proto::Udp6,
+        }
+    }
+}
+
+/// One listening socket and the process that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRow {
+    pub proto: Proto,
+    pub addr: String,
+    pub port: u16,
+    /// `None`: the system did not say (not permitted).
+    pub pid: Option<u32>,
+    /// Empty when unknown.
+    pub name: String,
+    pub exe: Option<String>,
+}
+
+/// What a collection found: the rows, and what could not be asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub rows: Vec<PortRow>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Mac,
+    Linux,
+    Windows,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::Mac
+        } else {
+            Platform::Linux
+        }
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// `lsof` for the listening TCP sockets, in field output.
+pub fn lsof_tcp_argv() -> Vec<String> {
+    argv(&["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"])
+}
+
+/// `lsof` for the UDP sockets, in field output.
+pub fn lsof_udp_argv() -> Vec<String> {
+    argv(&["lsof", "-nP", "-iUDP", "-FpcnPt"])
+}
+
+pub fn ss_argv() -> Vec<String> {
+    argv(&["ss", "-H", "-tulpn"])
+}
+
+pub fn netstat_argv() -> Vec<String> {
+    argv(&["netstat", "-ano"])
+}
+
+pub fn tasklist_argv() -> Vec<String> {
+    argv(&["tasklist", "/FO", "CSV", "/NH"])
+}
+
+/// `ps` for the commands (full paths on macOS) of these processes.
+pub fn ps_comm_argv(pids: &[u32]) -> Vec<String> {
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        "ps".into(),
+        "-o".into(),
+        "pid=,comm=".into(),
+        "-p".into(),
+        list,
+    ]
+}
+
+/// `lsof` for the working folder of a process.
+pub fn lsof_cwd_argv(pid: u32) -> Vec<String> {
+    vec![
+        "lsof".into(),
+        "-a".into(),
+        "-p".into(),
+        pid.to_string(),
+        "-d".into(),
+        "cwd".into(),
+        "-Fn".into(),
+    ]
+}
+
+/// The command that asks a process to end (SIGTERM; `taskkill` without
+/// `/F` on Windows).
+pub fn kill_argv(platform: Platform, pid: u32) -> Vec<String> {
+    match platform {
+        Platform::Windows => vec!["taskkill".into(), "/PID".into(), pid.to_string()],
+        _ => vec!["kill".into(), "-TERM".into(), pid.to_string()],
+    }
+}
+
+/// Why this process must not be ended from here (`None`: it may be).
+pub fn kill_refusal(pid: u32, own: u32) -> Option<&'static str> {
+    if pid == 0 || pid == 1 {
+        Some(t(
+            "PID 0, 1은 종료할 수 없음",
+            "PID 0 and 1 cannot be ended",
+        ))
+    } else if pid == own {
+        Some(t(
+            "hdir 자신은 종료할 수 없음",
+            "hdir cannot end itself here",
+        ))
+    } else {
+        None
+    }
+}
+
+// ----------------------------------------------------------------- running
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// The program is not installed.
+    Missing,
+    Failed(String),
+}
+
+/// Runs a command and gives back what it printed.
+pub trait Runner: Send + Sync {
+    fn run(&self, argv: &[String]) -> Result<String, RunError>;
+}
+
+/// The real thing: no shell, so the arguments need no escaping.
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, argv: &[String]) -> Result<String, RunError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(RunError::Failed("empty command".into()));
+        };
+        let out = std::process::Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    RunError::Missing
+                } else {
+                    RunError::Failed(format!("{program}: {e}"))
+                }
+            })?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() || !stdout.trim().is_empty() {
+            return Ok(stdout);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        match err.lines().find(|l| !l.trim().is_empty()) {
+            // `lsof` exits 1 when nothing matches
+            None => Ok(stdout),
+            Some(line) => Err(RunError::Failed(format!("{program}: {}", line.trim()))),
+        }
+    }
+}
+
+// ----------------------------------------------------------------- parsing
+
+/// `host:port` of a socket address as the tools print it: `*:80`,
+/// `127.0.0.1:631`, `[::1]:631`, `[fe80::1]%eth0:546`, `127.0.0.53%lo:53`.
+/// A connected socket (`a:1->b:2`) gives its local side; `*:*` gives none.
+pub fn parse_endpoint(s: &str) -> Option<(String, u16)> {
+    let local = s.split("->").next()?.trim();
+    let (host, port) = local.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    let host = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((h, tail)) => format!("{h}{tail}"),
+            None => rest.to_string(),
+        },
+        None => host.to_string(),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn is_v6(host: &str) -> bool {
+    host.contains(':')
+}
+
+/// The rows of `lsof -FpcnPt` (a process record, then one set of `t` `P` `n`
+/// fields per socket).
+pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
+    #[derive(Default)]
+    struct File {
+        t: Option<String>,
+        p: Option<String>,
+        n: Option<String>,
+    }
+    fn flush(file: &mut File, pid: Option<u32>, name: &str, rows: &mut Vec<PortRow>) {
+        let f = std::mem::take(file);
+        let Some((addr, port)) = f.n.as_deref().and_then(parse_endpoint) else {
+            return;
+        };
+        let udp =
+            f.p.as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("UDP"));
+        let v6 = match f.t.as_deref() {
+            Some("IPv6") => true,
+            Some("IPv4") => false,
+            _ => is_v6(&addr),
+        };
+        rows.push(PortRow {
+            proto: Proto::new(udp, v6),
+            addr,
+            port,
+            pid,
+            name: name.to_string(),
+            exe: None,
+        });
+    }
+    let mut rows = Vec::new();
+    let mut pid = None;
+    let mut name = String::new();
+    let mut file = File::default();
+    for line in out.lines() {
+        let Some(tag) = line.chars().next() else {
+            continue;
+        };
+        let value = &line[tag.len_utf8()..];
+        match tag {
+            'p' => {
+                flush(&mut file, pid, &name, &mut rows);
+                pid = value.trim().parse().ok();
+                name.clear();
+            }
+            'c' => name = value.to_string(),
+            't' | 'P' | 'n' => {
+                let slot = match tag {
+                    't' => &mut file.t,
+                    'P' => &mut file.p,
+                    _ => &mut file.n,
+                };
+                // a field seen twice: the next socket began
+                if slot.is_some() {
+                    flush(&mut file, pid, &name, &mut rows);
+                }
+                let slot = match tag {
+                    't' => &mut file.t,
+                    'P' => &mut file.p,
+                    _ => &mut file.n,
+                };
+                *slot = Some(value.to_string());
+            }
+            _ => {}
+        }
+    }
+    flush(&mut file, pid, &name, &mut rows);
+    rows
+}
+
+/// The `users:(("name",pid=1,fd=3),("name",pid=2,fd=3))` of `ss -p`.
+fn parse_ss_users(s: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("(\"") {
+        let after = &rest[start + 2..];
+        // the name ends at the quote that is followed by `,pid=`
+        let Some(end) = after.find("\",pid=") else {
+            break;
+        };
+        let name = &after[..end];
+        let digits: String = after[end + 6..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(pid) = digits.parse() {
+            out.push((name.to_string(), pid));
+        }
+        rest = &after[end + 6..];
+    }
+    out
+}
+
+/// The rows of `ss -H -tulpn`.
+pub fn parse_ss(out: &str) -> Vec<PortRow> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let udp = match f[0] {
+            "tcp" => false,
+            "udp" => true,
+            _ => continue,
+        };
+        let Some((addr, port)) = parse_endpoint(f[4]) else {
+            continue;
+        };
+        let proto = Proto::new(udp, is_v6(&addr));
+        let users = line.find("users:").map(|i| parse_ss_users(&line[i..]));
+        match users {
+            Some(users) if !users.is_empty() => {
+                for (name, pid) in users {
+                    rows.push(PortRow {
+                        proto,
+                        addr: addr.clone(),
+                        port,
+                        pid: Some(pid),
+                        name,
+                        exe: None,
+                    });
+                }
+            }
+            _ => rows.push(PortRow {
+                proto,
+                addr,
+                port,
+                pid: None,
+                name: String::new(),
+                exe: None,
+            }),
+        }
+    }
+    rows
+}
+
+/// `(proto, address, port, pid)` of the listening rows of `netstat -ano`.
+pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (udp, pid) = match (f.first().map(|s| s.to_ascii_uppercase()), f.len()) {
+            (Some(p), 5) if p == "TCP" && f[3].eq_ignore_ascii_case("LISTENING") => (false, f[4]),
+            (Some(p), 4) if p == "UDP" => (true, f[3]),
+            _ => continue,
+        };
+        let (Some((addr, port)), Ok(pid)) = (parse_endpoint(f[1]), pid.parse()) else {
+            continue;
+        };
+        rows.push((Proto::new(udp, is_v6(&addr)), addr, port, pid));
+    }
+    rows
+}
+
+/// pid → image name from `tasklist /FO CSV /NH` (`"name","pid","session",...`).
+pub fn parse_tasklist(out: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in out.lines() {
+        let fields = csv_fields(line);
+        if let (Some(name), Some(Ok(pid))) = (fields.first(), fields.get(1).map(|p| p.parse())) {
+            map.insert(pid, name.clone());
+        }
+    }
+    map
+}
+
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// pid → command of `ps -o pid=,comm=`.
+pub fn parse_ps_comm(out: &str) -> HashMap<u32, String> {
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let (pid, comm) = l.split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, comm.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The folder of `lsof -a -p PID -d cwd -Fn` (`p123`, `fcwd`, `n/path`).
+pub fn parse_lsof_cwd(out: &str) -> Option<PathBuf> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix('n'))
+        .find(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+// -------------------------------------------------------------- collecting
+
+/// Same socket, same process: once. Sorted by port.
+pub fn dedupe_sort(rows: Vec<PortRow>) -> Vec<PortRow> {
+    let mut seen = BTreeSet::new();
+    let mut rows: Vec<PortRow> = rows
+        .into_iter()
+        .filter(|r| seen.insert((r.proto, r.addr.clone(), r.port, r.pid)))
+        .collect();
+    rows.sort_by(|a, b| (a.port, a.proto, &a.addr, a.pid).cmp(&(b.port, b.proto, &b.addr, b.pid)));
+    rows
+}
+
+fn lsof_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Option<Vec<PortRow>> {
+    let mut rows = Vec::new();
+    for argv in [lsof_tcp_argv(), lsof_udp_argv()] {
+        match runner.run(&argv) {
+            Ok(out) => rows.extend(parse_lsof_fields(&out)),
+            Err(RunError::Missing) => return None,
+            Err(RunError::Failed(why)) => notes.push(why),
+        }
+    }
+    Some(rows)
+}
+
+/// Ask the system. `proc_exe` gives the executable of a process where the
+/// system exposes it without a command (Linux `/proc`).
+pub fn collect_with(
+    platform: Platform,
+    runner: &dyn Runner,
+    proc_exe: &dyn Fn(u32) -> Option<String>,
+) -> Snapshot {
+    let mut notes = Vec::new();
+    let mut rows = match platform {
+        Platform::Mac => lsof_rows(runner, &mut notes).unwrap_or_else(|| {
+            notes.push(t("lsof를 찾을 수 없음", "lsof was not found").into());
+            Vec::new()
+        }),
+        Platform::Linux => match runner.run(&ss_argv()) {
+            Ok(out) => parse_ss(&out),
+            Err(RunError::Failed(why)) => {
+                notes.push(why);
+                Vec::new()
+            }
+            Err(RunError::Missing) => lsof_rows(runner, &mut notes).unwrap_or_else(|| {
+                notes.push(t("ss와 lsof를 찾을 수 없음", "neither ss nor lsof was found").into());
+                Vec::new()
+            }),
+        },
+        Platform::Windows => windows_rows(runner, &mut notes),
+    };
+    if platform != Platform::Windows {
+        add_exes(platform, runner, proc_exe, &mut rows);
+    }
+    Snapshot {
+        rows: dedupe_sort(rows),
+        notes,
+    }
+}
+
+fn windows_rows(runner: &dyn Runner, notes: &mut Vec<String>) -> Vec<PortRow> {
+    let listed = match runner.run(&netstat_argv()) {
+        Ok(out) => parse_netstat(&out),
+        Err(RunError::Missing) => {
+            notes.push(t("netstat를 찾을 수 없음", "netstat was not found").into());
+            return Vec::new();
+        }
+        Err(RunError::Failed(why)) => {
+            notes.push(why);
+            return Vec::new();
+        }
+    };
+    let names = match runner.run(&tasklist_argv()) {
+        Ok(out) => parse_tasklist(&out),
+        Err(RunError::Missing) => {
+            notes.push(t("tasklist를 찾을 수 없음", "tasklist was not found").into());
+            HashMap::new()
+        }
+        Err(RunError::Failed(why)) => {
+            notes.push(why);
+            HashMap::new()
+        }
+    };
+    listed
+        .into_iter()
+        .map(|(proto, addr, port, pid)| PortRow {
+            proto,
+            addr,
+            port,
+            pid: Some(pid),
+            name: names.get(&pid).cloned().unwrap_or_default(),
+            exe: None,
+        })
+        .collect()
+}
+
+/// The executable paths: `/proc` where there is one, else one `ps` call for
+/// all the processes.
+fn add_exes(
+    platform: Platform,
+    runner: &dyn Runner,
+    proc_exe: &dyn Fn(u32) -> Option<String>,
+    rows: &mut [PortRow],
+) {
+    let pids: BTreeSet<u32> = rows.iter().filter_map(|r| r.pid).collect();
+    if pids.is_empty() {
+        return;
+    }
+    let mut exes: HashMap<u32, String> = HashMap::new();
+    if platform == Platform::Mac {
+        let list: Vec<u32> = pids.iter().copied().collect();
+        if let Ok(out) = runner.run(&ps_comm_argv(&list)) {
+            exes = parse_ps_comm(&out);
+        }
+    } else {
+        for &pid in &pids {
+            if let Some(exe) = proc_exe(pid) {
+                exes.insert(pid, exe);
+            }
+        }
+    }
+    for row in rows {
+        if let Some(pid) = row.pid {
+            row.exe = exes.get(&pid).cloned();
+        }
+    }
+}
+
+/// `/proc/PID/exe` (Linux; `None` where it is not readable).
+pub fn proc_exe(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Collect on a worker thread; the snapshot arrives on the channel.
+pub fn spawn_collect() -> Receiver<Snapshot> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let snap = collect_with(Platform::current(), &SystemRunner, &proc_exe);
+        let _ = tx.send(snap);
+    });
+    rx
+}
+
+// ------------------------------------------------------- cwd and ending
+
+/// The working folder of a process, or why it cannot be known.
+pub fn cwd_of(platform: Platform, pid: u32, runner: &dyn Runner) -> Result<PathBuf, String> {
+    let found = match platform {
+        Platform::Windows => {
+            return Err(t(
+                "Windows에서는 프로세스의 작업 폴더를 알 수 없음",
+                "The working folder of a process is not available on Windows",
+            )
+            .into());
+        }
+        Platform::Linux => std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|e| {
+            crate::tr!(
+                "작업 폴더를 읽을 수 없음: {e}",
+                "Cannot read the working folder: {e}"
+            )
+        })?,
+        Platform::Mac => {
+            let out = runner.run(&lsof_cwd_argv(pid)).map_err(|e| match e {
+                RunError::Missing => t("lsof를 찾을 수 없음", "lsof was not found").to_string(),
+                RunError::Failed(why) => why,
+            })?;
+            parse_lsof_cwd(&out).ok_or_else(|| {
+                t(
+                    "작업 폴더를 읽을 수 없음 (권한 없음?)",
+                    "Cannot read the working folder (not permitted?)",
+                )
+                .to_string()
+            })?
+        }
+    };
+    if found.is_dir() {
+        Ok(found)
+    } else {
+        Err(crate::tr!(
+            "폴더가 없음: {}",
+            "No such folder: {}",
+            found.display()
+        ))
+    }
+}
+
+/// Ask a process to end. The guards come first; an error is the text of
+/// the command (`Operation not permitted`).
+pub fn kill_process(
+    platform: Platform,
+    pid: u32,
+    own: u32,
+    runner: &dyn Runner,
+) -> Result<(), String> {
+    if let Some(why) = kill_refusal(pid, own) {
+        return Err(why.into());
+    }
+    match runner.run(&kill_argv(platform, pid)) {
+        Ok(_) => Ok(()),
+        Err(RunError::Missing) => Err(t("종료 명령을 찾을 수 없음", "kill was not found").into()),
+        Err(RunError::Failed(why)) => Err(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A runner that answers from a table and remembers what was asked.
+    struct Fake {
+        answers: Vec<(Vec<String>, Result<String, RunError>)>,
+        asked: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn new(answers: Vec<(Vec<String>, Result<String, RunError>)>) -> Self {
+            Self {
+                answers,
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Runner for Fake {
+        fn run(&self, argv: &[String]) -> Result<String, RunError> {
+            self.asked.lock().unwrap().push(argv.to_vec());
+            self.answers
+                .iter()
+                .find(|(a, _)| a == argv)
+                .map_or(Err(RunError::Missing), |(_, r)| r.clone())
+        }
+    }
+
+    const LSOF_TCP: &str = "p123\ncnode\nPTCP\ntIPv4\nn*:3000\nPTCP\ntIPv6\nn[::1]:3000\n\
+p456\ncControlCe\nPTCP\ntIPv4\nn127.0.0.1:7000\nPTCP\ntIPv6\nn*:7000\n\
+p789\ncmy app\nPTCP\ntIPv6\nn[fe80:1::1]:631\n";
+
+    const LSOF_UDP: &str = "p77\ncmDNSResponder\ntIPv4\nPUDP\nn*:5353\ntIPv6\nPUDP\nn*:5353\n\
+tIPv4\nPUDP\nn*:*\ntIPv4\nPUDP\nn10.0.0.2:5000->1.2.3.4:53\n";
+
+    const SS: &str = "\
+udp   UNCONN 0      0       127.0.0.53%lo:53         0.0.0.0:*    users:((\"systemd-resolve\",pid=612,fd=13))
+udp   UNCONN 0      0          0.0.0.0:68            0.0.0.0:*
+udp   UNCONN 0      0                *:53                  *:*    users:((\"dnsmasq\",pid=900,fd=4))
+udp   UNCONN 0      0   [fe80::1]%eth0:546            [::]:*    users:((\"dhclient\",pid=1,fd=5))
+tcp   LISTEN 0      128        0.0.0.0:22            0.0.0.0:*    users:((\"sshd\",pid=100,fd=3))
+tcp   LISTEN 0      128           [::]:22               [::]:*    users:((\"sshd\",pid=100,fd=4))
+tcp   LISTEN 0      511        0.0.0.0:80            0.0.0.0:*    users:((\"nginx\",pid=2001,fd=6),(\"nginx\",pid=2002,fd=6))
+tcp   LISTEN 0      5          0.0.0.0:9000          0.0.0.0:*    users:((\"Web Content\",pid=31,fd=7))
+";
+
+    fn row(proto: Proto, addr: &str, port: u16, pid: Option<u32>, name: &str) -> PortRow {
+        PortRow {
+            proto,
+            addr: addr.into(),
+            port,
+            pid,
+            name: name.into(),
+            exe: None,
+        }
+    }
+
+    #[test]
+    fn endpoints_in_every_spelling() {
+        assert_eq!(parse_endpoint("*:5353"), Some(("*".into(), 5353)));
+        assert_eq!(parse_endpoint("0.0.0.0:68"), Some(("0.0.0.0".into(), 68)));
+        assert_eq!(parse_endpoint("[::1]:8080"), Some(("::1".into(), 8080)));
+        assert_eq!(parse_endpoint("[::]:22"), Some(("::".into(), 22)));
+        assert_eq!(
+            parse_endpoint("[fe80::1]%eth0:546"),
+            Some(("fe80::1%eth0".into(), 546))
+        );
+        assert_eq!(
+            parse_endpoint("127.0.0.53%lo:53"),
+            Some(("127.0.0.53%lo".into(), 53))
+        );
+        assert_eq!(
+            parse_endpoint("10.0.0.2:5000->1.2.3.4:53"),
+            Some(("10.0.0.2".into(), 5000))
+        );
+        assert_eq!(parse_endpoint("*:*"), None);
+        assert_eq!(parse_endpoint("nonsense"), None);
+        assert_eq!(parse_endpoint(":80"), None);
+        assert_eq!(parse_endpoint("*:99999"), None);
+    }
+
+    #[test]
+    fn lsof_field_output_gives_one_row_per_socket() {
+        let rows = parse_lsof_fields(LSOF_TCP);
+        assert_eq!(
+            rows,
+            vec![
+                row(Proto::Tcp, "*", 3000, Some(123), "node"),
+                row(Proto::Tcp6, "::1", 3000, Some(123), "node"),
+                row(Proto::Tcp, "127.0.0.1", 7000, Some(456), "ControlCe"),
+                row(Proto::Tcp6, "*", 7000, Some(456), "ControlCe"),
+                row(Proto::Tcp6, "fe80:1::1", 631, Some(789), "my app"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lsof_udp_skips_unbound_and_takes_the_local_side_of_a_connected_one() {
+        // the fields may come in either order
+        let rows = parse_lsof_fields(LSOF_UDP);
+        assert_eq!(
+            rows,
+            vec![
+                row(Proto::Udp, "*", 5353, Some(77), "mDNSResponder"),
+                row(Proto::Udp6, "*", 5353, Some(77), "mDNSResponder"),
+                row(Proto::Udp, "10.0.0.2", 5000, Some(77), "mDNSResponder"),
+            ]
+        );
+        assert!(parse_lsof_fields("").is_empty());
+        assert!(parse_lsof_fields("p1\ncx\n").is_empty());
+    }
+
+    #[test]
+    fn ss_lines_with_several_users_missing_users_and_interface_suffixes() {
+        let rows = parse_ss(SS);
+        let find = |port: u16| {
+            rows.iter()
+                .filter(move |r| r.port == port)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            find(53)[0],
+            &row(
+                Proto::Udp,
+                "127.0.0.53%lo",
+                53,
+                Some(612),
+                "systemd-resolve"
+            )
+        );
+        assert_eq!(find(53)[1], &row(Proto::Udp, "*", 53, Some(900), "dnsmasq"));
+        assert_eq!(find(68), vec![&row(Proto::Udp, "0.0.0.0", 68, None, "")]);
+        assert_eq!(
+            find(546),
+            vec![&row(Proto::Udp6, "fe80::1%eth0", 546, Some(1), "dhclient")]
+        );
+        assert_eq!(find(22)[1].proto, Proto::Tcp6);
+        let nginx = find(80);
+        assert_eq!(nginx.len(), 2);
+        assert_eq!(nginx[0].pid, Some(2001));
+        assert_eq!(nginx[1].pid, Some(2002));
+        assert_eq!(find(9000)[0].name, "Web Content");
+        // a header, an empty line and an unknown netid are not rows
+        assert!(
+            parse_ss(
+                "Netid State Recv-Q Send-Q Local Address:Port Peer\n\nraw UNCONN 0 0 *:1 *:*\n"
+            )
+            .is_empty()
+        );
+    }
+
+    const NETSTAT: &str = "
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1032
+  TCP    [::]:445               [::]:0                 LISTENING       4
+  TCP    127.0.0.1:50000        127.0.0.1:50001        ESTABLISHED     777
+  UDP    0.0.0.0:123            *:*                                    2200
+  UDP    [::]:5353              *:*                                    2201
+";
+
+    const TASKLIST: &str = "\
+\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"
+\"svchost.exe\",\"1032\",\"Services\",\"0\",\"12,044 K\"
+\"System\",\"4\",\"Services\",\"0\",\"148 K\"
+\"한글 앱.exe\",\"2200\",\"Console\",\"1\",\"1 K\"
+\"we\"\"ird.exe\",\"2201\",\"Console\",\"1\",\"1 K\"
+";
+
+    #[test]
+    fn netstat_keeps_listening_tcp_and_udp_rows() {
+        assert_eq!(
+            parse_netstat(NETSTAT),
+            vec![
+                (Proto::Tcp, "0.0.0.0".to_string(), 135, 1032),
+                (Proto::Tcp6, "::".to_string(), 445, 4),
+                (Proto::Udp, "0.0.0.0".to_string(), 123, 2200),
+                (Proto::Udp6, "::".to_string(), 5353, 2201),
+            ]
+        );
+    }
+
+    #[test]
+    fn tasklist_csv_maps_pid_to_name_with_commas_and_quotes() {
+        let m = parse_tasklist(TASKLIST);
+        assert_eq!(m[&1032], "svchost.exe");
+        assert_eq!(m[&2200], "한글 앱.exe");
+        assert_eq!(m[&2201], "we\"ird.exe");
+        assert_eq!(m.len(), 5);
+    }
+
+    #[test]
+    fn ps_and_lsof_cwd_output() {
+        let m = parse_ps_comm("  123 /usr/sbin/my daemon\n 45 /bin/zsh\nbad line\n");
+        assert_eq!(m[&123], "/usr/sbin/my daemon");
+        assert_eq!(m[&45], "/bin/zsh");
+        assert_eq!(
+            parse_lsof_cwd("p123\nfcwd\nn/Users/x/my project\n"),
+            Some(PathBuf::from("/Users/x/my project"))
+        );
+        assert_eq!(parse_lsof_cwd("p123\n"), None);
+    }
+
+    #[test]
+    fn commands_are_built_without_a_shell() {
+        assert_eq!(
+            lsof_tcp_argv(),
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"]
+        );
+        assert_eq!(lsof_udp_argv(), ["lsof", "-nP", "-iUDP", "-FpcnPt"]);
+        assert_eq!(ss_argv(), ["ss", "-H", "-tulpn"]);
+        assert_eq!(netstat_argv(), ["netstat", "-ano"]);
+        assert_eq!(tasklist_argv(), ["tasklist", "/FO", "CSV", "/NH"]);
+        assert_eq!(
+            ps_comm_argv(&[1, 22, 333]),
+            ["ps", "-o", "pid=,comm=", "-p", "1,22,333"]
+        );
+        assert_eq!(
+            lsof_cwd_argv(42),
+            ["lsof", "-a", "-p", "42", "-d", "cwd", "-Fn"]
+        );
+        assert_eq!(kill_argv(Platform::Linux, 42), ["kill", "-TERM", "42"]);
+        assert_eq!(kill_argv(Platform::Mac, 42), ["kill", "-TERM", "42"]);
+        assert_eq!(kill_argv(Platform::Windows, 42), ["taskkill", "/PID", "42"]);
+    }
+
+    #[test]
+    fn the_guards_refuse_pid_0_1_and_ourselves() {
+        assert!(kill_refusal(0, 500).is_some());
+        assert!(kill_refusal(1, 500).is_some());
+        assert!(kill_refusal(500, 500).is_some());
+        assert!(kill_refusal(501, 500).is_none());
+        let fake = Fake::new(vec![]);
+        assert!(kill_process(Platform::Linux, 1, 500, &fake).is_err());
+        assert!(kill_process(Platform::Linux, 500, 500, &fake).is_err());
+        assert!(fake.asked.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn ending_a_process_runs_the_command_and_reports_its_error() {
+        let ok = Fake::new(vec![(kill_argv(Platform::Linux, 77), Ok(String::new()))]);
+        assert_eq!(kill_process(Platform::Linux, 77, 500, &ok), Ok(()));
+        let denied = Fake::new(vec![(
+            kill_argv(Platform::Linux, 77),
+            Err(RunError::Failed("kill: 77: Operation not permitted".into())),
+        )]);
+        assert_eq!(
+            kill_process(Platform::Linux, 77, 500, &denied),
+            Err("kill: 77: Operation not permitted".to_string())
+        );
+        let none = Fake::new(vec![]);
+        assert!(kill_process(Platform::Linux, 77, 500, &none).is_err());
+    }
+
+    #[test]
+    fn rows_are_deduped_and_sorted_by_port() {
+        let a = row(Proto::Tcp, "*", 80, Some(1), "a");
+        let rows = dedupe_sort(vec![
+            row(Proto::Tcp, "*", 9000, Some(2), "b"),
+            a.clone(),
+            a.clone(),
+            row(Proto::Tcp6, "::", 80, Some(1), "a"),
+            row(Proto::Tcp, "*", 22, None, ""),
+        ]);
+        assert_eq!(
+            rows.iter().map(|r| (r.port, r.proto)).collect::<Vec<_>>(),
+            [
+                (22, Proto::Tcp),
+                (80, Proto::Tcp),
+                (80, Proto::Tcp6),
+                (9000, Proto::Tcp)
+            ]
+        );
+    }
+
+    #[test]
+    fn mac_collects_tcp_and_udp_and_the_exe_with_one_ps() {
+        let fake = Fake::new(vec![
+            (lsof_tcp_argv(), Ok(LSOF_TCP.into())),
+            (lsof_udp_argv(), Ok(LSOF_UDP.into())),
+            (
+                ps_comm_argv(&[77, 123, 456, 789]),
+                Ok("  77 /usr/sbin/mDNSResponder\n 123 /usr/local/bin/node\n".into()),
+            ),
+        ]);
+        let snap = collect_with(Platform::Mac, &fake, &|_| None);
+        assert!(snap.notes.is_empty(), "{:?}", snap.notes);
+        assert_eq!(snap.rows.len(), 8);
+        assert_eq!(snap.rows[0].port, 631);
+        let node = snap.rows.iter().find(|r| r.pid == Some(123)).unwrap();
+        assert_eq!(node.exe.as_deref(), Some("/usr/local/bin/node"));
+        let mine = snap.rows.iter().find(|r| r.pid == Some(456)).unwrap();
+        assert_eq!(mine.exe, None);
+    }
+
+    #[test]
+    fn linux_uses_ss_and_proc_for_the_exe() {
+        let fake = Fake::new(vec![(ss_argv(), Ok(SS.into()))]);
+        let snap = collect_with(Platform::Linux, &fake, &|pid| {
+            (pid == 100).then(|| "/usr/sbin/sshd".to_string())
+        });
+        assert!(snap.notes.is_empty());
+        let ssh = snap.rows.iter().find(|r| r.pid == Some(100)).unwrap();
+        assert_eq!(ssh.exe.as_deref(), Some("/usr/sbin/sshd"));
+        let nobody = snap.rows.iter().find(|r| r.pid.is_none()).unwrap();
+        assert_eq!(nobody.port, 68);
+    }
+
+    #[test]
+    fn linux_without_ss_falls_back_to_lsof_and_without_both_says_so() {
+        let fake = Fake::new(vec![
+            (lsof_tcp_argv(), Ok(LSOF_TCP.into())),
+            (lsof_udp_argv(), Ok(String::new())),
+        ]);
+        let snap = collect_with(Platform::Linux, &fake, &|_| None);
+        assert_eq!(snap.rows.len(), 5);
+        assert!(snap.notes.is_empty());
+        let none = Fake::new(vec![]);
+        let snap = collect_with(Platform::Linux, &none, &|_| None);
+        assert!(snap.rows.is_empty());
+        assert_eq!(snap.notes.len(), 1, "a clear message, not a panic");
+    }
+
+    #[test]
+    fn a_failing_command_becomes_a_note() {
+        let fake = Fake::new(vec![
+            (lsof_tcp_argv(), Err(RunError::Failed("lsof: boom".into()))),
+            (lsof_udp_argv(), Ok(LSOF_UDP.into())),
+        ]);
+        let snap = collect_with(Platform::Mac, &fake, &|_| None);
+        assert_eq!(snap.notes, ["lsof: boom"]);
+        assert_eq!(snap.rows.len(), 3);
+        let fake = Fake::new(vec![(ss_argv(), Err(RunError::Failed("ss: no".into())))]);
+        let snap = collect_with(Platform::Linux, &fake, &|_| None);
+        assert_eq!(snap.notes, ["ss: no"]);
+    }
+
+    #[test]
+    fn windows_joins_netstat_with_tasklist_by_pid() {
+        let fake = Fake::new(vec![
+            (netstat_argv(), Ok(NETSTAT.into())),
+            (tasklist_argv(), Ok(TASKLIST.into())),
+        ]);
+        let snap = collect_with(Platform::Windows, &fake, &|_| None);
+        assert!(snap.notes.is_empty());
+        assert_eq!(snap.rows.len(), 4);
+        assert_eq!(snap.rows[0].port, 123);
+        assert_eq!(snap.rows[0].name, "한글 앱.exe");
+        let smb = snap.rows.iter().find(|r| r.port == 445).unwrap();
+        assert_eq!((smb.proto, smb.name.as_str()), (Proto::Tcp6, "System"));
+        // no tasklist: the rows stay, the names are empty, a note says why
+        let fake = Fake::new(vec![(netstat_argv(), Ok(NETSTAT.into()))]);
+        let snap = collect_with(Platform::Windows, &fake, &|_| None);
+        assert_eq!(snap.rows.len(), 4);
+        assert_eq!(snap.notes.len(), 1);
+    }
+
+    #[test]
+    fn the_working_folder_is_not_known_on_windows() {
+        let fake = Fake::new(vec![]);
+        assert!(cwd_of(Platform::Windows, 5, &fake).is_err());
+        assert!(fake.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mac_asks_lsof_for_the_working_folder_and_checks_it_is_a_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("it's 한글 dir");
+        std::fs::create_dir(&dir).unwrap();
+        let ans = format!("p9\nfcwd\nn{}\n", dir.display());
+        let fake = Fake::new(vec![(lsof_cwd_argv(9), Ok(ans))]);
+        assert_eq!(cwd_of(Platform::Mac, 9, &fake), Ok(dir.clone()));
+        let gone = format!("p9\nfcwd\nn{}\n", t.path().join("gone").display());
+        let fake = Fake::new(vec![(lsof_cwd_argv(9), Ok(gone))]);
+        assert!(cwd_of(Platform::Mac, 9, &fake).is_err());
+        let fake = Fake::new(vec![(lsof_cwd_argv(9), Ok("p9\n".into()))]);
+        assert!(cwd_of(Platform::Mac, 9, &fake).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reads_the_working_folder_from_proc() {
+        let here = std::env::current_dir().unwrap();
+        let got = cwd_of(Platform::Linux, std::process::id(), &Fake::new(vec![])).unwrap();
+        assert!(crate::platform::same_dir(&got, &here));
+    }
+
+    /// The real tools, against a listener of this test (skipped where the
+    /// tool is not installed).
+    #[cfg(unix)]
+    #[test]
+    fn the_real_command_finds_a_listener_of_this_process() {
+        let tool = if cfg!(target_os = "macos") {
+            "lsof"
+        } else {
+            "ss"
+        };
+        if SystemRunner.run(&[tool.into(), "-v".into()]) == Err(RunError::Missing) {
+            eprintln!("skipped: {tool} is not installed");
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let snap = collect_with(Platform::current(), &SystemRunner, &proc_exe);
+        let me = std::process::id();
+        let found = snap
+            .rows
+            .iter()
+            .find(|r| r.port == port && r.proto == Proto::Tcp)
+            .unwrap_or_else(|| panic!("port {port} not in {:?} {:?}", snap.rows, snap.notes));
+        assert_eq!(found.pid, Some(me));
+        assert_eq!(found.addr, "127.0.0.1");
+        drop(l);
+    }
+}
