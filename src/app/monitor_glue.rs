@@ -86,7 +86,6 @@ impl App {
     /// The two-button question before a process is asked to end: a bare
     /// Enter cancels.
     pub(super) fn ask_kill(&mut self, pid: u32, name: &str, port: Option<u16>) {
-        let name = if name.is_empty() { "-" } else { name };
         let signal = if cfg!(windows) {
             crate::i18n::t(
                 "taskkill로 종료를 요청합니다",

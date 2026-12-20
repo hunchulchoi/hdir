@@ -70,7 +70,11 @@ pub struct MonitorPane {
 impl MonitorPane {
     /// The real thing: this computer, sampled every second on a worker.
     pub fn open(tab: Tab) -> Self {
-        let worker = Worker::spawn(monitor::system_sampler, Duration::from_secs(1));
+        let worker = Worker::spawn(
+            monitor::system_sampler,
+            Duration::from_secs(1),
+            tab != Tab::Ports,
+        );
         let ports = PortsPane::deferred(
             Box::new(ports::spawn_collect),
             Arc::new(SystemRunner::default()),
@@ -141,8 +145,14 @@ impl MonitorPane {
     /// Take what the workers sent; true when something visible changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
-        if let Some(s) = self.worker.latest() {
+        if let Some(mut s) = self.worker.latest() {
             let keep = self.selected().map(|p| p.pid);
+            // a sample taken without them: the list stays as it was
+            if s.procs_skipped
+                && let Some(old) = self.snap.as_mut()
+            {
+                s.procs = std::mem::take(&mut old.procs);
+            }
             self.snap = Some(s);
             self.rebuild(keep);
             changed = true;
@@ -151,6 +161,9 @@ impl MonitorPane {
     }
 
     fn enter_tab(&mut self) {
+        // the processes cost a refresh of their own: only the tabs that
+        // show them ask for it
+        self.worker.want_procs(self.tab != Tab::Ports);
         if self.tab == Tab::Ports {
             self.ports.refresh();
         }
@@ -262,21 +275,32 @@ impl MonitorPane {
                 }
                 _ => {}
             }
-        } else if key.modifiers.is_empty() {
+        } else if plain {
             match key.code {
                 KeyCode::Char('/') => {
                     self.typing = true;
                     return Outcome::None;
                 }
-                KeyCode::Char('c') => return self.sort_by(SortKey::Cpu),
-                KeyCode::Char('m') => return self.sort_by(SortKey::Mem),
-                KeyCode::Char('p') => return self.sort_by(SortKey::Pid),
-                KeyCode::Char('n') => return self.sort_by(SortKey::Name),
+                KeyCode::Char('>') => return self.step_sort(1),
+                KeyCode::Char('<') => return self.step_sort(-1),
+                KeyCode::Char('=') => return self.reverse_sort(),
                 KeyCode::F(8) | KeyCode::Delete => return self.kill_request(),
                 _ => {}
             }
         }
         let action = lookup(key, km);
+        // a plain character is text for the filter, whatever the keymap
+        // makes of it (`q` quits and `d` deletes in some presets); only the
+        // cursor keys of a preset keep their job
+        if let KeyCode::Char(c) = key.code
+            && plain
+            && !c.is_control()
+            && !ports_view::is_cursor_action(action)
+        {
+            self.typing = true;
+            self.push_filter(c);
+            return Outcome::None;
+        }
         match action {
             Some(Action::CursorUp) => self.move_by(-1),
             Some(Action::CursorDown) => self.move_by(1),
@@ -291,15 +315,6 @@ impl MonitorPane {
                 };
             }
             Some(Action::Delete) => return self.kill_request(),
-            None if plain && !self.typing => {
-                // typing starts the filter (a key with an action does that action)
-                if let KeyCode::Char(c) = key.code
-                    && !c.is_control()
-                {
-                    self.typing = true;
-                    self.push_filter(c);
-                }
-            }
             other => return self.common_key(other).unwrap_or(Outcome::None),
         }
         Outcome::None
@@ -312,14 +327,22 @@ impl MonitorPane {
         }
     }
 
-    fn sort_by(&mut self, key: SortKey) -> Outcome {
+    /// `>` and `<`: the next and the previous sort key (CPU, memory, PID,
+    /// name), each in its natural order.
+    fn step_sort(&mut self, by: isize) -> Outcome {
+        const KEYS: [SortKey; 4] = [SortKey::Cpu, SortKey::Mem, SortKey::Pid, SortKey::Name];
+        let at = KEYS.iter().position(|&k| k == self.sort).unwrap_or(0) as isize;
         let keep = self.selected().map(|p| p.pid);
-        if self.sort == key {
-            self.reverse = !self.reverse;
-        } else {
-            self.sort = key;
-            self.reverse = false;
-        }
+        self.sort = KEYS[(at + by).rem_euclid(KEYS.len() as isize) as usize];
+        self.reverse = false;
+        self.rebuild(keep);
+        Outcome::None
+    }
+
+    /// `=`: the other direction.
+    fn reverse_sort(&mut self) -> Outcome {
+        let keep = self.selected().map(|p| p.pid);
+        self.reverse = !self.reverse;
         self.rebuild(keep);
         Outcome::None
     }
@@ -401,7 +424,7 @@ pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
             ("F8".into(), t("종료", "end")),
             ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
-            ("c m p n".into(), t("정렬", "sort")),
+            ("< > =".into(), t("정렬", "sort")),
             view,
             panel,
         ],
@@ -883,14 +906,7 @@ mod tests {
     }
 
     fn proc(pid: u32, user: &str, name: &str, cpu: f32, mem: u64) -> ProcSnap {
-        ProcSnap {
-            pid,
-            user: user.into(),
-            cpu,
-            mem,
-            name: name.into(),
-            cmd: String::new(),
-        }
+        ProcSnap::new(pid, user.into(), cpu, mem, name.into(), String::new())
     }
 
     fn procs() -> Vec<ProcSnap> {
@@ -944,6 +960,7 @@ mod tests {
             uptime: 93_784,
             procs: procs(),
             error: None,
+            procs_skipped: false,
         }
     }
 
@@ -1302,31 +1319,118 @@ mod tests {
     // ------------------------------------------------------- processes
 
     #[test]
-    fn the_processes_are_listed_busiest_first_and_the_sort_keys_reverse() {
+    fn the_processes_are_listed_busiest_first_and_the_sort_keys_step_and_reverse() {
         let mut r = rig(Tab::Processes);
         r.feed(snap(true));
         assert_eq!(pids(&r), [10, 20, 77, 30, me(), 1, 5]);
         assert_eq!(r.pane.sort(), (SortKey::Cpu, false));
-        // the same key again reverses
-        r.key(KeyCode::Char('c'));
+        // = reverses
+        r.key(KeyCode::Char('='));
         assert_eq!(r.pane.sort(), (SortKey::Cpu, true));
         assert_eq!(pids(&r), [5, 1, me(), 30, 77, 20, 10]);
-        // another key starts in its own natural order
-        r.key(KeyCode::Char('m'));
+        // > steps CPU -> MEM -> PID -> NAME, each in its natural order
+        r.key(KeyCode::Char('>'));
         assert_eq!(r.pane.sort(), (SortKey::Mem, false));
         assert_eq!(pids(&r)[..2], [10, 5]);
-        r.key(KeyCode::Char('m'));
+        r.key(KeyCode::Char('='));
         assert_eq!(r.pane.sort(), (SortKey::Mem, true));
         assert_eq!(pids(&r)[0], 1);
-        r.key(KeyCode::Char('p'));
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
         assert_eq!(pids(&r)[..3], [1, 5, 10]);
-        r.key(KeyCode::Char('p'));
+        r.key(KeyCode::Char('='));
         assert_eq!(pids(&r)[0], 77.max(me()));
-        r.key(KeyCode::Char('n'));
+        r.key(KeyCode::Char('>'));
         assert_eq!(r.pane.sort(), (SortKey::Name, false));
         assert_eq!(pids(&r)[0], 20, "alpha");
-        r.key(KeyCode::Char('n'));
+        r.key(KeyCode::Char('='));
         assert_eq!(pids(&r)[0], 30, "zsh");
+        // it goes round
+        r.key(KeyCode::Char('>'));
+        assert_eq!(r.pane.sort(), (SortKey::Cpu, false));
+        // < steps back
+        r.key(KeyCode::Char('<'));
+        assert_eq!(r.pane.sort(), (SortKey::Name, false));
+        r.key(KeyCode::Char('<'));
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
+        // the shifted keys of a keyboard come with the Shift flag
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.sort(), (SortKey::Mem, false));
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('>'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.sort(), (SortKey::Pid, false));
+        assert!(r.pane.filter().is_empty() && !r.pane.typing());
+    }
+
+    #[test]
+    fn letters_and_digits_never_sort_they_start_the_filter() {
+        for word in ["nginx", "cmpn", "qemu", "mysql", "python3", "9p"] {
+            let mut r = rig(Tab::Processes);
+            r.feed(snap(true));
+            assert_eq!(
+                r.key(KeyCode::Char(word.chars().next().unwrap())),
+                Outcome::None
+            );
+            assert!(r.pane.typing(), "{word}");
+            r.chars(&word[1..]);
+            assert_eq!(r.pane.filter(), word);
+            assert_eq!(r.pane.sort(), (SortKey::Cpu, false), "{word}: no sort");
+            assert_eq!(r.pane.tab(), Tab::Processes, "{word}: the pane is open");
+        }
+        // typed text with a capital and a Shift flag
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.pane.key(
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            &km(),
+        );
+        assert_eq!(r.pane.filter(), "N");
+    }
+
+    #[test]
+    fn q_and_the_other_keys_of_the_vim_preset_are_text_in_both_filter_tabs() {
+        let vim = Keymap::preset("vim").unwrap();
+        for tab in [Tab::Processes, Tab::Ports] {
+            for km in [km(), vim.clone()] {
+                // q (quit in both presets), d (delete in vim), v (view in vim)
+                for word in ["qemu", "dev", "vim"] {
+                    let mut r = rig(tab);
+                    r.feed(snap(true));
+                    r.pane.tick();
+                    for c in word.chars() {
+                        let out = r
+                            .pane
+                            .key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &km);
+                        assert_eq!(out, Outcome::None, "{tab:?} {word} {c}");
+                    }
+                    assert!(!r.pane.full, "{tab:?} {word}: no full screen");
+                    let typed = match tab {
+                        Tab::Processes => r.pane.filter().to_string(),
+                        _ => r.pane.ports().filter().to_string(),
+                    };
+                    assert_eq!(typed, word, "{tab:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_keys_of_the_vim_preset_still_move() {
+        let vim = Keymap::preset("vim").unwrap();
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        let down = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        r.pane.key(down, &vim);
+        assert_eq!(r.pane.selected().unwrap().pid, 20);
+        assert!(!r.pane.typing());
+        let up = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        r.pane.key(up, &vim);
+        assert_eq!(r.pane.selected().unwrap().pid, 10);
     }
 
     #[test]
@@ -1335,10 +1439,13 @@ mod tests {
         r.feed(snap(true));
         let s = draw(&mut r.pane, 100, 14);
         assert!(s.contains("PID") && s.contains("CPU%▼"), "{s}");
-        r.key(KeyCode::Char('c'));
+        r.key(KeyCode::Char('='));
         assert!(draw(&mut r.pane, 100, 14).contains("CPU%▲"));
-        r.key(KeyCode::Char('p'));
+        r.key(KeyCode::Char('>'));
+        r.key(KeyCode::Char('>'));
         assert!(draw(&mut r.pane, 100, 14).contains("PID▲"));
+        r.key(KeyCode::Char('='));
+        assert!(draw(&mut r.pane, 100, 14).contains("PID▼"));
     }
 
     #[test]
@@ -1611,6 +1718,7 @@ mod tests {
             p.contains("F8") && p.contains('/') && p.contains("[ ]"),
             "{p}"
         );
+        assert!(p.contains("< > =") && !p.contains("c m p n"), "{p}");
         let o = hint(&km(), 200, Tab::Overview);
         assert!(o.contains("[ ]") && o.contains("Esc"), "{o}");
         assert!(hint(&km(), 200, Tab::Ports).contains("[ ]"));
@@ -1619,7 +1727,7 @@ mod tests {
     struct Fake(Arc<AtomicUsize>);
 
     impl Sampler for Fake {
-        fn sample(&mut self) -> Snapshot {
+        fn sample(&mut self, _procs: bool) -> Snapshot {
             snap(true)
         }
     }
@@ -1628,6 +1736,109 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+
+    /// Remembers what each sample was asked for.
+    struct Rec(Arc<Mutex<Vec<bool>>>);
+
+    impl Sampler for Rec {
+        fn sample(&mut self, procs: bool) -> Snapshot {
+            self.0.lock().unwrap().push(procs);
+            Snapshot::default()
+        }
+    }
+
+    fn counting_pane(tab: Tab) -> (MonitorPane, Arc<Mutex<Vec<bool>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let worker = Worker::spawn(
+            move || Box::new(Rec(s)),
+            Duration::from_millis(5),
+            tab != Tab::Ports,
+        );
+        let ports = PortsPane::deferred(
+            Box::new(|| mpsc::channel::<PortSnap>().1),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        );
+        (MonitorPane::with_parts(worker, ports, tab), seen)
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn no_process_refresh_happens_while_the_ports_tab_is_shown() {
+        let (mut pane, seen) = counting_pane(Tab::Ports);
+        wait_until("samples", || seen.lock().unwrap().len() >= 3);
+        assert!(
+            seen.lock().unwrap().iter().all(|&p| !p),
+            "ports: no processes"
+        );
+        // the processes tab wants them
+        pane.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), &km());
+        assert_eq!(pane.tab(), Tab::Overview);
+        wait_until("a sample with them", || {
+            seen.lock().unwrap().contains(&true)
+        });
+        // and the ports tab again does not
+        pane.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), &km());
+        assert_eq!(pane.tab(), Tab::Ports);
+        std::thread::sleep(Duration::from_millis(40));
+        let n = seen.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(60));
+        let all = seen.lock().unwrap().clone();
+        assert!(all.len() > n && all[n..].iter().all(|&p| !p), "{all:?}");
+    }
+
+    #[test]
+    fn a_pane_that_starts_on_a_process_tab_wants_them_from_the_first_sample() {
+        let (_pane, seen) = counting_pane(Tab::Processes);
+        wait_until("a sample", || !seen.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap()[0]);
+    }
+
+    #[test]
+    fn a_sample_without_processes_keeps_the_list_the_pane_had() {
+        let mut r = rig(Tab::Processes);
+        r.feed(snap(true));
+        r.key(KeyCode::Down);
+        let sel = r.pane.selected().unwrap().pid;
+        let mut later = snap(true);
+        later.procs.clear();
+        later.procs_skipped = true;
+        r.feed(later);
+        assert_eq!(pids(&r).len(), 7, "the list stays");
+        assert_eq!(r.pane.selected().unwrap().pid, sel);
+        // the overview numbers are the new ones
+        assert!(!r.pane.snapshot().unwrap().procs.is_empty());
+    }
+
+    #[test]
+    fn the_busiest_five_of_thousands_are_the_same_as_the_sorted_ones() {
+        let many: Vec<ProcSnap> = (0..5000u32)
+            .map(|i| {
+                proc(
+                    i + 1,
+                    "u",
+                    &format!("p{i}"),
+                    ((i * 7919) % 1000) as f32 / 10.0,
+                    1,
+                )
+            })
+            .collect();
+        let top: Vec<u32> = crate::monitor::top_by_cpu(&many, 5)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        let order = crate::monitor::sort_order(&many, SortKey::Cpu, false);
+        let want: Vec<u32> = order.iter().take(5).map(|&i| many[i].pid).collect();
+        assert_eq!(top, want);
     }
 
     #[test]
@@ -1640,6 +1851,7 @@ mod tests {
                 Box::new(Fake(l))
             },
             Duration::from_millis(5),
+            true,
         );
         let ports = PortsPane::deferred(
             Box::new(|| mpsc::channel::<PortSnap>().1),

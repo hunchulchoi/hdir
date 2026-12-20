@@ -288,7 +288,20 @@ impl PortsPane {
                 _ => {}
             }
         }
-        match km.lookup(Context::Panel, &key) {
+        let action = km.lookup(Context::Panel, &key);
+        // a plain character is text for the filter, whatever the keymap
+        // makes of it (`q` quits and `d` deletes in some presets); only the
+        // cursor keys of a preset (`j` `k`) keep their job
+        if let KeyCode::Char(c) = key.code
+            && plain
+            && !c.is_control()
+            && !is_cursor_action(action)
+        {
+            self.typing = true;
+            self.push_filter(c);
+            return Outcome::None;
+        }
+        match action {
             Some(Action::CursorUp) => self.move_by(-1),
             Some(Action::CursorDown) => self.move_by(1),
             Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
@@ -302,16 +315,6 @@ impl PortsPane {
             Some(Action::Cancel) if self.full => self.full = false,
             Some(Action::Cancel) => return Outcome::Close,
             Some(Action::SwitchPanel) => return Outcome::Unfocus,
-            // typing starts the filter (a key with an action does that action)
-            None if plain => {
-                if let KeyCode::Char(c) = key.code
-                    && !c.is_control()
-                    && !self.typing
-                {
-                    self.typing = true;
-                    self.push_filter(c);
-                }
-            }
             _ => {}
         }
         Outcome::None
@@ -391,6 +394,17 @@ impl PortsPane {
         let Some(pid) = pid else {
             return Outcome::Notice(no_pid().into());
         };
+        // without its name the process cannot be told from another one
+        // that took the pid later
+        if name.is_empty() {
+            return Outcome::Notice(
+                t(
+                    "프로세스 이름을 알 수 없어 종료하지 않음",
+                    "The process name is unknown: not ended",
+                )
+                .into(),
+            );
+        }
         match ports::kill_refusal(pid, self.own_pid) {
             Some(why) => Outcome::Notice(why.into()),
             None => Outcome::Kill {
@@ -406,6 +420,21 @@ pub fn busy() -> &'static str {
     t(
         "앞선 요청이 아직 끝나지 않음",
         "The last request has not finished yet",
+    )
+}
+
+/// The keys that move the cursor (in a preset they may be letters).
+pub fn is_cursor_action(a: Option<Action>) -> bool {
+    matches!(
+        a,
+        Some(
+            Action::CursorUp
+                | Action::CursorDown
+                | Action::PageUp
+                | Action::PageDown
+                | Action::Home
+                | Action::End
+        )
     )
 }
 

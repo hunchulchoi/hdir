@@ -109,14 +109,14 @@ fn procs_env(procs: Vec<ProcSnap>) -> (TempDir, App, Arc<Spy>, std::sync::mpsc::
 }
 
 fn proc(pid: u32, name: &str) -> ProcSnap {
-    ProcSnap {
+    ProcSnap::new(
         pid,
-        user: "hun".into(),
-        cpu: 1.0 + pid as f32 / 1000.0,
-        mem: 1000,
-        name: name.into(),
-        cmd: String::new(),
-    }
+        "hun".into(),
+        1.0 + pid as f32 / 1000.0,
+        1000,
+        name.into(),
+        String::new(),
+    )
 }
 
 fn env_with(snap: Snapshot) -> (TempDir, App, Arc<Spy>) {
@@ -610,7 +610,7 @@ fn closing_the_monitor_ends_its_sampling_thread() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Live(Arc<AtomicUsize>);
     impl crate::monitor::Sampler for Live {
-        fn sample(&mut self) -> Sample {
+        fn sample(&mut self, _procs: bool) -> Sample {
             Sample::default()
         }
     }
@@ -628,6 +628,7 @@ fn closing_the_monitor_ends_its_sampling_thread() {
             Box::new(Live(l))
         },
         Duration::from_millis(5),
+        true,
     );
     let spy = Arc::new(Spy::default());
     let mut p = MonitorPane::with_parts(
@@ -643,4 +644,15 @@ fn closing_the_monitor_ends_its_sampling_thread() {
     wait_status(&mut app, "thread still sampling", |_| {
         live.load(Ordering::SeqCst) == 0
     });
+}
+
+#[test]
+fn a_process_without_a_name_is_refused_early_with_that_reason() {
+    let (_t, mut app, spy, _tx) = procs_env(vec![proc(800, "")]);
+    press(&mut app, KeyCode::F(8));
+    assert!(app.dialog.is_none(), "no question");
+    let said = app.status.clone().unwrap_or_default();
+    assert!(said.contains(crate::i18n::t("이름", "name")), "{said}");
+    assert!(!said.contains(crate::i18n::t("다른 프로세스", "another process")));
+    assert!(spy.asked.lock().unwrap().is_empty());
 }
