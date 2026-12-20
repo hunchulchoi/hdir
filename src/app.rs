@@ -43241,10 +43241,11 @@ mod tests {
             app.aliases.add("gosub", "cd sub").unwrap();
             app.run_command_line("gosub");
             assert!(app.pending_shell.is_none());
-            let sub = d.path().join("sub");
+            // macOS: the temp folder is behind a link, and cd resolves it
+            let sub = d.path().join("sub").canonicalize().unwrap();
             wait_until("the panel is in sub", || {
                 app.tick();
-                app.active_panel().cwd == sub
+                app.active_panel().cwd.canonicalize().ok().as_ref() == Some(&sub)
             });
         }
 
