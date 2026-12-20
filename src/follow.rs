@@ -69,6 +69,12 @@ enum Seq {
 const HSTEP: usize = 8;
 
 #[derive(Debug)]
+enum LineFilter {
+    Regex(Regex),
+    Json(crate::ndjson::FieldFilter),
+}
+
+#[derive(Debug)]
 pub struct Follow {
     lines: VecDeque<Line>,
     /// Sequence number of `lines[0]`; the n-th line ever made has number n.
@@ -85,7 +91,10 @@ pub struct Follow {
     cut: bool,
     cur_w: usize,
 
-    filter: Option<(String, Regex)>,
+    filter: Option<(String, LineFilter)>,
+    /// Render JSON object lines as colored one-line summaries (auto for `.jsonl`/`.ndjson`,
+    /// toggled with `ToggleJson`).
+    pub json_mode: bool,
     /// A new filter is still going through the older lines: those below this
     /// number have not been looked at (and are not in `shown`).
     scan_low: Option<u64>,
@@ -112,10 +121,12 @@ impl Default for Follow {
     }
 }
 
-fn passes(filter: &Option<(String, Regex)>, line: &Line) -> bool {
+fn passes(filter: &Option<(String, LineFilter)>, line: &Line) -> bool {
     match filter {
         None => true,
-        Some((_, re)) => line.kind == LineKind::Marker || re.is_match(&line.text),
+        Some(_) if line.kind == LineKind::Marker => true,
+        Some((_, LineFilter::Regex(re))) => re.is_match(&line.text),
+        Some((_, LineFilter::Json(ff))) => ff.matches_line(&line.text),
     }
 }
 
@@ -162,6 +173,7 @@ impl Follow {
             cut: false,
             cur_w: 0,
             filter: None,
+            json_mode: false,
             scan_low: None,
             query: None,
             match_seq: None,
@@ -634,7 +646,11 @@ impl Follow {
                 .collect();
             return Ok(());
         }
-        self.filter = Some((pat.to_string(), build(pat)?));
+        let compiled = match crate::ndjson::parse_filter(pat) {
+            Some(ff) => LineFilter::Json(ff),
+            None => LineFilter::Regex(build(pat)?),
+        };
+        self.filter = Some((pat.to_string(), compiled));
         self.shown.clear();
         self.scan_low = Some(self.next_seq());
         Ok(())
@@ -678,11 +694,16 @@ impl Follow {
         self.filter.as_ref().map(|(p, _)| p.as_str())
     }
 
+    pub fn toggle_json(&mut self) {
+        self.json_mode = !self.json_mode;
+    }
+
     /// Where the filter matches in `text` (for highlighting).
     pub fn filter_ranges(&self, text: &str) -> Vec<Range<usize>> {
-        self.filter
-            .as_ref()
-            .map_or_else(Vec::new, |(_, re)| ranges(re, text))
+        match self.filter.as_ref() {
+            Some((_, LineFilter::Regex(re))) => ranges(re, text),
+            _ => Vec::new(),
+        }
     }
 
     // ------------------------------------------------------------- search

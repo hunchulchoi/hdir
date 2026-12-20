@@ -160,6 +160,8 @@ pub enum Action {
     ToggleEqual,
     /// Viewer: formatted Markdown / its source.
     ToggleMarkdown,
+    /// Viewer / Follow: toggle or cycle JSON Lines (NDJSON) formatted view.
+    ToggleJson,
     /// Tree: open / close the folder under the cursor.
     Expand,
     Collapse,
@@ -496,6 +498,8 @@ const MDIR_VIEWER: &[(Action, &[&str])] = &[
     (A::Search, &["/"]),
     (A::SearchNext, &["n"]),
     (A::ToggleMarkdown, &["m"]),
+    (A::ToggleJson, &["J"]),
+    (A::FollowFilter, &["f", "Ctrl+F"]),
     (A::Edit, &["F4"]),
     (A::Help, &["F1"]),
     (A::Quit, &["Esc", "q", "F3", "F10"]),
@@ -637,6 +641,7 @@ const MDIR_FOLLOW: &[(Action, &[&str])] = &[
     // Ctrl too: a Korean keyboard composes the plain letter
     (A::SearchNext, &["n", "Ctrl+N"]),
     (A::FollowFilter, &["f", "Ctrl+F"]),
+    (A::ToggleJson, &["J"]),
     (A::FollowFull, &["Enter", "F3"]),
     (A::SwitchPanel, &["Tab"]),
     (A::Cancel, &["Esc"]),
