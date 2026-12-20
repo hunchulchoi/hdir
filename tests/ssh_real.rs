@@ -949,3 +949,125 @@ fn follows_a_remote_file_and_leaves_no_tail_behind() {
     let (_cleanup, cmd, est) = connect(host);
     follow_a_file(cmd, Arc::clone(&est.session));
 }
+
+// ---- disk usage of a remote folder (HDIR-188): du_remote -> ssh -> du
+
+/// Removes exactly what the du test made (named files, then folders).
+struct DuTmp(Arc<dyn Cmd>, SshTarget, String);
+
+impl Drop for DuTmp {
+    fn drop(&mut self) {
+        let q = String::from_utf8(sh_quote(self.2.as_bytes())).unwrap();
+        let s = format!(
+            "cd -- {q} && rm -f -- 'sub dir/big file' \"한글 it's.txt\" ./-rf du && \
+             rmdir -- 'sub dir'; cd / && rmdir -- {q}"
+        );
+        let _ = self.0.run(&exec_argv(&self.1, s.as_bytes()));
+    }
+}
+
+/// How many processes on the server run `sleep <secs>` (the `[s]` keeps this
+/// check from counting itself).
+fn sleepers(cmd: &Arc<dyn Cmd>, target: &SshTarget, secs: u32) -> usize {
+    let script = format!("ps -ax -o args= | grep -c \"^[s]leep {secs}$\"; true");
+    let out = cmd.run(&exec_argv(target, script.as_bytes()));
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("ps/grep gave {:?} {:?}", out.stdout, out.stderr))
+}
+
+#[test]
+#[ignore = "needs HDIR_SSH_HOST and a reachable ssh server"]
+fn counts_a_remote_folder_with_du_and_leaves_no_du_behind() {
+    use hdir::du::{Msg, Row};
+    use std::time::Duration;
+
+    let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
+    let (_cleanup, cmd, est) = connect(host);
+    let session = Arc::clone(&est.session);
+    let target = session.target.clone();
+    // everything happens inside a folder of its own
+    let made = cmd.run(&exec_argv(&target, b"mktemp -d"));
+    assert_eq!(made.code, Some(0), "mktemp -d failed");
+    let dir = String::from_utf8(made.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string();
+    assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
+    let _cleanup_dir = DuTmp(Arc::clone(&cmd), target.clone(), dir.clone());
+    let qd = String::from_utf8(sh_quote(dir.as_bytes())).unwrap();
+    let on_server = |script: String| {
+        let out = cmd.run(&exec_argv(&target, script.as_bytes()));
+        assert_eq!(out.code, Some(0), "{script}: {:?}", out.stderr);
+    };
+    on_server(format!(
+        "cd -- {qd} && mkdir 'sub dir' && head -c 204800 /dev/zero > 'sub dir/big file' \
+         && head -c 20480 /dev/zero > \"한글 it's.txt\" && head -c 5 /dev/zero > ./-rf"
+    ));
+
+    // 1. the sizes
+    let scan = hdir::du_remote::spawn(Arc::clone(&session), PathBuf::from(&dir));
+    let mut rows: Vec<Row> = Vec::new();
+    let mut end = None;
+    while end.is_none() {
+        let msg = scan
+            .rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a message");
+        if let Msg::End { .. } = &msg {
+            end = Some(msg.clone());
+        }
+        hdir::du::apply(&mut rows, &msg);
+    }
+    assert_eq!(
+        end,
+        Some(Msg::End {
+            cancelled: false,
+            error: None
+        })
+    );
+    let size_of = |name: &str| {
+        rows.iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("{name} in {rows:?}"))
+    };
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r.done && r.errors == 0), "{rows:?}");
+    assert!(size_of("sub dir").size >= 200 * 1024, "{rows:?}");
+    assert!(size_of("한글 it's.txt").size >= 20 * 1024, "{rows:?}");
+    assert!(size_of("-rf").size > 0, "{rows:?}");
+    drop(scan);
+
+    // 2. closing the pane leaves no du running: a `du` that never ends (a
+    // `sleep` of its own, with a number nobody else uses) is made in the
+    // folder (it fails the probes on /dev/null, so the script takes its last
+    // branch), and the real command runs with it in front in PATH
+    let secs = 100_000 + std::process::id() % 50_000;
+    on_server(format!(
+        "cd -- {qd} && printf '#!/bin/sh\\ncase \"$*\" in */dev/null) exit 1;; esac\\nexec sleep {secs}\\n' > du \
+         && chmod +x du"
+    ));
+    let slow = format!("PATH={qd}:\"$PATH\" ").into_bytes();
+    let stream = session
+        .follow_stream(&[slow, hdir::du_remote::du_cmd(dir.as_bytes())].concat())
+        .expect("start");
+    let start = std::time::Instant::now();
+    while sleepers(&cmd, &target, secs) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the slow du never started"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    stream.handle.kill();
+    drop(stream);
+    let start = std::time::Instant::now();
+    while sleepers(&cmd, &target, secs) != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "a du (sleep {secs}) is still running on the server"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
