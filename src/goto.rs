@@ -68,14 +68,18 @@ pub enum Landing {
 pub fn land(cwd: &Path, path: &Path) -> Result<Landing, String> {
     Ok(match crate::cmdline::reach(cwd, path)? {
         Reached::Dir(d) => Landing::Dir(d),
-        Reached::Entry { dir, name } => {
-            let name = on_disk_name(&dir, &name);
-            let hidden = std::fs::symlink_metadata(dir.join(&name))
-                .is_ok_and(|m| crate::panel::is_hidden(&name.to_string_lossy(), &m));
-            Landing::Entry { dir, name, hidden }
-        }
+        Reached::Entry { dir, name } => entry_landing(dir, &name),
         Reached::Missing { dir, name, err } => Landing::Missing { dir, name, err },
     })
+}
+
+/// The file `name` of `dir` (it is there): the name as the disk spells it
+/// and whether it is hidden. Reads the disk.
+pub fn entry_landing(dir: PathBuf, name: &OsStr) -> Landing {
+    let name = on_disk_name(&dir, name);
+    let hidden = std::fs::symlink_metadata(dir.join(&name))
+        .is_ok_and(|m| crate::panel::is_hidden(&name.to_string_lossy(), &m));
+    Landing::Entry { dir, name, hidden }
 }
 
 /// What was typed, tried in the order of [`candidates`]: the first form that
@@ -102,6 +106,30 @@ pub fn land_typed(input: &str, cwd: &Path, home: Option<&Path>) -> Result<Landin
 /// The entry of `dir` that `name` means: the one spelled so; else, when the
 /// disk ignores case, the one that differs in case only (when it is the only one).
 pub fn on_disk_name(dir: &Path, name: &OsStr) -> OsString {
+    let stat = |n: &OsStr| std::fs::symlink_metadata(dir.join(n)).is_ok();
+    // not there as typed: nothing to fold, whatever the disk
+    if !stat(name) {
+        return name.to_os_string();
+    }
+    // there as typed, and not under the other case: a disk that tells the
+    // cases apart, so the typed name is the exact one (no listing needed)
+    let flipped: String = name
+        .to_string_lossy()
+        .chars()
+        .flat_map(|c| -> Vec<char> {
+            if c.is_lowercase() {
+                c.to_uppercase().collect()
+            } else if c.is_uppercase() {
+                c.to_lowercase().collect()
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    if flipped.as_str() == name.to_string_lossy() || !stat(OsStr::new(&flipped)) {
+        return name.to_os_string();
+    }
+    // a disk that ignores case (or one holding both spellings): list it
     let Ok(rd) = std::fs::read_dir(dir) else {
         return name.to_os_string();
     };

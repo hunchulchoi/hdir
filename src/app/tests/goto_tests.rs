@@ -389,3 +389,90 @@ fn hidden_files_are_not_left_on_when_the_folder_cannot_be_read() {
     assert!(app.status.is_some());
     assert!(at(&app, &root));
 }
+
+// ---- review: stale answers, `cd file` off the UI thread, the hidden flag ----
+
+#[test]
+fn an_answer_for_a_panel_that_moved_meanwhile_is_dropped() {
+    let (_t, mut app, root) = env();
+    press_mods(&mut app, KeyCode::Char('g'), CTRL);
+    type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.task.is_some());
+    // the user went into bdir while the disk was read
+    app.panels[0].cwd = root.join("bdir");
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, root.join("bdir"), "not pulled back");
+    let note = app.status.clone().unwrap_or_default();
+    assert!(note.contains("취소"), "{note}");
+}
+
+#[test]
+fn an_answer_is_dropped_while_the_user_is_on_the_way_to_another_folder() {
+    let (_t, mut app, root) = env();
+    press_mods(&mut app, KeyCode::Char('g'), CTRL);
+    type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.task.is_some());
+    app.go_local_dir(0, root.join("bdir"));
+    settle(&mut app);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.panels[0].cwd);
+}
+
+#[test]
+fn cd_to_a_file_looks_the_name_up_on_a_worker() {
+    let (_t, mut app, root) = env();
+    press(&mut app, KeyCode::Char(':'));
+    type_str(&mut app, "cd adir/inner.txt");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.task.is_some(), "the folder is read off the UI thread");
+    assert!(at(&app, &root), "nothing moved yet");
+    settle(&mut app);
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "inner.txt");
+}
+
+fn hidden_in(dir: PathBuf) -> Landing {
+    Landing::Entry {
+        dir,
+        name: OsString::from(".h"),
+        hidden: true,
+    }
+}
+
+use crate::goto::Landing;
+
+#[test]
+fn hidden_files_are_turned_back_off_when_the_folder_went_before_the_load() {
+    // (no permissions involved: the folder is gone between lookup and load)
+    let (_t, mut app, root) = env();
+    let spot = app.spot(0);
+    app.finish_local_goto(0, &spot, Ok(hidden_in(root.join("gone"))));
+    assert!(app.panels[0].show_hidden, "on for the load");
+    settle(&mut app);
+    assert!(!app.panels[0].show_hidden, "turned back off");
+    assert!(at(&app, &root));
+}
+
+#[test]
+fn each_panel_keeps_its_own_hidden_note() {
+    let (_t, mut app, root) = env();
+    let spot = app.spot(0);
+    app.finish_local_goto(0, &spot, Ok(hidden_in(root.join("gone0"))));
+    let spot = app.spot(1);
+    app.finish_local_goto(1, &spot, Ok(hidden_in(root.join("gone1"))));
+    settle(&mut app);
+    assert!(!app.panels[0].show_hidden, "the first panel's too");
+    assert!(!app.panels[1].show_hidden);
+}
+
+#[test]
+fn another_load_does_not_undo_the_hidden_files_of_a_goto_it_replaced() {
+    let (_t, mut app, root) = env();
+    let spot = app.spot(0);
+    app.finish_local_goto(0, &spot, Ok(hidden_in(root.join("adir"))));
+    // the user goes somewhere that fails before the goto's load lands
+    app.go_local_dir(0, root.join("gone"));
+    settle(&mut app);
+    assert!(app.panels[0].show_hidden, "kept on: the safe side");
+}

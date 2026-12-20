@@ -1083,11 +1083,13 @@ enum BgKind {
     /// Look a typed path up on the disk (Ctrl+G).
     LocalGoto {
         panel: usize,
+        spot: goto_glue::Spot,
     },
     /// Resolve a remote `cd` on the server.
     RemoteCd {
         panel: usize,
         session: Arc<RemoteSession>,
+        spot: goto_glue::Spot,
     },
     OpenOsTrash,
     /// Re-read config.toml, themes, keymap and assoc.
@@ -1660,9 +1662,9 @@ pub struct App {
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
-    /// Ctrl+G turned hidden files on for this panel: undone if the folder
-    /// then cannot be read.
-    goto_hidden: Option<usize>,
+    /// Ctrl+G turned hidden files on for the panel: the id of the load it
+    /// started, whose failure turns them off again.
+    goto_hidden: [Option<u64>; 2],
     /// The side-by-side file compare (Ctrl+K), full screen.
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
@@ -2050,7 +2052,7 @@ impl App {
             zox_inflight: false,
             zox_add_tx: None,
             report_missing: None,
-            goto_hidden: None,
+            goto_hidden: [None; 2],
             compare: None,
             dircmp: None,
             tree_gen: 0,
@@ -6338,14 +6340,15 @@ impl App {
         // tests and the habit of `:cd x` followed by a keypress rely on the
         // folder being chosen at once); Ctrl+G is the one on a worker
         let resolved = if let CdTarget::Path(p) = target {
-            // `cd file`: the file's folder, the cursor on the file
-            match crate::goto::land(cwd, p) {
-                Ok(crate::goto::Landing::Dir(dir)) => Ok(dir),
-                Ok(crate::goto::Landing::Entry { dir, name, hidden }) => {
-                    self.go_local_entry(self.active, dir, name, hidden);
+            // `cd file`: the file's folder, the cursor on the file (what the
+            // folder calls it is read on a worker)
+            match cmdline::reach(cwd, p) {
+                Ok(cmdline::Reached::Dir(dir)) => Ok(dir),
+                Ok(cmdline::Reached::Entry { dir, name }) => {
+                    self.spawn_local_goto(move || Ok(crate::goto::entry_landing(dir, &name)));
                     return;
                 }
-                Ok(crate::goto::Landing::Missing { err, .. }) | Err(err) => Err(err),
+                Ok(cmdline::Reached::Missing { err, .. }) | Err(err) => Err(err),
             }
         } else {
             let prev = self.prev_dirs[self.active].as_deref();
@@ -10558,7 +10561,9 @@ impl App {
                 {
                     self.status = Some(disconnected_msg().into());
                 }
-                if self.goto_hidden.take_if(|i| *i == idx).is_some()
+                // (only the load that goto started: another one that replaced it
+                // leaves the flag on, the safe side)
+                if self.goto_hidden[idx].take_if(|l| *l == id).is_some()
                     && self.panels[idx].error.is_some()
                 {
                     self.panels[idx].show_hidden = false;
@@ -10959,12 +10964,17 @@ impl App {
                 },
                 Some(BgResult::RemoteFetch(res)),
             ) => self.finish_fetch(panel, session, remote, purpose, res),
-            (BgKind::LocalGoto { panel }, Some(BgResult::LocalGoto(res))) => {
-                self.finish_local_goto(panel, res)
+            (BgKind::LocalGoto { panel, spot }, Some(BgResult::LocalGoto(res))) => {
+                self.finish_local_goto(panel, &spot, res)
             }
-            (BgKind::RemoteCd { panel, session }, Some(BgResult::RemoteCd(res))) => {
-                self.finish_remote_goto(panel, &session, res)
-            }
+            (
+                BgKind::RemoteCd {
+                    panel,
+                    session,
+                    spot,
+                },
+                Some(BgResult::RemoteCd(res)),
+            ) => self.finish_remote_goto(panel, &session, &spot, res),
             (BgKind::OpenOsTrash, Some(BgResult::OpenOsTrash(res))) => {
                 self.status = Some(match res {
                     Ok(()) => crate::i18n::t(
@@ -38056,6 +38066,10 @@ mod tests {
             press(&mut f.app, KeyCode::Char(':'));
             type_str(&mut f.app, "cd d/in.txt");
             press(&mut f.app, KeyCode::Enter);
+            while f.app.task.is_some() {
+                f.app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             settle(&mut f.app);
             assert!(!f.app.panels[0].is_list());
             assert_eq!(f.app.panels[0].cwd, f.root.join("d"));

@@ -10,7 +10,46 @@
 use super::*;
 use crate::goto::Landing;
 
+/// Where a panel was when a lookup started: the answer is for that place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Spot {
+    cwd: PathBuf,
+    archive: Option<PathBuf>,
+    list: bool,
+    /// The server (the address of its session), 0 for none.
+    session: usize,
+}
+
 impl App {
+    pub(super) fn spot(&self, idx: usize) -> Spot {
+        let p = &self.panels[idx];
+        Spot {
+            cwd: p.cwd.clone(),
+            archive: p.location.archive().map(|a| a.path.clone()),
+            list: p.is_list(),
+            session: p.location.session().map_or(0, |s| Arc::as_ptr(s) as usize),
+        }
+    }
+
+    /// The panel is not where the lookup began, or is on its way somewhere
+    /// else: the answer would pull it back. Says so and returns true.
+    fn goto_is_stale(&mut self, idx: usize, spot: &Spot) -> bool {
+        let leaving = self.panels[idx]
+            .loading
+            .as_ref()
+            .is_some_and(|r| r.kind != LoadKind::Reload);
+        if self.spot(idx) == *spot && !leaving {
+            return false;
+        }
+        self.status = Some(
+            crate::i18n::t(
+                "이동 취소: 폴더가 바뀜",
+                "Move cancelled: the folder changed",
+            )
+            .into(),
+        );
+        true
+    }
     /// Ctrl+G: ask for the path.
     pub(super) fn open_go_to_path(&mut self) {
         self.status = None;
@@ -53,23 +92,31 @@ impl App {
         &mut self,
         lookup: impl FnOnce() -> Result<Landing, String> + Send + 'static,
     ) {
-        // (only the one task slot: a file job running does not stop this)
+        // Only the one task slot is checked, on purpose: a file job running
+        // does not stop going to a path.
         if self.task.is_some() {
             self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
             return;
         }
         self.task = Some(BgTask::spawn(
-            BgKind::LocalGoto { panel: self.active },
+            BgKind::LocalGoto {
+                panel: self.active,
+                spot: self.spot(self.active),
+            },
             move || BgResult::LocalGoto(lookup()),
         ));
         self.status = Some(crate::i18n::t("이동 중…", "Moving…").into());
     }
 
     /// The worker found where the typed path is: go there.
-    pub(super) fn finish_local_goto(&mut self, idx: usize, res: Result<Landing, String>) {
+    pub(super) fn finish_local_goto(
+        &mut self,
+        idx: usize,
+        spot: &Spot,
+        res: Result<Landing, String>,
+    ) {
         self.status = None;
-        // (it was connected to a server meanwhile: the answer is for another place)
-        if self.panels[idx].location.is_remote() {
+        if self.goto_is_stale(idx, spot) {
             return;
         }
         match res {
@@ -103,6 +150,9 @@ impl App {
         let note = self.show_hidden_for(idx, hidden, &name.to_string_lossy());
         self.go_local_dir_focus(idx, dir, Some(name));
         self.report_missing = Some(idx);
+        if note.is_some() {
+            self.mark_hidden_load(idx);
+        }
         self.status = note;
     }
 
@@ -113,8 +163,12 @@ impl App {
             return None;
         }
         self.panels[idx].show_hidden = true;
-        self.goto_hidden = Some(idx);
         Some(hidden_on_note(name))
+    }
+
+    /// The load just begun for `idx` is the one that shows the hidden files.
+    fn mark_hidden_load(&mut self, idx: usize) {
+        self.goto_hidden[idx] = self.panels[idx].loading.as_ref().map(|r| r.id);
     }
 
     /// Look the typed forms up on the server of the active panel, on a worker.
@@ -138,6 +192,7 @@ impl App {
             BgKind::RemoteCd {
                 panel: self.active,
                 session,
+                spot: self.spot(self.active),
             },
             move || {
                 BgResult::RemoteCd(remote_ops::resolve_goto_any(
@@ -153,8 +208,12 @@ impl App {
         &mut self,
         panel: usize,
         session: &Arc<RemoteSession>,
+        spot: &Spot,
         res: Result<remote_ops::Goto, String>,
     ) {
+        if self.goto_is_stale(panel, spot) {
+            return;
+        }
         let same = self.panels[panel]
             .location
             .session()
@@ -171,12 +230,14 @@ impl App {
             }
         };
         let mut note = None;
+        let mut turned_on = false;
         if let Some(name) = &g.focus {
             let n = name.to_string_lossy();
             if g.missing {
                 note = Some(not_found_note(&n));
             } else {
                 note = self.show_hidden_for(panel, n.starts_with('.'), &n);
+                turned_on = note.is_some();
             }
         }
         let focus = g.focus.filter(|_| !g.missing);
@@ -193,6 +254,9 @@ impl App {
         self.dispatch(panel, req);
         if has_focus {
             self.report_missing = Some(panel);
+        }
+        if turned_on {
+            self.mark_hidden_load(panel);
         }
         self.status = note;
     }
