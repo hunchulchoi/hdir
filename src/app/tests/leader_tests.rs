@@ -324,3 +324,97 @@ fn the_unbound_ctrl_popup_points_to_the_menu() {
         assert!(text.contains("\\ 로 메뉴"), "{text}");
     });
 }
+
+fn alt_a(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+}
+
+#[test]
+fn backslash_a_opens_the_alias_manager() {
+    let (_t, mut app) = configured("", None);
+    leader(&mut app);
+    keys(&mut app, "a");
+    assert!(app.alias_view.is_some());
+    assert!(!open(&app));
+}
+
+#[test]
+fn backslash_in_the_alias_manager_is_text_and_opens_no_menu() {
+    let (_t, mut app) = configured("", None);
+    alt_a(&mut app);
+    assert!(app.alias_view.is_some());
+    leader(&mut app);
+    assert!(!open(&app), "not even in the list");
+    // a new alias: the name field takes the backslash as text
+    keys(&mut app, "a");
+    assert!(app.alias_view.as_ref().unwrap().form.is_some());
+    leader(&mut app);
+    press(&mut app, KeyCode::Char('₩'));
+    assert!(!open(&app));
+    let form = app.alias_view.as_ref().unwrap().form.as_ref().unwrap();
+    assert!(
+        form.name.contains('\\') && form.name.contains('₩'),
+        "{:?}",
+        form.name
+    );
+}
+
+/// The three questions "is something else taking the keys?" (the key list,
+/// the leader menu, the text check) must agree for every overlay.
+#[test]
+fn the_overlay_predicates_agree_for_every_state() {
+    type Setup = fn(&mut App);
+    let cases: Vec<(&str, Setup)> = vec![
+        ("plain panel", |_| {}),
+        ("filter", |a| {
+            a.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
+        }),
+        ("mkdir dialog", |a| press(a, KeyCode::F(7))),
+        ("main menu", |a| press(a, KeyCode::F(9))),
+        ("help", |a| a.open_help()),
+        ("job list", |a| {
+            a.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT))
+        }),
+        ("alias list", alt_a),
+        ("alias form", |a| {
+            alt_a(a);
+            press(a, KeyCode::Char('a'));
+        }),
+        ("viewer", |a| {
+            cursor_to(a, "f.txt");
+            press(a, KeyCode::F(3));
+        }),
+        ("viewer search", |a| {
+            open_view(a, "f.txt");
+            settle_view(a);
+            press(a, KeyCode::Char('/'));
+        }),
+        ("tree", |a| {
+            alt_f10(a);
+            settle_tree(a);
+        }),
+    ];
+    for (name, setup) in cases {
+        let (_t, mut app) = configured("", None);
+        setup(&mut app);
+        let ctx = app.hint_context();
+        // the menu opens exactly where the key list may show
+        match ctx {
+            Some(Context::Panel) => assert!(!app.takes_keys(), "{name}"),
+            Some(Context::Trash | Context::Viewer) => assert!(app.takes_keys(), "{name}"),
+            _ => {}
+        }
+        // text being typed is never a place for the menu
+        if app.typing_text() {
+            assert_eq!(ctx, None, "{name}");
+        }
+        // and the key really is text there: no menu, whatever the key does
+        let before = app.leader.is_some();
+        leader(&mut app);
+        assert_eq!(
+            app.leader.is_some(),
+            ctx.is_some() && app.dispatch_context().is_some_and(|c| c == ctx.unwrap()),
+            "{name}: opened = hint_context allows it ({before})"
+        );
+    }
+}

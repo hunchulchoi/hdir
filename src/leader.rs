@@ -229,6 +229,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::MultiRename => ("일괄 이름 변경", "Batch rename"),
         A::TrashView => ("휴지통", "Trash"),
         A::Monitor => ("모니터", "Monitor"),
+        A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::SelectAll => ("전체 선택", "Select all"),
         A::SelectPattern => ("패턴 선택", "Select by pattern"),
@@ -331,6 +332,7 @@ fn panel_menu() -> Group {
         act('n', A::MultiRename),
         act('t', A::TrashView),
         act('m', A::Monitor),
+        act('a', A::Aliases),
         act('?', A::Help),
         group(
             's',
@@ -842,6 +844,10 @@ mod tests {
     #[test]
     fn the_default_panel_menu_has_the_planned_groups_and_commands() {
         let l = Leader::default();
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "a"),
+            Some(Cmd::Action(Action::Aliases))
+        );
         assert_eq!(
             cmd_at(&l, Context::Panel, "m"),
             Some(Cmd::Action(Action::Monitor))
