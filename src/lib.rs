@@ -45,6 +45,7 @@ pub mod jump_view;
 pub mod key_hints;
 pub mod keymap;
 pub mod launcher;
+pub mod leader;
 pub mod loader;
 pub mod markdown;
 pub mod menu;

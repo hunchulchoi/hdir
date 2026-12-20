@@ -690,7 +690,7 @@ fn trash_status(tv: &TrashView) -> String {
     s
 }
 
-fn default_status(panel: &Panel) -> String {
+pub fn default_status(panel: &Panel) -> String {
     if panel.loading_visible() {
         return crate::i18n::t("읽는 중…", "Loading…").to_string();
     }

@@ -1485,6 +1485,9 @@ pub struct App {
     pub mono: fn() -> Instant,
     /// The key list of a held modifier (HDIR-244).
     pub hints: crate::key_hints::Hints,
+    /// The leader menu while it is open (HDIR-247): where in the tree, and
+    /// which context's menu.
+    pub leader: Option<(Context, crate::leader::Nav)>,
     /// The job confirmed just now (no other key since): its questions may
     /// open at once, as a single copy always did.
     ask_fresh: Option<JobId>,
@@ -1954,6 +1957,7 @@ impl App {
             ask_answered: None,
             mono: Instant::now,
             hints: crate::key_hints::Hints::default(),
+            leader: None,
             ask_fresh: None,
             ask_wanted: None,
             pending_conflict: None,
@@ -2283,7 +2287,8 @@ impl App {
 
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
-        let lines = screen::help_lines(&self.settings.keymap);
+        let mut lines = screen::help_lines(&self.settings.keymap);
+        self.add_leader_help(&mut lines, Context::Panel);
         self.open_help_box(crate::i18n::t("도움말", "Help"), lines);
     }
 
@@ -5137,13 +5142,7 @@ impl App {
                     MenuEvent::Chosen(i) => {
                         self.menu = None;
                         if let Some(&key) = crate::panel::SortKey::ALL.get(i) {
-                            let now = self.active_panel().sort;
-                            let reverse = key == now.key && !now.reverse;
-                            let a = self.active;
-                            let sort = crate::panel::Sort { key, reverse };
-                            self.panels[a].set_sort(sort);
-                            // its later listings are sorted on the loader
-                            self.loader.set_sort(a, sort);
+                            self.sort_by(key);
                         }
                     }
                     MenuEvent::Cancelled => self.menu = None,
@@ -5449,6 +5448,7 @@ impl App {
         }
         self.sync_filter();
         self.track_history();
+        self.sync_leader();
         // Any overlay opened by this key supersedes a pending text probe.
         if self.dialog.is_some()
             || self.screen.is_some()
@@ -5472,6 +5472,9 @@ impl App {
 
     fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if self.leader.is_some() && self.leader_key(key) {
             return;
         }
         if let Some(until) = self.esc_guard.take() {
@@ -5588,7 +5591,9 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Panel, &key) else {
-            self.hint_unbound(&key, Context::Panel);
+            if !self.open_leader(&key, Context::Panel) {
+                self.hint_unbound(&key, Context::Panel);
+            }
             return;
         };
         self.panel_action(action);
@@ -10052,7 +10057,8 @@ impl App {
 
     /// F1 inside the viewer: help for the viewer keys only.
     fn open_viewer_help(&mut self) {
-        let lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
+        let mut lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
+        self.add_leader_help(&mut lines, Context::Viewer);
         self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
     }
 
@@ -10065,7 +10071,17 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
-            self.hint_unbound(&key, Context::Viewer);
+            if !self.open_leader(&key, Context::Viewer) {
+                self.hint_unbound(&key, Context::Viewer);
+            }
+            return;
+        };
+        self.viewer_action(action);
+    }
+
+    /// An action of the viewer's keymap (a key, or the leader menu).
+    fn viewer_action(&mut self, action: Action) {
+        let Some(v) = self.viewer.as_mut() else {
             return;
         };
         match action {
@@ -11060,7 +11076,8 @@ impl App {
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
             | self.tick_monitor()
-            | self.tick_hints();
+            | self.tick_hints()
+            | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -12225,6 +12242,23 @@ impl App {
     }
 
     fn handle_trash_key(&mut self, key: KeyEvent) {
+        let Some(action) = self.settings.keymap.lookup(Context::Trash, &key) else {
+            if !self.open_leader(&key, Context::Trash) {
+                self.hint_unbound(&key, Context::Trash);
+            }
+            if matches!(key.code, KeyCode::F(_)) {
+                self.status = Some(
+                    crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash").into(),
+                );
+            }
+            return;
+        };
+        self.trash_action(action, matches!(key.code, KeyCode::F(_)));
+    }
+
+    /// An action of the trash view's keymap (a key, or the leader menu);
+    /// `f_key` = it came from a function key.
+    fn trash_action(&mut self, action: Action, f_key: bool) {
         let idx = self.active;
         let page = self.page_height.max(1);
         let moved = |app: &mut App, f: &dyn Fn(&mut TrashView)| {
@@ -12234,15 +12268,6 @@ impl App {
             if let Some(v) = app.trash_views[idx].as_mut() {
                 f(v);
             }
-        };
-        let Some(action) = self.settings.keymap.lookup(Context::Trash, &key) else {
-            self.hint_unbound(&key, Context::Trash);
-            if matches!(key.code, KeyCode::F(_)) {
-                self.status = Some(
-                    crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash").into(),
-                );
-            }
-            return;
         };
         match action {
             Action::Cancel | Action::Parent => self.close_trash_view(idx),
@@ -12288,7 +12313,7 @@ impl App {
             Action::End => moved(self, &TrashView::end),
             Action::ToggleSelect => moved(self, &TrashView::toggle_current),
             _ => {
-                if matches!(key.code, KeyCode::F(_)) {
+                if f_key {
                     self.status = Some(
                         crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash")
                             .into(),
@@ -13306,6 +13331,7 @@ impl App {
         });
         let notice = self.ask_notice();
         let status_text = self.status_with_notice(self.status.as_deref());
+        let status_view = status_text.clone().or_else(|| self.leader_status_hint());
         let jump_preview = if self.jump.is_some() && quick {
             preview_view.clone()
         } else {
@@ -13315,7 +13341,7 @@ impl App {
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
-            status: status_text.as_deref(),
+            status: status_view.as_deref(),
             shell: &self.shell,
             assoc: &self.settings.assoc,
             os: std::env::consts::OS,
@@ -13600,6 +13626,7 @@ impl App {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
         self.draw_hints(frame);
+        self.draw_leader(frame);
         if let Some(state) = self.splash.as_mut() {
             state.stamp((self.clock)());
             let palette = crate::splash::Palette::dos(self.truecolor);
@@ -13969,6 +13996,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
 
 mod goto_glue;
 mod hint_glue;
+mod leader_glue;
 mod monitor_glue;
 
 #[cfg(test)]
@@ -42397,6 +42425,8 @@ mod tests {
     mod goto_path;
     #[path = "hint_tests.rs"]
     mod key_hint_popup;
+    #[path = "leader_tests.rs"]
+    mod leader_menu;
 
     mod disk_usage {
         use super::*;

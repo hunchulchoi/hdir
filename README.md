@@ -143,6 +143,55 @@ source /path/to/hdir/shell/hdir.fish
 
 Hold Alt or Ctrl alone for about half a second and a list of the keys that use it opens at the bottom of the screen ("Alt+M System monitor" ...); release to close it, or press a key with it held and that key runs as usual. The function-key bar shows the Alt+F1..F10 (Ctrl+F1..F10) labels meanwhile. "Hold to show" needs a terminal that reports modifier-only keys (kitty keyboard protocol: kitty, WezTerm, Ghostty, foot) or the `hdir-gui` window. In every other terminal, pressing an Alt+key or Ctrl+key that has no binding opens the same list instead; it stays until the next key (Esc only closes it; any other key closes it and is handled as usual). It never opens while typing into the command line, filter, dialogs, the palette or the help search. `[ui] keyboard_enhancement` is `"auto"` (default: only kitty, WezTerm, Ghostty and foot, never in tmux or screen, nothing is asked so startup is not slowed), `true` (ask any terminal; waits up to 2 s for an answer) or `false`; `HDIR_NO_KEYBOARD_ENHANCEMENT=1` also turns it off. If typing misbehaves in a supported terminal (IME, AltGr, composed characters), set `keyboard_enhancement = false`.
 
+### 리더 키 (`\`)
+
+tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼저 가로챕니다. 그런 곳에서도 모든 동작에 닿도록, **`\`를 누른 뒤 키 하나**를 누르는 메뉴가 있습니다(한글 자판에서 `\` 자리에 오는 `₩`도 같습니다). 패널, 휴지통 보기, 뷰어에서 열리고, 화면 아래에 키와 이름 목록이 뜹니다(상태 줄에도 `\ 메뉴`가 보입니다).
+
+- 목록의 키를 누르면 그 동작을 실행하고 닫힙니다. `▸`가 붙은 항목은 하위 메뉴(그룹)로, 제목에 `\ s 정렬`처럼 지나온 키가 보입니다. Backspace는 한 단계 위로, Esc나 `\` 한 번 더는 아무것도 하지 않고 닫습니다. 목록에 없는 키는 메뉴를 닫고 상태 줄에 "없는 키"만 보입니다(그 키의 평소 동작은 실행하지 않습니다).
+- 글자를 입력하는 곳(명령줄, 필터, 이름 바꾸기, 대화상자, 도움말·팔레트·점프의 검색어, 뷰어의 `/` 검색, 모니터 필터)에서는 `\`가 그냥 글자입니다. 디렉터리 트리에서는 `\`가 처음으로 가기(Home)라서 메뉴가 열리지 않습니다. 패널에서 `\`를 `[keys.bind]`로 다른 동작에 묶으면 그 묶음이 우선합니다.
+- Alt/Ctrl 키 목록(위)에서 묶이지 않은 키를 눌렀을 때 뜨는 목록에도 `\ 로 메뉴`가 안내됩니다. F1 도움말 끝에 기본 리더 키 전체가 나옵니다.
+
+패널 메뉴의 기본값:
+
+| 키 | 동작 | 키 | 동작 |
+|---|---|---|---|
+| `/` | 찾기 | `m` | 모니터 |
+| `f` | 필터 | `t` | 휴지통 |
+| `j` | 파일 점프 | `u` | 되돌리기 |
+| `p` | 명령 팔레트 | `i` | 속성 |
+| `c` | 명령줄 | `o` | 연결 프로그램 |
+| `y` | 경로 복사 메뉴 | `n` | 일괄 이름 변경 |
+| `?` | 도움말 | `a` | 별칭 관리 |
+| `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
+| `v` ▸ 보기 | `q` 빠른 보기, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `1`-`9` 즐겨찾기 번호 |
+| `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크 | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
+
+휴지통 보기: `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기. 뷰어: `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+
+설정(`config.toml`):
+
+```toml
+[keys]
+leader_key = "\\"        # 메뉴를 여는 키. "," 처럼 바꾸거나 [] / "none"으로 끔 ("\\"이면 "₩"도 함께)
+
+[keys.leader]             # 패널 메뉴: 항목 바꾸기·추가·지우기
+m = "disk_usage"          # 동작 이름은 [keys.bind]와 같음
+z = "checksum"            # 새 항목
+t = "none"                # 항목 지우기 ("" 도 같음)
+s.n = "sort_size"         # 그룹 안의 항목 (표 [keys.leader.s] 와 같음)
+s.title = "정렬 방식"      # 그룹 이름
+[keys.leader.q]           # 새 그룹
+title = "내 것"
+a = "undo"
+
+[keys.leader_trash]       # 휴지통 보기 메뉴, 같은 문법
+[keys.leader_viewer]      # 뷰어 메뉴, 같은 문법
+```
+
+정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. 메뉴를 여는 키는 `leader_key`로만 정합니다. TOML에서는 같은 이름의 값과 표를 함께 쓸 수 없으므로 `leader = ","`처럼 `leader`에 값을 쓰면 안 됩니다(쓰면 경고가 나오고 무시됩니다. `[keys.leader]` 표와 함께 쓰면 TOML 오류가 되어 설정 전체가 읽히지 않습니다). 다음은 경고입니다: 리더 키가 맨 위 메뉴의 키와 같을 때(그 그룹에 닿을 수 없음), 리더 키를 `[keys.bind]`·`[keys.trash]`·`[keys.viewer]`가 이미 묶었을 때(그 묶음이 이겨 메뉴가 열리지 않음), 휴지통·뷰어 메뉴에 그 화면이 쓰지 못하는 동작(정렬 등)을 넣었을 때.
+
+Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view and the viewer, and lists the keys at the bottom. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); Backspace goes up a level; Esc or `\` closes it; an unknown key closes it and says so. `\` is plain text wherever you type, and in the directory tree it keeps meaning Home. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
+
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
 
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**

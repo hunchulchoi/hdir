@@ -412,19 +412,16 @@ pub fn popup_rect(area: Rect, content_w: usize, rows: usize, min_inner_w: usize)
 /// Most rows the box takes.
 const MAX_ROWS: usize = 16;
 
-/// Draw the list of `m` over the bottom of the screen.
-pub fn render(frame: &mut Frame, m: Mod, items: &[(String, String)], sticky: bool, theme: &Theme) {
-    let area = frame.area();
-    let max_rows = usize::from(area.height.saturating_sub(3)).min(MAX_ROWS);
-    let inner_w = usize::from(area.width.saturating_sub(2));
-    let arranged = arrange(items, inner_w, max_rows);
-    let empty_note = t("이 키에 묶인 동작 없음", "No keys use this");
-    let (content_w, rows) = if items.is_empty() {
-        (empty_note.width(), 1)
-    } else {
-        (arranged.width(), arranged.rows)
-    };
-    let title = format!(" {} ", m.name());
+/// Draw the list of `m` over the bottom of the screen. `leader` is the key
+/// of the leader menu (HDIR-247), named in the hint of a sticky list.
+pub fn render(
+    frame: &mut Frame,
+    m: Mod,
+    items: &[(String, String)],
+    sticky: bool,
+    leader: Option<char>,
+    theme: &Theme,
+) {
     let mut hint = if sticky {
         t(
             "Esc 닫기 · 다른 키도 닫음",
@@ -434,6 +431,35 @@ pub fn render(frame: &mut Frame, m: Mod, items: &[(String, String)], sticky: boo
     } else {
         t("키를 떼면 닫힘", "closes when released").to_string()
     };
+    if let (true, Some(c)) = (sticky, leader) {
+        hint = format!("{c} {} · {hint}", t("로 메뉴", "for the menu"));
+    }
+    let empty_note = t("이 키에 묶인 동작 없음", "No keys use this");
+    render_box(frame, m.name(), &hint, items, empty_note, theme);
+}
+
+/// Draw `items` as a titled box over the bottom of the screen: the shared
+/// look of the key lists and the leader menu. `empty_note` shows when there
+/// are no items.
+pub fn render_box(
+    frame: &mut Frame,
+    title: &str,
+    hint: &str,
+    items: &[(String, String)],
+    empty_note: &str,
+    theme: &Theme,
+) {
+    let area = frame.area();
+    let max_rows = usize::from(area.height.saturating_sub(3)).min(MAX_ROWS);
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    let arranged = arrange(items, inner_w, max_rows);
+    let (content_w, rows) = if items.is_empty() {
+        (empty_note.width(), 1)
+    } else {
+        (arranged.width(), arranged.rows)
+    };
+    let title = format!(" {title} ");
+    let mut hint = hint.to_string();
     if arranged.hidden > 0 {
         hint = format!("+{} · {hint}", arranged.hidden);
     }
@@ -873,7 +899,8 @@ mod tests {
         use ratatui::backend::TestBackend;
         let theme = crate::theme::builtin("mdir").unwrap();
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, m, list, sticky, &theme)).unwrap();
+        t.draw(|f| render(f, m, list, sticky, Some('\\'), &theme))
+            .unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)
             .map(|y| {
@@ -887,6 +914,15 @@ mod tests {
                 row
             })
             .collect()
+    }
+
+    #[test]
+    fn a_sticky_list_names_the_leader_menu_and_a_held_one_does_not() {
+        let list = vec![("Alt+M".to_string(), "모니터".to_string())];
+        let sticky = draw(70, 12, Mod::Alt, true, &list).join("\n");
+        assert!(sticky.contains("\\ 로 메뉴"), "{sticky}");
+        let held = draw(70, 12, Mod::Alt, false, &list).join("\n");
+        assert!(!held.contains("로 메뉴"), "{held}");
     }
 
     #[test]
