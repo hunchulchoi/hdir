@@ -2033,7 +2033,10 @@ mod tests {
         let mut stream = SystemCmd.spawn_stream(&argv).unwrap();
         let mut first = [0u8; 1];
         stream.stdout.read_exact(&mut first).unwrap();
-        assert_eq!(stream.handle.wait_for(Duration::ZERO), None, "it runs");
+        let start = Instant::now();
+        let limit = Duration::from_millis(30);
+        assert_eq!(stream.handle.wait_for(limit), None, "it runs");
+        assert!(start.elapsed() >= limit);
         stream.handle.kill();
         stream.handle.kill(); // twice is fine
         let mut rest = Vec::new();

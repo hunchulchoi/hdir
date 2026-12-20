@@ -102,6 +102,23 @@ impl FollowPane {
             && self.session.as_ref().is_some_and(|s| s.is_alive())
     }
 
+    /// The pane's session is gone for good: take the one of a panel that has
+    /// connected to the same server again. True: taken.
+    pub fn take_session<'a>(
+        &mut self,
+        mut open: impl Iterator<Item = &'a Arc<RemoteSession>>,
+    ) -> bool {
+        if self.session.as_ref().is_none_or(|s| s.is_alive()) {
+            return false;
+        }
+        let new = open.find(|s| s.is_alive() && self.same_file(Some(s), &self.path));
+        let found = new.is_some();
+        if found {
+            self.session = new.cloned();
+        }
+        found
+    }
+
     /// Follow the same file again. The lines, the filter and the search stay;
     /// a marker shows where it started anew.
     pub fn reopen(&mut self) {
@@ -382,18 +399,18 @@ fn footer_text(p: &FollowPane, hint: &str, width: usize) -> String {
     }
     // what ssh said about a lost connection
     let why = match &p.state {
-        State::Lost(Some(why)) => format!(" ({})", crate::compare_view::sanitize(why)),
+        State::Lost(Some(why)) => format!(" · {}", crate::compare_view::sanitize(why)),
         _ => String::new(),
     };
     match &p.state {
         State::Following | State::Connecting => format!(" {hint}"),
         State::Lost(_) if p.session.as_ref().is_some_and(|s| s.is_alive()) => crate::tr!(
-            " 연결이 끊김{why}: 같은 키로 다시 엽니다 · {hint}",
-            " Connection lost{why}: the same key opens it again · {hint}"
+            " 연결이 끊김: 같은 키로 다시 엽니다{why} · {hint}",
+            " Connection lost: the same key opens it again{why} · {hint}"
         ),
         State::Lost(_) => crate::tr!(
-            " 연결이 끊김{why}: 패널에서 다시 연결한 뒤 같은 키로 엽니다 · {hint}",
-            " Connection lost{why}: reconnect in the panel, then the same key · {hint}"
+            " 연결이 끊김: 패널에서 다시 연결한 뒤 같은 키로 엽니다{why} · {hint}",
+            " Connection lost: reconnect in the panel, then the same key{why} · {hint}"
         ),
         State::Waiting => crate::tr!(
             " 파일 없음: 다시 생길 때까지 기다림 · {hint}",
@@ -960,8 +977,13 @@ mod tests {
             "Permission denied\x1b[31m (publickey)".into(),
         ))));
         let r = draw(&mut p, 140, 6);
-        assert!(r[4].contains("Permission denied"), "{r:?}");
-        assert!(r[4].contains("(publickey)"), "{r:?}");
+        assert!(r[4].contains("Permission denied?[31m (publickey)"), "{r:?}");
+        // what to do comes first: a long reason must not push it out
+        let r = draw(&mut p, 50, 6);
+        assert!(
+            r[4].contains(t("같은 키로 다시", "same key opens")),
+            "{r:?}"
+        );
         p.ingest(Event::State(State::Lost(None)));
         let r = draw(&mut p, 70, 6);
         assert!(

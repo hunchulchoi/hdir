@@ -26,7 +26,7 @@ const KEEP_LINES: usize = 8;
 const END_WAIT: Duration = Duration::from_secs(5);
 /// How long what is left on stderr is waited for after the exit: another
 /// process may hold it open.
-const ERR_WAIT: Duration = Duration::from_secs(1);
+const ERR_WAIT: Duration = Duration::from_secs(3);
 
 /// What a line of stderr means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,18 +50,22 @@ pub enum Note {
 
 pub fn classify(line: &str) -> Note {
     // by the end of the line: the file name in it may hold any words
-    let closed = line.contains("has become inaccessible")
-        || line.contains("cannot open")
-        || line.contains("can't open");
+    let closed = line.contains("has become inaccessible") || line.contains("cannot open");
     if line == FOLLOW_READY {
         Note::Ready
-    } else if line == FOLLOW_MISSING {
+    } else if line == FOLLOW_MISSING
+        || (line.starts_with("tail: can't open") && line.ends_with("No such file or directory"))
+    {
+        // the second is BusyBox
         Note::Missing
     } else if closed && line.ends_with("No such file or directory") {
         Note::Waiting
     } else if closed && line.ends_with("Permission denied") {
         Note::Denied
-    } else if line.ends_with("following new file") || line.ends_with("has become accessible") {
+    } else if line.ends_with("following new file")
+        || line.ends_with("following end of new file")
+        || line.ends_with("has become accessible")
+    {
         Note::Replaced
     } else if line.ends_with(": file truncated") {
         Note::Truncated
@@ -121,6 +125,32 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(tx: SyncSender<Event>, kill: Arc<Kill>) -> Self {
+        Shared {
+            tx: Mutex::new(Some(tx)),
+            kill,
+            state: Mutex::new(State::Connecting),
+            silent: AtomicBool::new(false),
+            kept: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The last word: nothing can be queued after it.
+    fn finish(&self, state: State) {
+        // with the sender gone the stderr thread can send no more
+        let tx = self.tx.lock().ok().and_then(|mut tx| tx.take());
+        let mut ev = Event::State(state);
+        while let Some(tx) = &tx
+            && !self.kill.is_closed()
+        {
+            match tx.try_send(ev) {
+                Err(TrySendError::Full(back)) => ev = back,
+                _ => return,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Queue `ev`; a full queue makes this wait for the UI until the follow
     /// is closed. False: stop.
     fn send(&self, mut ev: Event) -> bool {
@@ -145,31 +175,29 @@ impl Shared {
 
     /// Say `state` unless it is the one already shown.
     fn say(&self, state: State) -> bool {
-        {
-            let Ok(mut cur) = self.state.lock() else {
-                return false;
-            };
-            if *cur == state {
-                return true;
-            }
-            *cur = state.clone();
+        // held while it is queued: both threads say states, and the queue must
+        // have them in this order
+        let Ok(mut cur) = self.state.lock() else {
+            return false;
+        };
+        if *cur == state {
+            return true;
         }
+        *cur = state.clone();
         self.send(Event::State(state))
     }
 
     /// Data arriving while still connecting, or while waiting for a file that
     /// comes without a word: it is following.
     fn first_data(&self) -> bool {
-        {
-            let Ok(mut cur) = self.state.lock() else {
-                return false;
-            };
-            let silent = *cur == State::Waiting && self.silent.load(Ordering::SeqCst);
-            if *cur != State::Connecting && !silent {
-                return true;
-            }
-            *cur = State::Following;
+        let Ok(mut cur) = self.state.lock() else {
+            return false;
+        };
+        let silent = *cur == State::Waiting && self.silent.load(Ordering::SeqCst);
+        if *cur != State::Connecting && !silent {
+            return true;
         }
+        *cur = State::Following;
         self.send(Event::State(State::Following))
     }
 
@@ -224,13 +252,7 @@ pub fn spawn(session: Arc<RemoteSession>, path: Vec<u8>) -> Follower {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     let (exit_tx, exit_rx) = mpsc::channel::<()>();
     let kill = Arc::new(Kill::default());
-    let shared = Arc::new(Shared {
-        tx: Mutex::new(Some(tx.clone())),
-        kill: Arc::clone(&kill),
-        state: Mutex::new(State::Connecting),
-        silent: AtomicBool::new(false),
-        kept: Mutex::new(Vec::new()),
-    });
+    let shared = Arc::new(Shared::new(tx.clone(), Arc::clone(&kill)));
     let worker = Arc::clone(&shared);
     let started = std::thread::Builder::new()
         .name("hdir-follow-ssh".into())
@@ -256,11 +278,11 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
     let stream = match session.follow_stream(&follow_cmd(path)) {
         Ok(s) => s,
         Err(SessionError::Disconnected) => {
-            shared.say(State::Lost(None));
+            shared.finish(State::Lost(None));
             return;
         }
         Err(e) => {
-            shared.say(State::Error(e.message()));
+            shared.finish(State::Error(e.message()));
             return;
         }
     };
@@ -303,7 +325,7 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
     let code = handle.wait_for(END_WAIT).unwrap_or_else(|| {
         // it stays although its output is over: the code says nothing then
         handle.kill();
-        handle.wait();
+        handle.wait_for(END_WAIT);
         None
     });
     let _ = errs_end.recv_timeout(ERR_WAIT);
@@ -349,7 +371,7 @@ fn end_state(shared: &Shared, code: Option<i32>) {
             }))
         }
     };
-    shared.say(why);
+    shared.finish(why);
 }
 
 fn refusal(code: i32) -> &'static str {
@@ -443,7 +465,11 @@ mod tests {
             // BusyBox
             (
                 "tail: can't open 'a.log': No such file or directory",
-                Note::Waiting,
+                Note::Missing,
+            ),
+            (
+                "tail: a.log has appeared; following end of new file",
+                Note::Replaced,
             ),
             ("Terminated", Note::Noise),
             ("sh: line 1:  1234 Terminated   tail -n 200 -F", Note::Noise),
@@ -668,6 +694,18 @@ mod tests {
             f.rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
+    }
+
+    #[test]
+    fn nothing_is_said_after_the_end() {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let shared = Shared::new(tx, Arc::default());
+        shared.finish(State::Lost(None));
+        // the stderr thread may still be reading
+        assert!(!shared.note("tail: 'a' has become inaccessible: No such file or directory"));
+        assert!(!shared.note("tail: a: file truncated"));
+        let all: Vec<Event> = rx.iter().collect(); // ends: the queue is closed
+        assert_eq!(all, [Event::State(State::Lost(None))]);
     }
 
     #[test]
