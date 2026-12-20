@@ -83,6 +83,7 @@ fn every_command_logs_in_on_its_own() {
         dst,
         dest_dir: dest,
         trash: hdir::trash::system_store(),
+        rsync: Default::default(),
     };
     let ctl = || Ctl(AtomicBool::new(false));
     let r = run(
@@ -271,6 +272,7 @@ except OSError as x:
         dst: Side::Local,
         dest_dir: back.path().into(),
         trash: hdir::trash::system_store(),
+        rsync: Default::default(),
     };
     let r = run(&spec, &mut Ctl(AtomicBool::new(false)));
     assert_eq!(
@@ -443,6 +445,7 @@ fn private_files_stay_private_in_a_shared_windows_folder() {
             dst: Side::Local,
             dest_dir: shared.clone(),
             trash: hdir::trash::system_store(),
+            rsync: Default::default(),
         },
         &mut Ctl(AtomicBool::new(false)),
     );

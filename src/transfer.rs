@@ -115,6 +115,8 @@ pub struct TransferSpec {
     pub dest_dir: PathBuf,
     /// Where moved local sources go.
     pub trash: Arc<dyn TrashBackend>,
+    /// Optional rsync transport settings (falls back to tar/scp when disabled or unavailable).
+    pub rsync: crate::rsync::RsyncConfig,
 }
 
 /// What the transfer needs from the job worker beyond [`OpControl`].
@@ -3438,8 +3440,261 @@ fn delete_remote_source(
     Step::Done
 }
 
+static LAST_RUN_USED_RSYNC: AtomicBool = AtomicBool::new(false);
+
+/// Test/diagnostic hook: whether the most recent [`run`] call executed `rsync`.
+#[doc(hidden)]
+pub fn last_run_used_rsync() -> bool {
+    LAST_RUN_USED_RSYNC.load(Ordering::Relaxed)
+}
+
+fn try_rsync(
+    spec: &TransferSpec,
+    route: &Route<'_>,
+    ctl: &mut dyn TransferCtl,
+) -> Option<OpReport> {
+    try_rsync_with_bin(spec, route, ctl, std::ffi::OsStr::new("rsync"), true)
+}
+
+/// The top-level name an `rsync -v` item line belongs to. A symlink's line
+/// ends in ` -> target`, which is not part of its name.
+fn rsync_item_top(rel: &str) -> &str {
+    let rel = rel.split_once(" -> ").map_or(rel, |(name, _)| name);
+    rel.trim_end_matches('/').split('/').next().unwrap_or("")
+}
+
+/// Top-level names rsync finished. On a cancel the last one seen may have
+/// been cut off mid-copy (with --partial it sits at its final name), so it
+/// does not count.
+fn completed_tops(seen: &[OsString], cancelled: bool) -> std::collections::HashSet<OsString> {
+    let keep = if cancelled {
+        seen.len().saturating_sub(1)
+    } else {
+        seen.len()
+    };
+    seen[..keep].iter().cloned().collect()
+}
+
+fn try_rsync_with_bin(
+    spec: &TransferSpec,
+    route: &Route<'_>,
+    ctl: &mut dyn TransferCtl,
+    local_bin: &std::ffi::OsStr,
+    check_on_path: bool,
+) -> Option<OpReport> {
+    use crate::rsync::{self, BuildError, Direction, RsyncEvent, RunOutcome, Transport};
+    use std::collections::HashSet;
+
+    if cfg!(windows) {
+        return None;
+    }
+    let (dir, sess) = match route {
+        Route::Up(s) => (Direction::Upload, *s),
+        Route::Down(s) => (Direction::Download, *s),
+        _ => return None,
+    };
+    if !spec.rsync.enabled || spec.kind != JobKind::Copy {
+        return None;
+    }
+    // Fall back if the batch contains names that collide case-insensitively
+    // (on case-folding destinations like APFS/NTFS one would overwrite another).
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(spec.names.len());
+    for name in &spec.names {
+        let lower = name.to_string_lossy().to_lowercase();
+        if !seen_lower.insert(lower) {
+            return None;
+        }
+    }
+
+    let local_present = if check_on_path {
+        let path_env = std::env::var_os("PATH");
+        let bin_str = local_bin.to_string_lossy();
+        crate::clipboard::on_path(&bin_str, path_env.as_deref())
+    } else {
+        true
+    };
+    let local_probe = if local_present {
+        rsync::probe_local_version(local_bin)
+    } else {
+        None
+    };
+    let remote_probe = if local_probe.is_some() {
+        sess.exec(rsync::remote_probe_cmd())
+            .ok()
+            .filter(|out| out.code == Some(0))
+    } else {
+        None
+    };
+    if rsync::decide_transport(
+        &spec.rsync,
+        true,
+        true,
+        !cfg!(windows),
+        local_probe.is_some(),
+        remote_probe.is_some(),
+    ) != Transport::Rsync
+    {
+        return None;
+    }
+
+    let local_ver = local_probe.flatten();
+    let remote_ver = remote_probe
+        .as_ref()
+        .and_then(|out| rsync::parse_rsync_version(&String::from_utf8_lossy(&out.stdout)));
+    let mode = rsync::choose_args_mode(local_ver, remote_ver);
+
+    let sources: Vec<PathBuf> = spec
+        .names
+        .iter()
+        .map(|n| match dir {
+            Direction::Upload => spec.src_dir.join(n),
+            Direction::Download => crate::clipboard::full_path(&spec.src_dir, n, true),
+        })
+        .collect();
+    let argv = match rsync::build_argv(
+        dir,
+        &sess.target,
+        &sources,
+        &spec.dest_dir,
+        &spec.rsync,
+        mode,
+    ) {
+        Ok(a) => a,
+        Err(BuildError::Fallback(_)) => return None,
+        Err(BuildError::Invalid(e)) => return Some(OpReport::failed(e)),
+    };
+
+    // Check destination existence right before spawning rsync (after all SSH
+    // version probes) so existing files/folders/dangling links always go
+    // through the built-in conflict prompt (ctl.on_conflict) instead of being
+    // silently overwritten or merged.
+    for name in &spec.names {
+        let dest = spec.dest_dir.join(name);
+        match kind(&spec.dst, &dest) {
+            Ok(Kind::Missing) => {}
+            Ok(_) | Err(_) => return None,
+        }
+    }
+
+    LAST_RUN_USED_RSYNC.store(true, Ordering::Relaxed);
+    let count = spec.names.len() as u64;
+    ctl.started(Totals {
+        files: count,
+        bytes: 0,
+    });
+    let mut prev_file_bytes = 0u64;
+    let mut current = sources
+        .first()
+        .cloned()
+        .unwrap_or_else(|| spec.dest_dir.clone());
+    let mut seen_tops: Vec<OsString> = Vec::new();
+    let outcome = rsync::run_program_polling(local_bin, &argv, |ev| {
+        match ev {
+            Some(RsyncEvent::Item(rel)) => {
+                prev_file_bytes = 0;
+                current = spec.src_dir.join(&rel);
+                let top = OsString::from(rsync_item_top(&rel));
+                if !top.is_empty() && seen_tops.last() != Some(&top) {
+                    seen_tops.retain(|t| t != &top);
+                    seen_tops.push(top);
+                }
+            }
+            Some(RsyncEvent::Progress(p)) => {
+                let delta = p.bytes.saturating_sub(prev_file_bytes);
+                prev_file_bytes = p.bytes;
+                if delta > 0 {
+                    ctl.on_progress(delta, &current);
+                }
+            }
+            None => {}
+        }
+        ctl.is_cancelled()
+    });
+    // On Partial/Cancelled outcomes, a directory with any transferred line may
+    // still have failed or uncopied children, so only count non-directory items
+    // as completed.
+    let incomplete = matches!(outcome, RunOutcome::Partial { .. } | RunOutcome::Cancelled);
+    let transferred_top = completed_tops(&seen_tops, matches!(outcome, RunOutcome::Cancelled));
+    let done_sources: Vec<PathBuf> = spec
+        .names
+        .iter()
+        .zip(&sources)
+        .filter(|(n, s)| {
+            if !transferred_top.contains(*n) {
+                return false;
+            }
+            if incomplete && kind(&spec.src, s) == Ok(Kind::Dir) {
+                return false;
+            }
+            true
+        })
+        .map(|(_, s)| s.clone())
+        .collect();
+    for s in &done_sources {
+        ctl.on_item_done(s);
+    }
+    match outcome {
+        RunOutcome::Done { .. } => Some(OpReport {
+            outcome: OpOutcome::Done,
+            moved: Vec::new(),
+            overwritten: 0,
+            skipped: 0,
+            copied: done_sources.len(),
+            partial: 0,
+            removed_dirs: Vec::new(),
+            warnings: Vec::new(),
+            done_sources,
+            changed: 0,
+        }),
+        RunOutcome::Vanished { message, .. } => Some(OpReport {
+            outcome: OpOutcome::Done,
+            moved: Vec::new(),
+            overwritten: 0,
+            skipped: 0,
+            copied: done_sources.len(),
+            partial: 0,
+            removed_dirs: Vec::new(),
+            warnings: vec![message],
+            done_sources,
+            changed: 0,
+        }),
+        RunOutcome::Partial { message, .. } => Some(OpReport {
+            outcome: OpOutcome::Done,
+            moved: Vec::new(),
+            overwritten: 0,
+            skipped: 0,
+            copied: done_sources.len(),
+            partial: spec.names.len().saturating_sub(done_sources.len()).max(1),
+            removed_dirs: Vec::new(),
+            warnings: vec![message],
+            done_sources,
+            changed: 0,
+        }),
+        RunOutcome::Cancelled => Some(OpReport {
+            outcome: OpOutcome::Cancelled,
+            moved: Vec::new(),
+            overwritten: 0,
+            skipped: 0,
+            copied: done_sources.len(),
+            partial: 0,
+            removed_dirs: Vec::new(),
+            warnings: vec![
+                crate::i18n::t(
+                    "전송이 취소되어 대상에 일부 부분 파일이 남을 수 있음",
+                    "Transfer cancelled; partial files may remain at the destination",
+                )
+                .to_string(),
+            ],
+            done_sources,
+            changed: 0,
+        }),
+        RunOutcome::Failed(e) => Some(OpReport::failed(e)),
+    }
+}
+
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
+    LAST_RUN_USED_RSYNC.store(false, Ordering::Relaxed);
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
     }
@@ -3482,6 +3737,9 @@ pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
         Ok(c) => c,
         Err(e) => return OpReport::failed(e),
     };
+    if let Some(report) = try_rsync(spec, &route, ctl) {
+        return report;
+    }
     let scanned = match scan(spec, &route, ctl.cancel_flag()) {
         Ok(Some(v)) => v,
         Ok(None) => return report(OpOutcome::Cancelled),
@@ -4645,6 +4903,7 @@ mod tests {
             dst,
             dest_dir: dest.to_path_buf(),
             trash: Arc::new(FakeTrash::new()),
+            rsync: Default::default(),
         }
     }
 
@@ -8704,6 +8963,7 @@ mod packaged_upload_tests {
                 dst: Side::Remote(Arc::clone(&server)),
                 dest_dir: PathBuf::from("/dst"),
                 trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
+                rsync: Default::default(),
             };
             let r = run(&spec, &mut Ctl(cancel));
             let case = format!(
@@ -8979,6 +9239,7 @@ mod windows_skip_tests {
             dst: Side::Local,
             dest_dir: dest.to_path_buf(),
             trash: Arc::clone(&trash) as Arc<dyn TrashBackend>,
+            rsync: Default::default(),
         };
         let r = run(&spec, &mut Quiet(Arc::new(AtomicBool::new(false))));
         (r, f, trash)
@@ -9567,6 +9828,7 @@ mod windows_place_tests {
                 dst: Side::Local,
                 dest_dir: d.clone(),
                 trash: std::sync::Arc::new(crate::trash::FakeTrash::new()),
+                rsync: Default::default(),
             };
             let r = run(&spec, &mut Quiet(AtomicBool::new(false)));
             assert_eq!(r.outcome, OpOutcome::Done, "{:?}", r.warnings);
@@ -9689,6 +9951,7 @@ mod alias_202_windows_tests {
             dst,
             dest_dir: if up { "/srv/in".into() } else { local_dir },
             trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: Default::default(),
         }
     }
 
@@ -9743,5 +10006,336 @@ mod alias_202_windows_tests {
         assert!(err.contains("foo.") || err.contains("a.txt."), "{err}");
         assert!(d.exists("sub/foo./x"), "the source stays");
         assert_eq!(fake.count(), 0, "the trash was not asked");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rsync_transfer_tests {
+    use super::*;
+    use crate::fs_ops::{ConflictAction, OpControl};
+    use crate::remote::{RemoteOs, ScpMode, SshTarget};
+    use crate::rsync::RsyncConfig;
+    use crate::session::{Cmd, CmdOutput, RemoteSession};
+    use crate::testutil::FakeCmd;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    struct TestCtl {
+        cancel: AtomicBool,
+        progress_bytes: u64,
+        progress_paths: Vec<PathBuf>,
+        items_done: Vec<PathBuf>,
+    }
+
+    impl TestCtl {
+        fn new() -> Self {
+            Self {
+                cancel: AtomicBool::new(false),
+                progress_bytes: 0,
+                progress_paths: Vec::new(),
+                items_done: Vec::new(),
+            }
+        }
+    }
+
+    impl OpControl for TestCtl {
+        fn on_progress(&mut self, bytes: u64, path: &Path) {
+            self.progress_bytes += bytes;
+            self.progress_paths.push(path.to_path_buf());
+        }
+        fn on_item_done(&mut self, src: &Path) {
+            self.items_done.push(src.to_path_buf());
+        }
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Skip
+        }
+        fn is_cancelled(&self) -> bool {
+            self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl TransferCtl for TestCtl {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.cancel
+        }
+    }
+
+    fn fake_session(cmd: Arc<FakeCmd>) -> Arc<RemoteSession> {
+        Arc::new(RemoteSession::new(
+            "stage".into(),
+            SshTarget {
+                host: "stage".into(),
+                port: Some(2222),
+                control_path: PathBuf::from("/tmp/hdir cm/sock"),
+            },
+            RemoteOs::Linux,
+            ScpMode::Sftp,
+            cmd as Arc<dyn Cmd>,
+        ))
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn fake_rsync_passes_protect_args_tracks_items_and_excludes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let argv_log = tmp.path().join("argv.txt");
+        let fake_rsync = write_script(
+            tmp.path(),
+            "fake-rsync",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\nprintf 'sending incremental file list\\n'\nprintf 'keep.txt\\n'\nprintf '  100 100%%  1.00MB/s  0:00:00\\n'\nprintf 'sent 100 bytes  received 20 bytes  240.00 bytes/sec\\n'\nexit 0\n",
+                argv_log.display()
+            ),
+        );
+        let cmd = FakeCmd::new(|argv| {
+            let joined = argv.join(" ");
+            if joined.contains("rsync --version") {
+                CmdOutput {
+                    code: Some(0),
+                    stdout: b"rsync  version 3.2.7  protocol version 31\n".to_vec(),
+                    stderr: Vec::new(),
+                }
+            } else {
+                CmdOutput {
+                    code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }
+            }
+        });
+        let sess = fake_session(cmd);
+        let spec = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv/proj"),
+            names: vec![OsString::from("keep.txt"), OsString::from("drop.log")],
+            dst: Side::Local,
+            dest_dir: dst.clone(),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                compress: true,
+                partial: true,
+                respect_gitignore: false,
+                exclude: vec!["*.log".into()],
+            },
+        };
+        let mut ctl = TestCtl::new();
+        let r = route(&spec).unwrap();
+        let rep = try_rsync_with_bin(&spec, &r, &mut ctl, fake_rsync.as_os_str(), false)
+            .expect("rsync should run");
+        assert_eq!(rep.outcome, OpOutcome::Done);
+        // Only keep.txt was emitted by rsync; drop.log was excluded.
+        assert_eq!(rep.copied, 1);
+        assert_eq!(rep.done_sources, vec![PathBuf::from("/srv/proj/keep.txt")]);
+        assert_eq!(ctl.progress_bytes, 100);
+        assert_eq!(
+            ctl.progress_paths,
+            vec![PathBuf::from("/srv/proj/keep.txt")]
+        );
+
+        let logged = fs::read_to_string(&argv_log).unwrap();
+        let args: Vec<&str> = logged.lines().collect();
+        assert!(args.contains(&"-rlptvz"), "{args:?}");
+        assert!(args.contains(&"-s"), "{args:?}");
+        assert!(args.contains(&"--partial"), "{args:?}");
+        assert!(args.contains(&"--exclude=*.log"), "{args:?}");
+        assert!(args.contains(&"stage:/srv/proj/keep.txt"), "{args:?}");
+    }
+
+    #[test]
+    fn try_rsync_falls_back_when_missing_or_dest_conflict_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let marker = tmp.path().join("should_not_run");
+        let fake_rsync = write_script(
+            tmp.path(),
+            "fake-rsync",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'rsync  version 3.2.7  protocol version 31'\n  exit 0\nfi\ntouch {}\nexit 0\n",
+                marker.display()
+            ),
+        );
+        let cmd = FakeCmd::new(|_| CmdOutput {
+            code: Some(0),
+            stdout: b"rsync  version 3.2.7  protocol version 31\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        let sess = fake_session(cmd);
+
+        // 1. Missing local rsync -> None (fallback)
+        let spec_missing = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("fresh.txt")],
+            dst: Side::Local,
+            dest_dir: dst.clone(),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+        let mut ctl = TestCtl::new();
+        let r = route(&spec_missing).unwrap();
+        assert!(
+            try_rsync_with_bin(
+                &spec_missing,
+                &r,
+                &mut ctl,
+                std::ffi::OsStr::new("/nonexistent/hdir-no-rsync"),
+                false
+            )
+            .is_none()
+        );
+
+        // 2. Existing destination file -> None (fallback to built-in conflict flow)
+        fs::write(dst.join("existing.txt"), "newer local content").unwrap();
+        let spec_conflict = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("existing.txt")],
+            dst: Side::Local,
+            dest_dir: dst.clone(),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+        let r2 = route(&spec_conflict).unwrap();
+        assert!(
+            try_rsync_with_bin(&spec_conflict, &r2, &mut ctl, fake_rsync.as_os_str(), false)
+                .is_none()
+        );
+        assert!(!marker.exists(), "rsync must not run when dest exists");
+
+        // 3. Existing directory, dangling symlink, and case-folding batch also fall back
+        fs::create_dir(dst.join("existing_dir")).unwrap();
+        std::os::unix::fs::symlink("/no/such/target", dst.join("dangling")).unwrap();
+        for names in [
+            vec![OsString::from("existing_dir")],
+            vec![OsString::from("dangling")],
+            vec![OsString::from("Foo.txt"), OsString::from("foo.txt")],
+        ] {
+            let s = TransferSpec {
+                kind: JobKind::Copy,
+                src: Side::Remote(Arc::clone(&sess)),
+                src_dir: PathBuf::from("/srv"),
+                names,
+                dst: Side::Local,
+                dest_dir: dst.clone(),
+                trash: Arc::new(crate::trash::FakeTrash::new()),
+                rsync: RsyncConfig {
+                    enabled: true,
+                    ..RsyncConfig::default()
+                },
+            };
+            let rt = route(&s).unwrap();
+            assert!(try_rsync_with_bin(&s, &rt, &mut ctl, fake_rsync.as_os_str(), false).is_none());
+        }
+        assert!(!marker.exists(), "rsync must not run on any fallback case");
+
+        // 4. Missing destination directory fails up front in run() even with rsync enabled
+        let spec_missing_dst = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("a.txt")],
+            dst: Side::Local,
+            dest_dir: tmp.path().join("no_such_dest"),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+        let rep_missing = run(&spec_missing_dst, &mut ctl);
+        assert!(matches!(rep_missing.outcome, OpOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn try_rsync_handles_exit_24_warning_and_exit_23_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let cmd = FakeCmd::new(|_| CmdOutput {
+            code: Some(0),
+            stdout: b"rsync  version 3.2.7  protocol version 31\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        let sess = fake_session(cmd);
+        let mk_spec = || TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Remote(Arc::clone(&sess)),
+            src_dir: PathBuf::from("/srv"),
+            names: vec![OsString::from("a.txt"), OsString::from("b.txt")],
+            dst: Side::Local,
+            dest_dir: dst.clone(),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+
+        // Exit 24: vanished source -> Done + warning
+        let rs24 = write_script(
+            tmp.path(),
+            "rsync24",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nprintf 'a.txt\\n'\necho 'file has vanished: b.txt' >&2\nexit 24\n",
+        );
+        let spec24 = mk_spec();
+        let r24 = route(&spec24).unwrap();
+        let mut ctl = TestCtl::new();
+        let rep24 = try_rsync_with_bin(&spec24, &r24, &mut ctl, rs24.as_os_str(), false).unwrap();
+        assert_eq!(rep24.outcome, OpOutcome::Done);
+        assert_eq!(rep24.copied, 1);
+        assert_eq!(rep24.partial, 0);
+        assert_eq!(rep24.warnings.len(), 1);
+
+        // Exit 23: partial -> Done + landed copied + partial count + warning
+        let rs23 = write_script(
+            tmp.path(),
+            "rsync23",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nprintf 'a.txt\\n'\necho 'permission denied: b.txt' >&2\nexit 23\n",
+        );
+        let spec23 = mk_spec();
+        let r23 = route(&spec23).unwrap();
+        let mut ctl2 = TestCtl::new();
+        let rep23 = try_rsync_with_bin(&spec23, &r23, &mut ctl2, rs23.as_os_str(), false).unwrap();
+        assert_eq!(rep23.outcome, OpOutcome::Done);
+        assert_eq!(rep23.copied, 1);
+        assert_eq!(rep23.partial, 1);
+        assert_eq!(rep23.warnings.len(), 1);
+    }
+
+    #[test]
+    fn rsync_item_tops_drop_a_link_target_and_the_file_in_flight_on_cancel() {
+        assert_eq!(rsync_item_top("dir/sub.txt"), "dir");
+        assert_eq!(rsync_item_top("link -> ../target"), "link");
+        assert_eq!(rsync_item_top("dir/"), "dir");
+        let seen: Vec<OsString> = ["a.txt", "dir", "b.txt"].map(OsString::from).to_vec();
+        let all = completed_tops(&seen, false);
+        assert_eq!(all.len(), 3);
+        let cut = completed_tops(&seen, true);
+        assert!(cut.contains(&OsString::from("a.txt")) && cut.contains(&OsString::from("dir")));
+        assert!(
+            !cut.contains(&OsString::from("b.txt")),
+            "b.txt was still being copied"
+        );
     }
 }
