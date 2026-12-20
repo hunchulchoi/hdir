@@ -6854,6 +6854,16 @@ impl App {
             Action::Mkdir => self.open_mkdir(),
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
+            // the trash view has it (F7 there)
+            Action::EmptyTrash => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통 보기(Alt+F8)에서 비울 수 있음",
+                        "Empty it from the trash view (Alt+F8)",
+                    )
+                    .into(),
+                );
+            }
             Action::Delete => self.open_trash(false),
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(true),
@@ -11807,6 +11817,7 @@ impl App {
             // Shift+F8 is the same as F8 here: the trash view only purges
             Action::Delete => self.open_trash_purge(false),
             Action::DeletePermanent => self.open_trash_purge(true),
+            Action::EmptyTrash => self.open_trash_empty(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -11907,6 +11918,53 @@ impl App {
         } else {
             Dialog::danger(title, msg)
         };
+        self.dialog = Some((
+            dialog,
+            PendingAction::TrashPurge {
+                panel: idx,
+                entries,
+            },
+        ));
+    }
+
+    /// F7 in the trash view: every item it lists goes for good, after the red
+    /// two-button question whose bare Enter cancels. Items trashed after the
+    /// listing are not touched.
+    fn open_trash_empty(&mut self) {
+        let idx = self.active;
+        let Some(view) = self.trash_views[idx].as_ref() else {
+            return;
+        };
+        // an unread or failed listing is not an empty trash
+        if view.loading {
+            self.status = Some(crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into());
+            return;
+        }
+        if let Some(err) = &view.error {
+            self.status = Some(err.clone());
+            return;
+        }
+        if self.busy() {
+            self.status = Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+            return;
+        }
+        let entries: Vec<TrashEntry> = view.entries.clone();
+        if entries.is_empty() {
+            self.status = Some(crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into());
+            return;
+        }
+        let mut msg: Vec<String> = entries.iter().take(5).map(TrashEntry::name).collect();
+        if entries.len() > 5 {
+            msg.push(crate::tr!("외 {}개", "and {} more", entries.len() - 5));
+        }
+        msg.insert(0, permanent_head(entries.len()));
+        self.status = None;
+        let dialog = Dialog::danger_choice(
+            crate::i18n::t("휴지통 비우기", "Empty trash"),
+            msg,
+            crate::i18n::t("비우기", "Empty"),
+            crate::i18n::t("취소", "Cancel"),
+        );
         self.dialog = Some((
             dialog,
             PendingAction::TrashPurge {
@@ -25894,7 +25952,8 @@ mod tests {
         let root = app.panels[0].cwd.clone();
         trash_files(&fake, &[root.join("f.txt")]);
         enter_trash(&mut app);
-        for n in [1, 2, 3, 4, 6, 7, 9] {
+        // F5 restores, F7 empties, F8 purges
+        for n in [1, 2, 3, 4, 6, 9] {
             app.status = None;
             press(&mut app, KeyCode::F(n));
             assert_eq!(
@@ -31135,6 +31194,9 @@ mod tests {
             let off = hours * 3600 + i64::from(at.minute) * 60;
             std::time::UNIX_EPOCH + Duration::from_secs((utc - off).unsigned_abs())
         };
+        for v in app.trash_views.iter_mut().flatten() {
+            v.prev_cwd = "/w".into();
+        }
         for p in &mut app.panels {
             p.cwd = "/w".into();
             p.space = None;
@@ -31216,8 +31278,8 @@ mod tests {
             alt_f8(&mut app);
             wait_idle(&mut app);
             assert_eq!(stable_text(&mut app, 80, 24), [
-                    "0        │0        │0        │0Restore │0        │0        │0Purge   │EscBack",
-                    " Path Trash                              Path /w",
+                    "0        │0        │0        │0Restore │0        │0Empty   │0Purge   │EscBack",
+                    " Path Trash · Esc ← w                    Path /w",
                     "────────────────────────────────────────────────────────────────────────────────",
                     " f.txt         0000-00-00 00:00      0B▲..            [ UpDir ]                ▲",
                     "                                        adir         [ SubDir ]",
@@ -31245,7 +31307,7 @@ mod tests {
             assert_eq!(
                 stable_text(&mut app, 40, 12),
                 [
-                    "0   │0   │0   │0Re…│0   │0   │0Pu…│EscB…",
+                    "0   │0   │0   │0Re…│0   │0Em…│0Pu…│EscB…",
                     " Path Trash          Path /w",
                     "────────────────────────────────────────",
                     " f.txt             ▲..        [ UpDir ]▲",
@@ -40954,6 +41016,80 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             wait_idle(&mut app);
             assert_eq!(fake.count(), 0);
+        }
+
+        // ---- F7 in the trash view empties it, behind the safe question ----
+
+        #[test]
+        fn f7_in_the_trash_view_empties_all_of_it_after_the_safe_question() {
+            let (_t, mut app, fake) = fixture_trash();
+            let root = app.panels[0].cwd.clone();
+            let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+                .iter()
+                .map(|n| root.join(n))
+                .collect();
+            for f in &files {
+                std::fs::write(f, "x").unwrap();
+            }
+            trash_files(&fake, &files);
+            enter_trash(&mut app);
+            // one row selected: emptying still takes all of them
+            press(&mut app, KeyCode::Char(' '));
+            press(&mut app, KeyCode::F(7));
+            match &app.dialog {
+                Some((
+                    Dialog::Choice {
+                        danger: true,
+                        selected: 1,
+                        ..
+                    },
+                    PendingAction::TrashPurge { entries, .. },
+                )) => assert_eq!(entries.len(), 3, "every item"),
+                other => panic!("the two-button question: {:?}", other.is_some()),
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_none());
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 3, "a bare Enter deleted nothing");
+            press(&mut app, KeyCode::F(7));
+            use_fake_time(&mut app);
+            press(&mut app, KeyCode::Left);
+            later(1000);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(fake.count(), 0, "emptied");
+        }
+
+        #[test]
+        fn f7_while_the_trash_is_still_read_or_failed_does_not_say_empty() {
+            let (_t, mut app, _fake) = fixture_trash();
+            enter_trash(&mut app);
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = true;
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("읽는 중"), "{status}");
+            let v = app.trash_views[0].as_mut().unwrap();
+            v.loading = false;
+            v.error = Some("권한 없음".into());
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(status.contains("권한 없음"), "{status}");
+        }
+
+        #[test]
+        fn f7_on_an_empty_trash_says_so_and_asks_nothing() {
+            let (_t, mut app, _fake) = fixture_trash();
+            enter_trash(&mut app);
+            press(&mut app, KeyCode::F(7));
+            assert!(app.dialog.is_none());
+            let status = app.status.clone().unwrap_or_default();
+            assert!(
+                status.contains("비어") || status.contains("empty"),
+                "{status}"
+            );
         }
 
         // ---- round 3: monotonic time, bursts, stale listings ----

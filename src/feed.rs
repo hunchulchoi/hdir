@@ -250,6 +250,8 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
         Ports | GoToPath => None,
+        // only the trash view has it
+        EmptyTrash => None,
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -292,7 +294,7 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled
         | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
         | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod | Chown
-        | MakeSymlink | Confirm | Cancel => None,
+        | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
     }
 }
 
