@@ -68,6 +68,14 @@ impl App {
             }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Kill { pid, name, port } => self.ask_kill(pid, &name, port),
+            Outcome::Cwd(pid) => {
+                let panel = self.active;
+                if let Some(p) = self.ports.as_mut()
+                    && !p.start_cwd(pid, panel)
+                {
+                    self.status = Some(ports_view::busy().into());
+                }
+            }
             Outcome::None => {}
         }
     }
@@ -96,13 +104,21 @@ impl App {
             crate::i18n::t("종료", "End"),
             crate::i18n::t("취소", "Cancel"),
         );
-        self.dialog = Some((dialog, PendingAction::KillProcess { pid }));
+        self.dialog = Some((
+            dialog,
+            PendingAction::KillProcess {
+                pid,
+                name: name.to_string(),
+            },
+        ));
     }
 
     /// The question was answered "End": a worker runs the command.
-    pub(super) fn run_kill(&mut self, pid: u32) {
-        if let Some(pane) = self.ports.as_ref() {
-            pane.start_kill(pid);
+    pub(super) fn run_kill(&mut self, pid: u32, name: &str) {
+        if let Some(pane) = self.ports.as_mut()
+            && !pane.start_kill(pid, name)
+        {
+            self.status = Some(ports_view::busy().into());
         }
     }
 
@@ -116,16 +132,19 @@ impl App {
         for reply in replies {
             changed = true;
             match reply {
-                Reply::Cwd(Ok(dir)) => {
+                Reply::Cwd {
+                    panel,
+                    result: Ok(dir),
+                } => {
                     if let Some(p) = self.ports.as_mut() {
                         p.focused = false;
                         p.full = false;
                     }
-                    let idx = self.active;
-                    self.go_local_dir_focus(idx, dir, None);
-                    self.report_missing = Some(idx);
+                    self.go_to_process_dir(panel, dir);
                 }
-                Reply::Cwd(Err(why)) => {
+                Reply::Cwd {
+                    result: Err(why), ..
+                } => {
                     self.status = Some(crate::compare_view::sanitize(&why));
                 }
                 Reply::Killed { pid, result } => {
@@ -140,5 +159,35 @@ impl App {
             }
         }
         changed
+    }
+
+    /// Panel `idx` (the one that asked) goes to `dir`. A panel on a server,
+    /// in an archive or in the trash view is left as it is: moving it would
+    /// take it off its place.
+    fn go_to_process_dir(&mut self, idx: usize, dir: PathBuf) {
+        let why = if self.panels[idx].location.is_remote() {
+            Some(crate::i18n::t(
+                "이 패널은 서버에 있어 이동하지 않음",
+                "This panel is on a server: not moved",
+            ))
+        } else if self.panels[idx].location.is_archive() {
+            Some(crate::i18n::t(
+                "압축 파일 안에서는 이동하지 않음",
+                "This panel is inside an archive: not moved",
+            ))
+        } else if self.trash_views[idx].is_some() {
+            Some(crate::i18n::t(
+                "휴지통 보기에서는 이동하지 않음",
+                "This panel shows the trash: not moved",
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.status = Some(why.into());
+            return;
+        }
+        self.go_local_dir_focus(idx, dir, None);
+        self.report_missing = Some(idx);
     }
 }

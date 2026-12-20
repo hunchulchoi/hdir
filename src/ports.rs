@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use crate::i18n::t;
 
@@ -86,12 +87,12 @@ fn argv(parts: &[&str]) -> Vec<String> {
 
 /// `lsof` for the listening TCP sockets, in field output.
 pub fn lsof_tcp_argv() -> Vec<String> {
-    argv(&["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"])
+    argv(&["lsof", "-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"])
 }
 
 /// `lsof` for the UDP sockets, in field output.
 pub fn lsof_udp_argv() -> Vec<String> {
-    argv(&["lsof", "-nP", "-iUDP", "-FpcnPt"])
+    argv(&["lsof", "-nP", "+c0", "-iUDP", "-FpcnPt"])
 }
 
 pub fn ss_argv() -> Vec<String> {
@@ -151,6 +152,9 @@ pub fn kill_refusal(pid: u32, own: u32) -> Option<&'static str> {
             "PID 0, 1은 종료할 수 없음",
             "PID 0 and 1 cannot be ended",
         ))
+    } else if pid > i32::MAX as u32 {
+        // `kill -TERM 4294967295` would be kill(-1): every process we may signal
+        Some(t("PID가 올바르지 않음", "That PID is not valid"))
     } else if pid == own {
         Some(t(
             "hdir 자신은 종료할 수 없음",
@@ -176,18 +180,31 @@ pub trait Runner: Send + Sync {
 }
 
 /// The real thing: no shell, so the arguments need no escaping.
-pub struct SystemRunner;
+pub struct SystemRunner {
+    /// A command still running after this long is killed.
+    pub timeout: Duration,
+}
+
+impl Default for SystemRunner {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 impl Runner for SystemRunner {
     fn run(&self, argv: &[String]) -> Result<String, RunError> {
         let Some((program, args)) = argv.split_first() else {
             return Err(RunError::Failed("empty command".into()));
         };
-        let out = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .args(args)
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     RunError::Missing
@@ -195,17 +212,80 @@ impl Runner for SystemRunner {
                     RunError::Failed(format!("{program}: {e}"))
                 }
             })?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() || !stdout.trim().is_empty() {
+        // read while it runs: a full pipe must not keep it from ending
+        let out_rx = drain(child.stdout.take());
+        let err_rx = drain(child.stderr.take());
+        let deadline = std::time::Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunError::Failed(crate::tr!(
+                        "{program}: 응답 없음 ({}초)",
+                        "{program}: no answer ({}s)",
+                        self.timeout.as_secs().max(1)
+                    )));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => return Err(RunError::Failed(format!("{program}: {e}"))),
+            }
+        };
+        let grace = Duration::from_secs(2);
+        let stdout = decode_output(&out_rx.recv_timeout(grace).unwrap_or_default());
+        if status.success() || !stdout.trim().is_empty() {
             return Ok(stdout);
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = decode_output(&err_rx.recv_timeout(grace).unwrap_or_default());
         match err.lines().find(|l| !l.trim().is_empty()) {
             // `lsof` exits 1 when nothing matches
             None => Ok(stdout),
             Some(line) => Err(RunError::Failed(format!("{program}: {}", line.trim()))),
         }
     }
+}
+
+/// Read a pipe to its end on a thread.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// The bytes a command printed as text. Piped, the Windows tools write in
+/// the OEM code page (CP949 on Korean Windows), not UTF-8.
+#[cfg(windows)]
+pub fn decode_output(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    if len == 0 {
+        return String::new();
+    }
+    // SAFETY: both calls read `len` bytes of `bytes`; the second writes at
+    // most `n` units into a buffer of `n` units.
+    unsafe {
+        let n = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; n as usize];
+        let m = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        String::from_utf16_lossy(&wide[..m.max(0) as usize])
+    }
+}
+
+#[cfg(not(windows))]
+pub fn decode_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 // ----------------------------------------------------------------- parsing
@@ -245,6 +325,10 @@ pub fn parse_lsof_fields(out: &str) -> Vec<PortRow> {
     }
     fn flush(file: &mut File, pid: Option<u32>, name: &str, rows: &mut Vec<PortRow>) {
         let f = std::mem::take(file);
+        // a connected socket is not a listener (Linux `ss -l` leaves it out too)
+        if f.n.as_deref().is_some_and(|n| n.contains("->")) {
+            return;
+        }
         let Some((addr, port)) = f.n.as_deref().and_then(parse_endpoint) else {
             return;
         };
@@ -374,12 +458,18 @@ pub fn parse_ss(out: &str) -> Vec<PortRow> {
 
 /// `(proto, address, port, pid)` of the listening rows of `netstat -ano`.
 pub fn parse_netstat(out: &str) -> Vec<(Proto, String, u16, u32)> {
+    let wildcard = |s: &str| matches!(s, "0.0.0.0:0" | "[::]:0" | "*:*");
     let mut rows = Vec::new();
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        let (udp, pid) = match (f.first().map(|s| s.to_ascii_uppercase()), f.len()) {
-            (Some(p), 5) if p == "TCP" && f[3].eq_ignore_ascii_case("LISTENING") => (false, f[4]),
-            (Some(p), 4) if p == "UDP" => (true, f[3]),
+        let (Some(proto), Some(&pid)) = (f.first(), f.last()) else {
+            continue;
+        };
+        // the state is a word of the Windows language (and may have spaces):
+        // a TCP socket with no peer is the listening one
+        let udp = match proto.to_ascii_uppercase().as_str() {
+            "TCP" if f.len() >= 5 && wildcard(f[2]) => false,
+            "UDP" if f.len() == 4 => true,
             _ => continue,
         };
         let (Some((addr, port)), Ok(pid)) = (parse_endpoint(f[1]), pid.parse()) else {
@@ -580,7 +670,10 @@ pub fn proc_exe(pid: u32) -> Option<String> {
 pub fn spawn_collect() -> Receiver<Snapshot> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let snap = collect_with(Platform::current(), &SystemRunner, &proc_exe);
+        let platform = Platform::current();
+        let mut snap = collect_with(platform, &SystemRunner::default(), &proc_exe);
+        snap.notes
+            .extend(privilege_note(platform, euid()).map(String::from));
         let _ = tx.send(snap);
     });
     rx
@@ -635,16 +728,116 @@ pub fn kill_process(
     platform: Platform,
     pid: u32,
     own: u32,
+    expect: &str,
     runner: &dyn Runner,
 ) -> Result<(), String> {
     if let Some(why) = kill_refusal(pid, own) {
         return Err(why.into());
+    }
+    // the listing may be old: the pid may be another process by now
+    let out = match runner.run(&current_name_argv(platform, pid)) {
+        Ok(out) => out,
+        Err(RunError::Missing) => {
+            return Err(t(
+                "프로세스를 확인할 수 없어 종료하지 않음",
+                "Cannot check the process: not ended",
+            )
+            .into());
+        }
+        Err(RunError::Failed(why)) => return Err(why),
+    };
+    match parse_current_name(platform, &out) {
+        None => {
+            return Err(crate::tr!(
+                "PID {pid} 프로세스가 이미 없음",
+                "PID {pid} is gone already"
+            ));
+        }
+        Some(now) if !same_process_name(expect, &now) => {
+            return Err(crate::tr!(
+                "PID {pid}는 이제 다른 프로세스({now})라서 종료하지 않음",
+                "PID {pid} is another process now ({now}): not ended"
+            ));
+        }
+        Some(_) => {}
     }
     match runner.run(&kill_argv(platform, pid)) {
         Ok(_) => Ok(()),
         Err(RunError::Missing) => Err(t("종료 명령을 찾을 수 없음", "kill was not found").into()),
         Err(RunError::Failed(why)) => Err(why),
     }
+}
+
+/// The command that tells the name of a running process.
+pub fn current_name_argv(platform: Platform, pid: u32) -> Vec<String> {
+    match platform {
+        Platform::Windows => vec![
+            "tasklist".into(),
+            "/FO".into(),
+            "CSV".into(),
+            "/NH".into(),
+            "/FI".into(),
+            format!("PID eq {pid}"),
+        ],
+        _ => vec![
+            "ps".into(),
+            "-o".into(),
+            "comm=".into(),
+            "-p".into(),
+            pid.to_string(),
+        ],
+    }
+}
+
+/// The name in the answer of [`current_name_argv`]; `None`: no such process.
+pub fn parse_current_name(platform: Platform, out: &str) -> Option<String> {
+    if platform == Platform::Windows {
+        return parse_tasklist(out).into_values().next();
+    }
+    out.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(String::from)
+}
+
+/// Whether `current` (a command, maybe with its path) is the process the
+/// row named. The tools cut long names, so a long row name may be a prefix.
+/// A row with no name cannot be compared.
+pub fn same_process_name(row: &str, current: &str) -> bool {
+    if row.is_empty() {
+        return true;
+    }
+    let base = |s: &str| {
+        s.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(s)
+            .trim()
+            .to_lowercase()
+    };
+    let (r, c) = (base(row), base(current));
+    r == c || (r.chars().count() >= 15 && c.starts_with(&r))
+}
+
+/// A note for the user the listing cannot be complete for: macOS `lsof`
+/// shows only one's own processes without root.
+pub fn privilege_note(platform: Platform, euid: Option<u32>) -> Option<&'static str> {
+    (platform == Platform::Mac && euid.is_some_and(|e| e != 0)).then(|| {
+        t(
+            "root가 아니라서 다른 사용자의 프로세스는 목록에 없음",
+            "Not root: other users' processes are not listed",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn euid() -> Option<u32> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    Some(unsafe { libc::geteuid() })
+}
+
+#[cfg(not(unix))]
+fn euid() -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
@@ -746,7 +939,7 @@ tcp   LISTEN 0      5          0.0.0.0:9000          0.0.0.0:*    users:((\"Web 
     }
 
     #[test]
-    fn lsof_udp_skips_unbound_and_takes_the_local_side_of_a_connected_one() {
+    fn lsof_udp_skips_unbound_and_connected_sockets() {
         // the fields may come in either order
         let rows = parse_lsof_fields(LSOF_UDP);
         assert_eq!(
@@ -754,7 +947,6 @@ tcp   LISTEN 0      5          0.0.0.0:9000          0.0.0.0:*    users:((\"Web 
             vec![
                 row(Proto::Udp, "*", 5353, Some(77), "mDNSResponder"),
                 row(Proto::Udp6, "*", 5353, Some(77), "mDNSResponder"),
-                row(Proto::Udp, "10.0.0.2", 5000, Some(77), "mDNSResponder"),
             ]
         );
         assert!(parse_lsof_fields("").is_empty());
@@ -857,9 +1049,9 @@ Active Connections
     fn commands_are_built_without_a_shell() {
         assert_eq!(
             lsof_tcp_argv(),
-            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"]
+            ["lsof", "-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-FpcnPt"]
         );
-        assert_eq!(lsof_udp_argv(), ["lsof", "-nP", "-iUDP", "-FpcnPt"]);
+        assert_eq!(lsof_udp_argv(), ["lsof", "-nP", "+c0", "-iUDP", "-FpcnPt"]);
         assert_eq!(ss_argv(), ["ss", "-H", "-tulpn"]);
         assert_eq!(netstat_argv(), ["netstat", "-ano"]);
         assert_eq!(tasklist_argv(), ["tasklist", "/FO", "CSV", "/NH"]);
@@ -883,25 +1075,35 @@ Active Connections
         assert!(kill_refusal(500, 500).is_some());
         assert!(kill_refusal(501, 500).is_none());
         let fake = Fake::new(vec![]);
-        assert!(kill_process(Platform::Linux, 1, 500, &fake).is_err());
-        assert!(kill_process(Platform::Linux, 500, 500, &fake).is_err());
+        assert!(kill_process(Platform::Linux, 1, 500, "x", &fake).is_err());
+        assert!(kill_process(Platform::Linux, 500, 500, "x", &fake).is_err());
         assert!(fake.asked.lock().unwrap().is_empty(), "nothing ran");
     }
 
     #[test]
     fn ending_a_process_runs_the_command_and_reports_its_error() {
-        let ok = Fake::new(vec![(kill_argv(Platform::Linux, 77), Ok(String::new()))]);
-        assert_eq!(kill_process(Platform::Linux, 77, 500, &ok), Ok(()));
-        let denied = Fake::new(vec![(
-            kill_argv(Platform::Linux, 77),
-            Err(RunError::Failed("kill: 77: Operation not permitted".into())),
-        )]);
+        let ps = (
+            current_name_argv(Platform::Linux, 77),
+            Ok("x\n".to_string()),
+        );
+        let ok = Fake::new(vec![
+            ps.clone(),
+            (kill_argv(Platform::Linux, 77), Ok(String::new())),
+        ]);
+        assert_eq!(kill_process(Platform::Linux, 77, 500, "x", &ok), Ok(()));
+        let denied = Fake::new(vec![
+            ps,
+            (
+                kill_argv(Platform::Linux, 77),
+                Err(RunError::Failed("kill: 77: Operation not permitted".into())),
+            ),
+        ]);
         assert_eq!(
-            kill_process(Platform::Linux, 77, 500, &denied),
+            kill_process(Platform::Linux, 77, 500, "x", &denied),
             Err("kill: 77: Operation not permitted".to_string())
         );
         let none = Fake::new(vec![]);
-        assert!(kill_process(Platform::Linux, 77, 500, &none).is_err());
+        assert!(kill_process(Platform::Linux, 77, 500, "x", &none).is_err());
     }
 
     #[test]
@@ -937,7 +1139,7 @@ Active Connections
         ]);
         let snap = collect_with(Platform::Mac, &fake, &|_| None);
         assert!(snap.notes.is_empty(), "{:?}", snap.notes);
-        assert_eq!(snap.rows.len(), 8);
+        assert_eq!(snap.rows.len(), 7, "the connected UDP socket is not listed");
         assert_eq!(snap.rows[0].port, 631);
         let node = snap.rows.iter().find(|r| r.pid == Some(123)).unwrap();
         assert_eq!(node.exe.as_deref(), Some("/usr/local/bin/node"));
@@ -981,7 +1183,7 @@ Active Connections
         ]);
         let snap = collect_with(Platform::Mac, &fake, &|_| None);
         assert_eq!(snap.notes, ["lsof: boom"]);
-        assert_eq!(snap.rows.len(), 3);
+        assert_eq!(snap.rows.len(), 2);
         let fake = Fake::new(vec![(ss_argv(), Err(RunError::Failed("ss: no".into())))]);
         let snap = collect_with(Platform::Linux, &fake, &|_| None);
         assert_eq!(snap.notes, ["ss: no"]);
@@ -1037,6 +1239,166 @@ Active Connections
         assert!(crate::platform::same_dir(&got, &here));
     }
 
+    #[test]
+    fn pids_that_could_mean_a_process_group_are_refused() {
+        // `kill -TERM 4294967295` is `kill(-1)`: every process we may signal
+        for pid in [i32::MAX as u32 + 1, u32::MAX, 3_000_000_000] {
+            assert!(kill_refusal(pid, 500).is_some(), "{pid}");
+        }
+        assert!(kill_refusal(i32::MAX as u32, 500).is_none());
+        let fake = Fake::new(vec![]);
+        assert!(kill_process(Platform::Mac, u32::MAX, 500, "x", &fake).is_err());
+        assert!(fake.asked.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn the_name_of_a_process_is_asked_with_ps_or_tasklist() {
+        for p in [Platform::Linux, Platform::Mac] {
+            assert_eq!(current_name_argv(p, 42), ["ps", "-o", "comm=", "-p", "42"]);
+            assert_eq!(
+                parse_current_name(p, "  /usr/bin/node\n"),
+                Some("/usr/bin/node".into())
+            );
+            assert_eq!(parse_current_name(p, ""), None);
+            assert_eq!(parse_current_name(p, "\n"), None);
+        }
+        assert_eq!(
+            current_name_argv(Platform::Windows, 42),
+            ["tasklist", "/FO", "CSV", "/NH", "/FI", "PID eq 42"]
+        );
+        let csv = "\"한글 앱.exe\",\"42\",\"Console\",\"1\",\"1 K\"\n";
+        assert_eq!(
+            parse_current_name(Platform::Windows, csv),
+            Some("한글 앱.exe".into())
+        );
+        assert_eq!(
+            parse_current_name(
+                Platform::Windows,
+                "INFO: No tasks are running which match.\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_matches_when_it_is_the_same_command_cut_or_spelled_with_a_path() {
+        assert!(same_process_name("node", "/usr/local/bin/node"));
+        assert!(same_process_name("Node", "node"));
+        assert!(same_process_name("svchost.exe", "svchost.exe"));
+        assert!(same_process_name("Web Content", "/opt/ff/Web Content"));
+        // lsof / ss cut the name; the full one starts with it
+        assert!(same_process_name(
+            "ControlCenter-lon",
+            "/System/ControlCenter-long-name"
+        ));
+        assert!(!same_process_name("node", "nodemon"));
+        assert!(!same_process_name("sshd", "bash"));
+        // nothing to compare with: the pid is checked to exist only
+        assert!(same_process_name("", "bash"));
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_ended_and_the_reason_is_said() {
+        let ps = current_name_argv(Platform::Linux, 77);
+        let kill = kill_argv(Platform::Linux, 77);
+        // the process is another one now
+        let other = Fake::new(vec![
+            (ps.clone(), Ok("bash\n".into())),
+            (kill.clone(), Ok(String::new())),
+        ]);
+        let err = kill_process(Platform::Linux, 77, 500, "sshd", &other).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!other.asked.lock().unwrap().contains(&kill), "no signal");
+        // gone
+        let gone = Fake::new(vec![
+            (ps.clone(), Ok(String::new())),
+            (kill.clone(), Ok(String::new())),
+        ]);
+        assert!(kill_process(Platform::Linux, 77, 500, "sshd", &gone).is_err());
+        assert!(!gone.asked.lock().unwrap().contains(&kill));
+        // cannot be checked
+        let blind = Fake::new(vec![(kill.clone(), Ok(String::new()))]);
+        assert!(kill_process(Platform::Linux, 77, 500, "sshd", &blind).is_err());
+        assert!(!blind.asked.lock().unwrap().contains(&kill));
+        // the same one: the signal goes
+        let same = Fake::new(vec![
+            (ps, Ok("sshd\n".into())),
+            (kill.clone(), Ok(String::new())),
+        ]);
+        assert_eq!(
+            kill_process(Platform::Linux, 77, 500, "sshd", &same),
+            Ok(())
+        );
+        assert!(same.asked.lock().unwrap().contains(&kill));
+    }
+
+    #[test]
+    fn netstat_does_not_depend_on_the_word_for_listening() {
+        let out = "
+  Proto  Lokale Adresse         Remoteadresse          Status           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              ABHÖREN         1032
+  TCP    [::]:445               [::]:0                 À L’ÉCOUTE      4
+  TCP    0.0.0.0:3389           *:*                    수신 대기       900
+  TCP    127.0.0.1:50000        127.0.0.1:50001        HERGESTELLT     777
+  UDP    0.0.0.0:123            *:*                                    2200
+";
+        assert_eq!(
+            parse_netstat(out),
+            vec![
+                (Proto::Tcp, "0.0.0.0".to_string(), 135, 1032),
+                (Proto::Tcp6, "::".to_string(), 445, 4),
+                (Proto::Tcp, "0.0.0.0".to_string(), 3389, 900),
+                (Proto::Udp, "0.0.0.0".to_string(), 123, 2200),
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_without_root_says_other_users_processes_are_not_listed() {
+        assert!(privilege_note(Platform::Mac, Some(501)).is_some());
+        assert!(privilege_note(Platform::Mac, Some(0)).is_none());
+        assert!(privilege_note(Platform::Mac, None).is_none());
+        assert!(privilege_note(Platform::Linux, Some(1000)).is_none());
+        assert!(privilege_note(Platform::Windows, Some(1000)).is_none());
+    }
+
+    #[test]
+    fn output_is_decoded_to_text() {
+        assert_eq!(decode_output(b""), "");
+        assert_eq!(decode_output(b"TCP  0.0.0.0:135"), "TCP  0.0.0.0:135");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_never_ends_is_killed_at_the_deadline() {
+        let r = SystemRunner {
+            timeout: Duration::from_millis(300),
+        };
+        let start = std::time::Instant::now();
+        let err = r.run(&argv(&["sleep", "30"])).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, RunError::Failed(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_ends_in_time_gives_all_its_output() {
+        let r = SystemRunner::default();
+        assert_eq!(
+            r.run(&argv(&["printf", "한글 it's"])),
+            Ok("한글 it's".to_string())
+        );
+        // more than a pipe holds: the reader must not wait for the exit
+        let out = r
+            .run(&argv(&["head", "-c", "1000000", "/dev/zero"]))
+            .unwrap();
+        assert_eq!(out.len(), 1_000_000);
+    }
+
     /// The real tools, against a listener of this test (skipped where the
     /// tool is not installed).
     #[cfg(unix)]
@@ -1047,13 +1409,13 @@ Active Connections
         } else {
             "ss"
         };
-        if SystemRunner.run(&[tool.into(), "-v".into()]) == Err(RunError::Missing) {
+        if SystemRunner::default().run(&[tool.into(), "-v".into()]) == Err(RunError::Missing) {
             eprintln!("skipped: {tool} is not installed");
             return;
         }
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let snap = collect_with(Platform::current(), &SystemRunner, &proc_exe);
+        let snap = collect_with(Platform::current(), &SystemRunner::default(), &proc_exe);
         let me = std::process::id();
         let found = snap
             .rows

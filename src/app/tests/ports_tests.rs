@@ -11,16 +11,28 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 #[derive(Default)]
 struct Spy {
     asked: Mutex<Vec<Vec<String>>>,
-    answer: Mutex<Option<Result<String, RunError>>>,
+    /// What a program (`argv[0]`) prints; nothing by default.
+    answers: Mutex<std::collections::HashMap<String, Result<String, RunError>>>,
+}
+
+impl Spy {
+    fn answer(&self, program: &str, r: Result<String, RunError>) {
+        self.answers.lock().unwrap().insert(program.into(), r);
+    }
+
+    fn ran(&self, program: &str) -> bool {
+        self.asked.lock().unwrap().iter().any(|a| a[0] == program)
+    }
 }
 
 impl Runner for Spy {
     fn run(&self, argv: &[String]) -> Result<String, RunError> {
         self.asked.lock().unwrap().push(argv.to_vec());
-        self.answer
+        self.answers
             .lock()
             .unwrap()
-            .clone()
+            .get(&argv[0])
+            .cloned()
             .unwrap_or(Ok(String::new()))
     }
 }
@@ -204,7 +216,7 @@ fn f8_asks_with_cancel_chosen_and_a_bare_enter_runs_nothing() {
                     selected: 1,
                     ..
                 },
-                PendingAction::KillProcess { pid: 4242 }
+                PendingAction::KillProcess { pid: 4242, .. }
             ))
         ),
         "the two-button question with Cancel chosen"
@@ -212,14 +224,14 @@ fn f8_asks_with_cancel_chosen_and_a_bare_enter_runs_nothing() {
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     assert!(app.ports.is_some());
-    std::thread::sleep(Duration::from_millis(50));
-    app.tick();
+    assert!(!app.ports.as_ref().unwrap().busy(), "no worker was started");
     assert!(spy.asked.lock().unwrap().is_empty(), "nothing ran");
 }
 
 #[test]
 fn confirming_sends_the_kill_command_and_refreshes() {
     let (_t, mut app, spy) = env_with(snap());
+    spy.answer("ps", Ok("Node 서버\n".into()));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::F(8));
     later(&mut app);
@@ -228,12 +240,19 @@ fn confirming_sends_the_kill_command_and_refreshes() {
     press(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     wait_status(&mut app, "no answer", |a| a.status.is_some());
-    assert_eq!(*spy.asked.lock().unwrap(), [["kill", "-TERM", "4242"]]);
+    assert!(spy.ran("kill"));
+    assert_eq!(
+        spy.asked.lock().unwrap().last().unwrap(),
+        &["kill", "-TERM", "4242"]
+    );
     assert!(app.status.as_deref().unwrap().contains("4242"));
     // an error of the command shows in the status line
-    *spy.answer.lock().unwrap() = Some(Err(RunError::Failed(
-        "kill: 4242: Operation not permitted".into(),
-    )));
+    spy.answer(
+        "kill",
+        Err(RunError::Failed(
+            "kill: 4242: Operation not permitted".into(),
+        )),
+    );
     app.status = None;
     press(&mut app, KeyCode::F(8));
     later(&mut app);
@@ -270,7 +289,7 @@ fn pid_0_1_ourselves_and_unknown_ones_are_refused_without_a_question() {
 fn enter_moves_the_file_panel_to_the_working_folder_of_the_process() {
     let (t, mut app, spy) = env_with(snap());
     let dir = t.path().join("adir");
-    *spy.answer.lock().unwrap() = Some(Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+    spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
     app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
     app.tick();
     press(&mut app, KeyCode::Enter);
@@ -308,4 +327,78 @@ fn the_key_is_in_the_command_palette_and_can_be_remapped() {
         crate::palette::Offer::Yes
     );
     assert!(crate::palette::ORDER.contains(&Action::Ports));
+}
+
+#[test]
+fn a_process_that_is_not_the_listed_one_any_more_is_not_ended() {
+    let (_t, mut app, spy) = env_with(snap());
+    // pid 4242 is somebody else now
+    spy.answer("ps", Ok("bash\n".into()));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::F(8));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no answer", |a| a.status.is_some());
+    assert!(!spy.ran("kill"), "no signal went");
+    assert!(!app.status.as_deref().unwrap().is_empty());
+    // gone: the same
+    app.status = None;
+    spy.answer("ps", Ok(String::new()));
+    press(&mut app, KeyCode::F(8));
+    later(&mut app);
+    press(&mut app, KeyCode::Left);
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no answer", |a| a.status.is_some());
+    assert!(!spy.ran("kill"));
+}
+
+#[test]
+fn the_folder_goes_to_the_panel_that_asked_even_if_the_focus_moved_on() {
+    let (t, mut app, spy) = env_with(snap());
+    let dir = t.path().join("adir");
+    spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.tick();
+    let other_before = app.panels[1].cwd.clone();
+    assert_eq!(app.active, 0);
+    press(&mut app, KeyCode::Enter);
+    // the answer is not taken yet: the user switches panels meanwhile
+    app.active = 1;
+    wait_status(&mut app, "no move", |a| {
+        crate::platform::same_dir(&a.panels[0].cwd, &dir)
+    });
+    assert!(crate::platform::same_dir(&app.panels[1].cwd, &other_before));
+}
+
+#[test]
+fn a_remote_or_trash_panel_is_not_switched_to_a_local_folder() {
+    // a remote panel stays on its server
+    let (t, mut app, spy) = env_with(snap());
+    let dir = t.path().join("adir");
+    spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.tick();
+    let cmd = crate::testutil::FakeStreamCmd::new();
+    app.panels[0].location = Location::Remote(cmd.session());
+    app.panels[0].cwd = PathBuf::from("/srv");
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no message", |a| a.status.is_some());
+    assert!(app.panels[0].location.is_remote(), "still on the server");
+    assert_eq!(app.panels[0].cwd, PathBuf::from("/srv"));
+    // a trash view is refused too (as the disk usage pane refuses to open there)
+    let (t, mut app, spy) = env_with(snap());
+    let dir = t.path().join("adir");
+    spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+    app.ports = Some(pane(snap(), &spy, crate::ports::Platform::Mac));
+    app.tick();
+    app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+    let here = app.panels[0].cwd.clone();
+    app.ports.as_mut().unwrap().focused = true;
+    press(&mut app, KeyCode::Enter);
+    wait_status(&mut app, "no message", |a| a.status.is_some());
+    assert!(app.trash_views[0].is_some(), "the trash view stays");
+    assert!(crate::platform::same_dir(&app.panels[0].cwd, &here));
 }

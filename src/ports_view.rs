@@ -29,6 +29,9 @@ pub enum Outcome {
     Unfocus,
     /// A message for the status line.
     Notice(String),
+    /// Move the file panel to the working folder of this process (the app
+    /// says which panel with `start_cwd`).
+    Cwd(u32),
     /// End this process (the app asks first).
     Kill {
         pid: u32,
@@ -41,7 +44,10 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     /// The working folder of the process.
-    Cwd(Result<PathBuf, String>),
+    Cwd {
+        panel: usize,
+        result: Result<PathBuf, String>,
+    },
     /// The process was asked to end (or why not).
     Killed {
         pid: u32,
@@ -68,6 +74,8 @@ pub struct PortsPane {
     typing: bool,
     notes: Vec<String>,
     loading: bool,
+    /// A worker is asked something (a folder, an end); one at a time.
+    op_pending: bool,
     rx: Option<Receiver<Snapshot>>,
     reply_tx: Sender<Reply>,
     reply_rx: Receiver<Reply>,
@@ -82,7 +90,7 @@ impl PortsPane {
     pub fn open() -> Self {
         Self::with_source(
             Box::new(ports::spawn_collect),
-            Arc::new(SystemRunner),
+            Arc::new(SystemRunner::default()),
             Platform::current(),
         )
     }
@@ -105,6 +113,7 @@ impl PortsPane {
             typing: false,
             notes: Vec::new(),
             loading: false,
+            op_pending: false,
             rx: None,
             reply_tx,
             reply_rx,
@@ -117,6 +126,10 @@ impl PortsPane {
 
     /// Collect again; the rows stay on screen until the new ones arrive.
     pub fn refresh(&mut self) {
+        // one collection at a time: a hung one must not be followed by more
+        if self.loading {
+            return;
+        }
         self.rx = Some((self.source)());
         self.loading = true;
     }
@@ -146,7 +159,11 @@ impl PortsPane {
 
     /// An answer of a worker, if one came.
     pub fn take_reply(&mut self) -> Option<Reply> {
-        self.reply_rx.try_recv().ok()
+        let r = self.reply_rx.try_recv().ok();
+        if r.is_some() {
+            self.op_pending = false;
+        }
+        r
     }
 
     fn set_rows(&mut self, snap: Snapshot) {
@@ -193,27 +210,44 @@ impl PortsPane {
         self.loading
     }
 
+    /// A worker is busy with a folder or an end request.
+    pub fn busy(&self) -> bool {
+        self.op_pending
+    }
+
     /// Read the working folder of `pid` on a worker; the answer is a
     /// [`Reply::Cwd`].
-    pub fn start_cwd(&self, pid: u32) {
+    pub fn start_cwd(&mut self, pid: u32, panel: usize) -> bool {
+        if self.op_pending {
+            return false;
+        }
+        self.op_pending = true;
         let (tx, runner, platform) = (
             self.reply_tx.clone(),
             Arc::clone(&self.runner),
             self.platform,
         );
         std::thread::spawn(move || {
-            let _ = tx.send(Reply::Cwd(ports::cwd_of(platform, pid, runner.as_ref())));
+            let result = ports::cwd_of(platform, pid, runner.as_ref());
+            let _ = tx.send(Reply::Cwd { panel, result });
         });
+        true
     }
 
     /// Ask `pid` to end on a worker; the answer is a [`Reply::Killed`].
-    pub fn start_kill(&self, pid: u32) {
+    pub fn start_kill(&mut self, pid: u32, name: &str) -> bool {
+        if self.op_pending {
+            return false;
+        }
+        self.op_pending = true;
+        let name = name.to_string();
         let (tx, runner) = (self.reply_tx.clone(), Arc::clone(&self.runner));
         let (platform, own) = (self.platform, self.own_pid);
         std::thread::spawn(move || {
-            let result = ports::kill_process(platform, pid, own, runner.as_ref());
+            let result = ports::kill_process(platform, pid, own, &name, runner.as_ref());
             let _ = tx.send(Reply::Killed { pid, result });
         });
+        true
     }
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
@@ -316,11 +350,11 @@ impl PortsPane {
 
     /// Enter: the folder of the process, found on a worker.
     fn enter(&mut self) -> Outcome {
+        if self.op_pending && self.selected().is_some() {
+            return Outcome::Notice(busy().into());
+        }
         match self.selected().map(|r| r.pid) {
-            Some(Some(pid)) => {
-                self.start_cwd(pid);
-                Outcome::None
-            }
+            Some(Some(pid)) => Outcome::Cwd(pid),
             Some(None) => Outcome::Notice(no_pid().into()),
             None => Outcome::None,
         }
@@ -330,6 +364,9 @@ impl PortsPane {
         let Some(row) = self.selected() else {
             return Outcome::None;
         };
+        if self.op_pending {
+            return Outcome::Notice(busy().into());
+        }
         let Some(pid) = row.pid else {
             return Outcome::Notice(no_pid().into());
         };
@@ -342,6 +379,13 @@ impl PortsPane {
             },
         }
     }
+}
+
+pub fn busy() -> &'static str {
+    t(
+        "앞선 요청이 아직 끝나지 않음",
+        "The last request has not finished yet",
+    )
 }
 
 fn no_pid() -> &'static str {
@@ -621,16 +665,29 @@ mod tests {
     #[derive(Default)]
     struct Spy {
         asked: Mutex<Vec<Vec<String>>>,
-        answer: Mutex<Option<Result<String, RunError>>>,
+        /// What a program (`argv[0]`) prints; nothing by default.
+        answers: Mutex<std::collections::HashMap<String, Result<String, RunError>>>,
+        /// Commands wait while this is set (a hung child).
+        hold: std::sync::atomic::AtomicBool,
+    }
+
+    impl Spy {
+        fn answer(&self, program: &str, r: Result<String, RunError>) {
+            self.answers.lock().unwrap().insert(program.into(), r);
+        }
     }
 
     impl Runner for Spy {
         fn run(&self, argv: &[String]) -> Result<String, RunError> {
             self.asked.lock().unwrap().push(argv.to_vec());
-            self.answer
+            while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.answers
                 .lock()
                 .unwrap()
-                .clone()
+                .get(&argv[0])
+                .cloned()
                 .unwrap_or(Ok(String::new()))
         }
     }
@@ -848,8 +905,9 @@ mod tests {
     #[test]
     fn ending_a_process_runs_the_kill_command_on_a_worker_and_reports() {
         let spy = Arc::new(Spy::default());
+        spy.answer("ps", Ok("Node 서버\n".into()));
         let mut p = pane_with(sample(), Arc::clone(&spy), Platform::Linux);
-        p.start_kill(4242);
+        p.start_kill(4242, "Node 서버");
         assert_eq!(
             reply(&mut p),
             Reply::Killed {
@@ -857,11 +915,15 @@ mod tests {
                 result: Ok(())
             }
         );
-        assert_eq!(*spy.asked.lock().unwrap(), [["kill", "-TERM", "4242"]]);
-        *spy.answer.lock().unwrap() = Some(Err(RunError::Failed(
-            "kill: 4242: Operation not permitted".into(),
-        )));
-        p.start_kill(4242);
+        let asked = spy.asked.lock().unwrap().clone();
+        assert_eq!(asked.last().unwrap(), &["kill", "-TERM", "4242"]);
+        spy.answer(
+            "kill",
+            Err(RunError::Failed(
+                "kill: 4242: Operation not permitted".into(),
+            )),
+        );
+        p.start_kill(4242, "Node 서버");
         assert!(matches!(
             reply(&mut p),
             Reply::Killed {
@@ -870,12 +932,13 @@ mod tests {
             } if e.contains("not permitted")
         ));
         // the guard holds even if a caller skips the question
-        p.start_kill(1);
+        let ran = spy.asked.lock().unwrap().len();
+        p.start_kill(1, "init");
         assert!(matches!(
             reply(&mut p),
             Reply::Killed { result: Err(_), .. }
         ));
-        assert_eq!(spy.asked.lock().unwrap().len(), 2, "pid 1 never ran");
+        assert_eq!(spy.asked.lock().unwrap().len(), ran, "pid 1 never ran");
     }
 
     #[test]
@@ -884,10 +947,18 @@ mod tests {
         let dir = t.path().join("it's 한글");
         std::fs::create_dir(&dir).unwrap();
         let spy = Arc::new(Spy::default());
-        *spy.answer.lock().unwrap() = Some(Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
+        spy.answer("lsof", Ok(format!("p100\nfcwd\nn{}\n", dir.display())));
         let mut p = pane_with(sample(), Arc::clone(&spy), Platform::Mac);
-        assert_eq!(press(&mut p, KeyCode::Enter), Outcome::None);
-        assert_eq!(reply(&mut p), Reply::Cwd(Ok(dir)));
+        // the pane says which pid; the app says which panel asks
+        assert_eq!(press(&mut p, KeyCode::Enter), Outcome::Cwd(100));
+        assert!(p.start_cwd(100, 1));
+        assert_eq!(
+            reply(&mut p),
+            Reply::Cwd {
+                panel: 1,
+                result: Ok(dir)
+            }
+        );
         assert_eq!(
             *spy.asked.lock().unwrap(),
             [["lsof", "-a", "-p", "100", "-d", "cwd", "-Fn"]]
@@ -899,8 +970,53 @@ mod tests {
         assert_eq!(spy.asked.lock().unwrap().len(), 1);
         // Windows cannot say
         let mut w = pane_with(sample(), Arc::new(Spy::default()), Platform::Windows);
-        press(&mut w, KeyCode::Enter);
-        assert!(matches!(reply(&mut w), Reply::Cwd(Err(_))));
+        w.start_cwd(100, 0);
+        assert!(matches!(reply(&mut w), Reply::Cwd { result: Err(_), .. }));
+    }
+
+    #[test]
+    fn r_is_ignored_while_a_collection_is_pending() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let held = Mutex::new(Vec::new());
+        let mut p = PortsPane::with_source(
+            Box::new(move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                held.lock().unwrap().push(tx); // never answers
+                rx
+            }),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        );
+        assert!(p.loading());
+        press(&mut p, KeyCode::Char('r'));
+        press(&mut p, KeyCode::Char('r'));
+        p.refresh();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_hung_command_does_not_let_requests_pile_up() {
+        let spy = Arc::new(Spy::default());
+        spy.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut p = pane_with(sample(), Arc::clone(&spy), Platform::Mac);
+        assert!(!p.busy());
+        assert!(p.start_cwd(100, 0));
+        assert!(p.busy());
+        // Enter and F8 while one waits: a message, no second thread
+        assert!(matches!(press(&mut p, KeyCode::Enter), Outcome::Notice(_)));
+        assert!(matches!(press(&mut p, KeyCode::F(8)), Outcome::Notice(_)));
+        assert!(!p.start_cwd(100, 0));
+        assert!(!p.start_kill(100, "sshd"));
+        spy.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        reply(&mut p);
+        assert!(!p.busy());
+        assert_eq!(
+            spy.asked.lock().unwrap().len(),
+            1,
+            "the hung one only was started"
+        );
     }
 
     fn draw(p: &mut PortsPane, w: u16, h: u16) -> String {

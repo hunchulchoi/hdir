@@ -157,6 +157,7 @@ pub enum PendingAction {
     /// End a process listed by the ports pane (a bare Enter cancels).
     KillProcess {
         pid: u32,
+        name: String,
     },
     /// Folder compare, Apply: the copies, confirmed once before they start.
     DirApply {
@@ -12517,7 +12518,9 @@ impl App {
                 self.copy_raw_text(&md5, crate::i18n::t("MD5 복사됨", "MD5 copied").into());
             }
             (PendingAction::Checksum { .. }, _) => {}
-            (PendingAction::KillProcess { pid }, DialogResult::Chosen(0)) => self.run_kill(pid),
+            (PendingAction::KillProcess { pid, name }, DialogResult::Chosen(0)) => {
+                self.run_kill(pid, &name)
+            }
             (
                 PendingAction::RemoteDelete {
                     panel,
