@@ -7762,6 +7762,7 @@ impl App {
                         "Created archive: {name} ({size}, {entries} items)"
                     )
                 });
+                self.du_changed();
                 self.reload_panel_quiet(0);
                 self.reload_panel_quiet(1);
             }
@@ -10889,6 +10890,7 @@ impl App {
                 BgKind::TrashRestore { panel },
                 Some(BgResult::TrashRestore(result, unknown, list)),
             ) => {
+                self.du_changed();
                 self.finish_trash_restore(panel, result, unknown, list);
             }
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
@@ -41390,6 +41392,52 @@ mod tests {
                 has_row(&app, "it's 한글.bin"),
                 "the file is back in the list"
             );
+        }
+
+        #[test]
+        fn a_restore_from_the_trash_counts_the_folder_again() {
+            let (t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            // what a restore does to the disk: bytes come back
+            fs::write(t.path().join("restored.bin"), vec![b'x'; 10_000]).unwrap();
+            let (tx, rx) = mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::TrashRestore { panel: 0 },
+            });
+            tx.send(BgResult::TrashRestore(
+                crate::trash::RestoreResult::default(),
+                0,
+                Ok(Vec::new()),
+            ))
+            .unwrap();
+            app.tick();
+            settle_du(&mut app);
+            assert!(has_row(&app, "restored.bin"));
+        }
+
+        #[test]
+        fn a_finished_archive_counts_the_folder_again() {
+            let (t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            fs::write(t.path().join("made.zip"), vec![b'x'; 10_000]).unwrap();
+            let (tx, rx) = mpsc::channel();
+            app.pack = Some(PackJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+                dest: t.path().join("made.zip"),
+            });
+            tx.send(Ok(Some(crate::archive_io::PackReport {
+                bytes: 10_000,
+                entries: 1,
+                skipped: 0,
+            })))
+            .unwrap();
+            app.tick();
+            settle_du(&mut app);
+            assert!(has_row(&app, "made.zip"));
         }
 
         #[test]

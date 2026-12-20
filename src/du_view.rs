@@ -247,6 +247,7 @@ impl DuPane {
         self.keep = keep;
         self.running = true;
         self.error = None;
+        self.root_errors = 0;
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -276,6 +277,7 @@ impl DuPane {
         self.scan = Some(Scan::spawn(self.root.clone()));
         self.running = true;
         self.error = None;
+        self.root_errors = 0;
     }
 }
 
@@ -327,22 +329,44 @@ pub fn hint(km: &Keymap, width: usize) -> String {
     short
 }
 
-/// One row as text, exactly `width` columns: marker, name, size, share, bar.
-/// The marker says `~` still counting, `!` something unreadable, `@` another
-/// device (not entered).
-pub fn row_text(row: &Row, total: u64, max: u64, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let marker = if row.errors > 0 {
+/// What the markers in the rows mean, for those on the screen now.
+pub fn legend(rows: &[Row]) -> String {
+    let what = [
+        ('!', t("오류", "errors")),
+        ('@', t("다른 장치", "other device")),
+        ('=', t("이미 센 폴더", "seen before")),
+        ('~', t("세는 중", "counting")),
+    ];
+    what.iter()
+        .filter(|(m, _)| rows.iter().any(|r| marker_of(r) == *m))
+        .map(|(m, w)| format!("{m} {w}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// `!` something unreadable, `@` another device (not entered), `=` a folder
+/// seen before (not entered again), `~` still counting.
+fn marker_of(row: &Row) -> char {
+    if row.errors > 0 {
         '!'
     } else if row.other_dev {
         '@'
+    } else if row.dup {
+        '='
     } else if !row.done {
         '~'
     } else {
         ' '
-    };
+    }
+}
+
+/// One row as text, exactly `width` columns: marker, name, size, share, bar.
+/// The marker is [`marker_of`]'s.
+pub fn row_text(row: &Row, total: u64, max: u64, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let marker = marker_of(row);
     let bar_w = width.saturating_sub(30).min(12);
     let bar = if bar_w > 0 {
         format!(" {}", du::bar_text(row.size, max, bar_w))
@@ -458,7 +482,13 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut DuPane, theme: &Theme, h
         lines.push(Line::styled(" ".repeat(w), base));
     }
     let bar = Style::default().fg(theme.status_fg).bg(theme.status_bg);
-    lines.push(Line::styled(fit_width(&format!(" {hint}"), w), bar));
+    let legend = legend(&pane.rows);
+    let foot = if legend.is_empty() {
+        format!(" {hint}")
+    } else {
+        format!(" {hint} · {legend}")
+    };
+    lines.push(Line::styled(fit_width(&foot, w), bar));
     lines.truncate(inner.height.into());
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -490,6 +520,7 @@ mod tests {
             errors: 0,
             done,
             other_dev: false,
+            dup: false,
         }
     }
 
@@ -712,6 +743,70 @@ mod tests {
             "{}",
             title_text(&p, 100)
         );
+    }
+
+    #[test]
+    fn a_new_run_forgets_the_unreadable_count_of_the_old_one() {
+        let (mut p, tx) = fed("/x");
+        listed(&mut p, &tx);
+        tx.send(Msg::Unreadable(2)).unwrap();
+        p.tick();
+        assert!(title_text(&p, 100).contains("!2"));
+        p.refresh();
+        assert!(!title_text(&p, 100).contains("!2"), "refresh");
+        let (mut p, tx) = fed("/x");
+        tx.send(Msg::Unreadable(3)).unwrap();
+        p.tick();
+        assert!(title_text(&p, 100).contains("!3"));
+        p.begin(PathBuf::from("/nonexistent-hdir-test"), None);
+        assert!(!title_text(&p, 100).contains("!3"), "begin");
+    }
+
+    #[test]
+    fn a_folder_seen_before_is_marked_so_it_does_not_look_empty() {
+        let dup = Row {
+            dup: true,
+            ..row("again", Kind::Dir, 0, true)
+        };
+        let t = row_text(&dup, 100, 100, 40);
+        assert!(t.starts_with('=') && t.contains("again/"), "{t}");
+        // a real problem outranks it
+        let bad = Row {
+            errors: 1,
+            ..dup.clone()
+        };
+        assert!(row_text(&bad, 100, 100, 40).starts_with('!'));
+        assert_eq!(legend(&[row("a", Kind::File, 1, true)]), "");
+        let l = legend(&[
+            dup,
+            Row {
+                other_dev: true,
+                ..row("m", Kind::Dir, 1, true)
+            },
+        ]);
+        assert!(
+            l.contains('=') && l.contains('@') && !l.contains('!'),
+            "{l}"
+        );
+        let l = legend(&[bad, row("c", Kind::Dir, 1, false)]);
+        assert!(l.contains('!') && l.contains('~'), "{l}");
+    }
+
+    #[test]
+    fn the_footer_carries_the_legend_of_the_markers_on_screen() {
+        let (mut p, tx) = fed("/data");
+        tx.send(Msg::Listed(vec![
+            Row {
+                dup: true,
+                ..row("again", Kind::Dir, 0, true)
+            },
+            row("f", Kind::File, 5, true),
+        ]))
+        .unwrap();
+        p.tick();
+        let s = draw(&mut p, 80, 6);
+        let last = s.lines().nth(4).unwrap();
+        assert!(last.contains("="), "{s}");
     }
 
     #[test]

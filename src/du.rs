@@ -48,6 +48,9 @@ pub struct Row {
     pub done: bool,
     /// A folder on another device: not entered.
     pub other_dev: bool,
+    /// A folder seen before in this run (a bind mount, a loop): not
+    /// entered, counted as 0.
+    pub dup: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,12 +101,20 @@ fn dev_of(md: &Metadata) -> Option<u64> {
     }
 }
 
+/// The identity of an inode; none where the inode number tells nothing
+/// (some FUSE and network filesystems report 0 for every entry).
+fn key_of(dev: u64, ino: u64) -> Option<(u64, u64)> {
+    (ino != 0).then_some((dev, ino))
+}
+
 /// `(device, inode)` of a file that has other names, so it counts once.
 fn link_key(md: &Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (md.nlink() > 1 && !md.is_dir()).then(|| (md.dev(), md.ino()))
+        (md.nlink() > 1 && !md.is_dir())
+            .then(|| key_of(md.dev(), md.ino()))
+            .flatten()
     }
     #[cfg(not(unix))]
     {
@@ -129,7 +140,7 @@ fn dir_key(md: &Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some((md.dev(), md.ino()))
+        key_of(md.dev(), md.ino())
     }
     #[cfg(not(unix))]
     {
@@ -211,6 +222,20 @@ pub fn bar_text(size: u64, max: u64, width: usize) -> String {
 /// from several threads). Returns when everything is counted or `cancel`
 /// was seen; the last message is always `Msg::End`.
 pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg) + Sync)) {
+    run_with(root, cancel, threads, send, &|md, _| dir_key(md));
+}
+
+/// What identifies a folder (and where it is), so one reached twice is told.
+pub type DirKeyFn = dyn Fn(&Metadata, &Path) -> Option<(u64, u64)> + Sync;
+
+/// [`run`] with the folder identity given (tests feed duplicates).
+pub fn run_with(
+    root: &Path,
+    cancel: &AtomicBool,
+    threads: usize,
+    send: &(dyn Fn(Msg) + Sync),
+    dir_key: &DirKeyFn,
+) {
     let end = |error: Option<String>| Msg::End {
         cancelled: cancel.load(Relaxed),
         error,
@@ -225,7 +250,7 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
     let seen = Seen::default();
     // the root itself: a bind mount of it below it is a loop
     if let Ok(md) = &root_md {
-        seen.first(dir_key(md));
+        seen.first(dir_key(md, root));
     }
     let first_sight = |md: &Metadata| seen.first(link_key(md));
     let mut root_errors = 0u32;
@@ -247,6 +272,7 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
             errors: 0,
             done: true,
             other_dev: false,
+            dup: false,
         };
         match std::fs::symlink_metadata(&path) {
             Err(_) => row.errors = 1,
@@ -254,7 +280,8 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
                 if md.is_dir() {
                     row.kind = Kind::Dir;
                     // a folder seen before (a bind mount, a loop) counts once
-                    let new = seen.first(dir_key(&md));
+                    let new = seen.first(dir_key(&md, &path));
+                    row.dup = !new;
                     row.size = if new { entry_size(&md) } else { 0 };
                     let enter = new && pwalk::may_enter(&allowed, &|_| dev_of(&md), &path);
                     row.other_dev = new && !enter;
@@ -324,7 +351,7 @@ pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg)
                         if md.is_dir() {
                             // a folder seen before (a bind mount, a loop) is
                             // not counted or entered again
-                            if !seen.first(dir_key(&md)) {
+                            if !seen.first(dir_key(&md, &ent.path())) {
                                 continue;
                             }
                             size += entry_size(&md);
@@ -438,6 +465,7 @@ mod tests {
             errors: 0,
             done: true,
             other_dev: false,
+            dup: false,
         }
     }
 
@@ -670,6 +698,75 @@ mod tests {
             dir_key(&md("a")),
             "the same folder, the same key"
         );
+    }
+
+    #[test]
+    fn an_inode_number_of_zero_tells_nothing() {
+        assert_eq!(key_of(1, 0), None, "a FUSE mount that numbers nothing");
+        assert_eq!(key_of(0, 5), Some((0, 5)));
+        assert_eq!(key_of(3, 9), Some((3, 9)));
+    }
+
+    /// Folders named `dup…` are all the same folder.
+    fn dup_names(md: &Metadata, p: &Path) -> Option<(u64, u64)> {
+        match p.file_name().and_then(|n| n.to_str()) {
+            Some(n) if n.starts_with("dup") => Some((7, 7)),
+            _ => dir_key(md),
+        }
+    }
+
+    fn count_with(root: &Path, threads: usize) -> Vec<Row> {
+        let rows = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        run_with(
+            root,
+            &cancel,
+            threads,
+            &|m| apply(&mut rows.lock().unwrap(), &m),
+            &dup_names,
+        );
+        rows.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_folder_reached_twice_at_the_top_is_entered_once_and_marked() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        for d in ["dup1", "dup2", "real"] {
+            fs::create_dir(r.join(d)).unwrap();
+            write(&r.join(d).join("f"), 100_000);
+        }
+        for threads in [1, 4] {
+            let rows = count_with(&r, threads);
+            let dups: Vec<&Row> = rows.iter().filter(|r| r.dup).collect();
+            assert_eq!(dups.len(), 1, "{threads} threads: {rows:?}");
+            let dup = dups[0];
+            assert_eq!((dup.kind, dup.size, dup.done), (Kind::Dir, 0, true));
+            assert!(!dup.other_dev);
+            let whole = own(&r.join("real")) + own(&r.join("real/f"));
+            let counted: Vec<u64> = rows.iter().filter(|r| !r.dup).map(|r| r.size).collect();
+            assert_eq!(counted, [whole, whole], "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn a_folder_reached_twice_below_the_top_is_entered_once() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir_all(r.join("x/dupA")).unwrap();
+        fs::create_dir_all(r.join("y/dupB")).unwrap();
+        write(&r.join("x/dupA/f"), 100_000);
+        write(&r.join("y/dupB/f"), 100_000);
+        for threads in [1, 4] {
+            let rows = count_with(&r, threads);
+            assert!(rows.iter().all(|r| !r.dup), "only the top level is marked");
+            let total: u64 = rows.iter().map(|r| r.size).sum();
+            let want = own(&r.join("x"))
+                + own(&r.join("y"))
+                + own(&r.join("x/dupA"))
+                + own(&r.join("x/dupA/f"));
+            assert_eq!(total, want, "{threads} threads");
+        }
     }
 
     #[test]
