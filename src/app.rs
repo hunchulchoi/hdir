@@ -31951,7 +31951,7 @@ mod tests {
                 wait_exited(&gone);
                 app.tick();
                 let pane = app.follow.as_mut().unwrap();
-                assert_eq!(pane.state, crate::follow_src::State::Lost);
+                assert_eq!(pane.state, crate::follow_src::State::Lost(None));
                 // in the full screen the pane itself takes the key
                 pane.full = full;
                 let again = cmd.child();

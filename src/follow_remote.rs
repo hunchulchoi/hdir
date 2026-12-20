@@ -7,18 +7,26 @@
 //! waiting); the worker thread reaps it.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::follow_src::{CHUNK, Event, Follower, Kill, Marker, QUEUE, State};
-use crate::remote::{FOLLOW_NOT_FILE, FOLLOW_NOT_READABLE, FOLLOW_READY, follow_cmd};
+use crate::remote::{
+    FOLLOW_MISSING, FOLLOW_NOT_FILE, FOLLOW_NOT_READABLE, FOLLOW_READY, follow_cmd,
+};
 use crate::session::{RemoteSession, SessionError, Stream};
 
 /// The longest stderr line kept, in characters.
 pub const LINE_MAX: usize = 512;
 /// Stderr lines kept for the error text.
 const KEEP_LINES: usize = 8;
+/// How long ssh may take to exit once its output has ended; then it is killed.
+const END_WAIT: Duration = Duration::from_secs(5);
+/// How long what is left on stderr is waited for after the exit: another
+/// process may hold it open.
+const ERR_WAIT: Duration = Duration::from_secs(1);
 
 /// What a line of stderr means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +35,9 @@ pub enum Note {
     Ready,
     /// The file is gone.
     Waiting,
+    /// It is not there, said by our own script: this `tail` may never say
+    /// that it came.
+    Missing,
     /// The file is there but cannot be read.
     Denied,
     /// Another file (or the same name made again) is followed from its start.
@@ -39,9 +50,13 @@ pub enum Note {
 
 pub fn classify(line: &str) -> Note {
     // by the end of the line: the file name in it may hold any words
-    let closed = line.contains("has become inaccessible") || line.contains("cannot open");
+    let closed = line.contains("has become inaccessible")
+        || line.contains("cannot open")
+        || line.contains("can't open");
     if line == FOLLOW_READY {
         Note::Ready
+    } else if line == FOLLOW_MISSING {
+        Note::Missing
     } else if closed && line.ends_with("No such file or directory") {
         Note::Waiting
     } else if closed && line.ends_with("Permission denied") {
@@ -94,9 +109,13 @@ impl Lines {
 
 /// The last state said, shared by the two reader threads.
 struct Shared {
-    tx: SyncSender<Event>,
+    /// Taken at the end of the worker, so that the queue closes even if the
+    /// stderr thread is still held.
+    tx: Mutex<Option<SyncSender<Event>>>,
     kill: Arc<Kill>,
     state: Mutex<State>,
+    /// Waiting for a file whose coming only its first bytes may tell.
+    silent: AtomicBool,
     /// The last useful stderr lines, for an error text.
     kept: Mutex<Vec<String>>,
 }
@@ -109,7 +128,11 @@ impl Shared {
             if self.kill.is_closed() {
                 return false;
             }
-            match self.tx.try_send(ev) {
+            let sent = match self.tx.lock().as_deref() {
+                Ok(Some(tx)) => tx.try_send(ev),
+                _ => return false,
+            };
+            match sent {
                 Ok(()) => return true,
                 Err(TrySendError::Disconnected(_)) => return false,
                 Err(TrySendError::Full(back)) => {
@@ -134,18 +157,29 @@ impl Shared {
         self.send(Event::State(state))
     }
 
-    /// Data arriving while still connecting: it is following.
+    /// Data arriving while still connecting, or while waiting for a file that
+    /// comes without a word: it is following.
     fn first_data(&self) -> bool {
         {
             let Ok(mut cur) = self.state.lock() else {
                 return false;
             };
-            if *cur != State::Connecting {
+            let silent = *cur == State::Waiting && self.silent.load(Ordering::SeqCst);
+            if *cur != State::Connecting && !silent {
                 return true;
             }
             *cur = State::Following;
         }
         self.send(Event::State(State::Following))
+    }
+
+    /// The last line kept from stderr that is not empty and that `useful`
+    /// takes.
+    fn last_line(&self, useful: impl Fn(&str) -> bool) -> Option<String> {
+        let kept = self.kept.lock().ok()?;
+        kept.iter()
+            .rfind(|l| !l.trim().is_empty() && useful(l))
+            .cloned()
     }
 
     fn note(&self, line: &str) -> bool {
@@ -157,7 +191,15 @@ impl Shared {
                 }
                 self.say(State::Following)
             }
-            Note::Waiting => self.say(State::Waiting),
+            Note::Missing => {
+                self.silent.store(true, Ordering::SeqCst);
+                self.say(State::Waiting)
+            }
+            Note::Waiting => {
+                // a tail that says this also says when the file is back
+                self.silent.store(false, Ordering::SeqCst);
+                self.say(State::Waiting)
+            }
             Note::Denied => self.say(State::Error(line.to_string())),
             Note::Replaced => {
                 self.send(Event::Marker(Marker::Replaced)) && self.say(State::Following)
@@ -183,9 +225,10 @@ pub fn spawn(session: Arc<RemoteSession>, path: Vec<u8>) -> Follower {
     let (exit_tx, exit_rx) = mpsc::channel::<()>();
     let kill = Arc::new(Kill::default());
     let shared = Arc::new(Shared {
-        tx: tx.clone(),
+        tx: Mutex::new(Some(tx.clone())),
         kill: Arc::clone(&kill),
         state: Mutex::new(State::Connecting),
+        silent: AtomicBool::new(false),
         kept: Mutex::new(Vec::new()),
     });
     let worker = Arc::clone(&shared);
@@ -194,7 +237,9 @@ pub fn spawn(session: Arc<RemoteSession>, path: Vec<u8>) -> Follower {
         .spawn(move || {
             run(&session, &path, &worker);
             // the queue closes before the end of the worker is told
-            drop(worker);
+            if let Ok(mut tx) = worker.tx.lock() {
+                tx.take();
+            }
             drop(exit_tx);
         });
     if let Err(e) = started {
@@ -211,7 +256,7 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
     let stream = match session.follow_stream(&follow_cmd(path)) {
         Ok(s) => s,
         Err(SessionError::Disconnected) => {
-            shared.say(State::Lost);
+            shared.say(State::Lost(None));
             return;
         }
         Err(e) => {
@@ -230,12 +275,17 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
         handle.wait();
         return;
     }
-    let errs = {
+    let (errs_tx, errs_end) = mpsc::channel::<()>();
+    {
         let shared = Arc::clone(shared);
-        std::thread::Builder::new()
+        // if it cannot start, the sender is dropped: nothing to wait for
+        let _ = std::thread::Builder::new()
             .name("hdir-follow-err".into())
-            .spawn(move || read_stderr(stderr, &shared))
-    };
+            .spawn(move || {
+                read_stderr(stderr, &shared);
+                drop(errs_tx);
+            });
+    }
     let mut buf = vec![0u8; CHUNK];
     loop {
         let n = match stdout.read(&mut buf) {
@@ -250,10 +300,13 @@ fn run(session: &RemoteSession, path: &[u8], shared: &Arc<Shared>) {
     if shared.kill.is_closed() {
         handle.kill();
     }
-    let code = handle.wait();
-    if let Ok(errs) = errs {
-        let _ = errs.join();
-    }
+    let code = handle.wait_for(END_WAIT).unwrap_or_else(|| {
+        // it stays although its output is over: the code says nothing then
+        handle.kill();
+        handle.wait();
+        None
+    });
+    let _ = errs_end.recv_timeout(ERR_WAIT);
     if shared.kill.is_closed() {
         return; // our own kill shows nothing
     }
@@ -283,17 +336,13 @@ fn end_state(shared: &Shared, code: Option<i32>) {
             // ssh's own failure code. The session is not marked: this may have
             // been a connection of its own, or one from before a reconnect;
             // the panel finds out by itself
-            State::Lost
+            State::Lost(shared.last_line(|l| !l.starts_with("tail:")))
         }
         Some(c) if c == FOLLOW_NOT_FILE || c == FOLLOW_NOT_READABLE => {
             State::Refused(refusal(c).into())
         }
         other => {
-            let line = shared.kept.lock().ok().and_then(|k| {
-                let useful =
-                    |l: &&String| !l.trim().is_empty() && !l.ends_with("no files remaining");
-                k.iter().rfind(useful).cloned()
-            });
+            let line = shared.last_line(|l| !l.ends_with("no files remaining"));
             State::Error(line.unwrap_or_else(|| match other {
                 Some(c) => crate::tr!("tail이 끝남 (종료 코드 {c})", "tail ended (exit code {c})"),
                 None => crate::i18n::t("tail이 끝남", "tail ended").into(),
@@ -321,7 +370,9 @@ fn refusal(code: i32) -> &'static str {
 mod tests {
     use super::*;
     use crate::follow_src::{Event, Marker, State};
-    use crate::remote::{FOLLOW_NOT_FILE, FOLLOW_NOT_READABLE, FOLLOW_READY, follow_cmd};
+    use crate::remote::{
+        FOLLOW_MISSING, FOLLOW_NOT_FILE, FOLLOW_NOT_READABLE, FOLLOW_READY, follow_cmd,
+    };
     use crate::testutil::{FakeChild, FakeStreamCmd};
     use std::time::Duration;
 
@@ -389,6 +440,11 @@ mod tests {
             ("tail: 'a.log' has become accessible", Note::Replaced),
             ("tail: a.log: file truncated", Note::Truncated),
             (FOLLOW_READY, Note::Ready),
+            // BusyBox
+            (
+                "tail: can't open 'a.log': No such file or directory",
+                Note::Waiting,
+            ),
             ("Terminated", Note::Noise),
             ("sh: line 1:  1234 Terminated   tail -n 200 -F", Note::Noise),
             ("tail: something else", Note::Other),
@@ -560,9 +616,79 @@ mod tests {
         // this child may have had a connection of its own, and the panel may
         // have reconnected (the same session) before it gave up
         assert!(s.is_alive());
-        let mut all = vec![];
-        all.extend(rest);
-        assert!(all.contains(&Event::State(State::Lost)), "{all:?}");
+        assert!(rest.contains(&Event::State(State::Lost(None))), "{rest:?}");
+    }
+
+    #[test]
+    fn a_lost_connection_tells_what_ssh_said() {
+        for (said, want) in [
+            (
+                "Welcome to prod\nchoi@prod: Permission denied (publickey).\n",
+                "choi@prod: Permission denied (publickey).",
+            ),
+            // not tail's own words
+            (
+                "hdir-follow-ready\ntail: inotify cannot be used\n\
+                 client_loop: send disconnect: Broken pipe\ntail: x\n",
+                "client_loop: send disconnect: Broken pipe",
+            ),
+        ] {
+            let (_c, _s, child, mut f) = start(b"/a.log");
+            child.stderr(said.as_bytes());
+            child.end(Some(255));
+            let all = ended(&mut f);
+            let want = Event::State(State::Lost(Some(want.into())));
+            assert!(all.contains(&want), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn an_ssh_that_stays_after_its_output_ended_is_killed_and_the_end_is_shown() {
+        let (_c, _s, child, mut f) = start(b"/a.log");
+        child.stderr(b"tail: boom\n");
+        child.close_stdout();
+        let all = ended(&mut f);
+        assert!(child.killed());
+        assert!(
+            all.iter()
+                .any(|e| matches!(e, Event::State(State::Error(m)) if m.contains("boom"))),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn a_stderr_held_open_by_another_process_does_not_hide_the_end() {
+        let (_c, _s, child, mut f) = start(b"/a.log");
+        child.hold_stderr();
+        child.end(Some(255));
+        let all = ended(&mut f);
+        assert!(all.contains(&Event::State(State::Lost(None))), "{all:?}");
+        // the pane learns the end of the worker from the closed queue
+        assert_eq!(
+            f.rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_waited_for_also_when_tail_says_nothing() {
+        let signs = format!("{FOLLOW_READY}\n{FOLLOW_MISSING}\n");
+        // BSD tail: the first lines are the only sign that it came
+        let (_c, _s, child, f) = start(b"/a.log");
+        child.stderr(signs.as_bytes());
+        until(&f, |e| *e == Event::State(State::Waiting));
+        child.stdout(b"x\n");
+        assert_eq!(next(&f), Event::State(State::Following));
+        assert_eq!(next(&f), Event::Data(b"x\n".to_vec()));
+
+        // GNU tail tells it itself: late lines of the old file change nothing
+        let (_c, _s, child, f) = start(b"/a.log");
+        child.stderr(signs.as_bytes());
+        child.stderr(b"tail: cannot open '/a.log' for reading: No such file or directory\n");
+        child.stderr(b"tail: /a.log: file truncated\n"); // seen: the line before was read
+        until(&f, |e| *e == Event::Marker(Marker::Truncated));
+        child.stdout(b"x\n");
+        assert_eq!(next(&f), Event::Data(b"x\n".to_vec()));
     }
 
     #[test]
@@ -630,7 +756,7 @@ mod tests {
         session.set_alive(false);
         let mut f = spawn(session, b"/a.log".to_vec());
         let all = ended(&mut f);
-        assert!(all.contains(&Event::State(State::Lost)), "{all:?}");
+        assert!(all.contains(&Event::State(State::Lost(None))), "{all:?}");
         assert!(cmd.remote_cmds().is_empty(), "nothing was started");
 
         // nothing queued: the runner refuses

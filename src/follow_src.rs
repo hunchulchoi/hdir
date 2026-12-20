@@ -44,8 +44,9 @@ pub enum State {
     Error(String),
     /// Not a file that can be followed; nothing more comes.
     Refused(String),
-    /// The connection to the server went away; nothing more comes.
-    Lost,
+    /// The connection to the server went away (what ssh said about it, if
+    /// anything); nothing more comes.
+    Lost(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

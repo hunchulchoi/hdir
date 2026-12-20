@@ -86,6 +86,8 @@ pub trait StreamHandle: Send + Sync {
     fn kill(&self);
     /// Wait for it to end and give its exit code (`None`: no code).
     fn wait(&self) -> Option<i32>;
+    /// Like [`wait`](Self::wait), for `limit` at most; `None`: still running.
+    fn wait_for(&self, limit: Duration) -> Option<Option<i32>>;
 }
 
 /// A long-lived child: what it prints, and the handle to stop it.
@@ -514,6 +516,25 @@ struct ChildHandle {
     group: bool,
 }
 
+impl ChildHandle {
+    /// Its exit code if it is over (it is reaped then).
+    fn look(&self) -> Option<Option<i32>> {
+        let Ok(mut child) = self.child.lock() else {
+            return Some(None);
+        };
+        let code = match &mut *child {
+            Running::Ended(code) => return Some(*code),
+            Running::Child(c) => match c.try_wait() {
+                Ok(Some(st)) => st.code(),
+                Ok(None) => return None,
+                Err(_) => None,
+            },
+        };
+        *child = Running::Ended(code);
+        Some(code)
+    }
+}
+
 impl StreamHandle for ChildHandle {
     fn kill(&self) {
         if let Ok(mut child) = self.child.lock()
@@ -528,22 +549,23 @@ impl StreamHandle for ChildHandle {
 
     fn wait(&self) -> Option<i32> {
         loop {
-            {
-                let mut child = self.child.lock().ok()?;
-                let ended = match &mut *child {
-                    Running::Ended(code) => return *code,
-                    Running::Child(c) => match c.try_wait() {
-                        Ok(Some(st)) => Some(st.code()),
-                        Ok(None) => None,
-                        Err(_) => Some(None),
-                    },
-                };
-                if let Some(code) = ended {
-                    *child = Running::Ended(code);
-                    return code;
-                }
+            if let Some(code) = self.look() {
+                return code;
             }
             // kill() takes the lock between two looks
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for(&self, limit: Duration) -> Option<Option<i32>> {
+        let start = Instant::now();
+        loop {
+            if let Some(code) = self.look() {
+                return Some(code);
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2011,11 +2033,13 @@ mod tests {
         let mut stream = SystemCmd.spawn_stream(&argv).unwrap();
         let mut first = [0u8; 1];
         stream.stdout.read_exact(&mut first).unwrap();
+        assert_eq!(stream.handle.wait_for(Duration::ZERO), None, "it runs");
         stream.handle.kill();
         stream.handle.kill(); // twice is fine
         let mut rest = Vec::new();
         stream.stdout.read_to_end(&mut rest).unwrap(); // EOF: it is dead
-        assert!(stream.handle.wait().is_some() || cfg!(unix));
+        // a signal leaves no exit code on unix
+        assert_eq!(stream.handle.wait().is_none(), cfg!(unix));
     }
 
     #[test]
@@ -2030,6 +2054,7 @@ mod tests {
         stream.stdout.read_to_end(&mut rest).unwrap();
         assert_eq!(stream.handle.wait(), Some(7));
         assert_eq!(stream.handle.wait(), Some(7), "still known");
+        assert_eq!(stream.handle.wait_for(Duration::ZERO), Some(Some(7)));
         stream.handle.kill(); // long over: nothing is signalled
         assert!(
             SystemCmd
