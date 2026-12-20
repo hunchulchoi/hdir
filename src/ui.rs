@@ -89,7 +89,7 @@ const TRASH_BAR: [Option<(Action, &str)>; 10] = [
     None,
     Some((Action::Copy, "Restore")),
     None,
-    None,
+    Some((Action::EmptyTrash, "Empty")),
     Some((Action::Delete, "Purge")),
     Some((Action::Cancel, "Back")),
     Some((Action::Quit, "Quit")),
@@ -111,6 +111,7 @@ fn bar_label(l: &str) -> &str {
         "Quit" => t("종료", "Quit"),
         "Restore" => t("복원", "Restore"),
         "Purge" => t("삭제", "Purge"),
+        "Empty" => t("비우기", "Empty"),
         "Back" => t("뒤로", "Back"),
         other => other,
     }
@@ -570,9 +571,11 @@ fn draw_trash_panel(
     } else {
         theme.border
     };
-    let mut title = crate::i18n::t("휴지통", "Trash").to_string();
-    if tv.loading {
-        title.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
+    let room = (area.width as usize).saturating_sub(4);
+    let mut title = trash_title(tv);
+    if unicode_width::UnicodeWidthStr::width(title.as_str()) > room {
+        // the way back only when it fits: "Trash" must stay readable
+        title = crate::i18n::t("휴지통", "Trash").to_string();
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -585,6 +588,29 @@ fn draw_trash_panel(
         Paragraph::new(trash_lines(tv, active, theme, inner, icons)),
         inner,
     );
+}
+
+/// "Trash · Esc ← folder": the name of the folder Esc (or Backspace) goes
+/// back to, so the way out is on screen.
+fn trash_title(tv: &TrashView) -> String {
+    let back = tv
+        .prev_cwd
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| tv.prev_cwd.to_string_lossy().into_owned());
+    let back: String = back
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let loading = if tv.loading {
+        crate::i18n::t(" 읽는 중…", " Loading…")
+    } else {
+        ""
+    };
+    format!(
+        "{}{loading} · Esc ← {back}",
+        crate::i18n::t("휴지통", "Trash")
+    )
 }
 
 /// The visible rows of a trash view in `area`, plus its error.
@@ -1325,7 +1351,15 @@ fn draw_classic(frame: &mut Frame, view: &View) {
                     tail_width(&format!("{label}: {title}"), room)
                 }
             }
-            Some(_) => crate::i18n::t("휴지통", "Trash").to_string(),
+            // the way back only when it fits: "Trash" must stay readable
+            Some(tv) => {
+                let full = trash_title(tv);
+                if unicode_width::UnicodeWidthStr::width(full.as_str()) <= room {
+                    full
+                } else {
+                    crate::i18n::t("휴지통", "Trash").to_string()
+                }
+            }
             None => classic_title(view.panels[i], room),
         };
         let mut style = path_style;
@@ -2586,6 +2620,7 @@ mod tests {
         assert_eq!(got.len(), 10);
         assert_eq!(got[0], pair("1", ""));
         assert_eq!(got[4], pair("5", "Restore"));
+        assert_eq!(got[6], pair("7", "Empty"));
         assert_eq!(got[7], pair("8", "Purge"));
         assert_eq!(got[8], pair("Esc", "Back"));
         assert_eq!(got[9], pair("10", "Quit"));
@@ -2809,6 +2844,16 @@ mod tests {
 
     fn trow(buf: &Buffer, y: u16) -> String {
         cells(buf, y, 0, buf.area.width)
+    }
+
+    #[test]
+    fn the_trash_title_says_esc_goes_back_to_the_folder_it_came_from() {
+        let mut tv = trash_view();
+        tv.prev_cwd = PathBuf::from("/home/u/한글 폴더");
+        let buf = render_trash(&tv, 0, 80);
+        let title = left_half(&buf, 1);
+        assert!(title.contains("Esc"), "{title}");
+        assert!(title.contains("한글 폴더"), "{title}");
     }
 
     #[test]
