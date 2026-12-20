@@ -1425,6 +1425,9 @@ pub struct App {
     /// When the form last saved an alias: the keys of a paste that follow
     /// belong to nobody (see `alias_paste_drops`).
     alias_saved_at: Option<Instant>,
+    /// Queue the refresh of stale shell scripts when the config is read
+    /// (tests turn it off to queue it themselves).
+    pub alias_regen_at_start: bool,
     /// Aliases saves sent but not written yet.
     alias_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// `aliases.toml` was unreadable at start: keep a copy before the first
@@ -1907,6 +1910,7 @@ impl App {
             alias_saver: None,
             alias_known: Arc::new(std::sync::Mutex::new(None)),
             alias_saved_at: None,
+            alias_regen_at_start: true,
             alias_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             alias_backup: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ask_job: None,
@@ -2169,8 +2173,8 @@ impl App {
         *self.alias_known.lock().unwrap_or_else(|e| e.into_inner()) = loaded.raw.clone();
         let regenerate = loaded.raw.is_some() && !loaded.broken && loaded.warnings.is_empty();
         self.settings.warnings.extend(loaded.warnings);
-        if regenerate {
-            self.queue_alias_job(false);
+        if regenerate && self.alias_regen_at_start {
+            self.queue_alias_regen();
         }
         if let Some(dir) = self.config_dir.as_deref()
             && self.settings.dir_jump.history
@@ -5977,6 +5981,12 @@ impl App {
             return;
         }
         self.queue_alias_job(true);
+    }
+
+    /// Refresh the shell scripts that differ from `aliases.toml` (read again
+    /// by the worker when the job runs).
+    pub fn queue_alias_regen(&mut self) {
+        self.queue_alias_job(false);
     }
 
     /// Hand the aliases to the worker: `write` saves `aliases.toml` too, else
@@ -42769,6 +42779,43 @@ mod tests {
             later(40);
             press(&mut app, KeyCode::Delete);
             assert!(app.dialog.is_some(), "a person's key");
+        }
+
+        #[test]
+        fn start_up_regeneration_follows_the_file_as_another_window_left_it() {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut first = crate::aliases::AliasStore::default();
+            first.add("gs", "git status").unwrap();
+            fs::write(
+                crate::aliases::aliases_file(cfg.path()),
+                crate::aliases::aliases_toml(&first),
+            )
+            .unwrap();
+            fs::write(crate::aliases::sh_file(cfg.path()), "old").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.alias_regen_at_start = false;
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            assert_eq!(app.aliases, first);
+            // another window saves before the queued job runs
+            let mut second = first.clone();
+            second.add("ll", "ls -la").unwrap();
+            fs::write(
+                crate::aliases::aliases_file(cfg.path()),
+                crate::aliases::aliases_toml(&second),
+            )
+            .unwrap();
+            app.queue_alias_regen();
+            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert_eq!(
+                fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap(),
+                crate::aliases::render_sh(&second),
+                "the scripts follow the file, not the list this window loaded"
+            );
+            assert_eq!(
+                fs::read_to_string(crate::aliases::ps1_file(cfg.path())).unwrap(),
+                crate::aliases::render_ps1(&second)
+            );
         }
 
         #[test]

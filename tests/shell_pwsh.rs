@@ -216,6 +216,12 @@ exit 0
 
 /// The shells to try: pwsh, and Windows PowerShell 5.1 where Windows has it.
 fn hosts() -> Vec<&'static str> {
+    // On Windows pwsh must run (`pwsh()` fails the test); elsewhere the
+    // tests that need it say so and do nothing
+    if !pwsh() {
+        eprintln!("skipped: no pwsh");
+        return Vec::new();
+    }
     let mut v = vec!["pwsh"];
     if cfg!(windows)
         && Command::new("powershell.exe")
@@ -226,6 +232,18 @@ fn hosts() -> Vec<&'static str> {
         v.push("powershell.exe");
     }
     v
+}
+
+/// `bin` in front of the PATH of this process, joined the way the platform does.
+fn path_with(bin: &Path) -> String {
+    let mut dirs = vec![bin.to_path_buf()];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(dirs)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Run `code` in a fresh `host` (no profile); returns stdout.
@@ -395,16 +413,19 @@ fn expanded_lines_hand_programs_the_right_arguments() {
         );
         let func = "function f { $args | ForEach-Object { '[' + $_ + ']' } }; f";
         for (tpl, want) in [
-            ("{dir}/{file}", vec!["[C:\\w d/it's a 한글 file.txt]"]),
-            ("{name}.bak", vec!["[my file.bak]"]),
             (
-                "{file} {other}",
-                vec!["[it's a 한글 file.txt]", "[D:\\other dir]"],
+                "x {dir}/{file}",
+                vec!["[x]", "[C:\\w d/it's a 한글 file.txt]"],
             ),
-            ("{sel}", vec!["[a b.txt]", "[c.txt]"]),
+            ("x {name}.bak", vec!["[x]", "[my file.bak]"]),
             (
-                "out={dir}\\{name}.txt x",
-                vec!["[out=C:\\w d\\my file.txt]", "[x]"],
+                "x {file} {other}",
+                vec!["[x]", "[it's a 한글 file.txt]", "[D:\\other dir]"],
+            ),
+            ("x {sel}", vec!["[x]", "[a b.txt]", "[c.txt]"]),
+            (
+                "x out={dir}\\{name}.txt x",
+                vec!["[x]", "[out=C:\\w d\\my file.txt]", "[x]"],
             ),
         ] {
             let line = expand_template(tpl, &ctx).unwrap();
@@ -545,13 +566,13 @@ fn h_is_defined_and_keeps_the_exit_code_when_the_aliases_file_throws() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/hdir.ps1");
         let code = format!(
             "$ErrorActionPreference='Stop'; $env:APPDATA='{}'; $env:FAKE_ARGS='{}'; $env:FAKE_RC='3'; \
-             $env:PATH='{}' + ';' + $env:PATH; \
+             $env:PATH='{}'; \
              $w = @(. '{}' 3>&1 | ForEach-Object {{ \"$_\" }}); \
              h; $rc = $LASTEXITCODE; \
              [Console]::WriteLine('rc=' + $rc + ' defined=' + [bool](Get-Command h -CommandType Function) + ' warned=' + ($w -join ' ').Contains('boom'))",
             appdata.display(),
             e.args.display(),
-            e.bin.display(),
+            path_with(&e.bin),
             src.display()
         );
         let out = host_run(host, &e, &code);
@@ -567,10 +588,10 @@ fn loader_prelude(e: &Env, appdata: &Path, rc: i32) -> String {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/hdir.ps1");
     format!(
         "$env:APPDATA='{}'; $env:FAKE_ARGS='{}'; $env:FAKE_RC='{rc}'; \
-         $env:PATH='{}' + ';' + $env:PATH; . '{}'; ",
+         $env:PATH='{}'; . '{}'; ",
         appdata.display(),
         e.args.display(),
-        e.bin.display(),
+        path_with(&e.bin),
         src.display()
     )
 }
@@ -665,6 +686,84 @@ fn the_export_and_the_loader_work_under_strict_mode() {
         let out = host_run(host, &e, &code);
         for want in ["gg=hello", "cp=mine", "ls=ok", "nt=hi|there", "rc=3"] {
             assert!(out.contains(want), "{host}: {want}\n{out}");
+        }
+    }
+}
+
+const HOSTILE: &[&str] = &[
+    "$(echo PWNED)",
+    "a; echo PWNED #",
+    "x' ; echo PWNED ; '",
+    "`echo PWNED`",
+    "x\u{2019} ; echo PWNED ; \u{2019}",
+    "\"; echo PWNED; \"",
+    "-rf",
+    "한글 파일",
+];
+
+#[test]
+fn accepted_templates_hand_programs_exactly_the_name_whatever_it_holds() {
+    use hdir::aliases::{ExpandContext, Quote, Slot, expand_template};
+    for host in hosts() {
+        let e = env();
+        let script = e.start.join("args.ps1");
+        fs::write(&script, "$args | ForEach-Object { '[' + $_ + ']' }").unwrap();
+        let native = format!(
+            "pwsh -NoProfile -ExecutionPolicy Bypass -File '{}'",
+            script.display()
+        );
+        let func = "function show { $args | ForEach-Object { '[' + $_ + ']' } }; show";
+        for name in HOSTILE {
+            let t = |s: &str| Slot::Text(s.to_string());
+            let ctx = ExpandContext {
+                file: t(name),
+                selected: vec![t(name), t("second one")],
+                dir: t("C:\\w d"),
+                other: t("D:\\other"),
+                name: t(name),
+                quote: Quote::PowerShell,
+            };
+            let lead = if name.starts_with('-') { "./" } else { "" };
+            for (tpl, want) in [
+                (
+                    "arg {file}",
+                    vec!["[arg]".into(), format!("[{lead}{name}]")],
+                ),
+                (
+                    "arg {name}.bak {dir}",
+                    vec![
+                        "[arg]".into(),
+                        format!("[{lead}{name}.bak]"),
+                        "[C:\\w d]".into(),
+                    ],
+                ),
+                (
+                    "arg {sel}",
+                    vec![
+                        "[arg]".into(),
+                        format!("[{lead}{name}]"),
+                        "[second one]".into(),
+                    ],
+                ),
+            ] {
+                let line = expand_template(tpl, &ctx).unwrap();
+                for prog in [native.as_str(), func] {
+                    // Windows PowerShell 5.1 drops a `"` inside an argument for
+                    // a program (its own old quoting bug): not code, but the
+                    // program does not get the name
+                    if host == "powershell.exe" && prog == native && name.contains('"') {
+                        continue;
+                    }
+                    let out = host_run(
+                        host,
+                        &e,
+                        &format!("$ErrorActionPreference='Stop'; {prog} {line}"),
+                    );
+                    let got: Vec<&str> = out.lines().collect();
+                    assert!(!got.contains(&"PWNED"), "{host} {name} {line}\n{out}");
+                    assert_eq!(got, want, "{host} {prog} {line}");
+                }
+            }
         }
     }
 }
