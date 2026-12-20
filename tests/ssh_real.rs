@@ -983,25 +983,29 @@ fn rsync_transfers_special_names_and_conflicts() {
         }
     }
 
+    struct RsyncTmp {
+        cmd: Arc<dyn Cmd>,
+        target: SshTarget,
+        dir: String,
+        files: Vec<String>,
+    }
+    impl Drop for RsyncTmp {
+        fn drop(&mut self) {
+            let q = |p: &str| String::from_utf8(sh_quote(p.as_bytes())).unwrap();
+            let qdir = q(&self.dir);
+            let rm_list: Vec<String> = self.files.iter().map(|f| q(f)).collect();
+            let script = format!(
+                "cd -- {qdir}/up && rm -f -- {}; cd -- {qdir} && rmdir -- up; cd / && rmdir -- {qdir}",
+                rm_list.join(" ")
+            );
+            let _ = remote(&self.cmd, &self.target, script.as_bytes());
+        }
+    }
+
     let host = std::env::var("HDIR_SSH_HOST").expect("set HDIR_SSH_HOST=user@host");
-    // Use a ControlPath containing a space to verify rsync `-e` quoting.
-    let cm_dir = PathBuf::from(format!("/tmp/hdir rsync {}", std::process::id()));
-    let target = SshTarget {
-        host,
-        port: None,
-        control_path: cm_dir.join("cm-%C"),
-    };
-    session::ensure_control_dir(&target.control_path).unwrap();
-    let _cleanup = Cleanup {
-        target: target.clone(),
-        dir: cm_dir,
-        owned_dir: true,
-        _tmp: None,
-    };
-    let cmd: Arc<dyn Cmd> = Arc::new(SystemCmd);
-    session::start_master(&*cmd, &target).expect("ssh -fN");
-    let est = session::establish(&cmd, "rsync-it", target.clone(), Some("/tmp")).expect("est");
+    let (_cleanup, cmd, est) = connect(host);
     let s = Arc::clone(&est.session);
+    let target = s.target.clone();
 
     let made = remote(&cmd, &target, b"mktemp -d");
     assert_eq!(made.code, Some(0));
@@ -1010,10 +1014,19 @@ fn rsync_transfers_special_names_and_conflicts() {
         .trim_end()
         .to_string();
     assert!(dir.starts_with('/') && !dir.contains('\n'), "{dir:?}");
-    let _x = XferTmp {
+    let names = [
+        "space name.txt",
+        "it's quote.txt",
+        "report[1].txt",
+        "star*name.txt",
+        "-leading-dash.txt",
+        "한글 파일.txt",
+    ];
+    let _x = RsyncTmp {
         cmd: Arc::clone(&cmd),
         target: target.clone(),
         dir: dir.clone(),
+        files: names.iter().map(|s| (*s).to_string()).collect(),
     };
     let q = |p: &str| String::from_utf8(sh_quote(p.as_bytes())).unwrap();
     assert_eq!(
@@ -1028,14 +1041,6 @@ fn rsync_transfers_special_names_and_conflicts() {
 
     let local_src = tempfile::tempdir().unwrap();
     let local_dst = tempfile::tempdir().unwrap();
-    let names = [
-        "space name.txt",
-        "it's quote.txt",
-        "report[1].txt",
-        "star*name.txt",
-        "-leading-dash.txt",
-        "한글 파일.txt",
-    ];
     for (i, n) in names.iter().enumerate() {
         std::fs::write(local_src.path().join(n), format!("body-{i}")).unwrap();
     }
