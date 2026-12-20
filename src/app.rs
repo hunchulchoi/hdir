@@ -1434,6 +1434,8 @@ pub struct App {
     ask_answered: Option<(JobId, Instant)>,
     /// The monotonic clock the guard uses; tests replace it.
     pub mono: fn() -> Instant,
+    /// The key list of a held modifier (HDIR-244).
+    pub hints: crate::key_hints::Hints,
     /// The job confirmed just now (no other key since): its questions may
     /// open at once, as a single copy always did.
     ask_fresh: Option<JobId>,
@@ -1891,6 +1893,7 @@ impl App {
             stranded_waiting: Vec::new(),
             ask_answered: None,
             mono: Instant::now,
+            hints: crate::key_hints::Hints::default(),
             ask_fresh: None,
             ask_wanted: None,
             pending_conflict: None,
@@ -5306,7 +5309,11 @@ impl App {
     /// Handle a terminal event; returns true when the screen needs a redraw.
     pub fn handle_event(&mut self, event: Event) -> bool {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            // a modifier let go is a release the key list needs to see
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    || matches!(key.code, KeyCode::Modifier(_)) =>
+            {
                 self.handle_key(key);
                 true
             }
@@ -5316,6 +5323,10 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        let key = crate::key_hints::shifted(key);
+        if self.hint_key(&key) {
+            return;
+        }
         self.settle_splash();
         if self.splash.is_some() {
             match crate::splash::key_use(&key) {
@@ -5480,6 +5491,7 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Panel, &key) else {
+            self.hint_unbound(&key, Context::Panel);
             return;
         };
         self.panel_action(action);
@@ -9627,6 +9639,7 @@ impl App {
             return;
         }
         let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+            self.hint_unbound(&key, Context::Viewer);
             return;
         };
         match action {
@@ -10609,7 +10622,8 @@ impl App {
                 f.tick() | f.take_session(sessions)
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
-            | self.tick_monitor();
+            | self.tick_monitor()
+            | self.tick_hints();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -11791,6 +11805,7 @@ impl App {
             }
         };
         let Some(action) = self.settings.keymap.lookup(Context::Trash, &key) else {
+            self.hint_unbound(&key, Context::Trash);
             if matches!(key.code, KeyCode::F(_)) {
                 self.status = Some(
                     crate::i18n::t("휴지통에서는 사용할 수 없음", "Not available in trash").into(),
@@ -12820,7 +12835,9 @@ impl App {
         } else {
             Context::Panel
         };
-        let fkeys = ui::fkey_bar(&self.settings.keymap, bar_ctx);
+        let fkeys = self
+            .hint_fkeys()
+            .unwrap_or_else(|| ui::fkey_bar(&self.settings.keymap, bar_ctx));
         let quick = self.quick_live();
         let trash_note = Preview::Info(
             crate::i18n::t(
@@ -13147,6 +13164,7 @@ impl App {
         if let Some((dlg, _)) = &self.dialog {
             dialog::render_themed(frame, frame.area(), dlg, &self.theme);
         }
+        self.draw_hints(frame);
         if let Some(state) = self.splash.as_mut() {
             state.stamp((self.clock)());
             let palette = crate::splash::Palette::dos(self.truecolor);
@@ -13514,6 +13532,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
+mod hint_glue;
 mod monitor_glue;
 
 #[cfg(test)]
@@ -41682,6 +41701,9 @@ mod tests {
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;
+
+    #[path = "hint_tests.rs"]
+    mod key_hint_popup;
 
     mod disk_usage {
         use super::*;

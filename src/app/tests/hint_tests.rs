@@ -1,0 +1,407 @@
+//! HDIR-244: the key list of a held Alt/Ctrl, and the list after an unbound
+//! Alt/Ctrl key. The events are made by hand: no real terminal reports them
+//! here.
+
+use super::*;
+use crate::key_hints::{HOLD_DELAY, Mod};
+use ratatui::crossterm::event::ModifierKeyCode;
+use std::cell::Cell;
+
+const ALT: KeyModifiers = KeyModifiers::ALT;
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+thread_local! {
+    static MS: Cell<u64> = const { Cell::new(1_000_000) };
+    static BASE: Instant = Instant::now();
+}
+
+fn fake_mono() -> Instant {
+    BASE.with(|b| *b) + Duration::from_millis(MS.with(Cell::get))
+}
+
+fn later(ms: u64) {
+    MS.with(|c| c.set(c.get() + ms));
+}
+
+fn app() -> (TempDir, App) {
+    let (t, mut app) = fixture();
+    app.mono = fake_mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    (t, app)
+}
+
+fn modifier(app: &mut App, code: ModifierKeyCode, mods: KeyModifiers, kind: KeyEventKind) -> bool {
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Modifier(code),
+        mods,
+        kind,
+    )))
+}
+
+fn alt_down(app: &mut App) -> bool {
+    modifier(app, ModifierKeyCode::LeftAlt, ALT, KeyEventKind::Press)
+}
+
+fn alt_up(app: &mut App) -> bool {
+    modifier(
+        app,
+        ModifierKeyCode::LeftAlt,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )
+}
+
+fn ctrl_down(app: &mut App) -> bool {
+    modifier(app, ModifierKeyCode::LeftControl, CTRL, KeyEventKind::Press)
+}
+
+fn chord(app: &mut App, c: char, mods: KeyModifiers) {
+    assert!(app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char(c),
+        mods,
+        KeyEventKind::Press
+    ))));
+}
+
+/// Ctrl+J has no binding on the panel in the mdir preset.
+fn unbound_ctrl(app: &App) -> char {
+    let km = &app.settings.keymap;
+    let c = 'j';
+    let ev = KeyEvent::new(KeyCode::Char(c), CTRL);
+    assert_eq!(km.lookup(Context::Panel, &ev), None, "pick another key");
+    c
+}
+
+fn shown(app: &App) -> Option<Mod> {
+    app.hints.visible()
+}
+
+fn hold_alt(app: &mut App) {
+    alt_down(app);
+    later(HOLD_DELAY.as_millis() as u64);
+    assert!(app.tick(), "the list is due: redraw");
+}
+
+#[test]
+fn holding_alt_opens_the_list_after_the_delay_and_releasing_closes_it() {
+    let (_t, mut app) = app();
+    assert!(alt_down(&mut app));
+    assert_eq!(shown(&app), None);
+    later(499);
+    app.tick();
+    assert_eq!(shown(&app), None, "not yet");
+    later(1);
+    assert!(app.tick());
+    assert_eq!(shown(&app), Some(Mod::Alt));
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains("Alt+M"), "{text}");
+    assert!(alt_up(&mut app), "the screen changes");
+    assert_eq!(shown(&app), None);
+    assert!(!draw_text(&mut app, 100, 30).contains("Alt+M "));
+}
+
+#[test]
+fn a_modifier_let_go_early_never_shows() {
+    let (_t, mut app) = app();
+    alt_down(&mut app);
+    later(200);
+    app.tick();
+    alt_up(&mut app);
+    later(1000);
+    app.tick();
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn shift_and_the_lock_keys_have_no_list_and_change_nothing() {
+    let (_t, mut app) = app();
+    let before = name_at(&app, 0);
+    modifier(
+        &mut app,
+        ModifierKeyCode::LeftShift,
+        KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    );
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::CapsLock,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+    )));
+    later(2000);
+    app.tick();
+    assert_eq!(shown(&app), None);
+    assert_eq!(name_at(&app, 0), before);
+    assert!(app.status.is_none());
+}
+
+#[test]
+fn alt_m_still_opens_the_monitor_and_closes_the_list() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+    chord(&mut app, 'm', ALT);
+    assert!(app.monitor.is_some(), "the key did its action");
+    assert_eq!(shown(&app), None);
+    // still holding Alt: the list does not come back until it is let go
+    later(2000);
+    app.tick();
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn the_list_comes_back_when_alt_is_pressed_again() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    press(&mut app, KeyCode::Down);
+    alt_up(&mut app);
+    hold_alt(&mut app);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+}
+
+#[test]
+fn the_release_of_an_ordinary_key_does_not_close_the_list() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('x'),
+        ALT,
+        KeyEventKind::Release,
+    )));
+    assert_eq!(shown(&app), Some(Mod::Alt));
+}
+
+/// The row of the function-key bar: the top one in Classic, the last in Dev.
+fn bar_row(text: &str, mode: Mode) -> String {
+    match mode {
+        Mode::Classic => text.lines().next().unwrap().to_string(),
+        Mode::Dev => text.lines().last().unwrap().to_string(),
+    }
+}
+
+#[test]
+fn the_function_key_bar_shows_the_alt_labels_while_alt_is_held() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app) = app();
+        app.set_mode(mode);
+        // the start of the label: Classic's slots are narrow
+        let label = crate::screen::action_label(Action::TrashView);
+        let head: String = label.chars().take(2).collect();
+        let plain = draw_text(&mut app, 160, 30);
+        assert!(!bar_row(&plain, mode).contains(&head), "{mode:?}");
+        hold_alt(&mut app);
+        let held = draw_text(&mut app, 160, 30);
+        let row = bar_row(&held, mode);
+        assert!(row.contains(&head), "{mode:?}: {row}");
+        alt_up(&mut app);
+        let after = draw_text(&mut app, 160, 30);
+        assert!(!bar_row(&after, mode).contains(&head), "{mode:?}");
+    }
+}
+
+#[test]
+fn the_function_key_bar_shows_the_ctrl_labels_for_ctrl() {
+    let (_t, mut app) = app();
+    ctrl_down(&mut app);
+    later(600);
+    app.tick();
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains("Ctrl+Z"), "{text}");
+}
+
+#[test]
+fn an_unbound_ctrl_key_opens_the_list_and_the_next_key_closes_it_and_works() {
+    let (_t, mut app) = app();
+    let c = unbound_ctrl(&app);
+    chord(&mut app, c, CTRL);
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    assert!(draw_text(&mut app, 100, 30).contains("Ctrl+Z"));
+    // stays open while time passes
+    later(5000);
+    app.tick();
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    let before = name_at(&app, 0);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(shown(&app), None);
+    assert_ne!(name_at(&app, 0), before, "the key was handled");
+}
+
+#[test]
+fn esc_closes_the_list_and_does_nothing_else() {
+    let (_t, mut app) = app();
+    let c = unbound_ctrl(&app);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter); // into adir
+    let at = app.active_panel().location.clone();
+    chord(&mut app, c, CTRL);
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(shown(&app), None);
+    assert_eq!(app.active_panel().location, at);
+}
+
+#[test]
+fn a_bound_key_opens_no_list() {
+    let (_t, mut app) = app();
+    chord(&mut app, 'z', CTRL); // undo
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn an_unbound_plain_key_opens_no_list() {
+    let (_t, mut app) = app();
+    chord(&mut app, 'j', KeyModifiers::NONE);
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn an_unbound_alt_key_opens_the_alt_list() {
+    let (_t, mut app) = app();
+    let c = ('a'..='z')
+        .find(|c| {
+            let ev = KeyEvent::new(KeyCode::Char(*c), ALT);
+            app.settings.keymap.lookup(Context::Panel, &ev).is_none()
+        })
+        .expect("some Alt letter is free");
+    chord(&mut app, c, ALT);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+}
+
+#[test]
+fn typing_in_the_command_line_or_filter_never_opens_the_list() {
+    let (_t, mut app) = app();
+    app.cmdline = Some(CmdLine::default());
+    chord(&mut app, 'j', CTRL);
+    chord(&mut app, 'j', ALT);
+    assert_eq!(shown(&app), None);
+    app.cmdline = None;
+    chord(&mut app, 'f', ALT); // the filter
+    assert!(app.filter_input.is_some());
+    chord(&mut app, 'j', CTRL);
+    chord(&mut app, 'j', ALT);
+    assert_eq!(shown(&app), None);
+    assert!(app.filter_input.is_some(), "still typing");
+}
+
+#[test]
+fn a_dialog_and_the_palette_open_no_list() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7)); // the new folder name
+    assert!(app.dialog.is_some());
+    chord(&mut app, 'j', CTRL);
+    chord(&mut app, 'j', ALT);
+    assert_eq!(shown(&app), None);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    chord(&mut app, 'x', ALT); // the palette
+    assert!(app.palette.is_some());
+    chord(&mut app, 'j', CTRL);
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn holding_alt_while_typing_shows_nothing() {
+    let (_t, mut app) = app();
+    app.cmdline = Some(CmdLine::default());
+    alt_down(&mut app);
+    later(2000);
+    app.tick();
+    assert_eq!(shown(&app), None);
+    assert!(app.cmdline.is_some());
+    let text = draw_text(&mut app, 100, 30);
+    assert!(!text.contains("Alt+M"), "{text}");
+}
+
+#[test]
+fn a_modifier_alone_does_not_touch_what_is_being_typed() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7));
+    chord(&mut app, 'a', KeyModifiers::NONE);
+    alt_down(&mut app);
+    ctrl_down(&mut app);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::CapsLock,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+    )));
+    assert!(app.dialog.is_some(), "no key was an answer");
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains('a'), "{text}");
+}
+
+#[test]
+fn the_viewer_has_its_own_list_and_esc_only_closes_the_list() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down); // f.txt
+    press(&mut app, KeyCode::F(3));
+    assert!(app.viewer.is_some());
+    assert_eq!(app.hint_context(), Some(Context::Viewer));
+    let ev = KeyEvent::new(KeyCode::Char('j'), CTRL);
+    assert_eq!(app.settings.keymap.lookup(Context::Viewer, &ev), None);
+    chord(&mut app, 'j', CTRL);
+    assert_eq!(shown(&app), Some(Mod::Ctrl));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(shown(&app), None);
+    assert!(app.viewer.is_some(), "Esc only closed the list");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.viewer.is_none());
+}
+
+#[test]
+fn the_context_follows_the_view() {
+    let (_t, mut app) = app();
+    assert_eq!(app.hint_context(), Some(Context::Panel));
+    app.cmdline = Some(CmdLine::default());
+    assert_eq!(app.hint_context(), None);
+    app.cmdline = None;
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::F(8)); // the delete question
+    assert!(app.dialog.is_some());
+    assert_eq!(app.hint_context(), None);
+}
+
+#[test]
+fn the_function_key_bar_and_the_list_fit_a_tiny_terminal() {
+    let (_t, mut app) = app();
+    hold_alt(&mut app);
+    for (w, h) in [(1, 1), (10, 3), (20, 6), (40, 10)] {
+        draw_text(&mut app, w, h);
+    }
+}
+
+#[test]
+fn the_list_is_drawn_above_the_function_key_bar_with_wide_labels() {
+    let (_t, mut app) = app();
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        hold_alt(&mut app);
+        let text = draw_text(&mut app, 100, 30);
+        let rows: Vec<&str> = text.lines().collect();
+        // long labels end in `…`: the start of the label is what shows
+        let monitor: String = crate::screen::action_label(Action::Monitor)
+            .chars()
+            .take(4)
+            .collect();
+        let at = rows
+            .iter()
+            .position(|r| r.contains("Alt+M") && r.contains(&monitor))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(at < rows.len() - 1, "not on the function-key bar row");
+        assert!(rows.len() - at <= 12, "anchored at the bottom: {text}");
+    });
+}
+
+#[test]
+fn a_shifted_letter_reported_as_the_key_types_the_capital() {
+    let (_t, mut app) = app();
+    press(&mut app, KeyCode::F(7)); // the new folder name
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('q'),
+        KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    )));
+    let text = draw_text(&mut app, 100, 30);
+    assert!(text.contains("│ Q "), "{text}");
+    assert!(!text.contains("│ q "), "{text}");
+}

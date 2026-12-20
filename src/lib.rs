@@ -38,6 +38,7 @@ pub mod icons;
 pub mod job;
 pub mod jump;
 pub mod jump_view;
+pub mod key_hints;
 pub mod keymap;
 pub mod launcher;
 pub mod loader;

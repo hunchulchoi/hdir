@@ -393,7 +393,15 @@ impl ApplicationHandler for Gui<'_> {
                 let ev = grid::resize_event(size.width, size.height, self.cell);
                 self.feed(ev.into_iter().collect());
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                let (old, new) = (
+                    winit_keys::gui_mods(self.mods),
+                    winit_keys::gui_mods(m.state()),
+                );
+                self.mods = m.state();
+                // Alt or Ctrl held alone shows its key list
+                self.feed(input::modifier_events(old, new));
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,

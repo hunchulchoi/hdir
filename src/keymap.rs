@@ -774,6 +774,11 @@ impl Keymap {
             .unwrap_or_default()
     }
 
+    /// Every binding of `ctx`, in binding order.
+    pub fn bindings(&self, ctx: Context) -> &[(KeySpec, Action)] {
+        self.maps.get(&ctx).map_or(&[], Vec::as_slice)
+    }
+
     /// `("F5, Alt+5", Copy)` rows for the help screen, one per bound action.
     pub fn describe(&self, ctx: Context) -> Vec<(String, Action)> {
         let mut order: Vec<Action> = Vec::new();

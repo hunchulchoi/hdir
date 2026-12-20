@@ -7,11 +7,64 @@ use std::io::{self, Stdout};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
+
+/// Whether to ask the terminal for key release and modifier-only events:
+/// the config allows it, `HDIR_NO_KEYBOARD_ENHANCEMENT` is not set (to
+/// anything but empty or `0`) and the terminal can.
+pub fn keys_wanted(config: bool, env: Option<&str>, supported: bool) -> bool {
+    let env_off = env.is_some_and(|v| !v.is_empty() && v != "0");
+    config && !env_off && supported
+}
+
+/// What is asked of the terminal: Escape and modified keys as unambiguous
+/// codes, key repeat and release events, the shifted character of a key
+/// (so Shift+1 stays `!`), and every key as a code (modifiers alone too).
+const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+    .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
+    .union(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
+
+fn write_push(w: &mut impl io::Write, on: bool) -> io::Result<()> {
+    if on {
+        execute!(w, PushKeyboardEnhancementFlags(KEY_FLAGS))?;
+    }
+    Ok(())
+}
+
+fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
+    if pushed {
+        execute!(w, PopKeyboardEnhancementFlags)?;
+    }
+    Ok(())
+}
+
+/// The config's say on the key reporting (set once, before `init`).
+static KEYS_CONFIG: AtomicBool = AtomicBool::new(true);
+/// A push is on the terminal's stack: the pop is ours to do.
+static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal can report the keys; asked once.
+static KEYS_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+/// Set what the config says on the key reporting (`[ui] keyboard_enhancement`).
+pub fn set_keyboard_enhancement(config: bool) {
+    KEYS_CONFIG.store(config, Ordering::SeqCst);
+}
+
+fn keys_supported() -> bool {
+    *KEYS_SUPPORTED.get_or_init(|| supports_keyboard_enhancement().unwrap_or(false))
+}
 
 /// Raw terminal steps. Each one is a single side effect.
 trait TermOps {
@@ -22,6 +75,11 @@ trait TermOps {
     /// Leave the alternate screen and show the cursor.
     fn leave_screen(&mut self) -> io::Result<()>;
     fn clear_all(&mut self) -> io::Result<()>;
+    /// Ask for key release and modifier-only events, when wanted and the
+    /// terminal can. Best effort.
+    fn push_keys(&mut self) -> io::Result<()>;
+    /// Give the key reporting back (only if it was asked for).
+    fn pop_keys(&mut self) -> io::Result<()>;
 }
 
 /// The real terminal on stdout.
@@ -43,9 +101,24 @@ impl TermOps for CrosstermOps {
     fn clear_all(&mut self) -> io::Result<()> {
         execute!(io::stdout(), Clear(ClearType::All))
     }
+    fn push_keys(&mut self) -> io::Result<()> {
+        let config = KEYS_CONFIG.load(Ordering::SeqCst);
+        let env = std::env::var("HDIR_NO_KEYBOARD_ENHANCEMENT").ok();
+        // the terminal is only asked when the config and the env allow it
+        let wanted = keys_wanted(config, env.as_deref(), true) && keys_supported();
+        if wanted && !KEYS_PUSHED.swap(true, Ordering::SeqCst) {
+            write_push(&mut io::stdout(), true)?;
+        }
+        Ok(())
+    }
+    fn pop_keys(&mut self) -> io::Result<()> {
+        write_pop(&mut io::stdout(), KEYS_PUSHED.swap(false, Ordering::SeqCst))
+    }
 }
 
 fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
+    // before leaving the alternate screen: each screen has its own key mode
+    let _ = ops.pop_keys();
     let _ = ops.disable_raw();
     ops.leave_screen()
 }
@@ -58,6 +131,7 @@ fn init_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>) -
         let _ = restore_with(ops);
         return Err(e);
     }
+    let _ = ops.push_keys();
     make().inspect_err(|_| {
         let _ = restore_with(ops);
     })
@@ -228,7 +302,10 @@ fn reenter_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>
     let entered = ops
         .enable_raw()
         .and_then(|_| ops.enter_screen())
-        .and_then(|_| ops.clear_all());
+        .and_then(|_| {
+            let _ = ops.push_keys();
+            ops.clear_all()
+        });
     if let Err(e) = entered {
         let _ = restore_with(ops);
         return Err(e);
@@ -373,6 +450,12 @@ mod tests {
         fn clear_all(&mut self) -> io::Result<()> {
             self.step("clear_all")
         }
+        fn push_keys(&mut self) -> io::Result<()> {
+            self.step("push_keys")
+        }
+        fn pop_keys(&mut self) -> io::Result<()> {
+            self.step("pop_keys")
+        }
     }
 
     #[test]
@@ -401,7 +484,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, 1);
-        assert_eq!(*log.borrow(), ["enable_raw", "enter_screen", "make"]);
+        assert_eq!(
+            *log.borrow(),
+            ["enable_raw", "enter_screen", "push_keys", "make"]
+        );
     }
 
     #[test]
@@ -418,7 +504,13 @@ mod tests {
         assert_eq!(err.to_string(), "enter_screen");
         assert_eq!(
             *log.borrow(),
-            ["enable_raw", "enter_screen", "disable_raw", "leave_screen"]
+            [
+                "enable_raw",
+                "enter_screen",
+                "pop_keys",
+                "disable_raw",
+                "leave_screen"
+            ]
         );
     }
 
@@ -429,7 +521,14 @@ mod tests {
         assert_eq!(err.to_string(), "make");
         assert_eq!(
             *log.borrow(),
-            ["enable_raw", "enter_screen", "disable_raw", "leave_screen"]
+            [
+                "enable_raw",
+                "enter_screen",
+                "push_keys",
+                "pop_keys",
+                "disable_raw",
+                "leave_screen"
+            ]
         );
     }
 
@@ -437,7 +536,7 @@ mod tests {
     fn restore_ignores_raw_failure_and_still_leaves_screen() {
         let (mut ops, log) = Fake::new(Some("disable_raw"));
         assert!(restore_with(&mut ops).is_ok());
-        assert_eq!(*log.borrow(), ["disable_raw", "leave_screen"]);
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
     }
 
     #[test]
@@ -548,11 +647,13 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "pop_keys",
                 "disable_raw",
                 "leave_screen",
                 "child",
                 "enable_raw",
                 "enter_screen",
+                "push_keys",
                 "clear_all",
                 "make"
             ]
@@ -581,11 +682,14 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             [
+                "pop_keys",
                 "disable_raw",
                 "leave_screen",
                 "enable_raw",
                 "enter_screen",
+                "push_keys",
                 "clear_all",
+                "pop_keys",
                 "disable_raw",
                 "leave_screen"
             ]
@@ -598,7 +702,10 @@ mod tests {
         let r = suspend_with::<_, (), _>(&mut ops, || (), || Err(io::Error::other("make")));
         assert!(r.is_err());
         let l = log.borrow();
-        assert_eq!(l[l.len() - 2..], ["disable_raw", "leave_screen"]);
+        assert_eq!(
+            l[l.len() - 3..],
+            ["pop_keys", "disable_raw", "leave_screen"]
+        );
     }
 
     #[test]
@@ -608,5 +715,60 @@ mod tests {
         assert!(suspend_with(&mut ops, || ran.set(true), || Ok(())).is_err());
         assert!(!ran.get());
         assert!(!log.borrow().contains(&"enable_raw"));
+    }
+
+    #[test]
+    fn a_failed_push_does_not_stop_init_or_reenter() {
+        let (mut ops, log) = Fake::new(Some("push_keys"));
+        assert!(init_with(&mut ops, || Ok(())).is_ok());
+        assert_eq!(log.borrow().last(), Some(&"push_keys"));
+        let (mut ops, log) = Fake::new(Some("push_keys"));
+        assert!(reenter_with(&mut ops, || Ok(())).is_ok());
+        assert_eq!(log.borrow().last(), Some(&"clear_all"));
+    }
+
+    #[test]
+    fn a_failed_pop_does_not_stop_the_restore() {
+        let (mut ops, log) = Fake::new(Some("pop_keys"));
+        assert!(restore_with(&mut ops).is_ok());
+        assert_eq!(*log.borrow(), ["pop_keys", "disable_raw", "leave_screen"]);
+    }
+
+    #[test]
+    fn keys_are_asked_for_only_when_wanted_and_supported() {
+        // (config, env, terminal can)
+        let table = [
+            (true, None, true, true),
+            (false, None, true, false),
+            (true, None, false, false),
+            (true, Some(""), true, true),
+            (true, Some("0"), true, true),
+            (true, Some("1"), true, false),
+            (true, Some("yes"), true, false),
+            (false, Some("0"), true, false),
+        ];
+        for (cfg, env, supported, want) in table {
+            assert_eq!(
+                keys_wanted(cfg, env, supported),
+                want,
+                "{cfg} {env:?} {supported}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_push_and_pop_sequences_are_written_only_when_asked() {
+        let mut out = Vec::new();
+        write_push(&mut out, false).unwrap();
+        write_pop(&mut out, false).unwrap();
+        assert!(out.is_empty());
+        write_push(&mut out, true).unwrap();
+        assert_eq!(
+            out, b"\x1b[>15u",
+            "disambiguate, types, alternates, all keys"
+        );
+        out.clear();
+        write_pop(&mut out, true).unwrap();
+        assert_eq!(out, b"\x1b[<1u");
     }
 }

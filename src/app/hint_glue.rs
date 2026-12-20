@@ -1,0 +1,105 @@
+//! The key list of a held modifier in the app (HDIR-244): which events feed
+//! it, where it may show, and what it changes on screen. The lists and the
+//! state machine are `key_hints`.
+
+use super::*;
+use crate::key_hints::{self, Mod};
+
+impl App {
+    /// The keymap context the key list is about, or `None` when keys are
+    /// typed into something (command line, filter, a dialog, the palette, a
+    /// rename form, a search box...) or another view has the keys.
+    pub(super) fn hint_context(&self) -> Option<Context> {
+        // the order `handle_key_inner` gives the keys in
+        let typing = self.cmdline.is_some()
+            || self.filter_input.is_some()
+            || self.dialog.is_some()
+            || self.palette.is_some()
+            || self.job_list.is_some()
+            || self.props.open.is_some()
+            || self.tree.is_some()
+            || self.screen.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.dir_jump.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+            || self.rename.is_some()
+            || self.menu.is_some()
+            || self.splash.is_some()
+            || self.follow_takes_keys()
+            || self.du_takes_keys()
+            || self.monitor_takes_keys();
+        if typing {
+            return None;
+        }
+        if let Some(v) = &self.viewer {
+            return v.input.is_none().then_some(Context::Viewer);
+        }
+        if self.trash_views[self.active].is_some() {
+            return Some(Context::Trash);
+        }
+        Some(Context::Panel)
+    }
+
+    /// A key for the list before anything else sees it. `true` = used up
+    /// (a modifier alone, a lock key, Esc closing the list).
+    pub(super) fn hint_key(&mut self, key: &KeyEvent) -> bool {
+        if let KeyCode::Modifier(_) = key.code {
+            if let Some(m) = Mod::of_code(key.code) {
+                match key.kind {
+                    KeyEventKind::Release => self.hints.up(m),
+                    _ => self.hints.down(m, (self.mono)()),
+                };
+            }
+            return true;
+        }
+        if key_hints::is_state_key(key.code) {
+            return true;
+        }
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if self.hints.is_sticky() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.hints.close();
+            return true;
+        }
+        self.hints.other_key();
+        false
+    }
+
+    /// An Alt/Ctrl key that nothing is bound to in `ctx`: show the list.
+    pub(super) fn hint_unbound(&mut self, key: &KeyEvent, _ctx: Context) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if let Some(m) = Mod::of_mods(key.modifiers) {
+            self.hints.show_sticky(m);
+        }
+    }
+
+    /// The clock moved: a held modifier may be due.
+    pub(super) fn tick_hints(&mut self) -> bool {
+        self.hint_context().is_some() && self.hints.tick((self.mono)())
+    }
+
+    /// The function-key bar for the held modifier, when its list is up.
+    pub(super) fn hint_fkeys(&self) -> Option<Vec<(String, String)>> {
+        let m = self.hints.visible()?;
+        match self.hint_context()? {
+            ctx @ (Context::Panel | Context::Trash) => {
+                Some(key_hints::fkey_bar(&self.settings.keymap, ctx, m))
+            }
+            _ => None,
+        }
+    }
+
+    /// The list, drawn over the bottom of the screen.
+    pub(super) fn draw_hints(&self, frame: &mut Frame) {
+        let (Some(m), Some(ctx)) = (self.hints.visible(), self.hint_context()) else {
+            return;
+        };
+        let items = key_hints::modifier_bindings(&self.settings.keymap, ctx, m);
+        key_hints::render(frame, m, &items, self.hints.is_sticky(), &self.theme);
+    }
+}
