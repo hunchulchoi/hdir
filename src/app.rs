@@ -28,6 +28,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
+use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
 use crate::preview::{self, Preview};
 use crate::preview_sched::{self, CacheKey, Candidate, Preloader, PreviewCache, Workers};
@@ -1514,6 +1515,9 @@ pub struct App {
     /// The log follow pane (`tail -f`): the other panel's half, or the whole
     /// screen. Read-only, so quitting never asks because of it.
     pub follow: Option<FollowPane>,
+    /// The disk usage pane: in the same place as the follow pane, so only
+    /// one of the two is open.
+    pub du: Option<DuPane>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -1927,6 +1931,7 @@ impl App {
             viewer_session: None,
             viewer_readonly: false,
             follow: None,
+            du: None,
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -3794,6 +3799,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_takes_keys()
+            || self.du_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5319,6 +5325,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_full()
+            || self.du_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5425,6 +5432,13 @@ impl App {
             return;
         }
         if self.follow_focus_key(&key) {
+            return;
+        }
+        if self.du_takes_keys() {
+            self.handle_du_key(key);
+            return;
+        }
+        if self.du_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6110,6 +6124,7 @@ impl App {
             || self.screen.is_some()
             || self.viewer.is_some()
             || self.follow_full()
+            || self.du_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -6907,6 +6922,7 @@ impl App {
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
             Action::FollowLog => self.toggle_follow(),
+            Action::DiskUsage => self.toggle_du(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -7108,6 +7124,7 @@ impl App {
             && self.mode == Mode::Classic
             && self.term_width >= ui::QUICK_VIEW_MIN_WIDTH
             && self.follow.is_none()
+            && self.du.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -7746,6 +7763,7 @@ impl App {
                         "Created archive: {name} ({size}, {entries} items)"
                     )
                 });
+                self.du_changed();
                 self.reload_panel_quiet(0);
                 self.reload_panel_quiet(1);
             }
@@ -8595,7 +8613,10 @@ impl App {
                         }
                     }
                     // the old pane's worker stops as it is dropped
-                    _ => self.follow = Some(FollowPane::open_on(session, path)),
+                    _ => {
+                        self.du = None;
+                        self.follow = Some(FollowPane::open_on(session, path));
+                    }
                 }
             }
             Err(why) if open.is_none() => self.status = Some(why.into()),
@@ -8642,6 +8663,105 @@ impl App {
                 pane.full = false;
             }
             follow_view::Outcome::None => {}
+        }
+    }
+
+    /// Full screen: asked for, or the window is too narrow for two halves.
+    fn du_full(&self) -> bool {
+        self.du.as_ref().is_some_and(|d| {
+            d.full || (self.term_width < ui::QUICK_VIEW_MIN_WIDTH && !self.follow_makes_way())
+        })
+    }
+
+    /// The pane has the keys: full screen, or the focus is on it.
+    fn du_takes_keys(&self) -> bool {
+        self.du.is_some() && (self.du_full() || self.du.as_ref().is_some_and(|d| d.focused))
+    }
+
+    /// Alt+B: measure the active panel's folder in the other panel's place,
+    /// or close the pane.
+    fn toggle_du(&mut self) {
+        if self.du.take().is_some() {
+            return;
+        }
+        let why = if self.active_panel().location.is_remote() {
+            Some(crate::i18n::t(
+                "원격 패널은 다음 단계에서 지원",
+                "Remote panels: coming soon",
+            ))
+        } else if self.active_panel().location.is_archive() {
+            Some(crate::i18n::t(
+                "압축 파일 안에서는 용량을 분석할 수 없음",
+                "Cannot measure the inside of an archive",
+            ))
+        } else if self.trash_views[self.active].is_some() {
+            Some(crate::i18n::t(
+                "휴지통에서는 용량을 분석할 수 없음",
+                "Cannot measure the trash view",
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.status = Some(why.into());
+            return;
+        }
+        self.status = None;
+        self.follow = None;
+        let mut pane = DuPane::open(self.active_panel().cwd.clone());
+        pane.focused = true;
+        self.du = Some(pane);
+    }
+
+    /// While the focus is on the file panel and the pane is beside it: Tab,
+    /// and the arrow towards the pane, move the focus to the pane.
+    fn du_focus_key(&mut self, key: &KeyEvent) -> bool {
+        if self.du.as_ref().is_none_or(|d| d.focused) {
+            return false;
+        }
+        let ctx = if self.trash_views[self.active].is_some() {
+            Context::Trash
+        } else {
+            Context::Panel
+        };
+        let towards = match self.settings.keymap.lookup(ctx, key) {
+            Some(Action::SwitchPanel) => true,
+            Some(Action::FocusRight) => self.active == 0,
+            Some(Action::FocusLeft) => self.active == 1,
+            _ => false,
+        };
+        if towards && let Some(d) = self.du.as_mut() {
+            d.focused = true;
+        }
+        towards
+    }
+
+    /// A job or an undo changed the disk: the open pane counts again.
+    fn du_changed(&mut self) {
+        if let Some(du) = self.du.as_mut() {
+            du.refresh();
+        }
+    }
+
+    fn handle_du_key(&mut self, key: KeyEvent) {
+        let Some(pane) = self.du.as_mut() else {
+            return;
+        };
+        match pane.key(key, &self.settings.keymap) {
+            du_view::Outcome::Close => self.du = None,
+            du_view::Outcome::Unfocus => {
+                pane.focused = false;
+                pane.full = false;
+            }
+            du_view::Outcome::Jump(path) => {
+                pane.focused = false;
+                pane.full = false;
+                self.go_to_found(&path);
+            }
+            du_view::Outcome::Delete(path) => {
+                self.ask_trash(vec![path.clone()], &[path.into_os_string()])
+            }
+            du_view::Outcome::None => {}
         }
     }
 
@@ -10389,7 +10509,8 @@ impl App {
             | self.follow.as_mut().is_some_and(|f| {
                 let sessions = self.panels.iter().filter_map(|p| p.location.session());
                 f.tick() | f.take_session(sessions)
-            });
+            })
+            | self.du.as_mut().is_some_and(DuPane::tick);
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
         let preview = preview | self.tick_perm_records();
         let splash = self.tick_splash();
@@ -10518,6 +10639,7 @@ impl App {
         let queued = self.task_job.take();
         match (task.kind, result) {
             (BgKind::Trash, Some(BgResult::Trash(tracked))) => {
+                self.du_changed();
                 let TrackedDelete {
                     results,
                     undo,
@@ -10772,9 +10894,11 @@ impl App {
                 BgKind::TrashRestore { panel },
                 Some(BgResult::TrashRestore(result, unknown, list)),
             ) => {
+                self.du_changed();
                 self.finish_trash_restore(panel, result, unknown, list);
             }
             (BgKind::TrashPurge { panel }, Some(BgResult::TrashPurge(report, list))) => {
+                self.du_changed();
                 let _ = self.apply_trash_listing_all(panel, &list);
                 let skipped = report.skipped;
                 self.status = Some(match report.error {
@@ -10823,6 +10947,7 @@ impl App {
                 });
             }
             (BgKind::Undo, Some(BgResult::Undo(done))) => {
+                self.du_changed();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
                 }
@@ -11081,6 +11206,8 @@ impl App {
         let Some(job) = self.job.take() else {
             return;
         };
+        // what a delete or a move changed shows in the sizes
+        self.du_changed();
         self.pending_conflict = None;
         self.pending_large = None;
         self.ask_job = None;
@@ -11173,6 +11300,7 @@ impl App {
             && self.screen.is_none()
             && self.viewer.is_none()
             && !self.follow_full()
+            && !self.du_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
@@ -11352,6 +11480,11 @@ impl App {
                 .filter_map(|p| self.active_panel().key_of(p))
                 .collect();
         }
+        self.ask_trash(paths, &names);
+    }
+
+    /// The question before `paths` go to the trash; `names` are what it lists.
+    fn ask_trash(&mut self, paths: Vec<PathBuf>, names: &[OsString]) {
         if let Some(why) = paths
             .iter()
             .find_map(|p| crate::platform::plain_only(p).err())
@@ -12595,6 +12728,17 @@ impl App {
             (Some(n), true) => format!("{n} · {follow_hint}"),
             _ => follow_hint,
         };
+        let du_full = self.du_full();
+        let du_rect = (self.du.is_some()
+            && !du_full
+            && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
+        .then(|| ui::follow_area(self.mode, frame.area(), self.active));
+        let du_width = du_rect.unwrap_or(frame.area()).width.saturating_sub(3);
+        let du_hint = du_view::hint(&self.settings.keymap, du_width.into());
+        let du_hint = match (&notice, du_full) {
+            (Some(n), true) => format!("{n} · {du_hint}"),
+            _ => du_hint,
+        };
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -12730,8 +12874,19 @@ impl App {
             crate::rename_view::render(frame, form, &self.theme);
         } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
             follow_view::render(frame, frame.area(), pane, &self.theme, &follow_hint);
+        } else if let (true, Some(pane)) = (du_full, self.du.as_mut()) {
+            du_view::render(frame, frame.area(), pane, &self.theme, &du_hint);
         } else {
             ui::draw(frame, &view);
+            if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
+                du_view::render(frame, rect, pane, &self.theme, &du_hint);
+                let label = crate::i18n::t("디스크 사용량", "Disk usage");
+                // the folder's own name: the label must not be cut off
+                let name = pane.root.file_name().map_or_else(String::new, |n| {
+                    crate::compare_view::sanitize(&n.to_string_lossy())
+                });
+                ui::draw_side_path(frame, self.mode, self.active, label, &name, &self.theme);
+            }
             if let (Some(rect), Some(pane)) = (follow_rect, self.follow.as_mut()) {
                 follow_view::render(frame, rect, pane, &self.theme, &follow_hint);
                 let name = pane.path.file_name().map_or_else(String::new, |n| {
@@ -27959,6 +28114,22 @@ mod tests {
         }
 
         #[test]
+        fn disk_usage_on_a_remote_panel_says_it_is_coming_and_opens_nothing() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            assert!(app.active_panel().location.is_remote());
+            press_mods(&mut app, KeyCode::Char('b'), KeyModifiers::ALT);
+            assert!(app.du.is_none());
+            assert_eq!(
+                app.status.as_deref(),
+                Some(crate::i18n::t(
+                    "원격 패널은 다음 단계에서 지원",
+                    "Remote panels: coming soon"
+                ))
+            );
+        }
+
+        #[test]
         fn ctrl_p_on_a_remote_panel_says_it_is_not_available_yet() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
@@ -41011,6 +41182,362 @@ mod tests {
             assert!(!root.join("f.txt").exists());
             assert!(root.join("new.txt").exists(), "never confirmed");
             assert!(root.join("g.txt").exists());
+        }
+    }
+
+    mod disk_usage {
+        use super::*;
+        use crate::keymap::Keymap;
+
+        const ALT: KeyModifiers = KeyModifiers::ALT;
+
+        /// The usual folder (adir/inner.txt, bdir, f.txt) with real sizes.
+        fn env() -> (TempDir, App, Fake) {
+            let (t, mut app, f) = fixture_trash();
+            fs::write(t.path().join("adir/inner.txt"), vec![b'x'; 300_000]).unwrap();
+            fs::write(t.path().join("it's 한글.bin"), vec![b'x'; 50_000]).unwrap();
+            fs::create_dir(t.path().join("bdir")).unwrap();
+            app.panels[0].reload();
+            (t, app, f)
+        }
+
+        fn open(app: &mut App) {
+            press_mods(app, KeyCode::Char('b'), ALT);
+        }
+
+        fn settle_du(app: &mut App) {
+            let start = Instant::now();
+            while app.du.as_ref().is_some_and(DuPane::running) {
+                assert!(start.elapsed() < Duration::from_secs(20), "du timed out");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.tick();
+        }
+
+        fn cols(app: &mut App, w: u16, h: u16, from: u16, to: u16) -> String {
+            use unicode_width::UnicodeWidthStr;
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..h)
+                .map(|y| {
+                    let mut row = String::new();
+                    let mut x = from;
+                    while x < to {
+                        let sym = buf[(x, y)].symbol();
+                        row.push_str(sym);
+                        x += sym.width().max(1) as u16;
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn selected(app: &App) -> String {
+            app.du
+                .as_ref()
+                .and_then(|d| d.selected())
+                .map(|r| r.name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        }
+
+        fn select(app: &mut App, name: &str) {
+            press(app, KeyCode::Home);
+            while selected(app) != name {
+                press(app, KeyCode::Down);
+                assert!(
+                    app.du.is_some() && !selected(app).is_empty(),
+                    "{name} not found"
+                );
+            }
+        }
+
+        #[test]
+        fn alt_b_opens_the_pane_in_the_other_panels_place_and_it_has_the_keys() {
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            let pane = app.du.as_ref().expect("opened");
+            assert_eq!(pane.root, app.panels[0].cwd);
+            assert!(pane.focused, "the pane has the keys");
+            settle_du(&mut app);
+            let right = cols(&mut app, 100, 20, 50, 100);
+            let left = cols(&mut app, 100, 20, 0, 50);
+            assert!(
+                right.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
+                "{right}"
+            );
+            assert!(
+                right.contains("adir/") && right.contains("it's 한글.bin"),
+                "{right}"
+            );
+            assert!(left.contains("UpDir") && left.contains("bdir"), "{left}");
+            // the biggest folder is first, with its share
+            assert_eq!(selected(&app), "adir");
+            assert!(right.contains('%') && right.contains('█'), "{right}");
+            // the keys go to the pane: Down moves in it, not in the panel
+            let before = app.panels[0].cursor;
+            press(&mut app, KeyCode::Down);
+            assert_eq!(app.panels[0].cursor, before);
+            assert_ne!(selected(&app), "adir");
+        }
+
+        #[test]
+        fn esc_q_and_the_key_close_it_and_tab_gives_the_panel_the_keys_back() {
+            for close in [KeyCode::Esc, KeyCode::Char('q')] {
+                let (_t, mut app, _f) = env();
+                open(&mut app);
+                press(&mut app, close);
+                assert!(app.du.is_none() && app.running, "{close:?}");
+            }
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            open(&mut app);
+            assert!(app.du.is_none(), "the key again closes it");
+            open(&mut app);
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.du.as_ref().unwrap().focused);
+            let before = app.panels[0].cursor;
+            press(&mut app, KeyCode::Down);
+            assert_ne!(app.panels[0].cursor, before, "the panel has the keys");
+            open(&mut app);
+            assert!(app.du.is_none(), "the key closes it from the panel too");
+            open(&mut app);
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Tab);
+            assert!(
+                app.du.as_ref().unwrap().focused,
+                "Tab goes back to the pane"
+            );
+        }
+
+        #[test]
+        fn the_pane_and_the_follow_pane_are_never_open_together() {
+            let (_t, mut app, _f) = env();
+            cursor_to(&mut app, "f.txt");
+            press_mods(&mut app, KeyCode::Char('v'), ALT);
+            assert!(app.follow.is_some() && app.du.is_none());
+            open(&mut app);
+            assert!(
+                app.du.is_some() && app.follow.is_none(),
+                "the pane replaced it"
+            );
+            press(&mut app, KeyCode::Tab);
+            cursor_to(&mut app, "f.txt");
+            press_mods(&mut app, KeyCode::Char('v'), ALT);
+            assert!(app.follow.is_some() && app.du.is_none(), "and back");
+        }
+
+        #[test]
+        fn enter_goes_into_a_folder_backspace_up_and_jump_moves_the_panel() {
+            let (t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            let root = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.du.as_ref().unwrap().root, root.join("adir"));
+            settle_du(&mut app);
+            assert_eq!(selected(&app), "inner.txt");
+            press(&mut app, KeyCode::Backspace);
+            settle_du(&mut app);
+            assert_eq!(app.du.as_ref().unwrap().root, root);
+            assert_eq!(selected(&app), "adir");
+            press(&mut app, KeyCode::Enter);
+            settle_du(&mut app);
+            // Enter on a file: the active panel shows it
+            press(&mut app, KeyCode::Enter);
+            settle_du(&mut app);
+            for _ in 0..50 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(app.panels[0].cwd, root.join("adir"));
+            assert_eq!(name_at(&app, 0), "inner.txt");
+            assert!(!app.du.as_ref().unwrap().focused, "the panel has the keys");
+            drop(t);
+        }
+
+        #[test]
+        fn f8_asks_to_trash_the_selected_item_and_the_row_goes_after_the_delete() {
+            let (_t, mut app, fake) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            let root = app.panels[0].cwd.clone();
+            select(&mut app, "it's 한글.bin");
+            press(&mut app, KeyCode::F(8));
+            assert!(
+                matches!(&app.dialog, Some((_, PendingAction::Trash { paths })) if *paths == [root.join("it's 한글.bin")])
+            );
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(
+                *fake.trashed.lock().unwrap(),
+                vec![root.join("it's 한글.bin")]
+            );
+            settle_du(&mut app);
+            let names: Vec<String> = app
+                .du
+                .as_ref()
+                .unwrap()
+                .rows()
+                .iter()
+                .map(|r| r.name.to_string_lossy().into_owned())
+                .collect();
+            assert!(!names.contains(&"it's 한글.bin".to_string()), "{names:?}");
+            assert!(names.contains(&"adir".to_string()));
+            assert!(app.du.is_some(), "the pane stays");
+        }
+
+        fn has_row(app: &App, name: &str) -> bool {
+            app.du
+                .as_ref()
+                .unwrap()
+                .rows()
+                .iter()
+                .any(|r| r.name == name)
+        }
+
+        #[test]
+        fn an_undo_counts_the_folder_again() {
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            select(&mut app, "it's 한글.bin");
+            press(&mut app, KeyCode::F(8));
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            settle_du(&mut app);
+            assert!(!has_row(&app, "it's 한글.bin"));
+            press(&mut app, KeyCode::Tab);
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            wait_idle(&mut app);
+            settle_du(&mut app);
+            assert!(
+                has_row(&app, "it's 한글.bin"),
+                "the file is back in the list"
+            );
+        }
+
+        #[test]
+        fn a_restore_from_the_trash_counts_the_folder_again() {
+            let (t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            // what a restore does to the disk: bytes come back
+            fs::write(t.path().join("restored.bin"), vec![b'x'; 10_000]).unwrap();
+            let (tx, rx) = mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::TrashRestore { panel: 0 },
+            });
+            tx.send(BgResult::TrashRestore(
+                crate::trash::RestoreResult::default(),
+                0,
+                Ok(Vec::new()),
+            ))
+            .unwrap();
+            app.tick();
+            settle_du(&mut app);
+            assert!(has_row(&app, "restored.bin"));
+        }
+
+        #[test]
+        fn a_finished_archive_counts_the_folder_again() {
+            let (t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            fs::write(t.path().join("made.zip"), vec![b'x'; 10_000]).unwrap();
+            let (tx, rx) = mpsc::channel();
+            app.pack = Some(PackJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+                dest: t.path().join("made.zip"),
+            });
+            tx.send(Ok(Some(crate::archive_io::PackReport {
+                bytes: 10_000,
+                entries: 1,
+                skipped: 0,
+            })))
+            .unwrap();
+            app.tick();
+            settle_du(&mut app);
+            assert!(has_row(&app, "made.zip"));
+        }
+
+        #[test]
+        fn the_focus_key_follows_the_trash_views_table_when_the_panel_shows_it() {
+            let (_t, mut app) = configured(
+                "[keys.trash]\nswitch_panel = [\"Ctrl+G\"]\n",
+                Some("truecolor"),
+            );
+            open(&mut app);
+            press(&mut app, KeyCode::Tab);
+            assert!(!app.du.as_ref().unwrap().focused);
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+            assert!(app.du.as_ref().unwrap().focused, "the trash table's key");
+        }
+
+        #[test]
+        fn a_narrow_window_shows_it_full_and_f3_toggles_full_screen() {
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            press(&mut app, KeyCode::F(3));
+            assert!(app.du.as_ref().unwrap().full);
+            let all = cols(&mut app, 100, 20, 0, 100);
+            assert!(!all.contains("UpDir"), "the panels are covered: {all}");
+            assert!(all.contains("adir/"), "{all}");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.du.as_ref().unwrap().full && app.du.is_some());
+        }
+
+        #[test]
+        fn the_covered_halfs_path_row_names_the_folder() {
+            let (_t, mut app, _f) = env();
+            open(&mut app);
+            settle_du(&mut app);
+            let right = cols(&mut app, 100, 20, 50, 100)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string();
+            assert!(
+                right.contains(crate::i18n::t("디스크 사용량", "Disk usage")),
+                "{right}"
+            );
+        }
+
+        #[test]
+        fn in_the_trash_view_it_says_it_cannot_and_opens_nothing() {
+            let (_t, mut app, _f) = env();
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            app.panel_action(Action::DiskUsage);
+            assert!(app.du.is_none() && app.status.is_some());
+        }
+
+        #[test]
+        fn the_key_is_in_the_help_and_the_command_palette_and_can_be_remapped() {
+            let (_t, mut app) = configured(
+                "[keys.bind]\ndisk_usage = [\"Ctrl+G\"]\n",
+                Some("truecolor"),
+            );
+            press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+            assert!(app.du.is_some());
+            let km = Keymap::preset("mdir").unwrap();
+            assert_eq!(
+                km.keys_for(Context::Panel, Action::DiskUsage)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                ["Alt+B"]
+            );
+            assert_eq!(
+                crate::palette::offer(Action::DiskUsage),
+                crate::palette::Offer::Yes
+            );
+            assert!(crate::palette::ORDER.contains(&Action::DiskUsage));
         }
     }
 }
