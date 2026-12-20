@@ -9519,7 +9519,7 @@ mod windows_place_tests {
     /// keeps rules too (HDIR-129, HDIR-137).
     #[test]
     fn a_folder_that_hands_down_too_little_makes_received_items_yours() {
-        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        if std::env::var_os("HDIR_HOSTED_WINDOWS_RUNNER").is_some() {
             // the hosted Windows Server runner gives no warning for (CI)-only
             // folders; win11 runs it in full (HDIR-237)
             eprintln!("SKIPPED: GitHub-hosted Windows runner (HDIR-237)");

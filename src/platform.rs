@@ -585,6 +585,12 @@ mod tests {
         let other = t.path().join("a rather long folder name 2");
         std::fs::create_dir(&other).unwrap();
         assert!(!super::same_dir(&short, &other), "another folder");
+        // `x.` (made through \\?\) is not `x`, under the short name too
+        std::fs::create_dir(long.join("x")).unwrap();
+        let dotted = super::verbatim_form(&long.join("x.")).unwrap();
+        std::fs::create_dir(&dotted).unwrap();
+        assert!(!super::same_dir(&short.join("x."), &short.join("x")));
+        assert!(!super::same_dir(&short.join("x."), &long.join("x")));
     }
     use super::*;
 
@@ -2930,8 +2936,17 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
 /// either path.
 #[cfg(windows)]
 fn same_long_name(a: &Path, b: &Path) -> bool {
-    let tilde = |p: &Path| p.as_os_str().to_string_lossy().contains('~');
-    if !tilde(a) && !tilde(b) {
+    // an 8.3 name has `~` and a digit (RUNNER~1); `v1~old` is a long name
+    let short = |p: &Path| {
+        let t = p.as_os_str().to_string_lossy();
+        let b = t.as_bytes();
+        b.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+    };
+    if !short(a) && !short(b) {
+        return false;
+    }
+    // `foo.` and `foo` are two folders; Win32 would read both as `foo`
+    if has_alias_part(a) != has_alias_part(b) {
         return false;
     }
     let long = |p: &Path| long_name(p).map_or_else(|| exact(p), |l| exact(&l));
