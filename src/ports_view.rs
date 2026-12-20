@@ -36,7 +36,8 @@ pub enum Outcome {
     Kill {
         pid: u32,
         name: String,
-        port: u16,
+        /// The port of the row it was asked from (none from a process list).
+        port: Option<u16>,
     },
 }
 
@@ -98,8 +99,16 @@ impl PortsPane {
     /// A pane fed by `source` (one call per collection); `runner` ends
     /// processes and reads their folders.
     pub fn with_source(source: Source, runner: Arc<dyn Runner>, platform: Platform) -> Self {
+        let mut pane = Self::deferred(source, runner, platform);
+        pane.refresh();
+        pane
+    }
+
+    /// Like [`with_source`](Self::with_source), but nothing is collected
+    /// until [`refresh`](Self::refresh) asks.
+    pub fn deferred(source: Source, runner: Arc<dyn Runner>, platform: Platform) -> Self {
         let (reply_tx, reply_rx) = mpsc::channel();
-        let mut pane = Self {
+        Self {
             source,
             runner,
             platform,
@@ -119,9 +128,7 @@ impl PortsPane {
             reply_rx,
             full: false,
             focused: false,
-        };
-        pane.refresh();
-        pane
+        }
     }
 
     /// Collect again; the rows stay on screen until the new ones arrive.
@@ -281,7 +288,20 @@ impl PortsPane {
                 _ => {}
             }
         }
-        match km.lookup(Context::Panel, &key) {
+        let action = km.lookup(Context::Panel, &key);
+        // a plain character is text for the filter, whatever the keymap
+        // makes of it (`q` quits and `d` deletes in some presets); only the
+        // cursor keys of a preset (`j` `k`) keep their job
+        if let KeyCode::Char(c) = key.code
+            && plain
+            && !c.is_control()
+            && !is_cursor_action(action)
+        {
+            self.typing = true;
+            self.push_filter(c);
+            return Outcome::None;
+        }
+        match action {
             Some(Action::CursorUp) => self.move_by(-1),
             Some(Action::CursorDown) => self.move_by(1),
             Some(Action::PageUp) => self.move_by(-(self.page.max(1) as isize)),
@@ -291,20 +311,10 @@ impl PortsPane {
             Some(Action::Enter) => return self.enter(),
             Some(Action::Delete) => return self.kill_request(),
             Some(Action::View) => self.full = !self.full,
-            Some(Action::Quit | Action::Ports) => return Outcome::Close,
+            Some(Action::Quit | Action::Monitor) => return Outcome::Close,
             Some(Action::Cancel) if self.full => self.full = false,
             Some(Action::Cancel) => return Outcome::Close,
             Some(Action::SwitchPanel) => return Outcome::Unfocus,
-            // typing starts the filter (a key with an action does that action)
-            None if plain => {
-                if let KeyCode::Char(c) = key.code
-                    && !c.is_control()
-                    && !self.typing
-                {
-                    self.typing = true;
-                    self.push_filter(c);
-                }
-            }
             _ => {}
         }
         Outcome::None
@@ -350,32 +360,57 @@ impl PortsPane {
 
     /// Enter: the folder of the process, found on a worker.
     fn enter(&mut self) -> Outcome {
-        if self.op_pending && self.selected().is_some() {
-            return Outcome::Notice(busy().into());
-        }
         match self.selected().map(|r| r.pid) {
-            Some(Some(pid)) => Outcome::Cwd(pid),
-            Some(None) => Outcome::Notice(no_pid().into()),
+            Some(pid) => self.cwd_outcome(pid),
             None => Outcome::None,
         }
     }
 
-    fn kill_request(&self) -> Outcome {
-        let Some(row) = self.selected() else {
-            return Outcome::None;
-        };
+    /// What Enter on a process asks: its folder (the app says for which
+    /// panel), unless the pid is unknown or a request is still running.
+    pub fn cwd_outcome(&self, pid: Option<u32>) -> Outcome {
         if self.op_pending {
             return Outcome::Notice(busy().into());
         }
-        let Some(pid) = row.pid else {
+        match pid {
+            Some(pid) => Outcome::Cwd(pid),
+            None => Outcome::Notice(no_pid().into()),
+        }
+    }
+
+    fn kill_request(&self) -> Outcome {
+        match self.selected() {
+            Some(row) => self.kill_outcome(row.pid, &row.name, Some(row.port)),
+            None => Outcome::None,
+        }
+    }
+
+    /// What F8 on a process asks: the question (the app asks it), unless
+    /// the pid is unknown, guarded, or a request is still running.
+    pub fn kill_outcome(&self, pid: Option<u32>, name: &str, port: Option<u16>) -> Outcome {
+        if self.op_pending {
+            return Outcome::Notice(busy().into());
+        }
+        let Some(pid) = pid else {
             return Outcome::Notice(no_pid().into());
         };
+        // without its name the process cannot be told from another one
+        // that took the pid later
+        if name.is_empty() {
+            return Outcome::Notice(
+                t(
+                    "프로세스 이름을 알 수 없어 종료하지 않음",
+                    "The process name is unknown: not ended",
+                )
+                .into(),
+            );
+        }
         match ports::kill_refusal(pid, self.own_pid) {
             Some(why) => Outcome::Notice(why.into()),
             None => Outcome::Kill {
                 pid,
-                name: row.name.clone(),
-                port: row.port,
+                name: name.to_string(),
+                port,
             },
         }
     }
@@ -385,6 +420,21 @@ pub fn busy() -> &'static str {
     t(
         "앞선 요청이 아직 끝나지 않음",
         "The last request has not finished yet",
+    )
+}
+
+/// The keys that move the cursor (in a preset they may be letters).
+pub fn is_cursor_action(a: Option<Action>) -> bool {
+    matches!(
+        a,
+        Some(
+            Action::CursorUp
+                | Action::CursorDown
+                | Action::PageUp
+                | Action::PageDown
+                | Action::Home
+                | Action::End
+        )
     )
 }
 
@@ -502,7 +552,8 @@ fn header_text(width: usize) -> String {
     )
 }
 
-fn title_text(p: &PortsPane, width: usize) -> String {
+/// The count, the filter and the state, for a title.
+pub fn summary(p: &PortsPane) -> String {
     let count = if p.filter.is_empty() {
         p.rows.len().to_string()
     } else {
@@ -523,11 +574,12 @@ fn title_text(p: &PortsPane, width: usize) -> String {
     } else {
         format!(" · !{}", p.notes.len())
     };
+    format!("{count}{filter}{warn}{state}")
+}
+
+fn title_text(p: &PortsPane, width: usize) -> String {
     fit_width(
-        &format!(
-            " {}: {count}{filter}{warn}{state} ",
-            t("열린 포트", "Listening ports")
-        ),
+        &format!(" {}: {} ", t("열린 포트", "Listening ports"), summary(p)),
         width,
     )
 }
@@ -559,6 +611,19 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut PortsPane, theme: &Theme
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    render_inner(frame, inner, pane, theme, hint);
+}
+
+/// The inside of the pane: the header, the rows, the hint. The monitor
+/// draws this under its own frame for the ports tab.
+pub fn render_inner(
+    frame: &mut Frame,
+    inner: Rect,
+    pane: &mut PortsPane,
+    theme: &Theme,
+    hint: &str,
+) {
+    let base = Style::default().fg(theme.fg).bg(theme.preview_bg);
     let w = usize::from(inner.width);
     // the header above, the hint below
     let body = usize::from(inner.height).saturating_sub(2);
@@ -872,7 +937,7 @@ mod tests {
             Outcome::Kill {
                 pid: 7,
                 name: "Postgres".into(),
-                port: 5432
+                port: Some(5432)
             }
         );
         assert!(matches!(
@@ -972,6 +1037,28 @@ mod tests {
         let mut w = pane_with(sample(), Arc::new(Spy::default()), Platform::Windows);
         w.start_cwd(100, 0);
         assert!(matches!(reply(&mut w), Reply::Cwd { result: Err(_), .. }));
+    }
+
+    #[test]
+    fn a_deferred_pane_collects_nothing_until_it_is_asked() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let mut p = PortsPane::deferred(
+            Box::new(move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                tx.send(sample()).unwrap();
+                rx
+            }),
+            Arc::new(Spy::default()),
+            Platform::Linux,
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!p.loading() && !p.tick());
+        p.refresh();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(p.tick());
+        assert_eq!(p.shown().len(), 5);
     }
 
     #[test]
