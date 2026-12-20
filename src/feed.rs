@@ -250,7 +250,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename | Delete
         | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft
         | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
-        | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
+        | CommandPalette | Aliases | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
         | UnselectPattern | InvertSelect | SelectSameExt | UnselectSameExt | Properties
         | CompareFiles | QuickView | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip
         | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
@@ -271,16 +271,16 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
         | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit | QuitNoCd | Undo
         | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
-        | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | FeedPanel
-        | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
-        | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView
-        | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | Expand
-        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
-        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
-        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
-        | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
+        | History | Tree | FindFiles | FileJump | DirJump | CommandPalette | Aliases
+        | FeedPanel | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern
+        | InvertSelect | SelectSameExt | UnselectSameExt | Properties | MultiRename
+        | CompareFiles | QuickView | CycleColumns | CopyPath | DirToRight | DirToLeft | DirSkip
+        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
+        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
+        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Confirm | Cancel => None,
     }
 }
 

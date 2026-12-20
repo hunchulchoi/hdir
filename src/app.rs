@@ -142,6 +142,20 @@ pub enum PendingAction {
         right: PathBuf,
         row: usize,
     },
+    /// Aliases popup: step 1 — ask for the new alias name.
+    AliasAddName {
+        row: usize,
+    },
+    /// Aliases popup: step 2 — ask for the command of the new alias `name`.
+    AliasAddCmd {
+        name: String,
+        row: usize,
+    },
+    /// Aliases popup: edit the command of an existing alias `name`.
+    AliasEditCmd {
+        name: String,
+        row: usize,
+    },
 }
 
 /// What a connect worker should establish.
@@ -185,6 +199,8 @@ enum MenuKind {
     /// Row 0 adds the current folder; row `i` is `self.favorites` entry
     /// `i - 1` (separators included).
     Favorites,
+    /// Row 0 adds a new alias; row `i` is `self.aliases` entry `i - 1`.
+    Aliases,
     /// Visited folders, newest first.
     History(Vec<PathBuf>),
     /// Theme names, parallel to the menu items.
@@ -449,7 +465,8 @@ const MENU_COLUMNS: usize = 15;
 const MENU_JUMP: usize = 16;
 const MENU_DIRJUMP: usize = 17;
 const MENU_JOBS: usize = 18;
-const MENU_PALETTE: usize = 19;
+const MENU_ALIASES: usize = 19;
+const MENU_PALETTE: usize = 20;
 /// The default of `App::palette_settle`.
 const PALETTE_SETTLE: Duration = Duration::from_millis(700);
 /// The default of `App::palette_paste_gap`.
@@ -1448,6 +1465,10 @@ pub struct App {
     pub base_lang: crate::i18n::Lang,
     /// Favorite folders (`favorites.toml`).
     pub favorites: crate::places::Hotlist,
+    /// Managed command aliases (`aliases.toml`, exported to `aliases.{sh,fish,ps1}`).
+    pub aliases: crate::aliases::AliasStore,
+    /// `aliases.toml` was unreadable at start: keep a copy before the first save replaces it.
+    alias_backup: bool,
     /// Local folders visited in this run.
     history: crate::places::History,
     /// The open directory tree (Alt+F10).
@@ -1828,6 +1849,8 @@ impl App {
             pending_master: VecDeque::new(),
             base_lang: crate::i18n::Lang::default(),
             favorites: crate::places::Hotlist::default(),
+            aliases: crate::aliases::AliasStore::default(),
+            alias_backup: false,
             history: crate::places::History::default(),
             seen: [None, None],
             tree: None,
@@ -1951,6 +1974,10 @@ impl App {
         self.favorites = loaded.list;
         self.fav_backup.store(loaded.broken, Ordering::SeqCst);
         self.settings.warnings.extend(loaded.warnings);
+        let loaded_aliases = crate::aliases::load_aliases_checked(self.config_dir.as_deref());
+        self.aliases = loaded_aliases.store;
+        self.alias_backup = loaded_aliases.broken;
+        self.settings.warnings.extend(loaded_aliases.warnings);
         if let Some(dir) = self.config_dir.as_deref()
             && self.settings.dir_jump.history
         {
@@ -2080,6 +2107,7 @@ impl App {
         items.push(crate::i18n::t("파일 점프 (Ctrl+P)", "Jump to file (Ctrl+P)").to_string());
         items.push(crate::i18n::t("폴더 점프 (Alt+Z)", "Jump to folder (Alt+Z)").to_string());
         items.push(crate::i18n::t("작업 목록 (Alt+J)", "Job list (Alt+J)").to_string());
+        items.push(crate::i18n::t("별칭 관리 (Alt+A)", "Aliases (Alt+A)").to_string());
         items.push(crate::i18n::t("명령 팔레트 (Ctrl+E)", "Command palette (Ctrl+E)").to_string());
         self.status = None;
         self.menu = Some(OpenMenu {
@@ -2144,6 +2172,151 @@ impl App {
                 .with_rules(rules),
             kind: MenuKind::Favorites,
         });
+    }
+
+    /// Alt+A: manage command aliases (`aliases.toml` + generated shell profile
+    /// scripts). Row 0 adds a new alias; Enter runs the chosen alias, F2/`r`
+    /// edits its command, Del/F8 removes it, Shift+Up/Down reorders.
+    fn open_aliases(&mut self, cursor: usize) {
+        let mut items = vec![crate::i18n::t("+ 새 별칭 추가", "+ Add alias").to_string()];
+        let mut notes = vec![String::new()];
+        for e in self.aliases.entries() {
+            items.push(e.name.clone());
+            if crate::aliases::is_hdir_only(&e.cmd) {
+                notes.push(format!("[hdir] = {}", e.cmd));
+            } else {
+                notes.push(format!("= {}", e.cmd));
+            }
+        }
+        self.status = None;
+        self.menu = Some(OpenMenu {
+            menu: Menu::new(crate::i18n::t("별칭 관리", "Aliases"), items, cursor)
+                .with_notes(notes),
+            kind: MenuKind::Aliases,
+        });
+    }
+
+    fn ask_alias_add_name(&mut self, row: usize) {
+        self.menu = None;
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("새 별칭 이름", "New alias name"),
+                crate::i18n::t(
+                    "셸과 명령줄에서 쓸 이름 (예: gs):",
+                    "Alias name for shell and command line (e.g. gs):",
+                ),
+                "",
+            ),
+            PendingAction::AliasAddName { row },
+        ));
+    }
+
+    fn ask_alias_edit_cmd(&mut self, row: usize) {
+        let Some(entry) = row
+            .checked_sub(1)
+            .and_then(|i| self.aliases.entries().get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.menu = None;
+        let prompt = crate::tr!(
+            "별칭 '{name}'의 실행 명령:",
+            "Command for alias '{name}':",
+            name = entry.name
+        );
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("별칭 명령 편집", "Edit alias command"),
+                &prompt,
+                &entry.cmd,
+            ),
+            PendingAction::AliasEditCmd {
+                name: entry.name,
+                row,
+            },
+        ));
+    }
+
+    fn aliases_menu_action(&mut self, action: Action, row: usize) -> bool {
+        let entry = row.checked_sub(1);
+        match action {
+            Action::Rename => self.ask_alias_edit_cmd(row),
+            Action::AddLabeled => self.ask_alias_add_name(row),
+            Action::ItemUp | Action::ItemDown => {
+                let delta = if action == Action::ItemUp { -1 } else { 1 };
+                if let Some(to) = entry.and_then(|i| self.aliases.move_by(i, delta)) {
+                    self.open_aliases(to + 1);
+                    self.save_aliases();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn delete_alias(&mut self, row: usize) {
+        let Some(idx) = row.checked_sub(1) else {
+            return;
+        };
+        if let Some(removed) = self.aliases.remove(idx) {
+            let next_row = if self.aliases.is_empty() {
+                0
+            } else {
+                (idx.min(self.aliases.entries().len() - 1)) + 1
+            };
+            self.open_aliases(next_row);
+            self.save_aliases();
+            if self.status.is_none() {
+                self.status = Some(crate::tr!(
+                    "별칭 삭제됨: {name}",
+                    "Alias removed: {name}",
+                    name = removed.name
+                ));
+            }
+        }
+    }
+
+    /// Persist `aliases.toml` and regenerate `aliases.{sh,fish,ps1}` in `config_dir`.
+    fn save_aliases(&mut self) {
+        let Some(dir) = self.config_dir.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "설정 폴더를 알 수 없어 별칭을 저장하지 못함",
+                    "Aliases not saved: config folder unknown",
+                )
+                .into(),
+            );
+            return;
+        };
+        if self.alias_backup {
+            match crate::aliases::backup_broken(&dir) {
+                Ok(to) => {
+                    self.alias_backup = false;
+                    let name = to
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.status = Some(crate::tr!(
+                        "별칭 파일을 읽지 못해 {name}으로 보관함",
+                        "aliases.toml could not be read; kept as {name}"
+                    ));
+                }
+                Err(e) => {
+                    self.status = Some(crate::tr!(
+                        "별칭을 저장하지 않음: 읽지 못한 파일을 보관할 수 없음 ({e})",
+                        "Aliases not saved: the unreadable file could not be kept ({e})"
+                    ));
+                    return;
+                }
+            }
+        }
+        if let Err(e) = crate::aliases::save_and_export(&dir, &self.aliases) {
+            self.status = Some(crate::tr!(
+                "별칭 저장 실패: {e}",
+                "Could not save aliases: {e}"
+            ));
+        }
     }
 
     /// Ctrl+1..9: go to favorite number `n` without opening the list.
@@ -4604,6 +4777,7 @@ impl App {
             self.menu.as_ref().map(|m| &m.kind),
             Some(MenuKind::Favorites)
         );
+        let in_aliases = matches!(self.menu.as_ref().map(|m| &m.kind), Some(MenuKind::Aliases));
         if in_favorites
             && let KeyCode::Char(c @ '1'..='9') = key.code
             && !key
@@ -4619,6 +4793,12 @@ impl App {
         if in_favorites {
             let row = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
             if self.favorites_menu_action(action, row) {
+                return;
+            }
+        }
+        if in_aliases {
+            let row = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
+            if self.aliases_menu_action(action, row) {
                 return;
             }
         }
@@ -4643,6 +4823,22 @@ impl App {
                         }
                     }
                     MenuEvent::Delete(i) if i > 0 => self.delete_favorite(i),
+                    MenuEvent::Cancelled => self.menu = None,
+                    _ => {}
+                }
+                return;
+            }
+            MenuKind::Aliases => {
+                match event {
+                    MenuEvent::Chosen(0) => self.ask_alias_add_name(0),
+                    MenuEvent::Chosen(i) => {
+                        let name = self.aliases.entries().get(i - 1).map(|e| e.name.clone());
+                        self.menu = None;
+                        if let Some(name) = name {
+                            self.run_command_line(&name);
+                        }
+                    }
+                    MenuEvent::Delete(i) if i > 0 => self.delete_alias(i),
                     MenuEvent::Cancelled => self.menu = None,
                     _ => {}
                 }
@@ -4765,6 +4961,7 @@ impl App {
                     MENU_JUMP => self.panel_action(Action::FileJump),
                     MENU_DIRJUMP => self.panel_action(Action::DirJump),
                     MENU_JOBS => self.panel_action(Action::JobList),
+                    MENU_ALIASES => self.panel_action(Action::Aliases),
                     MENU_PALETTE => {
                         self.panel_action(Action::CommandPalette);
                         // the Enter that chose it may be held: it must not
@@ -5708,12 +5905,53 @@ impl App {
         self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
     }
 
+    fn expand_alias_cmdline(&self, cmd: &str, remote: bool) -> Option<String> {
+        let active = self.active_panel();
+        let other = self.other_panel();
+        let dir = crate::platform::shown_path(&active.cwd)
+            .to_string_lossy()
+            .into_owned();
+        let other_dir = (!other.location.is_archive()).then(|| {
+            crate::platform::shown_path(&other.cwd)
+                .to_string_lossy()
+                .into_owned()
+        });
+        let file = active
+            .current()
+            .filter(|e| e.kind != EntryKind::Parent)
+            .map(|e| e.name.clone());
+        let name = file.as_deref().map(|f| {
+            Path::new(f)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.to_string())
+        });
+        let selected: Vec<String> = active
+            .entries
+            .iter()
+            .filter(|e| e.kind != EntryKind::Parent && active.selected.contains(&e.os_name))
+            .map(|e| e.name.clone())
+            .collect();
+        let ctx = crate::aliases::ExpandContext {
+            file: file.as_deref(),
+            selected: &selected,
+            dir: &dir,
+            other_dir: other_dir.as_deref(),
+            name: name.as_deref(),
+            powershell: cfg!(windows) && !remote,
+        };
+        crate::aliases::expand_cmdline(cmd, &self.aliases, &ctx)
+    }
+
     fn run_command_line(&mut self, cmd: &str) {
         if cmd.is_empty() {
             return;
         }
         self.cmd_history.push(cmd);
         self.status = None;
+        let is_remote = self.active_panel().location.is_remote();
+        let expanded = self.expand_alias_cmdline(cmd, is_remote);
+        let cmd = expanded.as_deref().unwrap_or(cmd);
         if let Some(lc) = cmdline::parse_location_cmd(cmd) {
             match lc {
                 LocationCmd::Local => self.switch_local(self.active),
@@ -6396,6 +6634,7 @@ impl App {
             Action::FileJump => self.open_file_jump(),
             Action::ShowFolder => self.show_entry_folder(),
             Action::CommandPalette => self.open_command_palette(),
+            Action::Aliases => self.open_aliases(0),
             Action::DirJump => self.open_dir_jump(),
             Action::Sort => self.open_sort(),
             Action::Filter => self.open_filter(),
@@ -10242,6 +10481,66 @@ impl App {
                     _ => {}
                 }
             }
+            (PendingAction::AliasAddName { row }, DialogResult::Submitted(raw_name)) => {
+                match crate::aliases::validate_name(&raw_name) {
+                    Ok(name) => {
+                        let initial = self
+                            .aliases
+                            .get(&name)
+                            .map(|e| e.cmd.clone())
+                            .unwrap_or_default();
+                        let prompt = crate::tr!(
+                            "별칭 '{name}'의 실행 명령 (예: git status -sb):",
+                            "Command for alias '{name}' (e.g. git status -sb):"
+                        );
+                        self.dialog = Some((
+                            Dialog::input(
+                                crate::i18n::t("별칭 명령 입력", "Alias command"),
+                                &prompt,
+                                &initial,
+                            ),
+                            PendingAction::AliasAddCmd { name, row },
+                        ));
+                    }
+                    Err(why) => {
+                        self.open_aliases(row);
+                        self.status = Some(why);
+                    }
+                }
+            }
+            (
+                PendingAction::AliasAddCmd { name, row }
+                | PendingAction::AliasEditCmd { name, row },
+                DialogResult::Submitted(raw_cmd),
+            ) => match self.aliases.upsert(&name, &raw_cmd) {
+                Ok((idx, updated)) => {
+                    self.open_aliases(idx + 1);
+                    self.save_aliases();
+                    if self.status.is_none() {
+                        self.status = Some(if updated {
+                            crate::tr!(
+                                "별칭 수정됨: {name} (셸 프로필 연동 파일 갱신)",
+                                "Alias updated: {name} (shell profile files synced)"
+                            )
+                        } else {
+                            crate::tr!(
+                                "별칭 추가됨: {name} (셸 프로필 연동 파일 갱신)",
+                                "Alias added: {name} (shell profile files synced)"
+                            )
+                        });
+                    }
+                }
+                Err(why) => {
+                    self.open_aliases(row);
+                    self.status = Some(why);
+                }
+            },
+            (
+                PendingAction::AliasAddName { row }
+                | PendingAction::AliasAddCmd { row, .. }
+                | PendingAction::AliasEditCmd { row, .. },
+                DialogResult::Cancelled,
+            ) => self.open_aliases(row),
             (PendingAction::Conflict, result) => {
                 let answer = match result {
                     DialogResult::Chosen(0) => ConflictAnswer::Skip,
@@ -11166,6 +11465,7 @@ mod tests {
                 "파일 점프 (Ctrl+P)",
                 "폴더 점프 (Alt+Z)",
                 "작업 목록 (Alt+J)",
+                "별칭 관리 (Alt+A)",
                 "명령 팔레트 (Ctrl+E)"
             ]
         );
@@ -34935,6 +35235,115 @@ mod tests {
                 press(&mut app, KeyCode::Esc);
             }
             drop(d);
+        }
+    }
+
+    mod alias_management {
+        use super::*;
+
+        #[test]
+        fn alt_a_adds_edits_deletes_and_syncs_shell_profile_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+
+            // Alt+A opens the Aliases popup
+            press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+            assert_eq!(app.menu.as_ref().map(|m| &m.kind), Some(&MenuKind::Aliases));
+
+            // Enter on row 0 ("+ Add alias") -> type name -> Enter -> type cmd -> Enter
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::AliasAddName { .. }))
+            ));
+            type_str(&mut app, "gs");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::AliasAddCmd { ref name, .. })) if name == "gs"
+            ));
+            type_str(&mut app, "git status -sb");
+            press(&mut app, KeyCode::Enter);
+
+            assert_eq!(app.aliases.entries().len(), 1);
+            assert_eq!(app.aliases.get("gs").unwrap().cmd, "git status -sb");
+            assert!(crate::aliases::aliases_file(cfg.path()).is_file());
+            assert!(
+                fs::read_to_string(crate::aliases::sh_file(cfg.path()))
+                    .unwrap()
+                    .contains("alias gs='git status -sb'")
+            );
+            assert!(
+                fs::read_to_string(crate::aliases::ps1_file(cfg.path()))
+                    .unwrap()
+                    .contains("function global:gs { git status -sb @args }")
+            );
+
+            // F2 edits the selected alias command
+            press(&mut app, KeyCode::F(2));
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::AliasEditCmd { ref name, .. })) if name == "gs"
+            ));
+            type_str(&mut app, " -u");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.aliases.get("gs").unwrap().cmd, "git status -sb -u");
+
+            // Delete removes the alias and updates generated shell scripts
+            press(&mut app, KeyCode::Delete);
+            assert!(app.aliases.is_empty());
+            let ps1 = fs::read_to_string(crate::aliases::ps1_file(cfg.path())).unwrap();
+            assert!(!ps1.contains("function global:gs"));
+        }
+
+        #[test]
+        fn cmdline_expands_aliases_including_cd_and_hdir_placeholders() {
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            fs::write(dir.path().join("note.txt"), "hi").unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+
+            let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            app.aliases.upsert("gs", "git status -sb").unwrap();
+            app.aliases.upsert("gosub", "cd sub").unwrap();
+            app.aliases.upsert("show", "echo {}").unwrap();
+
+            // 1. Plain shell alias + extra args
+            app.run_command_line("gs --porcelain");
+            assert_eq!(
+                app.pending_shell.take().map(|j| j.cmd).as_deref(),
+                Some("git status -sb --porcelain")
+            );
+
+            // 2. Placeholder alias uses the cursor entry
+            let pos = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "note.txt")
+                .expect("note.txt listed");
+            app.panels[0].cursor = pos;
+            app.run_command_line("show");
+            let job = app.pending_shell.take().expect("shell job queued");
+            assert_eq!(job.cmd, "echo 'note.txt'");
+
+            // 3. Alias expanding to `cd sub` moves the active panel directly
+            app.run_command_line("gosub");
+            assert!(app.pending_shell.is_none());
+            let start = Instant::now();
+            while app.active_panel().cwd != sub {
+                app.tick();
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "expected cd to {sub:?}, still at {:?}",
+                    app.active_panel().cwd
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(app.active_panel().cwd, sub);
         }
     }
 }

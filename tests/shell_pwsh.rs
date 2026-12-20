@@ -130,3 +130,83 @@ fn h_stays_put_without_a_folder_and_keeps_the_exit_code() {
     // hdir failed: its exit code comes back
     assert_eq!(run(&e, None, 3, ""), ("rc=3".into(), here));
 }
+
+#[test]
+fn h_loads_and_live_reloads_managed_aliases() {
+    if !pwsh() {
+        eprintln!("skipped: no pwsh");
+        return;
+    }
+    let e = env();
+    let appdata = e.start.parent().unwrap().join("appdata");
+    let hdir_cfg = appdata.join("hdir");
+    fs::create_dir_all(&hdir_cfg).unwrap();
+
+    // 1. Existing aliases.ps1 is loaded when shell/hdir.ps1 is sourced.
+    let mut initial = hdir::aliases::AliasStore::default();
+    initial
+        .upsert("greet_one", "Write-Output 'hello-v1'")
+        .unwrap();
+    initial.upsert("temp_alias", "Write-Output 'temp'").unwrap();
+    hdir::aliases::save_and_export(&hdir_cfg, &initial).unwrap();
+
+    // 2. Fake hdir updates aliases.ps1 while running: edits greet_one and removes temp_alias.
+    let mut updated = hdir::aliases::AliasStore::default();
+    updated
+        .upsert("greet_one", "Write-Output 'hello-v2'")
+        .unwrap();
+    let updated_ps1 = hdir::aliases::render_ps1(&updated);
+    let updated_file = e.start.parent().unwrap().join("updated_aliases.ps1");
+    fs::write(&updated_file, updated_ps1).unwrap();
+
+    let fake_hdir = format!(
+        r#"
+if ($args[0] -ne '--cwd-file') {{ exit 64 }}
+Copy-Item -LiteralPath '{}' -Destination '{}' -Force
+exit 0
+"#,
+        updated_file.display(),
+        hdir_cfg.join("aliases.ps1").display()
+    );
+    fs::write(e.bin.join("hdir.ps1"), fake_hdir).unwrap();
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shell/hdir.ps1");
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let path = format!(
+        "{}{sep}{}",
+        e.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let code = format!(
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         . '{}'; \
+         $before = (greet_one); \
+         $hadTempBefore = [bool](Get-Command temp_alias -ErrorAction SilentlyContinue); \
+         h; \
+         $after = (greet_one extra-arg) -join '|'; \
+         $hasTempAfter = [bool](Get-Command temp_alias -ErrorAction SilentlyContinue); \
+         Write-Output \"$before|$hadTempBefore|$after|$hasTempAfter\"",
+        src.display()
+    );
+    let out = Command::new("pwsh")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &code,
+        ])
+        .current_dir(&e.start)
+        .env("PATH", path)
+        .env("APPDATA", &appdata)
+        .env("XDG_CONFIG_HOME", &appdata)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout, "hello-v1|True|hello-v2|extra-arg|False");
+}

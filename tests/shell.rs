@@ -182,3 +182,88 @@ fn h_keeps_trailing_newlines_in_the_directory_name() {
         assert_eq!(leftovers(&e), 0, "{sh}");
     }
 }
+
+#[test]
+fn h_loads_and_live_reloads_managed_aliases() {
+    for sh in shells() {
+        let e = env();
+        let xdg = e.start.parent().unwrap().join("xdg");
+        let hdir_cfg = xdg.join("hdir");
+        fs::create_dir_all(&hdir_cfg).unwrap();
+
+        let mut initial = hdir::aliases::AliasStore::default();
+        initial.upsert("greet_one", "printf hello-v1").unwrap();
+        initial.upsert("temp_alias", "printf temp").unwrap();
+        hdir::aliases::save_and_export(&hdir_cfg, &initial).unwrap();
+
+        let mut updated = hdir::aliases::AliasStore::default();
+        updated.upsert("greet_one", "printf hello-v2").unwrap();
+        let updated_dir = e.start.parent().unwrap().join("updated");
+        hdir::aliases::save_and_export(&updated_dir, &updated).unwrap();
+
+        let fake = format!(
+            "#!/bin/sh\ncp '{}' '{}'\ncp '{}' '{}'\nexit 0\n",
+            updated_dir.join("aliases.sh").display(),
+            hdir_cfg.join("aliases.sh").display(),
+            updated_dir.join("aliases.fish").display(),
+            hdir_cfg.join("aliases.fish").display(),
+        );
+        let fake_path = e.bin.join("hdir");
+        fs::write(&fake_path, fake).unwrap();
+        fs::set_permissions(&fake_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src = script(sh);
+        let code = match sh {
+            "fish" => format!(
+                "source '{}'; \
+                 set b (greet_one); \
+                 set had (functions -q temp_alias; and echo yes; or echo no); \
+                 h; \
+                 set a (greet_one); \
+                 set still (functions -q temp_alias; and echo yes; or echo no); \
+                 printf '%s|%s|%s|%s' $b $had $a $still",
+                src.display()
+            ),
+            "bash" => format!(
+                "shopt -s expand_aliases; source '{}'; \
+                 b=$(eval greet_one); \
+                 if alias temp_alias >/dev/null 2>&1; then had=yes; else had=no; fi; \
+                 h; \
+                 a=$(eval greet_one); \
+                 if alias temp_alias >/dev/null 2>&1; then still=yes; else still=no; fi; \
+                 printf '%s|%s|%s|%s' \"$b\" \"$had\" \"$a\" \"$still\"",
+                src.display()
+            ),
+            _ => format!(
+                "source '{}'; \
+                 b=$(eval greet_one); \
+                 if alias temp_alias >/dev/null 2>&1; then had=yes; else had=no; fi; \
+                 h; \
+                 a=$(eval greet_one); \
+                 if alias temp_alias >/dev/null 2>&1; then still=yes; else still=no; fi; \
+                 printf '%s|%s|%s|%s' \"$b\" \"$had\" \"$a\" \"$still\"",
+                src.display()
+            ),
+        };
+        let path = format!(
+            "{}:{}",
+            e.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new(sh)
+            .args(["-c", &code])
+            .current_dir(&e.start)
+            .env("PATH", path)
+            .env("TMPDIR", &e.tmp)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{sh}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout, "hello-v1|yes|hello-v2|no", "{sh}");
+    }
+}

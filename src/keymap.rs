@@ -72,6 +72,8 @@ pub enum Action {
     FileJump,
     /// Search every command by name and run it (Ctrl+E).
     CommandPalette,
+    /// Manage command aliases synced to shell profiles (Alt+A).
+    Aliases,
     /// Jump the panel to a favorite or often-visited folder, found by a
     /// fuzzy name (Alt+Z; hdir's own history and, if installed, zoxide).
     DirJump,
@@ -436,6 +438,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::UnselectSameExt, &["Alt+-"]),
     (A::CancelJob, &["Esc"]),
     (A::JobList, &["Alt+J"]),
+    (A::Aliases, &["Alt+A"]),
 ];
 
 /// `~` goes home in every preset.
