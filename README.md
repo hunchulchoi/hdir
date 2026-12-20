@@ -264,7 +264,7 @@ Markdown 보기: `.md` 파일을 F3으로 열면 제목·목록·인용·강조�
 
 자리표시자: `{file}`(커서 파일) `{sel}`(선택한 파일들, 없으면 커서 파일) `{dir}`(활성 패널 폴더) `{other}`(반대편 폴더, 같은 컴퓨터나 같은 서버일 때만) `{name}`(확장자 뺀 커서 파일 이름). 쓰면 그 별칭은 hdir 안에서만 쓰이고(`hdir만`) 셸용 파일에는 내보내지 않습니다.
 
-- 값은 실제 이름으로, 실행할 셸(sh·fish·PowerShell)의 규칙으로 인용하며 `-`나 `+`로 시작하는 값에는 `./`를 붙입니다. `{}`는 자리표시자가 아니라 그대로 둡니다(자리표시자가 없는 별칭은 손대지 않습니다).
+- 값은 실제 이름으로, 실행할 셸(sh·fish·PowerShell)의 규칙으로 인용하며, 옵션이나 주소로 읽힐 수 있는 값(`-`나 `+`로 시작하거나 `a:b` 꼴)에는 `./`를 붙입니다. `{}`는 자리표시자가 아니라 그대로 둡니다(자리표시자가 없는 별칭은 손대지 않습니다).
 - 값이 없거나(커서 파일 없음, 반대편이 폴더가 아님) 이름이 유니코드가 아니면 빈 자리를 남기지 않고 이유를 알린 뒤 실행하지 않습니다(`rm -rf {dir}/{file}`이 `rm -rf /`가 되지 않도록). cmd.exe는 안전한 인용이 없어 거절합니다.
 - `{sel}`은 다른 글자와 붙이지 말고 한 단어로 쓰세요(`{other}/{sel}`은 모든 셸에서 거절).
 - **자리표시자는 단순한 명령에서 씁니다.** `;` `|` `||` `&&`(sh는 맨 끝의 `&`)로 이은 명령에, 일반 단어·따옴표로 감싼 문자열·자리표시자 단어만 둘 수 있습니다. 자리표시자에 붙는 글자는 문자·숫자와 `. _ / : = @ % + -`뿐입니다(sh·fish는 `,`와 맨 앞 `~/`도, PowerShell은 `\`도). 그 밖의 문법(`$(…)` `${…}` 백틱 `((` `<(` `<<` 괄호 중괄호 블록, 예약어, 따옴표 안의 자리표시자, 명령 이름이 `$`로 시작하는 것)은 거절하고 이유를 알립니다.
@@ -274,6 +274,8 @@ Markdown 보기: `.md` 파일을 F3으로 열면 제목·목록·인용·강조�
   - PowerShell에서는 더: `compress-archive` `copy` `copy-item` `cpi` `del` `dir` `erase` `expand-archive` `gc` `gci` `get-childitem` `get-content` `get-filehash` `get-item` `ii` `invoke-item` `mi` `move` `move-item` `new-item` `remove-item` `ren` `rename-item` `resolve-path` `ri` `robocopy` `set-location` `test-path` `type` `unblock-file` `write-host` `xcopy`, 파이프 뒤에도 `add-content` `clip` `convertfrom-json` `convertto-json` `findstr` `format-list` `format-table` `get-unique` `group-object` `measure-object` `out-file` `out-host` `out-string` `select-object` `select-string` `set-clipboard` `set-content` `sls` `sort-object` `write-output`
   - `git`은 `add` `blame` `checkout` `commit` `diff` `log` `ls-files` `mv` `reset` `restore` `rm` `show` `stash` `status` `switch`만. 허용한 명령이라도 다른 명령을 실행하는 옵션(`find -exec`, `tar --to-command`, `vim -c` 등)은 거절합니다.
   - 자리표시자가 `cd {dir}`나 `cd {other}`뿐이면 그 뒤에는 아무 명령이나 됩니다(`cd {dir} && cargo test`). 자리표시자가 없는 별칭에는 이 제한이 없습니다.
+  - 변수는 `$HOME` `$USER` `$TMPDIR`(PowerShell은 `$HOME` `$env:TEMP` `$env:USERPROFILE` 등)만 됩니다. `$PWD`처럼 폴더나 파일 이름이 담기는 변수는 거절합니다. 옵션에 바로 붙인 자리표시자(`+{file}`, `-f{file}`)도 거절하니 띄어 쓰거나 `--이름={file}`로 쓰세요(`7z`의 `-o{dir}`는 됨).
+- 이 검사는 파일 **이름**이 명령이 되는 것만 막습니다. 믿을 수 없는 파일의 **내용**은 막지 못합니다: `open` `xdg-open` `explorer` `ii` `invoke-item`은 스크립트나 바로가기를 실행할 수 있고, 남이 만든 폴더에서 `git`을 쓰면 그 폴더의 git 설정에 적힌 명령이 실행될 수 있으며, `sudo tar x`는 압축 파일에 든 소유자와 권한을 그대로 되살립니다.
 - PowerShell: 자리표시자가 든 단어 전체를 한 번만 인용합니다(`{dir}/{file}`, `{name}.bak`). `-Path:{file}`처럼 `-`로 시작하고 `:`가 든 단어는 거절합니다. cmdlet(동사-명사 이름, Windows에서는 `cp` `rm` 등 내장 별칭 포함)에 파일이 여럿이면 `{sel}` 앞에 `-LiteralPath` 같은 `-매개변수`가 있어야 하고 `'a','b'` 배열로 넘깁니다. 프로그램에는 공백으로 나눠 넘깁니다. Windows PowerShell 5.1은 프로그램에 넘기는 인자 안의 `"`를 잃습니다(코드가 실행되지는 않지만 그 이름이 그대로 가지 않음).
 - PowerShell은 파일 이름의 `[ ] * ?`를 와일드카드로 읽으므로 그런 이름의 파일은 거절하고, 바로 앞 단어가 `-LiteralPath`일 때만 모든 파일에 허용합니다(`Remove-Item -LiteralPath {sel}`).
 

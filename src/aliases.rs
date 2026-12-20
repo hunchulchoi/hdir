@@ -662,9 +662,23 @@ pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `value` for the command line of `quote`. A value that starts with `-`
 /// gets `./` in front so a command cannot read it as an option.
-fn quote_arg(value: &str, quote: Quote) -> Result<String, String> {
-    // `less +!cmd` and `vim +!cmd` run a command
-    let safe = if value.starts_with(['-', '+']) {
+/// Would a program read this as something else than a file name when it starts
+/// a word: an option (`-x`), an editor command (`+!cmd`), or `host:file` (tar)
+/// and `scheme:rest`? A Windows drive (`C:\\`) is none of these.
+fn needs_dot_slash(value: &str) -> bool {
+    value.starts_with(['-', '+']) || has_host(value)
+}
+
+/// A `:` before any folder, as in `host:file`, but not a drive.
+fn has_host(value: &str) -> bool {
+    let b = value.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b"/\\".contains(&b[2]);
+    !drive && value.split('/').next().is_some_and(|p| p.contains(':'))
+}
+
+/// `lead`: the value starts a word (or follows a `=`).
+fn quote_arg(value: &str, quote: Quote, lead: bool) -> Result<String, String> {
+    let safe = if lead && needs_dot_slash(value) {
         format!("./{value}")
     } else {
         value.to_string()
@@ -846,7 +860,44 @@ fn grammar_error(why: String) -> String {
 /// Text that starts code, refused anywhere in a template with placeholders
 /// (inside a closed sh or fish single-quoted string it is only text).
 const CODE_STARTS: &[&str] = &["$(", "${", "$[", "$'", "$\"", "((", "<(", ">(", "<<"];
-const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\"", "<#"];
+const PS_CODE_STARTS: &[&str] = &["@(", "@{", "@'", "@\"", "<#", "--%"];
+/// The variables a template with placeholders may use. `$PWD`, `$_` and the
+/// like hold the folder or the last argument, so a name would come back as
+/// text of the template. `rest` is what follows the `$`.
+fn check_variable(rest: &str, ps: bool) -> Result<(), String> {
+    const SH: &[&str] = &["HOME", "USER", "LOGNAME", "TMPDIR"];
+    const PS: &[&str] = &[
+        "home",
+        "env:home",
+        "env:userprofile",
+        "env:username",
+        "env:temp",
+        "env:tmp",
+        "env:appdata",
+        "env:localappdata",
+        "env:onedrive",
+    ];
+    if rest.is_empty() || rest.starts_with(|c: char| c == '"' || c.is_ascii_whitespace()) {
+        return Ok(()); // only a dollar sign
+    }
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || (ps && c == ':')))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    let known = if ps {
+        PS.contains(&name.to_ascii_lowercase().as_str())
+    } else {
+        SH.contains(&name)
+    };
+    if known {
+        return Ok(());
+    }
+    Err(crate::tr!(
+        "변수 ${name} 는 쓸 수 없음",
+        "the variable ${name} is not allowed"
+    ))
+}
+
 /// Split `t` into the words of its simple commands, refusing every construct
 /// that is not one (see [`check_grammar`]). Returns each command with its
 /// words, and whether a `|` feeds it.
@@ -897,6 +948,9 @@ fn split_commands(t: &str, q: Quote) -> Result<Vec<(bool, Vec<String>)>, String>
             if c == '`' || (ps && ('\u{2018}'..='\u{201E}').contains(&c)) {
                 return Err(crate::tr!("{c} 는 쓸 수 없음", "{c} is not allowed"));
             }
+        }
+        if c == '$' && open != Some('\'') {
+            check_variable(&rest[1..], ps)?;
         }
         match open {
             Some(qc) => {
@@ -1038,7 +1092,12 @@ fn check_command(part: &[String], q: Quote, piped: bool, free: bool) -> Result<S
     let mut words = words.as_slice();
     let call = ps && words.first() == Some(&"&");
     // `sudo rm {file}`: sudo itself, without options, only hands it on
-    if call || (!ps && words.len() > 1 && words[0] == "sudo") {
+    if call
+        || (!ps
+            && words.len() > 1
+            && plain_command(words[0], q)
+            && command_name(words[0]) == "sudo")
+    {
         words = &words[1..];
     }
     let Some((&first, args)) = words.split_first() else {
@@ -1084,19 +1143,35 @@ fn check_command(part: &[String], q: Quote, piped: bool, free: bool) -> Result<S
 /// [`crate::alias_commands`]. Anything else is refused. One exception: when
 /// the only placeholders are in `cd {dir}`, the commands after it are the
 /// user's own (they never see the name).
-/// Returns the command name for each `{sel}`, in order.
+/// Returns the command name for each word with a placeholder, in order.
 fn check_grammar(template: &str, q: Quote) -> Result<Vec<String>, String> {
     let parts = split_commands(template, q).map_err(grammar_error)?;
     let holds = |part: &[String]| part.iter().any(|w| has_placeholder(w));
     let only_cd = parts.iter().all(|(_, p)| !holds(p) || is_cd(p));
-    let mut sel_commands = Vec::new();
+    let mut commands = Vec::new();
+    let mut fed_by_cd = false;
     for (piped, part) in &parts {
-        let free = only_cd && !*piped && !holds(part);
+        if !*piped {
+            fed_by_cd = holds(part);
+        }
+        let free = only_cd && !fed_by_cd;
         let name = check_command(part, q, *piped, free).map_err(grammar_error)?;
-        let sels: usize = part.iter().map(|w| w.matches("{sel}").count()).sum();
-        sel_commands.extend(std::iter::repeat_n(name, sels));
+        let words = part.iter().filter(|w| has_placeholder(w)).count();
+        commands.extend(std::iter::repeat_n(name, words));
     }
-    Ok(sel_commands)
+    Ok(commands)
+}
+
+/// tar reads `host:file` as a file on another computer and calls ssh; glued
+/// behind other text nothing can be put in front of the name.
+fn refuse_tar_host(cmd: Option<&str>, value: &str) -> Result<(), String> {
+    if cmd.is_some_and(|c| no_exe(c).eq_ignore_ascii_case("tar")) && has_host(value) {
+        return Err(crate::tr!(
+            "tar는 이름의 : 을 다른 컴퓨터로 읽음: {value}",
+            "tar reads the : in this name as another computer: {value}"
+        ));
+    }
+    Ok(())
 }
 
 /// One whitespace-delimited word of the template that holds placeholders,
@@ -1144,6 +1219,19 @@ fn expand_word(
             "In PowerShell a placeholder cannot be used in a -Name:value word ({word}); put the value in a word of its own"
         ));
     }
+    if let Some((false, lead)) = parts.first()
+        && lead.starts_with(['-', '+'])
+    {
+        // `vim +{file}` and `zip -TT{file}` would make an option of the name
+        let long = lead.starts_with("--") && lead.contains('=');
+        let sevenzip = *lead == "-o" && cmd.is_some_and(|c| c.starts_with("7z"));
+        if !long && !sevenzip {
+            return Err(crate::tr!(
+                "옵션에 바로 붙은 자리표시자는 쓸 수 없음 ({word}): 띄어 쓰거나 --이름= 꼴로 쓸 것",
+                "A placeholder cannot be glued to an option ({word}); put a space between, or use --name="
+            ));
+        }
+    }
     // the text touching a placeholder may only be plain; a leading `~/` is
     // left for sh and fish to expand
     for (n, (ph, t)) in parts.iter().enumerate() {
@@ -1160,11 +1248,18 @@ fn expand_word(
     }
     if !ps {
         let mut out = String::new();
+        let mut before = "";
         for (ph, t) in parts {
             if ph {
-                out.push_str(&quote_arg(single_value(ctx, t)?, ctx.quote)?);
+                let v = single_value(ctx, t)?;
+                let lead = out.is_empty() || before.ends_with('=');
+                if !lead && !before.contains('/') {
+                    refuse_tar_host(cmd, v)?;
+                }
+                out.push_str(&quote_arg(v, ctx.quote, lead)?);
             } else {
                 out.push_str(t);
+                before = t;
             }
         }
         return Ok(out);
@@ -1176,12 +1271,15 @@ fn expand_word(
         if *ph {
             let v = single_value(ctx, t)?;
             check_wildcards(v, prev)?;
+            if !joined.is_empty() && !joined.contains('/') {
+                refuse_tar_host(cmd, v)?;
+            }
             joined.push_str(v);
         } else {
             joined.push_str(t);
         }
     }
-    if joined.starts_with(['-', '+']) && matches!(parts.first(), Some((true, _))) {
+    if needs_dot_slash(&joined) && matches!(parts.first(), Some((true, _))) {
         joined.insert_str(0, "./");
     }
     Ok(ps_single_quote(&joined))
@@ -1202,7 +1300,7 @@ fn quote_value(value: &str, ctx: &ExpandContext, prev: Option<&str>) -> Result<S
     if ctx.quote == Quote::PowerShell {
         check_wildcards(value, prev)?;
     }
-    quote_arg(value, ctx.quote)
+    quote_arg(value, ctx.quote, true)
 }
 
 /// Expand `template` with panel context placeholders (`{file}`, `{sel}`,
@@ -1217,7 +1315,7 @@ pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, St
     if !has_placeholder(template) {
         return Ok(template.to_string());
     }
-    let mut sel_commands = if ctx.quote == Quote::Unsupported {
+    let mut commands = if ctx.quote == Quote::Unsupported {
         Vec::new()
     } else {
         check_grammar(template, ctx.quote)?
@@ -1238,11 +1336,7 @@ pub fn expand_template(template: &str, ctx: &ExpandContext) -> Result<String, St
             if has_placeholder(seg) {
                 // `{dir};`: the separator is not part of the word
                 let word = seg.trim_end_matches([';', '|', '&']);
-                let cmd = if word.contains("{sel}") {
-                    sel_commands.next()
-                } else {
-                    None
-                };
+                let cmd = commands.next();
                 out.push_str(&expand_word(word, prev, cmd.as_deref(), ctx)?);
                 out.push_str(&seg[word.len()..]);
             } else {
@@ -1791,8 +1885,8 @@ mod tests {
         }
         // words with no placeholder are left alone, whatever they hold
         assert_eq!(
-            expand_template("echo 'a b' \"c\" $x {file}", &c).unwrap(),
-            "echo 'a b' \"c\" $x 'my file.txt'"
+            expand_template("echo 'a b' \"c\" $HOME {file}", &c).unwrap(),
+            "echo 'a b' \"c\" $HOME 'my file.txt'"
         );
     }
 
@@ -2126,7 +2220,7 @@ mod tests {
     fn a_parameter_with_a_colon_value_cannot_hold_a_placeholder_in_powershell() {
         let c = with_quote(Quote::PowerShell);
         assert!(expand_template("Get-Item -Path:{file}", &c).is_err());
-        assert!(expand_template("ls -Path:{file}", &with_quote(Quote::Sh)).is_ok());
+        assert!(expand_template("ls Path:{file}", &with_quote(Quote::Sh)).is_ok());
         assert!(expand_template("echo x={dir}", &c).is_ok());
     }
 
@@ -2423,11 +2517,99 @@ mod tests {
                 "cd {dir} && make {name}",
                 "cd {dir} > x; sh x",
                 "cd {dir} | sh",
-                "cd {dir} && echo x | sh",
+                "cd {dir} | cat | sh",
             ] {
                 let r = expand_template(tpl, &with_quote(q));
                 assert!(r.is_err(), "{q:?} {tpl}: {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_become_an_option() {
+        let ps = with_quote(Quote::PowerShell);
+        for tpl in ["rg --% x {file}", "tar --% -xf {file}", "cat '--%' {file}"] {
+            assert!(expand_template(tpl, &ps).is_err(), "{tpl}");
+        }
+        for tpl in [
+            "vim +{file}",
+            "less +{file} x",
+            "zip -T -TT{file} a.zip b",
+            "grep -f{file} x",
+            "tar -x{name}",
+        ] {
+            for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+                assert!(expand_template(tpl, &with_quote(q)).is_err(), "{q:?} {tpl}");
+            }
+        }
+        for tpl in ["7z x {file} -o{dir}", "cp --target-directory={dir} x"] {
+            assert!(
+                expand_template(tpl, &with_quote(Quote::Sh)).is_ok(),
+                "{tpl}"
+            );
+        }
+        assert!(expand_template("tar --to-command={file} -x", &with_quote(Quote::Sh)).is_err());
+    }
+
+    #[test]
+    fn a_name_with_a_colon_is_not_a_host_or_an_address() {
+        let c = ExpandContext {
+            file: text("evil.example:x"),
+            name: text("evil.example:x"),
+            selected: vec![text("a:b"), text("c")],
+            quote: Quote::Sh,
+            ..ps_ctx()
+        };
+        let ex = |t: &str| expand_template(t, &c);
+        assert_eq!(ex("tar tf {file}").unwrap(), "tar tf './evil.example:x'");
+        assert_eq!(
+            ex("tar cf x.tar {sel}").unwrap(),
+            "tar cf x.tar './a:b' 'c'"
+        );
+        assert_eq!(
+            ex("tar --file={name}.tar -t").unwrap(),
+            "tar --file='./evil.example:x'.tar -t"
+        );
+        // glued behind other text nothing can be put in front
+        assert!(ex("tar cf bak-{name}.tar x").is_err());
+        assert_eq!(
+            ex("cp {file} bak-{name}").unwrap(),
+            "cp './evil.example:x' bak-'evil.example:x'"
+        );
+    }
+
+    #[test]
+    fn variables_that_hold_the_folder_are_refused() {
+        for q in [Quote::Sh, Quote::Fish, Quote::PowerShell] {
+            for tpl in [
+                "cd {dir} && sh -c \"ls $PWD\"",
+                "cd {dir} && ssh host \"mkdir -p $PWD\"",
+                "cd {dir} && sh -c \"$_\"",
+                "cd {dir}; echo $OLDPWD",
+                "cp {file} $x",
+            ] {
+                assert!(expand_template(tpl, &with_quote(q)).is_err(), "{q:?} {tpl}");
+            }
+            assert!(expand_template("cp {file} $HOME/bak", &with_quote(q)).is_ok());
+        }
+        let ps = with_quote(Quote::PowerShell);
+        assert!(expand_template("cp {file} $env:TEMP", &ps).is_ok());
+        assert!(expand_template("cp {file} $env:PWD", &ps).is_err());
+        assert!(expand_template("cp {file} $HOMEX", &ps).is_err());
+        let sh = with_quote(Quote::Sh);
+        assert!(expand_template("grep 'a$' {file}", &sh).is_ok());
+    }
+
+    #[test]
+    fn normal_templates_that_were_refused() {
+        for tpl in [
+            "git \"log\" {file}",
+            "/usr/bin/sudo cat {file}",
+            "tar --checkpoint=100 -cf x.tar {sel}",
+            "cd {dir}; ps | awk '{print $1}'",
+        ] {
+            let r = expand_template(tpl, &with_quote(Quote::Sh));
+            assert!(r.is_ok(), "{tpl}: {r:?}");
         }
     }
 

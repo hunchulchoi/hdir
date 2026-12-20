@@ -217,11 +217,21 @@ fn code_options(name: &str) -> (&'static [&'static str], &'static str) {
         "zip" => (&["--unzip-command", "-TT"], ""),
         "git" => (&["--ext-diff", "--textconv", "--upload-pack"], ""),
         "vi" | "view" | "vim" | "gvim" | "nvim" => {
-            (&["--cmd", "--remote-expr", "--remote-send"], "cSsulW")
+            (&["--cmd", "--remote-expr", "--remote-send"], "cSsuUlW")
         }
         "printf" => (&[], "v"),
-        "nano" => (&["--speller"], "s"),
-        "mpv" => (&["--script", "--scripts", "--input-ipc-server"], ""),
+        "nano" => (&["--speller", "--rcfile"], "sf"),
+        "mpv" => (
+            &[
+                "--script",
+                "--scripts",
+                "--include",
+                "--input-conf",
+                "--input-ipc-server",
+                "--config-dir",
+            ],
+            "",
+        ),
         _ => (&[], ""),
     }
 }
@@ -245,7 +255,7 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
         // the subcommand comes first: `git -c alias.x=!cmd x` runs code
         let sub = args.iter().find(|a| **a != "--no-pager");
         match sub {
-            Some(s) if GIT.contains(s) => {}
+            Some(s) if GIT.contains(&s.trim_matches(['\'', '"'])) => {}
             Some(s) => return Some(s),
             None => {}
         }
@@ -258,7 +268,10 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
             .collect();
         let option = a.split('=').next().unwrap_or_default();
         let hit = if option.starts_with("--") {
-            option.len() > 3 && long.iter().any(|l| l.starts_with(option))
+            // `tar --checkpoint=100` is an option of its own
+            option.len() > 3
+                && option != "--checkpoint"
+                && long.iter().any(|l| l.starts_with(option))
         } else if let Some(group) = option.strip_prefix('-') {
             long.contains(&option) || group.contains(|c| short.contains(c))
         } else {
@@ -385,6 +398,10 @@ mod tests {
             ("vim", &["-c", "x"]),
             ("zip", &["-TT"]),
             ("printf", &["-v", "x"]),
+            ("gvim", &["-U", "x"]),
+            ("mpv", &["--include=x"]),
+            ("mpv", &["--input-conf=x"]),
+            ("nano", &["-f", "x"]),
         ] {
             assert!(code_argument(name, args).is_some(), "{name} {args:?}");
         }
