@@ -412,28 +412,29 @@ fn draw_panel(
 
 /// Style for the leading `*` on selected rows: red (`theme.error`) and bold so
 /// selected entries stay distinct from file types that are already yellow (e.g.
-/// `.ps1`, `.sh`). When the cursor background itself matches `theme.error` (as
-/// in `mdir`), fall back to `theme.cursor_fg` so the mark stays readable.
-fn selected_mark_style(row_style: Style, is_cursor: bool, theme: &Theme) -> Style {
-    let fg = if is_cursor && theme.error == theme.cursor_bg {
-        theme.cursor_fg
+/// `.ps1`, `.sh`). Where red cannot be read on the row's background (a red or
+/// cyan cursor, a green theme) it has the colour of the row.
+fn selected_mark_style(row_style: Style, theme: &Theme) -> Style {
+    let bg = row_style.bg.unwrap_or(theme.bg);
+    let readable = crate::compare_view::contrast(theme.error, bg).is_none_or(|c| c >= 3.0);
+    let style = row_style.add_modifier(Modifier::BOLD);
+    if readable {
+        style.fg(theme.error)
     } else {
-        theme.error
-    };
-    row_style.fg(fg).add_modifier(Modifier::BOLD)
+        style
+    }
 }
 
 fn styled_row_line(
     text: String,
     mark_pos: Option<usize>,
     style: Style,
-    is_cursor: bool,
     theme: &Theme,
 ) -> Line<'static> {
     let Some(pos) = mark_pos.filter(|&p| text.as_bytes().get(p) == Some(&b'*')) else {
         return Line::from(Span::styled(text, style));
     };
-    let mark_style = selected_mark_style(style, is_cursor, theme);
+    let mark_style = selected_mark_style(style, theme);
     let mut spans = Vec::with_capacity(3);
     if pos > 0 {
         spans.push(Span::styled(text[..pos].to_string(), style));
@@ -476,8 +477,7 @@ fn panel_lines(
             if classic.is_some() && sel {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            let is_cursor = active && i == panel.cursor;
-            if is_cursor {
+            if active && i == panel.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
             // a list shows each entry's folder after its name, to tell same
@@ -499,7 +499,7 @@ fn panel_lines(
                 }),
                 None => (row_text(e, sel, w, icons), sel.then_some(0)),
             };
-            styled_row_line(text, mark_pos, style, is_cursor, theme)
+            styled_row_line(text, mark_pos, style, theme)
         })
         .collect();
     if let (true, Some(err)) = (err_row, &panel.error) {
@@ -620,15 +620,13 @@ fn trash_lines(
             if e.is_dir {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            let is_cursor = active && i == tv.cursor;
-            if is_cursor {
+            if active && i == tv.cursor {
                 style = style.bg(theme.cursor_bg).fg(theme.cursor_fg);
             }
             styled_row_line(
                 trash_row_text(e, sel, w, icons),
                 sel.then_some(0),
                 style,
-                is_cursor,
                 theme,
             )
         })
@@ -2171,13 +2169,33 @@ mod tests {
         assert_eq!(buf[(0, y)].fg, mdir.cursor_fg);
         assert_ne!(buf[(0, y)].fg, buf[(0, y)].bg);
 
-        // In `mdir-blue`, cursor_bg (#00AAAA) != error (#FF5555), so `*` stays red
-        let blue = crate::theme::builtin("mdir-blue").unwrap();
-        let buf_b = render_in_themed(Mode::Classic, &pa, &pb, 0, &blue, 60, 12);
-        let yb = row_with(&buf_b, "picked");
-        assert_eq!(buf_b[(0, yb)].symbol(), "*");
-        assert_eq!(buf_b[(0, yb)].bg, blue.cursor_bg);
-        assert_eq!(buf_b[(0, yb)].fg, blue.error);
+        // every built-in theme: red where it can be read, else the row's colour
+        for name in [
+            "mdir",
+            "mdir-blue",
+            "mdir-red",
+            "mdir-green",
+            "dark",
+            "light",
+        ] {
+            let full = crate::theme::builtin(name).unwrap();
+            for theme in [full.to_256(), full] {
+                for on_cursor in [true, false] {
+                    pa.cursor = usize::from(on_cursor);
+                    let buf = render_in_themed(Mode::Classic, &pa, &pb, 0, &theme, 60, 12);
+                    let y = row_with(&buf, "picked");
+                    let (mark, text) = (&buf[(0, y)], &buf[(1, y)]);
+                    assert_eq!(mark.symbol(), "*");
+                    let c = |fg| crate::compare_view::contrast(fg, mark.bg).unwrap();
+                    assert!(
+                        c(mark.fg) >= 3.0 || mark.fg == text.fg,
+                        "{name}, cursor {on_cursor}: {}",
+                        c(mark.fg)
+                    );
+                    assert_eq!(mark.fg == theme.error, c(theme.error) >= 3.0, "{name}");
+                }
+            }
+        }
     }
 
     #[test]
