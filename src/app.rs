@@ -2198,10 +2198,17 @@ impl App {
         self.screen = Some(TextScreen::new(title, lines, self.close_hint()));
     }
 
+    /// The help box: a searchable modal over the current screen.
+    fn open_help_box(&mut self, title: &str, lines: Vec<String>) {
+        self.status = None;
+        self.invalidate_probe();
+        self.screen = Some(TextScreen::help(title, lines, String::new()));
+    }
+
     /// F1: every binding of the current keymap.
     pub fn open_help(&mut self) {
         let lines = screen::help_lines(&self.settings.keymap);
-        self.open_screen(crate::i18n::t("도움말", "Help"), lines);
+        self.open_help_box(crate::i18n::t("도움말", "Help"), lines);
     }
 
     /// Config file location plus the current bindings.
@@ -5194,10 +5201,16 @@ impl App {
     }
 
     fn handle_screen_key(&mut self, key: KeyEvent) {
-        let Some(action) = self.settings.keymap.lookup(Context::Viewer, &key) else {
+        let action = self.settings.keymap.lookup(Context::Viewer, &key);
+        let Some(scr) = self.screen.as_mut() else {
             return;
         };
-        if self.screen.as_mut().is_some_and(|s| s.apply(action)) {
+        let close = if scr.is_modal() {
+            scr.help_key(&key, action)
+        } else {
+            action.is_some_and(|a| scr.apply(a))
+        };
+        if close {
             self.screen = None;
         }
     }
@@ -9595,7 +9608,7 @@ impl App {
     /// F1 inside the viewer: help for the viewer keys only.
     fn open_viewer_help(&mut self) {
         let lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
-        self.open_screen(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
+        self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
     }
 
     fn handle_viewer_key(&mut self, key: KeyEvent) {
@@ -12997,7 +13010,7 @@ impl App {
                 });
             }
             crate::tree::render(frame, tree, &self.theme, &hint, self.icons_on, &footer);
-        } else if let Some(scr) = self.screen.as_mut() {
+        } else if let Some(scr) = self.screen.as_mut().filter(|s| !s.is_modal()) {
             screen::render(frame, scr, &self.theme);
         } else if let Some(v) = self.viewer.as_mut() {
             let hint = &viewer_hint;
@@ -13071,6 +13084,9 @@ impl App {
         }
         if let Some(open) = &self.menu {
             menu::render(frame, frame.area(), &open.menu, &self.theme);
+        }
+        if let Some(scr) = self.screen.as_mut().filter(|s| s.is_modal()) {
+            screen::render_modal(frame, scr, &self.theme);
         }
         if let Some(dv) = self.dir_jump.as_mut() {
             let hint = crate::dirjump_view::hint_line(
@@ -13792,9 +13808,131 @@ mod tests {
         assert!(app.dialog.is_none(), "no copy dialog from help");
         press(&mut app, KeyCode::End);
         assert!(app.screen.as_ref().unwrap().scroll > 1);
-        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::F(1));
         assert!(app.screen.is_none());
-        assert!(app.running, "q only closes the help");
+        assert!(app.running, "F1 only closes the help");
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn f1_help_is_a_modal_box_over_the_panels() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        assert!(app.screen.as_ref().unwrap().is_modal());
+        let text = draw_text(&mut app, 100, 40);
+        let rows: Vec<&str> = text.lines().collect();
+        // the panels show above, below and beside the box
+        assert!(rows[0].contains("7새폴더"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("경로") && !rows[1].contains("도움말"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[3].contains("도움말"), "{}", rows[3]);
+        assert!(rows[4].contains("[패널]"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn other_text_screens_stay_full_screen_and_unsearchable() {
+        let (_t, mut app) = fixture();
+        app.open_key_settings();
+        assert!(!app.screen.as_ref().unwrap().is_modal());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.screen.as_ref().unwrap().query.is_empty());
+        assert!(app.screen.is_some());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_none(), "q still closes the key settings");
+    }
+
+    #[test]
+    fn typing_in_the_help_searches_and_does_not_close_it() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_some() && app.running);
+        assert_eq!(app.screen.as_ref().unwrap().query, "q");
+        assert_eq!(app.panels[0].cursor, 0, "the panel must not move");
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "F7 j?");
+        let s = app.screen.as_ref().unwrap();
+        assert_eq!(s.query, "F7 j?");
+        press_mods(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        type_text(&mut app, "ctrl+g");
+        let s = app.screen.as_ref().unwrap();
+        assert!(
+            s.shown().iter().any(|l| l.contains("Ctrl+G")),
+            "{:?}",
+            s.shown()
+        );
+        assert!(s.shown().len() < s.lines.len());
+    }
+
+    #[test]
+    fn esc_in_the_help_clears_the_search_first_and_then_closes() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "복사");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.screen.is_none());
+        // Enter closes too, even with a query
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "x");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.screen.is_none());
+    }
+
+    #[test]
+    fn the_help_scrolls_the_filtered_list_with_the_arrow_keys() {
+        let (_t, mut app) = fixture();
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "a");
+        draw_text(&mut app, 80, 12);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen.as_ref().unwrap().scroll, 1);
+        press(&mut app, KeyCode::End);
+        let s = app.screen.as_ref().unwrap();
+        assert_eq!(s.scroll, s.shown().len() - 9);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.screen.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn the_vim_help_takes_j_k_and_question_mark_as_search() {
+        let (_t, mut app) = configured("[keys]\npreset = \"vim\"\n", Some("truecolor"));
+        press(&mut app, KeyCode::F(1));
+        type_text(&mut app, "jk?");
+        assert!(app.screen.is_some());
+        assert_eq!(app.screen.as_ref().unwrap().query, "jk?");
+    }
+
+    #[test]
+    fn viewer_f1_opens_the_same_searchable_modal() {
+        let (_t, mut app) = fixture();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::F(3));
+        assert!(app.viewer.is_some());
+        press(&mut app, KeyCode::F(1));
+        assert!(app.screen.as_ref().unwrap().is_modal());
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.screen.is_some() && app.viewer.is_some());
+        assert_eq!(app.screen.as_ref().unwrap().query, "q");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen.as_ref().unwrap().query, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            app.screen.is_none() && app.viewer.is_some(),
+            "back to the viewer"
+        );
     }
 
     #[test]
@@ -14878,7 +15016,8 @@ mod tests {
                 let (_t, mut app) = fixture();
                 press(&mut app, KeyCode::F(1));
                 assert!(app.screen.is_some());
-                press(&mut app, close);
+                // `q` is a search letter in the help box; Esc closes it
+                press(&mut app, KeyCode::Esc);
                 assert!(
                     app.screen.is_none() && app.dialog.is_none() && app.running,
                     "help {close:?}"
