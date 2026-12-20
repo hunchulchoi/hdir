@@ -14,7 +14,11 @@ _hdir_load_aliases() {
     cfg="$APPDATA/hdir/aliases.sh"
   fi
   if [[ -f $cfg ]]; then
-    source "$cfg" || :
+    # bash 3.2 (macOS) obeys `set -e` inside `source` even before `||`
+    case $- in
+      *e*) set +e; source "$cfg"; set -e ;;
+      *) source "$cfg" ;;
+    esac
   fi
   return 0
 }

@@ -314,11 +314,12 @@ fn sourcing_survives_set_e_and_h_keeps_the_exit_code_of_hdir() {
         // a file that fails is no reason to stop either, and h gives hdir's code
         fs::write(xdg.join("hdir/aliases.sh"), "false\nalias zz='echo zz'\n").unwrap();
         let code = format!(
-            "set -e; source '{}'; echo loaded; h; echo after",
+            "set -e; source '{}'; echo loaded; h; echo after; false; echo unset",
             src.display()
         );
         let (status, out) = run_code(&e, sh, &code, &xdg, 0);
-        assert_eq!((status, out.as_str()), (Some(0), "loaded\nafter\n"), "{sh}");
+        // the user's `set -e` is still on at the end
+        assert_eq!((status, out.as_str()), (Some(1), "loaded\nafter\n"), "{sh}");
         let code = format!("source '{}'; h; echo rc=$?", src.display());
         let (_, out) = run_code(&e, sh, &code, &xdg, 3);
         assert_eq!(out, "rc=3\n", "{sh}");
