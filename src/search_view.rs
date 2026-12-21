@@ -25,6 +25,10 @@ const APPLY_PER_TICK: usize = 1000;
 pub(crate) enum Msg {
     Hit(Hit),
     Done(Summary),
+    /// The search could not run (a remote one: no folder, no connection).
+    Failed(String),
+    /// Which tool a remote search runs with (`rg`, `grep`, `find`).
+    Tool(&'static str),
 }
 
 /// Walker slots: how many searches (and tree walks, which count in the same
@@ -103,6 +107,14 @@ pub struct SearchView {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
     launch: Option<Launch>,
+    /// The server searched, for a search on a remote panel.
+    pub session: Option<Arc<crate::session::RemoteSession>>,
+    /// Why the search could not run (shown with [`State::Failed`]).
+    pub error: Option<String>,
+    /// The tool a remote search runs with, for the title.
+    pub tool: Option<&'static str>,
+    /// Stops a remote search's `ssh` child.
+    kill: Option<Arc<crate::follow_src::Kill>>,
     /// A content search: the other half of a wide page shows the lines
     /// around the hit under the cursor.
     pub preview_on: bool,
@@ -336,6 +348,9 @@ impl Drop for SearchView {
     /// are never joined here).
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(k) = &self.kill {
+            k.close();
+        }
         // under the lock: a reader about to wait sees it or is woken
         let (lock, wake) = &*self.pv.slot;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -346,7 +361,12 @@ impl Drop for SearchView {
 
 /// Send, waiting for room only while the search is not cancelled (the queue
 /// holds all a search sends, so this does not wait in practice).
-fn deliver(tx: &SyncSender<Msg>, mut msg: Msg, cancel: &AtomicBool, waited: &AtomicUsize) -> bool {
+pub(crate) fn deliver(
+    tx: &SyncSender<Msg>,
+    mut msg: Msg,
+    cancel: &AtomicBool,
+    waited: &AtomicUsize,
+) -> bool {
     loop {
         match tx.try_send(msg) {
             Ok(()) => return true,
@@ -381,6 +401,10 @@ impl SearchView {
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: None,
+            session: None,
+            error: None,
+            tool: None,
+            kill: None,
             preview_on: false,
             preview_full: false,
             results_left: true,
@@ -495,6 +519,10 @@ impl SearchView {
             waited: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
+            session: None,
+            error: None,
+            tool: None,
+            kill: None,
             launch: Some(Launch {
                 query,
                 env,
@@ -675,6 +703,16 @@ impl SearchView {
                     self.hits.push(h);
                     changed = true;
                 }
+                Ok(Msg::Tool(t)) => {
+                    self.tool = Some(t);
+                    changed = true;
+                }
+                Ok(Msg::Failed(why)) => {
+                    self.state = State::Failed;
+                    self.error = Some(why);
+                    self.sort();
+                    return true;
+                }
                 Ok(Msg::Done(s)) => {
                     self.state = State::Done(s);
                     self.sort();
@@ -715,6 +753,9 @@ impl SearchView {
     /// Stop the worker; the results so far stay.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(k) = &self.kill {
+            k.close();
+        }
         self.launch = None;
         if self.running() {
             // what was found and is still queued stays (workers send no
@@ -724,6 +765,8 @@ impl SearchView {
                 match msg {
                     Msg::Hit(h) => self.hits.push(h),
                     Msg::Done(s) => ended = Some(s),
+                    Msg::Failed(_) => {}
+                    Msg::Tool(t) => self.tool = Some(t),
                 }
             }
             // the search had finished already: it stays how it ended
@@ -760,10 +803,13 @@ impl SearchView {
             ),
             State::Running => crate::tr!("검색 중… {n}개", "Searching… {n} found"),
             State::Cancelled => crate::tr!("{n}개 찾음 (중단됨)", "{n} found (stopped)"),
-            State::Failed => crate::tr!(
-                "{n}개 찾음 (오류로 중단됨)",
-                "{n} found (stopped by an error)"
-            ),
+            State::Failed => match &self.error {
+                Some(e) => crate::tr!("{n}개 찾음 (오류: {e})", "{n} found (error: {e})"),
+                None => crate::tr!(
+                    "{n}개 찾음 (오류로 중단됨)",
+                    "{n} found (stopped by an error)"
+                ),
+            },
             State::Done(s) => {
                 let mut out = crate::tr!("{n}개 찾음", "{n} found");
                 if s.capped {
@@ -791,7 +837,72 @@ impl SearchView {
 
     /// The hit's full path.
     pub fn path_of(&self, hit: &Hit) -> PathBuf {
-        crate::platform::exact(&self.root.join(&hit.rel))
+        match self.session {
+            // a server's path: no local spelling to keep
+            Some(_) => self.root.join(&hit.rel),
+            None => crate::platform::exact(&self.root.join(&hit.rel)),
+        }
+    }
+
+    /// A search of `root` on the server of `session` (see
+    /// [`crate::grep_remote`]): no walker slot, no preview of the lines
+    /// (they are on the server). Closing the page kills the `ssh` child.
+    pub fn spawn_remote(
+        session: Arc<crate::session::RemoteSession>,
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        hidden: bool,
+        flags: Flags,
+    ) -> SearchView {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let text = text.filter(|t| !t.is_empty());
+        let needle = text
+            .as_deref()
+            .and_then(|t| search::Needle::compile(t, flags.regex, flags.case).ok());
+        let kill = Arc::new(crate::follow_src::Kill::default());
+        let view = SearchView {
+            root: root.clone(),
+            pattern: pattern.clone(),
+            text: text.clone(),
+            flags,
+            hits: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            state: State::Running,
+            waited: Arc::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            launch: None,
+            session: Some(Arc::clone(&session)),
+            error: None,
+            tool: None,
+            kill: Some(Arc::clone(&kill)),
+            preview_on: false,
+            preview_full: false,
+            results_left: true,
+            pv: PreviewState {
+                needle,
+                ..PreviewState::default()
+            },
+        };
+        let job = crate::grep_remote::Job {
+            session,
+            root,
+            name: crate::pattern::Matcher::new(&pattern),
+            text,
+            flags,
+            hidden,
+        };
+        let (cancel, waited) = (Arc::clone(&view.cancel), Arc::clone(&view.waited));
+        let failed = tx.clone();
+        let started = std::thread::Builder::new()
+            .name("hdir-grep-ssh".into())
+            .spawn(move || crate::grep_remote::run(job, &tx, &cancel, &kill, &waited));
+        if let Err(e) = started {
+            let _ = failed.try_send(Msg::Failed(e.to_string()));
+        }
+        view
     }
 }
 
@@ -1107,7 +1218,19 @@ fn render_results(
             title.push_str(" · Aa");
         }
     }
-    title.push_str(&format!(" @ {}", crate::ui::tilde_path(&view.root)));
+    match (&view.session, view.tool) {
+        (Some(s), tool) => {
+            title.push_str(&format!(
+                " @ {}:{}",
+                s.name,
+                clean(&view.root.to_string_lossy())
+            ));
+            if let Some(t) = tool {
+                title.push_str(&format!(" ({t})"));
+            }
+        }
+        (None, _) => title.push_str(&format!(" @ {}", crate::ui::tilde_path(&view.root))),
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))
@@ -1194,6 +1317,10 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: None,
+            session: None,
+            error: None,
+            tool: None,
+            kill: None,
             preview_on: false,
             preview_full: false,
             results_left: true,
@@ -1516,6 +1643,134 @@ mod tests {
         assert!(w.lines.len() <= VIEW_LINES + 1, "{}", w.lines.len());
         assert_eq!(w.lines.last().map(String::as_str), Some("end"));
         assert_eq!(w.first + w.lines.len() - 1, 300_001);
+    }
+
+    mod remote {
+        use super::*;
+        use crate::testutil::{FakeChild, FakeStreamCmd};
+
+        fn start(text: Option<&str>) -> (Arc<FakeStreamCmd>, FakeChild, SearchView) {
+            let cmd = FakeStreamCmd::new();
+            let child = cmd.child();
+            let v = SearchView::spawn_remote(
+                cmd.session(),
+                PathBuf::from("/srv/my dir"),
+                "*.txt".into(),
+                text.map(String::from),
+                false,
+                Flags::default(),
+            );
+            (cmd, child, v)
+        }
+
+        fn settle(v: &mut SearchView) {
+            let t = Instant::now();
+            while v.running() {
+                v.poll();
+                assert!(t.elapsed() < Duration::from_secs(5), "search timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn hits_stream_from_the_server_through_the_name_filter() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (cmd, child, mut v) = start(Some("needle"));
+            child.stdout(b"hdir-grep:nul\n./a.txt\x002:the needle\n./b.rs\x001:needle\n");
+            child.stdout(b"./.h/c.txt\x001:needle\n./d d/e.txt\x009:x needle\n");
+            child.stderr(b"grep: ./locked: Permission denied\n");
+            child.end(Some(2));
+            settle(&mut v);
+            let got: Vec<_> = v
+                .hits
+                .iter()
+                .map(|h| {
+                    (
+                        h.rel.to_string_lossy().replace('\\', "/"),
+                        h.line.clone().unwrap().0,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [("a.txt".to_string(), 2), ("d d/e.txt".to_string(), 9)]
+            );
+            assert_eq!(v.hits[0].spans, [(4, 10)]);
+            assert!(
+                matches!(v.state, State::Done(s) if s.skipped == 1),
+                "{:?}",
+                v.state
+            );
+            assert!(!v.preview_on, "the lines are on the server");
+            // the command searched that folder for that text
+            let sent = cmd.remote_cmds();
+            assert_eq!(
+                sent[0].as_bytes(),
+                crate::grep_remote::grep_cmd(
+                    b"/srv/my dir",
+                    Some("needle"),
+                    Flags::default(),
+                    false
+                )
+            );
+            // a hit's path is the server's
+            let p = v.path_of(&v.hits[1]);
+            assert_eq!(
+                &*crate::platform::remote_bytes(p.as_os_str()),
+                b"/srv/my dir/d d/e.txt"
+            );
+        }
+
+        #[test]
+        fn no_match_is_a_finished_search_and_no_folder_is_an_error() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_c, child, mut v) = start(Some("x"));
+            child.stdout(b"hdir-grep:rg\n");
+            child.end(Some(1));
+            settle(&mut v);
+            assert_eq!(v.state, State::Done(Summary::default()));
+            let (_c, child, mut v) = start(Some("x"));
+            child.stderr(b"sh: cd: /srv/my dir: No such file or directory\n");
+            child.end(Some(2));
+            settle(&mut v);
+            assert_eq!(v.state, State::Failed);
+            assert!(v.status().contains("No such file"), "{}", v.status());
+        }
+
+        #[test]
+        fn the_title_says_which_tool_and_a_refused_regex_is_an_error() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let (_c, child, mut v) = start(Some("x"));
+            child.stdout(b"hdir-grep:nul\n");
+            child.end(Some(1));
+            settle(&mut v);
+            assert_eq!(v.tool, Some("grep"));
+            let (_c, child, mut v) = start(Some("(?i)x"));
+            child.stdout(b"hdir-grep:bad\n");
+            child.stderr(b"grep: Invalid preceding regular expression\n");
+            child.end(Some(2));
+            settle(&mut v);
+            assert_eq!(v.state, State::Failed);
+            assert!(v.status().contains("Invalid preceding"), "{}", v.status());
+        }
+
+        #[test]
+        fn closing_the_page_kills_the_search_on_the_server() {
+            let (_c, child, mut v) = start(None);
+            child.stdout(b"hdir-grep:find\nf./a.txt\x00");
+            let t = Instant::now();
+            while v.hits.is_empty() {
+                v.poll();
+                assert!(t.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            v.cancel();
+            child.wait_killed();
+            assert_eq!(v.state, State::Cancelled);
+            let (_c, child, v) = start(None);
+            drop(v);
+            child.wait_killed();
+        }
     }
 
     #[test]

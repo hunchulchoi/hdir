@@ -39,6 +39,7 @@ pub mod fs_ops;
 pub mod fuzzy;
 pub mod gitstat;
 pub mod goto;
+pub mod grep_remote;
 pub mod gui;
 pub mod i18n;
 pub mod icons;

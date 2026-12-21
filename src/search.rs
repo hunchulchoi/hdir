@@ -69,7 +69,7 @@ impl Needle {
 
     /// The char column of the first match in `line` (a line as
     /// [`line_text`] gives it).
-    fn first(&self, line: &str) -> Option<usize> {
+    pub(crate) fn first(&self, line: &str) -> Option<usize> {
         match self {
             Needle::Folded(n) => {
                 let (folded, from) = fold_chars(line);
@@ -254,7 +254,7 @@ pub(crate) fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
 }
 
 /// A one-line excerpt of `text` (tabs as spaces) around char column `col`.
-fn snippet(text: &str, col: usize) -> String {
+pub(crate) fn snippet(text: &str, col: usize) -> String {
     let chars: Vec<char> = text
         .chars()
         .map(|c| if c == '\t' { ' ' } else { c })
