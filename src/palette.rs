@@ -1088,14 +1088,16 @@ mod tests {
                 let want = p.current().unwrap().label;
                 let (rows, _) = drawn(&mut p, 60, 12);
                 assert_eq!(rows.len(), 12);
-                // in 60 columns a long label ends in `…`: the row shows the
-                // whole label, or its start cut short
-                let start: String = want.chars().take(8).collect();
-                let row = rows.iter().find(|r| r.contains(&start));
-                assert!(
-                    row.is_some_and(|r| r.contains(want) || r.contains('…')),
-                    "{lang:?} {want}: {rows:?}"
-                );
+                // in 60 columns a long label is cut short with `…`: some row
+                // shows the whole label, or a start of it that long
+                let shows = |r: &String| {
+                    r.contains(want)
+                        || r.find('…').is_some_and(|i| {
+                            let shown = r[..i].trim_start_matches(['│', '>', ' ']);
+                            shown.chars().count() >= 8 && want.starts_with(shown)
+                        })
+                };
+                assert!(rows.iter().any(shows), "{lang:?} {want}: {rows:?}");
                 assert!(rows[0].contains('┌'), "{rows:?}");
                 assert!(rows[11].contains('└'), "{rows:?}");
             });
