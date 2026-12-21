@@ -205,6 +205,11 @@ pub enum Action {
     /// Viewer: start a forward search / jump to the next match.
     Search,
     SearchNext,
+    /// File search results: search again reading the text as a regular
+    /// expression, or as plain text (Alt+R).
+    SearchRegex,
+    /// File search results: search again with case mattering, or not (Alt+C).
+    SearchCase,
     /// Favorites list: move the entry up / down, put a separator below it,
     /// add the current folder under a label.
     ItemUp,
@@ -645,6 +650,8 @@ const MDIR_SEARCH: &[(Action, &[&str])] = &[
     (A::View, &["F3"]),
     (A::Edit, &["F4"]),
     (A::FeedPanel, &["Tab", "Alt+L"]),
+    (A::SearchRegex, &["Alt+R"]),
+    (A::SearchCase, &["Alt+C"]),
     (A::Cancel, &["Esc"]),
 ];
 

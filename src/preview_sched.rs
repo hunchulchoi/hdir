@@ -793,6 +793,7 @@ mod app_tests {
                 line: None,
                 size: None,
                 modified: None,
+                spans: Vec::new(),
             })
             .collect();
         let root = app.panels[0].cwd.clone();

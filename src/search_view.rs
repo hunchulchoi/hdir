@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
-use crate::search::{self, Hit, Query, Summary};
+use crate::search::{self, Flags, Hit, Query, Summary};
 
 /// Hits (and the end message) a search can have waiting for the UI: all it
 /// can send, so the walkers never wait for a tick.
@@ -91,6 +91,8 @@ pub struct SearchView {
     /// The name pattern and the text as typed, for the title.
     pub pattern: String,
     pub text: Option<String>,
+    /// Regex and case, as the search ran.
+    pub flags: Flags,
     pub hits: Vec<Hit>,
     pub cursor: usize,
     pub scroll: usize,
@@ -139,6 +141,7 @@ impl SearchView {
             root,
             pattern: "*".into(),
             text: None,
+            flags: Flags::default(),
             hits: Vec::new(),
             cursor: 0,
             scroll: 0,
@@ -170,6 +173,33 @@ impl SearchView {
         )
     }
 
+    /// [`SearchView::spawn`] with the text read as `flags` say; an error
+    /// when it is no regular expression (nothing starts then).
+    pub fn spawn_flagged(
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        hidden: bool,
+        flags: Flags,
+        slots: Slots,
+    ) -> Result<SearchView, String> {
+        if let Some(t) = &text {
+            search::Needle::compile(t, flags.regex, flags.case)?;
+        }
+        let mut view = Self::spawn_inner(
+            root,
+            pattern,
+            text,
+            hidden,
+            slots,
+            search::Env::system(),
+            QUEUE,
+            flags,
+        );
+        view.try_start();
+        Ok(view)
+    }
+
     /// [`SearchView::spawn`] with the world and the queue replaceable.
     pub fn spawn_with(
         root: PathBuf,
@@ -180,16 +210,44 @@ impl SearchView {
         env: search::Env,
         queue: usize,
     ) -> SearchView {
+        let mut view = Self::spawn_inner(
+            root,
+            pattern,
+            text,
+            hidden,
+            slots,
+            env,
+            queue,
+            Flags::default(),
+        );
+        view.try_start();
+        view
+    }
+
+    /// A view waiting to start (see [`try_start`](Self::try_start)).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        hidden: bool,
+        slots: Slots,
+        env: search::Env,
+        queue: usize,
+        flags: Flags,
+    ) -> SearchView {
         let query = Query {
             name: crate::pattern::Matcher::new(&pattern),
             text: text.clone(),
             show_hidden: hidden,
+            flags,
         };
         let (tx, rx) = mpsc::sync_channel(queue);
-        let mut view = SearchView {
+        SearchView {
             root,
             pattern,
             text,
+            flags,
             hits: Vec::new(),
             cursor: 0,
             scroll: 0,
@@ -203,9 +261,7 @@ impl SearchView {
                 slots,
                 tx,
             }),
-        };
-        view.try_start();
-        view
+        }
     }
 
     /// Start the worker when a slot is free (else stay waiting).
@@ -294,10 +350,11 @@ impl SearchView {
     /// what was shown); the scroll is left alone and `render` moves it only
     /// as far as the cursor row needs.
     fn sort(&mut self) {
-        let kept = self.hits.get(self.cursor).map(|h| h.rel.clone());
+        let line = |h: &Hit| h.line.as_ref().map(|l| l.0);
+        let kept = self.hits.get(self.cursor).map(|h| (h.rel.clone(), line(h)));
         search::sort_hits(&mut self.hits);
-        if let Some(rel) = kept
-            && let Some(at) = self.hits.iter().position(|h| h.rel == rel)
+        if let Some((rel, n)) = kept
+            && let Some(at) = self.hits.iter().position(|h| h.rel == rel && line(h) == n)
         {
             self.cursor = at;
         }
@@ -364,6 +421,14 @@ impl SearchView {
                         search::MAX_RESULTS
                     ));
                 }
+                if s.trimmed > 0 {
+                    out.push_str(&crate::tr!(
+                        " · 파일 {}개는 처음 {}줄만",
+                        " · {} files: first {} lines each",
+                        s.trimmed,
+                        search::PER_FILE
+                    ));
+                }
                 if s.skipped > 0 {
                     out.push_str(&crate::tr!(" · 읽지 못함 {}", " · {} not read", s.skipped));
                 }
@@ -404,31 +469,54 @@ fn name_text(h: &Hit) -> String {
     }
 }
 
-/// The path (and `:line  snippet`) in `room` cells, padded to `room`.
+/// The path (and `:line  snippet`) in `room` cells, padded to `room`, in
+/// pieces: `true` for the text that matched.
 ///
 /// What is cut is the folder part, on its left (`…/dir/name.txt`), so the
 /// file name stays. A content hit that does not fit gives its path at most
 /// half the room (cut on the left like above) so that `name:line` and at
 /// least [`MIN_SNIPPET`] cells of the snippet show; the snippet is cut at its
 /// right end.
-fn left_text(h: &Hit, room: usize) -> String {
+fn left_parts(h: &Hit, room: usize) -> Vec<(String, bool)> {
     use unicode_width::UnicodeWidthStr;
     let Some((n, snippet)) = &h.line else {
-        return crate::ui::fit_width(&crate::ui::tail_width(&name_text(h), room), room);
+        let text = crate::ui::fit_width(&crate::ui::tail_width(&name_text(h), room), room);
+        return vec![(text, false)];
     };
     let rel = name_text(h);
     let tag = format!(":{n}  ");
     let snippet = clean(snippet);
-    if rel.width() + tag.width() + snippet.width() <= room {
-        return crate::ui::fit_width(&format!("{rel}{tag}{snippet}"), room);
+    let (text, at) = if rel.width() + tag.width() + snippet.width() <= room {
+        let head = format!("{rel}{tag}");
+        let at = head.chars().count();
+        (crate::ui::fit_width(&format!("{head}{snippet}"), room), at)
+    } else {
+        let head_room = (room / 2)
+            .min(room.saturating_sub(tag.width() + MIN_SNIPPET))
+            .max(1);
+        let head = format!("{}{tag}", crate::ui::tail_width(&rel, head_room));
+        let tail = crate::ui::fit_width(&snippet, room.saturating_sub(head.width()));
+        let at = head.chars().count();
+        (crate::ui::fit_width(&format!("{head}{tail}"), room), at)
+    };
+    marked(&text, at, &snippet, &h.spans)
+}
+
+/// `text` in pieces, the snippet starting at char `at`: a char is marked
+/// when it is the snippet's own char (not the `…` of a cut) in a span.
+fn marked(text: &str, at: usize, snippet: &str, spans: &[(usize, usize)]) -> Vec<(String, bool)> {
+    let snip: Vec<char> = snippet.chars().collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (i, c) in text.chars().enumerate() {
+        let j = i.wrapping_sub(at);
+        let on =
+            i >= at && snip.get(j) == Some(&c) && spans.iter().any(|&(s, e)| (s..e).contains(&j));
+        match out.last_mut() {
+            Some((piece, mark)) if *mark == on => piece.push(c),
+            _ => out.push((c.to_string(), on)),
+        }
     }
-    let head_room = (room / 2)
-        .min(room.saturating_sub(tag.width() + MIN_SNIPPET))
-        .max(1);
-    let head = crate::ui::tail_width(&rel, head_room);
-    let used = head.width() + tag.width();
-    let tail = crate::ui::fit_width(&snippet, room.saturating_sub(used));
-    crate::ui::fit_width(&format!("{head}{tag}{tail}"), room)
+    out
 }
 
 /// The path keeps at least this many cells while a column is drawn.
@@ -477,12 +565,14 @@ fn row_cols(w: usize) -> RowCols {
 
 type LocalFn<'a> = &'a dyn Fn(std::time::SystemTime) -> Option<crate::clock::LocalTime>;
 
-/// One row, exactly `w` cells: the path on the left, then right-aligned
-/// size, date and time as the Classic list writes them. What is not known
-/// (a hit that could not be read) is blank.
-fn row_line(h: &Hit, w: usize, local: LocalFn) -> String {
+/// One row, exactly `w` cells, in pieces (`true`: the text that matched):
+/// the path on the left, then right-aligned size, date and time as the
+/// Classic list writes them. What is not known (a hit that could not be
+/// read) is blank.
+fn row_parts(h: &Hit, w: usize, local: LocalFn) -> Vec<(String, bool)> {
     let c = row_cols(w);
-    let mut out = left_text(h, c.path);
+    let mut parts = left_parts(h, c.path);
+    let mut out = String::new();
     if c.size {
         let size = match (h.is_dir, h.size) {
             (true, _) => crate::classic::size_label(true, 0),
@@ -500,7 +590,8 @@ fn row_line(h: &Hit, w: usize, local: LocalFn) -> String {
         let t = when.map(|l| l.short_time()).unwrap_or_default();
         out.push_str(&format!(" {t:>w$}", w = crate::classic::TIME_W));
     }
-    out
+    parts.push((out, false));
+    parts
 }
 
 pub fn render(
@@ -522,8 +613,8 @@ pub fn render_with(
     hint: &str,
     local: LocalFn,
 ) {
-    use ratatui::style::Style;
-    use ratatui::text::Line;
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, Paragraph};
     let area = frame.area();
     let base = Style::default().fg(theme.fg).bg(theme.bg);
@@ -534,6 +625,12 @@ pub fn render_with(
     );
     if let Some(t) = &view.text {
         title.push_str(&format!(" · \"{}\"", clean(t)));
+        if view.flags.regex {
+            title.push_str(crate::i18n::t(" · 정규식(regex)", " · regex"));
+        }
+        if view.flags.case {
+            title.push_str(" · Aa");
+        }
     }
     title.push_str(&format!(" @ {}", crate::ui::tilde_path(&view.root)));
     let block = Block::default()
@@ -561,7 +658,17 @@ pub fn render_with(
             } else {
                 base
             };
-            Line::styled(row_line(hit, w, local), style)
+            // the match: in the theme's mark colour, underlined on the cursor
+            let mark = if i == view.cursor {
+                style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                style.fg(theme.selected).add_modifier(Modifier::BOLD)
+            };
+            let spans: Vec<Span> = row_parts(hit, w, local)
+                .into_iter()
+                .map(|(text, on)| Span::styled(text, if on { mark } else { style }))
+                .collect();
+            Line::from(spans).style(style)
         })
         .collect();
     frame.render_widget(Paragraph::new(lines).style(base), inner);
@@ -603,6 +710,7 @@ mod tests {
             root: PathBuf::from("/r"),
             pattern: "*.rs".into(),
             text: Some("needle".into()),
+            flags: Flags::default(),
             hits,
             cursor: 0,
             scroll: 0,
@@ -670,6 +778,77 @@ mod tests {
     }
 
     #[test]
+    fn the_sort_at_the_end_keeps_the_cursor_on_its_line() {
+        let (mut v, tx) = fed(vec![], State::Running);
+        for (rel, n) in [("b", 7), ("a", 9), ("b", 2), ("a", 1)] {
+            tx.send(Msg::Hit(hit(rel, Some((n, "x"))))).unwrap();
+        }
+        v.poll();
+        v.cursor = 2; // b:2
+        tx.send(Msg::Done(Summary::default())).unwrap();
+        v.poll();
+        let order: Vec<_> = v
+            .hits
+            .iter()
+            .map(|h| {
+                (
+                    h.rel.to_string_lossy().into_owned(),
+                    h.line.as_ref().unwrap().0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("a".into(), 1),
+                ("a".into(), 9),
+                ("b".into(), 2),
+                ("b".into(), 7)
+            ]
+        );
+        assert_eq!(v.cursor, 2, "still on b:2");
+    }
+
+    #[test]
+    fn the_title_says_regex_and_case_and_the_match_is_marked() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut h = hit("a.txt", Some((3, "say needle twice: needle")));
+        h.spans = vec![(4, 10), (18, 24)];
+        let mut v = view_with(vec![hit("z.txt", Some((1, "x"))), h], State::Running);
+        v.flags = Flags {
+            regex: true,
+            case: true,
+        };
+        let mut t = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        let theme = crate::theme::resolve("mdir", &[]).0;
+        t.draw(|f| render_with(f, &mut v, &theme, "Esc", &fixed_local))
+            .unwrap();
+        let buf = t.backend().buffer().clone();
+        let row =
+            |y: u16| -> String { (0..80).map(|x| buf[(x, y)].symbol().to_string()).collect() };
+        assert!(
+            row(0).contains("regex") && row(0).contains("Aa"),
+            "{}",
+            row(0)
+        );
+        // row 2 is the second hit: find where "needle" is drawn on it
+        let text = row(2);
+        let at = text.find("needle").expect(&text);
+        let x = text[..at].chars().count() as u16;
+        use ratatui::style::Modifier;
+        let bold = |x: u16| buf[(x, 2)].modifier.contains(Modifier::BOLD);
+        assert!(bold(x) && bold(x + 5), "the match is marked");
+        assert!(!bold(x - 1) && !bold(x + 6), "only the match");
+        // the cursor row keeps its colour, the match is underlined there
+        v.cursor = 1;
+        t.draw(|f| render_with(f, &mut v, &theme, "Esc", &fixed_local))
+            .unwrap();
+        let buf = t.backend().buffer().clone();
+        assert!(buf[(x, 2)].modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(buf[(x, 2)].bg, theme.cursor_bg);
+    }
+
+    #[test]
     fn cancel_keeps_the_hits_and_ignores_later_ones() {
         let mut v = view_with(vec![hit("a", None)], State::Running);
         v.cancel();
@@ -711,6 +890,7 @@ mod tests {
             capped: true,
             skipped: 2,
             cancelled: false,
+            ..Summary::default()
         });
         assert_eq!(
             v.status(),
@@ -718,6 +898,15 @@ mod tests {
         );
         v.state = State::Done(Summary::default());
         assert_eq!(v.status(), "1 found");
+        v.state = State::Done(Summary {
+            found: 1,
+            trimmed: 2,
+            ..Summary::default()
+        });
+        assert_eq!(
+            v.status(),
+            format!("1 found · 2 files: first {} lines each", search::PER_FILE)
+        );
     }
 
     #[test]
@@ -1106,6 +1295,7 @@ mod tests {
             capped: true,
             skipped: 3,
             cancelled: false,
+            trimmed: 0,
         };
         tx.send(Msg::Done(sum)).unwrap();
         v.cancel();

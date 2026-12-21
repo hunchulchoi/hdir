@@ -1699,6 +1699,8 @@ pub struct App {
     pub tree: Option<crate::tree::TreeView>,
     /// The results of a file search (Alt+F7), full screen.
     pub search: Option<crate::search_view::SearchView>,
+    /// Regex and case for the next search (Alt+R / Alt+C on the results).
+    pub search_flags: crate::search::Flags,
     /// The jump to a file below the folder (Ctrl+P), full screen.
     pub jump: Option<crate::jump_view::JumpView>,
     /// The command palette (Ctrl+E), a popup.
@@ -2120,6 +2122,7 @@ impl App {
             seen: [None, None],
             tree: None,
             search: None,
+            search_flags: crate::search::Flags::default(),
             jump: None,
             palette: None,
             palette_recent: Vec::new(),
@@ -3352,15 +3355,31 @@ impl App {
             return;
         }
         let root = self.active_panel().cwd.clone();
-        let hidden = self.active_panel().show_hidden;
         let text = (!text.is_empty()).then_some(text);
         self.status = None;
+        self.spawn_search(root, pattern, text);
+    }
+
+    /// The results page of a search with the flags in use.
+    fn spawn_search(&mut self, root: PathBuf, pattern: String, text: Option<String>) {
+        let hidden = self.active_panel().show_hidden;
         // the walker slots are the tree walks' too: a search that finds
         // them taken (a worker stuck on a dead mount) waits, and says so
         let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
-        self.search = Some(crate::search_view::SearchView::spawn(
-            root, pattern, text, hidden, slots,
-        ));
+        match crate::search_view::SearchView::spawn_flagged(
+            root,
+            pattern,
+            text,
+            hidden,
+            self.search_flags,
+            slots,
+        ) {
+            Ok(view) => self.search = Some(view),
+            Err(e) => {
+                let e = crate::search_view::clean(&e.replace('\n', " "));
+                self.status = Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"));
+            }
+        }
     }
 
     /// Ctrl+R: open the multi-rename form on the selected items (or the one
@@ -4317,6 +4336,10 @@ impl App {
             self.feed_panel();
             return;
         }
+        if matches!(action, Action::SearchRegex | Action::SearchCase) {
+            self.toggle_search_flag(action);
+            return;
+        }
         let page = self.page_height.max(1) as isize;
         let Some(view) = self.search.as_mut() else {
             return;
@@ -4351,6 +4374,42 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Alt+R / Alt+C on the results: the same search again with the text
+    /// read as a regular expression (or not), or with case mattering (or
+    /// not). The choice holds for the next searches too. A text that is no
+    /// regular expression keeps the results and says why.
+    fn toggle_search_flag(&mut self, action: Action) {
+        let Some(view) = self.search.as_ref() else {
+            return;
+        };
+        let Some(text) = view.text.clone() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "이름만 찾은 결과: 정규식·대소문자는 글자 찾기에만 씀",
+                    "A name search: regex and case are for finding text",
+                )
+                .into(),
+            );
+            return;
+        };
+        let mut flags = view.flags;
+        if action == Action::SearchRegex {
+            flags.regex = !flags.regex;
+        } else {
+            flags.case = !flags.case;
+        }
+        if let Err(e) = crate::search::Needle::compile(&text, flags.regex, flags.case) {
+            let e = crate::search_view::clean(&e.replace('\n', " "));
+            self.status = Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"));
+            return;
+        }
+        let (root, pattern) = (view.root.clone(), view.pattern.clone());
+        self.search_flags = flags;
+        // dropping the old page stops its walk
+        self.search = None;
+        self.spawn_search(root, pattern, Some(text));
     }
 
     /// Tab on the search results: show them in the active panel as a list
@@ -7626,7 +7685,9 @@ impl App {
             | Action::AddPairLabeled
             | Action::Search
             | Action::SearchNext
-            | Action::FeedPanel => {}
+            | Action::FeedPanel
+            | Action::SearchRegex
+            | Action::SearchCase => {}
         }
     }
 
@@ -19748,6 +19809,60 @@ mod tests {
             press(&mut app, KeyCode::Char('.')); // show hidden
             find(&mut app, "", "needle");
             assert_eq!(rels(&app), [".h", "adir/inner.txt", "bdir/it's q.rs"]);
+        }
+
+        #[test]
+        fn alt_r_and_alt_c_search_again_as_regex_and_by_case() {
+            let (t, mut app) = find_app();
+            fs::write(
+                t.path().join("adir/more.txt"),
+                "Needle 1\nneedle 2\nneed1e\n",
+            )
+            .unwrap();
+            find(&mut app, "more.txt", "need.e");
+            assert!(rels(&app).is_empty(), "a literal dot");
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+            settle_search(&mut app);
+            let v = app.search.as_ref().unwrap();
+            assert!(v.flags.regex);
+            assert_eq!(v.hits.len(), 3, "Needle, needle, need1e");
+            press_mods(&mut app, KeyCode::Char('c'), KeyModifiers::ALT);
+            settle_search(&mut app);
+            let v = app.search.as_ref().unwrap();
+            assert!(v.flags.regex && v.flags.case);
+            let lines: Vec<usize> = v.hits.iter().map(|h| h.line.as_ref().unwrap().0).collect();
+            assert_eq!(lines, [2, 3]);
+            // the next search starts the same way
+            app.search = None;
+            find(&mut app, "more.txt", "^N");
+            let v = app.search.as_ref().unwrap();
+            assert!(v.flags.regex && v.flags.case);
+            assert_eq!(v.hits.len(), 1);
+        }
+
+        #[test]
+        fn a_bad_regex_keeps_the_results_and_says_why() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.txt", "needle (");
+            let before = rels(&app);
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+            let v = app.search.as_ref().unwrap();
+            assert!(!v.flags.regex, "still literal");
+            assert_eq!(rels(&app), before);
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("정규식")),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_name_search_has_nothing_to_toggle() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.txt", "");
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+            assert!(!app.search.as_ref().unwrap().flags.regex);
+            assert!(app.status.is_some(), "says why");
         }
 
         #[test]

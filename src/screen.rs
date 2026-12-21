@@ -455,6 +455,14 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "결과를 패널 목록으로 보내기",
             "Send the results to the panel as a list",
         ),
+        Action::SearchRegex => (
+            "정규식으로 다시 찾기 / 글자 그대로 찾기",
+            "Search again as a regex / as plain text",
+        ),
+        Action::SearchCase => (
+            "대소문자 구분해서 다시 찾기 / 구분 없이",
+            "Search again with case mattering / not",
+        ),
         Action::ShowFolder => (
             "항목이 든 폴더로 이동 (찾기 목록)",
             "Go to the entry's folder (found list)",

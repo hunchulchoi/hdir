@@ -59,7 +59,9 @@ pub fn offer(action: Action) -> Offer {
         | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
         | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel
-        | FollowPause | FollowFilter | FollowFull | EmptyTrash => Offer::No,
+        | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull | EmptyTrash => {
+            Offer::No
+        }
     }
 }
 
@@ -523,6 +525,8 @@ mod tests {
             Aliases,
             DirJump,
             FeedPanel,
+            SearchRegex,
+            SearchCase,
             ShowFolder,
             Sort,
             Filter,
