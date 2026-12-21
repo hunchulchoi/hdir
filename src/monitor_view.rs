@@ -16,8 +16,10 @@ use crate::compare_view::sanitize;
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::monitor::{self, ProcSnap, Snapshot, SortKey, Worker};
+use crate::monitor_remote;
 use crate::ports::{self, Platform, SystemRunner};
 use crate::ports_view::{self, Outcome, PortsPane, Reply};
+use crate::session::RemoteSession;
 use crate::theme::Theme;
 use crate::ui::{fit_width, human_size};
 
@@ -65,6 +67,13 @@ pub struct MonitorPane {
     pub full: bool,
     /// Keys go to the pane.
     pub focused: bool,
+    /// The server this pane is about (none: this computer).
+    host: Option<String>,
+    /// The last sample was an error and the data on screen is the one
+    /// before it.
+    stale_error: Option<String>,
+    /// Closing the pane tells a server's running commands to stop.
+    _guard: Option<monitor_remote::CloseGuard>,
 }
 
 impl MonitorPane {
@@ -81,6 +90,33 @@ impl MonitorPane {
             Platform::current(),
         );
         Self::with_parts(worker, ports, tab)
+    }
+
+    /// A server's monitor: its script is run every two seconds over the
+    /// ssh session on a worker, its ports and process ending go there too.
+    /// Closing the pane stops what runs.
+    pub fn open_remote(session: Arc<RemoteSession>, tab: Tab) -> Self {
+        Self::open_remote_every(session, tab, monitor_remote::REMOTE_EVERY)
+    }
+
+    /// [`open_remote`](Self::open_remote) with another interval.
+    pub fn open_remote_every(session: Arc<RemoteSession>, tab: Tab, every: Duration) -> Self {
+        let guard = monitor_remote::CloseGuard::new();
+        let sampler = monitor_remote::RemoteSampler::new(Arc::clone(&session), guard.flag());
+        let worker = Worker::spawn(move || Box::new(sampler), every, tab != Tab::Ports);
+        let ports = PortsPane::deferred(
+            crate::ports_remote::ports_source(Arc::clone(&session), guard.flag()),
+            Arc::new(SystemRunner::default()),
+            Platform::Linux,
+        )
+        .with_ops(Arc::new(crate::ports_remote::RemoteOps::new(Arc::clone(
+            &session,
+        ))));
+        let name = session.name.clone();
+        let mut pane = Self::with_parts(worker, ports, tab);
+        pane.host = Some(name);
+        pane._guard = Some(guard);
+        pane
     }
 
     /// A pane over a worker and a ports pane of the caller's.
@@ -100,6 +136,9 @@ impl MonitorPane {
             page: 10,
             full: false,
             focused: false,
+            host: None,
+            stale_error: None,
+            _guard: None,
         };
         pane.enter_tab();
         pane
@@ -107,6 +146,20 @@ impl MonitorPane {
 
     pub fn tab(&self) -> Tab {
         self.tab
+    }
+
+    /// The server this pane shows (none: this computer).
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Why the newest sample failed, while the data shown is the one before.
+    pub fn stale_error(&self) -> Option<&str> {
+        self.stale_error.as_deref()
+    }
+
+    pub fn set_host(&mut self, host: String) {
+        self.host = Some(host);
     }
 
     pub fn snapshot(&self) -> Option<&Snapshot> {
@@ -147,6 +200,19 @@ impl MonitorPane {
         let mut changed = false;
         if let Some(mut s) = self.worker.latest() {
             let keep = self.selected().map(|p| p.pid);
+            // a failed sample of a server after good ones: the data stays,
+            // the error shows beside it and the next sample may be good. A
+            // local error is the end of the sampler (a panic): the screen
+            // says so.
+            if self.host.is_some()
+                && s.error.is_some()
+                && self.snap.as_ref().is_some_and(|o| o.error.is_none())
+            {
+                self.stale_error = s.error.take();
+                self.ports.tick();
+                return true;
+            }
+            self.stale_error = None;
             // a sample taken without them: the list stays as it was
             if s.procs_skipped
                 && let Some(old) = self.snap.as_mut()
@@ -673,6 +739,9 @@ fn overview_lines(snap: &Snapshot, w: usize, theme: &Theme) -> Vec<Line<'static>
             out.push(plain(text));
         }
     }
+    for note in &snap.notes {
+        out.push(plain(format!("· {}", sanitize(note))));
+    }
     out
 }
 
@@ -729,8 +798,12 @@ fn title_text(pane: &MonitorPane, width: usize) -> String {
         }
         Tab::Ports => format!(" · {}", ports_view::summary(&pane.ports)),
     };
+    let host = pane
+        .host
+        .as_deref()
+        .map_or_else(String::new, |h| format!(" @{}", sanitize(h)));
     fit_width(
-        &format!(" {}: {tabs}{extra} ", t("모니터", "Monitor")),
+        &format!(" {}{host}: {tabs}{extra} ", t("모니터", "Monitor")),
         width,
     )
 }
@@ -792,6 +865,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut MonitorPane, theme: &The
             t("확인", "ok"),
             t("지우기", "clear")
         )
+    } else if let Some(e) = &pane.stale_error {
+        format!(" ! {}", sanitize(e))
     } else {
         format!(" {hint}")
     };
@@ -961,6 +1036,7 @@ mod tests {
             procs: procs(),
             error: None,
             procs_skipped: false,
+            notes: Vec::new(),
         }
     }
 
@@ -1082,6 +1158,100 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn an_error_after_good_data_keeps_the_data_and_shows_the_error() {
+        let mut r = rig(Tab::Overview);
+        r.pane.set_host("prod".into());
+        r.feed(snap(true));
+        let bad = Snapshot {
+            error: Some("연결 끊김 lost".into()),
+            ..Snapshot::default()
+        };
+        r.feed(bad.clone());
+        let s = r.pane.snapshot().unwrap();
+        assert!(
+            s.error.is_none() && s.mem_total == 16 << 30,
+            "last good data"
+        );
+        assert_eq!(r.pane.stale_error(), Some("연결 끊김 lost"));
+        let screen = draw(&mut r.pane, 80, 30);
+        assert!(screen.contains("lost"), "{screen}");
+        assert!(screen.contains("Load"), "{screen}");
+        // a good sample clears it
+        r.feed(snap(true));
+        assert_eq!(r.pane.stale_error(), None);
+        assert!(!draw(&mut r.pane, 80, 30).contains("lost"));
+    }
+
+    #[test]
+    fn a_local_error_is_the_whole_screen_because_its_sampler_is_dead() {
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(true));
+        r.feed(Snapshot {
+            error: Some("sampler panicked".into()),
+            ..Snapshot::default()
+        });
+        assert!(r.pane.snapshot().unwrap().error.is_some());
+        assert_eq!(r.pane.stale_error(), None);
+        assert!(draw(&mut r.pane, 80, 20).contains("sampler panicked"));
+    }
+
+    #[test]
+    fn an_error_with_no_data_yet_is_the_whole_screen() {
+        let mut r = rig(Tab::Overview);
+        r.feed(Snapshot {
+            error: Some("no route".into()),
+            ..Snapshot::default()
+        });
+        assert!(r.pane.snapshot().unwrap().error.is_some());
+        assert!(draw(&mut r.pane, 80, 20).contains("no route"));
+    }
+
+    #[test]
+    fn the_processes_tab_keeps_its_rows_through_an_error() {
+        let mut r = rig(Tab::Processes);
+        r.pane.set_host("prod".into());
+        r.feed(snap(true));
+        let before = pids(&r);
+        assert!(!before.is_empty());
+        r.feed(Snapshot {
+            error: Some("boom".into()),
+            ..Snapshot::default()
+        });
+        assert_eq!(pids(&r), before);
+        assert!(draw(&mut r.pane, 80, 20).contains("boom"));
+    }
+
+    #[test]
+    fn a_server_pane_shows_its_host_in_the_title() {
+        let mut r = rig(Tab::Overview);
+        assert_eq!(r.pane.host(), None);
+        assert!(
+            !draw(&mut r.pane, 80, 10)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("prod")
+        );
+        r.pane.set_host("prod".into());
+        let first = draw(&mut r.pane, 80, 10)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(first.contains("prod"), "{first}");
+    }
+
+    #[test]
+    fn what_a_server_could_not_tell_shows_at_the_end_of_the_overview() {
+        let mut r = rig(Tab::Overview);
+        r.feed(Snapshot {
+            notes: vec!["디스크: 이 서버에서 알 수 없음 / no disks".into()],
+            ..snap(true)
+        });
+        assert!(draw(&mut r.pane, 100, 60).contains("no disks"));
     }
 
     fn tab_name(tab: Tab) -> String {

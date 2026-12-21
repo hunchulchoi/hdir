@@ -29,7 +29,13 @@ impl App {
         self.status = None;
         self.follow = None;
         self.du = None;
-        let mut pane = MonitorPane::open(self.monitor_tab);
+        // a panel on a server: the monitor of that server, not of this computer
+        let mut pane = match &self.panels[self.active].location {
+            Location::Remote(session) => {
+                MonitorPane::open_remote(Arc::clone(session), self.monitor_tab)
+            }
+            _ => MonitorPane::open(self.monitor_tab),
+        };
         pane.focused = true;
         self.monitor = Some(pane);
     }

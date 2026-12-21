@@ -656,3 +656,225 @@ fn a_process_without_a_name_is_refused_early_with_that_reason() {
     assert!(!said.contains(crate::i18n::t("다른 프로세스", "another process")));
     assert!(spy.asked.lock().unwrap().is_empty());
 }
+
+// ------------------------------------------------------- a server's monitor
+
+mod remote_monitor {
+    use super::*;
+    use crate::remote::RemoteOs;
+    use crate::testutil::{FakeCmd, code, fail, ok, session};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SAMPLE: &str = "\
+@@hdir:cpu
+cpu  1000 0 500 8000 0 0 0 0 0 0
+cpu0 500 0 250 4000 0 0 0 0 0 0
+@@hdir:mem
+MemTotal:        8000000 kB
+MemAvailable:    2000000 kB
+SwapTotal:       0 kB
+SwapFree:        0 kB
+@@hdir:load
+0.50 0.40 0.30 1/100 5
+@@hdir:up
+1000.00 2000.00
+@@hdir:net
+  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0
+@@hdir:disk
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/sda1         61255492  20000000  38112000      35% /
+@@hdir:ps
+    1  0.0 11420 root             systemd
+ 4242 12.5 524288 hun             Web Content
+ 4243  3.0  1000 hun             it's \"q\"
+";
+
+    /// A server that answers the sampling script with `SAMPLE`, the ports
+    /// script with a listener and the kill script with `kill_code`.
+    fn server(kill_code: i32) -> Arc<FakeCmd> {
+        FakeCmd::new(move |argv| {
+            let cmd = crate::testutil::remote_cmd(argv).unwrap_or_default();
+            if cmd.contains("kill -TERM") {
+                code(kill_code)
+            } else if cmd.contains("@@hdir:uid") {
+                ok(
+                    "@@hdir:ss\ntcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=7,fd=3))\n@@hdir:uid\n0\n",
+                )
+            } else if cmd.contains("@@hdir:cpu") {
+                ok(SAMPLE)
+            } else {
+                fail(1, "unexpected\n")
+            }
+        })
+    }
+
+    fn remote_app(cmd: &Arc<FakeCmd>) -> (TempDir, App) {
+        let (t, mut app, _f) = fixture_trash();
+        app.panels[0].location = Location::Remote(session(Arc::clone(cmd)));
+        app.panels[0].cwd = PathBuf::from("/srv");
+        (t, app)
+    }
+
+    fn has_data(a: &App) -> bool {
+        a.monitor
+            .as_ref()
+            .and_then(|p| p.snapshot())
+            .is_some_and(|s| s.mem_total > 0)
+    }
+
+    #[test]
+    fn alt_m_on_a_server_panel_shows_that_servers_numbers_not_ours() {
+        let cmd = server(0);
+        let (_t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        assert_eq!(app.monitor.as_ref().unwrap().host(), Some("prod"));
+        wait_status(&mut app, "no sample", has_data);
+        let s = app.monitor.as_ref().unwrap().snapshot().unwrap();
+        assert_eq!(s.mem_total, 8000000 * 1024, "the server's, not this Mac's");
+        assert_eq!(s.procs.len(), 3);
+        let screen = cols(&mut app, 100, 30, 50, 100);
+        assert!(screen.contains("@prod"), "{screen}");
+        assert!(screen.contains("Load 0.50"), "{screen}");
+        let sent = cmd.remote_cmds();
+        assert!(sent.iter().all(|c| c.starts_with("sh -c '")), "{sent:?}");
+        assert!(sent[0].contains("/proc/stat"));
+        // closing it is the same key
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        assert!(app.monitor.is_none());
+    }
+
+    #[test]
+    fn a_local_panel_still_opens_this_computers_monitor() {
+        let (_t, mut app, _f) = fixture_trash();
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        assert_eq!(app.monitor.as_ref().unwrap().host(), None);
+    }
+
+    #[test]
+    fn f8_in_the_servers_process_list_sends_the_checked_kill_script() {
+        let cmd = server(0);
+        let (_t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "no sample", has_data);
+        press(&mut app, KeyCode::Char(']'));
+        // sorted by CPU: 4242 first
+        assert_eq!(app.monitor.as_ref().unwrap().shown_pids()[0], 4242);
+        press(&mut app, KeyCode::F(8));
+        assert!(
+            matches!(
+                &app.dialog,
+                Some((_, PendingAction::KillProcess { pid: 4242, name })) if name == "Web Content"
+            ),
+            "the question comes first"
+        );
+        assert!(!cmd.remote_cmds().iter().any(|c| c.contains("kill -TERM")));
+        later(&mut app);
+        press(&mut app, KeyCode::Left);
+        later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        wait_status(&mut app, "no answer", |a| a.status.is_some());
+        let kills: Vec<String> = cmd
+            .remote_cmds()
+            .into_iter()
+            .filter(|c| c.contains("kill -TERM"))
+            .collect();
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert_eq!(
+            kills[0].as_bytes(),
+            crate::ports_remote::kill_cmd(4242, "Web Content").as_slice()
+        );
+        assert!(app.status.as_deref().unwrap().contains("4242"));
+    }
+
+    #[test]
+    fn a_process_that_changed_is_not_ended_and_the_status_says_so() {
+        let cmd = FakeCmd::new(|argv| {
+            let c = crate::testutil::remote_cmd(argv).unwrap_or_default();
+            if c.contains("kill -TERM") {
+                let mut o = ok("bash");
+                o.code = Some(crate::ports_remote::KILL_CHANGED);
+                o
+            } else {
+                ok(SAMPLE)
+            }
+        });
+        let (_t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "no sample", has_data);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::F(8));
+        later(&mut app);
+        press(&mut app, KeyCode::Left);
+        later(&mut app);
+        press(&mut app, KeyCode::Enter);
+        wait_status(&mut app, "no answer", |a| a.status.is_some());
+        let st = app.status.as_deref().unwrap();
+        assert!(st.contains("bash") && st.contains("4242"), "{st}");
+    }
+
+    #[test]
+    fn the_ports_tab_asks_the_server_once_on_entering() {
+        let cmd = server(0);
+        let (_t, mut app) = remote_app(&cmd);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "no sample", has_data);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
+        wait_status(&mut app, "no ports", |a| {
+            a.monitor.as_ref().unwrap().ports().shown().len() == 1
+        });
+        let ports = app.monitor.as_ref().unwrap().ports().shown()[0].clone();
+        assert_eq!((ports.port, ports.pid), (22, Some(7)));
+        let asked = cmd
+            .remote_cmds()
+            .iter()
+            .filter(|c| c.contains("@@hdir:uid"))
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_failing_server_keeps_the_last_data_and_shows_the_error() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let cmd = FakeCmd::new(move |_| match n2.fetch_add(1, Ordering::SeqCst) {
+            0 => ok(SAMPLE),
+            1 => fail(
+                255,
+                "ssh: connect to host prod-web port 22: Connection refused\n",
+            ),
+            _ => ok(SAMPLE),
+        });
+        let (_t, mut app) = remote_app(&cmd);
+        let mut pane = MonitorPane::open_remote_every(
+            session(Arc::clone(&cmd)),
+            Tab::Overview,
+            Duration::from_millis(30),
+        );
+        pane.focused = true;
+        app.monitor = Some(pane);
+        wait_status(&mut app, "no error", |a| {
+            a.monitor.as_ref().unwrap().stale_error().is_some()
+        });
+        assert!(has_data(&app), "the data stays");
+        let screen = cols(&mut app, 100, 30, 50, 100);
+        assert!(screen.contains("Load 0.50"), "{screen}");
+        // it recovers on the next tick
+        wait_status(&mut app, "no recovery", |a| {
+            a.monitor.as_ref().unwrap().stale_error().is_none()
+        });
+        assert!(has_data(&app));
+    }
+
+    #[test]
+    fn other_os_names_are_sampled_too() {
+        let cmd = server(0);
+        let (_t, mut app) = remote_app(&cmd);
+        let mut sess = session(Arc::clone(&cmd));
+        Arc::get_mut(&mut sess).unwrap().os = RemoteOs::Other("SunOS".into());
+        app.panels[0].location = Location::Remote(sess);
+        press_mods(&mut app, KeyCode::Char('m'), ALT);
+        wait_status(&mut app, "no sample", has_data);
+        assert!(cmd.remote_cmds()[0].contains("[ -r /proc/stat ]"));
+    }
+}
