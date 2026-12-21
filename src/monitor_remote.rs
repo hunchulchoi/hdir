@@ -86,6 +86,11 @@ pub const SCRIPT_HEAD: &str =
 /// server's side stops a runaway tool.
 pub const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 
+/// The note for an output that reached [`OUTPUT_CAP`] and was cut there.
+pub fn cut_note() -> String {
+    crate::i18n::t("서버 출력이 4 MiB에서 잘림", "server output cut at 4 MiB").to_string()
+}
+
 /// The remote command that prints every section.
 ///
 /// It is `sh -c '<script>'` (a fish or csh login shell does not read POSIX
@@ -431,6 +436,9 @@ pub fn parse_sample(out: &[u8], procs: bool) -> Result<Raw, String> {
     if procs && raw.procs.is_empty() {
         notes.push(note_missing("프로세스", "processes"));
     }
+    if out.len() >= OUTPUT_CAP {
+        notes.push(cut_note());
+    }
     raw.notes = notes;
     Ok(raw)
 }
@@ -751,6 +759,21 @@ mod tests {
             assert!(c.find("PATH=").unwrap() < c.find("@@hdir").unwrap());
             assert!(c.contains("head -c 4194304"), "{c}");
         }
+    }
+
+    #[test]
+    fn output_cut_at_the_cap_gets_a_note_and_a_shorter_one_does_not() {
+        let mut out = LINUX.as_bytes().to_vec();
+        let raw = parse_sample(&out, true).unwrap();
+        assert!(raw.notes.is_empty(), "{:?}", raw.notes);
+        out.resize(OUTPUT_CAP, b'\n');
+        let raw = parse_sample(&out, true).unwrap();
+        assert!(
+            raw.notes.iter().any(|n| n.contains("4 MiB")),
+            "{:?}",
+            raw.notes
+        );
+        assert_eq!(raw.mem_total, 8024692 * 1024, "the rest still parses");
     }
 
     #[test]

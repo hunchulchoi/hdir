@@ -120,6 +120,9 @@ pub fn parse_ports(out: &[u8]) -> Snapshot {
             .into(),
         );
     }
+    if out.len() >= crate::monitor_remote::OUTPUT_CAP {
+        notes.push(crate::monitor_remote::cut_note());
+    }
     rows = crate::ports::dedupe_sort(rows);
     Snapshot { rows, notes }
 }
@@ -240,7 +243,10 @@ if command -v ps >/dev/null 2>&1; then h=1; \
 n=$(ps -o comm= -p {pid} 2>/dev/null | awk 'NR==1{{sub(/^ +/,\"\");sub(/ +$/,\"\");print}}'); fi; \
 if [ -z \"$n\" ] && [ -r /proc/{pid}/comm ]; then n=$(head -n 1 /proc/{pid}/comm 2>/dev/null); fi; \
 if [ -z \"$n\" ]; then \
-if [ \"$h\" = 0 ] || [ -d /proc/{pid} ]; then exit {KILL_UNVERIFIED}; fi; exit {KILL_GONE}; fi; \
+if [ -d /proc/{pid} ]; then exit {KILL_UNVERIFIED}; fi; \
+if [ \"$h\" = 0 ]; then e=$(kill -0 {pid} 2>&1) && exit {KILL_UNVERIFIED}; \
+case \"$e\" in *[Pp][Ee][Rr][Mm][Ii][Tt]*) exit {KILL_UNVERIFIED};; esac; fi; \
+exit {KILL_GONE}; fi; \
 b=${{n##*/}}; \
 if [ \"$n\" != {q} ] && [ \"$b\" != {q} ]; then printf '%s' \"$n\"; exit {KILL_CHANGED}; fi; \
 kill -TERM {pid}",
@@ -507,6 +513,16 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
     }
 
     #[test]
+    fn ports_output_cut_at_the_cap_says_so() {
+        let mut out = SS.as_bytes().to_vec();
+        assert!(parse_ports(&out).notes.iter().all(|n| !n.contains("4 MiB")));
+        out.resize(crate::monitor_remote::OUTPUT_CAP, b'\n');
+        let s = parse_ports(&out);
+        assert!(s.notes.iter().any(|n| n.contains("4 MiB")), "{:?}", s.notes);
+        assert!(!s.rows.is_empty(), "what came is still listed");
+    }
+
+    #[test]
     fn output_without_sections_is_a_note_with_the_first_line() {
         let s = parse_ports(b"sh: boom\n");
         assert!(s.notes.iter().any(|n| n.contains("boom")), "{:?}", s.notes);
@@ -653,8 +669,22 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
                 assert!(child.try_wait().unwrap().is_none(), "left alone");
                 child.kill().unwrap();
                 child.wait().unwrap();
+                if !fake_ps {
+                    // gone, and no ps to say so: kill -0 does
+                    assert_eq!(run("sleep"), Some(KILL_GONE), "a gone pid");
+                    // another user's process (or ours as root) exists
+                    let out = run_kill_script("/bin/sh", &kill_cmd(1, "launchd"), Some(&path));
+                    assert_eq!(out.status.code(), Some(KILL_UNVERIFIED), "pid 1: {out:?}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn without_ps_the_script_asks_kill_0_and_reads_not_permitted_in_any_case() {
+        let c = String::from_utf8(kill_cmd(4242, "x")).unwrap();
+        assert!(c.contains("kill -0 4242 2>&1"), "{c}");
+        assert!(c.contains("[Pp][Ee][Rr][Mm][Ii][Tt]"), "{c}");
     }
 
     // ------------------------------------------------- over the session
