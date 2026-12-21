@@ -350,8 +350,8 @@ pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), S
             return Err(match gone {
                 0 => e,
                 _ => crate::tr!(
-                    "{}개 중 {}개 지운 뒤 멈춤: {}",
-                    "Stopped after deleting {1} of {0}: {2}",
+                    "{}개 중 적어도 {}개 지운 뒤 멈춤: {}",
+                    "Stopped after deleting at least {1} of {0}: {2}",
                     refs.len(),
                     gone,
                     e
@@ -909,7 +909,7 @@ mod tests {
         crate::i18n::set_lang(crate::i18n::Lang::En);
         let e = delete(&s, &p("/srv/data"), &names).unwrap_err();
         assert!(
-            e.starts_with("Stopped after deleting ") && e.ends_with("of 3000: rm: busy"),
+            e.starts_with("Stopped after deleting at least ") && e.ends_with("of 3000: rm: busy"),
             "{e}"
         );
         // one command's worth: one script, as before

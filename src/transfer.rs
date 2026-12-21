@@ -3458,12 +3458,17 @@ fn delete_remote_source(
     Step::Done
 }
 
-static LAST_RUN_USED_RSYNC: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Per thread: [`run`] runs on the caller's thread, and tests run on
+    /// many at once (a process-wide flag was reset by another test's run).
+    static LAST_RUN_USED_RSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Test/diagnostic hook: whether the most recent [`run`] call executed `rsync`.
+/// Test/diagnostic hook: whether the most recent [`run`] call on this
+/// thread executed `rsync`.
 #[doc(hidden)]
 pub fn last_run_used_rsync() -> bool {
-    LAST_RUN_USED_RSYNC.load(Ordering::Relaxed)
+    LAST_RUN_USED_RSYNC.with(std::cell::Cell::get)
 }
 
 fn try_rsync(
@@ -3594,7 +3599,7 @@ fn try_rsync_with_bin(
         }
     }
 
-    LAST_RUN_USED_RSYNC.store(true, Ordering::Relaxed);
+    LAST_RUN_USED_RSYNC.with(|f| f.set(true));
     let count = spec.names.len() as u64;
     ctl.started(Totals {
         files: count,
@@ -3712,7 +3717,7 @@ fn try_rsync_with_bin(
 
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
-    LAST_RUN_USED_RSYNC.store(false, Ordering::Relaxed);
+    LAST_RUN_USED_RSYNC.with(|f| f.set(false));
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
     }

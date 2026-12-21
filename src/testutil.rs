@@ -109,7 +109,16 @@ impl Cmd for FakeCmd {
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         let a = strs(argv);
         self.log.lock().unwrap().push(a.clone());
-        (self.respond)(&a)
+        let out = (self.respond)(&a);
+        // a test that answers the folder check with a bare success means
+        // "no folders": answer it as a server would (one flag per name)
+        if out.code == Some(0)
+            && out.stdout.is_empty()
+            && let Some(o) = remote_cmd(&a).and_then(fake_dirs)
+        {
+            return o;
+        }
+        out
     }
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
