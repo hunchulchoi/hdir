@@ -87,17 +87,39 @@ impl AssocTable {
             })
             .collect();
         for r in &self.rules {
-            let ext_hit = r.ext.as_ref().is_some_and(|e| {
-                normalized_exts(e)
-                    .iter()
-                    .any(|x| lower.len() > x.len() + 1 && lower.ends_with(&format!(".{x}")))
-            });
+            let ext_hit = r.ext.as_ref().is_some_and(|e| ext_matches(e, &lower));
             if ext_hit && !v.iter().any(|g| std::ptr::eq(*g, r)) {
                 v.push(r);
             }
         }
         v
     }
+}
+
+/// The lower-cased name ends in `.<ext>` (with something before the dot).
+fn ext_matches(exts: &[String], lower: &str) -> bool {
+    normalized_exts(exts)
+        .iter()
+        .any(|x| lower.len() > x.len() + 1 && lower.ends_with(&format!(".{x}")))
+}
+
+/// Whether a rule's `ext` list (case-insensitive) or `glob` (case-sensitive)
+/// hits the file name. For rule tables that share assoc's matching.
+pub(crate) fn name_matches(ext: Option<&[String]>, glob: Option<&str>, name: &str) -> bool {
+    ext.is_some_and(|e| ext_matches(e, &name.to_lowercase()))
+        || glob
+            .and_then(parse_glob)
+            .is_some_and(|toks| glob_match(&toks, name))
+}
+
+/// A glob that parses (no unclosed `[`).
+pub(crate) fn glob_is_valid(glob: &str) -> bool {
+    parse_glob(glob).is_some()
+}
+
+/// The `ext` entries without dots, lower-cased, empty ones dropped.
+pub(crate) fn clean_exts(exts: &[String]) -> Vec<String> {
+    normalized_exts(exts)
 }
 
 fn normalized_exts(exts: &[String]) -> Vec<String> {

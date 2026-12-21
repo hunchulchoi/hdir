@@ -549,6 +549,34 @@ ext = ["py"]
 cmd = "python3 {}"
 name = "Python 실행"      # Shift+Enter 메뉴에 보이는 이름
 
+# 외부 미리보기: 맞는 로컬 파일은 내장 미리보기 대신 이 명령의 출력을 보여준다(빠른 보기, 3번째 열).
+# 위에서부터 먼저 맞는 규칙. ext는 대소문자를 가리지 않고, glob은 파일 이름에 맞춘다.
+# 셸을 거치지 않고 단어로 나눠 직접 실행한다. {file}은 파일 경로 하나(인자 하나)로 들어가고,
+# 없으면 경로가 끝에 붙는다. ANSI 색(SGR)만 그리고 나머지 제어 문자는 버린다.
+# timeout_ms(기본 2000, 최대 30000)가 지나거나 출력이 256KiB·2000줄을 넘으면 명령을 끝낸다.
+# 명령이 없거나 실패하거나 시간이 지나면 내장 미리보기를 보여주고 맨 위에 한 줄로 알린다.
+# 원격 패널과 압축 파일 안의 파일에는 쓰지 않는다. 기본 규칙은 없다.
+[[preview]]
+ext = ["md", "markdown"]
+cmd = "glow -s dark {file}"       # 또는 bat
+
+[[preview]]
+glob = "*.log"
+cmd = "bat --color=always --style=plain --paging=never --line-range=:200 {file}"
+
+[[preview]]
+ext = ["json"]
+cmd = "jq -C . {file}"
+timeout_ms = 1500
+
+[[preview]]
+ext = ["pdf"]
+cmd = "pdftotext -layout {file} -"   # 글자만 뽑아 보여준다
+
+[[preview]]
+ext = ["jpg", "jpeg", "png", "heic"]
+cmd = "exiftool {file}"
+
 # 서버: Alt+F1/Alt+F2 목록. ~/.ssh/config의 Host 별칭도 자동으로 나온다.
 [[servers]]
 name = "prod"

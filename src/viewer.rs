@@ -389,7 +389,7 @@ impl Viewer {
         self.line_index.clear();
         self.md = None;
         self.ndjson = None;
-        self.content = match p {
+        self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
                 if crate::markdown::is_markdown(&self.path) {
@@ -423,6 +423,7 @@ impl Viewer {
             }
             Preview::Error(e) => Content::Message(crate::tr!("오류: {e}", "Error: {e}")),
             Preview::Info(m) => Content::Message(m),
+            Preview::Styled { .. } => unreachable!("into_plain removes it"),
         };
     }
 

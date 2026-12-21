@@ -509,6 +509,9 @@ pub fn install_panic_hook() {
                 note_panic(&LOG, me.name().unwrap_or("?"), &place, &payload_text(info));
             },
             || {
+                // hook commands have their own process groups: the
+                // terminal's signals do not reach them
+                crate::preview_hook::kill_live();
                 let _ = restore();
             },
             || previous(info),

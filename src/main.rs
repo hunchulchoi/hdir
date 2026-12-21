@@ -41,6 +41,10 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     app.enable_auto_refresh();
 
     let result = run(&mut terminal, app);
+    // the quit key and a termination signal both end up here (`run` returns
+    // on either); hook commands have their own process groups, so the
+    // terminal's signals would not reach them
+    hdir::preview_hook::kill_live();
     term::restore()?;
     term::report_worker_panics();
     result

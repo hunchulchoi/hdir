@@ -732,6 +732,37 @@ impl PartialEq for PreviewTarget {
     }
 }
 
+/// The preview hook for a target: plain local files only (a remote or
+/// archive entry gets the built-in preview, and nothing runs for it).
+fn hook_for<'a>(
+    hooks: &'a crate::preview_hook::PreviewHooks,
+    target: &PreviewTarget,
+) -> Option<&'a crate::preview_hook::Hook> {
+    if target.session.is_some() || target.archive.is_some() {
+        return None;
+    }
+    hooks.find(&target.path)
+}
+
+/// One local preview read, on a worker: the hook's output when a rule
+/// matches a plain file, else (or when the hook fails) the built-in read.
+/// The flag says the hook failed: the result is shown but not cached.
+fn read_local(
+    runner: &PreviewRunner,
+    hook: Option<&crate::preview_hook::Hook>,
+    path: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Preview, bool) {
+    match hook {
+        // a folder named like a match is not run through the command
+        Some(h) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
+            let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
+            (r.preview, r.failed)
+        }
+        _ => (runner(path), false),
+    }
+}
+
 /// Which worker read a preview: a shown read or a read-ahead (never shown,
 /// only cached), with the id its scheduler handed out.
 #[derive(Debug, Clone, Copy)]
@@ -7894,10 +7925,14 @@ impl App {
             && !self.preview.requested
         {
             let key = self.preview_key(&target);
+            let hook = hook_for(&self.settings.preview, &target).cloned();
             let st = &mut self.preview;
-            // remote and archive reads carry their own timeouts
+            // remote and archive reads carry their own timeouts; a hook has
+            // its own, and the worker is not given up before it ends
             let limit = if target.session.is_some() || target.archive.is_some() {
                 preview_sched::REMOTE_STUCK_AFTER
+            } else if let Some(h) = &hook {
+                st.stuck_after.max(h.timeout() + Duration::from_secs(1))
             } else {
                 st.stuck_after
             };
@@ -7914,6 +7949,7 @@ impl App {
                 let runner = Arc::clone(&self.preview_runner);
                 let cancel = Arc::clone(&st.cancel);
                 std::thread::spawn(move || {
+                    let hook_failed = std::cell::Cell::new(false);
                     let result =
                         preview_sched::guarded(|| match (&target.archive, &target.session) {
                             (Some(a), _) if !a.file => Preview::Info(
@@ -7930,8 +7966,15 @@ impl App {
                             (None, Some(sess)) => {
                                 remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                             }
-                            (None, None) => runner(&target.path),
+                            (None, None) => {
+                                let (p, failed) =
+                                    read_local(&runner, hook.as_ref(), &target.path, &cancel);
+                                hook_failed.set(failed);
+                                p
+                            }
                         });
+                    // a failed hook is not cached: it may work next time
+                    let key = key.filter(|_| !hook_failed.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
             } else if st.workers.locked() && st.shown_for_wanted().is_none() {
@@ -7966,7 +8009,8 @@ impl App {
             return None;
         }
         let c = Self::local_file_candidate(panel, panel.current()?)?;
-        (c.path == target.path).then_some(c.key)
+        let rule = hook_for(&self.settings.preview, target).map(|h| h.id());
+        (c.path == target.path).then(|| c.key.with_rule(rule))
     }
 
     /// A local, plain-file entry as something to read and cache.
@@ -7995,6 +8039,8 @@ impl App {
             .flatten()
             .filter_map(|i| panel.entries.get(i))
             .filter_map(|e| Self::local_file_candidate(panel, e))
+            // a hook runs only for the shown file, never ahead of the cursor
+            .filter(|c| self.settings.preview.find(&c.path).is_none())
             .collect();
         let st = &mut self.preview;
         let Some((r, c)) = st
@@ -28118,6 +28164,268 @@ mod tests {
     }
 
     type Log2 = Arc<Mutex<Vec<String>>>;
+
+    // ---- HDIR-179: preview hooks ----
+
+    #[cfg(unix)]
+    mod hooks {
+        use super::*;
+        use crate::preview_hook::{HookRule, PreviewHooks};
+
+        /// Hooks `*.json` files with `sh <script> {file}`; the script text
+        /// is `body`, kept outside the listed folder. Returns the counter
+        /// file the stub appends a line to on every run.
+        fn with_hook(app: &mut App, body: &str) -> (TempDir, PathBuf) {
+            let sd = tempfile::tempdir().unwrap();
+            let counter = sd.path().join("runs");
+            let script = sd.path().join("stub.sh");
+            fs::write(
+                &script,
+                format!("echo run >> '{}'\n{body}", counter.display()),
+            )
+            .unwrap();
+            let rule = HookRule {
+                ext: Some(vec!["json".into()]),
+                glob: None,
+                cmd: Some(format!("sh '{}' {{file}}", script.display())),
+                timeout_ms: Some(3000),
+            };
+            let (hooks, w) = PreviewHooks::from_rules(vec![rule]);
+            assert!(w.is_empty(), "{w:?}");
+            app.settings.preview = Arc::new(hooks);
+            (sd, counter)
+        }
+
+        fn runs(counter: &Path) -> usize {
+            fs::read_to_string(counter).map_or(0, |t| t.lines().count())
+        }
+
+        fn show(app: &mut App, name: &str) {
+            cursor_to(app, name);
+            app.tick();
+            settle_preview(app);
+        }
+
+        #[test]
+        fn dev_preview_shows_the_hook_output_for_a_matching_local_file() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("한 글 'q'.json"), "{}").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) =
+                with_hook(&mut app, "printf '\\033[32mHOOKED\\033[0m %s\\n' \"$1\"\n");
+            show(&mut app, "한 글 'q'.json");
+            let Some(Preview::Styled { lines, .. }) = app.preview_shown() else {
+                panic!("{:?}", app.preview_shown());
+            };
+            assert_eq!(lines[0].spans[0].content, "HOOKED");
+            assert!(
+                lines[0].spans[1].content.contains("한 글 'q'.json"),
+                "the whole name arrived as one argument: {:?}",
+                lines[0]
+            );
+            assert_eq!(runs(&counter), 1);
+            let rows = draw_app(&mut app, 120, 30);
+            assert!(rows.iter().any(|r| r.contains("HOOKED")), "{rows:?}");
+        }
+
+        #[test]
+        fn classic_quick_view_shows_the_hook_output_in_colour() {
+            let (t, mut app) = fixture();
+            app.preview_debounce = Duration::ZERO;
+            fs::write(t.path().join("q.json"), "{}").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, _c) = with_hook(&mut app, "printf '\\033[31mQUICKHOOK\\033[0m\\n'\n");
+            cursor_to(&mut app, "q.json");
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            app.tick();
+            settle_preview(&mut app);
+            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let hit = (0..20u16)
+                .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol() == "Q" && buf[(x + 1, y)].symbol() == "U");
+            let (x, y) = hit.expect("the hook text is on screen");
+            assert!(x >= 50, "in the covered half");
+            assert_eq!(buf[(x, y)].fg, ratatui::style::Color::Red);
+        }
+
+        #[test]
+        fn a_file_no_rule_matches_keeps_the_built_in_preview() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("f.txt"), "plain\n").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "echo x\n");
+            show(&mut app, "f.txt");
+            assert!(matches!(app.preview_shown(), Some(Preview::Text { .. })));
+            assert_eq!(runs(&counter), 0);
+        }
+
+        #[test]
+        fn a_failing_hook_falls_back_to_the_built_in_preview_with_a_note() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.json"), "{\"k\": 1}\n").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, _c) = with_hook(&mut app, "exit 5\n");
+            show(&mut app, "a.json");
+            let Some(Preview::Text { lines, .. }) = app.preview_shown() else {
+                panic!("{:?}", app.preview_shown());
+            };
+            assert!(
+                lines[0].contains("sh") && lines[0].contains('5'),
+                "{lines:?}"
+            );
+            assert_eq!(lines[1], "{\"k\": 1}");
+        }
+
+        #[test]
+        fn the_hook_result_is_cached_by_file_and_rule() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.json"), "{}").unwrap();
+            fs::write(t.path().join("b.txt"), "x").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "echo out\n");
+            show(&mut app, "a.json");
+            show(&mut app, "b.txt");
+            show(&mut app, "a.json");
+            assert!(matches!(app.preview_shown(), Some(Preview::Styled { .. })));
+            assert_eq!(runs(&counter), 1, "the second visit came from the cache");
+            // another rule (a changed config) is another entry
+            let (_sd2, counter2) = with_hook(&mut app, "echo out2\n");
+            show(&mut app, "b.txt");
+            show(&mut app, "a.json");
+            assert_eq!(runs(&counter2), 1);
+        }
+
+        #[test]
+        fn a_failed_hook_is_not_cached_so_the_next_visit_tries_again() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.json"), "{}").unwrap();
+            fs::write(t.path().join("b.txt"), "x").unwrap();
+            app.active_panel_mut().reload();
+            let (sd, counter) = with_hook(&mut app, "exit 5\n");
+            show(&mut app, "a.json");
+            assert!(matches!(app.preview_shown(), Some(Preview::Text { .. })));
+            assert_eq!(runs(&counter), 1);
+            // the tool gets fixed (installed, load gone)
+            fs::write(
+                sd.path().join("stub.sh"),
+                format!("echo run >> '{}'\necho FIXED\n", counter.display()),
+            )
+            .unwrap();
+            show(&mut app, "b.txt");
+            show(&mut app, "a.json");
+            let Some(Preview::Styled { lines, .. }) = app.preview_shown() else {
+                panic!("{:?}", app.preview_shown());
+            };
+            assert_eq!(lines[0].spans[0].content, "FIXED");
+            assert_eq!(runs(&counter), 2);
+        }
+
+        #[test]
+        fn moving_on_kills_the_slow_hooks_so_plain_previews_do_not_wait_for_them() {
+            let (t, mut app) = dev_app();
+            for n in ["a", "b", "c"] {
+                fs::write(t.path().join(format!("{n}.json")), "{}").unwrap();
+            }
+            fs::write(t.path().join("z.txt"), "plain\n").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "sleep 5\n");
+            // three slow hooks, each left behind by the cursor
+            for (i, n) in ["a.json", "b.json", "c.json"].iter().enumerate() {
+                cursor_to(&mut app, n);
+                app.tick();
+                let t0 = Instant::now();
+                while runs(&counter) <= i {
+                    app.tick();
+                    assert!(t0.elapsed() < Duration::from_secs(3), "hook {n} never ran");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let t0 = Instant::now();
+            cursor_to(&mut app, "z.txt");
+            app.tick();
+            settle_preview(&mut app);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "the plain preview waited for a hook: {:?}",
+                t0.elapsed()
+            );
+            assert!(matches!(app.preview_shown(), Some(Preview::Text { .. })));
+        }
+
+        #[test]
+        fn read_ahead_never_runs_a_hook() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.txt"), "x").unwrap();
+            fs::write(t.path().join("b.json"), "{}").unwrap();
+            app.active_panel_mut().reload();
+            app.preview.ahead_delay = Duration::ZERO;
+            let (_sd, counter) = with_hook(&mut app, "echo out\n");
+            show(&mut app, "a.txt");
+            for _ in 0..50 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert_eq!(
+                runs(&counter),
+                0,
+                "b.json is next, but only shown files run"
+            );
+        }
+
+        #[test]
+        fn a_remote_panel_never_runs_a_local_hook() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.json"), "{}").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "echo out\n");
+            cursor_to(&mut app, "a.json");
+            let cmd = crate::testutil::FakeCmd::new(|_| crate::testutil::fail(1, "no"));
+            app.panels[0].location = Location::Remote(crate::testutil::session(cmd));
+            app.tick();
+            settle_preview(&mut app);
+            assert_eq!(runs(&counter), 0);
+            assert!(!matches!(app.preview_shown(), Some(Preview::Styled { .. })));
+        }
+
+        #[test]
+        fn hooks_apply_to_plain_local_files_only() {
+            let hooks = {
+                let (h, _) = PreviewHooks::from_rules(vec![HookRule {
+                    ext: Some(vec!["json".into()]),
+                    glob: None,
+                    cmd: Some("cat {file}".into()),
+                    timeout_ms: None,
+                }]);
+                h
+            };
+            let local = PreviewTarget {
+                path: PathBuf::from("/p/a.json"),
+                session: None,
+                archive: None,
+            };
+            assert!(hook_for(&hooks, &local).is_some());
+            let remote = PreviewTarget {
+                session: Some(crate::testutil::session(crate::testutil::FakeCmd::new(
+                    |_| crate::testutil::fail(1, ""),
+                ))),
+                ..local
+            };
+            assert!(hook_for(&hooks, &remote).is_none());
+        }
+
+        #[test]
+        fn a_folder_named_like_a_match_is_not_hooked() {
+            let (t, mut app) = dev_app();
+            fs::create_dir(t.path().join("dir.json")).unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "echo out\n");
+            show(&mut app, "dir.json");
+            assert_eq!(runs(&counter), 0);
+            assert!(matches!(app.preview_shown(), Some(Preview::Dir { .. })));
+        }
+    }
 
     #[test]
     fn dev_preview_shows_the_cursor_entry_text() {
