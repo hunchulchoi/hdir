@@ -1684,6 +1684,29 @@ mod tests {
     }
 
     #[test]
+    fn many_tiny_files_coalesce_progress_events_with_the_real_interval() {
+        let (_t, s, d) = dirs();
+        let tree = s.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let files = 50;
+        for i in 0..files {
+            fs::write(tree.join(format!("f{i}")), "x").unwrap();
+        }
+        let start = Instant::now();
+        let ev = run_answering(spec(JobKind::Copy, vec![tree], &d), ConflictAnswer::Cancel);
+        let took = start.elapsed();
+        assert_eq!(outcome(&ev), JobOutcome::Done);
+        let n = ev
+            .iter()
+            .filter(|e| matches!(e, JobEvent::Progress { .. }))
+            .count() as u128;
+        // at most one per interval plus the first and the last, however slow
+        // the machine; uncoalesced it would be about two per file
+        let bound = took.as_millis() / PROGRESS_INTERVAL.as_millis() + 3;
+        assert!(n <= bound, "{n} progress events in {took:?}");
+    }
+
+    #[test]
     fn missing_dest_dir_fails_in_the_worker() {
         let (_t, s, d) = dirs();
         fs::write(s.join("a.txt"), "x").unwrap();
