@@ -51,7 +51,9 @@ pub fn ports_cmd(os: &RemoteOs) -> Vec<u8> {
         RemoteOs::Other(_) => format!("{ss}{}{netstat}", lsof(false)),
     };
     let script = format!(
-        "LC_ALL=C; export LC_ALL; {chain}else echo '@@hdir:none'; fi; echo '@@hdir:uid'; id -u 2>/dev/null; true"
+        "{head}{{ {chain}else echo '@@hdir:none'; fi; echo '@@hdir:uid'; id -u 2>/dev/null; }} | head -c {cap}; true",
+        head = crate::monitor_remote::SCRIPT_HEAD,
+        cap = crate::monitor_remote::OUTPUT_CAP,
     );
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(script.as_bytes()));
@@ -214,6 +216,10 @@ pub const KILL_GONE: i32 = 93;
 /// on stdout).
 pub const KILL_CHANGED: i32 = 94;
 
+/// Exit code of [`kill_cmd`]: the process exists but its name cannot be
+/// read (no `ps`, a `ps` without `-p`), so it is not ended.
+pub const KILL_UNVERIFIED: i32 = 95;
+
 /// The remote command that ends `pid` if its name is still `name`.
 ///
 /// One `sh -c` script, so the check and the signal are not an ssh round
@@ -223,11 +229,22 @@ pub const KILL_CHANGED: i32 = 94;
 /// quoted.
 pub fn kill_cmd(pid: u32, name: &str) -> Vec<u8> {
     let q = String::from_utf8_lossy(&crate::remote::sh_quote(name.as_bytes())).into_owned();
+    // the name: `ps`, else `/proc/<pid>/comm` (a server without `ps`, or a
+    // BusyBox `ps` without `-p`). Nothing read: where `/proc/<pid>` is there
+    // or there is no `ps` to ask, the process cannot be checked and is not
+    // ended; otherwise it is gone. dash's `kill` takes no `--`: the pid is a
+    // number, so it cannot look like an option.
     let script = format!(
-        "n=$(ps -o comm= -p {pid} 2>/dev/null | awk 'NR==1{{sub(/^ +/,\"\");sub(/ +$/,\"\");print}}'); \
-if [ -z \"$n\" ]; then exit {KILL_GONE}; fi; b=${{n##*/}}; \
+        "{head}n=; h=0; \
+if command -v ps >/dev/null 2>&1; then h=1; \
+n=$(ps -o comm= -p {pid} 2>/dev/null | awk 'NR==1{{sub(/^ +/,\"\");sub(/ +$/,\"\");print}}'); fi; \
+if [ -z \"$n\" ] && [ -r /proc/{pid}/comm ]; then n=$(head -n 1 /proc/{pid}/comm 2>/dev/null); fi; \
+if [ -z \"$n\" ]; then \
+if [ \"$h\" = 0 ] || [ -d /proc/{pid} ]; then exit {KILL_UNVERIFIED}; fi; exit {KILL_GONE}; fi; \
+b=${{n##*/}}; \
 if [ \"$n\" != {q} ] && [ \"$b\" != {q} ]; then printf '%s' \"$n\"; exit {KILL_CHANGED}; fi; \
-kill -TERM -- {pid}"
+kill -TERM {pid}",
+        head = crate::monitor_remote::SCRIPT_HEAD,
     );
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(script.as_bytes()));
@@ -259,7 +276,10 @@ impl RemoteOps {
 
 impl ProcOps for RemoteOps {
     fn kill(&self, pid: u32, name: &str) -> Result<(), String> {
-        // the same guards as for this computer; no pid of ours is on a server
+        // the same guards as for this computer. `u32::MAX` turns the own-pid
+        // check off: a pid on a server is never ours, even when the host is
+        // this machine (an ssh to localhost), where hdir's own pid could be
+        // listed and ended; the name check is the only guard there.
         if let Some(why) = crate::ports::kill_refusal(pid, u32::MAX) {
             return Err(why.into());
         }
@@ -276,6 +296,10 @@ impl ProcOps for RemoteOps {
             Some(KILL_GONE) => Err(crate::tr!(
                 "PID {pid} 프로세스가 이미 없음",
                 "PID {pid} is gone already"
+            )),
+            Some(KILL_UNVERIFIED) => Err(crate::tr!(
+                "PID {pid}의 이름을 확인할 수 없어 종료하지 않음",
+                "Cannot check what PID {pid} is: not ended"
             )),
             Some(KILL_CHANGED) => {
                 let now = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -348,6 +372,10 @@ mod tests {
         assert!(c.contains("command -v ss"), "{c}");
         assert!(c.contains("@@hdir:none"), "says when nothing is there: {c}");
         assert!(c.contains("id -u"), "{c}");
+        // ss and lsof are in /usr/sbin, often not in a user's PATH
+        assert!(c.contains("PATH=/usr/sbin:/sbin"), "{c}");
+        assert!(c.find("PATH=").unwrap() < c.find("command -v ss").unwrap());
+        assert!(c.contains("head -c 4194304"), "the output is capped: {c}");
     }
 
     #[test]
@@ -489,55 +517,144 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
         let c = String::from_utf8(kill_cmd(4242, "Web Content")).unwrap();
         assert!(c.starts_with("sh -c '"), "{c}");
         assert!(c.contains("ps -o comm= -p 4242"), "{c}");
-        assert!(c.contains("kill -TERM -- 4242"), "{c}");
+        // dash's kill takes no `--`; the pid is a number anyway
+        assert!(
+            c.contains("kill -TERM 4242") && !c.contains("kill -TERM --"),
+            "{c}"
+        );
+        assert!(
+            c.contains("command -v ps") && c.contains("/proc/4242"),
+            "{c}"
+        );
+        assert!(c.contains(&format!("exit {KILL_UNVERIFIED}")), "{c}");
+        assert!(c.contains("PATH=/usr/sbin:/sbin"), "{c}");
         assert!(c.find("ps -o comm=").unwrap() < c.find("kill -TERM").unwrap());
         assert!(c.contains(&format!("exit {KILL_GONE}")));
         assert!(c.contains(&format!("exit {KILL_CHANGED}")));
     }
 
+    /// The shells to try: `sh`, and dash too where it is installed (it is
+    /// `/bin/sh` of Debian and Ubuntu, and its `kill` takes no `--`).
     #[cfg(unix)]
-    fn run_kill_script(cmd: &[u8]) -> std::process::Output {
+    fn shells() -> Vec<&'static str> {
+        let mut v = vec!["/bin/sh"];
+        v.extend(
+            ["/bin/dash", "/usr/bin/dash"]
+                .into_iter()
+                .find(|d| std::path::Path::new(d).exists()),
+        );
+        v
+    }
+
+    #[cfg(unix)]
+    fn run_kill_script(shell: &str, cmd: &[u8], path: Option<&str>) -> std::process::Output {
         let c = String::from_utf8(cmd.to_vec()).unwrap();
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(c)
-            .output()
-            .unwrap()
+        let mut command = std::process::Command::new(shell);
+        command.arg("-c").arg(c);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        command.output().unwrap()
     }
 
     /// A child named `sleep` that the script may end, and one it must not.
     #[cfg(unix)]
     #[test]
     fn a_real_shell_ends_the_matching_process_and_spares_a_changed_one() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        // another name: refused, the name now is told, the process lives
-        let out = run_kill_script(&kill_cmd(pid, "other one's \"name\""));
-        assert_eq!(out.status.code(), Some(KILL_CHANGED), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("sleep"));
-        assert!(child.try_wait().unwrap().is_none(), "still running");
-        // the right name (comm as ps prints it: `sleep`, or a path)
-        let out = run_kill_script(&kill_cmd(pid, "sleep"));
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let status = child.wait().unwrap();
-        assert!(!status.success(), "ended by the signal");
-        // gone
-        let out = run_kill_script(&kill_cmd(pid, "sleep"));
-        assert_eq!(out.status.code(), Some(KILL_GONE), "{out:?}");
+        for shell in shells() {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // another name: refused, the name now is told, the process lives
+            let out = run_kill_script(shell, &kill_cmd(pid, "other one's \"name\""), None);
+            assert_eq!(out.status.code(), Some(KILL_CHANGED), "{shell}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("sleep"));
+            assert!(child.try_wait().unwrap().is_none(), "still running");
+            // the right name (comm as ps prints it: `sleep`, or a path)
+            let out = run_kill_script(shell, &kill_cmd(pid, "sleep"), None);
+            assert_eq!(out.status.code(), Some(0), "{shell}: {out:?}");
+            let status = child.wait().unwrap();
+            assert!(!status.success(), "ended by the signal");
+            // gone
+            let out = run_kill_script(shell, &kill_cmd(pid, "sleep"), None);
+            assert_eq!(out.status.code(), Some(KILL_GONE), "{shell}: {out:?}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn a_name_with_a_quote_a_space_or_hangul_cannot_break_out_of_the_script() {
-        let marker = std::env::temp_dir().join(format!("hdir-mon-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
         let evil = format!("x'; touch '{}'; echo '한글 이름", marker.display());
-        let out = run_kill_script(&kill_cmd(std::process::id(), &evil));
-        // our own pid is not named like that: refused, and nothing ran
-        assert_eq!(out.status.code(), Some(KILL_CHANGED), "{out:?}");
-        assert!(!marker.exists(), "the name was run as a command");
+        for shell in shells() {
+            let out = run_kill_script(shell, &kill_cmd(std::process::id(), &evil), None);
+            // our own pid is not named like that: refused, and nothing ran
+            assert_eq!(out.status.code(), Some(KILL_CHANGED), "{shell}: {out:?}");
+            assert!(!marker.exists(), "the name was run as a command");
+        }
+    }
+
+    /// A PATH with `head` and an optional `ps` that finds nothing, for the
+    /// script to run in.
+    #[cfg(unix)]
+    fn path_without_ps(fake_ps: bool) -> (tempfile::TempDir, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ["sh", "head", "awk", "cat"] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap();
+            std::os::unix::fs::symlink(found, dir.path().join(tool)).unwrap();
+        }
+        if fake_ps {
+            let ps = dir.path().join("ps");
+            std::fs::write(&ps, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = dir.path().display().to_string();
+        (dir, path)
+    }
+
+    /// No `ps` on the server (or a BusyBox one without `-p`): a live process
+    /// is never called gone. Where `/proc` has its name it is checked there;
+    /// where nothing can tell, nothing is ended.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_working_ps_a_live_process_is_checked_by_proc_or_left_alone() {
+        for fake_ps in [false, true] {
+            let (_dir, path) = path_without_ps(fake_ps);
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let run = |name: &str| {
+                run_kill_script("/bin/sh", &kill_cmd(pid, name), Some(&path))
+                    .status
+                    .code()
+            };
+            if cfg!(target_os = "linux") {
+                assert_eq!(run("other"), Some(KILL_CHANGED), "fake_ps={fake_ps}");
+                assert!(child.try_wait().unwrap().is_none());
+                assert_eq!(run("sleep"), Some(0), "fake_ps={fake_ps}");
+                child.wait().unwrap();
+                assert_eq!(run("sleep"), Some(KILL_GONE), "fake_ps={fake_ps}");
+            } else {
+                // no /proc: with no ps nothing can tell the name, so nothing
+                // is ended; a ps that answers nothing is believed (BSD ps
+                // says nothing for a pid that is gone)
+                let want = if fake_ps { KILL_GONE } else { KILL_UNVERIFIED };
+                assert_eq!(run("sleep"), Some(want), "fake_ps={fake_ps}");
+                assert!(child.try_wait().unwrap().is_none(), "left alone");
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
     }
 
     // ------------------------------------------------- over the session
@@ -574,6 +691,14 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
         assert!(e.contains("not permitted"), "{e}");
         let lost = FakeCmd::new(|_| fail(255, "ssh: connection closed\n"));
         assert!(ops(&lost).kill(4242, "x").is_err());
+    }
+
+    #[test]
+    fn an_unverifiable_process_is_told_apart_from_a_gone_one() {
+        let cmd = FakeCmd::new(|_| code(KILL_UNVERIFIED));
+        let e = ops(&cmd).kill(4242, "x").unwrap_err();
+        assert!(e.contains("4242"), "{e}");
+        assert!(!e.contains("gone") && !e.contains("이미 없음"), "{e}");
     }
 
     #[test]

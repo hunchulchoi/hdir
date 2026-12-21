@@ -77,6 +77,15 @@ const BSD_PS: &str = "\
 echo '@@hdir:ps'; ps -axo 'pid=,pcpu=,rss=,user=,comm=' 2>/dev/null \
 | sort -k2,2nr -k3,3nr | head -n 500; ";
 
+/// `ss`, `lsof` and `sysctl` live in `/usr/sbin` or `/sbin`, which a user's
+/// PATH on RHEL-family servers often lacks.
+pub const SCRIPT_HEAD: &str =
+    "LC_ALL=C; export LC_ALL; PATH=/usr/sbin:/sbin${PATH:+:$PATH}; export PATH; ";
+
+/// What a script may print at most: the session reads all of it, so the
+/// server's side stops a runaway tool.
+pub const OUTPUT_CAP: usize = 4 * 1024 * 1024;
+
 /// The remote command that prints every section.
 ///
 /// It is `sh -c '<script>'` (a fish or csh login shell does not read POSIX
@@ -90,7 +99,7 @@ pub fn sample_cmd(os: &RemoteOs, procs: bool) -> Vec<u8> {
         RemoteOs::Bsd => bsd,
         RemoteOs::Other(_) => format!("if [ -r /proc/stat ]; then {linux}else {bsd}fi; "),
     };
-    let script = format!("LC_ALL=C; export LC_ALL; {body}true");
+    let script = format!("{SCRIPT_HEAD}{{ {body}}} | head -c {OUTPUT_CAP}; true");
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(script.as_bytes()));
     cmd
@@ -128,8 +137,8 @@ fn parse_cpu(lines: &[&str]) -> Vec<CpuTimes> {
             if v.len() < 4 {
                 return None;
             }
-            let total: u64 = v.iter().sum();
-            let idle = v[3] + v.get(4).copied().unwrap_or(0);
+            let total = v.iter().fold(0u64, |a, &x| a.saturating_add(x));
+            let idle = v[3].saturating_add(v.get(4).copied().unwrap_or(0));
             Some(CpuTimes {
                 busy: total.saturating_sub(idle),
                 total,
@@ -143,14 +152,17 @@ fn parse_meminfo(lines: &[&str]) -> (u64, u64, u64, u64) {
     let get = |key: &str| -> Option<u64> {
         lines.iter().find_map(|l| {
             let rest = l.strip_prefix(key)?.strip_prefix(':')?;
-            Some(num(rest.split_whitespace().next()?)? * 1024)
+            Some(num(rest.split_whitespace().next()?)?.saturating_mul(1024))
         })
     };
     let total = get("MemTotal").unwrap_or(0);
     let used = match get("MemAvailable") {
         Some(a) => total.saturating_sub(a),
         None => total.saturating_sub(
-            get("MemFree").unwrap_or(0) + get("Buffers").unwrap_or(0) + get("Cached").unwrap_or(0),
+            get("MemFree")
+                .unwrap_or(0)
+                .saturating_add(get("Buffers").unwrap_or(0))
+                .saturating_add(get("Cached").unwrap_or(0)),
         ),
     };
     let st = get("SwapTotal").unwrap_or(0);
@@ -223,7 +235,7 @@ fn parse_df(lines: &[&str]) -> Vec<DiskSnap> {
         let (Some(total), Some(used)) = (num(f[i - 3]), num(f[i - 2])) else {
             continue;
         };
-        let (total, used) = (total * 1024, used * 1024);
+        let (total, used) = (total.saturating_mul(1024), used.saturating_mul(1024));
         let name = f[..i - 3].join(" ");
         let pseudo = matches!(
             name.as_str(),
@@ -282,7 +294,7 @@ fn parse_ps(lines: &[&str]) -> Vec<ProcSnap> {
                 pid,
                 tok[3].to_string(),
                 cpu,
-                rss * 1024,
+                rss.saturating_mul(1024),
                 name.to_string(),
                 cmd,
             ))
@@ -293,14 +305,14 @@ fn parse_ps(lines: &[&str]) -> Vec<ProcSnap> {
 /// Bytes of `2048.00M`, `1.5G`.
 fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (digits, unit) = s.split_at(s.len().checked_sub(1)?);
-    let mult: f64 = match unit {
-        "K" => 1024.0,
-        "M" => 1048576.0,
-        "G" => 1073741824.0,
-        "T" => 1099511627776.0,
-        _ => return None,
-    };
+    let (digits, mult) = [
+        ("K", 1024.0),
+        ("M", 1048576.0),
+        ("G", 1073741824.0),
+        ("T", 1099511627776.0),
+    ]
+    .into_iter()
+    .find_map(|(unit, mult)| s.strip_suffix(unit).map(|d| (d, mult)))?;
     Some((digits.parse::<f64>().ok()? * mult) as u64)
 }
 
@@ -333,10 +345,10 @@ fn parse_vm_stat(lines: &[&str]) -> Option<u64> {
             })
             .unwrap_or(0)
     };
-    Some(
-        (pages("Pages active") + pages("Pages wired down") + pages("Pages occupied by compressor"))
-            * size,
-    )
+    let pages_used = pages("Pages active")
+        .saturating_add(pages("Pages wired down"))
+        .saturating_add(pages("Pages occupied by compressor"));
+    Some(pages_used.saturating_mul(size))
 }
 
 fn note_missing(what_ko: &str, what_en: &str) -> String {
@@ -731,30 +743,74 @@ mod tests {
         assert!(c.contains("[ -r /proc/stat ]"), "{c}");
     }
 
+    #[test]
+    fn the_script_finds_sbin_tools_and_caps_what_it_prints() {
+        for os in [RemoteOs::Linux, RemoteOs::Bsd, RemoteOs::Other("x".into())] {
+            let c = cmd_text(&os, true);
+            assert!(c.contains("PATH=/usr/sbin:/sbin"), "{c}");
+            assert!(c.find("PATH=").unwrap() < c.find("@@hdir").unwrap());
+            assert!(c.contains("head -c 4194304"), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_unit_that_is_not_ascii_is_no_panic() {
+        assert_eq!(parse_size("2048.00가"), None);
+        assert_eq!(parse_size("가"), None);
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("1.5G"), Some((1.5 * 1073741824.0) as u64));
+        let out = "@@hdir:memsize\n1000\n@@hdir:vmstat\nMach (page size of 16 bytes)\n@@hdir:swap\ntotal = 2048.00가  used = 1.00M  free = 1.00M\n";
+        let raw = parse_sample(out.as_bytes(), false).unwrap();
+        assert_eq!(raw.swap_total, 0);
+    }
+
+    #[test]
+    fn absurd_numbers_saturate_instead_of_overflowing() {
+        let big = u64::MAX;
+        let out = format!(
+            "@@hdir:mem\nMemTotal: {big} kB\nMemFree: {big} kB\nBuffers: {big} kB\nCached: {big} kB\n\
+@@hdir:cpu\ncpu  {big} {big} {big} {big} {big} {big} {big} {big}\n\
+@@hdir:disk\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x {big} {big} 0 100% /\n\
+@@hdir:ps\n 5 1.0 {big} u cmd\n"
+        );
+        let raw = parse_sample(out.as_bytes(), true).unwrap();
+        assert_eq!(raw.mem_total, u64::MAX);
+        assert_eq!(raw.cpu[0].total, u64::MAX);
+        assert_eq!(raw.procs[0].mem, u64::MAX);
+    }
+
     #[cfg(unix)]
     #[test]
     fn every_variant_is_valid_sh_syntax() {
         use std::io::Write;
-        for os in [RemoteOs::Linux, RemoteOs::Bsd, RemoteOs::Other("x".into())] {
-            for procs in [true, false] {
-                let script = script_of(&cmd_text(&os, procs));
-                let mut sh = std::process::Command::new("sh")
-                    .arg("-n")
-                    .stdin(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                sh.stdin
-                    .take()
-                    .unwrap()
-                    .write_all(script.as_bytes())
-                    .unwrap();
-                let out = sh.wait_with_output().unwrap();
-                assert!(
-                    out.status.success(),
-                    "{os:?} {procs}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+        let mut shells = vec!["sh"];
+        shells.extend(
+            ["/bin/dash", "/usr/bin/dash"]
+                .into_iter()
+                .find(|d| std::path::Path::new(d).exists()),
+        );
+        for shell in shells {
+            for os in [RemoteOs::Linux, RemoteOs::Bsd, RemoteOs::Other("x".into())] {
+                for procs in [true, false] {
+                    let script = script_of(&cmd_text(&os, procs));
+                    let mut sh = std::process::Command::new(shell)
+                        .arg("-n")
+                        .stdin(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    sh.stdin
+                        .take()
+                        .unwrap()
+                        .write_all(script.as_bytes())
+                        .unwrap();
+                    let out = sh.wait_with_output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{shell} {os:?} {procs}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
             }
         }
     }
@@ -1008,7 +1064,7 @@ devfs                  228       228         0   100%    /dev
         // another number of cores than before: the cores are not compared
         let two = raw_cpu(vec![times(200, 2000), times(1, 1), times(1, 1)]);
         let s = to_snapshot(&two, Some((&a, 2.0)), true);
-        assert!(s.cpu_cores.is_empty() || s.cpu_cores.len() == 2);
+        assert!(s.cpu_cores.is_empty(), "{:?}", s.cpu_cores);
     }
 
     #[test]
@@ -1107,9 +1163,10 @@ devfs                  228       228         0   100%    /dev
         assert_eq!(cmd.remote_cmds().len(), 2, "one exec per sample");
         let sent = cmd.remote_cmds();
         assert_eq!(sent[0], cmd_text(&RemoteOs::Linux, true));
-        // the network rate comes from the server's own clock (0 s apart in
-        // this fake: the floor keeps it finite)
-        assert!(second.net_total().0 < u64::MAX);
+        // 4000 bytes in a fake that does not move the server's clock: the
+        // 0.2 s floor of the interval gives 20000 a second at most
+        let rx = second.net_total().0;
+        assert!(rx > 0 && rx <= 20_000, "{rx}");
     }
 
     #[test]
@@ -1206,11 +1263,8 @@ devfs                  228       228         0   100%    /dev
         assert!(a.mem_total > 0 && a.mem_used <= a.mem_total);
         assert!(a.load.is_some() && a.uptime > 0 && a.clock.is_some());
         assert!(!a.nets.is_empty() && !a.disks.is_empty());
-        assert!(
-            a.procs
-                .iter()
-                .any(|p| p.pid == std::process::id() || p.pid == 1)
-        );
+        // which processes the first 500 by CPU hold depends on the host
+        assert!(a.procs.iter().all(|p| !p.name.is_empty()) && !a.procs.is_empty());
         assert!(a.procs.len() <= 500);
         assert!(a.notes.is_empty(), "{:?}", a.notes);
         let s = to_snapshot(&run(), Some((&a, 1.0)), true);

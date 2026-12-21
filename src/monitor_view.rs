@@ -200,9 +200,14 @@ impl MonitorPane {
         let mut changed = false;
         if let Some(mut s) = self.worker.latest() {
             let keep = self.selected().map(|p| p.pid);
-            // a failed sample after good ones: the data stays, the error
-            // shows beside it
-            if s.error.is_some() && self.snap.as_ref().is_some_and(|o| o.error.is_none()) {
+            // a failed sample of a server after good ones: the data stays,
+            // the error shows beside it and the next sample may be good. A
+            // local error is the end of the sampler (a panic): the screen
+            // says so.
+            if self.host.is_some()
+                && s.error.is_some()
+                && self.snap.as_ref().is_some_and(|o| o.error.is_none())
+            {
                 self.stale_error = s.error.take();
                 self.ports.tick();
                 return true;
@@ -1158,6 +1163,7 @@ mod tests {
     #[test]
     fn an_error_after_good_data_keeps_the_data_and_shows_the_error() {
         let mut r = rig(Tab::Overview);
+        r.pane.set_host("prod".into());
         r.feed(snap(true));
         let bad = Snapshot {
             error: Some("연결 끊김 lost".into()),
@@ -1180,6 +1186,19 @@ mod tests {
     }
 
     #[test]
+    fn a_local_error_is_the_whole_screen_because_its_sampler_is_dead() {
+        let mut r = rig(Tab::Overview);
+        r.feed(snap(true));
+        r.feed(Snapshot {
+            error: Some("sampler panicked".into()),
+            ..Snapshot::default()
+        });
+        assert!(r.pane.snapshot().unwrap().error.is_some());
+        assert_eq!(r.pane.stale_error(), None);
+        assert!(draw(&mut r.pane, 80, 20).contains("sampler panicked"));
+    }
+
+    #[test]
     fn an_error_with_no_data_yet_is_the_whole_screen() {
         let mut r = rig(Tab::Overview);
         r.feed(Snapshot {
@@ -1193,6 +1212,7 @@ mod tests {
     #[test]
     fn the_processes_tab_keeps_its_rows_through_an_error() {
         let mut r = rig(Tab::Processes);
+        r.pane.set_host("prod".into());
         r.feed(snap(true));
         let before = pids(&r);
         assert!(!before.is_empty());
