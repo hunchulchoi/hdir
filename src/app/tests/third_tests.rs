@@ -237,6 +237,18 @@ fn refused_actions_follow_the_archive_and_list_rules() {
     assert!(third_refused(Action::Pack, (true, false), none), "archive");
     assert!(third_refused(Action::Undo, (true, false), none));
     assert!(third_refused(Action::Mkdir, none, (true, false)), "list");
+    // a new file needs a real folder that may change: not in either
+    assert!(
+        third_refused(Action::NewFile, (true, false), none),
+        "archive"
+    );
+    assert!(third_refused(Action::NewFile, none, (true, false)), "list");
+    assert!(!third_refused(
+        Action::NewFile,
+        (false, true),
+        (false, true)
+    ));
+    assert!(!third_refused(Action::NewFile, none, none));
     assert!(!third_refused(Action::Copy, none, none));
     assert!(!third_refused(Action::Monitor, (true, false), none));
     // every action archive_block refuses is refused, none other (by archive)

@@ -34,6 +34,15 @@ pub enum UndoOp {
         dir: PathBuf,
         pairs: Vec<(String, String)>,
     },
+    /// An empty file made with Shift+F7; undo removes it only while empty.
+    NewFile {
+        path: PathBuf,
+    },
+    /// The same on a remote host.
+    RemoteNewFile {
+        session: Arc<RemoteSession>,
+        path: PathBuf,
+    },
     /// A folder created on a remote host; undo runs `rmdir` there.
     RemoteMkdir {
         session: Arc<RemoteSession>,
@@ -158,6 +167,28 @@ fn apply_with(
                 })
                 .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         ),
+        UndoOp::NewFile { path } => {
+            // the check and the removal are two steps: another program that
+            // writes the file in between loses what it wrote. Accepted: the
+            // file was made here moments ago, and Ctrl+Z is the user's own.
+            let empty = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0);
+            let res = if empty {
+                fs::remove_file(&path).map_err(|e| e.to_string())
+            } else {
+                Err(remote_ops::not_empty_msg())
+            };
+            done(
+                res.map(|()| new_file_undone(&path))
+                    .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
+            )
+        }
+        UndoOp::RemoteNewFile { session, path } => {
+            let res = remote_ops::rm_empty(&session, &path);
+            remote_undo(res, new_file_undone(&path), || UndoOp::RemoteNewFile {
+                session: Arc::clone(&session),
+                path: path.clone(),
+            })
+        }
         UndoOp::BatchRename { dir, pairs } => undo_batch_rename(dir, pairs),
         // Nothing to reverse. This press is spent on saying so; the next one
         // reaches whatever was done before.
@@ -372,6 +403,14 @@ fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: Batch
     }
 }
 
+fn new_file_undone(path: &Path) -> String {
+    crate::tr!(
+        "되돌림: 파일 생성 취소 {}",
+        "Undone: created file {}",
+        base(path)
+    )
+}
+
 /// Result of a remote undo. A dropped connection keeps the op for a retry;
 /// any other failure consumes it (the remote state is unknown).
 fn remote_undo(
@@ -566,6 +605,28 @@ mod tests {
         }
 
         #[test]
+        fn remote_new_file_undo_removes_it_only_while_empty() {
+            let f = FakeCmd::new(|_| ok(""));
+            let p = PathBuf::from("/srv/it's new");
+            let r = UndoStack::apply(UndoOp::RemoteNewFile {
+                session: session(Arc::clone(&f)),
+                path: p.clone(),
+            });
+            assert_eq!(r.message.unwrap(), "되돌림: 파일 생성 취소 it's new");
+            assert_eq!(
+                f.remote_cmds(),
+                vec![String::from_utf8(crate::remote::rm_empty_cmd(b"/srv/it's new")).unwrap()]
+            );
+            let f = FakeCmd::new(|_| code(crate::remote::NOT_EMPTY));
+            let r = UndoStack::apply(UndoOp::RemoteNewFile {
+                session: session(f),
+                path: p,
+            });
+            assert!(r.message.unwrap_err().contains("비어 있지 않"));
+            assert!(r.retry.is_none());
+        }
+
+        #[test]
         fn remote_rename_undo_moves_back_without_clobbering() {
             let f = FakeCmd::new(|_| ok(""));
             let s = session(Arc::clone(&f));
@@ -720,6 +781,44 @@ mod tests {
         assert_eq!(msg, "되돌림: 폴더 생성 취소 새폴더");
         assert!(!d.exists());
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn new_file_undo_removes_only_a_file_that_is_still_empty() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("새 파일.txt");
+        fs::write(&p, "").unwrap();
+        let mut u = UndoStack::default();
+        u.push(UndoOp::NewFile { path: p.clone() });
+        assert_eq!(u.undo().unwrap(), "되돌림: 파일 생성 취소 새 파일.txt");
+        assert!(!p.exists());
+
+        fs::write(&p, "typed since").unwrap();
+        u.push(UndoOp::NewFile { path: p.clone() });
+        assert!(u.undo().unwrap_err().contains("비어 있지 않"));
+        assert_eq!(fs::read(&p).unwrap(), b"typed since");
+        assert!(u.is_empty());
+
+        // something else took the name, or it is gone
+        fs::remove_file(&p).unwrap();
+        u.push(UndoOp::NewFile { path: p.clone() });
+        assert!(u.undo().is_err());
+        fs::create_dir(&p).unwrap();
+        u.push(UndoOp::NewFile { path: p.clone() });
+        assert!(u.undo().is_err());
+        assert!(p.is_dir());
+
+        // a link to an empty file is not the file that was made
+        #[cfg(unix)]
+        {
+            let target = t.path().join("target");
+            fs::write(&target, "").unwrap();
+            let link = t.path().join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            u.push(UndoOp::NewFile { path: link.clone() });
+            assert!(u.undo().is_err());
+            assert!(link.symlink_metadata().is_ok() && target.exists());
+        }
     }
 
     #[test]

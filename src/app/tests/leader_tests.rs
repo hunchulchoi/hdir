@@ -592,3 +592,16 @@ fn the_menu_draws_on_a_tiny_terminal_without_panic() {
         let _ = draw_text(&mut app, w, h);
     }
 }
+
+#[test]
+fn backslash_x_n_asks_for_a_new_file_name() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    keys(&mut app, "xn");
+    assert!(!open(&app));
+    assert!(
+        matches!(app.dialog, Some((_, PendingAction::NewFile { .. }))),
+        "{:?}",
+        app.status
+    );
+}

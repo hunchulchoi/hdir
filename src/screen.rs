@@ -408,6 +408,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         Action::Copy => ("복사", "Copy"),
         Action::Move => ("이동", "Move"),
         Action::Mkdir => ("새 폴더", "New folder"),
+        Action::NewFile => ("새 파일 (빈 파일)", "New file (empty)"),
         Action::Rename => ("이름 변경", "Rename"),
         Action::Delete => ("삭제 (휴지통)", "Delete (to trash)"),
         Action::DeletePermanent => (
