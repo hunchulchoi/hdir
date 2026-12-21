@@ -12,9 +12,9 @@ use crate::remote::{
     DELETE_NO_CWD, DELETE_NO_HOME, DELETE_PROTECTED, NOT_EMPTY, PREVIEW_BROKEN, PREVIEW_DIR,
     PREVIEW_MISSING, PREVIEW_SPECIAL, REMOTE_DIR_CAP, RENAME_EXISTS, REPLACE_BACKUP_KEPT,
     REPLACE_CHANGED, REPLACE_GROUP, REPLACE_NOT_OWNER, REPLACE_RESTORED, REPLACE_SIZE, UNSAFE_DIR,
-    chmod_cmd, chown_cmd, delete_cmd, mkdir_cmd, mktemp_cmd, new_file_cmd, preview_cmd, rename_cmd,
-    replace_cmd, resolve_cmd, rm_empty_cmd, rm_file_cmd, rmdir_cmd, stamp_cmd, symlink_cmd,
-    toggle_exec_cmd,
+    chmod_cmd, chown_cmd, delete_check_cmd, delete_cmd, mkdir_cmd, mktemp_cmd, new_file_cmd,
+    preview_cmd, rename_cmd, replace_cmd, resolve_cmd, rm_empty_cmd, rm_file_cmd, rmdir_cmd,
+    stamp_cmd, symlink_cmd, toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
 use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
@@ -337,8 +337,28 @@ fn delete_args(cwd: &Path, names: &[OsString]) -> Result<(Vec<u8>, Vec<Vec<u8>>)
 pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), String> {
     let (base, names) = delete_args(cwd, names)?;
     let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    for run in crate::remote::batches(&refs, |r| delete_cmd(&base, r)) {
-        delete_run(s, &delete_cmd(&base, &run))?;
+    let runs = crate::remote::batches(&refs, |r| delete_cmd(&base, r));
+    if runs.len() > 1 {
+        // every name checked before any is removed (each run checks again)
+        for run in crate::remote::batches(&refs, |r| delete_check_cmd(&base, r)) {
+            delete_run(s, &delete_check_cmd(&base, &run))?;
+        }
+    }
+    let mut gone = 0;
+    for run in &runs {
+        if let Err(e) = delete_run(s, &delete_cmd(&base, run)) {
+            return Err(match gone {
+                0 => e,
+                _ => crate::tr!(
+                    "{}개 중 {}개 지운 뒤 멈춤: {}",
+                    "Stopped after deleting {1} of {0}: {2}",
+                    refs.len(),
+                    gone,
+                    e
+                ),
+            });
+        }
+        gone += run.len();
     }
     Ok(())
 }
@@ -792,8 +812,15 @@ mod tests {
             .map(|i| OsString::from(format!("{}{i}", "한".repeat(20))))
             .collect();
         delete(&s, &p("/srv/data"), &names).unwrap();
-        let cmds = f.remote_cmds();
+        let all = f.remote_cmds();
+        assert!(
+            all.iter()
+                .all(|c| login_safe_len(c.as_bytes()) <= WRAPPED_BUDGET)
+        );
+        // the removals (the checks of every name ran before them)
+        let cmds: Vec<&String> = all.iter().filter(|c| c.contains("rm -rf")).collect();
         assert!(cmds.len() > 1, "one command would be too long");
+        assert!(all.len() > cmds.len(), "checked first");
         let mut seen = 0;
         for c in &cmds {
             assert!(
@@ -847,6 +874,49 @@ mod tests {
         let err = chmod(&s, 0o644, false, &paths).unwrap_err();
         assert!(err.contains("denied"), "{err}");
         assert!(f.remote_cmds().len() > 1, "the other runs ran");
+    }
+
+    #[test]
+    fn a_big_delete_checks_every_name_before_removing_any() {
+        let names: Vec<OsString> = (0..3000)
+            .map(|i| OsString::from(format!("{}{i}", "한".repeat(20))))
+            .collect();
+        // the server refuses the last check: nothing may have been removed
+        let f = FakeCmd::new(|a| {
+            let c = crate::testutil::remote_cmd(a).unwrap_or("");
+            if c.contains("2999'") && !c.contains("rm -rf") {
+                code(DELETE_PROTECTED)
+            } else {
+                ok("")
+            }
+        });
+        let s = session(Arc::clone(&f));
+        assert!(delete(&s, &p("/srv/data"), &names).is_err());
+        assert!(
+            f.remote_cmds().iter().all(|c| !c.contains("rm -rf")),
+            "nothing removed"
+        );
+        // all checks pass, the second removal fails: how far it got
+        let f = FakeCmd::new(|a| {
+            let c = crate::testutil::remote_cmd(a).unwrap_or("");
+            if c.contains("rm -rf") && c.contains("2999'") {
+                fail(1, "rm: busy\n")
+            } else {
+                ok("")
+            }
+        });
+        let s = session(Arc::clone(&f));
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let e = delete(&s, &p("/srv/data"), &names).unwrap_err();
+        assert!(
+            e.starts_with("Stopped after deleting ") && e.ends_with("of 3000: rm: busy"),
+            "{e}"
+        );
+        // one command's worth: one script, as before
+        let f = FakeCmd::new(|_| ok(""));
+        let s = session(Arc::clone(&f));
+        delete(&s, &p("/srv/data"), &names[..3]).unwrap();
+        assert_eq!(f.remote_cmds().len(), 1);
     }
 
     #[test]

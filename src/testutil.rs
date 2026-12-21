@@ -344,6 +344,37 @@ pub fn fake_mktemp(cmd: &str) -> Option<CmdOutput> {
     Some(ok(&format!("{dir}\0{dir}{sep}.hdir-xfer.ABC123\0")))
 }
 
+/// Answer a `transfer::dirs_cmd` ("is it a folder?" for each name) with
+/// "no" for every name, as a server would for names it does not have.
+pub fn fake_dirs(cmd: &str) -> Option<CmdOutput> {
+    if !cmd.contains("then printf 1; else printf 0") {
+        return None;
+    }
+    let list = cmd.split_once("; for f in ")?.1.split_once("; do ")?.0;
+    // the words of a sh_quote'd list: spaces outside quotes part them
+    let (mut n, mut quoted, mut word) = (0, false, false);
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                word = true;
+            }
+            '\\' if !quoted => {
+                chars.next();
+                word = true;
+            }
+            ' ' if !quoted => {
+                n += usize::from(word);
+                word = false;
+            }
+            _ => word = true,
+        }
+    }
+    n += usize::from(word);
+    Some(ok(&"0".repeat(n)))
+}
+
 /// Answer a `transfer::quarantine_cmd` with a fixed `.hdir-del.Q1`.
 pub fn fake_quarantine(cmd: &str) -> Option<CmdOutput> {
     cmd.contains("mktemp -d .hdir-del.")

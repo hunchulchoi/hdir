@@ -598,6 +598,22 @@ pub fn delete_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join(&b' ');
     cat(&[
+        &delete_check_cmd(cwd, names),
+        b"cd -- \"$c\" && rm -rf -- ",
+        &list,
+    ])
+}
+
+/// The checks of [`delete_cmd`] alone (same exit codes), removing nothing:
+/// run over every name first when they take more than one command, so a
+/// protected name anywhere stops the delete before anything is gone.
+pub fn delete_check_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
+    let list = names
+        .iter()
+        .map(|n| sh_quote(n))
+        .collect::<Vec<_>>()
+        .join(&b' ');
+    cat(&[
         b"[ -n \"$HOME\" ] || exit 40\n",
         b"h=$(cd -- \"$HOME\" 2>/dev/null && pwd -P && echo x) || exit 40; h=${h%?x}\n",
         b"c=$(cd -- ",
@@ -610,8 +626,6 @@ pub fn delete_cmd(cwd: &[u8], names: &[&[u8]]) -> Vec<u8> {
         b"  [ \"$t\" != / ] || exit 42\n",
         b"  case \"$h/\" in \"$t\"/*) echo 'refusing to delete the home directory or a parent of it' >&2; exit 42;; esac\n",
         b"done\n",
-        b"cd -- \"$c\" && rm -rf -- ",
-        &list,
     ])
 }
 

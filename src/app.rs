@@ -30385,6 +30385,9 @@ mod tests {
                 if a[0] == "scp" || a[0] == "pipe" {
                     return out(0, "");
                 }
+                if let Some(o) = crate::testutil::fake_dirs(cmd) {
+                    return o;
+                }
                 if cmd == "uname -s" {
                     return out(0, "Linux\n");
                 }
