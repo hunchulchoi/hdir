@@ -265,9 +265,22 @@ pub struct Viewer {
     max_width: usize,
     md: Option<MdView>,
     ndjson: Option<NdjsonView>,
+    /// The line (1-based) to open at, taken by the first content that comes.
+    goto: Option<usize>,
 }
 
 impl Viewer {
+    /// [`loading`](Self::loading) opening at `line` (1-based): it is marked
+    /// and shown, the source shown as it is (Markdown, JSON lines) so that
+    /// the line is the file's. `query` is what `n` finds next.
+    pub fn loading_at(path: PathBuf, line: usize, query: Option<String>) -> Self {
+        Self {
+            goto: Some(line),
+            query,
+            ..Self::loading(path)
+        }
+    }
+
     pub fn loading(path: PathBuf) -> Self {
         Self {
             path,
@@ -288,6 +301,7 @@ impl Viewer {
             max_width: 0,
             md: None,
             ndjson: None,
+            goto: None,
         }
     }
 
@@ -389,6 +403,7 @@ impl Viewer {
         self.line_index.clear();
         self.md = None;
         self.ndjson = None;
+        let goto = self.goto.take();
         self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -405,8 +420,13 @@ impl Viewer {
                         index: HashMap::new(),
                         max_width: 0,
                     });
-                } else if crate::ndjson::is_jsonl_path(&self.path)
-                    || crate::ndjson::looks_like_ndjson(&lines)
+                    if goto.is_some() {
+                        // the source, so that line N is the file's line N
+                        self.md.as_mut().expect("just set").raw = true;
+                    }
+                } else if goto.is_none()
+                    && (crate::ndjson::is_jsonl_path(&self.path)
+                        || crate::ndjson::looks_like_ndjson(&lines))
                 {
                     self.ndjson = Some(NdjsonView::new(&lines));
                 }
@@ -425,6 +445,34 @@ impl Viewer {
             Preview::Info(m) => Content::Message(m),
             Preview::Styled { .. } => unreachable!("into_plain removes it"),
         };
+        if let Some(n) = goto {
+            self.go_to_line(n);
+        }
+    }
+
+    /// Mark line `n` (1-based) and scroll it into view, a little below the
+    /// top; past what was read: say so.
+    fn go_to_line(&mut self, n: usize) {
+        let Content::Text { truncated, .. } = &self.content else {
+            return;
+        };
+        let truncated = *truncated;
+        let len = self.lines().len();
+        let at = n.saturating_sub(1);
+        if at < len {
+            self.match_line = Some(at);
+            self.scroll = at.saturating_sub(self.rows / 3).min(self.max_scroll());
+        } else if truncated {
+            self.notice = Some(crate::tr!(
+                "{n}번째 줄은 읽은 앞부분({len}줄) 밖에 있음",
+                "Line {n} is past the {len} lines read"
+            ));
+        } else {
+            self.notice = Some(crate::tr!(
+                "{n}번째 줄이 없음 (파일이 바뀐 듯)",
+                "No line {n} (the file changed?)"
+            ));
+        }
     }
 
     fn lines(&self) -> &[String] {
@@ -1311,6 +1359,35 @@ mod tests {
     }
 
     #[test]
+    fn a_view_opened_at_a_line_marks_it_and_shows_it() {
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 40, Some("line39".into()));
+        v.set_preview(Preview::Text {
+            lines: (0..100).map(|i| format!("line{i}")).collect(),
+            truncated: false,
+        });
+        assert_eq!(v.match_line, Some(39));
+        let rows = draw(&mut v, 20, 8);
+        assert!(rows.iter().any(|r| r.contains("line39")), "{rows:?}");
+        // n goes on to the next match of the text
+        assert_eq!(v.query.as_deref(), Some("line39"));
+    }
+
+    #[test]
+    fn a_line_past_what_was_read_says_so() {
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 500, None);
+        v.set_preview(Preview::Text {
+            lines: (0..100).map(|i| format!("line{i}")).collect(),
+            truncated: true,
+        });
+        assert_eq!(v.match_line, None);
+        assert!(
+            v.notice.as_deref().is_some_and(|n| n.contains("500")),
+            "{:?}",
+            v.notice
+        );
+    }
+
+    #[test]
     fn match_line_is_highlighted() {
         let mut v = text(5);
         draw(&mut v, 20, 8);
@@ -1351,6 +1428,18 @@ mod md_tests {
             truncated: false,
         });
         v
+    }
+
+    #[test]
+    fn markdown_opened_at_a_line_shows_its_source_so_the_line_is_the_file_s() {
+        let mut v = Viewer::loading_at(PathBuf::from("/docs/a.md"), 3, None);
+        v.set_preview(Preview::Text {
+            lines: vec!["# Title".into(), "".into(), "**the** line".into()],
+            truncated: false,
+        });
+        assert_eq!(v.match_line, Some(2));
+        let (rows, _) = draw(&mut v, 30, 6);
+        assert!(rows.iter().any(|r| r.contains("**the** line")), "{rows:?}");
     }
 
     fn draw(v: &mut Viewer, w: u16, h: u16) -> (Vec<String>, ratatui::buffer::Buffer) {

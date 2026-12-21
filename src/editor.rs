@@ -107,6 +107,71 @@ pub fn editor_argv(
     Ok(argv)
 }
 
+/// [`editor_argv`] opening the file at `line` (1-based) where the editor is
+/// one that takes a line: `+N file` (vi, Vim, Neovim, nano, Emacs, micro,
+/// Kakoune, ...), `-g file:N` (VS Code and its kin), `file:N` (Sublime Text,
+/// Helix). An editor not known gets the file only.
+pub fn editor_argv_at(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    path: &Path,
+    line: Option<usize>,
+) -> Result<Vec<OsString>, String> {
+    let mut argv = editor_argv(visual, editor, path)?;
+    let Some(n) = line else {
+        return Ok(argv);
+    };
+    let prog = argv[0].to_string_lossy().into_owned();
+    let file = argv.pop().expect("the path is there");
+    let at = || {
+        let mut s = file.clone();
+        s.push(format!(":{n}"));
+        s
+    };
+    match line_style(&prog) {
+        LineStyle::Plus => {
+            argv.push(format!("+{n}").into());
+            argv.push(file);
+        }
+        LineStyle::Goto => {
+            argv.push("-g".into());
+            argv.push(at());
+        }
+        LineStyle::Colon => argv.push(at()),
+        LineStyle::None => argv.push(file),
+    }
+    Ok(argv)
+}
+
+/// How an editor is told a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineStyle {
+    Plus,
+    Goto,
+    Colon,
+    None,
+}
+
+/// By the program's name (no folder, no `.exe` / `.cmd` / `.bat`, any case).
+fn line_style(prog: &str) -> LineStyle {
+    let base = prog
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(prog)
+        .to_lowercase();
+    let name = [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|x| base.strip_suffix(x))
+        .unwrap_or(&base);
+    match name {
+        "vi" | "vim" | "nvim" | "gvim" | "mvim" | "view" | "vimx" | "nano" | "pico" | "emacs"
+        | "emacsclient" | "micro" | "kak" | "joe" | "mcedit" | "ne" | "mg" => LineStyle::Plus,
+        "code" | "code-insiders" | "codium" | "vscodium" | "cursor" | "windsurf" => LineStyle::Goto,
+        "subl" | "sublime_text" | "hx" | "helix" | "zed" => LineStyle::Colon,
+        _ => LineStyle::None,
+    }
+}
+
 /// Spawn `argv[0]` with the rest as arguments and wait for it.
 pub fn run_argv(argv: &[OsString]) -> EditResult {
     let (prog, args) = argv
@@ -220,6 +285,48 @@ mod tests {
         let argv = editor_argv(Some("'/opt/my ed/bin/ed' --wait"), None, &p).unwrap();
         assert_eq!(argv[0], "/opt/my ed/bin/ed");
         assert_eq!(argv.len(), 3);
+    }
+
+    #[test]
+    fn the_line_goes_where_each_editor_reads_it() {
+        let p = PathBuf::from("/w/my file.rs");
+        let at = |spec: &str| -> Vec<String> {
+            editor_argv_at(Some(spec), None, &p, Some(42))
+                .unwrap()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        for vi in [
+            "vi",
+            "vim",
+            "nvim",
+            "/usr/bin/nano",
+            "emacs -nw",
+            "micro",
+            "kak",
+            "gvim -f",
+        ] {
+            let got = at(vi);
+            assert_eq!(&got[got.len() - 2..], ["+42", "/w/my file.rs"], "{vi}");
+        }
+        assert_eq!(at("code -w"), ["code", "-w", "-g", "/w/my file.rs:42"]);
+        assert_eq!(at("cursor"), ["cursor", "-g", "/w/my file.rs:42"]);
+        assert_eq!(at("code.cmd"), ["code.cmd", "-g", "/w/my file.rs:42"]);
+        assert_eq!(at("subl"), ["subl", "/w/my file.rs:42"]);
+        assert_eq!(at("hx"), ["hx", "/w/my file.rs:42"]);
+        assert_eq!(
+            at(r"'C:\Tools\Code.EXE'"),
+            [r"C:\Tools\Code.EXE", "-g", "/w/my file.rs:42"]
+        );
+        // an editor not known: no line, the file only
+        assert_eq!(at("notepad"), ["notepad", "/w/my file.rs"]);
+        assert_eq!(at("ed"), ["ed", "/w/my file.rs"]);
+        // no line asked: as editor_argv
+        assert_eq!(
+            editor_argv_at(Some("vim"), None, &p, None).unwrap(),
+            editor_argv(Some("vim"), None, &p).unwrap()
+        );
     }
 
     #[test]

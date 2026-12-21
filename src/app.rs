@@ -3407,10 +3407,15 @@ impl App {
             flags.regex = false;
             self.search_flags.regex = false;
         }
+        let results_left = self.active == 0;
         match crate::search_view::SearchView::spawn_flagged(
             root, pattern, text, hidden, flags, slots,
         ) {
-            Ok(view) => self.search = Some(view),
+            Ok(mut view) => {
+                // the results where the active panel is, the preview beside
+                view.results_left = results_left;
+                self.search = Some(view);
+            }
             // plain text always compiles; kept for safety
             Err(e) => self.status = Some(e),
         }
@@ -4394,7 +4399,12 @@ impl App {
             Action::End => view.end(),
             Action::Cancel if view.running() => view.cancel(),
             Action::Cancel => self.search = None,
-            Action::Enter => {
+            Action::QuickView if view.preview_on => view.preview_full = !view.preview_full,
+            // Enter on a line found: see it (as F3); on a name: go there
+            Action::Enter | Action::ShowFolder
+                if action == Action::ShowFolder
+                    || view.current().is_none_or(|h| h.is_dir || h.line.is_none()) =>
+            {
                 let Some(hit) = view.current() else {
                     return;
                 };
@@ -4402,15 +4412,22 @@ impl App {
                 self.search = None;
                 self.go_to_found(&path);
             }
-            Action::View | Action::Edit => {
+            Action::Enter | Action::View | Action::Edit => {
                 let Some(hit) = view.current().filter(|h| !h.is_dir) else {
                     return;
                 };
                 let path = view.path_of(hit);
-                if action == Action::View {
-                    self.view_path(path);
+                let line = hit.line.as_ref().map(|l| l.0);
+                // `n` in the viewer finds the text again (plain text only:
+                // the viewer does not read a regex)
+                let query = view.text.clone().filter(|_| !view.flags.regex);
+                if action == Action::Edit {
+                    self.queue_edit_at(&path, line);
                 } else {
-                    self.queue_edit(&path);
+                    match line {
+                        Some(n) => self.view_path_at(path, n, query),
+                        None => self.view_path(path),
+                    }
                 }
             }
             _ => {}
@@ -7829,6 +7846,12 @@ impl App {
 
     /// Queue an edit of `path` (a file in the active panel's directory).
     fn queue_edit(&mut self, path: &std::path::Path) {
+        self.queue_edit_at(path, None);
+    }
+
+    /// [`queue_edit`](Self::queue_edit) with the editor told the line, when
+    /// it is one that takes it.
+    fn queue_edit_at(&mut self, path: &std::path::Path, line: Option<usize>) {
         if let Err(why) = crate::platform::plain_only(path) {
             self.status = Some(why);
             return;
@@ -7843,7 +7866,7 @@ impl App {
             return;
         };
         let (visual, editor) = &self.editor_vars;
-        match editor::editor_argv(visual.as_deref(), editor.as_deref(), path) {
+        match editor::editor_argv_at(visual.as_deref(), editor.as_deref(), path, line) {
             Ok(argv) => {
                 self.status = None;
                 self.pending_edit = Some(EditJob {
@@ -10026,6 +10049,15 @@ impl App {
         self.viewer_session = None;
         self.viewer_readonly = false;
         self.viewer = Some(Viewer::loading(path.clone()));
+        self.start_viewer_load(path);
+    }
+
+    /// The viewer opened at `line` (a search hit), `query` what `n` finds.
+    fn view_path_at(&mut self, path: PathBuf, line: usize, query: Option<String>) {
+        self.status = None;
+        self.viewer_session = None;
+        self.viewer_readonly = false;
+        self.viewer = Some(Viewer::loading_at(path.clone(), line, query));
         self.start_viewer_load(path);
     }
 
@@ -13993,8 +14025,8 @@ impl App {
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
             let hint = crate::tr!(
-                "Enter 이동 · F3 보기 · F4 편집 · {feed} 패널 목록으로 · Esc 중단/닫기",
-                "Enter go · F3 view · F4 edit · {feed} to panel · Esc stop/close"
+                "Enter 보기/이동 · {feed} 패널로 · F4 편집 · Esc 닫기 · Alt+O 폴더 · Alt+Q 미리보기 · Alt+R 정규식 · Alt+C 대소문자",
+                "Enter view/go · {feed} to panel · F4 edit · Esc close · Alt+O folder · Alt+Q preview · Alt+R regex · Alt+C case"
             );
             // a message set here (an editor that cannot start) shows too
             let hint = match status_text.as_ref() {
@@ -19931,6 +19963,98 @@ mod tests {
                 "{:?}",
                 app.status
             );
+        }
+
+        fn viewer_loaded(app: &mut App) {
+            let start = Instant::now();
+            while matches!(
+                app.viewer.as_ref().map(|v| &v.content),
+                Some(viewer::Content::Loading)
+            ) {
+                assert!(start.elapsed() < Duration::from_secs(5), "viewer timeout");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn enter_and_f3_on_a_content_hit_open_the_viewer_at_its_line() {
+            for key in [KeyCode::Enter, KeyCode::F(3)] {
+                let (_t, mut app) = find_app();
+                find(&mut app, "*.txt", "NEEDLE");
+                press(&mut app, key);
+                viewer_loaded(&mut app);
+                let v = app.viewer.as_ref().expect("viewer open");
+                assert!(v.path.ends_with("inner.txt"));
+                assert_eq!(v.match_line, Some(1), "{key:?}");
+                assert!(app.search.is_some(), "Esc comes back to the results");
+            }
+        }
+
+        #[test]
+        fn enter_on_a_name_hit_and_alt_o_on_any_go_to_its_folder() {
+            let arrive = |app: &mut App, dir: &Path| {
+                let start = Instant::now();
+                while app.active_panel().cwd != dir {
+                    assert!(start.elapsed() < Duration::from_secs(5), "never went");
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            let (t, mut app) = find_app();
+            find(&mut app, "inner.txt", "");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.search.is_none() && app.viewer.is_none());
+            arrive(&mut app, &t.path().join("adir"));
+            let (t, mut app) = find_app();
+            find(&mut app, "*.txt", "needle");
+            press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+            assert!(app.search.is_none() && app.viewer.is_none());
+            arrive(&mut app, &t.path().join("adir"));
+        }
+
+        #[test]
+        fn f4_on_a_content_hit_gives_the_editor_its_line() {
+            let (_t, mut app) = find_app();
+            app.editor_vars = (None, Some("vim".into()));
+            find(&mut app, "*.txt", "needle");
+            press(&mut app, KeyCode::F(4));
+            let argv: Vec<String> = app
+                .pending_edit
+                .as_ref()
+                .expect("edit queued")
+                .argv
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(argv[0], "vim");
+            assert_eq!(argv[1], "+2");
+            assert!(argv[2].ends_with("inner.txt"), "{argv:?}");
+        }
+
+        #[test]
+        fn alt_q_puts_the_preview_on_the_whole_page_and_back() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.txt", "needle");
+            assert!(app.search.as_ref().unwrap().preview_on);
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+            assert!(app.search.as_ref().unwrap().preview_full);
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+            assert!(!app.search.as_ref().unwrap().preview_full);
+        }
+
+        #[test]
+        fn the_results_sit_where_the_active_panel_is() {
+            let (_t, mut app) = find_app();
+            find(&mut app, "*.txt", "needle");
+            assert!(app.search.as_ref().unwrap().results_left);
+            app.search = None;
+            app.active = 1;
+            let cwd = app.panels[0].cwd.clone();
+            app.panels[1].cwd = cwd;
+            app.panels[1].reload();
+            find(&mut app, "*.txt", "needle");
+            assert!(!app.search.as_ref().unwrap().results_left);
         }
 
         #[test]

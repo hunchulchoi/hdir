@@ -142,7 +142,7 @@ fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 /// A line as read (`\n` or `\r\n` at its end, maybe) as it is matched and
 /// shown: without the line break, so that a regex `$` is its end, and
 /// composed.
-fn line_text(chunk: &[u8]) -> String {
+pub(crate) fn line_text(chunk: &[u8]) -> String {
     let body = chunk.strip_suffix(b"\n").unwrap_or(chunk);
     let body = body.strip_suffix(b"\r").unwrap_or(body);
     compose(&String::from_utf8_lossy(body)).into_owned()

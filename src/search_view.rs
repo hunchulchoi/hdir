@@ -9,7 +9,7 @@
 //! ends (done, capped, cancelled or failed) the list is sorted once by path,
 //! the cursor staying on its hit.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -103,13 +103,130 @@ pub struct SearchView {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
     launch: Option<Launch>,
+    /// A content search: the other half of a wide page shows the lines
+    /// around the hit under the cursor.
+    pub preview_on: bool,
+    /// The preview on the whole page (Alt+Q).
+    pub preview_full: bool,
+    /// The results on the left half (the active panel's side).
+    pub results_left: bool,
+    pv: PreviewState,
 }
+
+/// Lines of a file around a line, for the preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// The file (below the root) and the line it is around.
+    pub key: (PathBuf, usize),
+    /// The number (1-based) of `lines[0]`.
+    pub first: usize,
+    pub lines: Vec<String>,
+}
+
+/// A preview read: the hit (file below the root, line) and what came.
+type Read = ((PathBuf, usize), Result<Window, String>);
+
+/// The preview read on a worker: the hit it is for, and what came.
+#[derive(Default)]
+struct PreviewState {
+    want: Option<(PathBuf, usize)>,
+    got: Option<Read>,
+    rx: Option<Receiver<Read>>,
+    /// Set when the read is no longer wanted.
+    stop: Arc<AtomicBool>,
+    /// The text as matched, to mark it in the preview.
+    needle: Option<search::Needle>,
+}
+
+/// Lines shown before and after the hit's line.
+const PREVIEW_BEFORE: usize = 60;
+const PREVIEW_AFTER: usize = 120;
+
+/// Lines `line - before ..= line + after` of `path` (1-based, clamped),
+/// without their breaks; a binary file, one too big or one that cannot be
+/// read is an error. A line longer than a read part keeps its first part.
+pub fn read_window(
+    path: &Path,
+    line: usize,
+    before: usize,
+    after: usize,
+) -> Result<Window, String> {
+    read_window_until(path, line, before, after, &AtomicBool::new(false))
+}
+
+fn read_window_until(
+    path: &Path,
+    line: usize,
+    before: usize,
+    after: usize,
+    stop: &AtomicBool,
+) -> Result<Window, String> {
+    use std::io::{BufRead, BufReader, Read};
+    let fail = |e: std::io::Error| crate::tr!("읽을 수 없음: {e}", "Cannot read: {e}");
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // a file swapped for a FIFO must not hold the open
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(path).map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    if !meta.is_file() {
+        return Err(crate::i18n::t("일반 파일이 아님", "Not a regular file").into());
+    }
+    if meta.len() > search::MAX_FILE_BYTES {
+        return Err(crate::i18n::t("파일이 너무 큼", "File too big").into());
+    }
+    let first = line.saturating_sub(before).max(1);
+    let last = line.saturating_add(after);
+    let mut reader = BufReader::with_capacity(PART as usize, file);
+    let (mut n, mut continued) = (0usize, false);
+    let mut chunk = Vec::new();
+    let mut lines = Vec::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(String::new());
+        }
+        chunk.clear();
+        let got = (&mut reader)
+            .take(PART)
+            .read_until(b'\n', &mut chunk)
+            .map_err(fail)?;
+        if got == 0 {
+            break;
+        }
+        if chunk.contains(&0) {
+            return Err(crate::i18n::t("이진 파일", "Binary file").into());
+        }
+        let part_of_last = continued;
+        continued = !chunk.ends_with(b"\n");
+        if part_of_last {
+            continue;
+        }
+        n += 1;
+        if n > last {
+            break;
+        }
+        if n >= first {
+            // as the search read it: composed, so the text is marked
+            lines.push(search::line_text(&chunk));
+        }
+    }
+    Ok(Window {
+        key: (path.to_path_buf(), line),
+        first,
+        lines,
+    })
+}
+
+/// A line is read in parts of this many bytes (as the search reads it).
+const PART: u64 = 64 * 1024;
 
 impl Drop for SearchView {
     /// Closing the page stops the walk (the threads end by themselves; they
     /// are never joined here).
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.pv.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -150,6 +267,10 @@ impl SearchView {
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: None,
+            preview_on: false,
+            preview_full: false,
+            results_left: true,
+            pv: PreviewState::default(),
         };
         (view, tx)
     }
@@ -242,6 +363,11 @@ impl SearchView {
             show_hidden: hidden,
             flags,
         };
+        let text_given = text.as_deref().is_some_and(|t| !t.is_empty());
+        let needle = text
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .and_then(|t| search::Needle::compile(t, flags.regex, flags.case).ok());
         let (tx, rx) = mpsc::sync_channel(queue);
         SearchView {
             root,
@@ -261,6 +387,13 @@ impl SearchView {
                 slots,
                 tx,
             }),
+            preview_on: text_given,
+            preview_full: false,
+            results_left: true,
+            pv: PreviewState {
+                needle,
+                ..PreviewState::default()
+            },
         }
     }
 
@@ -304,6 +437,87 @@ impl SearchView {
     /// Take what the worker sent (at most [`APPLY_PER_TICK`] hits); true
     /// when something changed.
     pub fn poll(&mut self) -> bool {
+        let hits = self.poll_hits();
+        let preview = self.poll_preview();
+        hits || preview
+    }
+
+    /// The hit under the cursor as a preview key: a file and its line.
+    fn preview_key(&self) -> Option<(PathBuf, usize)> {
+        let h = self.current().filter(|h| !h.is_dir)?;
+        Some((h.rel.clone(), h.line.as_ref()?.0))
+    }
+
+    /// Ask for the lines around the hit under the cursor (once per hit), and
+    /// take what a worker read.
+    fn poll_preview(&mut self) -> bool {
+        if !self.preview_on {
+            return false;
+        }
+        let key = self.preview_key();
+        if let Some(key) = key.filter(|k| Some(k) != self.pv.want.as_ref()) {
+            self.pv.stop.store(true, Ordering::Relaxed);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            // the exact path, as F3 opens it (`foo.` is not `foo`)
+            let path = crate::platform::exact(&self.root.join(&key.0));
+            let (k, s) = (key.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let got =
+                    read_window_until(&path, k.1, PREVIEW_BEFORE, PREVIEW_AFTER, &s).map(|w| {
+                        Window {
+                            key: k.clone(),
+                            ..w
+                        }
+                    });
+                let _ = tx.send((k, got));
+            });
+            self.pv.want = Some(key);
+            self.pv.stop = stop;
+            self.pv.rx = Some(rx);
+        }
+        let Some(rx) = &self.pv.rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(got) => {
+                self.pv.rx = None;
+                if Some(&got.0) == self.pv.want.as_ref() {
+                    self.pv.got = Some(got);
+                    return true;
+                }
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.pv.rx = None;
+                false
+            }
+        }
+    }
+
+    /// The lines around the hit under the cursor, once read.
+    pub fn preview(&self) -> Option<&Window> {
+        self.preview_result()?.as_ref().ok()
+    }
+
+    /// What the preview of the hit under the cursor came to.
+    fn preview_result(&self) -> Option<&Result<Window, String>> {
+        let key = self.preview_key()?;
+        match &self.pv.got {
+            Some((k, got)) if *k == key => Some(got),
+            _ => None,
+        }
+    }
+
+    /// Show `w` as read (tests).
+    #[cfg(test)]
+    pub fn set_window(&mut self, w: Window) {
+        self.pv.want = Some(w.key.clone());
+        self.pv.got = Some((w.key.clone(), Ok(w)));
+    }
+
+    fn poll_hits(&mut self) -> bool {
         let mut changed = false;
         if self.state == State::Waiting {
             self.try_start();
@@ -613,10 +827,133 @@ pub fn render_with(
     hint: &str,
     local: LocalFn,
 ) {
+    let area = frame.area();
+    if view.preview_on && view.preview_full {
+        // the whole page: no split, so any width
+        render_preview(frame, area, view, theme, hint);
+        return;
+    }
+    if !view.preview_on || area.width < MIN_SPLIT {
+        render_results(frame, area, view, theme, hint, local);
+        return;
+    }
+    let half = area.width / 2;
+    let left = ratatui::layout::Rect {
+        width: half,
+        ..area
+    };
+    let right = ratatui::layout::Rect {
+        x: area.x + half,
+        width: area.width - half,
+        ..area
+    };
+    let (results, preview) = if view.results_left {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    render_results(frame, results, view, theme, hint, local);
+    render_preview(frame, preview, view, theme, "");
+}
+
+/// A page narrower than this shows the results only.
+const MIN_SPLIT: u16 = 100;
+
+/// The lines around the hit under the cursor, numbered, its line marked and
+/// the text matched in every line marked.
+fn render_preview(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    view: &SearchView,
+    theme: &crate::theme::Theme,
+    hint: &str,
+) {
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, Paragraph};
-    let area = frame.area();
+    let base = Style::default().fg(theme.fg).bg(theme.bg);
+    let title = match view.current() {
+        Some(h) => match &h.line {
+            Some((n, _)) => format!(" {}:{n} ", clean(&h.rel.to_string_lossy())),
+            None => format!(" {} ", clean(&h.rel.to_string_lossy())),
+        },
+        None => String::new(),
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border).bg(theme.bg))
+        .title(
+            crate::ui::fit_width(&title, area.width.saturating_sub(2) as usize)
+                .trim_end()
+                .to_string(),
+        )
+        .style(base);
+    if !hint.is_empty() {
+        block = block.title_bottom(format!(" {hint} "));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let (h, w) = (inner.height as usize, inner.width as usize);
+    let lines: Vec<Line> = match view.preview_result() {
+        None if view.preview_key().is_some() => {
+            vec![Line::styled(crate::i18n::t("읽는 중…", "Reading…"), base)]
+        }
+        None => Vec::new(),
+        Some(Err(e)) => vec![Line::styled(clean(e), base)],
+        Some(Ok(win)) => {
+            let at = win.key.1.saturating_sub(win.first);
+            let start = at
+                .saturating_sub(h / 3)
+                .min(win.lines.len().saturating_sub(h));
+            let digits = (win.first + win.lines.len()).max(1).to_string().len();
+            let mark = base.fg(theme.selected).add_modifier(Modifier::BOLD);
+            let here = Style::default().fg(theme.cursor_fg).bg(theme.cursor_bg);
+            win.lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(h)
+                .map(|(i, text)| {
+                    let n = win.first + i;
+                    let num = format!("{n:>digits$} │ ");
+                    let shown = clean(&text.replace('\t', "    "));
+                    let spans = view
+                        .pv
+                        .needle
+                        .as_ref()
+                        .map(|nd| nd.spans(&shown))
+                        .unwrap_or_default();
+                    let row = crate::ui::fit_width(&format!("{num}{shown}"), w);
+                    let at_num = num.chars().count();
+                    let num_style = if i == at { here } else { base.fg(theme.border) };
+                    let mut out = vec![Span::styled(
+                        row.chars().take(at_num).collect::<String>(),
+                        num_style,
+                    )];
+                    let rest: String = row.chars().skip(at_num).collect();
+                    for (piece, on) in marked(&rest, 0, &shown, &spans) {
+                        out.push(Span::styled(piece, if on { mark } else { base }));
+                    }
+                    Line::from(out)
+                })
+                .collect()
+        }
+    };
+    frame.render_widget(Paragraph::new(lines).style(base), inner);
+}
+
+/// The results list in `area`.
+fn render_results(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    view: &mut SearchView,
+    theme: &crate::theme::Theme,
+    hint: &str,
+    local: LocalFn,
+) {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph};
     let base = Style::default().fg(theme.fg).bg(theme.bg);
     let mut title = format!(
         "{}: {}",
@@ -719,6 +1056,10 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             rx,
             launch: None,
+            preview_on: false,
+            preview_full: false,
+            results_left: true,
+            pv: PreviewState::default(),
         };
         (view, tx)
     }
@@ -846,6 +1187,127 @@ mod tests {
         let buf = t.backend().buffer().clone();
         assert!(buf[(x, 2)].modifier.contains(Modifier::UNDERLINED));
         assert_eq!(buf[(x, 2)].bg, theme.cursor_bg);
+    }
+
+    #[test]
+    fn a_window_of_lines_around_a_line_is_read() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("w.txt");
+        let body: String = (1..=50).map(|i| format!("l{i}\r\n")).collect();
+        std::fs::write(&p, body).unwrap();
+        let w = read_window(&p, 20, 3, 2).unwrap();
+        assert_eq!(w.first, 17);
+        assert_eq!(w.lines, ["l17", "l18", "l19", "l20", "l21", "l22"]);
+        let w = read_window(&p, 2, 5, 1).unwrap();
+        assert_eq!((w.first, w.lines.len()), (1, 3));
+        let w = read_window(&p, 50, 1, 9).unwrap();
+        assert_eq!(w.lines, ["l49", "l50"]);
+        // jamo Hangul comes composed, as the search matched it
+        std::fs::write(&p, "\u{1112}\u{1161}\u{11ab}\n").unwrap();
+        assert_eq!(read_window(&p, 1, 0, 0).unwrap().lines, ["한"]);
+        std::fs::write(&p, b"a\0b").unwrap();
+        assert!(read_window(&p, 1, 1, 1).is_err(), "binary");
+        assert!(read_window(&t.path().join("gone"), 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn the_preview_follows_the_cursor() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a.txt"), "x\nneedle a\n").unwrap();
+        std::fs::write(t.path().join("b.txt"), "needle b\n").unwrap();
+        let mut v = SearchView::spawn_flagged(
+            t.path().to_path_buf(),
+            "*".into(),
+            Some("needle".into()),
+            false,
+            Flags::default(),
+            slots(2).0,
+        )
+        .unwrap();
+        wait(&mut v);
+        // the sort keeps the cursor on the hit it was on: start at the top
+        v.home();
+        let shown = |v: &mut SearchView| {
+            let start = Instant::now();
+            loop {
+                v.poll();
+                if let Some(w) = v.preview() {
+                    return w.clone();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let w = shown(&mut v);
+        assert!(w.lines.contains(&"needle a".to_string()), "{w:?}");
+        v.move_by(1);
+        assert!(
+            v.preview().is_none(),
+            "the old one is not shown for the new line"
+        );
+        let w = shown(&mut v);
+        assert_eq!(w.lines, ["needle b"]);
+    }
+
+    #[test]
+    fn a_wide_page_shows_the_preview_beside_the_results_on_the_other_side() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut h = hit("a.txt", Some((3, "the needle line")));
+        h.spans = vec![(4, 10)];
+        let mut v = view_with(vec![h], State::Done(Summary::default()));
+        v.preview_on = true;
+        v.set_window(Window {
+            key: (PathBuf::from("a.txt"), 3),
+            first: 2,
+            lines: vec!["before".into(), "the needle line".into(), "after".into()],
+        });
+        let rows = drawn(&mut v, 120, 8);
+        let right = |r: &String| r.chars().skip(60).collect::<String>();
+        assert!(
+            rows.iter()
+                .any(|r| right(r).contains("3 │ the needle line")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|r| right(r).contains("2 │ before")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.chars().take(60).collect::<String>().contains("a.txt:3"))
+        );
+        // the results on the right when the right panel is the active one
+        v.results_left = false;
+        let rows = drawn(&mut v, 120, 8);
+        assert!(
+            rows.iter().any(|r| right(r).contains("a.txt:3")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| {
+            r.chars()
+                .take(60)
+                .collect::<String>()
+                .contains("3 │ the needle line")
+        }));
+        // the preview on the whole page
+        v.preview_full = true;
+        let rows = drawn(&mut v, 120, 8);
+        assert!(
+            !rows.iter().any(|r| r.contains("a.txt:3  the")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("3 │ the needle line")));
+        // a narrow page has no room beside: the results only, but the
+        // whole-page preview still works, its hint at the bottom
+        let rows = drawn(&mut v, 80, 8);
+        assert!(
+            rows.iter().any(|r| r.contains("3 │ the needle line")),
+            "{rows:#?}"
+        );
+        assert!(rows[7].contains("Esc"), "{rows:#?}");
+        v.preview_full = false;
+        let rows = drawn(&mut v, 80, 8);
+        assert!(!rows.iter().any(|r| r.contains("│ before")), "{rows:#?}");
     }
 
     #[test]
@@ -1329,6 +1791,22 @@ mod tests {
                 text,
                 "{rel}"
             );
+            // the preview reads that file too, not the one without the dot
+            v.cursor = v
+                .hits
+                .iter()
+                .position(|h| h.rel == std::path::Path::new(rel))
+                .unwrap();
+            let start = Instant::now();
+            let lines = loop {
+                v.poll();
+                if let Some(w) = v.preview() {
+                    break w.lines.clone();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(lines, [text], "{rel}");
         }
     }
 
