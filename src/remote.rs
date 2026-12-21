@@ -205,6 +205,21 @@ pub const FOLLOW_READY: &str = "hdir-follow-ready";
 /// `tail -F` (macOS) waits for it without a word.
 pub const FOLLOW_MISSING: &str = "hdir-follow-missing";
 
+/// Wrap `cmd` (one command, without a trailing `&`) so that it ends when the
+/// script's stdin closes (HDIR-252). sshd sends no SIGHUP when the local ssh
+/// is killed, so a quiet program would stay on the server until its next
+/// write hit EPIPE. The watcher holds stdin on fd 3: `read` is a builtin, so
+/// no helper process is left when the watcher is killed after the program
+/// ended by itself. The script exits with the program's status.
+pub fn until_stdin_closes(cmd: &[u8]) -> Vec<u8> {
+    cat(&[
+        b"exec 3<&0; ",
+        cmd,
+        b" & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
+c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
+    ])
+}
+
 /// The remote command that follows `path` (`tail -F` of the last 200 lines).
 /// It needs ssh's stdin to be a pipe that is held open and never written to:
 /// closing it is the stop signal, so nothing stays behind on the server
@@ -226,12 +241,9 @@ pub fn follow_cmd(path: &[u8]) -> Vec<u8> {
             .as_bytes(),
         &q,
         format!(" ] || echo {FOLLOW_MISSING} >&2; ").as_bytes(),
-        b"exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
-        &q,
         // once tail is over its pid may be another process: the waiting
-        // group must not signal it later
-        b" & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & c=$!; ",
-        b"wait $p; r=$?; kill $c 2>/dev/null; exit $r",
+        // group must not signal it later (see `until_stdin_closes`)
+        &until_stdin_closes(&cat(&[b"LC_ALL=C tail -n 200 -F -- ", &q])),
     ]);
     cat(&[b"sh -c ", &sh_quote(&script)])
 }
@@ -1273,7 +1285,7 @@ mod tests {
         let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
         for part in [
             "exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
-            " & p=$!; { cat <&3; kill $p; } >/dev/null 2>&1 & c=$!; ",
+            " & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & ",
             // tail is over: nothing may signal its pid any more
             "wait $p; r=$?; kill $c 2>/dev/null; exit $r",
             "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; exec 3",
@@ -1282,6 +1294,17 @@ mod tests {
         }
         // a dash path is only a path after `--`
         assert!(script.contains("-F -- '/var/log/x.log'"), "{script}");
+    }
+
+    #[test]
+    fn until_stdin_closes_runs_the_program_in_the_background_with_a_stdin_watcher() {
+        let s = String::from_utf8(until_stdin_closes(b"tail -F -- 'a b'")).unwrap();
+        assert_eq!(
+            s,
+            "exec 3<&0; tail -F -- 'a b' & p=$!; \
+{ while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
+c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
+        );
     }
 
     #[test]
@@ -1353,6 +1376,130 @@ mod tests {
                 .read_to_string(&mut err)
                 .unwrap();
             assert!(err.contains(FOLLOW_READY), "{err}");
+        }
+
+        fn shells() -> Vec<&'static str> {
+            let mut v = vec!["sh"];
+            if std::path::Path::new("/usr/bin/dash").exists()
+                || std::path::Path::new("/bin/dash").exists()
+            {
+                v.push("dash");
+            }
+            v
+        }
+
+        /// A `tail` first on PATH: writes its pid to `pid`, then `body`.
+        /// Written to `x.tmp` and renamed (never ETXTBSY).
+        fn fake_tail(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let tmp = bin.join("x.tmp");
+            let text = format!(
+                "#!/bin/sh\necho $$ > '{}'\n{body}\n",
+                dir.join("pid").display()
+            );
+            std::fs::write(&tmp, text).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, bin.join("tail")).unwrap();
+            bin
+        }
+
+        fn run_with(shell: &str, bin: &std::path::Path, script: &[u8]) -> std::process::Child {
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            Command::new(shell)
+                .arg("-c")
+                .arg(String::from_utf8(script.to_vec()).unwrap())
+                .env("PATH", path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        /// The exit code, or kill and fail after `secs`.
+        fn wait_within(child: &mut std::process::Child, secs: u64) -> Option<i32> {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                if let Some(st) = child.try_wait().unwrap() {
+                    return st.code();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            panic!("the script did not end");
+        }
+
+        fn pid_of(dir: &std::path::Path) -> i32 {
+            for _ in 0..500 {
+                if let Ok(t) = std::fs::read_to_string(dir.join("pid"))
+                    && let Ok(n) = t.trim().parse()
+                {
+                    return n;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("the fake tail did not start");
+        }
+
+        fn alive(pid: i32) -> bool {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        }
+
+        fn gone_within(pid: i32, secs: u64) -> bool {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                if !alive(pid) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        }
+
+        #[test]
+        fn closing_stdin_kills_a_quiet_tail_and_ends_the_script() {
+            for shell in shells() {
+                let t = tempfile::tempdir().unwrap();
+                let bin = fake_tail(t.path(), "exec sleep 60");
+                let log = t.path().join("a.log");
+                std::fs::write(&log, "x\n").unwrap();
+                let script = until_stdin_closes(b"tail -F -- 'a.log'");
+                let mut child = run_with(shell, &bin, &script);
+                let pid = pid_of(t.path());
+                assert!(alive(pid), "{shell}");
+                drop(child.stdin.take());
+                wait_within(&mut child, 10);
+                assert!(gone_within(pid, 10), "{shell}: the tail is gone");
+
+                // the whole follow command, too
+                let _ = std::fs::remove_file(t.path().join("pid"));
+                let cmd = follow_cmd(log.as_os_str().as_encoded_bytes());
+                let mut child = run_with(shell, &bin, &cmd);
+                let pid = pid_of(t.path());
+                drop(child.stdin.take());
+                wait_within(&mut child, 10);
+                assert!(gone_within(pid, 10), "{shell}: follow_cmd leaves no tail");
+            }
+        }
+
+        #[test]
+        fn the_status_of_a_program_that_ends_by_itself_comes_back() {
+            for shell in shells() {
+                let t = tempfile::tempdir().unwrap();
+                let bin = fake_tail(t.path(), "exit 7");
+                let script = until_stdin_closes(b"tail -F x");
+                let mut child = run_with(shell, &bin, &script);
+                // stdin stays open: the program's end alone ends the script
+                assert_eq!(wait_within(&mut child, 10), Some(7), "{shell}");
+                drop(child.stdin.take());
+            }
         }
 
         #[test]
