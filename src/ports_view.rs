@@ -58,10 +58,21 @@ pub enum Reply {
 
 type Source = Box<dyn Fn() -> Receiver<Snapshot> + Send>;
 
+/// What ending a process and reading its folder mean for a pane that is not
+/// about this computer (a server): the pane hands them to this instead of
+/// running local commands.
+pub trait ProcOps: Send + Sync {
+    /// Ask `pid` (listed as `name`) to end, if it is still that process.
+    fn kill(&self, pid: u32, name: &str) -> Result<(), String>;
+    /// The working folder of `pid`.
+    fn cwd(&self, pid: u32) -> Result<PathBuf, String>;
+}
+
 pub struct PortsPane {
     source: Source,
     runner: Arc<dyn Runner>,
     platform: Platform,
+    ops: Option<Arc<dyn ProcOps>>,
     own_pid: u32,
     rows: Vec<PortRow>,
     /// Indexes into `rows` that pass the filter.
@@ -112,6 +123,7 @@ impl PortsPane {
             source,
             runner,
             platform,
+            ops: None,
             own_pid: std::process::id(),
             rows: Vec::new(),
             order: Vec::new(),
@@ -129,6 +141,12 @@ impl PortsPane {
             full: false,
             focused: false,
         }
+    }
+
+    /// Let `ops` end processes and read folders (a server's pane).
+    pub fn with_ops(mut self, ops: Arc<dyn ProcOps>) -> Self {
+        self.ops = Some(ops);
+        self
     }
 
     /// Collect again; the rows stay on screen until the new ones arrive.
@@ -234,8 +252,12 @@ impl PortsPane {
             Arc::clone(&self.runner),
             self.platform,
         );
+        let ops = self.ops.clone();
         std::thread::spawn(move || {
-            let result = ports::cwd_of(platform, pid, runner.as_ref());
+            let result = match &ops {
+                Some(ops) => ops.cwd(pid),
+                None => ports::cwd_of(platform, pid, runner.as_ref()),
+            };
             let _ = tx.send(Reply::Cwd { panel, result });
         });
         true
@@ -250,8 +272,12 @@ impl PortsPane {
         let name = name.to_string();
         let (tx, runner) = (self.reply_tx.clone(), Arc::clone(&self.runner));
         let (platform, own) = (self.platform, self.own_pid);
+        let ops = self.ops.clone();
         std::thread::spawn(move || {
-            let result = ports::kill_process(platform, pid, own, &name, runner.as_ref());
+            let result = match &ops {
+                Some(ops) => ops.kill(pid, &name),
+                None => ports::kill_process(platform, pid, own, &name, runner.as_ref()),
+            };
             let _ = tx.send(Reply::Killed { pid, result });
         });
         true
@@ -770,6 +796,57 @@ mod tests {
         assert!(p.loading());
         assert!(p.tick());
         p
+    }
+
+    #[test]
+    fn a_pane_with_ops_hands_kill_and_cwd_to_them_not_to_local_commands() {
+        struct Ops(Mutex<Vec<String>>);
+        impl ProcOps for Ops {
+            fn kill(&self, pid: u32, name: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push(format!("kill {pid} {name}"));
+                Ok(())
+            }
+            fn cwd(&self, pid: u32) -> Result<PathBuf, String> {
+                self.0.lock().unwrap().push(format!("cwd {pid}"));
+                Err("remote".into())
+            }
+        }
+        let spy = Arc::new(Spy::default());
+        let ops = Arc::new(Ops(Mutex::new(Vec::new())));
+        let mut p = pane_with(sample(), Arc::clone(&spy), Platform::Linux)
+            .with_ops(Arc::clone(&ops) as Arc<dyn ProcOps>);
+        assert!(p.start_kill(42, "Node 서버"));
+        let start = std::time::Instant::now();
+        let reply = loop {
+            if let Some(r) = p.take_reply() {
+                break r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(
+            reply,
+            Reply::Killed {
+                pid: 42,
+                result: Ok(())
+            }
+        );
+        assert!(p.start_cwd(7, 0));
+        let reply = loop {
+            if let Some(r) = p.take_reply() {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(
+            reply,
+            Reply::Cwd {
+                panel: 0,
+                result: Err("remote".into())
+            }
+        );
+        assert_eq!(*ops.0.lock().unwrap(), ["kill 42 Node 서버", "cwd 7"]);
+        assert!(spy.asked.lock().unwrap().is_empty(), "no local command ran");
     }
 
     fn pane() -> PortsPane {

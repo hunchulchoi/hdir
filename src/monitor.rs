@@ -79,6 +79,8 @@ pub struct Snapshot {
     /// The processes were not asked for this time: `procs` is empty and the
     /// pane keeps the ones it had.
     pub procs_skipped: bool,
+    /// What this machine could not tell (a server without some tool).
+    pub notes: Vec<String>,
 }
 
 impl Snapshot {
@@ -347,6 +349,7 @@ impl Sampler for SysinfoSampler {
             procs: procs_list,
             error: None,
             procs_skipped: !procs,
+            notes: Vec::new(),
         }
     }
 }
