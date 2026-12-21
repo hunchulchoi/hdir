@@ -1226,6 +1226,14 @@ fn current_uid() -> u32 {
     0
 }
 
+/// An action the panels' state refuses (an archive, a found-files list):
+/// the info column does not offer it. The same two predicates the key
+/// handler answers with, so they cannot drift.
+fn third_refused(action: Action, arch: (bool, bool), list: (bool, bool)) -> bool {
+    archive_block(action, arch.0, arch.1).is_some()
+        || crate::feed::list_block(action, list.0, list.1).is_some()
+}
+
 /// Why an action is not done inside (or into) an archive panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveBlock {
@@ -1519,6 +1527,9 @@ pub struct App {
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
+    /// The info column toggle of this run (`ThirdColumn`): `None` follows
+    /// `[ui] third_column`.
+    third_override: Option<bool>,
     /// Width of the last drawn screen; Quick View needs room for two halves.
     term_width: u16,
     term_height: u16,
@@ -1980,6 +1991,7 @@ impl App {
             next_load_id: 0,
             page_height: 1,
             quick_view: false,
+            third_override: None,
             term_width: 80,
             term_height: 24,
             perm_records: None,
@@ -7421,6 +7433,7 @@ impl App {
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
+            Action::ThirdColumn => self.toggle_third_column(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),
@@ -7636,7 +7649,7 @@ impl App {
     /// A preview is on screen (Dev's area or Quick View's half), so it is
     /// worth computing. Otherwise nothing is read.
     fn preview_enabled(&self) -> bool {
-        self.mode == Mode::Dev || self.quick_live()
+        self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted()
     }
 
     /// A preview is wanted and has not arrived yet.
@@ -9029,6 +9042,141 @@ impl App {
             "Column set {}/{total}",
             next + 1
         ));
+    }
+
+    /// `[ui]` settings, or what the toggle made of them this run.
+    fn third_setting(&self) -> (config::ThirdColumn, u16) {
+        let ui = &self.settings.ui;
+        match self.third_override {
+            Some(true) => (config::ThirdColumn::On, ui.third_column_min_width),
+            Some(false) => (config::ThirdColumn::Off, ui.third_column_min_width),
+            None => (ui.third_column, ui.third_column_min_width),
+        }
+    }
+
+    /// Width the info column would have, whatever covers the screen: none in
+    /// Dev mode or while a side pane (log follow, disk usage, monitor) takes
+    /// a panel's half.
+    fn third_wanted_width(&self) -> u16 {
+        if self.mode != Mode::Classic
+            || self.follow.is_some()
+            || self.du.is_some()
+            || self.monitor.is_some()
+        {
+            return 0;
+        }
+        let (setting, min) = self.third_setting();
+        ui::third_width(self.term_width, setting, min)
+    }
+
+    /// A full-screen view covers the panels (the column is part of them).
+    fn third_covered(&self) -> bool {
+        self.tree.is_some()
+            || self.screen.as_ref().is_some_and(|s| !s.is_modal())
+            || self.viewer.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+            || self.rename.is_some()
+    }
+
+    /// Width of the info column on screen now (0: not shown).
+    fn third_width_now(&self) -> u16 {
+        if self.third_covered() {
+            0
+        } else {
+            self.third_wanted_width()
+        }
+    }
+
+    /// The column's preview is worth computing. The viewer keeps the answer
+    /// so that closing it on the same file needs no second read.
+    fn third_preview_wanted(&self) -> bool {
+        self.third_wanted_width() > 0
+            && (self.viewer.is_some() || !self.third_covered())
+            && !self.third_remote()
+    }
+
+    /// The active panel is an ssh one: reading a file there costs a round
+    /// trip per cursor stop, which only Quick View (asked for) does.
+    fn third_remote(&self) -> bool {
+        self.active_panel().location.session().is_some()
+    }
+
+    /// What the commands of the info column depend on.
+    fn third_situation(&self) -> crate::third::Situation {
+        use crate::third::{Place, Situation};
+        let in_trash = self.trash_views[self.active].is_some();
+        let p = self.active_panel();
+        let place = if p.location.is_archive() {
+            Place::InArchive
+        } else if p.location.session().is_none()
+            && p.current().is_some_and(|e| {
+                e.kind == EntryKind::File && crate::archive::kind_of(&e.name).is_some()
+            })
+        {
+            Place::OnArchive
+        } else {
+            Place::Plain
+        };
+        Situation {
+            ctx: if in_trash {
+                Context::Trash
+            } else {
+                Context::Panel
+            },
+            selected: if in_trash { 0 } else { p.selected.len() },
+            place,
+            on_parent: !in_trash && p.current().is_some_and(|e| e.kind == EntryKind::Parent),
+            other_local: matches!(self.other_panel().location, Location::Local),
+        }
+    }
+
+    /// The `(key, label)` rows of the info column.
+    fn third_commands(&self) -> Vec<(String, String)> {
+        crate::third::context_commands(
+            &self.settings.keymap,
+            &self.settings.leader,
+            &self.third_situation(),
+            &|a| {
+                let (here, other) = (self.active_panel(), self.other_panel());
+                third_refused(
+                    a,
+                    (here.location.is_archive(), other.location.is_archive()),
+                    (here.is_list(), other.is_list()),
+                )
+            },
+        )
+    }
+
+    fn toggle_third_column(&mut self) {
+        if self.mode != Mode::Classic {
+            self.status = Some(
+                crate::i18n::t(
+                    "정보 열은 클래식 화면에만 있음",
+                    "The info column is only in the Classic screen",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (setting, min) = self.third_setting();
+        let on = ui::third_width(self.term_width, setting, min) > 0;
+        self.third_override = Some(!on);
+        // what the screen does now, not what was asked for
+        self.status = Some(if on {
+            crate::i18n::t("정보 열 꺼짐", "Info column off").into()
+        } else if self.third_width_now() > 0 {
+            crate::i18n::t("정보 열 켜짐", "Info column on").into()
+        } else {
+            crate::i18n::t(
+                "정보 열 켬 (지금은 창 너비나 화면 때문에 숨겨짐)",
+                "Info column on (hidden for now: window width or screen)",
+            )
+            .into()
+        });
+        self.preview_refresh();
     }
 
     fn toggle_quick_view(&mut self) {
@@ -13415,6 +13563,12 @@ impl App {
             None
         };
         let themes = [self.panel_theme(0), self.panel_theme(1)];
+        let third_w = self.third_width_now();
+        let third_rows = if third_w > 0 {
+            self.third_commands()
+        } else {
+            Vec::new()
+        };
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -13448,6 +13602,11 @@ impl App {
                 self.settings.columns.get(self.panels[0].col_set),
                 self.settings.columns.get(self.panels[1].col_set),
             ],
+            third: (third_w > 0).then_some(ui::ThirdView {
+                width: third_w,
+                commands_only: quick || self.third_remote(),
+                commands: &third_rows,
+            }),
         };
         let feed = self.search_feed_keys();
         let follow_full = self.follow_full();
@@ -29842,6 +30001,32 @@ mod tests {
         }
 
         #[test]
+        fn the_third_column_makes_no_remote_preview_reads_but_keeps_its_commands() {
+            let (_t, mut app, f) = env();
+            serve_files(&f, "remote text\n");
+            app.preview_debounce = Duration::ZERO;
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            let before = cmds(&f).len();
+            let text = draw_app(&mut app, 200, 30).join("\n").replace(' ', "");
+            assert!(text.contains("┌명령"), "the column is on: {text}");
+            for _ in 0..20 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!app.preview_pending());
+            assert!(app.preview_shown().is_none());
+            assert_eq!(cmds(&f).len(), before, "no read over ssh");
+            let text = draw_app(&mut app, 200, 30).join("\n").replace(' ', "");
+            assert!(!text.contains("미리보기:"), "{text}");
+            // Quick View is the user's own opt-in: it still reads
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            wait_preview(&mut app);
+            assert!(cmds(&f).len() > before);
+        }
+
+        #[test]
         fn remote_preview_is_not_confused_with_a_local_file_of_the_same_path() {
             let (_t, mut app, f) = env();
             serve_files(&f, "remote text\n");
@@ -39883,6 +40068,13 @@ mod tests {
                 assert!(f.app.status.is_some(), "{a:?} says why");
                 assert!(f.app.panels[0].is_list(), "{a:?}");
             }
+            // the leader menu runs the same check: \ x n
+            f.app.status = None;
+            for c in ['\\', 'x', 'n'] {
+                press(&mut f.app, KeyCode::Char(c));
+            }
+            assert!(f.app.dialog.is_none(), "no new file in a list");
+            assert!(f.app.status.is_some(), "says why");
             assert!(f.app.task.is_none() && f.app.compare.is_none() && f.app.dircmp.is_none());
         }
 
@@ -42586,6 +42778,8 @@ mod tests {
     mod key_hint_popup;
     #[path = "leader_tests.rs"]
     mod leader_menu;
+    #[path = "third_tests.rs"]
+    mod third_column;
 
     mod disk_usage {
         use super::*;

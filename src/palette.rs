@@ -46,10 +46,11 @@ pub fn offer(action: Action) -> Offer {
         | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
         | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
-        | QuickView | FollowLog | DiskUsage | Monitor | CycleColumns | CopyPath | Pack
-        | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
-        | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
+        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | CycleColumns | CopyPath
+        | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList
+        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu
+        | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -134,6 +135,7 @@ pub const ORDER: &[Action] = &{
         ToggleHidden,
         CycleColumns,
         QuickView,
+        ThirdColumn,
         FollowLog,
         DiskUsage,
         Monitor,
@@ -533,6 +535,7 @@ mod tests {
             CompareFiles,
             CompareDirs,
             QuickView,
+            ThirdColumn,
             FollowLog,
             DiskUsage,
             Monitor,
@@ -1082,14 +1085,11 @@ mod tests {
                 for _ in 0..30 {
                     press(&mut p, KeyCode::Down);
                 }
-                // a long label is shortened with `…` in 60 columns: its
-                // start is enough to find the row
-                let label = p.current().unwrap().label;
-                let want: String = label.chars().take(8).collect();
+                let want = p.current().unwrap().label;
                 let (rows, _) = drawn(&mut p, 60, 12);
                 assert_eq!(rows.len(), 12);
                 assert!(
-                    rows.iter().any(|r| r.contains(&want)),
+                    rows.iter().any(|r| r.contains(want)),
                     "{lang:?} {want}: {rows:?}"
                 );
                 assert!(rows[0].contains('┌'), "{rows:?}");

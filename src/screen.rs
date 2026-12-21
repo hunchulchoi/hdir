@@ -478,6 +478,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "빠른 보기 (반대편 패널에 미리보기)",
             "Quick view (preview in the other panel)",
         ),
+        Action::ThirdColumn => (
+            "정보 열 켜고 끄기 (미리보기·명령, 넓은 화면)",
+            "Info column on or off (preview and commands, wide screens)",
+        ),
         Action::FollowLog => (
             "로그 따라가기 (tail -f, 커서 파일)",
             "Follow the file as it grows (tail -f)",

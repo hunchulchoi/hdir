@@ -112,6 +112,9 @@ pub enum Action {
     /// Preview the cursor entry in the other panel's place (Total Commander's
     /// Quick View).
     QuickView,
+    /// Show / hide the info column (preview and commands) right of the
+    /// panels for this run. No default key: the leader menu `\ v t`.
+    ThirdColumn,
     /// Follow the cursor file as it grows (`tail -f`) in the other panel's
     /// place: open, switch to another file, or close (Shift+F3, Alt+V).
     FollowLog,
@@ -2152,6 +2155,26 @@ mod tests {
         let (km, warns) = build(&cfg("[keys.menu]\ncancel = \"q\"\n"));
         assert!(warns.is_empty(), "{warns:?}");
         assert_eq!(look(&km, Context::Menu, KeyCode::Esc, NONE), None);
+    }
+
+    #[test]
+    fn third_column_is_a_named_action_with_no_default_key() {
+        assert_eq!(Action::from_name("third_column"), Some(Action::ThirdColumn));
+        assert_eq!(Action::ThirdColumn.name(), "third_column");
+        for preset in ["mdir", "classic", "vim"] {
+            if let Some(km) = Keymap::preset(preset) {
+                for ctx in [Context::Panel, Context::Trash] {
+                    assert!(km.keys_for(ctx, Action::ThirdColumn).is_empty(), "{preset}");
+                }
+            }
+        }
+        // a user may bind one
+        let (km, warns) = build(&cfg("[keys.bind]\nthird_column = [\"Ctrl+B\"]\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            look(&km, Context::Panel, KeyCode::Char('b'), CTRL),
+            Some(Action::ThirdColumn)
+        );
     }
 
     #[test]
