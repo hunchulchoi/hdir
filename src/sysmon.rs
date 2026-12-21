@@ -268,6 +268,8 @@ mod tests {
             local_plan(&v(&["./btop", "htop"]), false, &|_| true),
             LocalPlan::Run(v(&["htop"]))
         );
+        // `/opt/...` has no drive, so Windows does not count it as absolute
+        #[cfg(unix)]
         assert_eq!(
             local_plan(&v(&["/opt/m/btop -x"]), false, &|_| true),
             LocalPlan::Run(v(&["/opt/m/btop", "-x"]))
