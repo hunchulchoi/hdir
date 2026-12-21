@@ -443,6 +443,7 @@ mod tests {
 
     /// `ok`: whether `setxattr` worked. Linux must support `user.*` here;
     /// elsewhere a file system without them skips the test.
+    #[cfg(unix)]
     fn supported(ok: bool) -> bool {
         if !ok {
             if cfg!(target_os = "linux") {

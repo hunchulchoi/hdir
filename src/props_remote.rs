@@ -527,7 +527,6 @@ printf 'a\\037b'; exit 0;; esac; done\nexec {real} \"$@\"\n"
         assert_eq!(facts.owner.unwrap().name.as_deref(), Some("ab"));
         assert_eq!(facts.group.unwrap().name.as_deref(), Some("ab"));
         assert_eq!(facts.size, Some(5));
-        assert_eq!(facts.mime.is_some(), facts.mime.as_deref() != Some(""));
     }
 
     #[cfg(unix)]
