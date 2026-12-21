@@ -104,6 +104,8 @@ pub struct Config {
     pub rsync: Option<toml::Value>,
     /// `[ui]`, read leniently by [`resolve_ui`].
     pub ui: Option<toml::Value>,
+    /// `[monitor]`, read leniently by [`resolve_monitor`].
+    pub monitor: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -560,6 +562,59 @@ pub fn resolve_rsync(v: Option<&toml::Value>) -> (crate::rsync::RsyncConfig, Vec
     (out, warnings)
 }
 
+/// `[monitor]`: `command` and `remote_command`, each a string or a list of
+/// strings (the programs to try in turn, see [`crate::sysmon`]). Wrong
+/// types are warned about and ignored one by one.
+pub fn resolve_monitor(v: Option<&toml::Value>) -> (crate::sysmon::MonitorConfig, Vec<String>) {
+    let mut out = crate::sysmon::MonitorConfig::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: monitor는 [monitor] 표여야 함, 무시",
+            "config: monitor must be a [monitor] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        let slot = match key.as_str() {
+            "command" => &mut out.command,
+            "remote_command" => &mut out.remote_command,
+            other => {
+                warnings.push(crate::tr!(
+                    "config: [monitor]의 알 수 없는 키 '{other}' 무시",
+                    "config: ignoring unknown [monitor] key '{other}'"
+                ));
+                continue;
+            }
+        };
+        let items: Vec<&toml::Value> = match val {
+            toml::Value::Array(a) => a.iter().collect(),
+            one => vec![one],
+        };
+        let mut bad = false;
+        for item in items {
+            match item.as_str().map(str::trim) {
+                Some(s) if !s.is_empty() && !s.contains(['\0', '\n', '\r']) => {
+                    slot.push(s.to_string())
+                }
+                // an empty string is "nothing", not a mistake
+                Some("") => {}
+                _ => bad = true,
+            }
+        }
+        if bad {
+            warnings.push(crate::tr!(
+                "config: [monitor] {key}는 문자열 또는 문자열 배열이어야 함, 틀린 항목 무시",
+                "config: [monitor] {key} must be a string or an array of strings, bad entries ignored"
+            ));
+        }
+    }
+    (out, warnings)
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -595,6 +650,8 @@ pub struct Settings {
     pub rsync: crate::rsync::RsyncConfig,
     /// How the terminal is driven (`[ui]`).
     pub ui: UiConfig,
+    /// The external system monitor to launch (`[monitor]`).
+    pub monitor: crate::sysmon::MonitorConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -723,6 +780,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (ui, w) = resolve_ui(config.ui.as_ref());
     warnings.extend(w);
+    let (monitor, w) = resolve_monitor(config.monitor.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -743,6 +802,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         dir_jump,
         rsync,
         ui,
+        monitor,
         warnings,
     }
 }
@@ -1177,6 +1237,36 @@ cmd = "x {}"
         assert!(!s.rsync.enabled);
         assert_eq!(s.rsync.exclude, vec!["ok"]);
         assert_eq!(s.warnings.len(), 3, "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn monitor_setting_reads_a_string_or_a_list_and_warns_on_bad_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let def = load_settings(Some(tmp.path())).monitor;
+        assert!(def.command.is_empty() && def.remote_command.is_empty());
+
+        write_cfg(
+            tmp.path(),
+            "[monitor]\ncommand = \" btop --utf-force \"\nremote_command = [\"htop\", \"top\"]\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        assert_eq!(s.monitor.command, vec!["btop --utf-force"]);
+        assert_eq!(s.monitor.remote_command, vec!["htop", "top"]);
+
+        write_cfg(
+            tmp.path(),
+            "[monitor]\ncommand = 3\nremote_command = [\"ok\", 1, \" \"]\nunknown = true\n",
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.monitor.command.is_empty());
+        assert_eq!(s.monitor.remote_command, vec!["ok"]);
+        assert_eq!(s.warnings.len(), 3, "{:?}", s.warnings);
+
+        write_cfg(tmp.path(), "monitor = \"btop\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.monitor, Default::default());
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
     }
 
     #[test]

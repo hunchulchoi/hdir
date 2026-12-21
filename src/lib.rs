@@ -80,6 +80,7 @@ pub mod servers;
 pub mod session;
 pub mod splash;
 pub mod startup;
+pub mod sysmon;
 pub mod tasks;
 pub mod term;
 #[cfg(test)]

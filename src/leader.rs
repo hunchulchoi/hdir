@@ -297,6 +297,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::MultiRename => ("일괄 이름 변경", "Batch rename"),
         A::TrashView => ("휴지통", "Trash"),
         A::Monitor => ("모니터", "Monitor"),
+        A::SystemMonitor => ("시스템 모니터", "System monitor"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
         A::SelectAll => ("전체 선택", "Select all"),
@@ -448,6 +449,7 @@ fn panel_menu() -> Group {
             vec![
                 act('m', A::Monitor),
                 act('d', A::DiskUsage),
+                act('b', A::SystemMonitor),
                 act('l', A::FollowLog),
                 act('c', A::CompareFiles),
                 act('r', A::CompareDirs),
@@ -1040,6 +1042,10 @@ mod tests {
         assert_eq!(
             cmd_at(&l, Context::Panel, "xd"),
             Some(Cmd::Action(Action::DiskUsage))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "xb"),
+            Some(Cmd::Action(Action::SystemMonitor))
         );
         assert_eq!(
             cmd_at(&l, Context::Panel, "xl"),

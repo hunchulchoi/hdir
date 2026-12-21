@@ -102,6 +102,7 @@ fn run(
                         stop: !app.running
                             || app.has_pending_edit()
                             || app.has_pending_shell()
+                            || app.has_pending_monitor()
                             || app.has_pending_master()
                             || app.has_pending_run(),
                     }
@@ -119,6 +120,10 @@ fn run(
         }
         if app.has_pending_shell() {
             app.run_shell(|f| term::suspend(terminal, f));
+            dirty = true;
+        }
+        if app.has_pending_monitor() {
+            app.run_monitor(|f| term::suspend(terminal, f));
             dirty = true;
         }
         if app.has_pending_master() {

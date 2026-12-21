@@ -124,6 +124,10 @@ pub enum Action {
     /// it showed only the listening ports.
     #[serde(alias = "ports")]
     Monitor,
+    /// Suspend hdir and run btop (htop, top) on the terminal; on a server
+    /// panel it runs there over `ssh -t`. No default key: the leader menu
+    /// `\ x b` or the palette.
+    SystemMonitor,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).
@@ -2682,6 +2686,34 @@ mod follow_keys_tests {
         // the name of the first version (the ports pane) in a config file still works
         assert_eq!(Action::from_name("ports"), Some(Action::Monitor));
         let (_, warns) = build(&KeysConfig::default());
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn the_system_monitor_has_no_default_key_but_can_be_bound() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            assert!(
+                km.keys_for(Context::Panel, Action::SystemMonitor)
+                    .is_empty(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            Action::from_name("system_monitor"),
+            Some(Action::SystemMonitor)
+        );
+        assert_eq!(Action::SystemMonitor.name(), "system_monitor");
+        let (km, warns) = build(&cfg("[keys.bind]\nsystem_monitor = [\"Ctrl+W\"]\n"));
+        assert_eq!(
+            look(
+                &km,
+                Context::Panel,
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL
+            ),
+            Some(Action::SystemMonitor)
+        );
         assert!(warns.is_empty(), "{warns:?}");
     }
 
