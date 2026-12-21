@@ -564,7 +564,10 @@ pub fn zip_eocd_info<R: Read + std::io::Seek>(r: &mut R) -> Option<(u64, u64)> {
         }
         let mut entries = u64::from(u16::from_le_bytes([rec[10], rec[11]]));
         let mut size = u64::from(u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]));
-        if entries == 0xffff || size == u64::from(u32::MAX) {
+        // the crate's `may_be_zip64`: entries, directory size or directory
+        // offset saturated (the disk numbers play no part in it)
+        let offset = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+        if entries == 0xffff || size == u64::from(u32::MAX) || offset == u32::MAX {
             // zip64: the locator sits right before the record
             let wide = at
                 .checked_sub(20)
@@ -1709,6 +1712,27 @@ mod tests {
         let real = eocd_rec(500, 1 << 27, &fake);
         let mut c = std::io::Cursor::new(real);
         assert_eq!(super::zip_eocd_info(&mut c), Some((500, 1 << 27)));
+    }
+
+    #[test]
+    fn an_offset_of_all_ones_is_a_zip64_sign_too() {
+        // the zip crate reads the zip64 record when entries, size or offset
+        // is saturated: entries 5 and size 10 must not be believed then
+        let mut z64 = vec![0x50, 0x4b, 0x06, 0x06];
+        z64.extend([0u8; 28]);
+        z64.extend((1u64 << 40).to_le_bytes()); // entries
+        z64.extend((3u64 << 30).to_le_bytes()); // directory size
+        z64.extend([0u8; 8]);
+        let mut loc = vec![0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0];
+        loc.extend(7u64.to_le_bytes()); // the record sits after 7 junk bytes
+        loc.extend([1, 0, 0, 0]);
+        let mut eocd = eocd_rec(5, 10, &[]);
+        eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // offset
+        let file = [vec![9u8; 7], z64, loc, eocd].concat();
+        assert_eq!(
+            super::zip_eocd_info(&mut std::io::Cursor::new(file)),
+            Some((1 << 40, 3 << 30))
+        );
     }
 
     #[test]
