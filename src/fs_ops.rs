@@ -1996,6 +1996,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn make_file_joins_a_parent_with_a_trailing_separator() {
+        let t = tempdir().unwrap();
+        let parent = PathBuf::from(format!(
+            "{}{}",
+            t.path().display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        let p = make_file(&parent, "x").unwrap();
+        assert!(t.path().join("x").is_file(), "{}", p.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn make_file_refuses_names_windows_cannot_keep() {
+        let t = tempdir().unwrap();
+        for bad in ["CON", "nul.txt", "a:b", "x.", "x ", "a*b"] {
+            assert_eq!(
+                make_file(t.path(), bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn make_file_does_not_follow_a_broken_link() {

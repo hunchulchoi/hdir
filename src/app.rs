@@ -26737,6 +26737,16 @@ mod tests {
             assert!(app.dialog.is_none());
         }
         assert!(app.job.is_none() && app.task.is_none());
+        // Shift+F7 (new file) neither makes a file nor empties the trash
+        app.status = None;
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert!(app.dialog.is_none(), "{:?}", app.status);
+        assert!(app.job.is_none() && app.task.is_none());
+        assert_eq!(fake.trashed.lock().unwrap().len(), 1, "still in the trash");
+        assert!(
+            !crate::leader::Cmd::Action(Action::NewFile).fits(Context::Trash),
+            "the trash leader menu cannot reach it"
+        );
         alt_f8(&mut app); // already there: no reload, no change
         assert!(app.task.is_none());
     }

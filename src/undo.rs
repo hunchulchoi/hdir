@@ -168,6 +168,9 @@ fn apply_with(
                 .map_err(|e| crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         ),
         UndoOp::NewFile { path } => {
+            // the check and the removal are two steps: another program that
+            // writes the file in between loses what it wrote. Accepted: the
+            // file was made here moments ago, and Ctrl+Z is the user's own.
             let empty = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0);
             let res = if empty {
                 fs::remove_file(&path).map_err(|e| e.to_string())
@@ -400,8 +403,6 @@ fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: Batch
     }
 }
 
-/// Result of a remote undo. A dropped connection keeps the op for a retry;
-/// any other failure consumes it (the remote state is unknown).
 fn new_file_undone(path: &Path) -> String {
     crate::tr!(
         "되돌림: 파일 생성 취소 {}",
@@ -410,6 +411,8 @@ fn new_file_undone(path: &Path) -> String {
     )
 }
 
+/// Result of a remote undo. A dropped connection keeps the op for a retry;
+/// any other failure consumes it (the remote state is unknown).
 fn remote_undo(
     res: Result<(), String>,
     ok_msg: String,
@@ -804,6 +807,18 @@ mod tests {
         u.push(UndoOp::NewFile { path: p.clone() });
         assert!(u.undo().is_err());
         assert!(p.is_dir());
+
+        // a link to an empty file is not the file that was made
+        #[cfg(unix)]
+        {
+            let target = t.path().join("target");
+            fs::write(&target, "").unwrap();
+            let link = t.path().join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            u.push(UndoOp::NewFile { path: link.clone() });
+            assert!(u.undo().is_err());
+            assert!(link.symlink_metadata().is_ok() && target.exists());
+        }
     }
 
     #[test]

@@ -806,7 +806,9 @@ pub fn new_file_cmd(path: &[u8]) -> Vec<u8> {
 pub const NOT_EMPTY: i32 = 18;
 
 /// Undo of [`new_file_cmd`]: remove the file only while it is still an empty
-/// plain file.
+/// plain file. The test and the `rm` are two steps, so a writer on the host
+/// that fills or replaces the file in between loses that. Accepted, as for the
+/// local undo: the window is a moment and needs another writer.
 pub fn rm_empty_cmd(path: &[u8]) -> Vec<u8> {
     let q = sh_quote(path);
     cat(&[
@@ -1741,6 +1743,24 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert_eq!(run(rm_empty_cmd(b)), Some(0));
         assert!(!p.exists());
         assert_eq!(run(rm_empty_cmd(b)), Some(NOT_EMPTY), "gone already");
+        // links: a dangling one is a taken name, and a link to an empty
+        // file is not removed (nor what it points to)
+        let target = t.path().join("target");
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let lb = link.as_os_str().as_bytes();
+        assert_eq!(run(new_file_cmd(lb)), Some(RENAME_EXISTS));
+        assert!(!target.exists(), "the link was not followed");
+        std::fs::write(&target, "").unwrap();
+        assert_eq!(run(rm_empty_cmd(lb)), Some(NOT_EMPTY));
+        assert!(link.symlink_metadata().is_ok() && target.exists());
+        // the parent `/` joins without a double slash
+        assert_eq!(
+            s(new_file_cmd(
+                std::path::Path::new("/").join("x").as_os_str().as_bytes()
+            )),
+            "if [ -e '/x' ] || [ -L '/x' ]; then exit 17; fi; set -C; : > '/x'"
+        );
         // a folder that cannot be written to is an error, not a success
         let gone = t.path().join("no/such");
         assert!(run(new_file_cmd(gone.as_os_str().as_bytes())) != Some(0));
