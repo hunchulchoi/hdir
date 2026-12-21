@@ -73,6 +73,8 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub keys: KeysConfig,
     pub assoc: Vec<AssocRule>,
+    /// `[[preview]]` rules, read leniently by [`crate::preview_hook::resolve`].
+    pub preview: Option<toml::Value>,
     pub servers: Vec<ServerConfig>,
     /// `ko`, `en` or `auto`; see [`crate::i18n`].
     pub lang: Option<String>,
@@ -627,6 +629,8 @@ pub struct Settings {
     pub classic: Theme,
     pub dev: Theme,
     pub assoc: AssocTable,
+    /// The `[[preview]]` hooks (shared with the preview workers).
+    pub preview: std::sync::Arc<crate::preview_hook::PreviewHooks>,
     /// Screen language from the config; `None` keeps the startup language.
     pub lang: Option<Lang>,
     /// The `icons` setting; whether it means on is [`crate::nerdfont::resolve`].
@@ -773,6 +777,9 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (assoc, w) = AssocTable::from_rules(config.assoc.clone());
     warnings.extend(w);
+    let (preview, w) = crate::preview_hook::resolve(config.preview.as_ref());
+    warnings.extend(w);
+    let preview = std::sync::Arc::new(preview);
     let (columns, w) = resolve_columns(config.columns.as_ref());
     warnings.extend(w);
     let (dir_jump, w) = resolve_dir_jump(config.dir_jump.as_ref());
@@ -791,6 +798,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         classic,
         dev,
         assoc,
+        preview,
         lang,
         icons,
         clipboard,
@@ -1091,6 +1099,32 @@ theme = "mdir-red"
         assert_eq!(c.keys.preset.as_deref(), Some("vim"));
         assert_eq!(c.assoc.len(), 1);
         assert_eq!(c.servers[0].name.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn preview_rules_load_into_settings_and_bad_ones_warn_after_assoc() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(Some(tmp.path())).preview.is_empty());
+        write_cfg(
+            tmp.path(),
+            r#"
+[[assoc]]
+cmd = "x {}"
+[[preview]]
+ext = ["json"]
+cmd = "jq -C . {file}"
+timeout_ms = 1500
+[[preview]]
+ext = ["bad"]
+"#,
+        );
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.preview.len(), 1);
+        let h = s.preview.find(std::path::Path::new("/a/b.JSON")).unwrap();
+        assert_eq!(h.timeout(), std::time::Duration::from_millis(1500));
+        let joined = s.warnings.join("\n");
+        assert!(joined.contains("preview"), "{joined}");
+        assert!(joined.find("assoc").unwrap() < joined.find("preview").unwrap());
     }
 
     #[test]

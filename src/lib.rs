@@ -3,6 +3,7 @@
 pub mod alias_commands;
 pub mod alias_view;
 pub mod aliases;
+pub mod ansi;
 pub mod app;
 pub mod archive;
 pub mod archive_io;
@@ -63,6 +64,7 @@ pub mod platform;
 pub mod ports;
 pub mod ports_view;
 pub mod preview;
+pub mod preview_hook;
 pub mod preview_sched;
 pub mod props;
 pub mod props_view;

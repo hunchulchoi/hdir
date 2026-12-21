@@ -33,6 +33,24 @@ pub enum Preview {
     Error(String),
     /// A one-line note (e.g. a remote directory summary).
     Info(String),
+    /// Coloured lines from a preview hook (see [`crate::preview_hook`]).
+    Styled {
+        lines: Vec<ratatui::text::Line<'static>>,
+        truncated: bool,
+    },
+}
+
+impl Preview {
+    /// A styled preview as plain text (for views that do not draw colours).
+    pub fn into_plain(self) -> Preview {
+        match self {
+            Preview::Styled { lines, truncated } => Preview::Text {
+                lines: lines.iter().map(crate::ansi::plain).collect(),
+                truncated,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Read caps for a preview (`PREVIEW` for the panel, `VIEWER` for F3).

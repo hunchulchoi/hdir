@@ -1005,6 +1005,7 @@ pub fn draw(frame: &mut Frame, view: &View) {
 fn preview_lines(p: &Preview) -> Vec<String> {
     match p {
         Preview::Text { lines, .. } => lines.clone(),
+        Preview::Styled { lines, .. } => lines.iter().map(crate::ansi::plain).collect(),
         Preview::Binary { kind, .. } if *kind == crate::preview::special_file_kind() => {
             vec![kind.to_string()]
         }
@@ -1058,9 +1059,14 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
             title.push_str(": ");
             title.push_str(&pv.title);
         }
-        if let PreviewBody::Ready(Preview::Text {
-            truncated: true, ..
-        }) = pv.body
+        if let PreviewBody::Ready(
+            Preview::Text {
+                truncated: true, ..
+            }
+            | Preview::Styled {
+                truncated: true, ..
+            },
+        ) = pv.body
         {
             title.push_str(crate::i18n::t(" · 잘림", " · truncated"));
         }
@@ -1077,6 +1083,19 @@ pub(crate) fn draw_preview(frame: &mut Frame, area: Rect, pv: Option<&PreviewVie
         return;
     };
     let w = inner.width as usize;
+    if let PreviewBody::Ready(Preview::Styled { lines, .. }) = pv.body {
+        let lines: Vec<Line> = lines
+            .iter()
+            .take(inner.height as usize)
+            .map(|l| {
+                let mut l = crate::ansi::clip_line(l, w);
+                l.style = base;
+                l
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     let (text, style) = match pv.body {
         PreviewBody::Idle => return,
         PreviewBody::Loading => (
@@ -3941,6 +3960,40 @@ mod en_tests {
                 r[1]
             );
         });
+    }
+
+    #[test]
+    fn a_styled_preview_keeps_its_colours_and_is_cut_to_the_width() {
+        use ratatui::style::Color;
+        let th = crate::theme::builtin("mdir").unwrap();
+        let p = Preview::Styled {
+            lines: crate::ansi::parse_lines("\x1b[31mred\x1b[0m plain 한글한글한글한글\nsecond\n"),
+            truncated: true,
+        };
+        let pv = PreviewView {
+            title: "a.json".into(),
+            body: PreviewBody::Ready(&p),
+        };
+        let mut t = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        t.draw(|f| draw_preview(f, f.area(), Some(&pv), &th))
+            .unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..20u16).map(|x| buf[(x, y)].symbol()).collect() };
+        assert!(row(1).contains("red plain"), "{:?}", row(1));
+        assert!(row(2).contains("second"), "{:?}", row(2));
+        assert_eq!(buf[(1, 1)].fg, Color::Red);
+        assert_ne!(buf[(5, 1)].fg, Color::Red, "after the reset");
+        // the right border stays where it is: the long line did not spill
+        assert_eq!(buf[(19, 1)].symbol(), "│");
+        let wide = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        let mut wide = wide;
+        wide.draw(|f| draw_preview(f, f.area(), Some(&pv), &th))
+            .unwrap();
+        let top: String = (0..60u16)
+            .map(|x| wide.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        let top = top.replace(' ', "");
+        assert!(top.contains("잘림") || top.contains("truncated"), "{top:?}");
     }
 }
 

@@ -121,6 +121,9 @@ pub struct CacheKey {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+    /// The preview hook that made it ([`crate::preview_hook::Hook::id`]);
+    /// `None`: the built-in preview.
+    rule: Option<u64>,
 }
 
 impl CacheKey {
@@ -130,7 +133,14 @@ impl CacheKey {
             path,
             size,
             modified: modified?,
+            rule: None,
         })
+    }
+
+    /// The same file as read by hook rule `rule`: another cache entry.
+    pub fn with_rule(mut self, rule: Option<u64>) -> Self {
+        self.rule = rule;
+        self
     }
 }
 
@@ -138,6 +148,12 @@ fn approx_bytes(p: &Preview) -> usize {
     let base = std::mem::size_of::<Preview>() + 64;
     match p {
         Preview::Text { lines, .. } => base + lines.iter().map(|l| l.len() + 24).sum::<usize>(),
+        Preview::Styled { lines, .. } => {
+            base + lines
+                .iter()
+                .map(|l| 24 + l.spans.iter().map(|s| s.content.len() + 40).sum::<usize>())
+                .sum::<usize>()
+        }
         Preview::Error(s) | Preview::Info(s) => base + s.len(),
         _ => base,
     }
@@ -379,6 +395,35 @@ mod tests {
         assert_eq!(c.get(&key("a", 6, 1)), None, "size changed");
         assert_eq!(c.get(&key("a", 5, 2)), None, "time changed");
         assert_eq!(c.get(&key("b", 5, 1)), None, "other path");
+    }
+
+    #[test]
+    fn the_rule_is_part_of_the_key() {
+        let mut c = PreviewCache::new(8, 1 << 20);
+        c.put(key("a", 5, 1).with_rule(Some(7)), text("hooked"));
+        assert_eq!(
+            c.get(&key("a", 5, 1).with_rule(Some(7))),
+            Some(text("hooked"))
+        );
+        assert_eq!(c.get(&key("a", 5, 1)), None, "no rule: the built-in one");
+        assert_eq!(
+            c.get(&key("a", 5, 1).with_rule(Some(8))),
+            None,
+            "other rule"
+        );
+    }
+
+    #[test]
+    fn a_styled_preview_counts_its_text_in_the_budget() {
+        let small = approx_bytes(&Preview::Styled {
+            lines: vec![ratatui::text::Line::from("a")],
+            truncated: false,
+        });
+        let big = approx_bytes(&Preview::Styled {
+            lines: vec![ratatui::text::Line::from("a".repeat(10_000))],
+            truncated: false,
+        });
+        assert!(big > small + 9_000, "{small} {big}");
     }
 
     #[test]

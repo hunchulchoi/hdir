@@ -408,7 +408,7 @@ pub fn probe_text(s: &RemoteSession, path: &Path) -> Result<bool, String> {
         ..Limits::PREVIEW
     };
     match preview(s, path, limits) {
-        Preview::Text { .. } | Preview::Empty => Ok(true),
+        Preview::Text { .. } | Preview::Styled { .. } | Preview::Empty => Ok(true),
         Preview::Binary { kind, .. } if kind == crate::preview::special_file_kind() => {
             Err(special_file().into())
         }
