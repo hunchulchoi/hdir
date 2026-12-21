@@ -212,6 +212,8 @@ struct StreamLimit<R> {
     inner: R,
     limit: u64,
     total: u64,
+    /// Set when `limit` stops the stream (a caller may take that as "cut").
+    hit: Option<Arc<AtomicBool>>,
 }
 
 impl<R: Read> StreamLimit<R> {
@@ -220,7 +222,13 @@ impl<R: Read> StreamLimit<R> {
             inner,
             limit,
             total: 0,
+            hit: None,
         }
+    }
+
+    fn flagged(mut self, hit: Arc<AtomicBool>) -> Self {
+        self.hit = Some(hit);
+        self
     }
 }
 
@@ -229,6 +237,9 @@ impl<R: Read> Read for StreamLimit<R> {
         let n = self.inner.read(buf)?;
         self.total = self.total.saturating_add(n as u64);
         if self.total > self.limit {
+            if let Some(h) = &self.hit {
+                h.store(true, Ordering::SeqCst);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 crate::i18n::t(
@@ -244,21 +255,66 @@ impl<R: Read> Read for StreamLimit<R> {
 /// The tar stream of the file at `path`, with its size limit, and the count of packed
 /// bytes taken from the file so far.
 fn open_tar(path: &Path, gz: bool) -> Result<(Box<dyn Read>, Arc<AtomicU64>), String> {
-    let file = File::open(path).map_err(|e| read_err(path, e))?;
+    open_tar_with(path, gz, None)
+}
+
+/// Open `path` for reading: never blocks on a FIFO swapped in for the
+/// archive, and refuses anything but a regular file.
+pub fn open_regular(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path);
+    let file = file.map_err(|e| read_err(path, e))?;
+    if !file.metadata().map_err(|e| read_err(path, e))?.is_file() {
+        return Err(read_err(
+            path,
+            crate::i18n::t("일반 파일이 아님", "Not a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+/// [`open_tar`] with an extra cap on the unpacked bytes: reaching it sets
+/// the flag and ends the stream with an error.
+fn open_tar_with(
+    path: &Path,
+    gz: bool,
+    cap: Option<(u64, Arc<AtomicBool>)>,
+) -> Result<(Box<dyn Read>, Arc<AtomicU64>), String> {
+    let file = open_regular(path)?;
     let len = file.metadata().map_or(0, |m| m.len());
     let packed = Arc::new(AtomicU64::new(0));
     let counted = BufReader::new(Counting {
         inner: file,
         n: Arc::clone(&packed),
     });
-    let limit = stream_limit(len);
+    let mut limit = stream_limit(len);
+    let mut hit = None;
+    if let Some((c, flag)) = cap
+        && c < limit
+    {
+        limit = c;
+        hit = Some(flag);
+    }
     let r: Box<dyn Read> = if gz {
-        Box::new(StreamLimit::new(
-            flate2::read::GzDecoder::new(counted),
-            limit,
-        ))
+        let l = StreamLimit::new(flate2::read::GzDecoder::new(counted), limit);
+        Box::new(match hit {
+            Some(h) => l.flagged(h),
+            None => l,
+        })
     } else {
-        Box::new(StreamLimit::new(counted, limit))
+        let l = StreamLimit::new(counted, limit);
+        Box::new(match hit {
+            Some(h) => l.flagged(h),
+            None => l,
+        })
     };
     Ok((r, packed))
 }
@@ -421,10 +477,22 @@ fn tar_index(path: &Path, r: impl Read, idx: &mut Index) -> Result<(), String> {
 
 /// Read the entry list of the archive at `path`.
 pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<Index, String> {
+    read_index_limits(path, kind, windows, cap, None)
+}
+
+/// [`read_index`] that also stops reading a tar stream after `stream_cap`
+/// unpacked bytes: the list so far is returned, marked `truncated`.
+pub fn read_index_limits(
+    path: &Path,
+    kind: Kind,
+    windows: bool,
+    cap: usize,
+    stream_cap: Option<u64>,
+) -> Result<Index, String> {
     let mut idx = Index::with_cap(windows, cap);
     match kind {
         Kind::Zip => {
-            let mut file = File::open(path).map_err(|e| read_err(path, e))?;
+            let mut file = open_regular(path)?;
             // the whole central directory is parsed: refuse a crazy count first
             if let Some(n) = zip_entry_count(&mut file)
                 && n > MAX_ENTRIES as u64
@@ -445,40 +513,91 @@ pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<
             }
         }
         Kind::Tar | Kind::TarGz => {
-            let (r, _) = open_tar(path, kind == Kind::TarGz)?;
-            tar_index(path, r, &mut idx)?;
+            let hit = Arc::new(AtomicBool::new(false));
+            let (r, _) = open_tar_with(
+                path,
+                kind == Kind::TarGz,
+                stream_cap.map(|c| (c, Arc::clone(&hit))),
+            )?;
+            if let Err(e) = tar_index(path, r, &mut idx) {
+                if !hit.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                idx.truncated = true;
+            }
         }
     }
     Ok(idx)
 }
 
-/// How many entries the end of a zip says it has (the zip64 record when
-/// there is one), from its last bytes only.
+/// How many entries the end of a zip says it has (see [`zip_eocd_info`]).
 fn zip_entry_count(f: &mut File) -> Option<u64> {
-    use std::io::{Seek, SeekFrom};
+    zip_eocd_info(f).map(|(entries, _)| entries)
+}
+
+/// What the end of a zip says: `(entries, central directory bytes)`, from
+/// its last bytes only.
+///
+/// A zip reader (the `zip` crate) takes the last end record whose comment
+/// ends inside the file; a record faked inside a real one's comment, with a
+/// comment length that runs past the end, is skipped by it. So every record
+/// whose comment fits is looked at and the biggest numbers win: a file is
+/// never judged by a small fake. A zip64 sign that cannot be followed (no
+/// locator, or no readable record behind it) counts as "huge" (`u64::MAX`),
+/// so the callers refuse it.
+pub fn zip_eocd_info<R: Read + std::io::Seek>(r: &mut R) -> Option<(u64, u64)> {
+    use std::io::SeekFrom;
     const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-    let len = f.seek(SeekFrom::End(0)).ok()?;
+    const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const RECORD64: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    let len = r.seek(SeekFrom::End(0)).ok()?;
     let take = len.min(22 + 65_535 + 20);
-    f.seek(SeekFrom::Start(len - take)).ok()?;
+    r.seek(SeekFrom::Start(len - take)).ok()?;
     let mut tail = vec![0u8; take as usize];
-    f.read_exact(&mut tail).ok()?;
-    let at = tail.windows(4).rposition(|w| w == EOCD)?;
-    let rec = tail.get(at..at + 22)?;
-    let total = u64::from(u16::from_le_bytes([rec[10], rec[11]]));
-    if total != 0xffff {
-        return Some(total);
+    r.read_exact(&mut tail).ok()?;
+    let mut best: Option<(u64, u64)> = None;
+    for at in (0..tail.len().saturating_sub(21)).filter(|&i| tail[i..i + 4] == EOCD) {
+        let rec = &tail[at..at + 22];
+        let comment = usize::from(u16::from_le_bytes([rec[20], rec[21]]));
+        if at + 22 + comment > tail.len() {
+            continue; // its comment runs past the end of the file
+        }
+        let mut entries = u64::from(u16::from_le_bytes([rec[10], rec[11]]));
+        let mut size = u64::from(u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]));
+        // the crate's `may_be_zip64`: entries, directory size or directory
+        // offset saturated (the disk numbers play no part in it)
+        let offset = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+        if entries == 0xffff || size == u64::from(u32::MAX) || offset == u32::MAX {
+            // zip64: the locator sits right before the record
+            let wide = at
+                .checked_sub(20)
+                .map(|from| &tail[from..at])
+                .filter(|loc| loc[..4] == LOCATOR)
+                .and_then(|loc| {
+                    let off = u64::from_le_bytes(loc[8..16].try_into().ok()?);
+                    r.seek(SeekFrom::Start(off)).ok()?;
+                    let mut z = [0u8; 48];
+                    r.read_exact(&mut z).ok()?;
+                    (z[..4] == RECORD64).then(|| {
+                        (
+                            u64::from_le_bytes(z[32..40].try_into().unwrap_or([0; 8])),
+                            u64::from_le_bytes(z[40..48].try_into().unwrap_or([0; 8])),
+                        )
+                    })
+                });
+            match wide {
+                Some((e, z)) => (entries, size) = (e, z),
+                None if at >= 20 && tail[at - 20..at - 16] == LOCATOR => {
+                    // a locator that leads nowhere
+                    (entries, size) = (u64::MAX, u64::MAX);
+                }
+                None if size == u64::from(u32::MAX) => size = u64::MAX,
+                None => {}
+            }
+        }
+        best = Some(best.map_or((entries, size), |(e, z)| (e.max(entries), z.max(size))));
     }
-    // zip64: the locator sits right before the record
-    let loc = tail.get(at.checked_sub(20)?..at)?;
-    if loc[..4] != [0x50, 0x4b, 0x06, 0x07] {
-        return Some(total);
-    }
-    let off = u64::from_le_bytes(loc[8..16].try_into().ok()?);
-    f.seek(SeekFrom::Start(off)).ok()?;
-    let mut z = [0u8; 56];
-    f.read_exact(&mut z).ok()?;
-    (z[..4] == [0x50, 0x4b, 0x06, 0x06])
-        .then(|| u64::from_le_bytes(z[32..40].try_into().unwrap_or([0; 8])))
+    best
 }
 
 /// What an extraction may not do.
@@ -1546,6 +1665,93 @@ pub fn create_archive(
 
 #[cfg(test)]
 mod tests {
+    /// An end-of-central-directory record.
+    fn eocd_rec(entries: u16, size: u32, comment: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x50, 0x4b, 0x05, 0x06];
+        b.extend([0u8; 4]); // disks
+        b.extend(entries.to_le_bytes()); // on this disk
+        b.extend(entries.to_le_bytes());
+        b.extend(size.to_le_bytes());
+        b.extend([0u8; 4]); // offset
+        b.extend((comment.len() as u16).to_le_bytes());
+        b.extend(comment);
+        b
+    }
+
+    #[test]
+    fn the_end_record_gives_entries_and_directory_size() {
+        let mut c = std::io::Cursor::new([vec![7u8; 9], eocd_rec(12, 3456, b"hi")].concat());
+        assert_eq!(super::zip_eocd_info(&mut c), Some((12, 3456)));
+        assert_eq!(
+            super::zip_eocd_info(&mut std::io::Cursor::new(vec![1u8; 50])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fake_end_record_in_the_comment_does_not_hide_the_real_one() {
+        // the fake claims a comment that runs past the end of the file, so
+        // the zip crate skips it; so must we
+        let fake = eocd_rec(1, 10, &[]);
+        let mut fake_long = fake.clone();
+        let n = fake_long.len();
+        fake_long[n - 2..].copy_from_slice(&0xffffu16.to_le_bytes());
+        let comment = [b"pad pad ".to_vec(), fake_long].concat();
+        // the real one: many entries, a huge directory (u16 entries wrap, so
+        // use the largest the field holds)
+        let real = eocd_rec(60_000, 1 << 27, &comment);
+        let mut c = std::io::Cursor::new([vec![0u8; 20], real].concat());
+        assert_eq!(super::zip_eocd_info(&mut c), Some((60_000, 1 << 27)));
+    }
+
+    #[test]
+    fn a_fake_that_fits_makes_us_take_the_larger_numbers() {
+        // a fake whose comment fits is as valid as the real one to a reader
+        // that tries the other: refuse on the biggest claim
+        let fake = eocd_rec(1, 10, &[]);
+        let real = eocd_rec(500, 1 << 27, &fake);
+        let mut c = std::io::Cursor::new(real);
+        assert_eq!(super::zip_eocd_info(&mut c), Some((500, 1 << 27)));
+    }
+
+    #[test]
+    fn an_offset_of_all_ones_is_a_zip64_sign_too() {
+        // the zip crate reads the zip64 record when entries, size or offset
+        // is saturated: entries 5 and size 10 must not be believed then
+        let mut z64 = vec![0x50, 0x4b, 0x06, 0x06];
+        z64.extend([0u8; 28]);
+        z64.extend((1u64 << 40).to_le_bytes()); // entries
+        z64.extend((3u64 << 30).to_le_bytes()); // directory size
+        z64.extend([0u8; 8]);
+        let mut loc = vec![0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0];
+        loc.extend(7u64.to_le_bytes()); // the record sits after 7 junk bytes
+        loc.extend([1, 0, 0, 0]);
+        let mut eocd = eocd_rec(5, 10, &[]);
+        eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // offset
+        let file = [vec![9u8; 7], z64, loc, eocd].concat();
+        assert_eq!(
+            super::zip_eocd_info(&mut std::io::Cursor::new(file)),
+            Some((1 << 40, 3 << 30))
+        );
+    }
+
+    #[test]
+    fn a_zip64_sign_without_a_usable_record_fails_closed() {
+        // directory size saturated, no locator before the record
+        let mut c = std::io::Cursor::new([vec![0u8; 30], eocd_rec(5, u32::MAX, &[])].concat());
+        assert_eq!(super::zip_eocd_info(&mut c), Some((5, u64::MAX)));
+        // entry count saturated, no locator: what it says is all we know
+        let mut c = std::io::Cursor::new([vec![0u8; 30], eocd_rec(0xffff, 9, &[])].concat());
+        assert_eq!(super::zip_eocd_info(&mut c), Some((0xffff, 9)));
+        // a locator that points at nothing readable
+        let mut loc = vec![0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0];
+        loc.extend(9_999_999u64.to_le_bytes());
+        loc.extend([1, 0, 0, 0]);
+        let mut c =
+            std::io::Cursor::new([vec![0u8; 30], loc, eocd_rec(0xffff, u32::MAX, &[])].concat());
+        assert_eq!(super::zip_eocd_info(&mut c), Some((u64::MAX, u64::MAX)));
+    }
+
     use super::*;
     use crate::archive::{NodeKind, plan_extract};
     use crate::fs_ops::{ConflictAction, OpOutcome};

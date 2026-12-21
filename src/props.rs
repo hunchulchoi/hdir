@@ -1,11 +1,12 @@
 //! The properties popup (Alt+I / Alt+Enter): what the cursor entry is.
 //!
 //! The popup opens at once with what the panel's list already knows, then a
-//! worker thread reads the rest (`stat`, link target, owner and group names,
-//! the start of the file) and the table fills in. Everything that touches the
-//! file system is in [`collect`]; turning facts into table rows
-//! ([`rows`]) is pure. Remote and archive panels only show what their list
-//! knows: no new remote command and no archive scan.
+//! worker thread reads the rest and the table fills in: for a local entry
+//! `stat`, link target, owner and group names, the start of the file,
+//! extended attributes and (for an archive file) its statistics
+//! ([`collect`]); for a server entry one `stat` over ssh
+//! ([`crate::props_remote`]). Turning facts into table rows ([`rows`]) is
+//! pure. An entry inside an archive only shows what its list knows.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +19,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use crate::compare_view::sanitize_upto;
 use crate::i18n::t;
 use crate::panel::{Entry, EntryKind, Panel};
+use crate::session::RemoteSession;
 use crate::vfs::Location;
 
 /// One table row: label, value (both safe to draw).
@@ -29,6 +31,15 @@ pub const MAX_VALUE_COLS: usize = 512;
 pub const DEFAULT_MAX_WORKERS: usize = 2;
 /// Bytes of a file read to tell what it is.
 const SNIFF_BYTES: usize = 4096;
+/// Largest tar (plain or gzip) read for the statistics of an archive file:
+/// its list is only found by reading through it. A zip lists from its end.
+const ARCHIVE_SCAN_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Whether to read an archive file's list for the popup.
+fn scan_archive(kind: crate::archive::Kind, size: u64) -> bool {
+    kind == crate::archive::Kind::Zip || size <= ARCHIVE_SCAN_LIMIT
+}
+
 /// Largest file hashed automatically in the properties popup (4 MiB).
 /// Larger files can still be hashed on demand via the checksum action.
 const PROPS_HASH_LIMIT: u64 = 4 * 1024 * 1024;
@@ -84,6 +95,8 @@ pub struct Facts {
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
     pub created: Option<SystemTime>,
+    /// Status change time (ctime), unix only.
+    pub changed: Option<SystemTime>,
     /// Unix permission bits (setuid and friends included).
     pub mode: Option<u32>,
     pub owner: Option<Ident>,
@@ -97,6 +110,16 @@ pub struct Facts {
     pub sha256: Option<String>,
     /// Lowercase hex MD5 digest (computed for local files up to [`PROPS_HASH_LIMIT`]).
     pub md5: Option<String>,
+    /// MIME type (`file --mime-type` on a server).
+    pub mime: Option<String>,
+    /// Extended attributes (macOS, Linux; capped).
+    pub xattrs: Vec<crate::props_xattr::Xattr>,
+    /// Attributes left out past the cap.
+    pub xattrs_more: usize,
+    /// What an archive file holds.
+    pub archive: Option<crate::props_archive::Stats>,
+    /// Why an archive file's contents are not shown.
+    pub archive_note: Option<String>,
 }
 
 // ------------------------------------------------------------ pure: rows
@@ -211,6 +234,9 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(c) = &f.content {
         put(t("내용", "Content"), clean(c));
     }
+    if let Some(m) = &f.mime {
+        put(t("MIME 유형", "MIME type"), clean(m));
+    }
     if let Some(n) = f.size {
         put(t("크기", "Size"), size_text(n));
     }
@@ -218,6 +244,7 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
         (t("수정", "Modified"), f.modified),
         (t("접근", "Accessed"), f.accessed),
         (t("생성", "Created"), f.created),
+        (t("변경", "Changed"), f.changed),
     ] {
         if let Some(at) = at {
             put(label, time(at));
@@ -272,7 +299,70 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(h) = &f.md5 {
         put("MD5", h.clone());
     }
+    if let Some(a) = &f.archive {
+        archive_rows(a, &mut put);
+    }
+    if let Some(n) = &f.archive_note {
+        put(t("압축 파일", "Archive"), clean(n));
+    }
+    for x in &f.xattrs {
+        let size = size_text(x.size as u64);
+        let value = match &x.value {
+            Some(v) => format!("{} ({size})", clean(v)),
+            None => size,
+        };
+        put(&format!("xattr {}", clean(&x.name)), value);
+    }
+    if f.xattrs_more > 0 {
+        put(
+            t("확장 속성", "Extended attributes"),
+            crate::tr!(
+                "{}개 더 있음 (표시 안 함)",
+                "{} more not shown",
+                f.xattrs_more
+            ),
+        );
+    }
     out
+}
+
+/// The rows of an archive's statistics.
+fn archive_rows(a: &crate::props_archive::Stats, put: &mut impl FnMut(&str, String)) {
+    let mut entries = crate::tr!(
+        "파일 {}개, 폴더 {}개",
+        "{} files, {} folders",
+        a.files,
+        a.folders
+    );
+    if a.links > 0 {
+        entries.push_str(&crate::tr!(", 링크 {}개", ", {} links", a.links));
+    }
+    if a.truncated {
+        entries.push_str(t(
+            " (앞쪽 항목만 읽음)",
+            " (only the first entries were read)",
+        ));
+    }
+    put(t("항목", "Entries"), entries);
+    if a.total > 0 || a.files > 0 {
+        put(t("압축 전", "Unpacked"), size_text(a.total));
+    }
+    // a plain tar is as big as what it holds: no packed size, no ratio
+    if a.compressed {
+        put(t("압축 후", "Packed"), size_text(a.packed));
+        if a.total > 0 && !a.truncated {
+            put(
+                t("압축률", "Ratio"),
+                format!("{:.1}%", a.packed as f64 * 100.0 / a.total as f64),
+            );
+        }
+    }
+    if let Some((name, n)) = &a.largest {
+        put(
+            t("가장 큰 항목", "Largest entry"),
+            format!("{} ({})", clean(name), crate::ui::human_size(*n)),
+        );
+    }
 }
 
 /// Where a panel's list comes from: it decides how a path is written.
@@ -522,6 +612,10 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
     {
         use std::os::unix::fs::MetadataExt;
         let (uid, gid) = (meta.uid(), meta.gid());
+        f.changed = u64::try_from(meta.ctime()).ok().map(|s| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::new(s, meta.ctime_nsec().clamp(0, 999_999_999) as u32)
+        });
         f.mode = Some(meta.mode() & 0o7777);
         f.nlink = Some(meta.nlink());
         f.inode = Some(meta.ino());
@@ -539,10 +633,23 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
         use std::os::windows::fs::MetadataExt;
         f.attrs = Some(meta.file_attributes());
     }
+    if matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
+        let x = crate::props_xattr::list(&p);
+        f.xattrs = x.attrs;
+        f.xattrs_more = x.more;
+    }
     match kind {
         Kind::Symlink => f.link = Some(link_info(&p)),
         Kind::File => {
             f.content = content_kind(&p, meta.len());
+            if let Some(k) = crate::props_archive::kind_of(path)
+                && scan_archive(k, meta.len())
+            {
+                match crate::props_archive::stats(&p, k) {
+                    Ok(a) => f.archive = Some(a),
+                    Err(why) => f.archive_note = Some(why),
+                }
+            }
             if meta.len() <= PROPS_HASH_LIMIT {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 if let Ok(Some(d)) = crate::checksum::hash_file(&p, &cancel, |_| {}) {
@@ -617,6 +724,17 @@ pub fn group_name(gid: u32) -> Option<String> {
 /// Reads one entry's details; tests inject a fake.
 pub type Collector = Arc<dyn Fn(&Path) -> Result<Facts, String> + Send + Sync>;
 
+/// Reads one server entry's details over ssh (blocking).
+pub type RemoteCollector =
+    Arc<dyn Fn(&RemoteSession, &Path) -> Result<Facts, String> + Send + Sync>;
+
+/// What a worker reads.
+#[derive(Debug, Clone)]
+pub enum Job {
+    Local(PathBuf),
+    Remote(Arc<RemoteSession>, PathBuf),
+}
+
 type Msg = (u64, Result<Facts, String>);
 
 /// The open popup.
@@ -635,8 +753,8 @@ pub struct Popup {
     pub height: usize,
     /// Lines the table takes at the width it was drawn at (0: not drawn yet).
     pub lines: usize,
-    /// The path to read once a worker slot is free.
-    pub pending: Option<PathBuf>,
+    /// What to read once a worker slot is free.
+    pub pending: Option<Job>,
 }
 
 impl Popup {
@@ -698,6 +816,7 @@ impl Drop for Slot {
 /// The popup's state, its worker bookkeeping and its injected parts.
 pub struct Props {
     pub collector: Collector,
+    pub remote_collector: RemoteCollector,
     pub time_fmt: fn(SystemTime) -> String,
     pub max_workers: usize,
     pub open: Option<Popup>,
@@ -718,6 +837,7 @@ impl Props {
         let (tx, rx) = mpsc::channel();
         Props {
             collector: Arc::new(collect),
+            remote_collector: Arc::new(crate::props_remote::collect_remote),
             time_fmt: crate::dircmp_view::local_time,
             max_workers: DEFAULT_MAX_WORKERS,
             open: None,
@@ -748,26 +868,35 @@ impl Props {
             Location::Archive(_) => Origin::Archive,
         };
         let facts = facts_from_entry(e, &panel.cwd, origin, local && cfg!(windows));
-        let read = local.then(|| panel.path_of(&e.os_name));
-        self.show(facts, read);
+        let job = match &panel.location {
+            Location::Local | Location::List(_) => Some(Job::Local(panel.path_of(&e.os_name))),
+            Location::Remote(s) => Some(Job::Remote(Arc::clone(s), panel.path_of(&e.os_name))),
+            Location::Archive(_) => None,
+        };
+        self.show_job(facts, job);
         true
     }
 
     /// Open the popup with `base`; `read` is the local path to read in full.
     pub fn show(&mut self, base: Facts, read: Option<PathBuf>) {
+        self.show_job(base, read.map(Job::Local));
+    }
+
+    /// Open the popup with `base`; `read` is what a worker reads in full.
+    pub fn show_job(&mut self, base: Facts, read: Option<Job>) {
         self.serial += 1;
         let mut popup = Popup {
             serial: self.serial,
             rows: rows(&base, &self.time_fmt),
             ..Popup::default()
         };
-        if let Some(path) = read {
-            match self.spawn(path.clone()) {
+        if let Some(job) = read {
+            match self.spawn(job.clone()) {
                 Ok(()) => popup.loading = true,
                 Err(SpawnErr::Busy) => {
                     popup.note = Some(busy_note());
                     // read it as soon as a slot is free
-                    popup.pending = Some(path);
+                    popup.pending = Some(job);
                 }
                 Err(SpawnErr::Failed(why)) => popup.note = Some(why),
             }
@@ -776,21 +905,28 @@ impl Props {
     }
 
     /// Start a reader for the popup being opened, unless the pool is full.
-    fn spawn(&self, path: PathBuf) -> Result<(), SpawnErr> {
+    fn spawn(&self, job: Job) -> Result<(), SpawnErr> {
         if self.live_workers() >= self.max_workers {
             return Err(SpawnErr::Busy);
         }
         let slot = Slot::take(&self.live);
-        let (collector, tx, serial) = (Arc::clone(&self.collector), self.tx.clone(), self.serial);
+        let (collector, remote, tx, serial) = (
+            Arc::clone(&self.collector),
+            Arc::clone(&self.remote_collector),
+            self.tx.clone(),
+            self.serial,
+        );
         std::thread::Builder::new()
             .name("hdir-props".into())
             .spawn(move || {
                 let _slot = slot;
-                let res =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| collector(&path)))
-                        .unwrap_or_else(|_| {
-                            Err(t("읽는 중 오류가 남", "The read failed unexpectedly").to_string())
-                        });
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job {
+                    Job::Local(path) => collector(path),
+                    Job::Remote(session, path) => remote(session, path),
+                }))
+                .unwrap_or_else(|_| {
+                    Err(t("읽는 중 오류가 남", "The read failed unexpectedly").to_string())
+                });
                 let _ = tx.send((serial, res));
             })
             .map(|_| ())
@@ -830,8 +966,8 @@ impl Props {
             changed = true;
         }
         let waiting = self.open.as_ref().and_then(|p| p.pending.clone());
-        if let Some(path) = waiting {
-            let started = self.spawn(path);
+        if let Some(job) = waiting {
+            let started = self.spawn(job);
             if let Some(p) = self.open.as_mut() {
                 match started {
                     Ok(()) => {
@@ -1130,6 +1266,178 @@ mod tests {
         });
     }
 
+    // ---- xattr, archive, mime and ctime rows ----
+
+    #[test]
+    fn xattrs_show_one_row_each_with_value_or_size() {
+        en(|| {
+            let f = Facts {
+                xattrs: vec![
+                    crate::props_xattr::Xattr {
+                        name: "user.note".into(),
+                        size: 5,
+                        value: Some("한글 x".into()),
+                    },
+                    crate::props_xattr::Xattr {
+                        name: "com.apple.quarantine".into(),
+                        size: 2048,
+                        value: None,
+                    },
+                    crate::props_xattr::Xattr {
+                        name: "user.\u{1b}[31mred".into(),
+                        size: 0,
+                        value: Some("a\nb".into()),
+                    },
+                ],
+                xattrs_more: 4,
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(get(&r, "xattr user.note"), Some("한글 x (5 bytes)"));
+            assert_eq!(
+                get(&r, "xattr com.apple.quarantine"),
+                Some("2.0K (2048 bytes)")
+            );
+            assert!(
+                r.iter()
+                    .all(|(l, v)| !l.contains('\u{1b}') && !v.contains('\n')),
+                "{r:?}"
+            );
+            assert_eq!(get(&r, "Extended attributes"), Some("4 more not shown"));
+        });
+    }
+
+    #[test]
+    fn no_xattrs_no_rows() {
+        en(|| {
+            let r = rows(&file_facts(), &time);
+            assert!(
+                r.iter()
+                    .all(|(l, _)| !l.starts_with("xattr") && l != "Extended attributes")
+            );
+        });
+    }
+
+    #[test]
+    fn ctime_and_mime_have_rows() {
+        en(|| {
+            let f = Facts {
+                changed: at(300),
+                mime: Some("text/plain".into()),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(get(&r, "Changed"), Some("T300"));
+            assert_eq!(get(&r, "MIME type"), Some("text/plain"));
+        });
+    }
+
+    #[test]
+    fn an_archive_shows_entries_sizes_ratio_and_the_largest() {
+        en(|| {
+            let f = Facts {
+                archive: Some(crate::props_archive::Stats {
+                    files: 3,
+                    folders: 1,
+                    links: 2,
+                    total: 10_000,
+                    packed: 2_500,
+                    largest: Some(("docs/큰 파일.bin".into(), 9_000)),
+                    truncated: false,
+                    compressed: true,
+                }),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(get(&r, "Entries"), Some("3 files, 1 folders, 2 links"));
+            assert_eq!(get(&r, "Unpacked"), Some("9.8K (10000 bytes)"));
+            assert_eq!(get(&r, "Packed"), Some("2.4K (2500 bytes)"));
+            assert_eq!(get(&r, "Ratio"), Some("25.0%"));
+            assert_eq!(get(&r, "Largest entry"), Some("docs/큰 파일.bin (8.8K)"));
+        });
+    }
+
+    #[test]
+    fn a_plain_tar_has_no_packed_size_and_no_ratio() {
+        en(|| {
+            let f = Facts {
+                archive: Some(crate::props_archive::Stats {
+                    files: 1,
+                    total: 1,
+                    packed: 10_240,
+                    compressed: false,
+                    largest: Some(("a/b.txt".into(), 1)),
+                    ..Default::default()
+                }),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(get(&r, "Unpacked"), Some("1 bytes"));
+            assert_eq!(get(&r, "Packed"), None);
+            assert_eq!(get(&r, "Ratio"), None);
+            assert_eq!(get(&r, "Largest entry"), Some("a/b.txt (1B)"));
+        });
+    }
+
+    #[test]
+    fn an_archive_that_could_not_be_read_shows_why() {
+        en(|| {
+            let f = Facts {
+                archive_note: Some("The central directory is too big\n".into()),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(
+                get(&r, "Archive"),
+                Some("The central directory is too big?")
+            );
+        });
+    }
+
+    #[test]
+    fn an_empty_or_cut_archive_says_so_and_has_no_ratio() {
+        en(|| {
+            let f = Facts {
+                archive: Some(crate::props_archive::Stats {
+                    files: 5,
+                    truncated: true,
+                    packed: 22,
+                    ..Default::default()
+                }),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(
+                get(&r, "Entries"),
+                Some("5 files, 0 folders (only the first entries were read)")
+            );
+            assert_eq!(get(&r, "Ratio"), None);
+            assert_eq!(get(&r, "Largest entry"), None);
+        });
+    }
+
+    #[test]
+    fn the_new_rows_are_in_korean_too() {
+        with_lang(Lang::Ko, || {
+            let f = Facts {
+                changed: at(1),
+                mime: Some("a/b".into()),
+                archive: Some(crate::props_archive::Stats {
+                    files: 1,
+                    total: 4,
+                    packed: 2,
+                    compressed: true,
+                    ..Default::default()
+                }),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            for l in ["변경", "MIME 유형", "항목", "압축 전", "압축 후", "압축률"] {
+                assert!(get(&r, l).is_some(), "{l}: {r:?}");
+            }
+        });
+    }
+
     // ---- from the list (remote, archive) ----
 
     fn entry(name: &str, kind: EntryKind) -> Entry {
@@ -1252,6 +1560,82 @@ mod tests {
         en(|| {
             assert_eq!(collect(&p).unwrap().content.as_deref(), Some("PNG image"));
         });
+    }
+
+    #[test]
+    fn collect_an_archive_file_adds_its_statistics() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a 한글.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("one.txt", o).unwrap();
+        w.write_all(b"twelve bytes").unwrap();
+        w.finish().unwrap();
+        let a = collect(&p).unwrap().archive.expect("statistics");
+        assert_eq!((a.files, a.total), (1, 12));
+        assert_eq!(a.largest, Some(("one.txt".to_string(), 12)));
+        // a text file and a broken archive have none
+        let txt = t.path().join("a.txt");
+        std::fs::write(&txt, "x").unwrap();
+        assert_eq!(collect(&txt).unwrap().archive, None);
+        let bad = t.path().join("bad.zip");
+        std::fs::write(&bad, "not a zip").unwrap();
+        let f = collect(&bad).unwrap();
+        assert_eq!(f.archive, None, "no stats");
+        assert!(f.archive_note.is_some(), "but it says why");
+        assert_eq!(collect(&txt).unwrap().archive_note, None);
+    }
+
+    #[test]
+    fn a_big_tar_is_not_scanned_but_a_big_zip_is() {
+        use crate::archive::Kind as K;
+        assert!(scan_archive(K::Zip, ARCHIVE_SCAN_LIMIT * 100));
+        assert!(scan_archive(K::TarGz, ARCHIVE_SCAN_LIMIT));
+        assert!(scan_archive(K::Tar, 0));
+        assert!(!scan_archive(K::TarGz, ARCHIVE_SCAN_LIMIT + 1));
+        assert!(!scan_archive(K::Tar, ARCHIVE_SCAN_LIMIT + 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_reads_the_change_time_and_xattrs() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("x 'a'.txt");
+        std::fs::write(&p, "x").unwrap();
+        let f = collect(&p).unwrap();
+        assert!(f.changed.is_some());
+        let (cp, name) = (
+            CString::new(p.as_os_str().as_bytes()).unwrap(),
+            CString::new("user.test").unwrap(),
+        );
+        // SAFETY: valid C strings and a 5-byte value.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::setxattr(
+                cp.as_ptr(),
+                name.as_ptr(),
+                b"hello".as_ptr().cast(),
+                5,
+                0,
+                0,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let rc =
+            unsafe { libc::setxattr(cp.as_ptr(), name.as_ptr(), b"hello".as_ptr().cast(), 5, 0) };
+        if rc != 0 {
+            if cfg!(target_os = "linux") {
+                panic!("user xattrs must work on a Linux test file system");
+            }
+            eprintln!("skipped: no xattr support here");
+            return;
+        }
+        let f = collect(&p).unwrap();
+        let x = f.xattrs.iter().find(|x| x.name == "user.test").unwrap();
+        assert_eq!(x.value.as_deref(), Some("hello"));
     }
 
     #[test]
@@ -2074,30 +2458,120 @@ mod tests {
             assert_eq!(app.status, None);
         }
 
+        fn remote_app(
+            respond: impl Fn(&[String]) -> crate::session::CmdOutput + Send + Sync + 'static,
+        ) -> (TempDir, App, Arc<crate::testutil::FakeCmd>, Fake) {
+            let (t, mut app) = env();
+            let fake = install(&mut app);
+            let cmd = crate::testutil::FakeCmd::new(respond);
+            let sess = crate::testutil::session(Arc::clone(&cmd));
+            let mut e = entry("r 한글'q.txt", EntryKind::File);
+            e.extra.owner = Some("deploy".into());
+            app.panels[0].location = Location::Remote(sess);
+            app.panels[0].cwd = PathBuf::from("/srv");
+            app.panels[0].entries = vec![e];
+            app.panels[0].cursor = 0;
+            (t, app, cmd, fake)
+        }
+
+        fn stat_out(link: &str) -> crate::session::CmdOutput {
+            let parts = [
+                "G",
+                "81a4",
+                "99",
+                "1000",
+                "1000",
+                "3",
+                "4242",
+                "10",
+                "20",
+                "30",
+                "5",
+                "",
+                "text/plain",
+                "deploy",
+                "web",
+                link,
+            ];
+            crate::testutil::ok(&parts.join("\x1f"))
+        }
+
         #[test]
-        fn a_remote_panel_uses_the_list_and_never_calls_the_reader() {
+        fn a_remote_panel_shows_the_list_at_once_then_the_server_stat() {
             en(|| {
-                let (_t, mut app) = env();
-                let fake = install(&mut app);
-                let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
-                    crate::testutil::ok("")
-                }));
-                let mut e = entry("r.txt", EntryKind::File);
-                e.extra.owner = Some("deploy".into());
-                app.panels[0].location = Location::Remote(sess);
-                app.panels[0].cwd = PathBuf::from("/srv");
-                app.panels[0].entries = vec![e];
-                app.panels[0].cursor = 0;
+                let (_t, mut app, cmd, fake) = remote_app(|_| stat_out(""));
                 alt_i(&mut app);
-                let open = app.props.open.as_ref().unwrap();
-                assert!(!open.loading);
+                // at once: only what the list knew, and "reading"
                 let rows = display(&app);
-                assert_eq!(get(&rows, "Path"), Some("/srv/r.txt"));
+                assert_eq!(get(&rows, "Path"), Some("/srv/r 한글'q.txt"));
                 assert_eq!(get(&rows, "Owner"), Some("deploy"));
-                assert_eq!(get(&rows, "Permissions"), Some("0640 (-rw-r-----)"));
+                assert!(rows.iter().any(|(_, v)| v == "Reading…"));
+                wait_until("server details", || {
+                    app.tick();
+                    !app.props.open.as_ref().unwrap().loading
+                });
+                let rows = display(&app);
+                assert_eq!(get(&rows, "Inode"), Some("4242"));
+                assert_eq!(get(&rows, "Links"), Some("3"));
+                assert_eq!(get(&rows, "Owner"), Some("deploy (1000)"));
+                assert_eq!(get(&rows, "Group"), Some("web (1000)"));
+                assert_eq!(get(&rows, "MIME type"), Some("text/plain"));
+                assert_eq!(get(&rows, "Permissions"), Some("0644 (-rw-r--r--)"));
+                assert_eq!(get(&rows, "Path"), Some("/srv/r 한글'q.txt"));
                 assert!(!rows.iter().any(|(_, v)| v == "Reading…"));
-                assert_eq!(app.props.live_workers(), 0);
+                // one ssh command with the path escaped inside `sh -c`;
+                // the local reader was not used
+                let log = cmd.log.lock().unwrap();
+                assert_eq!(log.len(), 1, "{log:?}");
+                let c = log[0].last().unwrap();
+                assert!(c.starts_with("sh -c '"), "{c}");
+                let q = crate::remote::sh_quote("/srv/r 한글'q.txt".as_bytes());
+                let qq = String::from_utf8(crate::remote::sh_quote(&q)).unwrap();
+                assert!(c.contains(&qq[1..qq.len() - 1]), "{c}");
                 assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+            });
+        }
+
+        #[test]
+        fn a_failed_remote_stat_keeps_the_list_rows_and_says_why() {
+            en(|| {
+                let (_t, mut app, _cmd, _fake) = remote_app(|_| crate::session::CmdOutput {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: b"stat: cannot stat: No such file or directory\n".to_vec(),
+                });
+                alt_i(&mut app);
+                wait_until("answer", || {
+                    app.tick();
+                    !app.props.open.as_ref().unwrap().loading
+                });
+                let rows = display(&app);
+                assert_eq!(get(&rows, "Owner"), Some("deploy"), "list rows stay");
+                let note = get(&rows, "Note").unwrap();
+                assert!(note.contains("No such file or directory"), "{note}");
+            });
+        }
+
+        #[test]
+        fn a_remote_answer_after_closing_is_dropped() {
+            en(|| {
+                let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let g = Arc::clone(&gate);
+                let (_t, mut app, cmd, _fake) = remote_app(move |_| {
+                    while !g.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    stat_out("")
+                });
+                alt_i(&mut app);
+                wait_until("asked", || cmd.log.lock().unwrap().len() == 1);
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                app.tick();
+                assert!(app.props.open.is_none());
+                gate.store(true, Ordering::SeqCst);
+                wait_until("worker done", || app.props.live_workers() == 0);
+                assert!(!app.tick(), "the answer of a closed popup changes nothing");
+                assert!(app.props.open.is_none());
             });
         }
 
