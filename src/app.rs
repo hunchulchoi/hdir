@@ -125,6 +125,9 @@ pub enum PendingAction {
     Mkdir {
         at: PanelsAt,
     },
+    NewFile {
+        at: PanelsAt,
+    },
     /// `+` / `-`: the pattern of the files to select / unselect.
     SelectPattern {
         select: bool,
@@ -1077,6 +1080,12 @@ enum BgKind {
         name: String,
         session: Arc<RemoteSession>,
     },
+    NewFile {
+        panel: usize,
+        parent: PathBuf,
+        name: String,
+        session: Option<Arc<RemoteSession>>,
+    },
     RemoteRename {
         panel: usize,
         from: PathBuf,
@@ -1136,6 +1145,7 @@ impl BgKind {
             | BgKind::Rename { .. }
             | BgKind::MultiRename { .. }
             | BgKind::RemoteMkdir { .. }
+            | BgKind::NewFile { .. }
             | BgKind::RemoteRename { .. }
             | BgKind::RemoteDelete { .. }
             | BgKind::ThemeSave { .. }
@@ -1169,6 +1179,7 @@ enum BgResult {
     Rename(std::io::Result<PathBuf>),
     MultiRename(Result<(), crate::rename::BatchError>),
     RemoteMkdir(Result<PathBuf, String>),
+    NewFile(Result<PathBuf, String>),
     RemoteRename(Result<PathBuf, String>),
     RemoteDelete(Result<(), String>),
     RemoteFetch(Result<EditCopy, String>),
@@ -1248,9 +1259,9 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
     use Action::*;
     if here {
         return match action {
-            Move | Mkdir | Rename | Delete | DeletePermanent | Edit | MultiRename | CompareDirs
-            | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec | Chmod | Chown
-            | MakeSymlink => Some(ArchiveBlock::ReadOnly),
+            Move | Mkdir | NewFile | Rename | Delete | DeletePermanent | Edit | MultiRename
+            | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
+            | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
             SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
             | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
             | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum
@@ -7432,6 +7443,7 @@ impl App {
             Action::Move => self.open_transfer(JobKind::Move),
             Action::Undo => self.undo(),
             Action::Mkdir => self.open_mkdir(),
+            Action::NewFile => self.open_new_file(),
             Action::Rename => self.open_rename(),
             Action::TrashView => self.open_trash_view(),
             // the trash view has it (F7 there)
@@ -11655,6 +11667,32 @@ impl App {
                 }
             },
             (
+                BgKind::NewFile {
+                    panel,
+                    parent,
+                    name,
+                    session,
+                },
+                Some(BgResult::NewFile(res)),
+            ) => match res {
+                Ok(path) => {
+                    self.undo.push(match session {
+                        Some(session) => UndoOp::RemoteNewFile { session, path },
+                        None => UndoOp::NewFile { path },
+                    });
+                    self.after_fs_op(
+                        panel,
+                        &parent,
+                        Some(&name),
+                        crate::tr!("파일 생성: {name}", "File created: {name}"),
+                    );
+                }
+                Err(e) => {
+                    self.reload_both();
+                    self.status = Some(crate::tr!("오류: {e}", "Error: {e}"));
+                }
+            },
+            (
                 BgKind::RemoteRename {
                     panel,
                     from,
@@ -12221,6 +12259,19 @@ impl App {
         self.ask_open = None;
         self.ask_answered = Some((id, (self.mono)()));
         self.queue.set_asking(id, false);
+    }
+
+    fn open_new_file(&mut self) {
+        self.status = None;
+        let at = self.panels_at();
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("새 파일", "New file"),
+                crate::i18n::t("파일 이름:", "File name:"),
+                "",
+            ),
+            PendingAction::NewFile { at },
+        ));
     }
 
     fn open_mkdir(&mut self) {
@@ -13068,6 +13119,7 @@ impl App {
         }
         match (action, result) {
             (PendingAction::Mkdir { at }, DialogResult::Submitted(_))
+            | (PendingAction::NewFile { at }, DialogResult::Submitted(_))
             | (PendingAction::Rename { at, .. }, DialogResult::Submitted(_))
             | (PendingAction::Transfer { at, .. }, DialogResult::Submitted(_))
                 if at != self.panels_at() =>
@@ -13138,6 +13190,31 @@ impl App {
                     move || BgResult::Mkdir(fs_ops::make_dir(&p, &n)),
                 ));
                 self.status = Some(crate::i18n::t("폴더 생성 중…", "Creating folder…").into());
+            }
+            (PendingAction::NewFile { .. }, DialogResult::Submitted(name)) => {
+                if self.busy() {
+                    self.status =
+                        Some(crate::i18n::t("작업 진행 중", "Operation in progress").into());
+                    return;
+                }
+                let parent = self.active_panel().cwd.clone();
+                let session = self.active_panel().location.session().cloned();
+                let (p, n, sess) = (parent.clone(), name.clone(), session.clone());
+                self.task = Some(BgTask::spawn(
+                    BgKind::NewFile {
+                        panel: self.active,
+                        parent,
+                        name,
+                        session,
+                    },
+                    move || {
+                        BgResult::NewFile(match sess {
+                            Some(s) => remote_ops::new_file(&s, &p, &n),
+                            None => fs_ops::make_file(&p, &n).map_err(|e| e.to_string()),
+                        })
+                    },
+                ));
+                self.status = Some(crate::i18n::t("파일 생성 중…", "Creating file…").into());
             }
             (PendingAction::Rename { from, .. }, DialogResult::Submitted(name)) => {
                 if self.busy() {
@@ -16999,6 +17076,52 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("폴더 생성: 새폴더"));
         assert_eq!(app.undo.len(), 1);
         assert_eq!(app.active_panel().current().unwrap().os_name, "새폴더");
+    }
+
+    fn shift_f7(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn shift_f7_makes_an_empty_file_puts_the_cursor_on_it_and_is_undoable() {
+        let (tmp, mut app, _f) = fixture_trash();
+        shift_f7(&mut app);
+        assert!(draw_text(&mut app, 80, 24).contains("새 파일"));
+        type_str(&mut app, "메모.txt");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status.as_deref(), Some("파일 생성 중…"));
+        assert!(app.task.is_some(), "runs on a worker");
+        wait_idle(&mut app);
+        settle(&mut app);
+        let p = tmp.path().join("메모.txt");
+        assert_eq!(fs::read(&p).unwrap(), b"");
+        assert_eq!(app.status.as_deref(), Some("파일 생성: 메모.txt"));
+        assert_eq!(app.active_panel().current().unwrap().os_name, "메모.txt");
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        wait_idle(&mut app);
+        assert!(!p.exists());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("되돌림: 파일 생성 취소 메모.txt")
+        );
+    }
+
+    #[test]
+    fn shift_f7_never_replaces_and_esc_cancels() {
+        let (tmp, mut app, _f) = fixture_trash();
+        fs::write(tmp.path().join("있음.txt"), "kept").unwrap();
+        shift_f7(&mut app);
+        type_str(&mut app, "있음.txt");
+        press(&mut app, KeyCode::Enter);
+        wait_idle(&mut app);
+        assert!(app.status.as_deref().unwrap().starts_with("오류"));
+        assert_eq!(fs::read(tmp.path().join("있음.txt")).unwrap(), b"kept");
+        assert!(app.undo.is_empty());
+        shift_f7(&mut app);
+        type_str(&mut app, "zz");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert!(!tmp.path().join("zz").exists());
     }
 
     #[test]
@@ -27177,6 +27300,16 @@ mod tests {
             assert!(app.dialog.is_none());
         }
         assert!(app.job.is_none() && app.task.is_none());
+        // Shift+F7 (new file) neither makes a file nor empties the trash
+        app.status = None;
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert!(app.dialog.is_none(), "{:?}", app.status);
+        assert!(app.job.is_none() && app.task.is_none());
+        assert_eq!(fake.trashed.lock().unwrap().len(), 1, "still in the trash");
+        assert!(
+            !crate::leader::Cmd::Action(Action::NewFile).fits(Context::Trash),
+            "the trash leader menu cannot reach it"
+        );
         alt_f8(&mut app); // already there: no reload, no change
         assert!(app.task.is_none());
     }
@@ -29900,6 +30033,31 @@ mod tests {
                 app.status.as_deref(),
                 Some("되돌림: 폴더 생성 취소 new dir")
             );
+        }
+
+        #[test]
+        fn remote_shift_f7_makes_the_file_over_ssh_and_is_undoable() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            app.panel_action(Action::NewFile);
+            type_str(&mut app, "it's new");
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.status.as_deref(), Some("파일 생성 중…"));
+            wait_idle(&mut app);
+            wait_remote(&mut app);
+            let s = |b: Vec<u8>| String::from_utf8(b).unwrap();
+            let p = b"/srv/data/it's new";
+            assert_eq!(cmds(&f), vec![s(crate::remote::new_file_cmd(p))]);
+            assert_eq!(app.status.as_deref(), Some("파일 생성: it's new"));
+            ctrl_z(&mut app);
+            wait_idle(&mut app);
+            wait_remote(&mut app);
+            assert_eq!(cmds(&f)[1], s(crate::remote::rm_empty_cmd(p)));
+            app.panel_action(Action::NewFile);
+            type_str(&mut app, "a/b");
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert_eq!(cmds(&f).len(), 2, "invalid name never reaches ssh");
         }
 
         #[test]
@@ -40302,6 +40460,7 @@ mod tests {
             feed(&mut f, "*.txt");
             for a in [
                 Action::Mkdir,
+                Action::NewFile,
                 Action::TrashView,
                 Action::CompareDirs,
                 Action::ToggleHidden,
@@ -40313,6 +40472,13 @@ mod tests {
                 assert!(f.app.status.is_some(), "{a:?} says why");
                 assert!(f.app.panels[0].is_list(), "{a:?}");
             }
+            // the leader menu runs the same check: \ x n
+            f.app.status = None;
+            for c in ['\\', 'x', 'n'] {
+                press(&mut f.app, KeyCode::Char(c));
+            }
+            assert!(f.app.dialog.is_none(), "no new file in a list");
+            assert!(f.app.status.is_some(), "says why");
             assert!(f.app.task.is_none() && f.app.compare.is_none() && f.app.dircmp.is_none());
         }
 

@@ -47,6 +47,8 @@ pub enum Action {
     Copy,
     Move,
     Mkdir,
+    /// An empty file in the panel's folder (Shift+F7).
+    NewFile,
     Rename,
     Delete,
     /// Delete for good, skipping the trash (Shift+F8).
@@ -451,6 +453,7 @@ const MDIR_PANEL: &[(Action, &[&str])] = &[
     (A::Copy, &["F5", "Alt+5"]),
     (A::Move, &["F6", "Alt+6"]),
     (A::Mkdir, &["F7", "Alt+7"]),
+    (A::NewFile, &["Shift+F7"]),
     (A::Rename, &["F2", "Shift+F6", "Alt+2"]),
     (A::Delete, &["F8", "Alt+8"]),
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),

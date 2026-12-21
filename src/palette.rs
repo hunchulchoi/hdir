@@ -41,15 +41,16 @@ pub fn offer(action: Action) -> Offer {
     use Action::*;
     match action {
         Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden
-        | View | Edit | Copy | Move | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit
-        | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
-        | UnselectSameExt | MultiRename | CompareFiles | CompareDirs | QuickView | ThirdColumn
-        | FollowLog | DiskUsage | Monitor | SystemMonitor | CycleColumns | CopyPath | Pack
-        | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
-        | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
+        | View | Edit | Copy | Move | Mkdir | NewFile | Rename | Delete | TrashView | Menu
+        | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight
+        | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
+        | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
+        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor
+        | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
+        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
+        | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -74,6 +75,7 @@ pub const ORDER: &[Action] = &{
         DeletePermanent,
         Rename,
         Mkdir,
+        NewFile,
         View,
         Edit,
         Properties,
@@ -496,6 +498,7 @@ mod tests {
             Copy,
             Move,
             Mkdir,
+            NewFile,
             Rename,
             Delete,
             DeletePermanent,
@@ -1087,10 +1090,16 @@ mod tests {
                 let want = p.current().unwrap().label;
                 let (rows, _) = drawn(&mut p, 60, 12);
                 assert_eq!(rows.len(), 12);
-                assert!(
-                    rows.iter().any(|r| r.contains(want)),
-                    "{lang:?} {want}: {rows:?}"
-                );
+                // in 60 columns a long label is cut short with `…`: some row
+                // shows the whole label, or a start of it that long
+                let shows = |r: &String| {
+                    r.contains(want)
+                        || r.find('…').is_some_and(|i| {
+                            let shown = r[..i].trim_start_matches(['│', '>', ' ']);
+                            shown.chars().count() >= 8 && want.starts_with(shown)
+                        })
+                };
+                assert!(rows.iter().any(shows), "{lang:?} {want}: {rows:?}");
                 assert!(rows[0].contains('┌'), "{rows:?}");
                 assert!(rows[11].contains('└'), "{rows:?}");
             });

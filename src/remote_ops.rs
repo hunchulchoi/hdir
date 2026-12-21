@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use crate::platform::{os_bytes, os_from_bytes, remote_bytes};
 use crate::preview::{self, Limits, Preview};
 use crate::remote::{
-    DELETE_NO_CWD, DELETE_NO_HOME, DELETE_PROTECTED, PREVIEW_BROKEN, PREVIEW_DIR, PREVIEW_MISSING,
-    PREVIEW_SPECIAL, REMOTE_DIR_CAP, RENAME_EXISTS, REPLACE_BACKUP_KEPT, REPLACE_CHANGED,
-    REPLACE_GROUP, REPLACE_NOT_OWNER, REPLACE_RESTORED, REPLACE_SIZE, UNSAFE_DIR, chmod_cmd,
-    chown_cmd, delete_cmd, mkdir_cmd, mktemp_cmd, preview_cmd, rename_cmd, replace_cmd,
-    resolve_cmd, rm_file_cmd, rmdir_cmd, stamp_cmd, symlink_cmd, toggle_exec_cmd,
+    DELETE_NO_CWD, DELETE_NO_HOME, DELETE_PROTECTED, NOT_EMPTY, PREVIEW_BROKEN, PREVIEW_DIR,
+    PREVIEW_MISSING, PREVIEW_SPECIAL, REMOTE_DIR_CAP, RENAME_EXISTS, REPLACE_BACKUP_KEPT,
+    REPLACE_CHANGED, REPLACE_GROUP, REPLACE_NOT_OWNER, REPLACE_RESTORED, REPLACE_SIZE, UNSAFE_DIR,
+    chmod_cmd, chown_cmd, delete_cmd, mkdir_cmd, mktemp_cmd, new_file_cmd, preview_cmd, rename_cmd,
+    replace_cmd, resolve_cmd, rm_empty_cmd, rm_file_cmd, rmdir_cmd, stamp_cmd, symlink_cmd,
+    toggle_exec_cmd,
 };
 use crate::remote::{Endpoint, scp_argv};
 use crate::session::{CmdOutput, RemoteSession, cd_cmd, first_line, goto_cmd};
@@ -148,6 +149,47 @@ pub fn mkdir(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, St
     let path = parent.join(name);
     run_ok(s, &mkdir_cmd(&remote_bytes(path.as_os_str())))?;
     Ok(path)
+}
+
+/// An empty file `parent/name`; an existing name is an error.
+pub fn new_file(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let path = parent.join(name);
+    let out = s
+        .exec(&new_file_cmd(&remote_bytes(path.as_os_str())))
+        .map_err(|e| e.message())?;
+    match out.code {
+        Some(0) => Ok(path),
+        Some(RENAME_EXISTS) => Err(crate::tr!("이미 존재함: {name}", "Already exists: {name}")),
+        c => Err(first_line(
+            &out.stderr,
+            &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+        )),
+    }
+}
+
+/// Remove a file made by [`new_file`], only while it is still empty.
+pub fn rm_empty(s: &RemoteSession, path: &Path) -> Result<(), String> {
+    let out = s
+        .exec(&rm_empty_cmd(&remote_bytes(path.as_os_str())))
+        .map_err(|e| e.message())?;
+    match out.code {
+        Some(0) => Ok(()),
+        Some(NOT_EMPTY) => Err(not_empty_msg()),
+        c => Err(first_line(
+            &out.stderr,
+            &crate::tr!("종료 코드 {}", "exit code {}", c.unwrap_or(-1)),
+        )),
+    }
+}
+
+/// The created file was written to, replaced or removed since.
+pub fn not_empty_msg() -> String {
+    crate::i18n::t(
+        "비어 있지 않거나 이미 없는 파일이라 지우지 않음",
+        "not removed: the file is no longer empty, or gone",
+    )
+    .into()
 }
 
 /// Rename `from` to `new_name` in the same directory without replacing.
