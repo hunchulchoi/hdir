@@ -455,6 +455,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn git_available() -> bool {
         std::process::Command::new("git")
             .arg("--version")
@@ -462,6 +463,7 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
+    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         let st = std::process::Command::new("git")
             .arg("-C")
