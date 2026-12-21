@@ -127,15 +127,73 @@ pub struct Window {
 type Read = ((PathBuf, usize), Result<Window, String>);
 
 /// The preview read on a worker: the hit it is for, and what came.
+///
+/// One reader thread serves the page: a request waits in a one-place slot
+/// (the newest replaces an older one not yet taken), and a read under way
+/// stops when a newer request comes. A reader stuck on a dead mount holds
+/// one thread, not one per cursor move.
 #[derive(Default)]
 struct PreviewState {
     want: Option<(PathBuf, usize)>,
     got: Option<Read>,
     rx: Option<Receiver<Read>>,
-    /// Set when the read is no longer wanted.
-    stop: Arc<AtomicBool>,
+    /// The request for the reader, numbered.
+    slot: Arc<(std::sync::Mutex<Option<Request>>, std::sync::Condvar)>,
+    /// The number of the newest request (a read of an older one stops).
+    newest: Arc<std::sync::atomic::AtomicU64>,
+    /// The page is closed: the reader ends.
+    closed: Arc<AtomicBool>,
+    /// Reader threads started (tests).
+    threads: usize,
     /// The text as matched, to mark it in the preview.
     needle: Option<search::Needle>,
+}
+
+/// A read asked of the preview reader: its number, the hit, the file.
+type Request = (u64, (PathBuf, usize), PathBuf);
+
+/// The preview reader: takes the newest request, reads it, sends it; ends
+/// when the page closes or nobody listens.
+fn preview_reader(
+    slot: Arc<(std::sync::Mutex<Option<Request>>, std::sync::Condvar)>,
+    newest: Arc<std::sync::atomic::AtomicU64>,
+    closed: Arc<AtomicBool>,
+    tx: mpsc::Sender<Read>,
+) {
+    loop {
+        let (num, key, path) = {
+            let (lock, wake) = &*slot;
+            let mut req = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(r) = req.take() {
+                    break r;
+                }
+                req = wake.wait(req).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let stale = || closed.load(Ordering::Relaxed) || newest.load(Ordering::Relaxed) != num;
+        let got = read_window_until(
+            &path,
+            key.1,
+            PREVIEW_BEFORE,
+            PREVIEW_AFTER,
+            usize::MAX,
+            &stale,
+        )
+        .map(|w| Window {
+            key: key.clone(),
+            ..w
+        });
+        if stale() {
+            continue;
+        }
+        if tx.send((key, got)).is_err() {
+            return;
+        }
+    }
 }
 
 /// Lines shown before and after the hit's line.
@@ -151,15 +209,27 @@ pub fn read_window(
     before: usize,
     after: usize,
 ) -> Result<Window, String> {
-    read_window_until(path, line, before, after, &AtomicBool::new(false))
+    read_window_until(path, line, before, after, usize::MAX, &|| false)
 }
 
+/// Lines around `line` for the viewer, at most about [`VIEW_BYTES`] of
+/// them: half of it before the line at most, the line, then what fits.
+pub fn read_view_window(path: &Path, line: usize) -> Result<Window, String> {
+    read_window_until(path, line, usize::MAX, usize::MAX, VIEW_BYTES, &|| false)
+}
+
+/// What [`read_view_window`] keeps.
+pub const VIEW_BYTES: usize = 4 * 1024 * 1024;
+
+/// [`read_window`] that gives up when `stop` says so, and keeps at most
+/// about `max_bytes` (half of it before `line`; the line itself always).
 fn read_window_until(
     path: &Path,
     line: usize,
     before: usize,
     after: usize,
-    stop: &AtomicBool,
+    max_bytes: usize,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Window, String> {
     use std::io::{BufRead, BufReader, Read};
     let fail = |e: std::io::Error| crate::tr!("읽을 수 없음: {e}", "Cannot read: {e}");
@@ -176,14 +246,15 @@ fn read_window_until(
     if meta.len() > search::MAX_FILE_BYTES {
         return Err(crate::i18n::t("파일이 너무 큼", "File too big").into());
     }
-    let first = line.saturating_sub(before).max(1);
+    let mut first = line.saturating_sub(before).max(1);
     let last = line.saturating_add(after);
     let mut reader = BufReader::with_capacity(PART as usize, file);
     let (mut n, mut continued) = (0usize, false);
     let mut chunk = Vec::new();
-    let mut lines = Vec::new();
+    let mut lines = std::collections::VecDeque::new();
+    let mut bytes = 0usize;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop() {
             return Err(String::new());
         }
         chunk.clear();
@@ -207,14 +278,25 @@ fn read_window_until(
             break;
         }
         if n >= first {
+            if n > line && bytes >= max_bytes {
+                break;
+            }
             // as the search read it: composed, so the text is marked
-            lines.push(search::line_text(&chunk));
+            let text = search::line_text(&chunk);
+            bytes += text.len();
+            lines.push_back(text);
+            // before the line: keep the last half of the room only
+            while n < line && bytes > max_bytes / 2 {
+                let gone = lines.pop_front().expect("over the room");
+                bytes -= gone.len();
+                first += 1;
+            }
         }
     }
     Ok(Window {
         key: (path.to_path_buf(), line),
         first,
-        lines,
+        lines: lines.into(),
     })
 }
 
@@ -226,7 +308,8 @@ impl Drop for SearchView {
     /// are never joined here).
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.pv.stop.store(true, Ordering::Relaxed);
+        self.pv.closed.store(true, Ordering::Relaxed);
+        self.pv.slot.1.notify_all();
     }
 }
 
@@ -456,42 +539,44 @@ impl SearchView {
         }
         let key = self.preview_key();
         if let Some(key) = key.filter(|k| Some(k) != self.pv.want.as_ref()) {
-            self.pv.stop.store(true, Ordering::Relaxed);
-            let stop = Arc::new(AtomicBool::new(false));
-            let (tx, rx) = mpsc::channel();
+            if self.pv.rx.is_none() {
+                let (tx, rx) = mpsc::channel();
+                let (slot, newest, closed) = (
+                    Arc::clone(&self.pv.slot),
+                    Arc::clone(&self.pv.newest),
+                    Arc::clone(&self.pv.closed),
+                );
+                std::thread::spawn(move || preview_reader(slot, newest, closed, tx));
+                self.pv.rx = Some(rx);
+                self.pv.threads += 1;
+            }
             // the exact path, as F3 opens it (`foo.` is not `foo`)
             let path = crate::platform::exact(&self.root.join(&key.0));
-            let (k, s) = (key.clone(), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                let got =
-                    read_window_until(&path, k.1, PREVIEW_BEFORE, PREVIEW_AFTER, &s).map(|w| {
-                        Window {
-                            key: k.clone(),
-                            ..w
-                        }
-                    });
-                let _ = tx.send((k, got));
-            });
+            let num = self.pv.newest.fetch_add(1, Ordering::Relaxed) + 1;
+            let (lock, wake) = &*self.pv.slot;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((num, key.clone(), path));
+            wake.notify_one();
             self.pv.want = Some(key);
-            self.pv.stop = stop;
-            self.pv.rx = Some(rx);
         }
         let Some(rx) = &self.pv.rx else {
             return false;
         };
-        match rx.try_recv() {
-            Ok(got) => {
-                self.pv.rx = None;
-                if Some(&got.0) == self.pv.want.as_ref() {
-                    self.pv.got = Some(got);
-                    return true;
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(got) => {
+                    if Some(&got.0) == self.pv.want.as_ref() {
+                        self.pv.got = Some(got);
+                        changed = true;
+                    }
                 }
-                false
-            }
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => {
-                self.pv.rx = None;
-                false
+                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Disconnected) => {
+                    // the reader died: the next hit starts another
+                    self.pv.rx = None;
+                    self.pv.want = None;
+                    return changed;
+                }
             }
         }
     }
@@ -508,6 +593,12 @@ impl SearchView {
             Some((k, got)) if *k == key => Some(got),
             _ => None,
         }
+    }
+
+    /// Preview reader threads started for this page (tests).
+    #[cfg(test)]
+    pub fn preview_threads(&self) -> usize {
+        self.pv.threads
     }
 
     /// Show `w` as read (tests).
@@ -1308,6 +1399,59 @@ mod tests {
         v.preview_full = false;
         let rows = drawn(&mut v, 80, 8);
         assert!(!rows.iter().any(|r| r.contains("│ before")), "{rows:#?}");
+    }
+
+    #[test]
+    fn one_preview_reader_serves_every_hit_the_cursor_passes() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            std::fs::write(t.path().join(format!("{i}.txt")), "needle\n").unwrap();
+        }
+        let mut v = SearchView::spawn_flagged(
+            t.path().to_path_buf(),
+            "*".into(),
+            Some("needle".into()),
+            false,
+            Flags::default(),
+            slots(2).0,
+        )
+        .unwrap();
+        wait(&mut v);
+        v.home();
+        for _ in 0..5 {
+            v.poll();
+            v.move_by(1);
+        }
+        let start = Instant::now();
+        while v.preview().is_none() {
+            v.poll();
+            assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(v.preview().unwrap().key.0, PathBuf::from("5.txt"));
+        assert_eq!(v.preview_threads(), 1, "one reader, not one per hit");
+    }
+
+    #[test]
+    fn the_split_starts_at_a_hundred_cells_and_a_low_page_draws() {
+        let mut v = view_with(
+            vec![hit("a.txt", Some((1, "x")))],
+            State::Done(Summary::default()),
+        );
+        v.preview_on = true;
+        v.set_window(Window {
+            key: (PathBuf::from("a.txt"), 1),
+            first: 1,
+            lines: vec!["x".into()],
+        });
+        assert!(!drawn(&mut v, 99, 6).iter().any(|r| r.contains("1 │ x")));
+        assert!(drawn(&mut v, 100, 6).iter().any(|r| r.contains("1 │ x")));
+        for h in 0..4 {
+            drawn(&mut v, 120, h);
+            v.preview_full = !v.preview_full;
+            drawn(&mut v, 120, h);
+            v.preview_full = !v.preview_full;
+        }
     }
 
     #[test]

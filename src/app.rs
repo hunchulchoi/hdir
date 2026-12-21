@@ -1222,7 +1222,8 @@ enum BgResult {
 /// Closing the viewer or starting another load drops the receiver, so a late
 /// result of an abandoned load has nowhere to go.
 struct ViewerLoad {
-    rx: Receiver<Preview>,
+    /// What was read, and how many lines of the file come before it.
+    rx: Receiver<(Preview, usize)>,
 }
 
 /// A short blocking filesystem operation (trash, undo) running on a worker
@@ -4418,6 +4419,7 @@ impl App {
                 };
                 let path = view.path_of(hit);
                 let line = hit.line.as_ref().map(|l| l.0);
+                let expect = hit.line.as_ref().map(|l| l.1.clone());
                 // `n` in the viewer finds the text again (plain text only:
                 // the viewer does not read a regex)
                 let query = view.text.clone().filter(|_| !view.flags.regex);
@@ -4425,7 +4427,7 @@ impl App {
                     self.queue_edit_at(&path, line);
                 } else {
                     match line {
-                        Some(n) => self.view_path_at(path, n, query),
+                        Some(n) => self.view_path_at(path, n, query, expect),
                         None => self.view_path(path),
                     }
                 }
@@ -7868,7 +7870,14 @@ impl App {
         let (visual, editor) = &self.editor_vars;
         match editor::editor_argv_at(visual.as_deref(), editor.as_deref(), path, line) {
             Ok(argv) => {
-                self.status = None;
+                self.status = (line.is_some() && !editor::takes_line(&argv[0].to_string_lossy()))
+                    .then(|| {
+                        crate::i18n::t(
+                            "이 편집기는 줄 이동을 받지 않아 파일만 엶",
+                            "This editor takes no line: the file only",
+                        )
+                        .to_string()
+                    });
                 self.pending_edit = Some(EditJob {
                     argv,
                     panel: self.active,
@@ -10037,8 +10046,9 @@ impl App {
             // one byte more than the viewer shows: it marks the cut
             let max = preview::Limits::VIEWER.max_bytes as u64 + 1;
             let never = std::sync::atomic::AtomicBool::new(false);
-            let _ = tx.send(archive_entry_preview(
-                &sess, &inner, &name, &loader, max, &never,
+            let _ = tx.send((
+                archive_entry_preview(&sess, &inner, &name, &loader, max, &never),
+                0,
             ));
         });
         self.viewer_load = Some(ViewerLoad { rx });
@@ -10053,12 +10063,42 @@ impl App {
     }
 
     /// The viewer opened at `line` (a search hit), `query` what `n` finds.
-    fn view_path_at(&mut self, path: PathBuf, line: usize, query: Option<String>) {
+    /// `expect` is the text the line held when found (the file may have
+    /// changed since). A line past what the viewer reads at once is read
+    /// as a window around it.
+    fn view_path_at(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        query: Option<String>,
+        expect: Option<String>,
+    ) {
         self.status = None;
         self.viewer_session = None;
         self.viewer_readonly = false;
-        self.viewer = Some(Viewer::loading_at(path.clone(), line, query));
-        self.start_viewer_load(path);
+        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let (tx, rx) = mpsc::channel();
+        let loader = Arc::clone(&self.viewer_loader);
+        std::thread::spawn(move || {
+            let whole = loader(&path);
+            let short =
+                matches!(&whole, Preview::Text { lines, truncated: true } if lines.len() < line);
+            let got = match short {
+                false => (whole, 0),
+                true => match crate::search_view::read_view_window(&path, line) {
+                    Ok(w) => (
+                        Preview::Text {
+                            lines: w.lines,
+                            truncated: true,
+                        },
+                        w.first - 1,
+                    ),
+                    Err(_) => (whole, 0),
+                },
+            };
+            let _ = tx.send(got);
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
     }
 
     /// F3 on a remote file: read its head over ssh.
@@ -10081,7 +10121,7 @@ impl App {
                 Some(s) => remote_ops::preview(&s, &path, preview::Limits::VIEWER),
                 None => loader(&path),
             };
-            let _ = tx.send(preview);
+            let _ = tx.send((preview, 0));
         });
         self.viewer_load = Some(ViewerLoad { rx });
     }
@@ -10098,17 +10138,18 @@ impl App {
         let Some(load) = self.viewer_load.as_ref() else {
             return false;
         };
-        let preview = match load.rx.try_recv() {
-            Ok(p) => p,
+        let (preview, skipped) = match load.rx.try_recv() {
+            Ok(got) => got,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into())
-            }
+            Err(TryRecvError::Disconnected) => (
+                Preview::Error(crate::i18n::t("읽기 중단됨", "Read aborted").into()),
+                0,
+            ),
         };
         self.viewer_load = None;
         match self.viewer.as_mut() {
             Some(v) => {
-                v.set_preview(preview);
+                v.set_preview_at(preview, skipped);
                 true
             }
             None => false,
@@ -19989,6 +20030,64 @@ mod tests {
                 assert_eq!(v.match_line, Some(1), "{key:?}");
                 assert!(app.search.is_some(), "Esc comes back to the results");
             }
+        }
+
+        #[test]
+        fn a_hit_past_what_the_viewer_reads_at_once_still_opens_at_its_line() {
+            let (t, mut app) = find_app();
+            // past 100,000 lines
+            let mut body: String = (1..=150_000).map(|i| format!("l{i}\n")).collect();
+            body.push_str("far needle\n");
+            fs::write(t.path().join("adir/many.log"), body).unwrap();
+            // past 4 MiB in few lines
+            let mut wide: String = (1..=1000)
+                .map(|i| format!("{i}{}\n", "w".repeat(5000)))
+                .collect();
+            wide.push_str("wide needle\n");
+            fs::write(t.path().join("adir/wide.log"), wide).unwrap();
+            for (name, want) in [("many.log", "far needle"), ("wide.log", "wide needle")] {
+                app.search = None;
+                app.viewer = None;
+                find(&mut app, name, "needle");
+                press(&mut app, KeyCode::Enter);
+                viewer_loaded(&mut app);
+                let v = app.viewer.as_ref().unwrap();
+                assert_eq!(v.marked_line(), Some(want), "{name}: {:?}", v.notice);
+            }
+        }
+
+        #[test]
+        fn a_file_changed_since_the_search_says_so_at_the_line() {
+            let (t, mut app) = find_app();
+            find(&mut app, "*.txt", "needle");
+            fs::write(
+                t.path().join("adir/inner.txt"),
+                "new first\nsomething else\n",
+            )
+            .unwrap();
+            press(&mut app, KeyCode::Enter);
+            viewer_loaded(&mut app);
+            let v = app.viewer.as_ref().unwrap();
+            assert_eq!(v.match_line, Some(1), "still the line asked for");
+            assert!(
+                v.notice.as_deref().is_some_and(|n| n.contains("바뀜")),
+                "{:?}",
+                v.notice
+            );
+        }
+
+        #[test]
+        fn f4_with_an_editor_that_takes_no_line_says_so() {
+            let (_t, mut app) = find_app();
+            app.editor_vars = (None, Some("notepad".into()));
+            find(&mut app, "*.txt", "needle");
+            press(&mut app, KeyCode::F(4));
+            assert!(app.pending_edit.is_some());
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("줄")),
+                "{:?}",
+                app.status
+            );
         }
 
         #[test]

@@ -267,6 +267,21 @@ pub struct Viewer {
     ndjson: Option<NdjsonView>,
     /// The line (1-based) to open at, taken by the first content that comes.
     goto: Option<usize>,
+    /// Text the line at `goto` held when it was found (a snippet, maybe
+    /// cut): a line without it means the file changed since.
+    expect: Option<String>,
+    /// Lines of the file before the first one shown (a window read around a
+    /// far line).
+    skipped: usize,
+}
+
+/// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
+/// trimmed, maybe cut with `…` at the front), both composed.
+fn still_holds(line: &str, snippet: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let line: String = line.replace('\t', " ").nfc().collect();
+    let want: String = snippet.trim_start_matches('…').trim().nfc().collect();
+    line.contains(&want)
 }
 
 impl Viewer {
@@ -279,6 +294,26 @@ impl Viewer {
             query,
             ..Self::loading(path)
         }
+    }
+
+    /// The text the line held when it was found (see `expect`).
+    pub fn expecting(mut self, text: Option<String>) -> Self {
+        self.expect = text;
+        self
+    }
+
+    /// [`set_preview`](Self::set_preview) of a part of the file that starts
+    /// after `skipped` lines.
+    pub fn set_preview_at(&mut self, p: Preview, skipped: usize) {
+        self.skipped = skipped;
+        self.set_preview(p);
+    }
+
+    /// The text of the marked line (tests, and what is shown at a hit).
+    pub fn marked_line(&self) -> Option<&str> {
+        self.match_line
+            .and_then(|i| self.lines().get(i))
+            .map(String::as_str)
     }
 
     pub fn loading(path: PathBuf) -> Self {
@@ -302,6 +337,8 @@ impl Viewer {
             md: None,
             ndjson: None,
             goto: None,
+            expect: None,
+            skipped: 0,
         }
     }
 
@@ -457,11 +494,31 @@ impl Viewer {
             return;
         };
         let truncated = *truncated;
+        let skipped = std::mem::take(&mut self.skipped);
         let len = self.lines().len();
-        let at = n.saturating_sub(1);
-        if at < len {
+        let at = n.saturating_sub(1).saturating_sub(skipped);
+        if n > skipped && at < len {
             self.match_line = Some(at);
             self.scroll = at.saturating_sub(self.rows / 3).min(self.max_scroll());
+            let held = match self.expect.take() {
+                Some(e) => still_holds(&self.lines()[at], &e),
+                None => true,
+            };
+            if !held {
+                self.notice = Some(
+                    t(
+                        "검색 뒤 파일이 바뀜: 이 줄에 찾은 글자가 없음",
+                        "File changed since the search: the text is not on this line",
+                    )
+                    .to_string(),
+                );
+            } else if skipped > 0 {
+                self.notice = Some(crate::tr!(
+                    "큰 파일: {}번째 줄부터 일부만 읽음",
+                    "Big file: a part from line {} read",
+                    skipped + 1
+                ));
+            }
         } else if truncated {
             self.notice = Some(crate::tr!(
                 "{n}번째 줄은 읽은 앞부분({len}줄) 밖에 있음",

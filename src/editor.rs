@@ -143,6 +143,12 @@ pub fn editor_argv_at(
     Ok(argv)
 }
 
+/// Whether `prog` (an editor's argv[0]) is one told a line by
+/// [`editor_argv_at`].
+pub fn takes_line(prog: &str) -> bool {
+    line_style(prog) != LineStyle::None
+}
+
 /// How an editor is told a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineStyle {
