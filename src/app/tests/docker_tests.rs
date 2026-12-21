@@ -1,0 +1,662 @@
+//! The Docker pane in the app (HDIR-197): opening it, the list, the actions
+//! with their questions, the logs in the follow pane and the shell on the
+//! terminal. Docker itself is never run: a test build starts with a
+//! transport that has none, and these tests put fakes in its place.
+
+use super::*;
+use crate::docker::{Op, SHELL_PICK};
+use crate::docker_run::fake::Fake as FakeDocker;
+use crate::follow_src::State as FollowState;
+use crate::launcher::Launcher;
+use crate::testutil::{FakeCmd, FakeStreamCmd, fail, ok, session};
+use std::sync::Mutex;
+
+const ALT: KeyModifiers = KeyModifiers::ALT;
+
+fn id(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn line(c: char, name: &str, image: &str, state: &str, status: &str) -> String {
+    format!(
+        "{{\"ID\":\"{}\",\"Names\":\"{name}\",\"Image\":\"{image}\",\"State\":\"{state}\",\
+\"Status\":\"{status}\",\"Ports\":\"\",\"CreatedAt\":\"2024-05-01 10:00:00 +0900 KST\"}}\n",
+        id(c)
+    )
+}
+
+/// web (running), db (exited).
+fn sample() -> String {
+    [
+        line('a', "web", "nginx:latest", "running", "Up 2 hours"),
+        line('b', "db", "postgres:16", "exited", "Exited (0) 3 days ago"),
+    ]
+    .concat()
+}
+
+fn later(app: &mut App) {
+    thread_local! {
+        static BASE: Instant = Instant::now();
+        static MS: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+    }
+    fn mono() -> Instant {
+        BASE.with(|b| *b) + Duration::from_millis(MS.with(|m| m.get()))
+    }
+    app.mono = mono;
+    app.mono_epoch = BASE.with(|b| *b);
+    MS.with(|m| m.set(m.get() + 1000));
+}
+
+fn wait_for(app: &mut App, what: &str, ok: impl Fn(&mut App) -> bool) {
+    let start = Instant::now();
+    while !ok(app) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn screen(app: &mut App, w: u16, h: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let buf = t.backend().buffer().clone();
+    (0..h)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < w {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                x += sym.width().max(1) as u16;
+            }
+            row
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An app whose docker is `fake`, with the pane open and its list in.
+fn open_with(fake: &Arc<FakeDocker>) -> (TempDir, App) {
+    let (t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(fake.clone());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    (t, app)
+}
+
+fn env() -> (Arc<FakeDocker>, TempDir, App) {
+    let fake = FakeDocker::listing(&sample());
+    let (t, app) = open_with(&fake);
+    (fake, t, app)
+}
+
+/// F-key `n` answered "yes" to the red question (Left to the first button).
+fn confirm(app: &mut App) {
+    later(app);
+    press(app, KeyCode::Left);
+    later(app);
+    press(app, KeyCode::Enter);
+}
+
+// ---- opening
+
+#[test]
+fn a_test_build_has_no_docker_unless_a_test_brings_one() {
+    let (_t, app, _f) = fixture_trash();
+    assert!(app.docker_local.is_some(), "never the real CLI in a test");
+}
+
+#[test]
+fn the_action_the_leader_menu_and_the_palette_open_the_pane_and_close_it() {
+    let fake = FakeDocker::listing(&sample());
+    let (_t, mut app, _f) = fixture_trash();
+    app.docker_local = Some(fake.clone());
+    // leader: \ x k
+    press(&mut app, KeyCode::Char('\\'));
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('k'));
+    let p = app.docker.as_ref().expect("opened");
+    assert!(p.focused);
+    assert!(app.monitor.is_none() && app.du.is_none() && app.follow.is_none());
+    // the same action closes it
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_none());
+    app.panel_action(Action::Docker);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.docker.is_none() && app.running, "Esc closes it");
+    // the palette lists it and by its name
+    assert_eq!(
+        crate::palette::offer(Action::Docker),
+        crate::palette::Offer::Yes
+    );
+    assert!(crate::palette::ORDER.contains(&Action::Docker));
+    assert_eq!(Action::from_name("docker"), Some(Action::Docker));
+}
+
+#[test]
+fn it_shares_the_place_with_the_other_panes_both_ways() {
+    let (_f, _t, mut app) = env();
+    // the pane has the keys: the panel's key needs the focus there first
+    press(&mut app, KeyCode::Tab);
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert!(app.monitor.is_some() && app.docker.is_none());
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_some() && app.monitor.is_none());
+    press(&mut app, KeyCode::Tab);
+    press_mods(&mut app, KeyCode::Char('b'), ALT);
+    assert!(app.du.is_some() && app.docker.is_none());
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_some() && app.du.is_none());
+}
+
+#[test]
+fn the_list_appears_with_the_running_one_first() {
+    let (_f, _t, mut app) = env();
+    let s = screen(&mut app, 200, 20);
+    assert!(s.contains("Docker"), "{s}");
+    assert!(
+        s.contains("web") && s.contains("nginx:latest") && s.contains("Up 2 hours"),
+        "{s}"
+    );
+    assert!(s.contains("db") && s.contains("Exited (0)"), "{s}");
+    assert!(s.contains(&id('a')[..12]), "{s}");
+    let web = s.lines().position(|l| l.contains("web")).unwrap();
+    let db = s.lines().position(|l| l.contains("postgres")).unwrap();
+    assert!(web < db, "{s}");
+    // too narrow for two halves: full screen
+    let narrow = screen(&mut app, 50, 12);
+    assert!(narrow.contains("web"), "{narrow}");
+}
+
+#[test]
+fn without_docker_the_pane_says_so_and_nothing_crashes() {
+    // a test build's own transport: no docker at all
+    let (_t, mut app, _f) = fixture_trash();
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the answer", |a| {
+        a.docker.as_ref().is_some_and(|p| p.error().is_some())
+    });
+    let s = screen(&mut app, 100, 12);
+    assert!(s.to_lowercase().contains("docker"), "{s}");
+    assert!(
+        s.contains(crate::i18n::t("찾을 수 없음", "not found")),
+        "{s}"
+    );
+    // the keys do nothing harmful with no rows
+    for k in [KeyCode::Enter, KeyCode::F(4), KeyCode::F(6), KeyCode::F(8)] {
+        press(&mut app, k);
+    }
+    assert!(app.dialog.is_none() && app.pending_monitor_is_none());
+}
+
+#[test]
+fn the_config_command_is_what_the_local_docker_is_looked_up_by() {
+    let (_t, mut app) = configured(
+        "[docker]\ncommand = \"hdir-no-such-container-tool\"\n",
+        Some("truecolor"),
+    );
+    // the real lookup (not a fake), for a program no machine has
+    app.docker_local = None;
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the answer", |a| {
+        a.docker.as_ref().is_some_and(|p| p.error().is_some())
+    });
+    let why = app.docker.as_ref().unwrap().error().unwrap().to_string();
+    assert!(why.contains("hdir-no-such-container-tool"), "{why}");
+}
+
+// ---- start, stop, restart, remove
+
+#[test]
+fn stop_asks_first_and_a_bare_enter_runs_nothing() {
+    let (fake, _t, mut app) = env();
+    press(&mut app, KeyCode::F(4));
+    assert!(
+        matches!(
+            &app.dialog,
+            Some((
+                Dialog::Choice {
+                    danger: true,
+                    selected: 1,
+                    ..
+                },
+                PendingAction::DockerOp { op: Op::Stop, .. }
+            ))
+        ),
+        "the red two-button question with Cancel chosen: {:?}",
+        app.dialog
+    );
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert!(!app.docker.as_ref().unwrap().busy());
+    assert!(fake.actions().is_empty(), "nothing ran");
+}
+
+#[test]
+fn confirming_stop_sends_the_command_with_the_id_after_a_double_dash() {
+    let (fake, _t, mut app) = env();
+    let before = fake.ps_calls();
+    press(&mut app, KeyCode::F(4));
+    confirm(&mut app);
+    assert!(app.dialog.is_none());
+    wait_for(&mut app, "the answer", |a| a.status.is_some());
+    assert_eq!(
+        fake.actions(),
+        vec![vec!["stop".to_string(), "--".into(), id('a')]]
+    );
+    assert!(
+        app.status.as_deref().unwrap().contains("web"),
+        "{:?}",
+        app.status
+    );
+    // the list is asked again at once, not at the next 3 s
+    wait_for(&mut app, "the list again", |_| fake.ps_calls() > before);
+}
+
+#[test]
+fn a_failure_of_docker_shows_its_words() {
+    let fake = FakeDocker::new(|a| {
+        if a[0] == "ps" {
+            ok(&sample())
+        } else {
+            fail(1, "Error response from daemon: cannot stop\n")
+        }
+    });
+    let (_t, mut app) = open_with(&fake);
+    press(&mut app, KeyCode::F(4));
+    confirm(&mut app);
+    wait_for(&mut app, "the answer", |a| a.status.is_some());
+    assert_eq!(
+        app.status.as_deref(),
+        Some("Error response from daemon: cannot stop")
+    );
+}
+
+#[test]
+fn start_and_restart_ask_and_send_their_commands() {
+    let (fake, _t, mut app) = env();
+    press(&mut app, KeyCode::Down); // db, exited
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(
+        &app.dialog,
+        Some((_, PendingAction::DockerOp { op: Op::Start, .. }))
+    ));
+    // start is not red: Enter takes the first button
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "start", |a| a.status.is_some());
+    app.status = None;
+    press(&mut app, KeyCode::F(5));
+    confirm(&mut app);
+    wait_for(&mut app, "restart", |a| a.status.is_some());
+    assert_eq!(
+        fake.actions(),
+        vec![
+            vec!["start".to_string(), "--".into(), id('b')],
+            vec!["restart".to_string(), "--".into(), id('b')],
+        ]
+    );
+}
+
+#[test]
+fn removing_a_running_container_names_it_and_asks_for_force() {
+    let (fake, _t, mut app) = env();
+    press(&mut app, KeyCode::F(8)); // web runs
+    let Some((
+        Dialog::Choice {
+            message, options, ..
+        },
+        PendingAction::DockerOp { op, .. },
+    )) = &app.dialog
+    else {
+        panic!("{:?}", app.dialog);
+    };
+    assert_eq!(*op, Op::RemoveForce);
+    let text = message.join("\n");
+    assert!(
+        text.contains("web") && text.contains("nginx:latest"),
+        "{text}"
+    );
+    assert!(text.contains("rm -f"), "{text}");
+    assert!(
+        options[0]
+            .to_lowercase()
+            .contains(crate::i18n::t("강제", "force")),
+        "{options:?}"
+    );
+    // a bare Enter cancels
+    later(&mut app);
+    press(&mut app, KeyCode::Enter);
+    assert!(fake.actions().is_empty());
+    // confirmed: rm -f
+    press(&mut app, KeyCode::F(8));
+    confirm(&mut app);
+    wait_for(&mut app, "rm", |a| a.status.is_some());
+    assert_eq!(
+        fake.actions(),
+        vec![vec!["rm".to_string(), "-f".into(), "--".into(), id('a')]]
+    );
+}
+
+#[test]
+fn removing_a_stopped_container_is_a_plain_rm() {
+    let (fake, _t, mut app) = env();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Delete);
+    assert!(matches!(
+        &app.dialog,
+        Some((_, PendingAction::DockerOp { op: Op::Remove, name, .. })) if name == "db"
+    ));
+    confirm(&mut app);
+    wait_for(&mut app, "rm", |a| a.status.is_some());
+    assert_eq!(
+        fake.actions(),
+        vec![vec!["rm".to_string(), "--".into(), id('b')]]
+    );
+}
+
+#[test]
+fn a_hostile_name_is_made_safe_in_the_question_and_the_status() {
+    let text = format!(
+        "{{\"ID\":\"{}\",\"Names\":\"x\\u001b[2Jy\",\"Image\":\"i\",\"State\":\"exited\",\"Status\":\"Exited\"}}\n",
+        id('c')
+    );
+    let fake = FakeDocker::listing(&text);
+    let (_t, mut app) = open_with(&fake);
+    press(&mut app, KeyCode::F(8));
+    let Some((Dialog::Choice { message, .. }, _)) = &app.dialog else {
+        panic!("{:?}", app.dialog);
+    };
+    assert!(message.iter().all(|l| !l.contains('\u{1b}')), "{message:?}");
+    confirm(&mut app);
+    wait_for(&mut app, "rm", |a| a.status.is_some());
+    assert!(!app.status.as_deref().unwrap().contains('\u{1b}'));
+}
+
+// ---- logs
+
+#[test]
+fn enter_opens_the_logs_in_the_follow_pane_and_they_follow() {
+    let (fake, _t, mut app) = env();
+    let child = fake.streams.child();
+    press(&mut app, KeyCode::Enter);
+    let f = app.follow.as_ref().expect("the follow pane");
+    assert!(f.focused);
+    assert!(f.path.to_string_lossy().contains("web"), "{:?}", f.path);
+    assert!(app.docker.is_some(), "the pane waits behind it");
+    wait_for(&mut app, "the stream", |_| {
+        !fake.streams.argvs.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        fake.streams.argvs.lock().unwrap()[0],
+        vec!["logs", "-f", "--tail", "500", "--", id('a').as_str()]
+    );
+    child.stdout("첫 줄\nsecond line\n".as_bytes());
+    wait_for(&mut app, "the text", |a| {
+        a.follow
+            .as_ref()
+            .is_some_and(|f| f.state == FollowState::Following)
+            && screen_has(a, "second line")
+    });
+    // Esc closes the logs and the list is back
+    press(&mut app, KeyCode::Esc);
+    assert!(app.follow.is_none());
+    let s = screen(&mut app, 200, 20);
+    assert!(s.contains("nginx:latest"), "{s}");
+    assert!(app.docker.as_ref().unwrap().focused);
+    child.wait_killed();
+}
+
+fn screen_has(app: &mut App, text: &str) -> bool {
+    screen(app, 120, 20).contains(text)
+}
+
+#[test]
+fn another_pane_replaces_the_hidden_docker_pane() {
+    let (fake, _t, mut app) = env();
+    let _child = fake.streams.child();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.follow.is_some() && app.docker.is_some());
+    press(&mut app, KeyCode::Tab);
+    press_mods(&mut app, KeyCode::Char('m'), ALT);
+    assert!(app.monitor.is_some() && app.docker.is_none() && app.follow.is_none());
+    // the action while the logs show closes both
+    let (fake, _t, mut app) = env();
+    let _child = fake.streams.child();
+    press(&mut app, KeyCode::Enter);
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_none() && app.follow.is_none());
+}
+
+// ---- the shell
+
+struct Term {
+    log: Mutex<Vec<String>>,
+    result: Mutex<Result<i32, String>>,
+}
+
+impl Launcher for Term {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+    fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+    fn wait_key(&self) {
+        self.log.lock().unwrap().push("wait_key".into());
+    }
+    fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
+        // the remote command as it was before the login-safe wrapper
+        let a = crate::testutil::strs(argv);
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("shell {} @{}", a.join("|"), cwd.display()));
+        self.result.lock().unwrap().clone()
+    }
+    fn wait_key_after(&self, _: i32) {
+        self.log.lock().unwrap().push("wait_key".into());
+    }
+}
+
+fn run_terminal(app: &mut App, term: &Arc<Term>) -> Vec<String> {
+    let t2 = Arc::clone(term);
+    app.run_monitor(move |go| {
+        t2.log.lock().unwrap().push("suspend".into());
+        let r = go();
+        t2.log.lock().unwrap().push("resume".into());
+        Ok(r)
+    });
+    term.log.lock().unwrap().clone()
+}
+
+fn term() -> Arc<Term> {
+    Arc::new(Term {
+        log: Mutex::new(Vec::new()),
+        result: Mutex::new(Ok(0)),
+    })
+}
+
+#[test]
+fn f6_suspends_and_runs_docker_exec_with_bash_then_sh_on_the_terminal() {
+    let (fake, _t, mut app) = env();
+    let term = term();
+    app.launcher = term.clone();
+    let cwd = app.panels[0].real_cwd();
+    assert!(!app.has_pending_monitor());
+    press(&mut app, KeyCode::F(6));
+    assert!(app.has_pending_monitor(), "queued for the main loop");
+    assert!(
+        term.log.lock().unwrap().is_empty(),
+        "nothing runs before the suspend"
+    );
+    let log = run_terminal(&mut app, &term);
+    assert_eq!(
+        fake.ttys.lock().unwrap().clone(),
+        vec![vec![
+            "exec".to_string(),
+            "-it".into(),
+            "--".into(),
+            id('a'),
+            "sh".into(),
+            "-c".into(),
+            SHELL_PICK.into()
+        ]]
+    );
+    assert_eq!(
+        log,
+        vec![
+            "suspend".to_string(),
+            format!(
+                "shell fake-docker|exec|-it|--|{}|sh|-c|{SHELL_PICK} @{}",
+                id('a'),
+                cwd.display()
+            ),
+            "resume".to_string()
+        ]
+    );
+    assert!(
+        app.status.as_deref().is_some_and(|s| s.contains("web")),
+        "{:?}",
+        app.status
+    );
+    assert!(app.docker.is_some(), "the pane is still there");
+}
+
+#[test]
+fn a_shell_is_refused_for_a_stopped_container_and_a_failing_one_reports() {
+    let (_f, _t, mut app) = env();
+    let term = term();
+    app.launcher = term.clone();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::F(6));
+    assert!(!app.has_pending_monitor());
+    assert!(app.status.is_some());
+    press(&mut app, KeyCode::Up);
+    *term.result.lock().unwrap() = Ok(126);
+    press(&mut app, KeyCode::F(6));
+    run_terminal(&mut app, &term);
+    assert!(
+        app.status.as_deref().is_some_and(|s| s.contains("126")),
+        "{:?}",
+        app.status
+    );
+}
+
+// ---- a server
+
+fn server_cmd() -> Arc<FakeCmd> {
+    let list = sample();
+    FakeCmd::new(move |a| {
+        let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
+        if cmd.contains("'ps'") {
+            ok(&list)
+        } else {
+            ok("done\n")
+        }
+    })
+}
+
+fn remote_app(cmd: &Arc<FakeCmd>) -> (TempDir, App) {
+    let (t, mut app, _f) = fixture_trash();
+    app.panels[0].location = Location::Remote(session(Arc::clone(cmd)));
+    app.panels[0].cwd = PathBuf::from("/srv/my app");
+    (t, app)
+}
+
+#[test]
+fn on_a_server_panel_the_list_and_the_actions_go_through_its_session() {
+    let cmd = server_cmd();
+    let (_t, mut app) = remote_app(&cmd);
+    app.panel_action(Action::Docker);
+    assert_eq!(app.docker.as_ref().unwrap().host().as_deref(), Some("prod"));
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    let s = screen(&mut app, 120, 20);
+    assert!(
+        s.contains("web") && s.contains("@prod") || s.contains("prod"),
+        "{s}"
+    );
+    let sent = cmd.remote_cmds();
+    assert!(
+        sent[0].contains("command -v docker || command -v podman"),
+        "{sent:?}"
+    );
+    assert!(sent[0].contains("'ps' '-a' '--no-trunc'"), "{sent:?}");
+    // stop
+    press(&mut app, KeyCode::F(4));
+    confirm(&mut app);
+    wait_for(&mut app, "the answer", |a| a.status.is_some());
+    let sent = cmd.remote_cmds();
+    assert!(
+        sent.iter()
+            .any(|c| c.contains(&format!("'stop' '--' '{}'", id('a')))),
+        "{sent:?}"
+    );
+    // nothing ran on this computer: the fake of this computer's docker is
+    // the test build's, which has none
+    assert!(app.docker_local.is_some());
+}
+
+#[test]
+fn on_a_server_the_shell_is_ssh_t_and_the_logs_are_a_stream_over_the_session() {
+    let cmd = server_cmd();
+    let (_t, mut app) = remote_app(&cmd);
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    let term = term();
+    app.launcher = term.clone();
+    press(&mut app, KeyCode::F(6));
+    let log = run_terminal(&mut app, &term);
+    let shell = &log[1];
+    assert!(shell.starts_with("shell ssh|"), "{shell}");
+    assert!(shell.contains("|-t|"), "{shell}");
+    assert!(shell.contains("cd -- '/srv/my app'"), "{shell}");
+    assert!(
+        shell.contains(&format!("'exec' '-it' '--' '{}'", id('a'))),
+        "{shell}"
+    );
+    assert!(shell.ends_with("@."), "no local folder: {shell}");
+    // the logs: a long-lived child on the same session
+    let streams = FakeStreamCmd::new();
+    *streams.run_out.lock().unwrap() = sample().into_bytes();
+    let child = streams.child();
+    let (_t, mut app, _f) = fixture_trash();
+    app.panels[0].location = Location::Remote(streams.session());
+    app.panel_action(Action::Docker);
+    wait_for(&mut app, "the list", |a| {
+        a.docker.as_ref().is_some_and(|p| !p.loading())
+    });
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "the stream", |_| {
+        !streams.remote_cmds().is_empty()
+    });
+    let sent = streams.remote_cmds();
+    assert!(
+        sent[0].contains(&format!("'logs' '-f' '--tail' '500' '--' '{}'", id('a'))),
+        "{sent:?}"
+    );
+    child.stdout(b"remote line\n");
+    wait_for(&mut app, "the text", |a| screen_has(a, "remote line"));
+    drop(app);
+    child.wait_killed();
+}
+
+#[test]
+fn a_dead_server_session_does_not_open_the_pane() {
+    let cmd = server_cmd();
+    let (_t, mut app) = remote_app(&cmd);
+    if let Location::Remote(s) = &app.panels[0].location {
+        s.set_alive(false);
+    }
+    app.panel_action(Action::Docker);
+    assert!(app.docker.is_none());
+    assert!(app.status.is_some());
+    assert!(cmd.remote_cmds().is_empty());
+}

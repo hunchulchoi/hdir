@@ -108,6 +108,8 @@ pub struct Config {
     pub ui: Option<toml::Value>,
     /// `[monitor]`, read leniently by [`resolve_monitor`].
     pub monitor: Option<toml::Value>,
+    /// `[docker]`, read leniently by [`crate::docker::resolve_docker`].
+    pub docker: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -667,6 +669,8 @@ pub struct Settings {
     pub ui: UiConfig,
     /// The external system monitor to launch (`[monitor]`).
     pub monitor: crate::sysmon::MonitorConfig,
+    /// Which container program the Docker pane runs (`[docker]`).
+    pub docker: crate::docker::DockerConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -800,6 +804,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (monitor, w) = resolve_monitor(config.monitor.as_ref());
     warnings.extend(w);
+    let (docker, w) = crate::docker::resolve_docker(config.docker.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -822,6 +828,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         rsync,
         ui,
         monitor,
+        docker,
         warnings,
     }
 }
@@ -1282,6 +1289,20 @@ cmd = "x {}"
         assert!(!s.rsync.enabled);
         assert_eq!(s.rsync.exclude, vec!["ok"]);
         assert_eq!(s.warnings.len(), 3, "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn docker_setting_is_one_program_and_bad_values_warn() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(load_settings(Some(tmp.path())).docker.command, None);
+        write_cfg(tmp.path(), "[docker]\ncommand = \"podman\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.docker.command.as_deref(), Some("podman"));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        write_cfg(tmp.path(), "[docker]\ncommand = [\"a\", \"b\"]\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.docker.command, None);
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
     }
 
     #[test]
