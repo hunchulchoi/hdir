@@ -224,6 +224,17 @@ pub fn check_argv(t: &SshTarget) -> Vec<OsString> {
 /// comment in it cannot escape the `cd` guard. Unlike [`exec_argv`] there is
 /// no `BatchMode`: the command itself may prompt.
 pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> {
+    tty_argv(t, cwd, cmd, b" && {\n")
+}
+
+/// Like [`remote_shell_argv`], but a `cwd` that is gone does not stop the
+/// command: it runs from the login folder (a monitor has no use for the
+/// folder).
+pub fn remote_tty_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> {
+    tty_argv(t, cwd, cmd, b" 2>/dev/null; {\n")
+}
+
+fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &str, join: &[u8]) -> Vec<OsString> {
     let mut v = vec![os("ssh")];
     control_args(t, &mut v);
     net_opts(&mut v);
@@ -231,13 +242,7 @@ pub fn remote_shell_argv(t: &SshTarget, cwd: &[u8], cmd: &str) -> Vec<OsString> 
     v.push(os("-t"));
     v.push(os("--"));
     v.push(os(&t.host));
-    let remote = cat(&[
-        b"cd -- ",
-        &sh_quote(cwd),
-        b" && {\n",
-        cmd.as_bytes(),
-        b"\n}",
-    ]);
+    let remote = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd.as_bytes(), b"\n}"]);
     v.push(os_from_bytes(remote));
     v
 }
@@ -2018,6 +2023,18 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         let a = remote_shell_argv(&t(None), b"/", "top");
         assert!(!a.contains(&OsString::from("BatchMode=yes")));
         assert!(!a.contains(&OsString::from("-p")));
+    }
+
+    #[test]
+    fn remote_tty_argv_keeps_going_from_home_when_the_folder_is_gone() {
+        let a = remote_tty_argv(&t(None), b"/srv/it's d", "exec 'top'");
+        assert_eq!(
+            a.last().unwrap(),
+            &OsString::from("cd -- '/srv/it'\\''s d' 2>/dev/null; {\nexec 'top'\n}")
+        );
+        let plain = remote_shell_argv(&t(None), b"/srv/it's d", "exec 'top'");
+        assert_eq!(a[..a.len() - 1], plain[..plain.len() - 1]);
+        assert!(a.contains(&OsString::from("-t")));
     }
 
     #[test]

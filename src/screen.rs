@@ -494,6 +494,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "시스템 모니터 (개요·프로세스·열린 포트)",
             "System monitor (overview, processes, listening ports)",
         ),
+        Action::SystemMonitor => ("시스템 모니터 (btop)", "System monitor (btop)"),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),
@@ -976,6 +977,19 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    #[test]
+    fn the_system_monitor_has_a_label_in_both_languages() {
+        use crate::i18n::{Lang, with_lang};
+        assert_eq!(
+            with_lang(Lang::Ko, || action_label(Action::SystemMonitor)),
+            "시스템 모니터 (btop)"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || action_label(Action::SystemMonitor)),
+            "System monitor (btop)"
+        );
     }
 
     #[test]

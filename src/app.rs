@@ -661,6 +661,16 @@ struct ShellJob {
     session: Option<Arc<RemoteSession>>,
 }
 
+/// A system monitor waiting for the main loop to suspend the TUI.
+struct MonitorJob {
+    /// What runs: the monitor itself, or `ssh -t` to the server's.
+    argv: Vec<OsString>,
+    /// The local folder it starts in (a server's own folder is in `argv`).
+    cwd: PathBuf,
+    /// For the status line: the program or the server.
+    label: String,
+}
+
 /// An in-flight text-or-not decision for a file without a rule.
 struct ProbeLoad {
     rx: Receiver<Result<bool, String>>,
@@ -1252,10 +1262,12 @@ fn archive_block(action: Action, here: bool, other: bool) -> Option<ArchiveBlock
             Move | Mkdir | NewFile | Rename | Delete | DeletePermanent | Edit | MultiRename
             | CompareDirs | CompareFiles | FindFiles | Undo | TrashView | Pack | ToggleExec
             | Chmod | Chown | MakeSymlink => Some(ArchiveBlock::ReadOnly),
-            FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight | OpenWith
-            | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
-            | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum | CompareChecksum
-            | OpenIde | OpenTerminal | CopyPathMenu => Some(ArchiveBlock::Unsupported),
+            SystemMonitor | FileJump | DirJump | CommandLine | ConnectLeft | ConnectRight
+            | OpenWith | Favorites | History | Tree | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
+            | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | CopyPath | Checksum
+            | CompareChecksum | OpenIde | OpenTerminal | CopyPathMenu => {
+                Some(ArchiveBlock::Unsupported)
+            }
             Copy if other => Some(ArchiveBlock::ReadOnly),
             _ => None,
         };
@@ -1621,6 +1633,10 @@ pub struct App {
     pub filter_input: Option<FilterInput>,
     pub cmd_history: History,
     pending_shell: Option<ShellJob>,
+    /// A system monitor (btop, htop, top) waits for the terminal.
+    pending_monitor: Option<MonitorJob>,
+    /// What the local launch looks at: the platform and the programs found.
+    monitor_env: crate::sysmon::Env,
     /// Shell used for `-c` commands (`$SHELL`, else `/bin/sh`).
     pub shell_path: OsString,
     /// Target of a bare `cd` / `cd ~`.
@@ -2045,6 +2061,8 @@ impl App {
             rename: None,
             cmd_history: History::default(),
             pending_shell: None,
+            pending_monitor: None,
+            monitor_env: crate::sysmon::Env::system(),
             shell_path: cmdline::default_shell(
                 std::env::var_os("SHELL"),
                 std::env::var_os("PATH"),
@@ -5340,6 +5358,7 @@ impl App {
         self.osc_out.clear();
         self.pending_remote_edit = None;
         any |= self.pending_shell.take().is_some();
+        any |= self.pending_monitor.take().is_some();
         any |= self.pending_run.take().is_some();
         for job in std::mem::take(&mut self.pending_master) {
             self.connecting[job.idx] = None;
@@ -7236,6 +7255,115 @@ impl App {
         });
     }
 
+    pub fn has_pending_monitor(&self) -> bool {
+        self.pending_monitor.is_some() && self.terminal_free()
+    }
+
+    /// The system monitor key: queue btop (or htop, top) for the active
+    /// panel. A server panel gets the server's own, over `ssh -t` on the
+    /// master; on Windows without btop the built-in pane opens instead.
+    fn open_system_monitor(&mut self) {
+        if self.trash_views[self.active].is_some() {
+            self.status = Some(
+                crate::i18n::t(
+                    "휴지통에서는 시스템 모니터를 열 수 없음",
+                    "Cannot open the system monitor in the trash",
+                )
+                .into(),
+            );
+            return;
+        }
+        let cfg = &self.settings.monitor;
+        if let Some(session) = self.active_panel().location.session().cloned() {
+            if !session.is_alive() {
+                self.status = Some(disconnected_msg().into());
+                return;
+            }
+            let cwd = self.active_panel().cwd.clone();
+            let argv = remote::remote_tty_argv(
+                &session.target,
+                &crate::platform::remote_bytes(cwd.as_os_str()),
+                &crate::sysmon::remote_script(&cfg.remote_command),
+            );
+            self.pending_monitor = Some(MonitorJob {
+                argv,
+                cwd: PathBuf::from("."),
+                label: session.target.host.clone(),
+            });
+            return;
+        }
+        let have = Arc::clone(&self.monitor_env.have);
+        match crate::sysmon::local_plan(&cfg.command, self.monitor_env.windows, &*have) {
+            crate::sysmon::LocalPlan::Run(argv) => {
+                self.pending_monitor = Some(MonitorJob {
+                    label: argv[0].clone(),
+                    argv: argv.into_iter().map(OsString::from).collect(),
+                    cwd: self.active_panel().real_cwd(),
+                });
+            }
+            crate::sysmon::LocalPlan::BuiltinMonitor(name) => {
+                if self.monitor.is_none() {
+                    self.toggle_monitor();
+                }
+                let hint = if name == "btop" {
+                    crate::i18n::t(
+                        " (btop4win을 설치하면 btop을 실행)",
+                        " (install btop4win to run btop)",
+                    )
+                } else {
+                    ""
+                };
+                self.status = Some(crate::tr!(
+                    "{name}이(가) 없어 내장 모니터를 엽니다{hint}",
+                    "{name} not found: opened the built-in monitor{hint}"
+                ));
+            }
+            crate::sysmon::LocalPlan::Unavailable(why) => self.status = Some(why),
+        }
+    }
+
+    /// Run the queued system monitor: `suspend` leaves the TUI, calls the
+    /// closure (the program, which has the terminal until it quits) and
+    /// re-enters. There is no key prompt after it (a monitor ends with its
+    /// own quit key) and the panels are not reloaded (the folder watcher
+    /// does that, if a person killed something that wrote files).
+    pub fn run_monitor(
+        &mut self,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let Some(job) = self.pending_monitor.take() else {
+            return;
+        };
+        let launcher = Arc::clone(&self.launcher);
+        let mut result: Result<i32, String> =
+            Err(crate::i18n::t("실행되지 않음", "Not run").into());
+        let outcome = suspend(&mut || {
+            let r = launcher.run_shell(&job.argv, &job.cwd);
+            // what ssh or the program said on the terminal goes away with
+            // the alternate screen: let it be read first
+            match &r {
+                Ok(0) => {}
+                Ok(code) => launcher.wait_key_after(*code),
+                Err(_) => launcher.wait_key(),
+            }
+            let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
+            result = r;
+            out
+        });
+        self.status = Some(match (outcome, result) {
+            (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
+            (Ok(_), Ok(0)) => crate::tr!(
+                "시스템 모니터 종료: {}",
+                "System monitor closed: {}",
+                job.label
+            ),
+            (Ok(_), Ok(code)) => {
+                crate::tr!("종료 코드 {code}: {}", "Exit code {code}: {}", job.label)
+            }
+            (Ok(_), Err(e)) => crate::tr!("오류: {}: {e}", "Error: {}: {e}", job.label),
+        });
+    }
+
     /// Run a panel-context action.
     fn panel_action(&mut self, action: Action) {
         let page = self.page_height.max(1);
@@ -7437,6 +7565,7 @@ impl App {
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),
+            Action::SystemMonitor => self.open_system_monitor(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -24719,6 +24848,281 @@ mod tests {
             );
             assert!(app.take_osc52().is_none());
             assert!(app.status.as_deref().is_some_and(|s| s.contains("Windows")));
+        }
+    }
+
+    mod system_monitor {
+        use super::*;
+        use crate::launcher::Launcher;
+        use crate::sysmon::Env;
+        use std::sync::Mutex;
+
+        struct Fake {
+            log: Mutex<Vec<String>>,
+            result: Mutex<Result<i32, String>>,
+        }
+
+        impl Launcher for Fake {
+            fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("the monitor uses run_shell")
+            }
+            fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("the monitor owns the terminal")
+            }
+            fn wait_key(&self) {
+                self.log.lock().unwrap().push("wait_key".into());
+            }
+            fn run_shell(&self, argv: &[OsString], cwd: &Path) -> Result<i32, String> {
+                let a: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("shell {} @{}", a.join("|"), cwd.display()));
+                self.result.lock().unwrap().clone()
+            }
+            fn wait_key_after(&self, _: i32) {
+                self.log.lock().unwrap().push("wait_key".into());
+            }
+        }
+
+        /// An app whose machine has only `have` installed.
+        fn setup(
+            have: &'static [&'static str],
+            windows: bool,
+            cfg: &str,
+        ) -> (TempDir, App, Arc<Fake>) {
+            let (t, mut app) = configured(cfg, Some("truecolor"));
+            let fake = Arc::new(Fake {
+                log: Mutex::new(Vec::new()),
+                result: Mutex::new(Ok(0)),
+            });
+            app.launcher = fake.clone();
+            app.monitor_env = Env {
+                windows,
+                have: Arc::new(move |p| have.contains(&p)),
+            };
+            (t, app, fake)
+        }
+
+        fn run(app: &mut App, f: &Arc<Fake>) -> Vec<String> {
+            let f2 = Arc::clone(f);
+            app.run_monitor(move |go| {
+                f2.log.lock().unwrap().push("suspend".into());
+                let r = go();
+                f2.log.lock().unwrap().push("resume".into());
+                Ok(r)
+            });
+            f.log.lock().unwrap().clone()
+        }
+
+        fn remote(app: &mut App, cwd: &str) -> Arc<RemoteSession> {
+            let sess = crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::ok("")
+            }));
+            app.panels[0].location = Location::Remote(sess.clone());
+            app.panels[0].cwd = PathBuf::from(cwd);
+            sess
+        }
+
+        #[test]
+        fn local_suspends_and_runs_the_first_monitor_found_in_the_panel_cwd() {
+            let (_t, mut app, f) = setup(&["htop", "top"], false, "");
+            let cwd = app.panels[0].cwd.clone();
+            assert!(!app.has_pending_monitor());
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.has_pending_monitor(), "queued for the main loop");
+            assert!(
+                f.log.lock().unwrap().is_empty(),
+                "nothing runs before the suspend"
+            );
+            let log = run(&mut app, &f);
+            // no "press a key" after it: the monitor ends with its own quit key
+            assert_eq!(
+                log,
+                vec![
+                    "suspend".to_string(),
+                    format!("shell htop @{}", cwd.display()),
+                    "resume".to_string()
+                ]
+            );
+            assert!(!app.has_pending_monitor());
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("htop")),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn without_any_monitor_it_says_so_and_runs_nothing() {
+            let (_t, mut app, f) = setup(&[], false, "");
+            app.panel_action(Action::SystemMonitor);
+            assert!(!app.has_pending_monitor());
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("btop")),
+                "{:?}",
+                app.status
+            );
+            assert!(f.log.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn the_config_command_comes_first_and_keeps_its_arguments() {
+            let (_t, mut app, f) = setup(
+                &["btop", "glances"],
+                false,
+                "[monitor]\ncommand = [\"glances -t 2\", \"btop\"]\n",
+            );
+            let cwd = app.panels[0].cwd.clone();
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert_eq!(log[1], format!("shell glances|-t|2 @{}", cwd.display()));
+        }
+
+        #[test]
+        fn a_failing_monitor_reports_the_exit_code_or_the_error() {
+            let (_t, mut app, f) = setup(&["btop"], false, "");
+            *f.result.lock().unwrap() = Ok(3);
+            app.panel_action(Action::SystemMonitor);
+            run(&mut app, &f);
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains('3')),
+                "{:?}",
+                app.status
+            );
+            *f.result.lock().unwrap() = Err("boom".into());
+            app.panel_action(Action::SystemMonitor);
+            run(&mut app, &f);
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("boom")),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn windows_without_btop_opens_the_builtin_monitor_pane_with_a_note() {
+            let (_t, mut app, f) = setup(&["htop", "top"], true, "");
+            assert!(app.monitor.is_none());
+            app.panel_action(Action::SystemMonitor);
+            assert!(!app.has_pending_monitor());
+            assert!(app.monitor.is_some(), "the HDIR-187 pane");
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("btop")),
+                "{:?}",
+                app.status
+            );
+            assert!(f.log.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn windows_with_a_missing_configured_command_names_that_command() {
+            let (_t, mut app, _f) = setup(&[], true, "[monitor]\ncommand = \"glances\"\n");
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.monitor.is_some());
+            let s = app.status.clone().unwrap();
+            assert!(s.contains("glances") && !s.contains("btop"), "{s}");
+        }
+
+        #[test]
+        fn a_failed_run_waits_for_a_key_so_its_message_can_be_read() {
+            let (_t, mut app, f) = setup(&["btop"], false, "");
+            *f.result.lock().unwrap() = Ok(255);
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert_eq!(log[2], "wait_key", "{log:?}");
+            assert_eq!(log[3], "resume", "the key is read inside the suspend");
+            f.log.lock().unwrap().clear();
+            *f.result.lock().unwrap() = Err("no such program".into());
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert!(log.contains(&"wait_key".to_string()), "{log:?}");
+            // a clean exit goes straight back
+            f.log.lock().unwrap().clear();
+            *f.result.lock().unwrap() = Ok(0);
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert!(!log.contains(&"wait_key".to_string()), "{log:?}");
+        }
+
+        #[test]
+        fn windows_with_btop_runs_it() {
+            let (_t, mut app, f) = setup(&["btop"], true, "");
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.has_pending_monitor() && app.monitor.is_none());
+            assert!(run(&mut app, &f)[1].starts_with("shell btop @"));
+        }
+
+        #[test]
+        fn a_server_panel_runs_the_chain_there_over_the_master_with_a_tty() {
+            // the local machine has no btop: it is the server that is looked at
+            let (_t, mut app, f) = setup(&[], false, "");
+            remote(&mut app, "/srv/it's d");
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.has_pending_monitor());
+            let log = run(&mut app, &f);
+            // written out, not built by the code under test; the folder being
+            // gone must not stop the monitor (`;`, not `&&`)
+            let want = "shell ssh|-o|ControlPath=/tmp/hdir-1/cm-%C|-o|ConnectTimeout=10|\
+                -o|ServerAliveInterval=15|-o|ServerAliveCountMax=2|-t|--|prod-web|\
+                cd -- '/srv/it'\\''s d' 2>/dev/null; {\n\
+                command -v 'btop' >/dev/null 2>&1 && exec 'btop' || \
+                command -v 'htop' >/dev/null 2>&1 && exec 'htop' || exec 'top'\n} @.";
+            assert_eq!(log[1], want);
+        }
+
+        #[test]
+        fn a_server_panel_uses_remote_command_and_a_local_command_does_not_leak() {
+            let (_t, mut app, f) = setup(
+                &["glances"],
+                false,
+                "[monitor]\ncommand = \"glances\"\nremote_command = [\"htop -d 5\"]\n",
+            );
+            remote(&mut app, "/srv");
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert!(log[1].contains("exec 'htop' '-d' '5'"), "{}", log[1]);
+            assert!(!log[1].contains("glances"), "{}", log[1]);
+        }
+
+        #[test]
+        fn a_disconnected_server_panel_is_refused() {
+            let (_t, mut app, f) = setup(&["btop"], false, "");
+            let sess = remote(&mut app, "/srv");
+            sess.set_alive(false);
+            app.panel_action(Action::SystemMonitor);
+            assert!(!app.has_pending_monitor());
+            assert_eq!(app.status.as_deref(), Some(disconnected_msg()));
+            assert!(f.log.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn the_trash_view_refuses() {
+            let (_t, mut app, _f) = setup(&["btop"], false, "");
+            app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
+            app.panel_action(Action::SystemMonitor);
+            assert!(!app.has_pending_monitor());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("휴지통에서는 시스템 모니터를 열 수 없음")
+            );
+        }
+
+        #[test]
+        fn an_archive_refuses_through_the_archive_block() {
+            assert!(matches!(
+                archive_block(Action::SystemMonitor, true, false),
+                Some(ArchiveBlock::Unsupported)
+            ));
+            assert!(archive_block(Action::SystemMonitor, false, true).is_none());
+        }
+
+        #[test]
+        fn a_front_end_that_cannot_suspend_drops_it() {
+            let (_t, mut app, _f) = setup(&["btop"], false, "");
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.cancel_pending_actions("no terminal"));
+            assert!(!app.has_pending_monitor());
         }
     }
 

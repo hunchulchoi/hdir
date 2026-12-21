@@ -129,6 +129,7 @@ source /path/to/hdir/shell/hdir.fish
 | Shift+F3 / Alt+V | 로그 따라가기 (`tail -f`, 반대편 패널 자리, 원격 파일도) | | |
 | Alt+B | 디스크 사용량 분석 (큰 항목 찾기, 반대편 패널 자리, 로컬·원격) | | |
 | Alt+M | 시스템 모니터 (개요·프로세스·열린 포트 탭, `[` `]`로 전환, 반대편 패널 자리, 로컬) | | |
+| `\ x b` | 외부 시스템 모니터 실행 (btop → htop → top, 서버 패널이면 그 서버에서; 기본 키 없음) | | |
 | Alt+J | 작업 목록 (대기·진행·완료, 하나씩 취소) | | |
 | Alt+A | 별칭 관리 (이름 붙인 명령, 명령줄·셸에서 사용) | | |
 | Ctrl+Insert / Alt+C | 경로 복사 (선택 항목, 없으면 커서 항목, 클립보드) | | |
@@ -383,6 +384,30 @@ System monitor pane (Alt+M, command palette): opens a btop-style pane in the oth
 디스크 사용량 분석(Alt+B, 명령 팔레트): 활성 로컬 패널 폴더 바로 아래 항목마다 크기(폴더는 안쪽 전체 합)를 작업 스레드 여러 개로 세어 반대편 패널 자리에 큰 순서로 보여 줍니다. 항목마다 막대와 합계 대비 비율이 붙고, 세는 동안에는 제목에 `계산 중 끝난 폴더/전체 폴더`와 합계가 갱신되며 화면은 멈추지 않습니다. 열면 포커스가 창에 있고 Tab으로 패널에 돌려주며(다시 Tab이면 창으로), 같은 키나 Esc·q가 닫습니다(Esc는 전체 화면이면 반으로 돌아감). 창 안 키: ↑↓·PageUp/PageDown·Home·End 이동(vim 프리셋은 j k g G), Enter는 폴더면 그 폴더를 다시 세며 들어가고 파일이면 활성 패널을 그 항목으로 이동, Backspace 상위 폴더(처음 연 폴더보다 위로는 안 감), F4·`o` 활성 패널을 선택 항목으로 이동, F8 선택 항목을 기존 삭제 흐름(휴지통, 확인 창)으로 삭제하고 작업이 끝나면 폴더를 다시 세며, F3 전체 화면 켜기/끄기. 크기는 Unix에서 `du`처럼 실제 할당 블록(`st_blocks`), Windows에서는 파일 길이이며 제목에 어느 쪽인지 나옵니다. 하드링크 파일은 한 번만 세고, 심볼릭 링크는 따라가지 않고 링크 자체만 세며, 다른 장치(마운트)의 폴더는 들어가지 않고 `@`로 표시합니다. 이미 센 폴더(바인드 마운트·루프)는 다시 들어가지 않고 `=`로 표시하며 0으로 셉니다. 읽을 수 없는 폴더는 읽히는 데까지만 세고 `!오류 수`를 붙이며 전체는 실패하지 않습니다(세는 중인 항목은 `~`, 화면에 있는 표시의 뜻은 아래 줄에 나옵니다). 원격(SSH) 패널에서도 같은 창이 열립니다. 서버에서 `du -x -k`를 한 번 실행해 그 출력을 받아 보여 주며(제목에 `서버이름:경로`), 같은 ControlMaster 연결을 쓰므로 비밀번호를 다시 묻지 않습니다. 폴더 목록이 먼저 `~`로 뜨고 항목마다 `du`가 끝낸 줄이 올 때마다 크기가 채워집니다. 서버별 명령은 GNU(`du -a -0 -d 1`, 줄바꿈이 든 이름도 안전), BusyBox(`du -a -d 1`), BSD·macOS(`du -d 1`; 이 `du`는 `-a`와 `-d`를 함께 못 써서 파일 크기는 목록의 길이를 쓰고 이름의 줄바꿈은 구분하지 못해 `!`로 표시)입니다. 다른 파일시스템은 `-x`로 들어가지 않고, 하드링크는 `du`가 한 번만 세며, 읽을 수 없는 항목은 `!오류 수`가 붙고 `du`가 1로 끝나도 읽은 만큼은 정상 종료로 보고(그 밖의 종료 코드는 오류로 끝내며 못 받은 항목을 0으로 채우지 않음). 창을 닫으면 서버의 `du`도 바로 끝납니다(연결을 끊거나 창을 닫으면 stdin이 닫혀 서버 쪽 스크립트가 `du`를 죽임). 연결이 끊기면 제목에 오류가 나오고 패널의 세션은 죽은 것으로 표시하지 않습니다. 창 안에서 Enter는 서버에서 그 폴더를 다시 세며 들어가고, F4·`o`는 원격 패널을 그 항목으로 이동하며, F8은 원격 패널의 Shift+F8과 같은 빨간 두 버튼 영구 삭제 확인(서버에는 휴지통이 없고, Enter만 누르면 취소)을 거친 뒤 다시 셉니다. 심볼릭 링크 폴더를 열어도 링크를 따라가서 셉니다. 압축 파일 안과 휴지통 보기에서는 안내만 나옵니다. 단축키는 `[keys.bind]`의 `disk_usage`로 바꿉니다.
 
 빠른 보기(Ctrl+Q / Alt+Q, F9 메뉴): 클래식 화면에서 반대편(활성이 아닌) 패널 자리에 활성 패널 커서 항목의 미리보기를 보여 줍니다. 파일은 앞부분 텍스트, 폴더는 파일·폴더 개수와 전체 크기, 압축 파일 안의 파일은 꺼내 본 앞부분, 원격 패널은 ssh로 읽은 앞부분입니다. 커서를 움직이면 잠시 멈춘 뒤 작업 스레드에서 다시 읽고 따라가며 화면은 멈추지 않습니다(개발 모드 미리보기와 같은 크기 제한). Tab이나 ←/→로 활성 패널을 바꿔도 빠른 보기는 켜진 채로 반대편이 미리보기로 바뀌고, F3은 그대로 전체 화면 뷰어를 엽니다. 다시 Ctrl+Q를 누르면 가려졌던 패널이 폴더·커서·선택 그대로 돌아옵니다. Esc는 빠른 보기를 끄지 않습니다. 켠 상태는 이번 실행에서만 유지되고 설정에 저장하지 않으며, 개발 모드(Ctrl+T)로 바꾸면 꺼집니다(개발 모드는 이미 미리보기를 보여 주므로 거기서 누르면 안내만 나옵니다). 창 너비가 60칸보다 좁으면 평소 화면으로 돌아가고 미리보기도 읽지 않습니다. 미리보기 스크롤은 아직 없습니다. 키는 `[keys.bind]`의 `quick_view`로 바꿀 수 있습니다. 기본 키는 Ctrl+Q / Alt+Q이며, 이미 설정에서 Ctrl+Q를 종료(`quit`) 등에 연결했다면 그 설정이 우선해 종료로 남고(경고 표시) 빠른 보기는 Alt+Q로 씁니다. VS Code 통합 터미널은 Ctrl+Q를 가로채므로 거기서는 Alt+Q를 쓰세요. 빠른 보기가 켜져 있는 동안 가려진 쪽의 경로 줄에는 `빠른 보기: 파일 이름`이 나오고, 활성 패널이 폴더를 읽는 중이면 `읽는 중…`, 휴지통 보기에서는 안내 문구가 나옵니다(휴지통에서도 끌 수 있으며, `[keys.bind]`의 `quick_view`를 바꾸면 휴지통도 그 키를 따르고 `[keys.trash]`의 `quick_view`가 있으면 그것이 우선). 압축 파일 안의 파일은 미리보기에 필요한 앞부분(64 KiB)만 꺼내며, 커서를 옮기면 읽던 작업을 중단합니다. 느린 디스크·네트워크 마운트에서 읽기가 멈춰 있어도 커서를 옮기면 새 위치의 미리보기가 따로 시작됩니다(동시에 3개, 미리 읽기 1개 별도). 로컬 읽기가 10초(원격·압축 파일 안은 ssh 타임아웃 뒤인 40초) 넘게 멈추면 그 읽기는 포기하고 슬롯을 비워 다음 읽기를 시작합니다. 포기한 읽기도 3개까지만 두어 스레드는 최대 6개(미리 읽기 2개 별도)이고, 모두 찬 동안에는 "이전 미리보기 읽기가 끝나지 않아 기다리는 중"을 보여 주다가 하나라도 끝나면 이어서 읽습니다. 미리 읽기가 멈춘 파일은 그 읽기가 끝날 때까지 다시 미리 읽지 않습니다. 로컬 파일의 미리보기는 경로·크기·수정 시각이 같으면 기억해 두었다가(최대 64개·약 4 MiB, 크기·시각은 목록을 읽을 때의 값이라 목록을 다시 읽기 전에 밖에서 바뀐 파일은 예전 내용이 보일 수 있음) 같은 파일로 돌아오면 바로 보여 주고, 커서가 잠시(약 0.15초) 멈추면 바로 아래·위 파일을 미리 읽어 둡니다(로컬 일반 파일만).
+
+### 외부 시스템 모니터 (btop)
+
+시스템 모니터 실행(리더 키 `\ x b`, 명령 팔레트 `시스템 모니터 (btop)`): hdir를 잠시 멈추고(F4 편집과 같습니다) 터미널에서 btop을 실행하며, 끝나면 그대로 hdir로 돌아옵니다. 기본 키는 없습니다(`[keys.bind]`의 `system_monitor`로 정하세요. 쓸 만한 Alt 키는 터미널마다 다르게 먹혀서 정하지 않았습니다). 끝난 뒤 "아무 키나 누르세요" 프롬프트는 없습니다.
+
+- **로컬 패널**: `btop`이 없으면 `htop`, 그것도 없으면 `top`을 찾아 `PATH`에서 처음 찾은 것을 실행합니다. 셋 다 없으면 설치하라는 안내만 상태줄에 나옵니다. 활성 패널 폴더에서 시작합니다.
+- **서버(ssh) 패널**: 지금 보고 있는 서버에서 돌립니다. 이미 열려 있는 ControlMaster 연결로 `ssh -t`를 써서 서버의 `command -v btop >/dev/null 2>&1 && exec 'btop' || command -v htop >/dev/null 2>&1 && exec 'htop' || exec 'top'`을 실행하므로 비밀번호를 다시 묻지 않습니다. 연결이 끊긴 패널에서는 실행하지 않고 끊김을 알립니다.
+- **Windows**: 로컬에서는 `btop`(btop4win)만 찾습니다. `htop`·`top`은 Windows에 없으므로 시도하지 않고, `btop`이 없으면 상태줄에 알린 뒤 내장 시스템 모니터 창(Alt+M)을 엽니다. 서버 패널(리눅스)에서는 위와 같이 서버의 btop을 돌립니다.
+- 압축 파일 안과 휴지통 보기에서는 실행하지 않고 안내합니다. 찾은 파일 목록 패널은 그 검색 폴더에서 실행합니다.
+- **설정** (`config.toml`): 문자열 하나 또는 배열로 우선순위를 정합니다. 앞에 둔 것부터 찾고 인자를 줄 수 있습니다(셸 규칙으로 나눔: `'a b'`, `\ `).
+  ```toml
+  [monitor]
+  command = ["btop --utf-force", "htop"]   # 로컬 패널 (기본: btop, htop, top; Windows는 btop)
+  remote_command = "htop"                    # 서버 패널 (기본: btop, htop, top)
+  ```
+  서버 쪽 단어는 모두 작은따옴표로 감싸 서버 셸에 넘기며, 마지막 항목은 있는지 확인하지 않고 바로 실행합니다. 잘못된 항목은 경고하고 무시합니다.
+
+External system monitor (leader `\ x b`, command palette `System monitor (btop)`): hdir suspends (as F4 edit does), runs btop on the terminal, and comes back when it quits. No default key (bind `system_monitor` under `[keys.bind]`; Alt letters behave differently from terminal to terminal, so none was claimed). There is no "press a key" prompt afterwards.
+
+- **Local panel**: runs the first of `btop`, `htop`, `top` found on `PATH`, from the active panel's folder. If none is installed the status line says so.
+- **Server (ssh) panel**: runs on the server you are browsing, over the already open ControlMaster connection with `ssh -t` (no new password prompt), with `command -v btop >/dev/null 2>&1 && exec 'btop' || command -v htop >/dev/null 2>&1 && exec 'htop' || exec 'top'`. A disconnected panel refuses and says so.
+- **Windows**: locally only `btop` (btop4win) is looked for; `htop` and `top` do not exist there so they are not tried. Without btop the status line says so and the built-in monitor pane (Alt+M) opens instead. A server panel (Linux) works as above.
+- Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
+- **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
 ### 정보 열 (넓은 화면)
 

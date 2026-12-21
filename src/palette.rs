@@ -46,11 +46,11 @@ pub fn offer(action: Action) -> Offer {
         | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
         | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
-        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | CycleColumns | CopyPath
-        | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList
-        | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu
-        | DeletePermanent => Offer::Yes,
+        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor
+        | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
+        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
+        | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -139,6 +139,7 @@ pub const ORDER: &[Action] = &{
         FollowLog,
         DiskUsage,
         Monitor,
+        SystemMonitor,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -539,6 +540,7 @@ mod tests {
             FollowLog,
             DiskUsage,
             Monitor,
+            SystemMonitor,
             FollowPause,
             FollowFilter,
             FollowFull,
