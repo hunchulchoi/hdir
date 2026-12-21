@@ -19994,8 +19994,11 @@ mod tests {
         #[test]
         fn enter_on_a_name_hit_and_alt_o_on_any_go_to_its_folder() {
             let arrive = |app: &mut App, dir: &Path| {
+                // canonical on both sides: a macOS temp folder is a link
+                // (/var -> /private/var) and the panel holds the real path
+                let want = dir.canonicalize().unwrap();
                 let start = Instant::now();
-                while app.active_panel().cwd != dir {
+                while app.active_panel().cwd.canonicalize().ok().as_ref() != Some(&want) {
                     assert!(start.elapsed() < Duration::from_secs(5), "never went");
                     app.tick();
                     std::thread::sleep(Duration::from_millis(2));
