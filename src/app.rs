@@ -3366,19 +3366,29 @@ impl App {
         // the walker slots are the tree walks' too: a search that finds
         // them taken (a worker stuck on a dead mount) waits, and says so
         let slots = crate::search_view::Slots::new(Arc::clone(&self.walkers_live), TREE_WALKERS);
+        let mut flags = self.search_flags;
+        let regex_error = text
+            .as_deref()
+            .and_then(|t| crate::search::Needle::compile(t, flags.regex, flags.case).err());
+        if regex_error.is_some() {
+            // the regex flag kept from an earlier search must not lock the
+            // text out: find it as text, and say so (Alt+R turns it back)
+            flags.regex = false;
+            self.search_flags.regex = false;
+        }
         match crate::search_view::SearchView::spawn_flagged(
-            root,
-            pattern,
-            text,
-            hidden,
-            self.search_flags,
-            slots,
+            root, pattern, text, hidden, flags, slots,
         ) {
             Ok(view) => self.search = Some(view),
-            Err(e) => {
-                let e = crate::search_view::clean(&e.replace('\n', " "));
-                self.status = Some(crate::tr!("정규식 오류: {e}", "Not a regex (정규식): {e}"));
-            }
+            // plain text always compiles; kept for safety
+            Err(e) => self.status = Some(e),
+        }
+        if let Some(e) = regex_error {
+            let e = crate::search_view::clean(&e.replace('\n', " "));
+            self.status = Some(crate::tr!(
+                "정규식 오류로 글자 그대로 찾음: {e}",
+                "Not a regex (정규식), found as text: {e}"
+            ));
         }
     }
 
@@ -19849,6 +19859,27 @@ mod tests {
             let v = app.search.as_ref().unwrap();
             assert!(!v.flags.regex, "still literal");
             assert_eq!(rels(&app), before);
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("정규식")),
+                "{:?}",
+                app.status
+            );
+        }
+
+        #[test]
+        fn a_kept_regex_flag_with_a_text_that_is_no_regex_searches_it_as_text() {
+            let (t, mut app) = find_app();
+            fs::write(t.path().join("adir/p.txt"), "call a(b here\n").unwrap();
+            find(&mut app, "p.txt", "a.b");
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+            settle_search(&mut app);
+            assert!(app.search.as_ref().unwrap().flags.regex);
+            app.search = None;
+            // regex is kept for the next search, and `a(b` is no regex
+            find(&mut app, "p.txt", "a(b");
+            let v = app.search.as_ref().expect("the results page opens");
+            assert!(!v.flags.regex, "searched as text");
+            assert_eq!(v.hits.len(), 1);
             assert!(
                 app.status.as_deref().is_some_and(|s| s.contains("정규식")),
                 "{:?}",

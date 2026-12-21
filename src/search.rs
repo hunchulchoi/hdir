@@ -39,9 +39,8 @@ pub struct Query {
 /// The text to find, ready to match a line.
 #[derive(Debug, Clone)]
 pub enum Needle {
-    /// Plain text, case-blind: lines are folded as names are
-    /// ([`crate::pattern::fold_text`]: composed and lowercase).
-    Folded(String),
+    /// Plain text, case-blind: the needle folded by [`fold_chars`].
+    Folded(Vec<char>),
     /// A regular expression (plain text is escaped into one).
     Re(regex::Regex),
 }
@@ -50,29 +49,31 @@ impl Needle {
     /// The needle for `text`; an error says why a regular expression is not
     /// one.
     pub fn compile(text: &str, regex: bool, case: bool) -> Result<Needle, String> {
+        let text = compose(text);
         if !regex && !case {
-            return Ok(Needle::Folded(crate::pattern::fold_text(text)));
+            return Ok(Needle::Folded(fold_chars(&text).0));
         }
         let src = if regex {
-            text.to_string()
+            text.into_owned()
         } else {
-            regex::escape(text)
+            regex::escape(&text)
         };
         regex::RegexBuilder::new(&src)
             .case_insensitive(!case)
+            // the crate's default, said here: a huge pattern is an error
+            .size_limit(10 << 20)
             .build()
             .map(Needle::Re)
             .map_err(|e| e.to_string())
     }
 
-    /// The char column of the first match in `line`.
+    /// The char column of the first match in `line` (a line as
+    /// [`line_text`] gives it).
     fn first(&self, line: &str) -> Option<usize> {
         match self {
             Needle::Folded(n) => {
-                let folded = crate::pattern::fold_text(line);
-                folded
-                    .find(n.as_str())
-                    .map(|at| folded[..at].chars().count())
+                let (folded, from) = fold_chars(line);
+                find_chars(&folded, n, 0).map(|at| from[at])
             }
             Needle::Re(r) => r.find(line).map(|m| line[..m.start()].chars().count()),
         }
@@ -83,25 +84,12 @@ impl Needle {
     pub fn spans(&self, text: &str) -> Vec<(usize, usize)> {
         match self {
             Needle::Folded(n) => {
-                let needle: Vec<char> = n.chars().collect();
-                // each char folded on its own, remembering where it came from
-                let mut folded = Vec::new();
-                let mut from = Vec::new();
-                for (i, c) in text.chars().enumerate() {
-                    for l in c.to_lowercase() {
-                        folded.push(l);
-                        from.push(i);
-                    }
-                }
+                let (folded, from) = fold_chars(text);
                 let mut out = Vec::new();
                 let mut at = 0;
-                while !needle.is_empty() && at + needle.len() <= folded.len() {
-                    if folded[at..at + needle.len()] == needle[..] {
-                        out.push((from[at], from[at + needle.len() - 1] + 1));
-                        at += needle.len();
-                    } else {
-                        at += 1;
-                    }
+                while let Some(found) = find_chars(&folded, n, at) {
+                    out.push((from[found], from[found + n.len() - 1] + 1));
+                    at = found + n.len();
                 }
                 out
             }
@@ -115,6 +103,49 @@ impl Needle {
                 .collect(),
         }
     }
+}
+
+/// `s` composed (NFC), so that Hangul written as jamo (as a Mac may) is the
+/// Hangul typed.
+fn compose(s: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.nfc().collect())
+    }
+}
+
+/// `text` lowercased char by char (a final sigma as any sigma), with the
+/// char of `text` each folded char came from: one fold for finding a line
+/// and for marking it, so that what is found is what is marked.
+fn fold_chars(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut folded = Vec::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        for l in c.to_lowercase() {
+            folded.push(if l == 'ς' { 'σ' } else { l });
+            from.push(i);
+        }
+    }
+    (folded, from)
+}
+
+/// Where `needle` is in `hay` at or after `from`; an empty needle is nowhere.
+fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&at| hay[at..at + needle.len()] == *needle)
+}
+
+/// A line as read (`\n` or `\r\n` at its end, maybe) as it is matched and
+/// shown: without the line break, so that a regex `$` is its end, and
+/// composed.
+fn line_text(chunk: &[u8]) -> String {
+    let body = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    compose(&String::from_utf8_lossy(body)).into_owned()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -290,17 +321,20 @@ fn scan(path: &Path, needle: &Needle, stop: &dyn Fn() -> bool) -> Scan {
             Err(_) => return Scan::Skipped,
         }
         if chunk.contains(&0) {
-            return Scan::Miss; // binary after all
+            // binary after all: lines found before it are dropped too
+            return Scan::Miss;
         }
         if !continued {
             line += 1;
         }
         continued = !chunk.ends_with(b"\n");
-        // a long line read in parts is one line: its first match only
+        // a long line read in parts is one line: its first match only (a
+        // part is matched on its own, so `^` and `\b` also hold where a
+        // part starts)
         if hits.last().is_some_and(|h| h.0 == line) {
             continue;
         }
-        let text = String::from_utf8_lossy(&chunk);
+        let text = line_text(&chunk);
         if let Some(col) = needle.first(&text) {
             if hits.len() == PER_FILE {
                 return Scan::Hits(hits, true);
@@ -527,14 +561,15 @@ impl crate::pwalk::Visit for Finder {
         };
         match scan(path, needle, &|| self.stopped()) {
             Scan::Hits(lines, more) => {
-                if more {
-                    self.trimmed.fetch_add(1, Ordering::Relaxed);
-                }
                 let stat = stat_of(path, false);
                 for line in lines {
                     if matches!(self.emit_line(path, false, Some(line), stat), Flow::Quit) {
+                        // cut by the cap, not by PER_FILE: not a trimmed one
                         return Flow::Quit;
                     }
+                }
+                if more {
+                    self.trimmed.fetch_add(1, Ordering::Relaxed);
                 }
                 Flow::Continue
             }
@@ -698,6 +733,88 @@ mod tests {
         // a literal is not a regex: the dot and the brackets are text
         assert_eq!(find("main()", false, false), [1]);
         assert_eq!(find("f.", false, false), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_regex_end_anchor_matches_every_line_lf_or_crlf() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("i.rs"),
+            "import a;\nimport b;\r\nimport c; // x\nimport d;",
+        )
+        .unwrap();
+        let (hits, _) = search(t.path(), &qf("*", "^import .*;$", true, false));
+        assert_eq!(
+            lines_of(&hits).iter().map(|l| l.1).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        assert_eq!(hits[1].line.as_ref().unwrap().1, "import b;", "no CR shown");
+    }
+
+    #[test]
+    fn a_line_longer_than_a_chunk_keeps_its_number_and_the_next_line_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let long = format!("{}needle\nneedle\n", "a".repeat(MAX_CHUNK as usize + 10));
+        fs::write(t.path().join("l.txt"), long).unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        assert_eq!(
+            lines_of(&hits).iter().map(|l| l.1).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(hits[0].spans.len(), 1, "marked in the part shown");
+    }
+
+    #[test]
+    fn letters_that_lowercase_to_two_keep_the_match_in_the_snippet() {
+        let t = tempfile::tempdir().unwrap();
+        // each İ lowercases to two chars: the window must not drift past
+        let line = format!("{}needle{}", "İ".repeat(120), "z".repeat(300));
+        fs::write(t.path().join("i.txt"), line).unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        let snip = &hits[0].line.as_ref().unwrap().1;
+        assert!(snip.contains("needle"), "{snip}");
+        assert_eq!(hits[0].spans.len(), 1, "{snip}");
+    }
+
+    #[test]
+    fn decomposed_hangul_and_greek_sigma_are_found_and_marked() {
+        let t = tempfile::tempdir().unwrap();
+        // 한글 as jamo (NFD), as a Mac writes names and some files
+        fs::write(
+            t.path().join("k.txt"),
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af} 끝\n",
+        )
+        .unwrap();
+        fs::write(t.path().join("g.txt"), "ΟΔΟΣ\n").unwrap();
+        fs::write(t.path().join("h.txt"), "μια οδος\n").unwrap();
+        for (file, needle) in [("k.txt", "한글"), ("g.txt", "οδος"), ("h.txt", "ΟΔΟΣ")] {
+            let (hits, _) = search(t.path(), &q(file, Some(needle)));
+            assert_eq!(hits.len(), 1, "{file} {needle}");
+            assert_eq!(
+                hits[0].spans.len(),
+                1,
+                "{file} {needle}: {:?}",
+                hits[0].line
+            );
+        }
+        // a regex and a case-sensitive search compose the line too
+        let (hits, _) = search(t.path(), &qf("k.txt", "^한글", true, true));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].spans, [(0, 2)]);
+    }
+
+    #[test]
+    fn files_cut_short_by_the_result_cap_are_not_counted_as_trimmed() {
+        let t = tempfile::tempdir().unwrap();
+        let body = "hit\n".repeat(PER_FILE + 1);
+        for i in 0..(MAX_RESULTS / PER_FILE + 10) {
+            fs::write(t.path().join(format!("{i:03}.txt")), &body).unwrap();
+        }
+        let (hits, s) = search(t.path(), &q("*", Some("hit")));
+        assert!(s.capped);
+        assert_eq!(hits.len(), MAX_RESULTS);
+        // only files whose PER_FILE lines all got in are trimmed ones
+        assert!(s.trimmed <= MAX_RESULTS / PER_FILE, "{}", s.trimmed);
     }
 
     #[test]
