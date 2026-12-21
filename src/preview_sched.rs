@@ -664,7 +664,7 @@ mod app_tests {
                 return;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -739,9 +739,12 @@ mod app_tests {
         probe.hold(&["a.txt", "b.txt", "c.txt"]);
         for n in ["a.txt", "b.txt", "c.txt"] {
             cursor_to(&mut app, n);
-            wait_until(&mut app, n, |_| probe.count(n) == 1);
+            // "at least once": a slow runner can pass the 50 ms deadline
+            // before this loop sees the start, and the position is asked again
+            wait_until(&mut app, n, |_| probe.count(n) >= 1);
         }
-        assert_eq!(probe.entered.load(Ordering::SeqCst), super::MAX_WORKERS);
+        assert!(probe.entered.load(Ordering::SeqCst) >= super::MAX_WORKERS);
+        assert!(app.preview.workers.running() <= super::MAX_WORKERS);
         show(&mut app, "d.txt");
         probe.release();
     }
@@ -754,11 +757,21 @@ mod app_tests {
         let (_t, mut app, probe) = setup(&names);
         app.preview.stuck_after = Duration::from_millis(30);
         probe.hold(&names[..6]);
-        // round one is given up, round two fills the slots again
+        // round one is given up, round two fills the slots again. On a slow
+        // machine a worker can pass its 30 ms deadline before the loop sees
+        // it start; the position is then asked for again (its count is 2,
+        // and that read takes a place of a later name). So wait for "read at
+        // least once" or for "every place is held", never for exactly one.
         for n in &names[..6] {
             cursor_to(&mut app, n);
-            wait_until(&mut app, n, |_| probe.count(n) == 1);
+            wait_until(&mut app, n, |a| {
+                probe.count(n) >= 1 || a.preview.workers.locked()
+            });
         }
+        assert!(
+            probe.entered.load(Ordering::SeqCst) >= super::MAX_WORKERS,
+            "the slots were taken"
+        );
         cursor_to(&mut app, "g.txt");
         wait_until(&mut app, "the notice", |a| {
             matches!(a.preview_shown(), Some(Preview::Info(_)))

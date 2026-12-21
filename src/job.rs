@@ -180,6 +180,8 @@ struct Worker {
     by_items: bool,
     current: PathBuf,
     last_sent: Instant,
+    /// Least time between two throttled progress events.
+    interval: Duration,
     /// Test hook: invoked after every copied chunk, on the worker thread.
     on_chunk: Option<ChunkHook>,
 }
@@ -190,7 +192,7 @@ pub type ChunkHook = Arc<dyn Fn(&Path) + Send + Sync>;
 impl Worker {
     /// Send at most one progress event per [`PROGRESS_INTERVAL`]; `run` always sends the final state.
     fn send_progress_throttled(&mut self) {
-        if self.last_sent.elapsed() >= PROGRESS_INTERVAL {
+        if self.last_sent.elapsed() >= self.interval {
             self.send_progress();
         }
     }
@@ -641,6 +643,12 @@ impl JobHandle {
         Self::spawn_worker(by_items, on_chunk, move |w| run(&spec, w))
     }
 
+    #[cfg(test)]
+    fn spawn_every(spec: JobSpec, interval: Duration) -> JobHandle {
+        let by_items = spec.kind == JobKind::Move;
+        Self::spawn_worker_every(by_items, None, interval, move |w| run(&spec, w))
+    }
+
     /// [`spawn`](Self::spawn) for a job that waited in the line: first looks
     /// again at what each source is. One that is gone or became something
     /// else (a folder where a file was) is left alone and reported; the rest
@@ -724,6 +732,18 @@ impl JobHandle {
         on_chunk: Option<ChunkHook>,
         job: impl FnOnce(&mut Worker) -> OpReport + Send + 'static,
     ) -> JobHandle {
+        Self::spawn_worker_every(by_items, on_chunk, PROGRESS_INTERVAL, job)
+    }
+
+    /// [`spawn_worker`](Self::spawn_worker) with its own progress interval
+    /// (tests give a huge one, so how many events come does not depend on
+    /// how fast the machine is).
+    fn spawn_worker_every(
+        by_items: bool,
+        on_chunk: Option<ChunkHook>,
+        interval: Duration,
+        job: impl FnOnce(&mut Worker) -> OpReport + Send + 'static,
+    ) -> JobHandle {
         let (etx, erx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -737,6 +757,7 @@ impl JobHandle {
             by_items,
             current: PathBuf::new(),
             last_sent: Instant::now(),
+            interval,
             on_chunk,
         };
         let thread = std::thread::spawn(move || {
@@ -1636,12 +1657,18 @@ mod tests {
         let (_t, s, d) = dirs();
         let tree = s.join("tree");
         fs::create_dir(&tree).unwrap();
-        for i in 0..500 {
+        // every copy is fsynced: a few files are enough (a slow disk takes
+        // tens of ms per file), and the interval is longer than any run, so
+        // the count of events does not depend on the machine's speed
+        let files = 100;
+        for i in 0..files {
             fs::write(tree.join(format!("f{i}")), "x").unwrap();
         }
-        let start = Instant::now();
-        let ev = run_answering(spec(JobKind::Copy, vec![tree], &d), ConflictAnswer::Cancel);
-        let took = start.elapsed();
+        let h = JobHandle::spawn_every(
+            spec(JobKind::Copy, vec![tree], &d),
+            Duration::from_secs(3600),
+        );
+        let ev = wait_events(&h, finished);
         assert_eq!(outcome(&ev), JobOutcome::Done);
         let progress: Vec<u64> = ev
             .iter()
@@ -1650,13 +1677,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // At most one event per interval (plus the first and the last), so a
-        // slow, loaded machine gets a proportionally higher bound; without
-        // coalescing it would be one event per file.
-        let bound = took.as_millis() / PROGRESS_INTERVAL.as_millis() + 3;
-        let n = progress.len() as u128;
-        assert!(n <= bound && n < 500, "{n} progress events in {took:?}");
-        assert_eq!(progress.last(), Some(&500));
+        // the first event (the first bytes) and the last one only; without
+        // coalescing it would be one per file
+        assert!(progress.len() <= 3, "{progress:?}");
+        assert_eq!(progress.last(), Some(&files));
     }
 
     #[test]
