@@ -347,15 +347,15 @@ fn archive_rows(a: &crate::props_archive::Stats, put: &mut impl FnMut(&str, Stri
     if a.total > 0 || a.files > 0 {
         put(t("압축 전", "Unpacked"), size_text(a.total));
     }
-    if !a.compressed {
-        return;
-    }
-    put(t("압축 후", "Packed"), size_text(a.packed));
-    if a.total > 0 && !a.truncated {
-        put(
-            t("압축률", "Ratio"),
-            format!("{:.1}%", a.packed as f64 * 100.0 / a.total as f64),
-        );
+    // a plain tar is as big as what it holds: no packed size, no ratio
+    if a.compressed {
+        put(t("압축 후", "Packed"), size_text(a.packed));
+        if a.total > 0 && !a.truncated {
+            put(
+                t("압축률", "Ratio"),
+                format!("{:.1}%", a.packed as f64 * 100.0 / a.total as f64),
+            );
+        }
     }
     if let Some((name, n)) = &a.largest {
         put(
@@ -1366,6 +1366,7 @@ mod tests {
                     total: 1,
                     packed: 10_240,
                     compressed: false,
+                    largest: Some(("a/b.txt".into(), 1)),
                     ..Default::default()
                 }),
                 ..file_facts()
@@ -1374,6 +1375,7 @@ mod tests {
             assert_eq!(get(&r, "Unpacked"), Some("1 bytes"));
             assert_eq!(get(&r, "Packed"), None);
             assert_eq!(get(&r, "Ratio"), None);
+            assert_eq!(get(&r, "Largest entry"), Some("a/b.txt (1B)"));
         });
     }
 

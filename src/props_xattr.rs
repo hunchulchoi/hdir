@@ -186,7 +186,8 @@ pub fn parse_names_raw(buf: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Bytes of names read at most (a huge list is cut).
+/// Bytes of names read at most: a longer list does not fit the buffer
+/// (`ERANGE` again and again), so it is shown as having none.
 #[cfg(unix)]
 const MAX_NAME_BYTES: usize = 64 * 1024;
 
@@ -233,6 +234,8 @@ pub fn list_with(path: &std::path::Path, max_value: usize) -> Found {
             let cname = CString::new(raw.clone()).ok()?;
             let name = String::from_utf8_lossy(&raw).into_owned();
             let size = sys::get(&cpath, &cname, &mut []).ok()?;
+            // a value that changed between the two calls (`ERANGE`) simply
+            // shows its size without the text
             let value = (size <= max_value)
                 .then(|| {
                     let mut v = vec![0u8; size];

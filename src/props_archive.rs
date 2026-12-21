@@ -34,31 +34,10 @@ pub const STATS_STREAM_BYTES: u64 = 1 << 30;
 pub const STATS_ZIP_DIR_BYTES: u64 = 64 << 20;
 
 /// The size of the central directory of a zip, from its end record (or the
-/// zip64 one): reads only the last bytes.
+/// zip64 one): reads only the last bytes. A zip64 sign that cannot be
+/// followed is `u64::MAX` (refused).
 pub fn cd_size<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u64> {
-    use std::io::SeekFrom;
-    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-    let len = r.seek(SeekFrom::End(0)).ok()?;
-    let take = len.min(22 + 65_535 + 20);
-    r.seek(SeekFrom::Start(len - take)).ok()?;
-    let mut tail = vec![0u8; take as usize];
-    r.read_exact(&mut tail).ok()?;
-    let at = tail.windows(4).rposition(|w| w == EOCD)?;
-    let size = u32::from_le_bytes(tail.get(at + 12..at + 16)?.try_into().ok()?);
-    if size != 0xffff_ffff {
-        return Some(u64::from(size));
-    }
-    // zip64: the locator sits right before the record
-    let loc = tail.get(at.checked_sub(20)?..at)?;
-    if loc[..4] != [0x50, 0x4b, 0x06, 0x07] {
-        return Some(u64::from(size));
-    }
-    let off = u64::from_le_bytes(loc[8..16].try_into().ok()?);
-    r.seek(SeekFrom::Start(off)).ok()?;
-    let mut z = [0u8; 48];
-    r.read_exact(&mut z).ok()?;
-    (z[..4] == [0x50, 0x4b, 0x06, 0x06])
-        .then(|| u64::from_le_bytes(z[40..48].try_into().unwrap_or([0; 8])))
+    crate::archive_io::zip_eocd_info(r).map(|(_, size)| size)
 }
 
 /// The format of the archive at `path` by its name, if it is one we read.
@@ -308,6 +287,42 @@ mod tests {
             std::fs::write(&p, eocd(100)).unwrap();
             // (an empty zip: fine)
             assert!(stats(&p, Kind::Zip).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_fake_end_record_in_the_comment_cannot_hide_a_huge_directory() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let mut fake = eocd(10);
+            let n = fake.len();
+            fake[n - 2..].copy_from_slice(&0xffffu16.to_le_bytes());
+            let mut real = vec![0x50, 0x4b, 0x05, 0x06];
+            real.extend([0u8; 8]);
+            real.extend((STATS_ZIP_DIR_BYTES as u32 + 1).to_le_bytes());
+            real.extend([0u8; 4]);
+            let comment = [b"x".repeat(8), fake[5..].to_vec()].concat();
+            real.extend((comment.len() as u16).to_le_bytes());
+            real.extend(comment);
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("sneaky.zip");
+            std::fs::write(&p, &real).unwrap();
+            assert_eq!(
+                cd_size(&mut std::fs::File::open(&p).unwrap()),
+                Some(STATS_ZIP_DIR_BYTES + 1)
+            );
+            let e = stats(&p, Kind::Zip).unwrap_err();
+            assert!(e.contains("too big"), "{e}");
+        });
+    }
+
+    #[test]
+    fn an_unreadable_zip64_record_is_refused_too() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("z64.zip");
+            std::fs::write(&p, eocd(u32::MAX)).unwrap();
+            let e = stats(&p, Kind::Zip).unwrap_err();
+            assert!(e.contains("too big"), "{e}");
         });
     }
 
