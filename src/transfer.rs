@@ -202,10 +202,9 @@ pub fn parse_dirs(stdout: &[u8], n: usize) -> Option<Vec<bool>> {
 
 /// Which names the destination already has as real folders: they are
 /// always skipped (a folder is never overwritten or merged), so their
-/// trees need no sizing. Unknown (the check failed): none.
-fn dest_dirs(spec: &TransferSpec) -> Vec<bool> {
-    let n = spec.names.len();
-    match &spec.dst {
+/// trees need no sizing. A check that fails is an error (not "no folder").
+fn dest_dirs(spec: &TransferSpec) -> Result<Vec<bool>, String> {
+    Ok(match &spec.dst {
         Side::Local => spec
             .names
             .iter()
@@ -220,13 +219,26 @@ fn dest_dirs(spec: &TransferSpec) -> Vec<bool> {
                 .map(|n| os_bytes(n).into_owned())
                 .collect();
             let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-            s.exec(&dirs_cmd(&b(&spec.dest_dir), &refs))
-                .ok()
-                .filter(|o| o.code == Some(0))
-                .and_then(|o| parse_dirs(&o.stdout, n))
-                .unwrap_or_else(|| vec![false; n])
+            let dir = b(&spec.dest_dir);
+            // in as many commands as one ssh call can carry
+            let mut flags = Vec::with_capacity(refs.len());
+            for run in crate::remote::batches(&refs, |r| dirs_cmd(&dir, r)) {
+                let got = s
+                    .exec(&dirs_cmd(&dir, &run))
+                    .ok()
+                    .filter(|o| o.code == Some(0))
+                    .and_then(|o| parse_dirs(&o.stdout, run.len()));
+                let Some(got) = got else {
+                    return Err(crate::tr!(
+                        "원격 대상 폴더를 확인할 수 없음",
+                        "Cannot check the remote destination"
+                    ));
+                };
+                flags.extend(got);
+            }
+            flags
         }
-    }
+    })
 }
 
 /// Bytes per name from [`scan_cmd`] output; `None` unless it holds exactly
@@ -1882,7 +1894,7 @@ fn scan(
         return Ok(Some(vec![0; n]));
     }
     // names that will be skipped anyway are not sized (0 bytes)
-    let skip = dest_dirs(spec);
+    let skip = dest_dirs(spec)?;
     let wanted: Vec<usize> = (0..n).filter(|&i| !skip[i]).collect();
     let mut sizes = vec![0; n];
     match &spec.src {
@@ -1900,17 +1912,23 @@ fn scan(
                 .map(|&i| os_bytes(&spec.names[i]).into_owned())
                 .collect();
             let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-            let res = s.exec_cancellable(&scan_cmd(&b(&spec.src_dir), &refs), cancel);
-            if cancel.load(Ordering::SeqCst) {
-                return Ok(None);
+            let dir = b(&spec.src_dir);
+            // in as many commands as one ssh call can carry
+            let mut v = Vec::with_capacity(refs.len());
+            for run in crate::remote::batches(&refs, |r| scan_cmd(&dir, r)) {
+                let res = s.exec_cancellable(&scan_cmd(&dir, &run), cancel);
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let out = ran(res.map_err(|e| e.message())?)?;
+                let Some(got) = parse_scan(&out.stdout, run.len()) else {
+                    return Err(crate::tr!(
+                        "원격 항목을 확인할 수 없음",
+                        "Cannot check the remote items"
+                    ));
+                };
+                v.extend(got);
             }
-            let out = ran(res.map_err(|e| e.message())?)?;
-            let Some(v) = parse_scan(&out.stdout, wanted.len()) else {
-                return Err(crate::tr!(
-                    "원격 항목을 확인할 수 없음",
-                    "Cannot check the remote items"
-                ));
-            };
             for (&i, b) in wanted.iter().zip(v) {
                 sizes[i] = b;
             }
@@ -3440,12 +3458,17 @@ fn delete_remote_source(
     Step::Done
 }
 
-static LAST_RUN_USED_RSYNC: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Per thread: [`run`] runs on the caller's thread, and tests run on
+    /// many at once (a process-wide flag was reset by another test's run).
+    static LAST_RUN_USED_RSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Test/diagnostic hook: whether the most recent [`run`] call executed `rsync`.
+/// Test/diagnostic hook: whether the most recent [`run`] call on this
+/// thread executed `rsync`.
 #[doc(hidden)]
 pub fn last_run_used_rsync() -> bool {
-    LAST_RUN_USED_RSYNC.load(Ordering::Relaxed)
+    LAST_RUN_USED_RSYNC.with(std::cell::Cell::get)
 }
 
 fn try_rsync(
@@ -3576,7 +3599,7 @@ fn try_rsync_with_bin(
         }
     }
 
-    LAST_RUN_USED_RSYNC.store(true, Ordering::Relaxed);
+    LAST_RUN_USED_RSYNC.with(|f| f.set(true));
     let count = spec.names.len() as u64;
     ctl.started(Totals {
         files: count,
@@ -3694,7 +3717,7 @@ fn try_rsync_with_bin(
 
 /// Run the whole job (blocking; called on the job worker thread).
 pub fn run(spec: &TransferSpec, ctl: &mut dyn TransferCtl) -> OpReport {
-    LAST_RUN_USED_RSYNC.store(false, Ordering::Relaxed);
+    LAST_RUN_USED_RSYNC.with(|f| f.set(false));
     if let Some(why) = alias_refusal(spec, &|| ctl.is_cancelled()) {
         return OpReport::failed(why);
     }
@@ -5083,6 +5106,92 @@ mod tests {
         let r = run(&s, &mut c);
         assert_eq!(r.skipped, 1);
         assert_eq!(c.totals.map(|t| t.bytes), Some(5), "big is not counted");
+    }
+
+    /// 3000 names of 20 Hangul syllables: one command would pass the
+    /// 128 KiB a single ssh argument may hold.
+    fn many_hangul() -> Vec<String> {
+        (0..3000)
+            .map(|i| format!("{}{i}", "한".repeat(20)))
+            .collect()
+    }
+
+    #[test]
+    fn sizing_and_the_folder_check_go_in_runs_one_ssh_call_can_carry() {
+        use crate::remote::{WRAPPED_BUDGET, login_safe_len};
+        let names = many_hangul();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let f = FakeCmd::new(|a| {
+            let c = crate::testutil::remote_cmd(a).unwrap_or("");
+            let count = c
+                .matches("한한한한한한한한한한한한한한한한한한한한")
+                .count();
+            if c.contains("printf 1; else printf 0") {
+                return ok(&"0".repeat(count));
+            }
+            ok(&"4\0".repeat(count))
+        });
+        let sess = session(Arc::clone(&f));
+        let dst = tempfile::tempdir().unwrap();
+        // upload: the folder check runs on the server
+        let up = spec(
+            JobKind::Copy,
+            Side::Local,
+            dst.path(),
+            &refs,
+            Side::Remote(Arc::clone(&sess)),
+            &p("/srv/dst"),
+        );
+        assert_eq!(dest_dirs(&up).unwrap().len(), names.len());
+        // download: the sizing runs on the server
+        let down = spec(
+            JobKind::Copy,
+            Side::Remote(Arc::clone(&sess)),
+            &p("/srv/src"),
+            &refs,
+            Side::Local,
+            dst.path(),
+        );
+        let sizes = scan(&down, &route(&down).unwrap(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sizes, vec![4096; names.len()]);
+        let cmds = f.remote_cmds();
+        assert!(cmds.len() > 2, "{}", cmds.len());
+        for c in &cmds {
+            assert!(
+                login_safe_len(c.as_bytes()) <= WRAPPED_BUDGET,
+                "{}",
+                c.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_check_that_fails_is_an_error_not_no_folder() {
+        let f = FakeCmd::new(|_| fail(1, "boom\n"));
+        let sess = session(Arc::clone(&f));
+        let src = tempfile::tempdir().unwrap();
+        let up = spec(
+            JobKind::Copy,
+            Side::Local,
+            src.path(),
+            &["a", "b"],
+            Side::Remote(Arc::clone(&sess)),
+            &p("/srv/dst"),
+        );
+        assert!(dest_dirs(&up).is_err());
+        // a short answer is no answer either
+        let f = FakeCmd::new(|_| ok("1"));
+        let up = spec(
+            JobKind::Copy,
+            Side::Local,
+            src.path(),
+            &["a", "b"],
+            Side::Remote(session(Arc::clone(&f))),
+            &p("/srv/dst"),
+        );
+        assert!(dest_dirs(&up).is_err());
     }
 
     #[test]

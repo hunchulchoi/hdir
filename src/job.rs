@@ -1815,7 +1815,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod transfer_tests {
     use super::*;
-    use crate::testutil::{FakeCmd, code, fake_mktemp, ok, remote_cmd, session};
+    use crate::testutil::{FakeCmd, code, fake_dirs, fake_mktemp, ok, remote_cmd, session};
     use crate::transfer::{IS_OTHER, NOT_THERE, Side, TransferSpec};
     use crate::trash::FakeTrash;
 
@@ -1858,7 +1858,7 @@ mod transfer_tests {
                 return ok("");
             }
             let c = remote_cmd(a).unwrap_or_default();
-            if let Some(o) = fake_mktemp(c) {
+            if let Some(o) = fake_mktemp(c).or_else(|| fake_dirs(c)) {
                 return o;
             }
             if c.ends_with("|| exit 46") {
@@ -1900,6 +1900,9 @@ mod transfer_tests {
         let t = tempfile::tempdir().unwrap();
         let f = FakeCmd::new(|a| {
             let c = remote_cmd(a).unwrap_or_default();
+            if let Some(o) = fake_dirs(c) {
+                return o;
+            }
             code(if c.starts_with("if [ -L") {
                 IS_OTHER
             } else {

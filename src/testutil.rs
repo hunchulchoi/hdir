@@ -71,9 +71,37 @@ pub fn remote_cmd(a: &[String]) -> Option<&str> {
     a.get(i + 2).map(String::as_str)
 }
 
-fn strs(argv: &[OsString]) -> Vec<String> {
+/// `s` with the [`crate::remote::login_safe`] command in it (as a joined
+/// argv in a test's log holds it) shown as the script it carries.
+pub fn unwrap_login(s: &str) -> String {
+    let head = "sh -c 'eval \"$(printf \"";
+    let tail = "\")\"'";
+    let Some(i) = s.find(head) else {
+        return s.to_string();
+    };
+    let Some(j) = s[i..].find(tail).map(|j| i + j + tail.len()) else {
+        return s.to_string();
+    };
+    match crate::remote::login_unwrap(&s.as_bytes()[i..j]) {
+        Some(script) => format!("{}{}{}", &s[..i], String::from_utf8_lossy(&script), &s[j..]),
+        None => s.to_string(),
+    }
+}
+
+/// The argv as text; the remote command of an `ssh` one as it was before
+/// [`crate::remote::login_safe`] wrapped it (what the tests asked for).
+pub fn strs(argv: &[OsString]) -> Vec<String> {
     argv.iter()
-        .map(|a| a.to_string_lossy().into_owned())
+        .map(|a| {
+            // the wrapper is ASCII (its `\` must stay one, on Windows too)
+            let b = a.to_string_lossy();
+            match crate::remote::login_unwrap(b.as_bytes()) {
+                Some(s) => crate::platform::os_from_bytes(s)
+                    .to_string_lossy()
+                    .into_owned(),
+                None => a.to_string_lossy().into_owned(),
+            }
+        })
         .collect()
 }
 
@@ -81,7 +109,16 @@ impl Cmd for FakeCmd {
     fn run(&self, argv: &[OsString]) -> CmdOutput {
         let a = strs(argv);
         self.log.lock().unwrap().push(a.clone());
-        (self.respond)(&a)
+        let out = (self.respond)(&a);
+        // a test that answers the folder check with a bare success means
+        // "no folders": answer it as a server would (one flag per name)
+        if out.code == Some(0)
+            && out.stdout.is_empty()
+            && let Some(o) = remote_cmd(&a).and_then(fake_dirs)
+        {
+            return o;
+        }
+        out
     }
     fn run_interactive(&self, argv: &[OsString]) -> CmdOutput {
         self.run(argv)
@@ -314,6 +351,37 @@ pub fn fake_mktemp(cmd: &str) -> Option<CmdOutput> {
     let dir = cmd.strip_prefix("cd -- '")?.split_once('\'')?.0;
     let sep = if dir == "/" { "" } else { "/" };
     Some(ok(&format!("{dir}\0{dir}{sep}.hdir-xfer.ABC123\0")))
+}
+
+/// Answer a `transfer::dirs_cmd` ("is it a folder?" for each name) with
+/// "no" for every name, as a server would for names it does not have.
+pub fn fake_dirs(cmd: &str) -> Option<CmdOutput> {
+    if !cmd.contains("then printf 1; else printf 0") {
+        return None;
+    }
+    let list = cmd.split_once("; for f in ")?.1.split_once("; do ")?.0;
+    // the words of a sh_quote'd list: spaces outside quotes part them
+    let (mut n, mut quoted, mut word) = (0, false, false);
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                word = true;
+            }
+            '\\' if !quoted => {
+                chars.next();
+                word = true;
+            }
+            ' ' if !quoted => {
+                n += usize::from(word);
+                word = false;
+            }
+            _ => word = true,
+        }
+    }
+    n += usize::from(word);
+    Some(ok(&"0".repeat(n)))
 }
 
 /// Answer a `transfer::quarantine_cmd` with a fixed `.hdir-del.Q1`.

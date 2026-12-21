@@ -25707,7 +25707,7 @@ mod tests {
                 cd -- '/srv/it'\\''s d' 2>/dev/null; {\n\
                 command -v 'btop' >/dev/null 2>&1 && exec 'btop' || \
                 command -v 'htop' >/dev/null 2>&1 && exec 'htop' || exec 'top'\n} @.";
-            assert_eq!(log[1], want);
+            assert_eq!(crate::testutil::unwrap_login(&log[1]), want);
         }
 
         #[test]
@@ -25720,6 +25720,10 @@ mod tests {
             remote(&mut app, "/srv");
             app.panel_action(Action::SystemMonitor);
             let log = run(&mut app, &f);
+            let log: Vec<String> = log
+                .iter()
+                .map(|l| crate::testutil::unwrap_login(l))
+                .collect();
             assert!(log[1].contains("exec 'htop' '-d' '5'"), "{}", log[1]);
             assert!(!log[1].contains("glances"), "{}", log[1]);
         }
@@ -30342,11 +30346,7 @@ mod tests {
             }
         }
 
-        fn strs(argv: &[OsString]) -> Vec<String> {
-            argv.iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
-        }
+        use crate::testutil::strs;
 
         impl Cmd for FakeSsh {
             fn run(&self, argv: &[OsString]) -> CmdOutput {
@@ -30384,6 +30384,9 @@ mod tests {
                 }
                 if a[0] == "scp" || a[0] == "pipe" {
                     return out(0, "");
+                }
+                if let Some(o) = crate::testutil::fake_dirs(cmd) {
+                    return o;
                 }
                 if cmd == "uname -s" {
                     return out(0, "Linux\n");
@@ -32083,7 +32086,10 @@ mod tests {
                 got,
                 vec![format!("shell {} @.", join(&want)), "prompt 7".to_string()]
             );
-            assert!(got[0].contains("|-t|--|prod-web|cd -- '/srv/data' && {\nls -la \"it's\"\n}"));
+            assert!(
+                crate::testutil::unwrap_login(&got[0])
+                    .contains("|-t|--|prod-web|cd -- '/srv/data' && {\nls -la \"it's\"\n}")
+            );
             assert_eq!(app.status.as_deref(), Some("종료 코드 7: ls -la \"it's\""));
             wait_remote(&mut app);
             assert!(listings(&f) > before, "remote panels are reloaded");
