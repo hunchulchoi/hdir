@@ -46,7 +46,7 @@ pub fn offer(action: Action) -> Offer {
         | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
         | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
-        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor
+        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker
         | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
         | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
@@ -142,6 +142,7 @@ pub const ORDER: &[Action] = &{
         DiskUsage,
         Monitor,
         SystemMonitor,
+        Docker,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -545,6 +546,7 @@ mod tests {
             DiskUsage,
             Monitor,
             SystemMonitor,
+            Docker,
             FollowPause,
             FollowFilter,
             FollowFull,

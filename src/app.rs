@@ -28,6 +28,7 @@ use crate::menu::{self, Menu, MenuEvent};
 use crate::panel::{AsyncEnter, EntryKind, LoadKind, LoadRequest, Panel};
 use crate::permdel::{Kind as PermKind, Target as PermTarget};
 
+use crate::docker_view::DockerPane;
 use crate::du_view::{self, DuPane};
 use crate::follow_view::{self, FollowPane};
 use crate::monitor_view::{self, MonitorPane};
@@ -166,6 +167,12 @@ pub enum PendingAction {
     /// End a process listed by the monitor (a bare Enter cancels).
     KillProcess {
         pid: u32,
+        name: String,
+    },
+    /// An action on a container listed by the Docker pane.
+    DockerOp {
+        op: crate::docker::Op,
+        id: String,
         name: String,
     },
     /// Folder compare, Apply: the copies, confirmed once before they start.
@@ -669,6 +676,9 @@ struct MonitorJob {
     cwd: PathBuf,
     /// For the status line: the program or the server.
     label: String,
+    /// What the status line says when it ended well (none: "System
+    /// monitor closed").
+    done: Option<String>,
 }
 
 /// An in-flight text-or-not decision for a file without a rule.
@@ -1651,6 +1661,13 @@ pub struct App {
     pub monitor: Option<MonitorPane>,
     /// The tab it had last (a new pane opens on it).
     pub monitor_tab: monitor_view::Tab,
+    /// The Docker containers pane, in the other panel's place. It is out of
+    /// sight while a log follow (the logs of one of its containers) has the
+    /// place.
+    pub docker: Option<DockerPane>,
+    /// How this computer's docker is reached; tests put a fake here (a test
+    /// build starts with one that has no docker). `None`: the real CLI.
+    pub docker_local: Option<Arc<dyn crate::docker_run::Transport>>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -2092,6 +2109,8 @@ impl App {
             du: None,
             monitor: None,
             monitor_tab: monitor_view::Tab::default(),
+            docker: None,
+            docker_local: docker_glue::default_local(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -4017,6 +4036,7 @@ impl App {
             || self.follow_takes_keys()
             || self.du_takes_keys()
             || self.monitor_takes_keys()
+            || self.docker_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5688,6 +5708,7 @@ impl App {
             || self.follow_full()
             || self.du_full()
             || self.monitor_full()
+            || self.docker_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5816,6 +5837,13 @@ impl App {
             return;
         }
         if self.monitor_focus_key(&key) {
+            return;
+        }
+        if self.docker_takes_keys() {
+            self.handle_docker_key(key);
+            return;
+        }
+        if self.docker_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6815,6 +6843,7 @@ impl App {
             || self.follow_full()
             || self.du_full()
             || self.monitor_full()
+            || self.docker_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -7445,6 +7474,11 @@ impl App {
         });
     }
 
+    #[cfg(test)]
+    fn pending_monitor_is_none(&self) -> bool {
+        self.pending_monitor.is_none()
+    }
+
     pub fn has_pending_monitor(&self) -> bool {
         self.pending_monitor.is_some() && self.terminal_free()
     }
@@ -7479,6 +7513,7 @@ impl App {
                 argv,
                 cwd: PathBuf::from("."),
                 label: session.target.host.clone(),
+                done: None,
             });
             return;
         }
@@ -7489,6 +7524,7 @@ impl App {
                     label: argv[0].clone(),
                     argv: argv.into_iter().map(OsString::from).collect(),
                     cwd: self.active_panel().real_cwd(),
+                    done: None,
                 });
             }
             crate::sysmon::LocalPlan::BuiltinMonitor(name) => {
@@ -7542,11 +7578,13 @@ impl App {
         });
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
-            (Ok(_), Ok(0)) => crate::tr!(
-                "시스템 모니터 종료: {}",
-                "System monitor closed: {}",
-                job.label
-            ),
+            (Ok(_), Ok(0)) => job.done.clone().unwrap_or_else(|| {
+                crate::tr!(
+                    "시스템 모니터 종료: {}",
+                    "System monitor closed: {}",
+                    job.label
+                )
+            }),
             (Ok(_), Ok(code)) => {
                 crate::tr!("종료 코드 {code}: {}", "Exit code {code}: {}", job.label)
             }
@@ -7756,6 +7794,7 @@ impl App {
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),
             Action::SystemMonitor => self.open_system_monitor(),
+            Action::Docker => self.toggle_docker(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -7978,6 +8017,7 @@ impl App {
             && self.follow.is_none()
             && self.du.is_none()
             && self.monitor.is_none()
+            && self.docker.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -9411,6 +9451,7 @@ impl App {
             || self.follow.is_some()
             || self.du.is_some()
             || self.monitor.is_some()
+            || self.docker.is_some()
         {
             return 0;
         }
@@ -9619,6 +9660,7 @@ impl App {
                     _ => {
                         self.du = None;
                         self.monitor = None;
+                        self.docker = None;
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -9708,6 +9750,7 @@ impl App {
         self.status = None;
         self.follow = None;
         self.monitor = None;
+        self.docker = None;
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -11667,6 +11710,7 @@ impl App {
             })
             | self.du.as_mut().is_some_and(DuPane::tick)
             | self.tick_monitor()
+            | self.tick_docker()
             | self.tick_hints()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -12480,6 +12524,7 @@ impl App {
             && !self.follow_full()
             && !self.du_full()
             && !self.monitor_full()
+            && !self.docker_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
@@ -13730,6 +13775,9 @@ impl App {
             (PendingAction::KillProcess { pid, name }, DialogResult::Chosen(0)) => {
                 self.run_kill(pid, &name)
             }
+            (PendingAction::DockerOp { op, id, name }, DialogResult::Chosen(0)) => {
+                self.run_docker_op(op, &id, &name)
+            }
             (
                 PendingAction::RemoteDelete {
                     panel,
@@ -14080,6 +14128,7 @@ impl App {
             (Some(n), true) => format!("{n} · {monitor_hint}"),
             _ => monitor_hint,
         };
+        let (docker_full, docker_rect, docker_hint) = self.docker_layout(frame.area(), &notice);
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -14219,12 +14268,19 @@ impl App {
             du_view::render(frame, frame.area(), pane, &self.theme, &du_hint);
         } else if let (true, Some(pane)) = (monitor_full, self.monitor.as_mut()) {
             monitor_view::render(frame, frame.area(), pane, &self.theme, &monitor_hint);
+        } else if let (true, Some(pane)) = (docker_full, self.docker.as_mut()) {
+            crate::docker_view::render(frame, frame.area(), pane, &self.theme, &docker_hint);
         } else {
             ui::draw(frame, &view);
             if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
                 monitor_view::render(frame, rect, pane, &self.theme, &monitor_hint);
                 let label = crate::i18n::t("시스템 모니터", "System monitor");
                 ui::draw_side_path(frame, self.mode, self.active, label, "", &self.theme);
+            }
+            if let (Some(rect), Some(pane)) = (docker_rect, self.docker.as_mut()) {
+                crate::docker_view::render(frame, rect, pane, &self.theme, &docker_hint);
+                let host = pane.host().unwrap_or_default();
+                ui::draw_side_path(frame, self.mode, self.active, "Docker", &host, &self.theme);
             }
             if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
                 du_view::render(frame, rect, pane, &self.theme, &du_hint);
@@ -14661,6 +14717,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
+mod docker_glue;
 mod fetch_glue;
 mod goto_glue;
 mod hint_glue;
@@ -44077,6 +44134,9 @@ mod tests {
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;
+
+    #[path = "docker_tests.rs"]
+    mod docker_pane;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

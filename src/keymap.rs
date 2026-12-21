@@ -130,6 +130,11 @@ pub enum Action {
     /// panel it runs there over `ssh -t`. No default key: the leader menu
     /// `\ x b` or the palette.
     SystemMonitor,
+    /// The Docker containers pane (list, logs, start / stop / restart /
+    /// remove, a shell in the container) in the other panel's place: open or
+    /// close. On a server panel it is that server's docker. No default key:
+    /// the leader menu `\ x k` or the palette.
+    Docker,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).

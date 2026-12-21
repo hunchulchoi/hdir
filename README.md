@@ -409,6 +409,44 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 - Refused inside an archive and in the trash view. A found-files list panel runs from the folder that was searched.
 - **Config** (`config.toml`): a string or an array in order of preference, each entry may carry arguments (split with shell rules: `'a b'`, `\ `). `command` is for the local panel (default `btop`, `htop`, `top`; on Windows `btop`), `remote_command` for server panels (default `btop`, `htop`, `top`). Every word sent to the server is single-quoted for its shell, and the last entry is run without checking that it exists. Bad entries are warned about and ignored.
 
+### Docker 컨테이너 창
+
+Docker 창(리더 키 `\ x k`, 명령 팔레트 `Docker 컨테이너`, `[keys.bind]`의 `docker`로 키를 정할 수 있고 기본 키는 없음): 반대편 패널 자리에 컨테이너 목록을 보여 줍니다. 활성 패널이 서버(ssh) 패널이면 그 서버의 docker를, 아니면 이 컴퓨터의 것을 씁니다. 3초마다 작업 스레드에서 `docker ps -a --no-trunc --format '{{json .}}'`를 실행해 갱신하므로 화면은 멈추지 않습니다. 시스템 모니터·디스크 사용량·로그 따라가기 창과 같은 자리를 씁니다.
+
+- 줄마다 ID(12자), 이름, 이미지, 상태, 포트가 나옵니다. 실행 중은 테마의 실행 파일 색, 일시정지·재시작 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `unhealthy`는 오류 색입니다. 기본 정렬은 실행 중인 것이 위입니다.
+- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 또는 글자(`q` 포함)를 치면 이름·이미지·ID·포트·상태 필터(Enter 확정, Esc 지움), `< > =` 정렬 기준(상태·이름·이미지·생성)과 방향, `r` 새로고침, F3 전체 화면, Tab 패널로 포커스, Esc 닫기.
+- **Enter 로그**: `docker logs -f --tail 500`을 로그 따라가기 창에 엽니다(서버는 ssh로). 로그 창을 닫으면 목록으로 돌아옵니다.
+- **F2 시작 · F4 중지 · F5 재시작**: 먼저 확인을 묻고(중지·재시작은 빨간 두 버튼이고 Enter만 누르면 취소) 작업 스레드에서 실행한 뒤 결과를 상태줄에 보이고 목록을 다시 읽습니다.
+- **F8·Delete 삭제**: 컨테이너 이름과 이미지를 보여 주는 확인을 거쳐 `docker rm`을 실행합니다. 실행 중(일시정지·재시작 중 포함)인 컨테이너는 "강제 삭제"를 눌러야만 `docker rm -f`로 지웁니다.
+- **F6 셸**: hdir를 잠시 멈추고(F4 편집과 같습니다) `docker exec -it`로 컨테이너 안에서 bash를, 없으면 sh를 엽니다. 서버는 `ssh -t`로 엽니다. 실행 중인 컨테이너에서만 됩니다.
+- 컨테이너 ID는 docker의 출력이므로 믿지 않습니다. `[0-9a-f]{12,64}`인 것만 명령에 넣고 `--` 뒤에 둡니다. 이름은 화면에 그릴 때 제어 문자를 지웁니다.
+- docker가 없거나 데몬에 닿지 못하거나(실행 안 함·소켓 권한 없음) 하면 오류 대신 그 이유를 창 안에 보여 줍니다. `docker`가 없으면 `podman`을 씁니다.
+- **설정** (`config.toml`): 프로그램 하나(이름 또는 절대 경로)를 정하면 그것만 씁니다(`docker`가 없다고 `podman`으로 바꾸지 않음).
+  ```toml
+  [docker]
+  command = "podman"   # 기본: docker, 없으면 podman
+  ```
+- 아직 없는 것: 컨테이너 파일 시스템을 패널로 열기(`docker cp`).
+
+### Docker containers pane
+
+Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` under `[keys.bind]`; no default key): lists containers in the other panel's place. On a server (ssh) panel it is that server's docker, otherwise this computer's. A worker thread runs `docker ps -a --no-trunc --format '{{json .}}'` every 3 seconds, so the screen never waits. It shares its place with the system monitor, disk usage and log follow panes.
+
+- A row has the ID (12 characters), name, image, status and ports. Running rows use the theme's executable colour, paused and restarting ones the symlink colour, stopped ones the hidden-file colour and `unhealthy` the error colour. The default sort puts running containers first.
+- Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter (`q` included) filters by name, image, ID, ports or status (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, image, created) and direction; `r` refreshes; F3 full screen; Tab gives the focus to the panel; Esc closes.
+- **Enter, logs**: `docker logs -f --tail 500` in the log follow pane (over ssh on a server). Closing the log brings the list back.
+- **F2 start, F4 stop, F5 restart**: a question first (stop and restart are red two-button questions where a bare Enter cancels), then a worker runs it, the result shows in the status line and the list is read again.
+- **F8 or Delete, remove**: a question naming the container and its image, then `docker rm`. A container that is running (or paused, or restarting) is only removed after you choose "Force remove", which runs `docker rm -f`.
+- **F6, shell**: suspends hdir (as F4 edit does) and runs `docker exec -it` with bash, or sh when there is no bash; over `ssh -t` on a server. Running containers only.
+- A container ID is docker's output, so it is not trusted: only `[0-9a-f]{12,64}` goes into a command, after `--`. Control characters in names are removed where they are drawn.
+- Without docker, or when the daemon cannot be reached (not running, no permission on the socket), the pane shows the reason instead of failing. `podman` is used when there is no `docker`.
+- **Config** (`config.toml`): name one program (a name or an absolute path) and only it is used (a missing `docker` is not swapped for `podman`).
+  ```toml
+  [docker]
+  command = "podman"   # default: docker, else podman
+  ```
+- Not there yet: opening a container's file system in a panel (`docker cp`).
+
 ### 정보 열 (넓은 화면)
 
 클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
