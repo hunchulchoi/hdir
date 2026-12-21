@@ -643,3 +643,147 @@ fn the_alias_popup_has_no_key_list_and_its_form_takes_text() {
     app.tick();
     assert_eq!(shown(&app), None);
 }
+
+// --- the function-key bar follows a held modifier at once (HDIR-200) ---
+
+const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+fn shift_down(app: &mut App) -> bool {
+    modifier(app, ModifierKeyCode::LeftShift, SHIFT, KeyEventKind::Press)
+}
+
+fn shift_up(app: &mut App) -> bool {
+    modifier(
+        app,
+        ModifierKeyCode::LeftShift,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )
+}
+
+fn head_of(a: Action) -> String {
+    crate::screen::action_label(a).chars().take(2).collect()
+}
+
+fn bar_has(app: &mut App, mode: Mode, head: &str) -> bool {
+    let text = draw_text(app, 160, 30);
+    bar_row(&text, mode).contains(head)
+}
+
+fn bind(app: &mut App, src: &str) {
+    let cfg: crate::keymap::KeysConfig = toml::from_str(src).unwrap();
+    app.settings.keymap = crate::keymap::build(&cfg).0;
+}
+
+#[test]
+fn the_bar_shows_the_shift_labels_the_moment_shift_goes_down() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app) = app();
+        app.set_mode(mode);
+        let head = head_of(Action::NewFile);
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} plain");
+        shift_down(&mut app);
+        // no delay: the clock has not moved
+        assert!(bar_has(&mut app, mode, &head), "{mode:?} shift");
+        shift_up(&mut app);
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} released");
+    }
+}
+
+#[test]
+fn shift_alone_opens_no_popup() {
+    let (_t, mut app) = app();
+    shift_down(&mut app);
+    later(2 * HOLD_DELAY.as_millis() as u64);
+    app.tick();
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn the_bar_shows_the_ctrl_labels_of_the_user_keymap_at_once() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app) = app();
+        app.set_mode(mode);
+        bind(&mut app, "[bind]\nnew_file = [\"Ctrl+F7\"]\n");
+        let head = head_of(Action::NewFile);
+        assert!(!bar_has(&mut app, mode, &head));
+        ctrl_down(&mut app);
+        assert!(bar_has(&mut app, mode, &head), "{mode:?}");
+        modifier(
+            &mut app,
+            ModifierKeyCode::LeftControl,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} released");
+    }
+}
+
+#[test]
+fn the_bar_shows_the_alt_labels_at_once_too() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::TrashView);
+    alt_down(&mut app);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+    alt_up(&mut app);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn two_held_modifiers_show_their_combination() {
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\ncopy = [\"Ctrl+Shift+F5\"]\n");
+    let mode = Mode::Classic;
+    let head = head_of(Action::Copy);
+    ctrl_down(&mut app);
+    assert!(!bar_has(&mut app, mode, &head), "Ctrl alone");
+    shift_down(&mut app);
+    assert!(bar_has(&mut app, mode, &head), "Ctrl+Shift");
+    shift_up(&mut app);
+    assert!(!bar_has(&mut app, mode, &head), "back to Ctrl");
+}
+
+#[test]
+fn without_release_events_the_bar_never_switches() {
+    // a terminal without the keyboard protocol sends no modifier events
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    later(5_000);
+    app.tick();
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn a_key_without_shift_restores_the_bar_when_the_release_was_lost() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+    chord(&mut app, 'z', KeyModifiers::NONE);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn a_key_with_shift_keeps_the_bar_while_shift_is_held() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Down,
+        SHIFT,
+        KeyEventKind::Press,
+    )));
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn the_bar_is_plain_while_a_dialog_has_the_keys() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    app.dialog = Some((
+        Dialog::danger_choice("t", vec!["m".into()], "Delete", "Cancel"),
+        PendingAction::Notice,
+    ));
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}

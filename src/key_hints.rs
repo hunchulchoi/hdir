@@ -98,14 +98,26 @@ pub fn modifier_bindings(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, Stri
         .collect()
 }
 
-/// The 10 function-key slots with `m` held: `m`+F1..F10 where bound.
-pub fn fkey_bar(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, String)> {
+/// The modifier a modifier-only key stands for, Shift included (the
+/// function-key bar follows Shift; it has no popup list).
+pub fn flag_of_code(code: KeyCode) -> Option<KeyModifiers> {
+    match code {
+        KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
+            Some(KeyModifiers::SHIFT)
+        }
+        _ => Mod::of_code(code).map(Mod::flag),
+    }
+}
+
+/// The 10 function-key slots with exactly `mods` held: `mods`+F1..F10 where
+/// bound, blank where not.
+pub fn fkey_bar(km: &Keymap, ctx: Context, mods: KeyModifiers) -> Vec<(String, String)> {
     (1..=10u8)
         .map(|n| {
             let label = km
                 .bindings(ctx)
                 .iter()
-                .find(|(k, _)| k.code == KeyCode::F(n) && k.mods == m.flag())
+                .find(|(k, _)| k.code == KeyCode::F(n) && k.mods == mods)
                 .map(|(_, a)| crate::screen::action_label(*a).to_string())
                 .unwrap_or_default();
             (n.to_string(), label)
@@ -201,15 +213,48 @@ enum Shown {
 }
 
 /// The popup's state, driven by modifier events, keys and the clock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Hints {
     held: Option<(Mod, Instant)>,
     /// A key was pressed while held: no popup until it is let go.
     suppressed: bool,
     shown: Option<Shown>,
+    /// Alt/Ctrl/Shift as the terminal reported them down, for the
+    /// function-key bar: no delay, no popup.
+    bar: KeyModifiers,
+}
+
+impl Default for Hints {
+    fn default() -> Self {
+        Hints {
+            held: None,
+            suppressed: false,
+            shown: None,
+            bar: KeyModifiers::NONE,
+        }
+    }
 }
 
 impl Hints {
+    /// The modifiers the function-key bar shows: the held ones, or the one
+    /// of a list left open by an unbound key.
+    pub fn bar_mods(&self) -> KeyModifiers {
+        match self.shown {
+            Some(Shown::Sticky(m)) => m.flag(),
+            _ => self.bar,
+        }
+    }
+
+    /// A modifier went down.
+    pub fn bar_down(&mut self, flag: KeyModifiers) {
+        self.bar |= flag;
+    }
+
+    /// A modifier was let go.
+    pub fn bar_up(&mut self, flag: KeyModifiers) {
+        self.bar -= flag;
+    }
+
     /// The modifier whose list is on screen.
     pub fn visible(&self) -> Option<Mod> {
         match self.shown? {
@@ -246,6 +291,7 @@ impl Hints {
     /// them it was let go (its release got lost). Returns whether the list
     /// closed.
     pub fn key_mods(&mut self, mods: KeyModifiers) -> bool {
+        self.bar &= mods;
         match self.held {
             Some((m, _)) if !mods.contains(m.flag()) => self.up(m),
             _ => false,
@@ -642,7 +688,7 @@ mod tests {
     #[test]
     fn fkey_bar_with_alt_shows_the_alt_f_labels() {
         let km = mdir();
-        let bar = fkey_bar(&km, Context::Panel, Mod::Alt);
+        let bar = fkey_bar(&km, Context::Panel, KeyModifiers::ALT);
         assert_eq!(bar.len(), 10);
         assert_eq!(bar[0].0, "1");
         assert_eq!(
@@ -651,9 +697,99 @@ mod tests {
         );
         // Alt+F3 is not bound: the slot is empty
         assert_eq!(bar[2], ("3".to_string(), String::new()));
-        let ctrl = fkey_bar(&km, Context::Panel, Mod::Ctrl);
+        let ctrl = fkey_bar(&km, Context::Panel, KeyModifiers::CONTROL);
         assert_eq!(ctrl.len(), 10);
         assert!(ctrl.iter().all(|(_, l)| l.is_empty()), "no Ctrl+F keys yet");
+    }
+
+    fn with_binds(src: &str) -> Keymap {
+        let cfg: crate::keymap::KeysConfig = toml::from_str(src).unwrap();
+        crate::keymap::build(&cfg).0
+    }
+
+    fn name_of(a: crate::keymap::Action) -> String {
+        crate::screen::action_label(a).to_string()
+    }
+
+    #[test]
+    fn fkey_bar_with_shift_shows_the_shift_f_labels() {
+        use crate::keymap::Action;
+        let bar = fkey_bar(&mdir(), Context::Panel, KeyModifiers::SHIFT);
+        assert_eq!(bar.len(), 10);
+        assert_eq!(bar[6], ("7".to_string(), name_of(Action::NewFile)));
+        assert_eq!(bar[5].1, name_of(Action::Rename));
+        assert_eq!(bar[7].1, name_of(Action::DeletePermanent));
+        // Shift+F1 is bound to nothing: blank, not the plain F1 label
+        assert_eq!(bar[0], ("1".to_string(), String::new()));
+    }
+
+    #[test]
+    fn fkey_bar_follows_user_overrides_of_the_modifier() {
+        use crate::keymap::Action;
+        let km = with_binds("[bind]\nnew_file = [\"Ctrl+F7\"]\n");
+        let ctrl = fkey_bar(&km, Context::Panel, KeyModifiers::CONTROL);
+        assert_eq!(ctrl[6].1, name_of(Action::NewFile));
+        let shift = fkey_bar(&km, Context::Panel, KeyModifiers::SHIFT);
+        assert_eq!(shift[6].1, "", "the override replaced Shift+F7");
+    }
+
+    #[test]
+    fn fkey_bar_for_a_combination_shows_only_that_combination() {
+        use crate::keymap::Action;
+        let km = with_binds("[bind]\ncopy = [\"Ctrl+Shift+F5\"]\n");
+        let both = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let bar = fkey_bar(&km, Context::Panel, both);
+        assert_eq!(bar[4].1, name_of(Action::Copy));
+        assert_eq!(bar.iter().filter(|(_, l)| !l.is_empty()).count(), 1);
+        let ctrl = fkey_bar(&km, Context::Panel, KeyModifiers::CONTROL);
+        assert!(ctrl.iter().all(|(_, l)| l.is_empty()));
+        // the plain bar is not a modifier bar
+        assert!(
+            fkey_bar(&mdir(), Context::Panel, both)
+                .iter()
+                .all(|(_, l)| l.is_empty())
+        );
+    }
+
+    #[test]
+    fn flag_of_code_knows_alt_ctrl_and_shift() {
+        let c = |m| flag_of_code(KeyCode::Modifier(m));
+        assert_eq!(c(ModifierKeyCode::LeftShift), Some(KeyModifiers::SHIFT));
+        assert_eq!(c(ModifierKeyCode::RightAlt), Some(KeyModifiers::ALT));
+        assert_eq!(c(ModifierKeyCode::LeftControl), Some(KeyModifiers::CONTROL));
+        assert_eq!(c(ModifierKeyCode::LeftSuper), None);
+        assert_eq!(flag_of_code(KeyCode::Char('a')), None);
+    }
+
+    #[test]
+    fn the_bar_modifiers_follow_press_and_release_without_a_delay() {
+        let mut h = Hints::default();
+        assert!(h.bar_mods().is_empty());
+        h.bar_down(KeyModifiers::SHIFT);
+        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
+        h.bar_down(KeyModifiers::CONTROL);
+        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+        h.bar_up(KeyModifiers::SHIFT);
+        assert_eq!(h.bar_mods(), KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn a_key_without_the_bar_modifier_clears_it() {
+        let mut h = Hints::default();
+        h.bar_down(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        h.key_mods(KeyModifiers::SHIFT);
+        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
+        h.key_mods(KeyModifiers::NONE);
+        assert!(h.bar_mods().is_empty());
+    }
+
+    #[test]
+    fn a_sticky_list_puts_its_modifier_on_the_bar() {
+        let mut h = Hints::default();
+        h.show_sticky(Mod::Alt);
+        assert_eq!(h.bar_mods(), KeyModifiers::ALT);
+        h.close();
+        assert!(h.bar_mods().is_empty());
     }
 
     #[test]

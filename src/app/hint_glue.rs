@@ -138,6 +138,12 @@ impl App {
     /// (a modifier alone, a lock key, Esc closing the list).
     pub(super) fn hint_key(&mut self, key: &KeyEvent) -> bool {
         if let KeyCode::Modifier(_) = key.code {
+            if let Some(flag) = key_hints::flag_of_code(key.code) {
+                match key.kind {
+                    KeyEventKind::Release => self.hints.bar_up(flag),
+                    _ => self.hints.bar_down(flag),
+                }
+            }
             if let Some(m) = Mod::of_code(key.code) {
                 match key.kind {
                     KeyEventKind::Release => self.hints.up(m),
@@ -177,12 +183,16 @@ impl App {
         self.hint_context().is_some() && self.hints.tick((self.mono)())
     }
 
-    /// The function-key bar for the held modifier, when its list is up.
+    /// The function-key bar for the held modifiers (Alt, Ctrl, Shift or a
+    /// combination), or `None` for the plain bar.
     pub(super) fn hint_fkeys(&self) -> Option<Vec<(String, String)>> {
-        let m = self.hints.visible()?;
+        let mods = self.hints.bar_mods();
+        if mods.is_empty() {
+            return None;
+        }
         match self.hint_context()? {
             ctx @ (Context::Panel | Context::Trash) => {
-                Some(key_hints::fkey_bar(&self.settings.keymap, ctx, m))
+                Some(key_hints::fkey_bar(&self.settings.keymap, ctx, mods))
             }
             _ => None,
         }
