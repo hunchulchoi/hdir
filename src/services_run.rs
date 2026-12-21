@@ -33,8 +33,9 @@ pub trait Transport: Send + Sync {
     /// [`crate::services::MISSING_CODE`].
     fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput;
     /// Run an action (start, stop...) like [`run`](Self::run); on a
-    /// server, stopping it (the time is up, the pane closed) stops it there
-    /// too, so no second action can meet it still running.
+    /// server, when its time is up it is stopped there too, so no second
+    /// action can meet it still running. Closing the pane does not stop an
+    /// action: it finishes and says how it went.
     fn run_action(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         self.run(argv, limit, cancel)
     }

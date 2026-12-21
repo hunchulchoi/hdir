@@ -601,7 +601,9 @@ pub fn run_bounded(
 /// open, stopped when `closed` is set or `timeout` passes. Stopping it
 /// kills the local `ssh`, which closes the stdin and so stops the program
 /// on the server too (unlike [`run_bounded`], where the server goes on).
-/// Up to `cap` bytes of each output are kept. Blocks: a worker only.
+/// Up to `cap` bytes of each output are kept; once it has ended, its
+/// outputs are read for [`READ_GRACE`] at most (something it started may
+/// hold them open). Blocks: a worker only.
 pub fn run_streamed(
     session: &Arc<RemoteSession>,
     script: &[u8],
@@ -614,18 +616,25 @@ pub fn run_streamed(
         return Err(crate::session::cancelled_msg().to_string());
     }
     let stream = session.follow_stream(script).map_err(|e| e.message())?;
+    // each reader hands over what it has read so far as it goes, so a
+    // pipe held open after the end costs at most the grace
     let read = |mut r: Box<dyn Read + Send>| {
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let keep = Arc::clone(&got);
         std::thread::spawn(move || {
-            let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
+            let mut buf = [0u8; 8192];
             while let Ok(n) = r.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                let mut out = keep.lock().unwrap_or_else(|e| e.into_inner());
                 let room = cap.saturating_sub(out.len());
                 out.extend_from_slice(&buf[..n.min(room)]);
             }
-            out
-        })
+            let _ = done_tx.send(());
+        });
+        (got, done_rx)
     };
     let (out, err) = (read(stream.stdout), read(stream.stderr));
     let deadline = Instant::now() + timeout;
@@ -634,24 +643,39 @@ pub fn run_streamed(
             break code;
         }
         let why = if closed.load(Ordering::SeqCst) {
-            Some(crate::session::cancelled_msg())
+            Some(crate::session::cancelled_msg().to_string())
         } else if Instant::now() >= deadline {
-            Some(crate::session::timeout_msg())
+            // the systemd job or the docker daemon may still finish it
+            Some(crate::tr!(
+                "시간 초과: 서버에서는 끝났을 수도 있음 (목록을 확인하세요)",
+                "Timed out; the server may still have finished it (check the list)"
+            ))
         } else {
             None
         };
         if let Some(why) = why {
             stream.handle.kill();
-            stream.handle.wait();
-            return Err(why.to_string());
+            let _ = stream.handle.wait_for(READ_GRACE);
+            return Err(why);
         }
+    };
+    let until = Instant::now() + READ_GRACE;
+    let take = |(got, done): (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::mpsc::Receiver<()>,
+    )| {
+        let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *got.lock().unwrap_or_else(|e| e.into_inner()))
     };
     Ok(CmdOutput {
         code,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: take(out),
+        stderr: take(err),
     })
 }
+
+/// How long [`run_streamed`] reads the outputs of a run that has ended.
+pub const READ_GRACE: Duration = Duration::from_secs(2);
 
 /// The text of a script that ended with a failure.
 pub fn failure_text(out: &CmdOutput) -> String {
@@ -746,8 +770,9 @@ mod tests {
         // ends the program on the server)
         let late = cmd.child();
         let t = Instant::now();
+        crate::i18n::set_lang(crate::i18n::Lang::En);
         let r = run_streamed(&s, b"x", &never, Duration::from_millis(100), 64);
-        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("may still have finished"));
         late.wait_killed();
         assert!(t.elapsed() < Duration::from_secs(5));
         // closed: the same
@@ -760,6 +785,28 @@ mod tests {
         });
         assert!(run_streamed(&s, b"x", &closed, Duration::from_secs(30), 64).is_err());
         held.wait_killed();
+    }
+
+    #[test]
+    fn a_pipe_held_open_after_the_end_costs_the_grace_at_most() {
+        use crate::testutil::FakeStreamCmd;
+        let cmd = FakeStreamCmd::new();
+        let child = cmd.child();
+        // something it started keeps stderr open
+        child.hold_stderr();
+        child.stdout(b"ok\n");
+        child.stderr(b"partial");
+        child.end(Some(0));
+        let t = Instant::now();
+        let never = AtomicBool::new(false);
+        let out = run_streamed(&cmd.session(), b"x", &never, Duration::from_secs(30), 64).unwrap();
+        assert!(
+            t.elapsed() < READ_GRACE + Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!((out.code, out.stdout), (Some(0), b"ok\n".to_vec()));
+        assert_eq!(out.stderr, b"partial", "what came before the grace ran out");
     }
 
     fn cmd_text(os: &RemoteOs, procs: bool) -> String {
