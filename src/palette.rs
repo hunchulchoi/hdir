@@ -1082,11 +1082,14 @@ mod tests {
                 for _ in 0..30 {
                     press(&mut p, KeyCode::Down);
                 }
-                let want = p.current().unwrap().label;
+                // a long label is shortened with `…` in 60 columns: its
+                // start is enough to find the row
+                let label = p.current().unwrap().label;
+                let want: String = label.chars().take(8).collect();
                 let (rows, _) = drawn(&mut p, 60, 12);
                 assert_eq!(rows.len(), 12);
                 assert!(
-                    rows.iter().any(|r| r.contains(want)),
+                    rows.iter().any(|r| r.contains(&want)),
                     "{lang:?} {want}: {rows:?}"
                 );
                 assert!(rows[0].contains('┌'), "{rows:?}");
