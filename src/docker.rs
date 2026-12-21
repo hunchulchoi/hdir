@@ -488,13 +488,11 @@ fn remote_script_in(
             "exec 4>&1; r=$({{ {{ \"$D\" {words}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
 exit ${{r:-1}}"
         ),
-        // the watcher holds stdin on fd 3: `read` is a builtin, and it
-        // returns when ssh is gone; then the program is killed
-        Mode::Follow => format!(
-            "exec 3<&0; \"$D\" {words} & p=$!; \
-{{ while read -r x <&3; do :; done; kill $p; }} >/dev/null 2>&1 & \
-c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
-        ),
+        // ends with its stdin (see `until_stdin_closes`)
+        Mode::Follow => String::from_utf8_lossy(&crate::remote::until_stdin_closes(
+            format!("\"$D\" {words}").as_bytes(),
+        ))
+        .into_owned(),
     };
     format!("{head}{run}").into_bytes()
 }
