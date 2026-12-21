@@ -157,13 +157,20 @@ const MAX_FIELD: usize = 1024;
 /// Notes kept; the rest is counted.
 const MAX_NOTES: usize = 5;
 
-struct Notes {
+pub(crate) struct Notes {
     kept: Vec<String>,
     more: usize,
 }
 
 impl Notes {
-    fn add(&mut self, note: String) {
+    pub(crate) fn new() -> Self {
+        Self {
+            kept: Vec::new(),
+            more: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, note: String) {
         if self.kept.len() < MAX_NOTES {
             self.kept.push(note);
         } else {
@@ -171,7 +178,7 @@ impl Notes {
         }
     }
 
-    fn finish(mut self) -> Vec<String> {
+    pub(crate) fn finish(mut self) -> Vec<String> {
         if self.more > 0 {
             let n = self.more;
             self.kept.push(crate::tr!("…외 {n}개", "…and {n} more"));
@@ -186,10 +193,7 @@ impl Notes {
 pub fn parse_ps(out: &[u8]) -> Listing {
     let text = String::from_utf8_lossy(out);
     let mut list = Listing::default();
-    let mut notes = Notes {
-        kept: Vec::new(),
-        more: 0,
-    };
+    let mut notes = Notes::new();
     let mut full = false;
     for line in text.lines() {
         let line = line.trim();
@@ -237,7 +241,7 @@ pub fn parse_ps(out: &[u8]) -> Listing {
     list
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
@@ -455,6 +459,19 @@ pub fn remote_script_follow(command: Option<&str>, args: &[String]) -> Vec<u8> {
     remote_script_in(command, args, EXTRA_PATH, Mode::Follow)
 }
 
+/// The shell text that runs `cmd` with its output cut at `cap` bytes by the
+/// server and its exit status kept. The program's status goes down fd 3 into
+/// the substitution, its output through `head` to the real stdout (fd 4). A
+/// cut is a SIGPIPE (141) for the program, but 141 alone proves nothing (a
+/// `head` that is missing dies the same way): the reader calls it a cut only
+/// when it got the whole cap.
+pub(crate) fn capped_run(cmd: &str, cap: usize) -> String {
+    format!(
+        "exec 4>&1; r=$({{ {{ {cmd}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
+exit ${{r:-1}}"
+    )
+}
+
 /// [`remote_script`] with the folders added after the user's `PATH` named
 /// (none: `PATH` is left alone).
 fn remote_script_in(
@@ -479,15 +496,7 @@ fn remote_script_in(
     );
     let run = match mode {
         Mode::Plain => format!("exec \"$D\" {words}"),
-        // the program's status goes down fd 3 into the substitution, its
-        // output through `head` to the real stdout (fd 4). A cut is a
-        // SIGPIPE (141) for the program, but 141 alone proves nothing (a
-        // `head` that is missing dies the same way): the reader calls it a
-        // cut only when it got the whole cap
-        Mode::Capped(cap) => format!(
-            "exec 4>&1; r=$({{ {{ \"$D\" {words}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
-exit ${{r:-1}}"
-        ),
+        Mode::Capped(cap) => capped_run(&format!("\"$D\" {words}"), cap),
         // ends with its stdin (see `until_stdin_closes`)
         Mode::Follow => String::from_utf8_lossy(&crate::remote::until_stdin_closes(
             format!("\"$D\" {words}").as_bytes(),

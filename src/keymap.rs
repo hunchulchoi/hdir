@@ -135,6 +135,11 @@ pub enum Action {
     /// close. On a server panel it is that server's docker. No default key:
     /// the leader menu `\ x k` or the palette.
     Docker,
+    /// The systemd services pane (units of the system or the user, journal,
+    /// start / stop / restart) in the other panel's place: open or close. On
+    /// a server panel it is that server's systemd. No default key: the leader
+    /// menu `\ x u` or the palette.
+    Services,
     /// Log follow pane: stop / resume following.
     FollowPause,
     /// Log follow pane: type a filter (a regular expression).

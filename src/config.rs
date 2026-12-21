@@ -110,6 +110,8 @@ pub struct Config {
     pub monitor: Option<toml::Value>,
     /// `[docker]`, read leniently by [`crate::docker::resolve_docker`].
     pub docker: Option<toml::Value>,
+    /// `[services]`, read leniently by [`crate::services::resolve_services`].
+    pub services: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -671,6 +673,8 @@ pub struct Settings {
     pub monitor: crate::sysmon::MonitorConfig,
     /// Which container program the Docker pane runs (`[docker]`).
     pub docker: crate::docker::DockerConfig,
+    /// Where the Services pane starts (`[services]`).
+    pub services: crate::services::ServicesConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -806,6 +810,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (docker, w) = crate::docker::resolve_docker(config.docker.as_ref());
     warnings.extend(w);
+    let (services, w) = crate::services::resolve_services(config.services.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -829,6 +835,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         ui,
         monitor,
         docker,
+        services,
         warnings,
     }
 }

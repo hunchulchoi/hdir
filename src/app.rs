@@ -38,6 +38,7 @@ use crate::remote::{self, SshTarget};
 use crate::remote_ops::{self, EditCopy};
 use crate::screen::{self, TextScreen};
 use crate::servers::{self, Server, SshHost};
+use crate::services_view::ServicesPane;
 use crate::session::{self, Cmd, Established, RemoteSession, SystemCmd, disconnected_msg};
 use crate::tasks::{self, JobId, SrcKind};
 use crate::theme::{self, Theme};
@@ -168,6 +169,12 @@ pub enum PendingAction {
     KillProcess {
         pid: u32,
         name: String,
+    },
+    /// An action on a unit listed by the Services pane.
+    ServiceOp {
+        op: crate::services::Op,
+        scope: crate::services::Scope,
+        unit: String,
     },
     /// An action on a container listed by the Docker pane.
     DockerOp {
@@ -1668,6 +1675,12 @@ pub struct App {
     /// How this computer's docker is reached; tests put a fake here (a test
     /// build starts with one that has no docker). `None`: the real CLI.
     pub docker_local: Option<Arc<dyn crate::docker_run::Transport>>,
+    /// The systemd services pane (units, journal, start / stop / restart),
+    /// in the other panel's place like the Docker pane.
+    pub services: Option<ServicesPane>,
+    /// How this computer's systemd is reached; tests put a fake here (a test
+    /// build starts with one that has none). `None`: the real CLI.
+    pub services_local: Option<Arc<dyn crate::services_run::Transport>>,
     /// The size an extraction job asked about while another dialog was open.
     pending_large: Option<u64>,
     /// An extraction of at least this many bytes asks first.
@@ -2111,6 +2124,8 @@ impl App {
             monitor_tab: monitor_view::Tab::default(),
             docker: None,
             docker_local: docker_glue::default_local(),
+            services: None,
+            services_local: services_glue::default_local(),
             pending_large: None,
             archive_ask_bytes: crate::archive::ASK_BYTES,
             menu: None,
@@ -4037,6 +4052,7 @@ impl App {
             || self.du_takes_keys()
             || self.monitor_takes_keys()
             || self.docker_takes_keys()
+            || self.services_takes_keys()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -5715,6 +5731,7 @@ impl App {
             || self.du_full()
             || self.monitor_full()
             || self.docker_full()
+            || self.services_full()
             || self.menu.is_some()
             || self.search.is_some()
             || self.jump.is_some()
@@ -5850,6 +5867,13 @@ impl App {
             return;
         }
         if self.docker_focus_key(&key) {
+            return;
+        }
+        if self.services_takes_keys() {
+            self.handle_services_key(key);
+            return;
+        }
+        if self.services_focus_key(&key) {
             return;
         }
         if self.trash_views[self.active].is_some() {
@@ -6850,6 +6874,7 @@ impl App {
             || self.du_full()
             || self.monitor_full()
             || self.docker_full()
+            || self.services_full()
             || self.menu.is_some()
             || self.tree.is_some()
             || self.search.is_some()
@@ -7801,6 +7826,7 @@ impl App {
             Action::Monitor => self.toggle_monitor(),
             Action::SystemMonitor => self.open_system_monitor(),
             Action::Docker => self.toggle_docker(),
+            Action::Services => self.toggle_services(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -8024,6 +8050,7 @@ impl App {
             && self.du.is_none()
             && self.monitor.is_none()
             && self.docker.is_none()
+            && self.services.is_none()
     }
 
     /// A preview is on screen (Dev's area or Quick View's half), so it is
@@ -9458,6 +9485,7 @@ impl App {
             || self.du.is_some()
             || self.monitor.is_some()
             || self.docker.is_some()
+            || self.services.is_some()
         {
             return 0;
         }
@@ -9667,6 +9695,7 @@ impl App {
                         self.du = None;
                         self.monitor = None;
                         self.docker = None;
+                        self.services = None;
                         self.follow = Some(FollowPane::open_on(session, path));
                     }
                 }
@@ -9757,6 +9786,7 @@ impl App {
         self.follow = None;
         self.monitor = None;
         self.docker = None;
+        self.services = None;
         let cwd = self.active_panel().cwd.clone();
         // a remote panel: the same pane, counted by `du` on the server
         let mut pane = match self.active_panel().location.session().cloned() {
@@ -11717,6 +11747,7 @@ impl App {
             | self.du.as_mut().is_some_and(DuPane::tick)
             | self.tick_monitor()
             | self.tick_docker()
+            | self.tick_services()
             | self.tick_hints()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -12531,6 +12562,7 @@ impl App {
             && !self.du_full()
             && !self.monitor_full()
             && !self.docker_full()
+            && !self.services_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
             && self.search.is_none()
             && self.jump.is_none()
@@ -13781,6 +13813,9 @@ impl App {
             (PendingAction::KillProcess { pid, name }, DialogResult::Chosen(0)) => {
                 self.run_kill(pid, &name)
             }
+            (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
+                self.run_services_op(op, scope, &unit)
+            }
             (PendingAction::DockerOp { op, id, name }, DialogResult::Chosen(0)) => {
                 self.run_docker_op(op, &id, &name)
             }
@@ -14135,6 +14170,8 @@ impl App {
             _ => monitor_hint,
         };
         let (docker_full, docker_rect, docker_hint) = self.docker_layout(frame.area(), &notice);
+        let (services_full, services_rect, services_hint) =
+            self.services_layout(frame.area(), &notice);
         let viewer_hint = crate::tr!(
             "{} · /: 검색 · n: 다음",
             "{} · /: search · n: next",
@@ -14276,6 +14313,8 @@ impl App {
             monitor_view::render(frame, frame.area(), pane, &self.theme, &monitor_hint);
         } else if let (true, Some(pane)) = (docker_full, self.docker.as_mut()) {
             crate::docker_view::render(frame, frame.area(), pane, &self.theme, &docker_hint);
+        } else if let (true, Some(pane)) = (services_full, self.services.as_mut()) {
+            crate::services_view::render(frame, frame.area(), pane, &self.theme, &services_hint);
         } else {
             ui::draw(frame, &view);
             if let (Some(rect), Some(pane)) = (monitor_rect, self.monitor.as_mut()) {
@@ -14287,6 +14326,18 @@ impl App {
                 crate::docker_view::render(frame, rect, pane, &self.theme, &docker_hint);
                 let host = pane.host().unwrap_or_default();
                 ui::draw_side_path(frame, self.mode, self.active, "Docker", &host, &self.theme);
+            }
+            if let (Some(rect), Some(pane)) = (services_rect, self.services.as_mut()) {
+                crate::services_view::render(frame, rect, pane, &self.theme, &services_hint);
+                let host = pane.host().unwrap_or_default();
+                ui::draw_side_path(
+                    frame,
+                    self.mode,
+                    self.active,
+                    "Services",
+                    &host,
+                    &self.theme,
+                );
             }
             if let (Some(rect), Some(pane)) = (du_rect, self.du.as_mut()) {
                 du_view::render(frame, rect, pane, &self.theme, &du_hint);
@@ -14729,6 +14780,7 @@ mod goto_glue;
 mod hint_glue;
 mod leader_glue;
 mod monitor_glue;
+mod services_glue;
 
 #[cfg(test)]
 mod tests {
@@ -44143,6 +44195,9 @@ mod tests {
 
     #[path = "docker_tests.rs"]
     mod docker_pane;
+
+    #[path = "services_tests.rs"]
+    mod services_pane;
 
     #[path = "goto_tests.rs"]
     mod goto_path;

@@ -447,6 +447,40 @@ Docker pane (leader `\ x k`, command palette `Docker containers`, bind `docker` 
   ```
 - Not there yet: opening a container's file system in a panel (`docker cp`).
 
+### systemd 서비스 창
+
+서비스 창(리더 키 `\ x u`, 명령 팔레트 `systemd 서비스`, `[keys.bind]`의 `services`로 키를 정할 수 있고 기본 키는 없음): 반대편 패널 자리에 systemd 서비스(유닛) 목록을 보여 줍니다. 활성 패널이 서버(ssh) 패널이면 그 서버의, 아니면 이 컴퓨터의 것을 씁니다(이 컴퓨터는 Linux만, `systemctl`이 없으면 이유를 창 안에 보여 줍니다). 3초마다 작업 스레드에서 `systemctl list-units --type=service --all --no-legend --no-pager --plain`(`LC_ALL=C SYSTEMD_COLORS=0`)을 실행해 갱신하므로 화면은 멈추지 않습니다. 도커·시스템 모니터·디스크 사용량·로그 따라가기 창과 같은 자리를 씁니다.
+
+- 줄마다 유닛, ACTIVE/SUB, LOAD, 설명이 나옵니다. 실행 중은 테마의 실행 파일 색, 시작·종료 중은 심볼릭 링크 색, 멈춘 것은 숨김 파일 색, `failed`는 오류 색입니다. 기본 정렬은 failed가 맨 위, 다음이 실행 중입니다.
+- **F6 범위**: 시스템 유닛과 사용자 유닛(`systemctl --user`)을 오갑니다. 제목에 범위와 서버가 나옵니다. 사용자 세션 버스가 없으면 `systemctl`의 오류를 그대로 보여 줍니다.
+- 키: ↑↓·PageUp/PageDown·Home·End 이동, `/` 또는 글자를 치면 유닛·설명·상태 필터(Enter 확정, Esc 지움), `< > =` 정렬 기준(상태·이름·세부 상태)과 방향, `r` 새로고침, F3 전체 화면, Tab 패널로 포커스, Esc 닫기.
+- **Enter 로그**: `journalctl -f -n 500 --no-pager -o short-iso -u 유닛`(사용자 범위는 `--user-unit`)을 로그 따라가기 창에 엽니다. 서버에서는 ssh를 닫으면(Esc) 서버의 `journalctl`도 끝납니다.
+- **F2 시작 · F4 중지 · F5 재시작**: 유닛과 서버 이름을 보여 주는 확인을 먼저 묻고(중지·재시작은 빨간 두 버튼이고 Enter만 누르면 취소) 실행합니다. 사용자 유닛과 root는 작업 스레드에서 `systemctl [--user] <동작> -- 유닛`을 실행합니다. root가 아닌 시스템 유닛은 hdir를 잠시 멈추고(F4 편집과 같습니다) 터미널에서 `sudo systemctl <동작> -- 유닛`을 실행해 sudo가 암호를 물을 수 있게 하고(서버는 `ssh -t`), 끝나면 목록을 다시 읽습니다. 실패하면 `systemctl`이 낸 첫 줄을 상태줄에 보입니다.
+- 유닛 이름은 `systemctl`의 출력이므로 믿지 않습니다. `[A-Za-z0-9:_.@\-]+`이고 `.service`로 끝나며 `-`로 시작하지 않는 것만 명령에 넣고, `systemctl`에서는 `--` 뒤에 둡니다. 서버에 보내는 모든 단어는 작은따옴표로 감쌉니다.
+- **설정** (`config.toml`): 창을 열 때의 범위.
+  ```toml
+  [services]
+  scope = "user"   # 기본: "system"
+  ```
+- 아직 없는 것: 활성화·비활성화(enable/disable), 소켓·타이머 유닛.
+
+### systemd services pane
+
+Services pane (leader `\ x u`, command palette `systemd services`, bind `services` under `[keys.bind]`; no default key): lists systemd services (units) in the other panel's place. On a server (ssh) panel it is that server's systemd, otherwise this computer's (Linux only; without `systemctl` the pane says why). A worker thread runs `systemctl list-units --type=service --all --no-legend --no-pager --plain` (with `LC_ALL=C SYSTEMD_COLORS=0`) every 3 seconds, so the screen never waits. It shares its place with the Docker, system monitor, disk usage and log follow panes.
+
+- A row has the unit, ACTIVE/SUB, LOAD and the description. Running rows use the theme's executable colour, starting and stopping ones the symlink colour, stopped ones the hidden-file colour and `failed` the error colour. The default sort puts failed units first, then running ones.
+- **F6, scope**: switches between system units and user units (`systemctl --user`). The title names the scope and the server. Without a user session bus the pane shows `systemctl`'s own error.
+- Keys: arrows, PageUp/PageDown, Home/End move; `/` or any letter filters by unit, description or state (Enter keeps it, Esc clears); `< > =` change the sort key (state, name, sub state) and direction; `r` refreshes; F3 full screen; Tab gives the focus to the panel; Esc closes.
+- **Enter, logs**: `journalctl -f -n 500 --no-pager -o short-iso -u UNIT` (`--user-unit` in the user scope) in the log follow pane. On a server, closing it (Esc) ends the server's `journalctl` too.
+- **F2 start, F4 stop, F5 restart**: a question naming the unit and the server first (stop and restart are red two-button questions where a bare Enter cancels). User units, and system units when you are root, run on a worker as `systemctl [--user] <verb> -- UNIT`. A system unit without root suspends hdir (as F4 edit does) and runs `sudo systemctl <verb> -- UNIT` on the terminal so that sudo can ask for a password (over `ssh -t` on a server), then the list is read again. A failure shows the first line `systemctl` printed in the status line.
+- A unit name is `systemctl`'s output, so it is not trusted: only `[A-Za-z0-9:_.@\-]+` ending in `.service` and not starting with `-` goes into a command, after `--` for `systemctl`. Every word sent to a server is single-quoted.
+- **Config** (`config.toml`): the scope the pane opens in.
+  ```toml
+  [services]
+  scope = "user"   # default: "system"
+  ```
+- Not there yet: enable / disable, socket and timer units.
+
 ### 정보 열 (넓은 화면)
 
 클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.

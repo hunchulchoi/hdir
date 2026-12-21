@@ -84,6 +84,7 @@ impl App {
         self.follow = None;
         self.du = None;
         self.monitor = None;
+        self.services = None;
         let mut pane = DockerPane::open(transport);
         pane.focused = true;
         self.docker = Some(pane);
