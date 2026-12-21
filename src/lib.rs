@@ -85,6 +85,7 @@ pub mod term;
 #[cfg(test)]
 pub mod testutil;
 pub mod theme;
+pub mod third;
 pub mod transfer;
 pub mod trash;
 pub mod tree;
