@@ -21,8 +21,44 @@ pub struct Stats {
     pub packed: u64,
     /// The largest file: its path in the archive and its size.
     pub largest: Option<(String, u64)>,
-    /// The entry list was cut at [`STATS_ENTRIES`].
+    /// The entry list was cut at [`STATS_ENTRIES`] or the unpacked-bytes cap.
     pub truncated: bool,
+    /// The format compresses (zip, gzip): only then are the packed size and
+    /// the ratio worth showing. A plain tar is as big as what it holds.
+    pub compressed: bool,
+}
+
+/// Unpacked bytes read at most from one tar stream for the popup.
+pub const STATS_STREAM_BYTES: u64 = 1 << 30;
+/// Largest zip central directory parsed for the popup (64 MiB).
+pub const STATS_ZIP_DIR_BYTES: u64 = 64 << 20;
+
+/// The size of the central directory of a zip, from its end record (or the
+/// zip64 one): reads only the last bytes.
+pub fn cd_size<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u64> {
+    use std::io::SeekFrom;
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    let take = len.min(22 + 65_535 + 20);
+    r.seek(SeekFrom::Start(len - take)).ok()?;
+    let mut tail = vec![0u8; take as usize];
+    r.read_exact(&mut tail).ok()?;
+    let at = tail.windows(4).rposition(|w| w == EOCD)?;
+    let size = u32::from_le_bytes(tail.get(at + 12..at + 16)?.try_into().ok()?);
+    if size != 0xffff_ffff {
+        return Some(u64::from(size));
+    }
+    // zip64: the locator sits right before the record
+    let loc = tail.get(at.checked_sub(20)?..at)?;
+    if loc[..4] != [0x50, 0x4b, 0x06, 0x07] {
+        return Some(u64::from(size));
+    }
+    let off = u64::from_le_bytes(loc[8..16].try_into().ok()?);
+    r.seek(SeekFrom::Start(off)).ok()?;
+    let mut z = [0u8; 48];
+    r.read_exact(&mut z).ok()?;
+    (z[..4] == [0x50, 0x4b, 0x06, 0x06])
+        .then(|| u64::from_le_bytes(z[40..48].try_into().unwrap_or([0; 8])))
 }
 
 /// The format of the archive at `path` by its name, if it is one we read.
@@ -37,32 +73,41 @@ pub fn stats_of(index: &Index, packed: u64) -> Stats {
         truncated: index.truncated,
         ..Stats::default()
     };
-    // folders are walked with a stack, not recursion: a path can be deep
-    let mut stack: Vec<Vec<String>> = vec![Vec::new()];
-    while let Some(dir) = stack.pop() {
-        let Some(children) = index.children(&dir) else {
+    // folders are walked with a stack of iterators and one shared path, not
+    // recursion (a path can be deep) and not a copy of the path per folder
+    let mut path: Vec<String> = Vec::new();
+    let mut stack = Vec::new();
+    if let Some(top) = index.children(&path) {
+        stack.push(top.iter());
+    }
+    while let Some(it) = stack.last_mut() {
+        let Some((name, node)) = it.next() else {
+            stack.pop();
+            path.pop();
             continue;
         };
-        for (name, node) in children {
-            match node.kind {
-                NodeKind::Dir => {
-                    s.folders += 1;
-                    let mut sub = dir.clone();
-                    sub.push(name.clone());
-                    stack.push(sub);
-                }
-                NodeKind::Link => s.links += 1,
-                NodeKind::File => {
-                    s.files += 1;
-                    s.total = s.total.saturating_add(node.size);
-                    if s.largest.as_ref().is_none_or(|(_, n)| node.size > *n) {
-                        let mut path = dir.join("/");
-                        if !path.is_empty() {
-                            path.push('/');
-                        }
-                        path.push_str(name);
-                        s.largest = Some((path, node.size));
+        match node.kind {
+            NodeKind::Dir => {
+                s.folders += 1;
+                path.push(name.clone());
+                match index.children(&path) {
+                    Some(sub) => stack.push(sub.iter()),
+                    None => {
+                        path.pop();
                     }
+                }
+            }
+            NodeKind::Link => s.links += 1,
+            NodeKind::File => {
+                s.files += 1;
+                s.total = s.total.saturating_add(node.size);
+                if s.largest.as_ref().is_none_or(|(_, n)| node.size > *n) {
+                    let mut full = path.join("/");
+                    if !full.is_empty() {
+                        full.push('/');
+                    }
+                    full.push_str(name);
+                    s.largest = Some((full, node.size));
                 }
             }
         }
@@ -77,9 +122,33 @@ pub fn stats(path: &Path, kind: Kind) -> Result<Stats, String> {
 
 /// [`stats`] reading at most `cap` entries.
 pub fn stats_capped(path: &Path, kind: Kind, cap: usize) -> Result<Stats, String> {
+    stats_limited(path, kind, cap, STATS_STREAM_BYTES)
+}
+
+/// [`stats_capped`] with a cap on the unpacked bytes of a tar stream too.
+pub fn stats_limited(
+    path: &Path,
+    kind: Kind,
+    cap: usize,
+    stream_cap: u64,
+) -> Result<Stats, String> {
     let packed = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    let index = crate::archive_io::read_index(path, kind, cfg!(windows), cap)?;
-    Ok(stats_of(&index, packed))
+    if kind == Kind::Zip {
+        // the whole central directory is parsed: look at its size first
+        let mut f = crate::archive_io::open_regular(path)?;
+        if cd_size(&mut f).is_some_and(|n| n > STATS_ZIP_DIR_BYTES) {
+            return Err(crate::tr!(
+                "zip의 중앙 디렉터리가 너무 큼",
+                "The zip's central directory is too big"
+            ));
+        }
+    }
+    let index =
+        crate::archive_io::read_index_limits(path, kind, cfg!(windows), cap, Some(stream_cap))?;
+    Ok(Stats {
+        compressed: kind != Kind::Tar,
+        ..stats_of(&index, packed)
+    })
 }
 
 #[cfg(test)]
@@ -187,6 +256,134 @@ mod tests {
         std::fs::write(&p, b"not a zip").unwrap();
         assert!(stats(&p, Kind::Zip).is_err());
         assert!(stats(&t.path().join("none.zip"), Kind::Zip).is_err());
+    }
+
+    /// An end-of-central-directory record with a central directory of `size`.
+    fn eocd(size: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 5]; // junk before it
+        b.extend([0x50, 0x4b, 0x05, 0x06]);
+        b.extend([0u8; 8]); // disk numbers, entry counts
+        b.extend(size.to_le_bytes());
+        b.extend([0u8; 6]); // offset, comment length
+        b
+    }
+
+    #[test]
+    fn the_central_directory_size_comes_from_the_end_record() {
+        let mut c = std::io::Cursor::new(eocd(1234));
+        assert_eq!(cd_size(&mut c), Some(1234));
+        assert_eq!(
+            cd_size(&mut std::io::Cursor::new(b"nothing".to_vec())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_zip64_end_record_gives_the_big_size() {
+        let mut b = vec![0u8; 10];
+        let z64_at = b.len() as u64;
+        b.extend([0x50, 0x4b, 0x06, 0x06]);
+        b.extend([0u8; 36]); // up to the directory size (offset 40)
+        b.extend((3u64 << 30).to_le_bytes());
+        b.extend([0u8; 8]);
+        b.extend([0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0]);
+        b.extend(z64_at.to_le_bytes());
+        b.extend([1, 0, 0, 0]);
+        b.extend([0x50, 0x4b, 0x05, 0x06]);
+        b.extend([0u8; 8]);
+        b.extend(0xffff_ffffu32.to_le_bytes());
+        b.extend([0u8; 6]);
+        assert_eq!(cd_size(&mut std::io::Cursor::new(b)), Some(3u64 << 30));
+    }
+
+    #[test]
+    fn a_zip_with_a_huge_central_directory_is_refused_before_it_is_parsed() {
+        crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("huge.zip");
+            std::fs::write(&p, eocd(STATS_ZIP_DIR_BYTES as u32 + 1)).unwrap();
+            let e = stats(&p, Kind::Zip).unwrap_err();
+            assert!(e.contains("too big"), "{e}");
+            // a normal one passes the check (then fails as a zip)
+            std::fs::write(&p, eocd(100)).unwrap();
+            // (an empty zip: fine)
+            assert!(stats(&p, Kind::Zip).is_ok());
+        });
+    }
+
+    #[test]
+    fn only_compressed_formats_are_marked_compressed() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            t.path().join("a.zip"),
+            t.path().join("a.tar.gz"),
+            t.path().join("a.tar"),
+        );
+        zip(&a, &[("x", b"1")]);
+        tar_gz(&b, &[("x", b"1")], true);
+        tar_gz(&c, &[("x", b"1")], false);
+        assert!(stats(&a, Kind::Zip).unwrap().compressed);
+        assert!(stats(&b, Kind::TarGz).unwrap().compressed);
+        assert!(!stats(&c, Kind::Tar).unwrap().compressed);
+    }
+
+    #[test]
+    fn a_stream_that_unpacks_past_the_cap_is_cut_not_read_to_the_end() {
+        let t = tempfile::tempdir().unwrap();
+        let zeros = vec![0u8; 1 << 20];
+        let first: [(&str, &[u8]); 2] = [("a", b"1"), ("zeros", &zeros)];
+        for (name, gz) in [("z.tar.gz", true), ("z.tar", false)] {
+            let p = t.path().join(name);
+            tar_gz(&p, &first, gz);
+            let kind = kind_of(&p).unwrap();
+            let s = stats_limited(&p, kind, STATS_ENTRIES, 64 * 1024).unwrap();
+            assert!(s.truncated, "{name}");
+            // with room it reads all
+            let all = stats_limited(&p, kind, STATS_ENTRIES, 1 << 30).unwrap();
+            assert!(!all.truncated, "{name}");
+            assert_eq!(all.total, 1 + (1 << 20), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_place_of_an_archive_does_not_block_the_worker() {
+        let t = tempfile::tempdir().unwrap();
+        for (name, kind) in [
+            ("f.zip", Kind::Zip),
+            ("f.tar", Kind::Tar),
+            ("f.tar.gz", Kind::TarGz),
+        ] {
+            let p = t.path().join(name);
+            let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()))
+                .unwrap();
+            // SAFETY: a valid path string.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let q = p.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(stats(&q, kind));
+            });
+            let got = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    // free the stuck opener so the thread ends
+                    let _ = std::fs::OpenOptions::new().write(true).open(&p);
+                    panic!("{name}: blocked on a fifo")
+                });
+            assert!(got.is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_deep_folder_chain_is_counted_without_recursion() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("deep.tar");
+        let name = format!("{}f.txt", "d/".repeat(200));
+        tar_gz(&p, &[(&name, b"12345")], false);
+        let s = stats(&p, Kind::Tar).unwrap();
+        assert_eq!((s.files, s.folders, s.total), (1, 200, 5));
+        assert_eq!(s.largest.unwrap().0, name);
     }
 
     #[test]

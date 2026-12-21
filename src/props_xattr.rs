@@ -87,9 +87,15 @@ pub fn where_froms(plist: &[u8]) -> Option<Vec<String>> {
         at += ref_size;
         let (m, start, len) = header(plist, offset_of(r)?, body_end)?;
         let s = match m >> 4 {
-            0x5 => String::from_utf8(plist.get(start..start.checked_add(len)?)?.to_vec()).ok()?,
+            0x5 => {
+                let stop = start.checked_add(len).filter(|e| *e <= body_end)?;
+                String::from_utf8(plist.get(start..stop)?.to_vec()).ok()?
+            }
             0x6 => {
-                let raw = plist.get(start..start.checked_add(len.checked_mul(2)?)?)?;
+                let stop = start
+                    .checked_add(len.checked_mul(2)?)
+                    .filter(|e| *e <= body_end)?;
+                let raw = plist.get(start..stop)?;
                 let units: Vec<u16> = raw
                     .as_chunks::<2>()
                     .0
@@ -123,7 +129,8 @@ fn header(data: &[u8], at: usize, end: usize) -> Option<(u8, usize, usize)> {
     let marker = *data.get(at)?;
     let low = usize::from(marker & 0xF);
     if low != 0xF {
-        return Some((marker, at + 1, low));
+        // the inline count cannot reach past the data
+        return (at + 1 + low <= end).then_some((marker, at + 1, low));
     }
     let int = *data.get(at + 1)?;
     if int >> 4 != 0x1 || int & 0xF > 3 {
@@ -140,7 +147,7 @@ mod sys {
 
     /// `listxattr` of the file itself (never through a link): the byte count
     /// needed when `buf` is empty, else the bytes written.
-    pub fn list(path: &CStr, buf: &mut [u8]) -> Option<usize> {
+    pub fn list(path: &CStr, buf: &mut [u8]) -> Result<usize, i32> {
         let (p, n) = if buf.is_empty() {
             (std::ptr::null_mut(), 0)
         } else {
@@ -151,11 +158,11 @@ mod sys {
         let rc = unsafe { libc::listxattr(path.as_ptr(), p, n, libc::XATTR_NOFOLLOW) };
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::llistxattr(path.as_ptr(), p, n) };
-        usize::try_from(rc).ok()
+        usize::try_from(rc).map_err(|_| std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
 
     /// `getxattr`, same convention as [`list`].
-    pub fn get(path: &CStr, name: &CStr, buf: &mut [u8]) -> Option<usize> {
+    pub fn get(path: &CStr, name: &CStr, buf: &mut [u8]) -> Result<usize, i32> {
         let (p, n) = if buf.is_empty() {
             (std::ptr::null_mut(), 0)
         } else {
@@ -167,50 +174,72 @@ mod sys {
             unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), p, n, 0, libc::XATTR_NOFOLLOW) };
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), p, n) };
-        usize::try_from(rc).ok()
+        usize::try_from(rc).map_err(|_| std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     }
 }
 
-/// The extended attributes of `path` (a link itself, not its target). Any
-/// error (not supported here, no permission) is "none".
+/// The names as raw bytes (a name need not be UTF-8).
+pub fn parse_names_raw(buf: &[u8]) -> Vec<Vec<u8>> {
+    buf.split(|&b| b == 0)
+        .filter(|n| !n.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Bytes of names read at most (a huge list is cut).
+#[cfg(unix)]
+const MAX_NAME_BYTES: usize = 64 * 1024;
+
+/// The `listxattr` name buffer, asked for as `call` does (`&mut []` asks the
+/// size). The list can change between the two calls: `ERANGE` asks again,
+/// up to 3 times. Any other error is an empty list.
+#[cfg(unix)]
+pub fn read_names(call: &mut dyn FnMut(&mut [u8]) -> Result<usize, i32>) -> Vec<u8> {
+    for _ in 0..3 {
+        let need = match call(&mut []) {
+            Ok(0) | Err(_) => return Vec::new(),
+            Ok(n) => n,
+        };
+        let mut buf = vec![0u8; need.min(MAX_NAME_BYTES)];
+        match call(&mut buf) {
+            Ok(got) => {
+                buf.truncate(got);
+                return buf;
+            }
+            Err(e) if e == libc::ERANGE => {}
+            Err(_) => return Vec::new(),
+        }
+    }
+    Vec::new()
+}
+
+/// [`list`] with a chosen limit on the bytes of a value read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn list(path: &std::path::Path) -> Found {
+pub fn list_with(path: &std::path::Path, max_value: usize) -> Found {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return Found::default();
     };
-    // names of a file are few; a huge list is cut (and then so is the count)
-    const MAX_NAME_BYTES: usize = 64 * 1024;
-    let Some(need) = sys::list(&cpath, &mut []) else {
-        return Found::default();
-    };
-    if need == 0 {
-        return Found::default();
-    }
-    let mut buf = vec![0u8; need.min(MAX_NAME_BYTES)];
-    let Some(got) = sys::list(&cpath, &mut buf) else {
-        return Found::default();
-    };
-    buf.truncate(got);
-    let mut names = parse_names(&buf);
+    let buf = read_names(&mut |b: &mut [u8]| sys::list(&cpath, b));
+    let mut names = parse_names_raw(&buf);
     names.sort();
     let more = names.len().saturating_sub(MAX_ATTRS);
     names.truncate(MAX_ATTRS);
     let attrs = names
         .into_iter()
-        .filter_map(|name| {
-            // a name with a NUL cannot come from the parser; a lossy one
-            // cannot be asked for again, so it shows its size only
-            let cname = CString::new(name.as_bytes()).ok()?;
-            let size = sys::get(&cpath, &cname, &mut [])?;
-            let value = (size <= MAX_VALUE_BYTES)
+        .filter_map(|raw| {
+            // the exact bytes go back to the system; only the display is lossy
+            let cname = CString::new(raw.clone()).ok()?;
+            let name = String::from_utf8_lossy(&raw).into_owned();
+            let size = sys::get(&cpath, &cname, &mut []).ok()?;
+            let value = (size <= max_value)
                 .then(|| {
                     let mut v = vec![0u8; size];
                     let n = if size == 0 {
                         0
                     } else {
-                        sys::get(&cpath, &cname, &mut v)?
+                        sys::get(&cpath, &cname, &mut v).ok()?
                     };
                     v.truncate(n);
                     describe_value(&name, &v)
@@ -220,6 +249,20 @@ pub fn list(path: &std::path::Path) -> Found {
         })
         .collect();
     Found { attrs, more }
+}
+
+/// The extended attributes of `path` (a link itself, not its target). Any
+/// error (not supported here, no permission) is "none".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn list(path: &std::path::Path) -> Found {
+    list_with(path, MAX_VALUE_BYTES)
+}
+
+/// [`list_with`]: not read on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn list_with(path: &std::path::Path, max_value: usize) -> Found {
+    let _ = (path, max_value);
+    Found::default()
 }
 
 /// The extended attributes of `path`: not read on this system.
@@ -346,6 +389,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_names_keep_their_bytes() {
+        assert_eq!(
+            parse_names_raw(b"user.\xff\0user.a\0\0"),
+            vec![b"user.\xff".to_vec(), b"user.a".to_vec()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_list_that_changed_between_the_calls_is_asked_again() {
+        let mut calls = 0;
+        let got = read_names(&mut |buf: &mut [u8]| {
+            calls += 1;
+            match calls {
+                1 => Ok(4),             // size
+                2 => Err(libc::ERANGE), // it grew meanwhile
+                3 => Ok(8),             // size again
+                _ => {
+                    buf[..8].copy_from_slice(b"user.a\0b\0"[..8].try_into().unwrap());
+                    Ok(8)
+                }
+            }
+        });
+        assert_eq!(got, b"user.a\0b\0"[..8].to_vec());
+        assert_eq!(calls, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_name_list_gives_up_after_three_tries_and_on_other_errors() {
+        let mut calls = 0;
+        let got = read_names(&mut |buf: &mut [u8]| {
+            calls += 1;
+            if buf.is_empty() {
+                Ok(4)
+            } else {
+                Err(libc::ERANGE)
+            }
+        });
+        assert!(got.is_empty());
+        assert_eq!(calls, 6, "3 tries of size + read");
+        assert!(read_names(&mut |_| Err(libc::EPERM)).is_empty());
+        assert!(read_names(&mut |_| Ok(0)).is_empty());
+    }
+
+    #[test]
+    fn an_object_whose_length_runs_past_the_data_is_refused() {
+        assert_eq!(header(&[0x53, 1, 2, 3], 0, 2), None);
+        assert_eq!(header(&[0x53, 1, 2, 3], 0, 4), Some((0x53, 1, 3)));
+    }
+
+    /// `ok`: whether `setxattr` worked. Linux must support `user.*` here;
+    /// elsewhere a file system without them skips the test.
+    fn supported(ok: bool) -> bool {
+        if !ok {
+            if cfg!(target_os = "linux") {
+                panic!("user xattrs must work on a Linux test file system");
+            }
+            eprintln!("skipped: no xattr support here");
+        }
+        ok
+    }
+
     #[cfg(unix)]
     mod real {
         use super::*;
@@ -385,12 +492,11 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let f = t.path().join("with xattr 한글'q.txt");
             std::fs::write(&f, "x").unwrap();
-            if !set(&f, "user.test", b"hello") {
-                eprintln!("skipped: no xattr support here");
+            if !supported(set(&f, "user.test", b"hello")) {
                 return;
             }
             assert!(set(&f, "user.bin", &[0, 1, 2, 3]));
-            assert!(set(&f, "user.big", &vec![b'a'; MAX_VALUE_BYTES + 1]));
+            assert!(set(&f, "user.mid", &[b'a'; 100]));
             let found = list(&f);
             let get = |n: &str| found.attrs.iter().find(|a| a.name == n).cloned();
             assert_eq!(
@@ -403,10 +509,46 @@ mod tests {
             );
             assert_eq!(get("user.bin").unwrap().size, 4);
             assert_eq!(get("user.bin").unwrap().value, None);
-            let big = get("user.big").unwrap();
-            assert_eq!(big.size, MAX_VALUE_BYTES + 1);
-            assert_eq!(big.value, None, "too large to read");
+            assert_eq!(get("user.mid").unwrap().value, Some("a".repeat(100)));
             assert_eq!(found.more, 0);
+        }
+
+        #[test]
+        fn a_value_over_the_limit_shows_its_size_only() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("big");
+            std::fs::write(&f, "x").unwrap();
+            if !supported(set(&f, "user.big", &[b'a'; 100])) {
+                return;
+            }
+            let got = list_with(&f, 64);
+            let big = got.attrs.iter().find(|a| a.name == "user.big").unwrap();
+            assert_eq!((big.size, big.value.as_deref()), (100, None));
+            let got = list_with(&f, 100);
+            let big = got.attrs.iter().find(|a| a.name == "user.big").unwrap();
+            assert_eq!(big.value.as_deref().map(str::len), Some(100));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_name_that_is_not_utf8_is_listed_with_its_value() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("odd");
+            std::fs::write(&f, "x").unwrap();
+            let p = CString::new(f.as_os_str().as_bytes()).unwrap();
+            let n = CString::new(&b"user.\xff"[..]).unwrap();
+            // SAFETY: valid C strings and a 2-byte value.
+            let rc = unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), b"ok".as_ptr().cast(), 2, 0) };
+            if !supported(rc == 0) {
+                return;
+            }
+            let got = list(&f);
+            let a = got
+                .attrs
+                .iter()
+                .find(|a| a.name == "user.\u{fffd}")
+                .expect("listed");
+            assert_eq!((a.size, a.value.as_deref()), (2, Some("ok")));
         }
 
         #[test]
@@ -414,8 +556,7 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let f = t.path().join("many");
             std::fs::write(&f, "x").unwrap();
-            if !set(&f, "user.n0", b"v") {
-                eprintln!("skipped: no xattr support here");
+            if !supported(set(&f, "user.n0", b"v")) {
                 return;
             }
             for i in 1..(MAX_ATTRS + 5) {
@@ -442,8 +583,7 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let f = t.path().join("target");
             std::fs::write(&f, "x").unwrap();
-            if !set(&f, "user.test", b"hello") {
-                eprintln!("skipped: no xattr support here");
+            if !supported(set(&f, "user.test", b"hello")) {
                 return;
             }
             let l = t.path().join("link");

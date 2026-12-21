@@ -212,6 +212,8 @@ struct StreamLimit<R> {
     inner: R,
     limit: u64,
     total: u64,
+    /// Set when `limit` stops the stream (a caller may take that as "cut").
+    hit: Option<Arc<AtomicBool>>,
 }
 
 impl<R: Read> StreamLimit<R> {
@@ -220,7 +222,13 @@ impl<R: Read> StreamLimit<R> {
             inner,
             limit,
             total: 0,
+            hit: None,
         }
+    }
+
+    fn flagged(mut self, hit: Arc<AtomicBool>) -> Self {
+        self.hit = Some(hit);
+        self
     }
 }
 
@@ -229,6 +237,9 @@ impl<R: Read> Read for StreamLimit<R> {
         let n = self.inner.read(buf)?;
         self.total = self.total.saturating_add(n as u64);
         if self.total > self.limit {
+            if let Some(h) = &self.hit {
+                h.store(true, Ordering::SeqCst);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 crate::i18n::t(
@@ -244,21 +255,66 @@ impl<R: Read> Read for StreamLimit<R> {
 /// The tar stream of the file at `path`, with its size limit, and the count of packed
 /// bytes taken from the file so far.
 fn open_tar(path: &Path, gz: bool) -> Result<(Box<dyn Read>, Arc<AtomicU64>), String> {
-    let file = File::open(path).map_err(|e| read_err(path, e))?;
+    open_tar_with(path, gz, None)
+}
+
+/// Open `path` for reading: never blocks on a FIFO swapped in for the
+/// archive, and refuses anything but a regular file.
+pub fn open_regular(path: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path);
+    let file = file.map_err(|e| read_err(path, e))?;
+    if !file.metadata().map_err(|e| read_err(path, e))?.is_file() {
+        return Err(read_err(
+            path,
+            crate::i18n::t("일반 파일이 아님", "Not a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+/// [`open_tar`] with an extra cap on the unpacked bytes: reaching it sets
+/// the flag and ends the stream with an error.
+fn open_tar_with(
+    path: &Path,
+    gz: bool,
+    cap: Option<(u64, Arc<AtomicBool>)>,
+) -> Result<(Box<dyn Read>, Arc<AtomicU64>), String> {
+    let file = open_regular(path)?;
     let len = file.metadata().map_or(0, |m| m.len());
     let packed = Arc::new(AtomicU64::new(0));
     let counted = BufReader::new(Counting {
         inner: file,
         n: Arc::clone(&packed),
     });
-    let limit = stream_limit(len);
+    let mut limit = stream_limit(len);
+    let mut hit = None;
+    if let Some((c, flag)) = cap
+        && c < limit
+    {
+        limit = c;
+        hit = Some(flag);
+    }
     let r: Box<dyn Read> = if gz {
-        Box::new(StreamLimit::new(
-            flate2::read::GzDecoder::new(counted),
-            limit,
-        ))
+        let l = StreamLimit::new(flate2::read::GzDecoder::new(counted), limit);
+        Box::new(match hit {
+            Some(h) => l.flagged(h),
+            None => l,
+        })
     } else {
-        Box::new(StreamLimit::new(counted, limit))
+        let l = StreamLimit::new(counted, limit);
+        Box::new(match hit {
+            Some(h) => l.flagged(h),
+            None => l,
+        })
     };
     Ok((r, packed))
 }
@@ -421,10 +477,22 @@ fn tar_index(path: &Path, r: impl Read, idx: &mut Index) -> Result<(), String> {
 
 /// Read the entry list of the archive at `path`.
 pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<Index, String> {
+    read_index_limits(path, kind, windows, cap, None)
+}
+
+/// [`read_index`] that also stops reading a tar stream after `stream_cap`
+/// unpacked bytes: the list so far is returned, marked `truncated`.
+pub fn read_index_limits(
+    path: &Path,
+    kind: Kind,
+    windows: bool,
+    cap: usize,
+    stream_cap: Option<u64>,
+) -> Result<Index, String> {
     let mut idx = Index::with_cap(windows, cap);
     match kind {
         Kind::Zip => {
-            let mut file = File::open(path).map_err(|e| read_err(path, e))?;
+            let mut file = open_regular(path)?;
             // the whole central directory is parsed: refuse a crazy count first
             if let Some(n) = zip_entry_count(&mut file)
                 && n > MAX_ENTRIES as u64
@@ -445,8 +513,18 @@ pub fn read_index(path: &Path, kind: Kind, windows: bool, cap: usize) -> Result<
             }
         }
         Kind::Tar | Kind::TarGz => {
-            let (r, _) = open_tar(path, kind == Kind::TarGz)?;
-            tar_index(path, r, &mut idx)?;
+            let hit = Arc::new(AtomicBool::new(false));
+            let (r, _) = open_tar_with(
+                path,
+                kind == Kind::TarGz,
+                stream_cap.map(|c| (c, Arc::clone(&hit))),
+            )?;
+            if let Err(e) = tar_index(path, r, &mut idx) {
+                if !hit.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                idx.truncated = true;
+            }
         }
     }
     Ok(idx)

@@ -17,11 +17,12 @@ use crate::session::RemoteSession;
 /// Between two values of the output.
 pub const SEP: u8 = 0x1f;
 
-/// `stat` of GNU coreutils: tag, raw mode (hex), size, uid, user, gid, group,
-/// links, inode, atime, mtime, ctime, birth.
-const GNU_FMT: &str = "G${u}%f${u}%s${u}%u${u}%U${u}%g${u}%G${u}%h${u}%i${u}%X${u}%Y${u}%Z${u}%W";
+/// `stat` of GNU coreutils: tag, raw mode (hex), size, uid, gid, links,
+/// inode, atime, mtime, ctime, birth. The user and group names are asked on
+/// their own: a name may hold the separator.
+const GNU_FMT: &str = "G${u}%f${u}%s${u}%u${u}%g${u}%h${u}%i${u}%X${u}%Y${u}%Z${u}%W";
 /// The same values from BSD `stat` (the raw mode is octal).
-const BSD_FMT: &str = "B${u}%p${u}%z${u}%u${u}%Su${u}%g${u}%Sg${u}%l${u}%i${u}%a${u}%m${u}%c${u}%B";
+const BSD_FMT: &str = "B${u}%p${u}%z${u}%u${u}%g${u}%l${u}%i${u}%a${u}%m${u}%c${u}%B";
 
 /// The remote command that prints the properties of `path`.
 ///
@@ -29,8 +30,9 @@ const BSD_FMT: &str = "B${u}%p${u}%z${u}%u${u}%Su${u}%g${u}%Sg${u}%l${u}%i${u}%a
 /// POSIX syntax; the path appears once, quoted, as `f=...`. Output (no
 /// trailing newline): the stat values (see [`GNU_FMT`]), then the link state
 /// (`ok`, `broken`, or empty when it is no link), the MIME type (empty when
-/// there is no `file` or it is no plain file), then the link target (last, so
-/// that any byte in it is safe). `stat` runs on the link itself.
+/// there is no `file` or it is no plain file), the user and group names
+/// (with any 0x1f taken out), then the link target (last, so that any byte
+/// in it is safe). `stat` runs on the link itself.
 pub fn stat_cmd(os: &RemoteOs, path: &[u8]) -> Vec<u8> {
     let gnu = format!("stat -c \"{GNU_FMT}\" -- \"$f\"");
     let bsd = format!("stat -f \"{BSD_FMT}\" -- \"$f\"");
@@ -44,12 +46,34 @@ pub fn stat_cmd(os: &RemoteOs, path: &[u8]) -> Vec<u8> {
     script.extend(crate::remote::sh_quote(path));
     script.extend(b"; u=$(printf '\\037'); ");
     script.extend(get.bytes());
+    let names = |c: &str, u: &str, g: &str| {
+        format!(
+            "un=$(stat {c} {u} -- \"$f\" | tr -d '\\037'); gn=$(stat {c} {g} -- \"$f\" | tr -d '\\037'); "
+        )
+    };
+    let gnu_names = names("-c", "%U", "%G");
+    let bsd_names = names("-f", "%Su", "%Sg");
+    script.extend(
+        match os {
+            RemoteOs::Linux => gnu_names,
+            RemoteOs::Bsd => bsd_names,
+            // the tag of the stat that answered says which
+            RemoteOs::Other(_) => {
+                format!(
+                    "case $s in G*) {};; *) {};; esac; ",
+                    gnu_names.trim_end().trim_end_matches(';'),
+                    bsd_names.trim_end().trim_end_matches(';')
+                )
+            }
+        }
+        .bytes(),
+    );
     script.extend(
         b"l=; t=; if [ -L \"$f\" ]; then t=$(readlink -- \"$f\"); \
 if [ -e \"$f\" ]; then l=ok; else l=broken; fi; fi; \
 m=; if [ -f \"$f\" ] && [ ! -L \"$f\" ] && command -v file >/dev/null 2>&1; then \
 m=$(file -b --mime-type -- \"$f\" 2>/dev/null | head -n 1); fi; \
-printf '%s%s%s%s%s%s%s' \"$s\" \"$u\" \"$l\" \"$u\" \"$m\" \"$u\" \"$t\"",
+printf '%s%s%s%s%s%s%s%s%s%s%s' \"$s\" \"$u\" \"$l\" \"$u\" \"$m\" \"$u\" \"$un\" \"$u\" \"$gn\" \"$u\" \"$t\"",
     );
     let mut cmd = b"sh -c ".to_vec();
     cmd.extend(crate::remote::sh_quote(&script));
@@ -130,7 +154,7 @@ pub fn parse_stat(path: &[u8], out: &[u8]) -> Result<Facts, String> {
     let path_text = text(path);
     let link = (kind == Kind::Symlink).then(|| LinkInfo {
         target: (!f[15].is_empty()).then(|| text(f[15])),
-        state: match f[13] {
+        state: match f[11] {
             b"ok" => Some(LinkState::Ok),
             b"broken" => Some(LinkState::Broken),
             _ => None,
@@ -146,17 +170,17 @@ pub fn parse_stat(path: &[u8], out: &[u8]) -> Result<Facts, String> {
         } else {
             number(f[2])
         },
-        accessed: moment(f[9]),
-        modified: moment(f[10]),
-        changed: moment(f[11]),
-        created: moment(f[12]),
+        accessed: moment(f[7]),
+        modified: moment(f[8]),
+        changed: moment(f[9]),
+        created: moment(f[10]),
         mode: Some(raw & 0o7777),
-        owner: Some(ident(f[4], f[3])),
-        group: Some(ident(f[6], f[5])),
-        nlink: number(f[7]),
-        inode: number(f[8]),
+        owner: Some(ident(f[13], f[3])),
+        group: Some(ident(f[14], f[4])),
+        nlink: number(f[5]),
+        inode: number(f[6]),
         link,
-        mime: Some(text(f[14])).filter(|m| !m.is_empty()),
+        mime: Some(text(f[12])).filter(|m| !m.is_empty()),
         ..Facts::default()
     })
 }
@@ -185,13 +209,13 @@ mod tests {
         parts.join("\x1f").into_bytes()
     }
 
-    /// `kind` tag, then the 12 stat values, link state, mime, link target.
+    /// The record: tag, 10 stat values, then link state, mime, user, group and
+    /// the link target (`link` is state, mime, target).
     fn gnu(mode_hex: &str, link: &[&str]) -> Vec<u8> {
-        let mut v = vec![
-            "G", mode_hex, "1536", "1000", "choi", "1000", "users", "2", "777", "100", "200",
-            "300", "50",
+        let v = [
+            "G", mode_hex, "1536", "1000", "1000", "2", "777", "100", "200", "300", "50", link[0],
+            link[1], "choi", "users", link[2],
         ];
-        v.extend(link);
         join(&v)
     }
 
@@ -308,9 +332,7 @@ mod tests {
             "100755",
             "42",
             "501",
-            "choi",
             "20",
-            "staff",
             "1",
             "99",
             "10",
@@ -319,6 +341,8 @@ mod tests {
             "5",
             "",
             "application/x-sh",
+            "choi",
+            "staff",
             "",
         ]);
         let f = parse_stat(b"/Users/choi/run.sh", &out).unwrap();
@@ -373,17 +397,17 @@ mod tests {
             "81a4",
             "1",
             "0",
+            "0",
+            "1",
+            "1",
+            "1",
+            "1",
+            "1",
+            "0",
+            "",
+            "",
             "홍 길\n동",
-            "0",
             "it's \"g\"",
-            "1",
-            "1",
-            "1",
-            "1",
-            "1",
-            "0",
-            "",
-            "",
             "",
         ];
         let f = parse_stat("/srv/새 '폴더'\n/파일 \"x\".txt".as_bytes(), &join(&v)).unwrap();
@@ -395,8 +419,8 @@ mod tests {
     #[test]
     fn unknown_names_and_times_are_not_shown() {
         let out = join(&[
-            "G", "81a4", "1", "1234", "UNKNOWN", "5678", "UNKNOWN", "1", "1", "0", "0", "0", "0",
-            "", "", "",
+            "G", "81a4", "1", "1234", "5678", "1", "1", "0", "0", "0", "0", "", "", "UNKNOWN",
+            "UNKNOWN", "",
         ]);
         let f = parse_stat(b"/x", &out).unwrap();
         assert_eq!(f.owner.unwrap().name, None);
@@ -410,7 +434,7 @@ mod tests {
     #[test]
     fn a_missing_value_leaves_its_row_out_and_garbage_is_an_error() {
         let out = join(&[
-            "G", "81a4", "?", "x", "u", "y", "g", "?", "?", "?", "?", "?", "?", "", "", "",
+            "G", "81a4", "?", "x", "y", "?", "?", "?", "?", "?", "?", "", "", "u", "g", "",
         ]);
         let f = parse_stat(b"/x", &out).unwrap();
         assert_eq!(
@@ -424,7 +448,7 @@ mod tests {
             parse_stat(
                 b"/x",
                 &join(&[
-                    "G", "zz", "1", "1", "u", "1", "g", "1", "1", "1", "1", "1", "1", "", "", ""
+                    "G", "zz", "1", "1", "1", "1", "1", "1", "1", "1", "1", "", "", "u", "g", ""
                 ])
             )
             .is_err()
@@ -437,6 +461,101 @@ mod tests {
         assert_eq!(root.name, "/");
         let dir = parse_stat(b"/srv/data/", &gnu("41ed", &["", "", ""])).unwrap();
         assert_eq!(dir.name, "data");
+    }
+
+    #[test]
+    fn the_names_come_after_the_numbers_and_lose_the_separator_in_the_script() {
+        for os in [RemoteOs::Linux, RemoteOs::Bsd] {
+            let s = script(&stat_cmd(&os, b"/x"));
+            // the names are asked on their own and cleaned of 0x1f, so one
+            // cannot shift the fields that follow it
+            assert!(s.contains("tr -d '\\037'"), "{s}");
+            assert!(!s.contains("%U${u}") && !s.contains("%Su${u}"), "{s}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_name_with_the_separator_cannot_shift_the_fields() {
+        let t = tempfile::tempdir().unwrap();
+        let real = ["/usr/bin/stat", "/bin/stat"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("a stat");
+        // a `stat` whose names hold the separator
+        let shim = t.path().join("stat");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in %U|%Su|%G|%Sg) \
+printf 'a\\037b'; exit 0;; esac; done\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = t.path().join("plain.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let os = if cfg!(target_os = "macos") {
+            RemoteOs::Bsd
+        } else {
+            RemoteOs::Linux
+        };
+        let cmd = stat_cmd(&os, std::os::unix::ffi::OsStrExt::as_bytes(f.as_os_str()));
+        let path = format!(
+            "{}:{}",
+            t.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(String::from_utf8(cmd).unwrap())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let facts = parse_stat(
+            std::os::unix::ffi::OsStrExt::as_bytes(f.as_os_str()),
+            &out.stdout,
+        )
+        .unwrap();
+        assert_eq!(facts.owner.unwrap().name.as_deref(), Some("ab"));
+        assert_eq!(facts.group.unwrap().name.as_deref(), Some("ab"));
+        assert_eq!(facts.size, Some(5));
+        assert_eq!(facts.mime.is_some(), facts.mime.as_deref() != Some(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_for_an_unknown_os_is_valid_sh_and_works_here() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("a b.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let cmd = stat_cmd(
+            &RemoteOs::Other("SunOS".into()),
+            std::os::unix::ffi::OsStrExt::as_bytes(f.as_os_str()),
+        );
+        for shell in ["sh", "dash"] {
+            let out = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(String::from_utf8(cmd.clone()).unwrap())
+                .output();
+            let Ok(out) = out else { continue }; // no such shell here
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let facts = parse_stat(b"/x/a b.txt", &out.stdout).unwrap();
+            assert_eq!(facts.size, Some(5));
+            assert!(facts.owner.unwrap().name.is_some());
+        }
     }
 
     // ---- really running the script here ----

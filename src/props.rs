@@ -118,6 +118,8 @@ pub struct Facts {
     pub xattrs_more: usize,
     /// What an archive file holds.
     pub archive: Option<crate::props_archive::Stats>,
+    /// Why an archive file's contents are not shown.
+    pub archive_note: Option<String>,
 }
 
 // ------------------------------------------------------------ pure: rows
@@ -300,6 +302,9 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     if let Some(a) = &f.archive {
         archive_rows(a, &mut put);
     }
+    if let Some(n) = &f.archive_note {
+        put(t("압축 파일", "Archive"), clean(n));
+    }
     for x in &f.xattrs {
         let size = size_text(x.size as u64);
         let value = match &x.value {
@@ -341,6 +346,9 @@ fn archive_rows(a: &crate::props_archive::Stats, put: &mut impl FnMut(&str, Stri
     put(t("항목", "Entries"), entries);
     if a.total > 0 || a.files > 0 {
         put(t("압축 전", "Unpacked"), size_text(a.total));
+    }
+    if !a.compressed {
+        return;
     }
     put(t("압축 후", "Packed"), size_text(a.packed));
     if a.total > 0 && !a.truncated {
@@ -637,8 +645,10 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
             if let Some(k) = crate::props_archive::kind_of(path)
                 && scan_archive(k, meta.len())
             {
-                // an unreadable archive just has no statistics
-                f.archive = crate::props_archive::stats(&p, k).ok();
+                match crate::props_archive::stats(&p, k) {
+                    Ok(a) => f.archive = Some(a),
+                    Err(why) => f.archive_note = Some(why),
+                }
             }
             if meta.len() <= PROPS_HASH_LIMIT {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -1334,6 +1344,7 @@ mod tests {
                     packed: 2_500,
                     largest: Some(("docs/큰 파일.bin".into(), 9_000)),
                     truncated: false,
+                    compressed: true,
                 }),
                 ..file_facts()
             };
@@ -1343,6 +1354,41 @@ mod tests {
             assert_eq!(get(&r, "Packed"), Some("2.4K (2500 bytes)"));
             assert_eq!(get(&r, "Ratio"), Some("25.0%"));
             assert_eq!(get(&r, "Largest entry"), Some("docs/큰 파일.bin (8.8K)"));
+        });
+    }
+
+    #[test]
+    fn a_plain_tar_has_no_packed_size_and_no_ratio() {
+        en(|| {
+            let f = Facts {
+                archive: Some(crate::props_archive::Stats {
+                    files: 1,
+                    total: 1,
+                    packed: 10_240,
+                    compressed: false,
+                    ..Default::default()
+                }),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(get(&r, "Unpacked"), Some("1 bytes"));
+            assert_eq!(get(&r, "Packed"), None);
+            assert_eq!(get(&r, "Ratio"), None);
+        });
+    }
+
+    #[test]
+    fn an_archive_that_could_not_be_read_shows_why() {
+        en(|| {
+            let f = Facts {
+                archive_note: Some("The central directory is too big\n".into()),
+                ..file_facts()
+            };
+            let r = rows(&f, &time);
+            assert_eq!(
+                get(&r, "Archive"),
+                Some("The central directory is too big?")
+            );
         });
     }
 
@@ -1378,6 +1424,7 @@ mod tests {
                     files: 1,
                     total: 4,
                     packed: 2,
+                    compressed: true,
                     ..Default::default()
                 }),
                 ..file_facts()
@@ -1532,7 +1579,10 @@ mod tests {
         assert_eq!(collect(&txt).unwrap().archive, None);
         let bad = t.path().join("bad.zip");
         std::fs::write(&bad, "not a zip").unwrap();
-        assert_eq!(collect(&bad).unwrap().archive, None, "no stats, no error");
+        let f = collect(&bad).unwrap();
+        assert_eq!(f.archive, None, "no stats");
+        assert!(f.archive_note.is_some(), "but it says why");
+        assert_eq!(collect(&txt).unwrap().archive_note, None);
     }
 
     #[test]
@@ -1575,6 +1625,9 @@ mod tests {
         let rc =
             unsafe { libc::setxattr(cp.as_ptr(), name.as_ptr(), b"hello".as_ptr().cast(), 5, 0) };
         if rc != 0 {
+            if cfg!(target_os = "linux") {
+                panic!("user xattrs must work on a Linux test file system");
+            }
             eprintln!("skipped: no xattr support here");
             return;
         }
@@ -2425,9 +2478,7 @@ mod tests {
                 "81a4",
                 "99",
                 "1000",
-                "deploy",
                 "1000",
-                "web",
                 "3",
                 "4242",
                 "10",
@@ -2436,6 +2487,8 @@ mod tests {
                 "5",
                 "",
                 "text/plain",
+                "deploy",
+                "web",
                 link,
             ];
             crate::testutil::ok(&parts.join("\x1f"))
