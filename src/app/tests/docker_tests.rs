@@ -660,3 +660,35 @@ fn a_dead_server_session_does_not_open_the_pane() {
     assert!(app.status.is_some());
     assert!(cmd.remote_cmds().is_empty());
 }
+
+#[test]
+fn the_host_in_a_question_is_made_safe_and_no_docker_can_be_asked_for_by_env() {
+    use super::super::docker_glue::{host_suffix, no_docker_by_env};
+    assert_eq!(host_suffix(None), "");
+    assert_eq!(host_suffix(Some("prod".into())), " @prod");
+    let s = host_suffix(Some("a\u{1b}[2Jb\nc".into()));
+    assert!(!s.contains('\u{1b}') && !s.contains('\n'), "{s:?}");
+    assert!(!no_docker_by_env(None));
+    assert!(!no_docker_by_env(Some(std::ffi::OsStr::new(""))));
+    assert!(no_docker_by_env(Some(std::ffi::OsStr::new("1"))));
+}
+
+#[test]
+fn the_list_is_not_asked_while_the_logs_hide_the_pane_and_is_again_after() {
+    let (fake, _t, mut app) = env();
+    let child = fake.streams.child();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.follow.is_some());
+    // the pane saw the follow on the next tick
+    app.tick();
+    std::thread::sleep(Duration::from_millis(100));
+    app.tick();
+    let n = fake.ps_calls();
+    app.docker.as_mut().unwrap().refresh_for_test();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(fake.ps_calls(), n, "paused: not even a refresh asks");
+    press(&mut app, KeyCode::Esc);
+    app.tick();
+    wait_for(&mut app, "asks again", |_| fake.ps_calls() > n);
+    drop(child);
+}

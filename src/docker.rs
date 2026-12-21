@@ -423,12 +423,46 @@ const EXTRA_PATH: &str = "/usr/local/bin:/opt/homebrew/bin";
 /// with `exec` so that killing the ssh child reaches it. Every word is
 /// quoted for `sh`; the text travels through [`crate::remote::login_safe`].
 pub fn remote_script(command: Option<&str>, args: &[String]) -> Vec<u8> {
-    remote_script_in(command, args, EXTRA_PATH)
+    remote_script_in(command, args, EXTRA_PATH, Mode::Plain)
+}
+
+/// What the output of a server's command may be at most (see
+/// [`remote_script_capped`]).
+pub const OUTPUT_CAP: usize = 16 * 1024 * 1024;
+
+/// How the script runs the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `exec`: the program owns the session (a shell on a terminal).
+    Plain,
+    /// The output is cut at this many bytes.
+    Capped(usize),
+    /// Ends when stdin does.
+    Follow,
+}
+
+/// [`remote_script`] for a command whose output is read whole: cut at
+/// [`OUTPUT_CAP`] bytes by the server, the program's exit status kept.
+pub fn remote_script_capped(command: Option<&str>, args: &[String]) -> Vec<u8> {
+    remote_script_in(command, args, EXTRA_PATH, Mode::Capped(OUTPUT_CAP))
+}
+
+/// [`remote_script`] for a command that keeps running (the logs): it ends
+/// when its stdin closes, which is what killing the local `ssh` does. A
+/// non-tty `ssh` sends no hangup, so without this the program would live on
+/// until its next write.
+pub fn remote_script_follow(command: Option<&str>, args: &[String]) -> Vec<u8> {
+    remote_script_in(command, args, EXTRA_PATH, Mode::Follow)
 }
 
 /// [`remote_script`] with the folders added after the user's `PATH` named
 /// (none: `PATH` is left alone).
-fn remote_script_in(command: Option<&str>, args: &[String], extra_path: &str) -> Vec<u8> {
+fn remote_script_in(
+    command: Option<&str>,
+    args: &[String],
+    extra_path: &str,
+    mode: Mode,
+) -> Vec<u8> {
     let q = |w: &str| String::from_utf8_lossy(&crate::remote::sh_quote(w.as_bytes())).into_owned();
     let find = match command {
         Some(c) => format!("command -v {}", q(c)),
@@ -440,10 +474,27 @@ fn remote_script_in(command: Option<&str>, args: &[String], extra_path: &str) ->
         format!("PATH=${{PATH:+$PATH:}}{extra_path}; export PATH; ")
     };
     let words = args.iter().map(|a| q(a)).collect::<Vec<_>>().join(" ");
-    format!(
-        "{path}D=$({find}) || {{ echo 'hdir: docker not found' >&2; exit {MISSING_CODE}; }}; exec \"$D\" {words}"
-    )
-    .into_bytes()
+    let head = format!(
+        "{path}D=$({find}) || {{ echo 'hdir: docker not found' >&2; exit {MISSING_CODE}; }}; "
+    );
+    let run = match mode {
+        Mode::Plain => format!("exec \"$D\" {words}"),
+        // the program's status goes down fd 3 into the substitution, its
+        // output through `head` to the real stdout (fd 4); `head` ending
+        // first is a SIGPIPE (141) for the program: the cut, not a failure
+        Mode::Capped(cap) => format!(
+            "exec 4>&1; r=$({{ {{ \"$D\" {words}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
+case $r in 141) r=0;; esac; exit ${{r:-1}}"
+        ),
+        // the watcher holds stdin on fd 3: `read` is a builtin, and it
+        // returns when ssh is gone; then the program is killed
+        Mode::Follow => format!(
+            "exec 3<&0; \"$D\" {words} & p=$!; \
+{{ while read -r x <&3; do :; done; kill $p; }} >/dev/null 2>&1 & \
+c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
+        ),
+    };
+    format!("{head}{run}").into_bytes()
 }
 
 /// Why docker did not answer.
@@ -690,7 +741,7 @@ mod tests {
         /// The script with no folder added to `PATH`: only the fake programs
         /// in the test's folder can be found, never a real docker.
         fn script(command: Option<&str>, args: &[String]) -> String {
-            String::from_utf8(remote_script_in(command, args, "")).unwrap()
+            String::from_utf8(remote_script_in(command, args, "", Mode::Plain)).unwrap()
         }
 
         /// Run `script` in sh with a `PATH` of the folder only.
@@ -733,6 +784,70 @@ mod tests {
             fake(t.path(), "podman", "echo podman \"$@\"");
             let out = run(&script(None, &v(&["ps"])), t.path());
             assert_eq!(String::from_utf8_lossy(&out.stdout), "podman ps\n");
+        }
+
+        fn run_mode(mode: Mode, bin: &std::path::Path) -> std::process::Output {
+            let s = String::from_utf8(remote_script_in(None, &v(&["ps"]), "", mode)).unwrap();
+            // `head` and `yes` are programs: the system folders come after
+            // the fake docker, which is always there to be found first
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&s)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap()
+        }
+
+        #[test]
+        fn a_capped_script_cuts_the_output_and_keeps_the_exit_status() {
+            let t = tempfile::tempdir().unwrap();
+            fake(t.path(), "docker", "exec yes line");
+            let out = run_mode(Mode::Capped(1000), t.path());
+            assert_eq!(out.stdout.len(), 1000, "cut at the cap");
+            assert_eq!(out.status.code(), Some(0), "a cut is not a failure");
+            // short output passes whole, the status is the program's
+            fake(t.path(), "docker", "echo short; echo oops >&2; exit 3");
+            let out = run_mode(Mode::Capped(1000), t.path());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "short\n");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "oops\n");
+            assert_eq!(out.status.code(), Some(3));
+        }
+
+        #[test]
+        fn a_follow_script_ends_when_its_stdin_closes() {
+            let t = tempfile::tempdir().unwrap();
+            fake(t.path(), "docker", "exec sleep 60");
+            let s =
+                String::from_utf8(remote_script_in(None, &v(&["logs"]), "", Mode::Follow)).unwrap();
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&s)
+                .env("PATH", format!("{}:/usr/bin:/bin", t.path().display()))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "runs while stdin is open"
+            );
+            drop(child.stdin.take());
+            let start = std::time::Instant::now();
+            let ended = loop {
+                if child.try_wait().unwrap().is_some() {
+                    break true;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(10) {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            if !ended {
+                let _ = child.kill();
+            }
+            assert!(ended, "the program was left running");
         }
 
         #[test]

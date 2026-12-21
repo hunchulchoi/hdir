@@ -4,8 +4,9 @@
 //! list comes from a worker, and an action runs on one (one at a time).
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -21,7 +22,6 @@ use crate::docker::{Container, Op, State};
 use crate::docker_run::{ListResult, Lister, Transport, run_op};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::monitor_remote::CloseGuard;
 use crate::ports_view::is_cursor_action;
 use crate::theme::Theme;
 use crate::ui::fit_width;
@@ -80,8 +80,6 @@ pub struct DockerPane {
     lister: Lister,
     reply_tx: Sender<Reply>,
     reply_rx: Receiver<Reply>,
-    /// Closing the pane cancels the action that runs.
-    ops_guard: CloseGuard,
     rows: Vec<Container>,
     /// Indexes into `rows` that pass the filter, in the order shown.
     order: Vec<usize>,
@@ -120,7 +118,6 @@ impl DockerPane {
             transport: t,
             reply_tx,
             reply_rx,
-            ops_guard: CloseGuard::new(),
             rows: Vec::new(),
             order: Vec::new(),
             cursor: 0,
@@ -214,15 +211,38 @@ impl DockerPane {
         if self.op_pending {
             return false;
         }
+        // a container with an action still on its way (the pane was closed
+        // meanwhile; the server goes on with it) takes no second one
+        let Some(flight) = Flight::claim(self.transport.scope(), id) else {
+            return false;
+        };
         self.op_pending = true;
         let (tx, t) = (self.reply_tx.clone(), Arc::clone(&self.transport));
         let (id, name) = (id.to_string(), name.to_string());
-        let closed = self.ops_guard.flag();
         std::thread::spawn(move || {
-            let result = run_op(&*t, op, &id, &closed);
+            let _flight = flight;
+            // never cancelled: closing the pane does not call a `docker rm`
+            // that has gone to the server back
+            let never = AtomicBool::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_op(&*t, op, &id, &never)
+            }))
+            .unwrap_or_else(|_| {
+                Err(crate::i18n::t("실행 중 내부 오류", "internal error while running it").into())
+            });
             let _ = tx.send(Reply { op, name, result });
         });
         true
+    }
+
+    /// Out of sight: no asking for the list until it shows again.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.lister.set_paused(paused);
+    }
+
+    #[cfg(test)]
+    pub fn refresh_for_test(&mut self) {
+        self.lister.refresh();
     }
 
     pub fn busy(&self) -> bool {
@@ -492,6 +512,32 @@ impl DockerPane {
             ),
             None => Outcome::None,
         }
+    }
+}
+
+/// The (docker, container) pairs an action is on its way for. Shared by
+/// every pane: a pane opened after another was closed sees what it left.
+static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The claim on a container; let go when the action ends, however it ends.
+struct Flight((String, String));
+
+impl Flight {
+    fn claim(scope: String, id: &str) -> Option<Flight> {
+        let mut all = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (scope, id.to_string());
+        if all.contains(&key) {
+            return None;
+        }
+        all.push(key.clone());
+        Some(Flight(key))
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut all = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|k| *k != self.0);
     }
 }
 
@@ -1324,6 +1370,131 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(r.result, Err("nope".to_string()));
+    }
+
+    /// Answers actions after `gate` opens and says whether it was cancelled.
+    struct Gated {
+        gate: Arc<std::sync::atomic::AtomicBool>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        done: Arc<std::sync::atomic::AtomicBool>,
+        panics: bool,
+    }
+
+    impl Transport for Gated {
+        fn run(
+            &self,
+            a: &[String],
+            _l: Duration,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> crate::session::CmdOutput {
+            use std::sync::atomic::Ordering::SeqCst;
+            if a[0] == "ps" {
+                return testutil::ok("");
+            }
+            if self.panics {
+                panic!("a worker bug");
+            }
+            while self.gate.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.cancelled.store(cancel.load(SeqCst), SeqCst);
+            self.done.store(true, SeqCst);
+            testutil::ok("x\n")
+        }
+        fn stream(&self, _a: &[String]) -> Result<crate::session::Stream, String> {
+            Err(String::new())
+        }
+        fn tty_argv(
+            &self,
+            _a: &[String],
+        ) -> Result<Vec<std::ffi::OsString>, crate::docker::DockerError> {
+            Ok(vec![])
+        }
+        fn host(&self) -> Option<String> {
+            None
+        }
+        fn asked_program(&self) -> Option<String> {
+            None
+        }
+        fn scope(&self) -> String {
+            "gated-test-server".into()
+        }
+    }
+
+    fn gated(panics: bool) -> (Arc<Gated>, Arc<std::sync::atomic::AtomicBool>) {
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let g = Arc::new(Gated {
+            gate: Arc::clone(&gate),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            panics,
+        });
+        (g, gate)
+    }
+
+    #[test]
+    fn closing_the_pane_does_not_cancel_an_action_and_a_reopened_one_cannot_repeat_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (g, gate) = gated(false);
+        let mut a = DockerPane::open_every(g.clone(), Duration::from_secs(3600));
+        assert!(a.start_op(Op::Remove, &id('a'), "web"));
+        drop(a);
+        let mut b = DockerPane::open_every(g.clone(), Duration::from_secs(3600));
+        assert!(
+            !b.start_op(Op::Remove, &id('a'), "web"),
+            "still outstanding"
+        );
+        assert!(!b.start_op(Op::Stop, &id('a'), "web"), "any action on it");
+        assert!(b.start_op(Op::Remove, &id('b'), "db"), "another container");
+        gate.store(false, SeqCst);
+        let start = Instant::now();
+        while !g.done.load(SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!g.cancelled.load(SeqCst), "it ran to its end");
+        // once it has ended the container may be acted on again
+        let start = Instant::now();
+        let mut c = DockerPane::open_every(g.clone(), Duration::from_secs(3600));
+        while !c.start_op(Op::Stop, &id('a'), "web") {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_action_thread_that_panics_still_answers_and_frees_the_pane() {
+        let (g, _gate) = gated(true);
+        let mut p = DockerPane::open_every(g, Duration::from_secs(3600));
+        assert!(p.start_op(Op::Stop, &id('c'), "web"));
+        let start = Instant::now();
+        let r = loop {
+            if let Some(r) = p.take_reply() {
+                break r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(r.result.is_err());
+        assert!(!p.busy());
+        assert!(
+            p.start_op(Op::Stop, &id('c'), "web"),
+            "the container is free again"
+        );
+    }
+
+    #[test]
+    fn a_paused_pane_stops_asking_for_the_list() {
+        let f = Fake::listing(&sample());
+        let mut p = DockerPane::open_every(f.clone(), Duration::from_millis(10));
+        wait(&mut p, "the list", |p| !p.loading());
+        p.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let n = f.ps_calls();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(f.ps_calls(), n);
+        p.set_paused(false);
+        wait(&mut p, "asks again", |_| f.ps_calls() > n);
     }
 
     #[test]

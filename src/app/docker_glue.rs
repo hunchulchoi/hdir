@@ -11,12 +11,27 @@ use crate::i18n::t;
 
 /// What a new app uses for this computer's docker: the real CLI, except in
 /// a test build, where nothing may start the real one.
+///
+/// `cfg!(test)` is the unit tests of this crate only. The integration tests
+/// in `tests/` and anything else that must not reach docker set
+/// `HDIR_NO_DOCKER` (any non-empty value).
 pub(super) fn default_local() -> Option<Arc<dyn Transport>> {
-    if cfg!(test) {
+    if cfg!(test) || no_docker_by_env(std::env::var_os("HDIR_NO_DOCKER").as_deref()) {
         Some(Arc::new(crate::docker_run::Unavailable))
     } else {
         None
     }
+}
+
+/// `HDIR_NO_DOCKER`: set and not empty.
+pub(super) fn no_docker_by_env(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty())
+}
+
+/// ` @host` for a dialog line: the host made safe to draw.
+pub(super) fn host_suffix(host: Option<String>) -> String {
+    host.map(|h| format!(" @{}", crate::compare_view::sanitize(&h)))
+        .unwrap_or_default()
 }
 
 impl App {
@@ -126,12 +141,7 @@ impl App {
     /// a bare Enter cancels; a remove of a container that runs says that it
     /// is forced (`rm -f`).
     fn ask_docker(&mut self, op: Op, id: String, name: String, image: &str, live: bool) {
-        let host = self
-            .docker
-            .as_ref()
-            .and_then(DockerPane::host)
-            .map(|h| format!(" @{h}"))
-            .unwrap_or_default();
+        let host = host_suffix(self.docker.as_ref().and_then(DockerPane::host));
         let (title, label, detail) = match op {
             Op::Start => (
                 t("컨테이너 시작", "Start container"),
@@ -195,9 +205,12 @@ impl App {
 
     /// Take what the pane's workers sent; true when something changed.
     pub(super) fn tick_docker(&mut self) -> bool {
+        // behind the logs nothing is shown: over ssh each ask is a session
+        let hidden = self.follow.is_some();
         let Some(pane) = self.docker.as_mut() else {
             return false;
         };
+        pane.set_paused(hidden);
         let mut changed = pane.tick();
         while let Some(reply) = pane.take_reply() {
             changed = true;

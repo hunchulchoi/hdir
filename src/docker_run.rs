@@ -4,14 +4,17 @@
 //! actions. Everything that blocks runs on a worker thread, never the UI's.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::docker::{
-    DockerConfig, DockerError, Listing, MISSING_CODE, Op, classify, local_argv, local_program,
-    op_args, parse_ps, ps_args, remote_script,
+    DockerConfig, DockerError, Listing, MISSING_CODE, OUTPUT_CAP, Op, classify, local_argv,
+    local_program, op_args, parse_ps, ps_args, remote_script, remote_script_capped,
+    remote_script_follow,
 };
 use crate::monitor_remote::{CloseGuard, run_bounded};
 use crate::session::{Cmd, CmdOutput, RemoteSession, Stream};
@@ -37,6 +40,11 @@ pub trait Transport: Send + Sync {
     fn host(&self) -> Option<String>;
     /// The program the person asked for with `[docker] command`.
     fn asked_program(&self) -> Option<String>;
+    /// Which docker this is, for telling that two panes act on the same
+    /// containers: this computer, or a server's address.
+    fn scope(&self) -> String {
+        "local".into()
+    }
 }
 
 /// A transport that reaches nothing (what tests that do not care about
@@ -99,7 +107,7 @@ impl LocalTransport {
 impl Transport for LocalTransport {
     fn run(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         match self.argv(args) {
-            Some(argv) => crate::session::run_cancellable(&argv, limit, cancel),
+            Some(argv) => run_capped(&argv, limit, cancel, OUTPUT_CAP),
             None => missing_output(),
         }
     }
@@ -148,7 +156,12 @@ impl RemoteTransport {
 
 impl Transport for RemoteTransport {
     fn run(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
-        match run_bounded(&self.session, &self.script(args), cancel, limit) {
+        match run_bounded(
+            &self.session,
+            &remote_script_capped(self.command.as_deref(), args),
+            cancel,
+            limit,
+        ) {
             Ok(out) => out,
             Err(why) => CmdOutput {
                 code: None,
@@ -160,7 +173,7 @@ impl Transport for RemoteTransport {
 
     fn stream(&self, args: &[String]) -> Result<Stream, String> {
         self.session
-            .follow_stream(&self.script(args))
+            .follow_stream(&remote_script_follow(self.command.as_deref(), args))
             .map_err(|e| e.message())
     }
 
@@ -180,6 +193,122 @@ impl Transport for RemoteTransport {
     fn asked_program(&self) -> Option<String> {
         self.command.clone()
     }
+
+    fn scope(&self) -> String {
+        self.session.target.host.clone()
+    }
+}
+
+/// Run `argv` to completion, reading at most `cap` bytes of its output: past
+/// that the child is killed and what was read is the output (exit 0: a cut
+/// is not a failure). Stopped by `cancel` or after `limit` like
+/// [`crate::session::run_cancellable`]. Blocks: a worker only.
+pub fn run_capped(
+    argv: &[OsString],
+    limit: Duration,
+    cancel: &AtomicBool,
+    cap: usize,
+) -> CmdOutput {
+    // the capped reader is the unix one; Windows takes the plain runner
+    if cfg!(windows) {
+        return crate::session::run_cancellable(argv, limit, cancel);
+    }
+    let failed = |msg: String| CmdOutput {
+        code: None,
+        stdout: Vec::new(),
+        stderr: msg.into_bytes(),
+    };
+    let Some((prog, args)) = argv.split_first() else {
+        return failed("empty command".into());
+    };
+    let mut command = std::process::Command::new(prog);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // its own group: the whole of it is killed, helpers included
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return failed(format!("{}: {e}", prog.to_string_lossy())),
+    };
+    fn read_capped(
+        pipe: Option<impl Read + Send + 'static>,
+        cap: usize,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap as u64).read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out = read_capped(child.stdout.take(), cap);
+    let err = read_capped(child.stderr.take(), cap);
+    let kill = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        // SAFETY: a signal to the group of our own child
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let deadline = Instant::now() + limit;
+    let mut cut = false;
+    let mut why: Option<&str> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if out.is_finished() => {
+                // the cap was reached (or stdout closed first: then it ends
+                // by itself in a moment)
+                std::thread::sleep(Duration::from_millis(20));
+                if let Ok(Some(st)) = child.try_wait() {
+                    break Some(st);
+                }
+                cut = true;
+                kill(&mut child);
+                break None;
+            }
+            Ok(None) if cancel.load(Ordering::SeqCst) => {
+                why = Some(crate::session::cancelled_msg());
+                kill(&mut child);
+                break None;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                why = Some(crate::session::timeout_msg());
+                kill(&mut child);
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => {
+                kill(&mut child);
+                break None;
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let mut stderr = err.join().unwrap_or_default();
+    if let Some(w) = why {
+        stderr = w.as_bytes().to_vec();
+    }
+    CmdOutput {
+        // a child that ended on the broken pipe the cap made is a cut, too
+        code: if cut || (why.is_none() && stdout.len() >= cap) {
+            Some(0)
+        } else {
+            status.and_then(|s| s.code())
+        },
+        stdout,
+        stderr,
+    }
 }
 
 /// What a finished command that failed says, as a [`DockerError`].
@@ -191,7 +320,14 @@ fn failure(out: &CmdOutput) -> DockerError {
 pub fn fetch(t: &dyn Transport, cancel: &AtomicBool) -> Result<Listing, DockerError> {
     let out = t.run(&ps_args(), LIST_TIMEOUT, cancel);
     if out.code == Some(0) {
-        Ok(parse_ps(&out.stdout))
+        let mut list = parse_ps(&out.stdout);
+        if out.stdout.len() >= OUTPUT_CAP {
+            list.notes.push(crate::tr!(
+                "docker 출력이 16 MiB에서 잘려 목록이 모자랄 수 있음",
+                "docker output cut at 16 MiB: the list may be incomplete"
+            ));
+        }
+        Ok(list)
     } else {
         Err(failure(&out))
     }
@@ -217,6 +353,7 @@ pub type ListResult = Result<Listing, DockerError>;
 pub struct Lister {
     pub rx: Receiver<ListResult>,
     wake: Sender<()>,
+    paused: Arc<AtomicBool>,
     /// Dropping it cancels the call in flight.
     _guard: CloseGuard,
 }
@@ -227,6 +364,8 @@ impl Lister {
         let (wake, wake_rx) = mpsc::channel::<()>();
         let guard = CloseGuard::new();
         let closed = guard.flag();
+        let paused = Arc::new(AtomicBool::new(false));
+        let worker_paused = Arc::clone(&paused);
         // a thread that cannot start leaves `rx` disconnected: the pane says so
         let _ = std::thread::Builder::new()
             .name("hdir-docker".into())
@@ -234,9 +373,11 @@ impl Lister {
                 loop {
                     // an ask made before this one began is answered by it
                     while wake_rx.try_recv().is_ok() {}
-                    let result = fetch(&*t, &closed);
-                    if closed.load(Ordering::SeqCst) || tx.send(result).is_err() {
-                        break;
+                    if !worker_paused.load(Ordering::SeqCst) {
+                        let result = fetch(&*t, &closed);
+                        if closed.load(Ordering::SeqCst) || tx.send(result).is_err() {
+                            break;
+                        }
                     }
                     if let Err(RecvTimeoutError::Disconnected) = wake_rx.recv_timeout(every) {
                         break;
@@ -246,6 +387,7 @@ impl Lister {
         Self {
             rx,
             wake,
+            paused,
             _guard: guard,
         }
     }
@@ -253,6 +395,14 @@ impl Lister {
     /// Ask again now.
     pub fn refresh(&self) {
         let _ = self.wake.send(());
+    }
+
+    /// No asking while paused (the pane is out of sight); asks at once when
+    /// resumed.
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::SeqCst) && !paused {
+            self.refresh();
+        }
     }
 }
 
@@ -344,6 +494,10 @@ pub mod fake {
         fn asked_program(&self) -> Option<String> {
             None
         }
+        fn scope(&self) -> String {
+            // one per fake: tests that run together must not meet
+            format!("fake@{:p}", self)
+        }
     }
 }
 
@@ -369,6 +523,129 @@ mod tests {
 
     fn lookup(names: &'static [&'static str]) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
         Arc::new(move |p| names.contains(&p))
+    }
+
+    #[cfg(unix)]
+    mod capped {
+        use super::*;
+
+        fn sh(script: &str) -> Vec<OsString> {
+            vec!["/bin/sh".into(), "-c".into(), script.into()]
+        }
+
+        #[test]
+        fn output_past_the_cap_kills_the_child_and_is_cut() {
+            let start = Instant::now();
+            let out = run_capped(
+                &sh("exec yes line"),
+                Duration::from_secs(30),
+                &never(),
+                1000,
+            );
+            assert_eq!(out.stdout.len(), 1000);
+            assert_eq!(out.code, Some(0));
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "it did not run on"
+            );
+        }
+
+        #[test]
+        fn short_output_and_its_exit_code_pass_as_they_are() {
+            let out = run_capped(
+                &sh("echo hi; echo bad >&2; exit 3"),
+                LIST_TIMEOUT,
+                &never(),
+                1000,
+            );
+            assert_eq!(out.code, Some(3));
+            assert_eq!(out.stdout, b"hi\n");
+            assert_eq!(out.stderr, b"bad\n");
+        }
+
+        #[test]
+        fn a_cancel_or_the_limit_stops_it() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c2 = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                c2.store(true, Ordering::SeqCst);
+            });
+            let start = Instant::now();
+            let out = run_capped(&sh("exec sleep 30"), Duration::from_secs(30), &cancel, 1000);
+            assert_eq!(out.code, None);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            let start = Instant::now();
+            let out = run_capped(
+                &sh("exec sleep 30"),
+                Duration::from_millis(100),
+                &never(),
+                1000,
+            );
+            assert_eq!(out.code, None);
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+
+        #[test]
+        fn a_program_that_is_not_there_is_a_spawn_failure() {
+            let argv = vec![OsString::from("/nonexistent/hdir-no-such-tool")];
+            let out = run_capped(&argv, LIST_TIMEOUT, &never(), 1000);
+            assert_eq!(out.code, None);
+            assert!(!out.stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_list_cut_by_the_cap_says_so() {
+        let f = Fake::new(|_| {
+            let text = line(ID, "web") + &" ".repeat(crate::docker::OUTPUT_CAP);
+            testutil::ok(&text)
+        });
+        let l = fetch(&*f, &never()).unwrap();
+        assert_eq!(l.containers.len(), 1);
+        assert_eq!(l.notes.len(), 1, "{:?}", l.notes);
+        let f = Fake::new(|_| testutil::ok(&line(ID, "web")));
+        assert!(fetch(&*f, &never()).unwrap().notes.is_empty());
+    }
+
+    #[test]
+    fn a_server_command_is_capped_and_its_logs_end_with_stdin() {
+        let (cmd, t) = remote(|_| testutil::ok(""));
+        t.run(&crate::docker::ps_args(), LIST_TIMEOUT, &never());
+        let sent = cmd.remote_cmds();
+        assert!(sent[0].contains("head -c 16777216"), "{sent:?}");
+        assert!(!sent[0].contains("exec \"$D\""), "{sent:?}");
+        let streams = FakeStreamCmd::new();
+        let _child = streams.child();
+        let t = RemoteTransport::new(streams.session(), &DockerConfig::default(), vec![]);
+        let _s = t.stream(&crate::docker::logs_args(ID).unwrap()).unwrap();
+        let sent = streams.remote_cmds();
+        assert!(sent[0].contains("while read -r x <&3"), "{sent:?}");
+        // the shell on a terminal is the program itself
+        let argv = t.tty_argv(&crate::docker::exec_args(ID).unwrap()).unwrap();
+        assert!(testutil::strs(&argv).join(" ").contains("exec \"$D\""));
+    }
+
+    #[test]
+    fn a_server_s_scope_is_its_address() {
+        let (_c, t) = remote(|_| testutil::ok(""));
+        assert_eq!(t.scope(), "prod-web");
+        let l = LocalTransport::with_lookup(DockerConfig::default(), lookup(&[]));
+        assert_eq!(l.scope(), "local");
+    }
+
+    #[test]
+    fn a_paused_lister_does_not_ask_until_it_is_resumed() {
+        let f = Fake::listing(&line(ID, "web"));
+        let l = Lister::spawn(f.clone(), Duration::from_millis(10));
+        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.set_paused(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let n = f.ps_calls();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(f.ps_calls(), n, "quiet while paused");
+        l.set_paused(false);
+        wait_for("asks again", || f.ps_calls() > n);
     }
 
     #[test]
