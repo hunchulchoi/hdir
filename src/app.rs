@@ -1567,6 +1567,9 @@ pub struct App {
     pub loader: Loader,
     next_load_id: u64,
     page_height: usize,
+    /// Computes the git badges of the folders shown, off the UI thread
+    /// (`None` = nothing is computed; tests start without one).
+    fetcher: Option<crate::fetcher::Fetcher<crate::gitstat::Badge>>,
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
@@ -2039,6 +2042,11 @@ impl App {
             loader: Loader::default(),
             next_load_id: 0,
             page_height: 1,
+            fetcher: if cfg!(test) {
+                None
+            } else {
+                Some(crate::fetcher::Fetcher::new(crate::gitstat::provider()))
+            },
             quick_view: false,
             third_override: None,
             term_width: 80,
@@ -11458,7 +11466,7 @@ impl App {
 
     /// Poll background loads and the job; returns true when the screen needs a redraw.
     pub fn tick(&mut self) -> bool {
-        let loaded = self.drain_loads() | self.tick_connect();
+        let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
         let spawned = self.tick_spawn()
@@ -14476,6 +14484,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
+mod fetch_glue;
 mod goto_glue;
 mod hint_glue;
 mod leader_glue;
@@ -43638,6 +43647,8 @@ mod tests {
     mod leader_menu;
     #[path = "third_tests.rs"]
     mod third_column;
+    #[path = "fetch_tests.rs"]
+    mod viewport_fetch;
 
     mod disk_usage {
         use super::*;

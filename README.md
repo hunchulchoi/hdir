@@ -435,6 +435,25 @@ External system monitor (leader `\ x b`, command palette `System monitor (btop)`
 
 F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `vim` 프리셋은 여기에 `j k h l g G v e y m a d r u ?` 같은 한 글자 키를 더합니다.
 
+### Git 상태 표시
+
+패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 새로 고침 키)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
+
+| 표시 | 뜻 |
+|---|---|
+| `M` | 수정됨(아직 stage 안 함) |
+| `+` | stage 된 변경(추가·삭제 포함) |
+| `R` | 이름 바꿈·복사(stage 됨) |
+| `?` | 추적하지 않는 파일 |
+| `!` | 충돌(unmerged) |
+| `·` | `.gitignore`로 무시됨(어둡게) |
+| `●` | 폴더 안에 변경이 있음(무시된 파일은 세지 않음) |
+
+- git이 없거나, 폴더가 저장소가 아니거나, 2초 안에 끝나지 않으면(프로세스를 종료함) 표시가 없고 화면은 예전과 똑같습니다(표시 열은 저장소 안에서만 한 칸을 차지합니다).
+- 원격(ssh) 패널, 압축 파일 안, 휴지통 보기, 찾기 목록에서는 git을 실행하지 않습니다.
+- 저장소 설정이 프로그램을 실행하지 못하도록 `core.fsmonitor=false`로, 인덱스를 건드리지 않도록 `--no-optional-locks`로 실행합니다. 폴더 이름은 셸을 거치지 않고 인자로 넘깁니다.
+- 끄기: `[ui] git_status = false`(기본 `true`). 끄면 git을 전혀 실행하지 않습니다.
+
 ## 설정
 
 설정 파일은 다음 위치에 있습니다. 없으면 기본값으로 동작합니다.
@@ -496,6 +515,8 @@ keyboard_enhancement = "auto"
 # 넓은 화면의 정보 열(오른쪽 패널 옆): "auto"(기본, third_column_min_width 이상일 때), true(120칸부터), false(끔)
 third_column = "auto"
 third_column_min_width = 180
+# 저장소 안의 로컬 폴더에 git 상태 표시(M + R ? ! · ●)와 브랜치: true(기본), false(git을 실행하지 않음)
+git_status = true
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)
 [theme]

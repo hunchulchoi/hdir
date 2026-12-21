@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::assoc::AssocTable;
 use crate::classic::Columns;
 use crate::config::Mode;
+use crate::gitstat::Badge;
 use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::preview::Preview;
@@ -316,6 +317,9 @@ fn title_for(panel: &Panel, width: usize) -> String {
     if panel.loading_visible() {
         tail.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
     }
+    if let Some(branch) = panel.marks.label().filter(|_| panel.marks.active()) {
+        tail.push_str(&format!(" ({branch})"));
+    }
     let place = match &panel.location {
         Location::Local | Location::Archive(_) => tilde(&panel.cwd),
         Location::List(list) => {
@@ -463,6 +467,28 @@ fn selected_mark_style(row_style: Style, theme: &Theme) -> Style {
     }
 }
 
+/// The badge column of one row: the marker in a theme colour (the row's own
+/// colours on the cursor row), or a blank.
+fn badge_span(badge: Option<Badge>, row: Style, theme: &Theme) -> Span<'static> {
+    let Some(badge) = badge else {
+        return Span::styled(" ", row);
+    };
+    // the cursor row keeps its readable pair of colours
+    if row.bg == Some(theme.cursor_bg) {
+        return Span::styled(badge.marker().to_string(), row);
+    }
+    let style = Style::default().bg(row.bg.unwrap_or(theme.bg));
+    let style = match badge {
+        Badge::Modified => style.fg(theme.exec),
+        Badge::Staged | Badge::Renamed => style.fg(theme.dir),
+        Badge::Untracked => style.fg(theme.symlink),
+        Badge::Conflicted => style.fg(theme.error).add_modifier(Modifier::BOLD),
+        Badge::Ignored => style.fg(theme.hidden).add_modifier(Modifier::DIM),
+        Badge::Contains => style.fg(theme.assoc_file),
+    };
+    Span::styled(badge.marker().to_string(), style)
+}
+
 fn styled_row_line(
     text: String,
     mark_pos: Option<usize>,
@@ -496,6 +522,10 @@ fn panel_lines(
     icons: bool,
 ) -> Vec<Line<'static>> {
     let w = area.width as usize;
+    // in a git work tree the last column is the badge column (and only
+    // there: elsewhere every row is laid out as before)
+    let badges = panel.marks.active() && w >= 2;
+    let row_w = if badges { w - 1 } else { w };
     let mut rows = area.height as usize;
     let err_row = panel.error.is_some() && rows > 0;
     if err_row {
@@ -532,12 +562,20 @@ fn panel_lines(
                 e
             };
             let (text, mark_pos) = match classic {
-                Some(cols) => crate::classic::row_cols_marked(e, sel, w, icons, cols, |t| {
+                Some(cols) => crate::classic::row_cols_marked(e, sel, row_w, icons, cols, |t| {
                     crate::clock::local(crate::clock::unix_secs(t))
                 }),
-                None => (row_text(e, sel, w, icons), sel.then_some(0)),
+                None => (row_text(e, sel, row_w, icons), sel.then_some(0)),
             };
-            styled_row_line(text, mark_pos, style, theme)
+            let mut line = styled_row_line(text, mark_pos, style, theme);
+            if badges {
+                line.spans.push(badge_span(
+                    panel.marks.get(&e.os_name).copied(),
+                    style,
+                    theme,
+                ));
+            }
+            line
         })
         .collect();
     if let (true, Some(err)) = (err_row, &panel.error) {
@@ -2107,6 +2145,8 @@ mod tests {
             space: None,
             shown_load: None,
             col_set: 0,
+            marks: Default::default(),
+            listing_gen: 0,
             sort: Default::default(),
         }
     }
@@ -2164,6 +2204,176 @@ mod tests {
         assert_eq!(buf[(3, 1)].bg, th().status_bg);
         assert_eq!(buf[(3, 10)].bg, th().status_bg);
         assert_eq!(buf[(5, 2)].fg, th().border, "cyan line");
+    }
+
+    // ---- HDIR-175: git badges ----
+
+    fn with_badges(mut p: Panel, items: &[(&str, crate::gitstat::Badge)]) -> Panel {
+        use crate::fetcher::{FetchResult, Fetched};
+        let names: Vec<std::ffi::OsString> = p.entries.iter().map(|e| e.os_name.clone()).collect();
+        p.marks.plan(&p.cwd, 1, &names);
+        p.marks.apply(FetchResult {
+            key: 0,
+            dir: p.cwd.clone(),
+            generation: 1,
+            fetched: Fetched {
+                notes: items.iter().map(|(n, b)| ((*n).into(), *b)).collect(),
+                complete: true,
+                active: true,
+                label: Some("main".into()),
+            },
+        });
+        p
+    }
+
+    fn badge_panels() -> (Panel, Panel) {
+        let pa = fixed_panel(
+            "/tmp/a",
+            &[
+                ("src", EntryKind::Dir, 0),
+                ("a.txt", EntryKind::File, 5),
+                ("b.bin", EntryKind::File, 1536),
+                ("c.log", EntryKind::File, 1),
+            ],
+        );
+        (pa, fixed_panel("/tmp/b", &[("docs", EntryKind::Dir, 0)]))
+    }
+
+    #[test]
+    fn badges_sit_in_the_last_column_of_the_row() {
+        use crate::gitstat::Badge;
+        let (pa, pb) = badge_panels();
+        let pa = with_badges(
+            pa,
+            &[
+                ("src", Badge::Contains),
+                ("a.txt", Badge::Modified),
+                ("c.log", Badge::Ignored),
+            ],
+        );
+        for mode in [Mode::Classic, BOXED] {
+            let buf = render_in(mode, &pa, &pb, 1, None, 60, 14);
+            let at = |needle: &str| {
+                let y = row_with(&buf, needle);
+                (y, cells(&buf, y, 28, 29))
+            };
+            assert_eq!(at("5B").1, "M", "{mode:?}");
+            assert_eq!(at("1B").1, "·", "{mode:?}");
+            // an entry without a badge keeps the column blank, the row its text
+            let (y, b) = at("1.5K");
+            assert_eq!(b, " ");
+            assert!(row(&buf, y).contains("1.5K"));
+            assert_eq!(buf[(28, row_with(&buf, "5B"))].fg, th().exec, "{mode:?}");
+            assert!(
+                buf[(28, row_with(&buf, " 1B"))]
+                    .modifier
+                    .contains(Modifier::DIM),
+                "ignored is dim"
+            );
+        }
+    }
+
+    #[test]
+    fn badges_snapshot_60x12() {
+        use crate::gitstat::Badge;
+        let (pa, pb) = badge_panels();
+        let pa = with_badges(
+            pa,
+            &[
+                ("src", Badge::Contains),
+                ("a.txt", Badge::Modified),
+                ("b.bin", Badge::Untracked),
+                ("c.log", Badge::Ignored),
+            ],
+        );
+        let buf = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            render_in(Mode::Classic, &pa, &pb, 1, None, 60, 12)
+        });
+        let got: Vec<String> = (3..8).map(|y| row(&buf, y)).collect();
+        let expected = [
+            "..                 [ UpDir ] ▲..                  [ UpDir ]▲",
+            "src               [ SubDir ]● docs               [ SubDir ] ",
+            "a             txt         5BM                               ",
+            "b             bin       1.5K?                               ",
+            "c             log         1B·                               ",
+        ];
+        assert_eq!(got.join("\n"), expected.join("\n"));
+    }
+
+    #[test]
+    fn the_title_names_the_branch_only_in_a_repository() {
+        let (pa, _) = badge_panels();
+        assert!(!title_for(&pa, 200).contains("(main)"));
+        let pa = with_badges(pa, &[]);
+        assert!(
+            title_for(&pa, 200).ends_with(" (main)"),
+            "{}",
+            title_for(&pa, 200)
+        );
+        assert!(classic_title(&pa, 200).contains("(main)"));
+    }
+
+    #[test]
+    fn a_folder_with_changes_shows_the_dot() {
+        use crate::gitstat::Badge;
+        let (pa, pb) = badge_panels();
+        let pa = with_badges(pa, &[("src", Badge::Contains)]);
+        let buf = render_in(BOXED, &pa, &pb, 1, None, 60, 14);
+        assert_eq!(cells(&buf, row_with(&buf, "src"), 28, 29), "●");
+    }
+
+    #[test]
+    fn without_badges_the_screen_is_byte_identical() {
+        use crate::fetcher::{FetchResult, Fetched};
+        let (pa, pb) = badge_panels();
+        let plain: Vec<Buffer> = [Mode::Classic, BOXED]
+            .iter()
+            .map(|m| render_in(*m, &pa, &pb, 0, None, 60, 14))
+            .collect();
+        // git answered "not a repository": nothing may move
+        let mut off = pa.clone();
+        off.marks.plan(&off.cwd, 1, &[]);
+        off.marks.apply(FetchResult {
+            key: 0,
+            dir: off.cwd.clone(),
+            generation: 1,
+            fetched: Fetched::<crate::gitstat::Badge>::inactive(),
+        });
+        for (i, m) in [Mode::Classic, BOXED].iter().enumerate() {
+            let buf = render_in(*m, &off, &pb, 0, None, 60, 14);
+            assert_eq!(buf, plain[i], "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_repository_without_changes_reserves_the_column_only_there() {
+        let (pa, pb) = badge_panels();
+        let a = with_badges(pa.clone(), &[]);
+        let buf = render_in(BOXED, &a, &pb, 1, None, 60, 14);
+        let plain = render_in(BOXED, &pa, &pb, 1, None, 60, 14);
+        // the other panel is untouched
+        for y in 0..14 {
+            assert_eq!(cells(&buf, y, 30, 60), cells(&plain, y, 30, 60), "row {y}");
+        }
+        assert_eq!(cells(&buf, row_with(&buf, "5B"), 28, 29), " ");
+    }
+
+    #[test]
+    fn selected_and_cursor_rows_keep_their_marks_with_a_badge() {
+        use crate::gitstat::Badge;
+        let (mut pa, pb) = badge_panels();
+        pa.selected.insert("b.bin".into());
+        pa.cursor = 2;
+        let pa = with_badges(pa, &[("a.txt", Badge::Conflicted)]);
+        let buf = render_in(BOXED, &pa, &pb, 0, None, 60, 14);
+        let y = row_with(&buf, "1.5K");
+        assert_eq!(cells(&buf, y, 1, 2), "*");
+        assert_eq!(buf[(1, y)].fg, th().error);
+        let y = row_with(&buf, "5B");
+        assert_eq!(cells(&buf, y, 28, 29), "!");
+        // the cursor row's colours reach the badge column too
+        assert_eq!(buf[(28, y)].bg, th().cursor_bg);
+        assert_eq!(buf[(28, y)].fg, th().cursor_fg);
     }
 
     // ---- HDIR-143: file-type icons ----

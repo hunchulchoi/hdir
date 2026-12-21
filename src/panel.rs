@@ -280,6 +280,12 @@ pub struct Panel {
     /// Index of the Classic column set this panel shows (0 = the default);
     /// kept for the session only.
     pub col_set: usize,
+    /// Git badges of the entries (local folders only; see [`crate::gitstat`]),
+    /// kept by the app's viewport fetcher.
+    pub marks: crate::fetcher::Notes<crate::gitstat::Badge>,
+    /// Bumped whenever a new listing is put in (the viewport fetcher's
+    /// generation: its answers belong to one listing).
+    pub listing_gen: u64,
     /// The moment time conditions of the filter are measured from: set
     /// with the filter text, so a reload does not move the threshold (and
     /// hide selected entries behind the user's back).
@@ -311,6 +317,8 @@ impl Panel {
             space: None,
             shown_load: None,
             col_set: 0,
+            marks: Default::default(),
+            listing_gen: 0,
             sort: Sort::default(),
         };
         panel.reload();
@@ -410,6 +418,7 @@ impl Panel {
     /// Show `listing` (narrowed by the filter, if any): the one place that
     /// replaces the listing.
     fn set_listing(&mut self, listing: Vec<Entry>) {
+        self.listing_gen += 1;
         if self.filter.is_some() {
             self.all = listing;
             self.refilter();
