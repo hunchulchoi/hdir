@@ -315,6 +315,17 @@ pub fn remote_operand(
             Ok(OsString::from(format!("{host}:{s}")))
         }
         RemoteArgsMode::OldArgs { .. } => {
+            // the old way hands the path to the login shell: POSIX quoting
+            // holds for fish and csh only without these
+            if raw.iter().any(|c| b"\\!\n".contains(c)) {
+                return Err(BuildError::Fallback(
+                    crate::i18n::t(
+                        "\\, !, 줄바꿈이 든 원격 경로는 내장 전송으로 폴백",
+                        "Remote paths holding \\, ! or a newline fall back to built-in transfer",
+                    )
+                    .to_string(),
+                ));
+            }
             let quoted = String::from_utf8(sh_quote(&raw)).map_err(|_| {
                 BuildError::Fallback(
                     crate::i18n::t("UTF-8이 아닌 원격 경로", "Non-UTF-8 remote path").to_string(),

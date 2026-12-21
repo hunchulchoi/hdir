@@ -71,9 +71,37 @@ pub fn remote_cmd(a: &[String]) -> Option<&str> {
     a.get(i + 2).map(String::as_str)
 }
 
-fn strs(argv: &[OsString]) -> Vec<String> {
+/// `s` with the [`crate::remote::login_safe`] command in it (as a joined
+/// argv in a test's log holds it) shown as the script it carries.
+pub fn unwrap_login(s: &str) -> String {
+    let head = "sh -c 'eval \"$(printf \"";
+    let tail = "\")\"'";
+    let Some(i) = s.find(head) else {
+        return s.to_string();
+    };
+    let Some(j) = s[i..].find(tail).map(|j| i + j + tail.len()) else {
+        return s.to_string();
+    };
+    match crate::remote::login_unwrap(&s.as_bytes()[i..j]) {
+        Some(script) => format!("{}{}{}", &s[..i], String::from_utf8_lossy(&script), &s[j..]),
+        None => s.to_string(),
+    }
+}
+
+/// The argv as text; the remote command of an `ssh` one as it was before
+/// [`crate::remote::login_safe`] wrapped it (what the tests asked for).
+pub fn strs(argv: &[OsString]) -> Vec<String> {
     argv.iter()
-        .map(|a| a.to_string_lossy().into_owned())
+        .map(|a| {
+            // the wrapper is ASCII (its `\` must stay one, on Windows too)
+            let b = a.to_string_lossy();
+            match crate::remote::login_unwrap(b.as_bytes()) {
+                Some(s) => crate::platform::os_from_bytes(s)
+                    .to_string_lossy()
+                    .into_owned(),
+                None => a.to_string_lossy().into_owned(),
+            }
+        })
         .collect()
 }
 

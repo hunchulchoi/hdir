@@ -1265,11 +1265,7 @@ mod tests {
         }
     }
 
-    fn strs(argv: &[OsString]) -> Vec<String> {
-        argv.iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
-    }
+    use crate::testutil::strs;
 
     impl Cmd for Fake {
         fn run(&self, argv: &[OsString]) -> CmdOutput {

@@ -88,6 +88,59 @@ pub fn sh_quote(s: &[u8]) -> Vec<u8> {
     o
 }
 
+/// `script` as a command every login shell hands to `sh` unchanged (sh,
+/// bash, zsh, dash, fish, csh, tcsh): `ssh` runs the remote command with
+/// the user's login shell, and [`sh_quote`] is POSIX quoting (fish reads
+/// `\'` and `\\` inside single quotes, csh expands `!` there and refuses
+/// a newline). So the script travels as one single-quoted word holding
+/// only plain ASCII: every other byte (quotes, `\`, `!`, `%`, `$`, control
+/// and non-ASCII bytes) as a `printf` octal escape, which `sh` turns back
+/// into the script and runs: `sh -c 'eval "$(printf "...")"'`. A script
+/// whose last bytes are newlines loses them (they end no command).
+pub fn login_safe(script: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(script.len() + 32);
+    o.extend_from_slice(LOGIN_SAFE_HEAD);
+    for &b in script {
+        if login_plain(b) {
+            o.push(b);
+        } else {
+            o.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        }
+    }
+    o.extend_from_slice(LOGIN_SAFE_TAIL);
+    o
+}
+
+const LOGIN_SAFE_HEAD: &[u8] = b"sh -c 'eval \"$(printf \"";
+const LOGIN_SAFE_TAIL: &[u8] = b"\")\"'";
+
+/// A byte [`login_safe`] keeps as it is: plain to every login shell inside
+/// single quotes, to `sh` inside double quotes, and to `printf`.
+fn login_plain(b: u8) -> bool {
+    (b' '..=b'~').contains(&b) && !b"'\"\\$`!%".contains(&b)
+}
+
+/// The script inside a [`login_safe`] command (for the tests' fake
+/// servers, which read what was asked).
+pub fn login_unwrap(cmd: &[u8]) -> Option<Vec<u8>> {
+    let body = cmd
+        .strip_prefix(LOGIN_SAFE_HEAD)?
+        .strip_suffix(LOGIN_SAFE_TAIL)?;
+    let mut o = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] == b'\\' {
+            let d = std::str::from_utf8(body.get(i + 1..i + 4)?).ok()?;
+            o.push(u8::from_str_radix(d, 8).ok()?);
+            i += 4;
+        } else {
+            o.push(body[i]);
+            i += 1;
+        }
+    }
+    Some(o)
+}
+
 /// Exit code of [`follow_cmd`] for a path that exists but is not a regular
 /// file (a folder, a FIFO, a device).
 pub const FOLLOW_NOT_FILE: i32 = 91;
@@ -243,7 +296,7 @@ fn tty_argv(t: &SshTarget, cwd: &[u8], cmd: &str, join: &[u8]) -> Vec<OsString> 
     v.push(os("--"));
     v.push(os(&t.host));
     let remote = cat(&[b"cd -- ", &sh_quote(cwd), join, cmd.as_bytes(), b"\n}"]);
-    v.push(os_from_bytes(remote));
+    v.push(os_from_bytes(login_safe(&remote)));
     v
 }
 
@@ -257,7 +310,7 @@ pub fn exec_argv(t: &SshTarget, remote_cmd: &[u8]) -> Vec<OsString> {
     port_args(t.port, "-p", &mut v);
     v.push(os("--"));
     v.push(os(&t.host));
-    v.push(os_from_bytes(remote_cmd.to_vec()));
+    v.push(os_from_bytes(login_safe(remote_cmd)));
     v
 }
 
@@ -886,7 +939,17 @@ fn remote_arg(
     let mut b = t.host.as_bytes().to_vec();
     b.push(b':');
     match (mode, is_source) {
-        (ScpMode::Legacy, _) => b.extend_from_slice(&sh_quote(path)),
+        (ScpMode::Legacy, _) => {
+            // the old scp hands the path to the login shell: POSIX quoting
+            // holds for fish and csh only without these
+            if path.iter().any(|c| b"\\!\n".contains(c)) {
+                return Err(crate::tr!(
+                    "이 scp(OpenSSH 9.0 미만)로는 \\, !, 줄바꿈이 든 원격 경로를 보낼 수 없음",
+                    "This scp (OpenSSH < 9.0) cannot pass a remote path holding \\, ! or a newline"
+                ));
+            }
+            b.extend_from_slice(&sh_quote(path))
+        }
         (ScpMode::Sftp, true) => b.extend_from_slice(&sftp_glob_escape(path)),
         (ScpMode::Sftp, false) => b.extend_from_slice(path),
     }
@@ -1370,7 +1433,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            exec_argv(&t(None), b"ls 'a b'"),
+            unwrapped(exec_argv(&t(None), b"ls 'a b'")),
             v(&[
                 "ssh",
                 "-o",
@@ -1391,22 +1454,116 @@ mod tests {
         let a = exec_argv(&t(Some(2200)), b"x");
         assert_eq!(a[11], OsString::from("-p"));
         assert_eq!(a[12], OsString::from("2200"));
-        assert_eq!(a.last().unwrap(), &OsString::from("x"));
+        assert_eq!(unwrapped(a).last().unwrap(), &OsString::from("x"));
+    }
+
+    /// The argv with its remote command as it was before [`login_safe`].
+    fn unwrapped(v: Vec<OsString>) -> Vec<OsString> {
+        v.into_iter()
+            .map(|a| {
+                // the wrapper is ASCII (its `\` must stay one, on Windows too)
+                let b = a.to_string_lossy().into_owned();
+                login_unwrap(b.as_bytes()).map_or(a, os_from_bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn exec_argv_sends_the_command_in_login_safe_ascii_even_with_raw_bytes() {
+        let a = exec_argv(&t(None), b"cat '\xff'");
+        let last = a
+            .last()
+            .unwrap()
+            .to_str()
+            .expect("plain ASCII, on Windows too");
+        assert_eq!(login_unwrap(last.as_bytes()).unwrap(), b"cat '\xff'");
+    }
+
+    /// Every byte but NUL, in the awkward places.
+    fn nasty() -> Vec<Vec<u8>> {
+        let all: Vec<u8> = (1..=255u8).filter(|&b| b != b'\'').collect();
+        vec![
+            br#"printf '%s\n' "it's" '\' "!x" '$HOME' '%d' "\\'""#.to_vec(),
+            b"echo a; echo 'b\nc'; f() { echo \"$1\"; }; f '\xed\x95\x9c'".to_vec(),
+            br#"x='\'\'''; echo "$x" `echo !!` $(echo '!$')"#.to_vec(),
+            [b"printf '%s' '".as_slice(), &all, b"'"].concat(),
+        ]
+    }
+
+    #[test]
+    fn login_safe_round_trips_and_holds_only_what_every_shell_reads_plainly() {
+        for s in nasty() {
+            let w = login_safe(&s);
+            assert_eq!(login_unwrap(&w).as_deref(), Some(s.as_slice()));
+            let body = &w[LOGIN_SAFE_HEAD.len()..w.len() - LOGIN_SAFE_TAIL.len()];
+            // one single-quoted word: no quote ends it early
+            assert!(!body.contains(&b'\''));
+            // csh: no history `!`, no newline; plain printable ASCII only
+            assert!(
+                body.iter()
+                    .all(|&b| (b' '..=b'~').contains(&b) && b != b'!')
+            );
+            // fish: a backslash is never followed by `'` or `\`, only by an
+            // octal digit (kept as it is inside single quotes)
+            for (i, _) in body.iter().enumerate().filter(|(_, b)| **b == b'\\') {
+                assert!(
+                    body[i + 1].is_ascii_digit(),
+                    "{}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+            // inside sh's double quotes, nothing expands
+            assert!(!body.iter().any(|b| b"$`\"".contains(b)));
+        }
+    }
+
+    /// Run `cmd` as `shell -c CMD`, as `ssh` does with a login shell;
+    /// `None` when the shell is not installed.
+    #[cfg(unix)]
+    fn through(shell: &str, cmd: &[u8]) -> Option<(Vec<u8>, Option<i32>)> {
+        use std::os::unix::ffi::OsStrExt;
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(std::ffi::OsStr::from_bytes(cmd))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some((out.stdout, out.status.code()))
     }
 
     #[cfg(unix)]
     #[test]
-    fn exec_argv_keeps_raw_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-        let a = exec_argv(&t(None), b"cat \xff");
-        assert_eq!(a.last().unwrap().as_bytes(), b"cat \xff");
+    fn every_installed_login_shell_runs_the_script_as_sh_would() {
+        let mut ran = Vec::new();
+        for s in nasty() {
+            let want = through("sh", &s).unwrap();
+            for shell in [
+                "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh",
+            ] {
+                let Some(got) = through(shell, &login_safe(&s)) else {
+                    continue;
+                };
+                assert_eq!(got, want, "{shell}: {}", String::from_utf8_lossy(&s));
+                ran.push(shell);
+            }
+        }
+        assert!(ran.contains(&"sh"));
+        eprintln!("login shells tried: {ran:?}");
+        let (_, code) = through("sh", &login_safe(b"exit 7")).unwrap();
+        assert_eq!(code, Some(7));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn exec_argv_non_utf8_is_lossy_on_windows() {
-        let a = exec_argv(&t(None), b"cat \xff");
-        assert_eq!(a.last().unwrap(), &OsString::from("cat \u{fffd}"));
+    fn legacy_scp_refuses_a_path_the_login_shell_could_misread() {
+        let tg = t(None);
+        let here = Endpoint::Local(Path::new("/tmp"));
+        for bad in [&b"/a\\b"[..], b"/a!b", b"/a\nb"] {
+            let src = Endpoint::Remote(&tg, bad);
+            assert!(scp_argv(&src, &here, ScpMode::Legacy).is_err());
+            assert!(scp_argv(&src, &here, ScpMode::Sftp).is_ok());
+        }
+        let src = Endpoint::Remote(&tg, b"/it's a b");
+        assert!(scp_argv(&src, &here, ScpMode::Legacy).is_ok());
     }
 
     #[test]
@@ -2000,7 +2157,11 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     #[test]
     fn remote_shell_argv_runs_the_command_in_the_cwd_on_a_tty_over_the_master() {
         assert_eq!(
-            remote_shell_argv(&t(Some(2222)), b"/srv/it's d", "ls -l\necho 한글"),
+            unwrapped(remote_shell_argv(
+                &t(Some(2222)),
+                b"/srv/it's d",
+                "ls -l\necho 한글"
+            )),
             v(&[
                 "ssh",
                 "-o",
@@ -2029,7 +2190,7 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
     fn remote_tty_argv_keeps_going_from_home_when_the_folder_is_gone() {
         let a = remote_tty_argv(&t(None), b"/srv/it's d", "exec 'top'");
         assert_eq!(
-            a.last().unwrap(),
+            unwrapped(a.clone()).last().unwrap(),
             &OsString::from("cd -- '/srv/it'\\''s d' 2>/dev/null; {\nexec 'top'\n}")
         );
         let plain = remote_shell_argv(&t(None), b"/srv/it's d", "exec 'top'");
