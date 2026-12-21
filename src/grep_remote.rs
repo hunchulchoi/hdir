@@ -14,7 +14,16 @@
 //! total caps, case and regex. What differs: `grep` reads a regex as POSIX
 //! extended (`rg` as Rust's `regex`, the local syntax), `.gitignore` is not
 //! read by either, and a case-blind plain text is not composed (NFC) on
-//! the server.
+//! the server. Each line found is matched again here as the local search
+//! reads it, so the tools never add a hit the local search would not make.
+//!
+//! Where the `grep` fallback differs more (`rg` and `find` match local):
+//! it walks into other filesystems and into hidden folders (their names
+//! are dropped here); `foo$` misses a CRLF line; a file whose NUL comes
+//! late keeps the lines found before it (`rg` drops the file); without
+//! `--null` a name holding a newline is read as two. `rg`'s lines of a
+//! file are held until the next file starts (to drop a binary one whole),
+//! so the last file's lines show when the search ends.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -1096,9 +1105,14 @@ mod tests {
             // an `rg` that would run for a minute
             let bin = tempfile::tempdir().unwrap();
             let rg = bin.path().join("rg");
-            std::fs::write(&rg, "#!/bin/sh\nexec sleep 60\n").unwrap();
+            // written under another name and renamed: no fd open for
+            // writing on the file run (a fork elsewhere would hold it:
+            // "text file busy")
+            let tmp = bin.path().join("rg.tmp");
+            std::fs::write(&tmp, "#!/bin/sh\nexec sleep 60\n").unwrap();
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &rg).unwrap();
             let dir = tree();
             let path = format!(
                 "{}:{}",
@@ -1120,9 +1134,21 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            // read on a thread: a script that fails says nothing, and the
+            // test must not hang on it
             let mut out = child.stdout.take().unwrap();
-            let mut head = [0u8; 13];
-            out.read_exact(&mut head).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut head = [0u8; 13];
+                let got = out.read_exact(&mut head).map(|_| head);
+                let mut rest = Vec::new();
+                let _ = tx.send(got.map_err(|e| e.to_string()));
+                // stdout closes once the fake rg (`sleep`) is gone
+                let _ = out.read_to_end(&mut rest);
+                let _ = tx.send(Ok([0u8; 13]));
+            });
+            let wait = std::time::Duration::from_secs(10);
+            let head = rx.recv_timeout(wait).expect("no header in time").unwrap();
             assert_eq!(&head, b"hdir-grep:rg\n");
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(child.try_wait().unwrap().is_none(), "still searching");
@@ -1135,9 +1161,8 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            // and the fake rg (`sleep`) is gone: stdout closes
-            let mut rest = Vec::new();
-            out.read_to_end(&mut rest).unwrap();
+            let closed = rx.recv_timeout(wait);
+            assert!(closed.is_ok(), "stdout still open: the fake rg runs on");
         }
 
         #[test]
