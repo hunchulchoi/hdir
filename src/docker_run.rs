@@ -43,7 +43,7 @@ pub trait Transport: Send + Sync {
     /// Which docker this is, for telling that two panes act on the same
     /// containers: this computer, or a server's address.
     fn scope(&self) -> String {
-        "local".into()
+        "\0local".into()
     }
 }
 
@@ -162,6 +162,11 @@ impl Transport for RemoteTransport {
             cancel,
             limit,
         ) {
+            // the program's SIGPIPE is the cut only when all the cap came
+            Ok(mut out) if out.code == Some(141) && out.stdout.len() >= OUTPUT_CAP => {
+                out.code = Some(0);
+                out
+            }
             Ok(out) => out,
             Err(why) => CmdOutput {
                 code: None,
@@ -195,7 +200,9 @@ impl Transport for RemoteTransport {
     }
 
     fn scope(&self) -> String {
-        self.session.target.host.clone()
+        let t = &self.session.target;
+        // NUL parts: no alias or user name can spell the local scope
+        format!("ssh\0{}\0{}", t.host, t.port.map_or(0, u32::from))
     }
 }
 
@@ -240,17 +247,25 @@ pub fn run_capped(
     fn read_capped(
         pipe: Option<impl Read + Send + 'static>,
         cap: usize,
+        full: Option<Arc<AtomicBool>>,
     ) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(p) = pipe {
                 let _ = p.take(cap as u64).read_to_end(&mut buf);
             }
+            if let Some(f) = full
+                && buf.len() >= cap
+            {
+                f.store(true, Ordering::SeqCst);
+            }
             buf
         })
     }
-    let out = read_capped(child.stdout.take(), cap);
-    let err = read_capped(child.stderr.take(), cap);
+    // set by the reader only when it got the whole cap
+    let capped = Arc::new(AtomicBool::new(false));
+    let out = read_capped(child.stdout.take(), cap, Some(Arc::clone(&capped)));
+    let err = read_capped(child.stderr.take(), cap, None);
     let kill = |child: &mut std::process::Child| {
         #[cfg(unix)]
         // SAFETY: a signal to the group of our own child
@@ -266,13 +281,7 @@ pub fn run_capped(
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
-            Ok(None) if out.is_finished() => {
-                // the cap was reached (or stdout closed first: then it ends
-                // by itself in a moment)
-                std::thread::sleep(Duration::from_millis(20));
-                if let Ok(Some(st)) = child.try_wait() {
-                    break Some(st);
-                }
+            Ok(None) if capped.load(Ordering::SeqCst) => {
                 cut = true;
                 kill(&mut child);
                 break None;
@@ -301,7 +310,9 @@ pub fn run_capped(
     }
     CmdOutput {
         // a child that ended on the broken pipe the cap made is a cut, too
-        code: if cut || (why.is_none() && stdout.len() >= cap) {
+        code: if cut
+            || (why.is_none() && stdout.len() >= cap && status.is_some_and(|s| s.code().is_none()))
+        {
             Some(0)
         } else {
             status.and_then(|s| s.code())
@@ -587,6 +598,18 @@ mod tests {
         }
 
         #[test]
+        fn a_program_that_closes_stdout_and_then_fails_is_a_failure() {
+            let out = run_capped(
+                &sh("exec >&-; echo bad >&2; sleep 0.2; exit 1"),
+                LIST_TIMEOUT,
+                &never(),
+                1000,
+            );
+            assert_eq!(out.code, Some(1));
+            assert_eq!(out.stderr, b"bad\n");
+        }
+
+        #[test]
         fn a_program_that_is_not_there_is_a_spawn_failure() {
             let argv = vec![OsString::from("/nonexistent/hdir-no-such-tool")];
             let out = run_capped(&argv, LIST_TIMEOUT, &never(), 1000);
@@ -627,11 +650,47 @@ mod tests {
     }
 
     #[test]
-    fn a_server_s_scope_is_its_address() {
+    fn a_server_s_scope_is_its_user_host_and_port_and_never_the_local_one() {
         let (_c, t) = remote(|_| testutil::ok(""));
-        assert_eq!(t.scope(), "prod-web");
         let l = LocalTransport::with_lookup(DockerConfig::default(), lookup(&[]));
-        assert_eq!(l.scope(), "local");
+        assert_eq!(l.scope(), "\0local");
+        assert_ne!(t.scope(), l.scope());
+        assert!(t.scope().contains("prod-web"));
+        // a server aliased "local" is not this computer
+        let cmd = FakeCmd::new(|_| testutil::ok(""));
+        let session = Arc::new(RemoteSession::new(
+            "local".into(),
+            crate::remote::SshTarget {
+                host: "local".into(),
+                port: Some(2222),
+                control_path: "/tmp/x".into(),
+            },
+            crate::remote::RemoteOs::Linux,
+            crate::remote::ScpMode::Sftp,
+            cmd,
+        ));
+        let r = RemoteTransport::new(session, &DockerConfig::default(), vec![]);
+        assert_ne!(r.scope(), l.scope());
+        assert!(r.scope().contains("2222"), "{}", r.scope());
+        let (_c, same_host_other_port) = remote(|_| testutil::ok(""));
+        assert_ne!(r.scope(), same_host_other_port.scope());
+    }
+
+    #[test]
+    fn a_remote_cut_is_told_by_the_bytes_and_any_other_141_is_a_failure() {
+        let cap = crate::docker::OUTPUT_CAP;
+        let full = "x".repeat(cap);
+        let (_c, t) = remote(move |_| CmdOutput {
+            code: Some(141),
+            stdout: full.clone().into_bytes(),
+            stderr: Vec::new(),
+        });
+        let out = t.run(&crate::docker::ps_args(), LIST_TIMEOUT, &never());
+        assert_eq!(out.code, Some(0), "a full cap is a cut");
+        let (_c, t) = remote(|_| testutil::fail(141, "head: not found\n"));
+        let out = t.run(&crate::docker::ps_args(), LIST_TIMEOUT, &never());
+        assert_eq!(out.code, Some(141));
+        assert!(matches!(fetch(&t, &never()), Err(DockerError::Other(_))));
     }
 
     #[test]

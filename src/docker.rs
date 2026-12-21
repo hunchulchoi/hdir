@@ -480,11 +480,13 @@ fn remote_script_in(
     let run = match mode {
         Mode::Plain => format!("exec \"$D\" {words}"),
         // the program's status goes down fd 3 into the substitution, its
-        // output through `head` to the real stdout (fd 4); `head` ending
-        // first is a SIGPIPE (141) for the program: the cut, not a failure
+        // output through `head` to the real stdout (fd 4). A cut is a
+        // SIGPIPE (141) for the program, but 141 alone proves nothing (a
+        // `head` that is missing dies the same way): the reader calls it a
+        // cut only when it got the whole cap
         Mode::Capped(cap) => format!(
             "exec 4>&1; r=$({{ {{ \"$D\" {words}; echo $? >&3; }} | head -c {cap} >&4; }} 3>&1); \
-case $r in 141) r=0;; esac; exit ${{r:-1}}"
+exit ${{r:-1}}"
         ),
         // the watcher holds stdin on fd 3: `read` is a builtin, and it
         // returns when ssh is gone; then the program is killed
@@ -804,13 +806,33 @@ mod tests {
             fake(t.path(), "docker", "exec yes line");
             let out = run_mode(Mode::Capped(1000), t.path());
             assert_eq!(out.stdout.len(), 1000, "cut at the cap");
-            assert_eq!(out.status.code(), Some(0), "a cut is not a failure");
+            // the program's own status (SIGPIPE): the reader decides by the
+            // bytes it got whether that was the cut
+            assert_eq!(out.status.code(), Some(141));
             // short output passes whole, the status is the program's
             fake(t.path(), "docker", "echo short; echo oops >&2; exit 3");
             let out = run_mode(Mode::Capped(1000), t.path());
             assert_eq!(String::from_utf8_lossy(&out.stdout), "short\n");
             assert_eq!(String::from_utf8_lossy(&out.stderr), "oops\n");
             assert_eq!(out.status.code(), Some(3));
+        }
+
+        #[test]
+        fn a_head_that_is_missing_or_dies_early_is_not_a_cut() {
+            let t = tempfile::tempdir().unwrap();
+            // builtins only: no `yes`, so no `head` needed to run it
+            fake(t.path(), "docker", "while :; do echo line; done");
+            // absent: only the folder with the fake docker is on PATH
+            let s = String::from_utf8(remote_script_in(None, &v(&["ps"]), "", Mode::Capped(1000)))
+                .unwrap();
+            let out = run(&s, t.path());
+            assert!(out.stdout.is_empty());
+            assert_ne!(out.status.code(), Some(0), "not a success");
+            // a head that ends at once
+            fake(t.path(), "head", "exit 0");
+            let out = run_mode(Mode::Capped(1000), t.path());
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.status.code(), Some(141), "the real status stays");
         }
 
         #[test]
