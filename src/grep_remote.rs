@@ -94,17 +94,23 @@ fn cmd(dir: &[u8], text: Option<&str>, flags: Flags, hidden: bool, rg: bool) -> 
     let q = sh_quote(dir);
     let cap = (PER_FILE + 1).to_string();
     let search: Vec<u8> = match text {
-        None => {
-            b"echo hdir-grep:find; find . -mindepth 1 \\( -type d -exec printf 'd%s\\0' {} + \\) \
--o -exec printf 'f%s\\0' {} + &"
-                .to_vec()
-        }
+        None => [
+            b"echo hdir-grep:find; find . -xdev -mindepth 1 ".as_slice(),
+            // hidden names are dropped here anyway: not walked into
+            if hidden {
+                b""
+            } else {
+                b"\\( -name '.?*' -prune \\) -o "
+            },
+            b"\\( -type d -exec printf 'd%s\\0' {} + \\) -o -exec printf 'f%s\\0' {} + &",
+        ]
+        .concat(),
         Some(text) => {
             let pat = sh_quote(text.as_bytes());
             let case = if flags.case { "" } else { " -i" };
             let rg_line = [
                 b"echo hdir-grep:rg; rg --no-config --no-ignore --null --line-number --with-filename \
---no-heading --color=never --max-filesize=64M --max-count="
+--no-heading --color=never --crlf --one-file-system --max-filesize=64M --max-count="
                     .as_slice(),
                 cap.as_bytes(),
                 if hidden { b" --hidden" } else { b"" },
@@ -187,6 +193,8 @@ pub struct Rec {
     pub line: Option<usize>,
     pub text: Vec<u8>,
     pub is_dir: bool,
+    /// The line was longer than [`RECORD_MAX`]: `text` is its head.
+    pub cut: bool,
 }
 
 /// Reads the output, in pieces as they come, into [`Rec`]s.
@@ -197,10 +205,17 @@ pub struct Reader {
     /// nothing more).
     started: bool,
     buf: Vec<u8>,
+    /// Where the unread part of `buf` starts (`buf` is compacted once per
+    /// push, not once per record).
+    pos: usize,
     /// The path of a record whose line is still to come.
     path: Option<Vec<u8>>,
     /// The head of a record too long, while its rest is skipped.
     over: Option<Vec<u8>>,
+    /// `rg`: the lines of the file being read, held until the next file
+    /// starts (rg prints a file's lines together): a NUL found after them
+    /// makes it a binary file, which the local search skips whole.
+    held: Vec<Rec>,
 }
 
 impl Reader {
@@ -211,72 +226,93 @@ impl Reader {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Rec> {
         let mut out = Vec::new();
         self.buf.extend_from_slice(bytes);
+        self.read(&mut out);
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        out
+    }
+
+    /// The output ended: what is still held.
+    pub fn finish(&mut self) -> Vec<Rec> {
+        std::mem::take(&mut self.held)
+    }
+
+    fn read(&mut self, out: &mut Vec<Rec>) {
         loop {
             if !self.started {
                 let Some(head) = self.take(b'\n') else {
-                    return out;
+                    return;
                 };
                 self.started = true;
                 self.mode = Mode::of(&head);
                 continue;
             }
             let Some(mode) = self.mode else {
-                self.buf.clear();
-                return out;
+                self.pos = self.buf.len();
+                return;
             };
             let rec = match mode {
                 Mode::Rg | Mode::Nul => {
                     if self.path.is_none() {
                         // rg's note on a binary file it stopped reading
                         // ("path: WARNING: stopped searching binary file
-                        // ...", no NUL) is no record: dropped whole. A
-                        // name may hold a newline, so only that note.
-                        let nul = self.buf.iter().position(|&b| b == 0);
-                        let nl = self.buf.iter().position(|&b| b == b'\n');
-                        let note = |nl: &usize| {
+                        // ...", no NUL) is no record: it drops the lines
+                        // held for that file. A name may hold a newline,
+                        // so only that note.
+                        let rest = &self.buf[self.pos..];
+                        let nul = rest.iter().position(|&b| b == 0);
+                        let nl = rest.iter().position(|&b| b == b'\n');
+                        let note = nl.filter(|&nl| {
                             mode == Mode::Rg
-                                && nul.is_none_or(|z| *nl < z)
-                                && self.buf[..*nl].windows(NOTE.len()).any(|w| w == NOTE)
-                        };
-                        if let Some(nl) = nl.filter(note) {
-                            self.buf.drain(..=nl);
+                                && nul.is_none_or(|z| nl < z)
+                                && find(&rest[..nl], NOTE).is_some()
+                        });
+                        if let Some(nl) = note {
+                            let at = find(&rest[..nl], NOTE).expect("just found");
+                            let path = rel(&rest[..at]);
+                            if self.held.first().is_some_and(|r| r.path == path) {
+                                self.held.clear();
+                            }
+                            self.pos += nl + 1;
                             self.over = None;
                             continue;
                         }
                         match self.take(0) {
                             Some(p) => self.path = Some(p),
-                            None => return out,
+                            None => return,
                         }
                     }
                     let Some(rest) = self.take(b'\n') else {
-                        return out;
+                        return;
                     };
                     let path = self.path.take().expect("just read");
                     split_line(&rest).map(|(n, text)| Rec {
                         path: rel(&path),
                         line: Some(n),
+                        cut: text.len() >= RECORD_MAX - 32,
                         text: text.to_vec(),
                         is_dir: false,
                     })
                 }
                 Mode::Lines => {
                     let Some(rec) = self.take(b'\n') else {
-                        return out;
+                        return;
                     };
                     split_path_line(&rec).map(|(path, n, text)| Rec {
                         path: rel(path),
                         line: Some(n),
+                        cut: rec.len() >= RECORD_MAX,
                         text: text.to_vec(),
                         is_dir: false,
                     })
                 }
                 Mode::Bad => {
-                    self.buf.clear();
-                    return out;
+                    self.pos = self.buf.len();
+                    return;
                 }
                 Mode::Find => {
                     let Some(rec) = self.take(0) else {
-                        return out;
+                        return;
                     };
                     match rec.split_first() {
                         Some((&k, path)) if k == b'd' || k == b'f' => Some(Rec {
@@ -284,36 +320,49 @@ impl Reader {
                             line: None,
                             text: Vec::new(),
                             is_dir: k == b'd',
+                            cut: false,
                         }),
                         _ => None,
                     }
                 }
             };
-            if let Some(rec) = rec.filter(|r| !r.path.is_empty()) {
+            let Some(rec) = rec.filter(|r| !r.path.is_empty()) else {
+                continue;
+            };
+            if mode == Mode::Rg {
+                if self.held.first().is_some_and(|r| r.path != rec.path) {
+                    out.append(&mut self.held);
+                }
+                self.held.push(rec);
+            } else {
                 out.push(rec);
             }
         }
     }
 
-    /// What is in the buffer up to `delim` (taken out, without it). A record
-    /// that grows past [`RECORD_MAX`] keeps its head; the rest is dropped.
+    /// What is unread up to `delim` (taken, without it). A record longer
+    /// than [`RECORD_MAX`] keeps its head; the rest is dropped.
     fn take(&mut self, delim: u8) -> Option<Vec<u8>> {
-        if let Some(i) = self.buf.iter().position(|&b| b == delim) {
-            let mut got: Vec<u8> = self.buf.drain(..=i).collect();
-            got.pop();
-            return Some(match self.over.take() {
-                Some(head) => head,
-                None => got,
-            });
+        let rest = &self.buf[self.pos..];
+        if let Some(i) = rest.iter().position(|&b| b == delim) {
+            let got = rest[..i.min(RECORD_MAX)].to_vec();
+            self.pos += i + 1;
+            let got = self.over.take().unwrap_or(got);
+            return Some(got);
         }
-        if self.buf.len() > RECORD_MAX {
+        if rest.len() > RECORD_MAX {
             if self.over.is_none() {
-                self.over = Some(self.buf[..RECORD_MAX].to_vec());
+                self.over = Some(rest[..RECORD_MAX].to_vec());
             }
-            self.buf.clear();
+            self.pos = self.buf.len();
         }
         None
     }
+}
+
+/// Where `needle` first is in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `./a/b` as `a/b`; `.` (the folder itself) as nothing.
@@ -381,6 +430,12 @@ impl Builder {
         let name = String::from_utf8_lossy(parts.last()?);
         if !self.name.filters(&name, rec.is_dir) {
             return None;
+        }
+        // the line as the local search reads it (no `\r`, composed) must
+        // match too: the server's tool may differ (`a.` takes the `\r`
+        // of a CRLF line; a text with a newline is two patterns to grep)
+        if let (Some(_), Some(nd), false) = (rec.line, &self.needle, rec.cut) {
+            nd.first(&crate::search::line_text(&rec.text))?;
         }
         let line = match rec.line {
             None => None,
@@ -482,12 +537,15 @@ pub(crate) fn run(
     let (mut found, mut capped) = (0usize, false);
     let mut buf = vec![0u8; CHUNK];
     let mut told = false;
-    'read: loop {
-        let n = match stdout.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+    let mut ended = false;
+    'read: while !ended {
+        let recs = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                ended = true;
+                reader.finish()
+            }
+            Ok(n) => reader.push(&buf[..n]),
         };
-        let recs = reader.push(&buf[..n]);
         if let (false, Some(mode)) = (told, reader.mode()) {
             told = true;
             send(Msg::Tool(mode.tool()));
@@ -565,8 +623,11 @@ pub fn window_cmd(path: &[u8], line: usize) -> (Vec<u8>, usize) {
 /// cut is left out).
 pub fn window_lines(out: &[u8]) -> Vec<String> {
     let mut lines: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
-    // the piece after the last newline: empty, or cut by the cap
-    lines.pop();
+    // the piece after the last newline: empty, a last line without one,
+    // or a line the cap cut
+    if lines.last().is_some_and(|l| l.is_empty()) || out.len() >= WINDOW_BYTES {
+        lines.pop();
+    }
     lines
         .into_iter()
         .map(|l| {
@@ -615,6 +676,7 @@ mod tests {
         for part in out.chunks(step) {
             recs.extend(r.push(part));
         }
+        recs.extend(r.finish());
         (r.mode(), recs)
     }
 
@@ -686,16 +748,57 @@ mod tests {
     }
 
     #[test]
+    fn a_crlf_line_matches_as_the_local_search_reads_it() {
+        let re = |t: &str| Some(Needle::compile(t, true, false).unwrap());
+        // the server's grep: `a.` took the `\r`; locally the line is `xa`
+        let mut b = Builder::new(Matcher::new("*"), false, re("a."));
+        assert!(b.hit(rec("f", Some(1), "xa\r")).is_none());
+        assert!(b.hit(rec("f", Some(2), "xab\r")).is_some());
+        // a newline in the text: grep reads two patterns, no line holds it
+        let mut b = Builder::new(Matcher::new("*"), false, needle("a\nb"));
+        assert!(b.hit(rec("f", Some(1), "a")).is_none());
+        // a line cut to its head is kept as the server found it
+        let mut b = Builder::new(Matcher::new("*"), false, needle("zzz"));
+        let cut = Rec {
+            cut: true,
+            ..rec("f", Some(1), "aaa")
+        };
+        assert!(b.hit(cut).is_some());
+    }
+
+    #[test]
+    fn many_short_records_in_one_piece_read_in_one_pass() {
+        let mut out = b"hdir-grep:rg\n".to_vec();
+        for i in 0..50_000 {
+            out.extend(format!("./f{}\x00{}:x\n", i % 7, i + 1).as_bytes());
+        }
+        let t = std::time::Instant::now();
+        let (_, recs) = read(&out, out.len());
+        assert_eq!(recs.len(), 50_000);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn window_lines_keep_a_last_line_without_a_newline() {
+        assert_eq!(window_lines(b"a\r\nb\nc"), ["a", "b", "c"]);
+        assert_eq!(window_lines(b"a\nb\n"), ["a", "b"]);
+        let mut big = vec![b'x'; WINDOW_BYTES - 2];
+        big.extend(b"\nyy");
+        assert_eq!(window_lines(&big).len(), 1, "the cut line is left out");
+    }
+
+    #[test]
     fn a_line_without_a_nul_is_a_note_not_a_record() {
         let out =
             b"hdir-grep:rg\n./a\x001:x\n./a: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 9)\n./b\x002:y\n";
         for step in [1, 5, 100] {
             let (_, recs) = read(out, step);
-            assert_eq!(
-                texts(&recs),
-                [t("a", Some(1), "x", false), t("b", Some(2), "y", false)],
-                "{step}"
-            );
+            // the note says `a` is binary: its lines go, as locally
+            assert_eq!(texts(&recs), [t("b", Some(2), "y", false)], "{step}");
         }
     }
 
@@ -719,6 +822,7 @@ mod tests {
             line,
             text: text.as_bytes().to_vec(),
             is_dir: false,
+            cut: false,
         }
     }
 
@@ -919,11 +1023,121 @@ mod tests {
             for rg in each_tool() {
                 let got = grep(dir.path(), "needle", Flags::default(), rg);
                 assert!(got.contains(&("ok.txt".to_string(), 1)), "rg {rg}: {got:?}");
-                assert!(
-                    got.iter().all(|(p, _)| p == "ok.txt" || p == "late.bin"),
-                    "rg {rg}: {got:?}"
+                // rg: a binary file is skipped whole, as locally (grep may
+                // keep the lines it printed before the NUL)
+                let allowed = |p: &str| p == "ok.txt" || (!rg && p == "late.bin");
+                assert!(got.iter().all(|(p, _)| allowed(p)), "rg {rg}: {got:?}");
+            }
+        }
+
+        /// What the search finds as hits (reader and builder).
+        fn hits(dir: &std::path::Path, text: &str, flags: Flags, rg: bool) -> Vec<(String, usize)> {
+            let (out, _) = run(&cmd(
+                dir.as_os_str().as_bytes(),
+                Some(text),
+                flags,
+                false,
+                rg,
+            ));
+            let (_, recs) = read(&out, 1000);
+            let nd = Needle::compile(text, flags.regex, flags.case).ok();
+            let mut b = Builder::new(Matcher::new("*"), false, nd);
+            let mut got: Vec<_> = recs
+                .into_iter()
+                .filter_map(|r| b.hit(r))
+                .map(|h| (h.rel.to_string_lossy().into_owned(), h.line.unwrap().0))
+                .collect();
+            got.sort();
+            got
+        }
+
+        #[test]
+        fn crlf_files_match_as_they_do_locally() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("w.txt"), "foo\r\nxa\r\nb\r\n").unwrap();
+            let re = Flags {
+                regex: true,
+                case: false,
+            };
+            for rg in each_tool() {
+                assert!(hits(dir.path(), "a.", re, rg).is_empty(), "rg {rg}");
+                assert_eq!(hits(dir.path(), "^b", re, rg), [("w.txt".to_string(), 3)]);
+            }
+            if each_tool().contains(&true) {
+                assert_eq!(
+                    hits(dir.path(), "foo$", re, true),
+                    [("w.txt".to_string(), 1)]
                 );
             }
+        }
+
+        #[test]
+        fn a_name_search_does_not_walk_into_hidden_folders() {
+            let dir = tree();
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            std::fs::write(dir.path().join(".git/x"), "").unwrap();
+            let names = |hidden: bool| {
+                let (out, _) = run(&cmd(
+                    dir.path().as_os_str().as_bytes(),
+                    None,
+                    Flags::default(),
+                    hidden,
+                    true,
+                ));
+                let (_, recs) = read(&out, 1000);
+                texts(&recs).into_iter().map(|r| r.0).collect::<Vec<_>>()
+            };
+            assert!(!names(false).iter().any(|n| n.starts_with(".git")));
+            assert!(names(true).contains(&".git/x".to_string()));
+        }
+
+        #[test]
+        fn closing_stdin_stops_the_search_on_the_server() {
+            // an `rg` that would run for a minute
+            let bin = tempfile::tempdir().unwrap();
+            let rg = bin.path().join("rg");
+            std::fs::write(&rg, "#!/bin/sh\nexec sleep 60\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let dir = tree();
+            let path = format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let c = grep_cmd(
+                dir.path().as_os_str().as_bytes(),
+                Some("x"),
+                Flags::default(),
+                false,
+            );
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&c))
+                .env("PATH", path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut out = child.stdout.take().unwrap();
+            let mut head = [0u8; 13];
+            out.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"hdir-grep:rg\n");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(child.try_wait().unwrap().is_none(), "still searching");
+            drop(child.stdin.take());
+            let t = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(10),
+                    "the search ran on"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // and the fake rg (`sleep`) is gone: stdout closes
+            let mut rest = Vec::new();
+            out.read_to_end(&mut rest).unwrap();
         }
 
         #[test]
