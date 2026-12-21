@@ -1,0 +1,454 @@
+//! Extended attributes for the properties popup (macOS and Linux).
+//!
+//! The name list parser and the value display are pure; [`list`] reads the
+//! file's own attributes (never through a link) and is blocking: run it on a
+//! worker.
+
+/// Attributes listed at most; the rest is counted.
+pub const MAX_ATTRS: usize = 32;
+/// Values read only up to this many bytes (a larger one shows its size).
+pub const MAX_VALUE_BYTES: usize = 4096;
+
+/// One attribute: name, value size and the value when it is short text (or
+/// a decoded macOS value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Xattr {
+    pub name: String,
+    pub size: usize,
+    pub value: Option<String>,
+}
+
+/// What [`list`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub attrs: Vec<Xattr>,
+    /// Attributes beyond [`MAX_ATTRS`].
+    pub more: usize,
+}
+
+/// The NUL-terminated names `listxattr` returns.
+pub fn parse_names(buf: &[u8]) -> Vec<String> {
+    buf.split(|&b| b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect()
+}
+
+const WHERE_FROMS: &str = "com.apple.metadata:kMDItemWhereFroms";
+
+/// The value as text to show, or `None` when it is not short printable text.
+pub fn describe_value(name: &str, bytes: &[u8]) -> Option<String> {
+    if name == WHERE_FROMS
+        && let Some(urls) = where_froms(bytes)
+    {
+        return Some(urls.join(", "));
+    }
+    // a value written as a C string carries its NUL
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.chars().any(char::is_control)).then(|| text.to_string())
+}
+
+/// URLs shown at most from one plist.
+const MAX_URLS: usize = 16;
+
+/// The URLs of a `kMDItemWhereFroms` binary plist (an array of strings).
+/// Only what that value needs is parsed: a top array of ASCII and UTF-16
+/// strings. Anything else, or any bad offset, is `None`.
+pub fn where_froms(plist: &[u8]) -> Option<Vec<String>> {
+    if plist.len() < 8 + 32 || !plist.starts_with(b"bplist00") {
+        return None;
+    }
+    let trailer = &plist[plist.len() - 32..];
+    let off_size = usize::from(trailer[6]);
+    let ref_size = usize::from(trailer[7]);
+    let count = be(&trailer[8..16])?;
+    let top = be(&trailer[16..24])?;
+    let table = be(&trailer[24..32])?;
+    if !(1..=8).contains(&off_size) || !(1..=8).contains(&ref_size) || top >= count {
+        return None;
+    }
+    let body_end = plist.len() - 32;
+    let offset_of = |idx: usize| -> Option<usize> {
+        if idx >= count {
+            return None;
+        }
+        let at = table.checked_add(idx.checked_mul(off_size)?)?;
+        let o = be(plist.get(at..at.checked_add(off_size)?)?)?;
+        (o < body_end).then_some(o)
+    };
+    let (marker, mut at, n) = header(plist, offset_of(top)?, body_end)?;
+    if marker >> 4 != 0xA || n > 1024 {
+        return None;
+    }
+    let mut urls = Vec::new();
+    for _ in 0..n.min(MAX_URLS) {
+        let r = be(plist.get(at..at.checked_add(ref_size)?)?)?;
+        at += ref_size;
+        let (m, start, len) = header(plist, offset_of(r)?, body_end)?;
+        let s = match m >> 4 {
+            0x5 => String::from_utf8(plist.get(start..start.checked_add(len)?)?.to_vec()).ok()?,
+            0x6 => {
+                let raw = plist.get(start..start.checked_add(len.checked_mul(2)?)?)?;
+                let units: Vec<u16> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                String::from_utf16(&units).ok()?
+            }
+            _ => return None,
+        };
+        if s.chars().any(char::is_control) {
+            return None;
+        }
+        urls.push(s);
+    }
+    Some(urls)
+}
+
+/// A big-endian unsigned number of 1 to 8 bytes.
+fn be(b: &[u8]) -> Option<usize> {
+    if b.is_empty() || b.len() > 8 {
+        return None;
+    }
+    let n = b.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+    usize::try_from(n).ok()
+}
+
+/// An object's marker, where its data starts and its count (strings,
+/// arrays): a count of 15 is followed by an integer object.
+fn header(data: &[u8], at: usize, end: usize) -> Option<(u8, usize, usize)> {
+    let marker = *data.get(at)?;
+    let low = usize::from(marker & 0xF);
+    if low != 0xF {
+        return Some((marker, at + 1, low));
+    }
+    let int = *data.get(at + 1)?;
+    if int >> 4 != 0x1 || int & 0xF > 3 {
+        return None;
+    }
+    let w = 1usize << (int & 0xF);
+    let n = be(data.get(at + 2..at + 2 + w)?)?;
+    (at + 2 + w <= end).then_some((marker, at + 2 + w, n))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sys {
+    use std::ffi::CStr;
+
+    /// `listxattr` of the file itself (never through a link): the byte count
+    /// needed when `buf` is empty, else the bytes written.
+    pub fn list(path: &CStr, buf: &mut [u8]) -> Option<usize> {
+        let (p, n) = if buf.is_empty() {
+            (std::ptr::null_mut(), 0)
+        } else {
+            (buf.as_mut_ptr().cast(), buf.len())
+        };
+        // SAFETY: `path` is NUL-terminated; `p` is null with size 0 or `buf`.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::listxattr(path.as_ptr(), p, n, libc::XATTR_NOFOLLOW) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::llistxattr(path.as_ptr(), p, n) };
+        usize::try_from(rc).ok()
+    }
+
+    /// `getxattr`, same convention as [`list`].
+    pub fn get(path: &CStr, name: &CStr, buf: &mut [u8]) -> Option<usize> {
+        let (p, n) = if buf.is_empty() {
+            (std::ptr::null_mut(), 0)
+        } else {
+            (buf.as_mut_ptr().cast(), buf.len())
+        };
+        // SAFETY: both names are NUL-terminated; `p` is null with size 0 or `buf`.
+        #[cfg(target_os = "macos")]
+        let rc =
+            unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), p, n, 0, libc::XATTR_NOFOLLOW) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), p, n) };
+        usize::try_from(rc).ok()
+    }
+}
+
+/// The extended attributes of `path` (a link itself, not its target). Any
+/// error (not supported here, no permission) is "none".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn list(path: &std::path::Path) -> Found {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return Found::default();
+    };
+    // names of a file are few; a huge list is cut (and then so is the count)
+    const MAX_NAME_BYTES: usize = 64 * 1024;
+    let Some(need) = sys::list(&cpath, &mut []) else {
+        return Found::default();
+    };
+    if need == 0 {
+        return Found::default();
+    }
+    let mut buf = vec![0u8; need.min(MAX_NAME_BYTES)];
+    let Some(got) = sys::list(&cpath, &mut buf) else {
+        return Found::default();
+    };
+    buf.truncate(got);
+    let mut names = parse_names(&buf);
+    names.sort();
+    let more = names.len().saturating_sub(MAX_ATTRS);
+    names.truncate(MAX_ATTRS);
+    let attrs = names
+        .into_iter()
+        .filter_map(|name| {
+            // a name with a NUL cannot come from the parser; a lossy one
+            // cannot be asked for again, so it shows its size only
+            let cname = CString::new(name.as_bytes()).ok()?;
+            let size = sys::get(&cpath, &cname, &mut [])?;
+            let value = (size <= MAX_VALUE_BYTES)
+                .then(|| {
+                    let mut v = vec![0u8; size];
+                    let n = if size == 0 {
+                        0
+                    } else {
+                        sys::get(&cpath, &cname, &mut v)?
+                    };
+                    v.truncate(n);
+                    describe_value(&name, &v)
+                })
+                .flatten();
+            Some(Xattr { name, size, value })
+        })
+        .collect();
+    Found { attrs, more }
+}
+
+/// The extended attributes of `path`: not read on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn list(path: &std::path::Path) -> Found {
+    let _ = path;
+    Found::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_split_at_nul_and_empties_dropped() {
+        assert_eq!(
+            parse_names("user.a\0com.apple.quarantine\0한글 이름\0".as_bytes()),
+            vec!["user.a", "com.apple.quarantine", "한글 이름"]
+        );
+        assert_eq!(parse_names(b""), Vec::<String>::new());
+        assert_eq!(parse_names(b"\0\0x\0\0"), vec!["x"]);
+        // no final NUL: the last name still counts
+        assert_eq!(parse_names(b"a\0b"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn a_non_utf8_name_is_shown_lossy() {
+        assert_eq!(parse_names(b"user.\xff\0"), vec!["user.\u{fffd}"]);
+    }
+
+    #[test]
+    fn short_printable_text_is_shown_and_binary_is_not() {
+        assert_eq!(
+            describe_value("user.test", b"hello world"),
+            Some("hello world".into())
+        );
+        assert_eq!(
+            describe_value("user.k", "한글".as_bytes()),
+            Some("한글".into())
+        );
+        assert_eq!(describe_value("user.b", b"\x00\x01\x02"), None);
+        assert_eq!(describe_value("user.b", b"a\x1b[31m"), None);
+        assert_eq!(describe_value("user.n", b"line\nbreak"), None);
+        assert_eq!(describe_value("user.e", b""), Some(String::new()));
+        assert_eq!(describe_value("user.f", b"\xff\xfe"), None);
+    }
+
+    #[test]
+    fn a_trailing_nul_of_a_c_string_value_is_dropped() {
+        assert_eq!(describe_value("user.c", b"text\0"), Some("text".into()));
+    }
+
+    #[test]
+    fn the_quarantine_value_is_shown_as_its_text() {
+        assert_eq!(
+            describe_value("com.apple.quarantine", b"0083;5f1e2d3c;Safari;A1B2-C3D4"),
+            Some("0083;5f1e2d3c;Safari;A1B2-C3D4".into())
+        );
+    }
+
+    /// A binary plist of `["http://a.example/x", "https://b.example/ü"]`
+    /// (the second one is UTF-16).
+    fn plist() -> Vec<u8> {
+        let mut b = b"bplist00".to_vec();
+        let mut offs = Vec::new();
+        // object 0: the array of refs 1 and 2
+        offs.push(b.len());
+        b.extend([0xA2, 1, 2]);
+        // object 1: ASCII string
+        offs.push(b.len());
+        let s1 = b"http://a.example/x";
+        b.extend([0x5F, 0x10, s1.len() as u8]); // 15+: the count follows as an int
+        b.extend(s1);
+        // object 2: UTF-16BE string
+        offs.push(b.len());
+        let s2: Vec<u16> = "https://b.example/ü".encode_utf16().collect();
+        b.extend([0x6F, 0x10, s2.len() as u8]);
+        for u in s2 {
+            b.extend(u.to_be_bytes());
+        }
+        let table = b.len();
+        for o in &offs {
+            b.push(*o as u8);
+        }
+        // trailer: 6 unused, offset size, ref size, objects, top, table offset
+        b.extend([0u8; 6]);
+        b.extend([1, 1]);
+        b.extend(3u64.to_be_bytes());
+        b.extend(0u64.to_be_bytes());
+        b.extend((table as u64).to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn where_froms_reads_the_urls_of_a_binary_plist() {
+        assert_eq!(
+            where_froms(&plist()),
+            Some(vec![
+                "http://a.example/x".to_string(),
+                "https://b.example/ü".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn where_froms_gives_up_on_anything_else() {
+        assert_eq!(where_froms(b""), None);
+        assert_eq!(where_froms(b"not a plist at all, really not......"), None);
+        let mut cut = plist();
+        cut.truncate(cut.len() - 5);
+        assert_eq!(where_froms(&cut), None);
+        // an offset pointing outside the data
+        let mut bad = plist();
+        let n = bad.len();
+        bad[n - 1] = 0xff;
+        assert_eq!(where_froms(&bad), None);
+    }
+
+    #[test]
+    fn the_where_froms_value_is_shown_as_its_urls() {
+        assert_eq!(
+            describe_value("com.apple.metadata:kMDItemWhereFroms", &plist()),
+            Some("http://a.example/x, https://b.example/ü".into())
+        );
+    }
+
+    #[cfg(unix)]
+    mod real {
+        use super::*;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        fn set(path: &std::path::Path, name: &str, value: &[u8]) -> bool {
+            let p = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let n = CString::new(name).unwrap();
+            // SAFETY: valid NUL-terminated strings and a buffer of `len` bytes.
+            #[cfg(target_os = "macos")]
+            let rc = unsafe {
+                libc::setxattr(
+                    p.as_ptr(),
+                    n.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let rc = unsafe {
+                libc::setxattr(
+                    p.as_ptr(),
+                    n.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            rc == 0
+        }
+
+        #[test]
+        fn list_reads_names_sizes_and_short_values() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("with xattr 한글'q.txt");
+            std::fs::write(&f, "x").unwrap();
+            if !set(&f, "user.test", b"hello") {
+                eprintln!("skipped: no xattr support here");
+                return;
+            }
+            assert!(set(&f, "user.bin", &[0, 1, 2, 3]));
+            assert!(set(&f, "user.big", &vec![b'a'; MAX_VALUE_BYTES + 1]));
+            let found = list(&f);
+            let get = |n: &str| found.attrs.iter().find(|a| a.name == n).cloned();
+            assert_eq!(
+                get("user.test"),
+                Some(Xattr {
+                    name: "user.test".into(),
+                    size: 5,
+                    value: Some("hello".into())
+                })
+            );
+            assert_eq!(get("user.bin").unwrap().size, 4);
+            assert_eq!(get("user.bin").unwrap().value, None);
+            let big = get("user.big").unwrap();
+            assert_eq!(big.size, MAX_VALUE_BYTES + 1);
+            assert_eq!(big.value, None, "too large to read");
+            assert_eq!(found.more, 0);
+        }
+
+        #[test]
+        fn list_caps_the_count_and_says_how_many_more() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("many");
+            std::fs::write(&f, "x").unwrap();
+            if !set(&f, "user.n0", b"v") {
+                eprintln!("skipped: no xattr support here");
+                return;
+            }
+            for i in 1..(MAX_ATTRS + 5) {
+                assert!(set(&f, &format!("user.n{i}"), b"v"));
+            }
+            let found = list(&f);
+            let user = found.attrs.len() + found.more;
+            assert!(user >= MAX_ATTRS + 5);
+            assert_eq!(found.attrs.len(), MAX_ATTRS);
+            assert!(found.more >= 5);
+        }
+
+        #[test]
+        fn list_of_a_plain_file_or_a_missing_path_is_empty() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("plain");
+            std::fs::write(&f, "x").unwrap();
+            assert!(list(&f).attrs.iter().all(|a| !a.name.starts_with("user.")));
+            assert_eq!(list(&t.path().join("nope")), Found::default());
+        }
+
+        #[test]
+        fn list_does_not_follow_a_link() {
+            let t = tempfile::tempdir().unwrap();
+            let f = t.path().join("target");
+            std::fs::write(&f, "x").unwrap();
+            if !set(&f, "user.test", b"hello") {
+                eprintln!("skipped: no xattr support here");
+                return;
+            }
+            let l = t.path().join("link");
+            std::os::unix::fs::symlink(&f, &l).unwrap();
+            assert!(list(&l).attrs.iter().all(|a| a.name != "user.test"));
+        }
+    }
+}
