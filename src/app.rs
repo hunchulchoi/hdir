@@ -5647,6 +5647,11 @@ impl App {
                 false
             }
             Event::Resize(..) => true,
+            // no release will come for what was held: the bar goes plain
+            Event::FocusLost => {
+                self.release_modifiers();
+                true
+            }
             _ => false,
         }
     }
@@ -5656,6 +5661,7 @@ impl App {
         // did: bring them to the old form here, once
         // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
         // text field has no commands: there they stay Enter/Tab/Esc)
+        let held_mods = key.modifiers;
         let key = if self.typing_text() || !self.bound_here(&key) {
             crate::key_hints::legacy_ctrl(key)
         } else {
@@ -5667,7 +5673,7 @@ impl App {
         } else {
             key
         };
-        if self.hint_key(&key) {
+        if self.hint_key(&key, held_mods) {
             return;
         }
         self.settle_splash();

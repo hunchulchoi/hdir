@@ -134,14 +134,21 @@ impl App {
             || matches!(self.dialog, Some((Dialog::Input { .. }, _)))
     }
 
-    /// A key for the list before anything else sees it. `true` = used up
+    /// The terminal lost focus or was handed to a program: no modifier is
+    /// known to be down any more.
+    pub fn release_modifiers(&mut self) {
+        self.hints.release_all();
+    }
+
+    /// A key for the list before anything else sees it. `held_mods` are the
+    /// modifiers the terminal reported, before any rewrite of the key. `true` = used up
     /// (a modifier alone, a lock key, Esc closing the list).
-    pub(super) fn hint_key(&mut self, key: &KeyEvent) -> bool {
+    pub(super) fn hint_key(&mut self, key: &KeyEvent, held_mods: KeyModifiers) -> bool {
         if let KeyCode::Modifier(_) = key.code {
-            if let Some(flag) = key_hints::flag_of_code(key.code) {
+            if let KeyCode::Modifier(code) = key.code {
                 match key.kind {
-                    KeyEventKind::Release => self.hints.bar_up(flag),
-                    _ => self.hints.bar_down(flag),
+                    KeyEventKind::Release => self.hints.bar_up(code),
+                    _ => self.hints.bar_down(code),
                 }
             }
             if let Some(m) = Mod::of_code(key.code) {
@@ -163,7 +170,7 @@ impl App {
             // a dialog or the like opened meanwhile has the Esc
             return self.hint_context().is_some();
         }
-        self.hints.key_mods(key.modifiers);
+        self.hints.key_mods(held_mods);
         self.hints.other_key();
         false
     }

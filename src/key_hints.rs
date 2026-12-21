@@ -102,10 +102,18 @@ pub fn modifier_bindings(km: &Keymap, ctx: Context, m: Mod) -> Vec<(String, Stri
 /// function-key bar follows Shift; it has no popup list).
 pub fn flag_of_code(code: KeyCode) -> Option<KeyModifiers> {
     match code {
-        KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
-            Some(KeyModifiers::SHIFT)
-        }
-        _ => Mod::of_code(code).map(Mod::flag),
+        KeyCode::Modifier(m) => flag_of_modifier(m),
+        _ => None,
+    }
+}
+
+/// Alt, Ctrl or Shift (either side) as a flag.
+pub fn flag_of_modifier(m: ModifierKeyCode) -> Option<KeyModifiers> {
+    match m {
+        ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift => Some(KeyModifiers::SHIFT),
+        ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt => Some(KeyModifiers::ALT),
+        ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl => Some(KeyModifiers::CONTROL),
+        _ => None,
     }
 }
 
@@ -213,46 +221,51 @@ enum Shown {
 }
 
 /// The popup's state, driven by modifier events, keys and the clock.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Hints {
     held: Option<(Mod, Instant)>,
     /// A key was pressed while held: no popup until it is let go.
     suppressed: bool,
     shown: Option<Shown>,
-    /// Alt/Ctrl/Shift as the terminal reported them down, for the
-    /// function-key bar: no delay, no popup.
-    bar: KeyModifiers,
-}
-
-impl Default for Hints {
-    fn default() -> Self {
-        Hints {
-            held: None,
-            suppressed: false,
-            shown: None,
-            bar: KeyModifiers::NONE,
-        }
-    }
+    /// The Alt/Ctrl/Shift keys (each side on its own) the terminal reported
+    /// down, for the function-key bar: no delay, no popup.
+    bar: Vec<ModifierKeyCode>,
 }
 
 impl Hints {
-    /// The modifiers the function-key bar shows: the held ones, or the one
+    /// The modifiers the function-key bar shows: the held ones and the one
     /// of a list left open by an unbound key.
     pub fn bar_mods(&self) -> KeyModifiers {
+        let held = self
+            .bar
+            .iter()
+            .filter_map(|m| flag_of_modifier(*m))
+            .fold(KeyModifiers::NONE, |a, f| a | f);
         match self.shown {
-            Some(Shown::Sticky(m)) => m.flag(),
-            _ => self.bar,
+            Some(Shown::Sticky(m)) => held | m.flag(),
+            _ => held,
         }
     }
 
-    /// A modifier went down.
-    pub fn bar_down(&mut self, flag: KeyModifiers) {
-        self.bar |= flag;
+    /// A modifier key (one side) went down.
+    pub fn bar_down(&mut self, key: ModifierKeyCode) {
+        if !self.bar.contains(&key) {
+            self.bar.push(key);
+        }
     }
 
-    /// A modifier was let go.
-    pub fn bar_up(&mut self, flag: KeyModifiers) {
-        self.bar -= flag;
+    /// A modifier key (one side) was let go.
+    pub fn bar_up(&mut self, key: ModifierKeyCode) {
+        self.bar.retain(|k| *k != key);
+    }
+
+    /// Focus is gone (or the terminal was handed to a program): the releases
+    /// will never come. Nothing is held any more.
+    pub fn release_all(&mut self) {
+        self.bar.clear();
+        self.held = None;
+        self.suppressed = false;
+        self.shown.take_if(|s| matches!(s, Shown::Hold(_)));
     }
 
     /// The modifier whose list is on screen.
@@ -291,7 +304,8 @@ impl Hints {
     /// them it was let go (its release got lost). Returns whether the list
     /// closed.
     pub fn key_mods(&mut self, mods: KeyModifiers) -> bool {
-        self.bar &= mods;
+        self.bar
+            .retain(|k| flag_of_modifier(*k).is_none_or(|f| mods.contains(f)));
         match self.held {
             Some((m, _)) if !mods.contains(m.flag()) => self.up(m),
             _ => false,
@@ -765,31 +779,70 @@ mod tests {
     fn the_bar_modifiers_follow_press_and_release_without_a_delay() {
         let mut h = Hints::default();
         assert!(h.bar_mods().is_empty());
-        h.bar_down(KeyModifiers::SHIFT);
+        h.bar_down(ModifierKeyCode::LeftShift);
         assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
-        h.bar_down(KeyModifiers::CONTROL);
+        h.bar_down(ModifierKeyCode::LeftControl);
         assert_eq!(h.bar_mods(), KeyModifiers::SHIFT | KeyModifiers::CONTROL);
-        h.bar_up(KeyModifiers::SHIFT);
+        h.bar_up(ModifierKeyCode::LeftShift);
         assert_eq!(h.bar_mods(), KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn a_modifier_stays_held_while_either_side_is_down() {
+        let mut h = Hints::default();
+        h.bar_down(ModifierKeyCode::LeftShift);
+        h.bar_down(ModifierKeyCode::RightShift);
+        h.bar_up(ModifierKeyCode::LeftShift);
+        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
+        h.bar_up(ModifierKeyCode::RightShift);
+        assert!(h.bar_mods().is_empty());
+        // a repeat of one side is still one side
+        h.bar_down(ModifierKeyCode::RightAlt);
+        h.bar_down(ModifierKeyCode::RightAlt);
+        h.bar_up(ModifierKeyCode::RightAlt);
+        assert!(h.bar_mods().is_empty());
     }
 
     #[test]
     fn a_key_without_the_bar_modifier_clears_it() {
         let mut h = Hints::default();
-        h.bar_down(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        h.bar_down(ModifierKeyCode::LeftShift);
+        h.bar_down(ModifierKeyCode::RightShift);
+        h.bar_down(ModifierKeyCode::LeftAlt);
         h.key_mods(KeyModifiers::SHIFT);
-        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
+        assert_eq!(
+            h.bar_mods(),
+            KeyModifiers::SHIFT,
+            "both sides of Shift stay"
+        );
         h.key_mods(KeyModifiers::NONE);
         assert!(h.bar_mods().is_empty());
     }
 
     #[test]
-    fn a_sticky_list_puts_its_modifier_on_the_bar() {
+    fn a_sticky_list_puts_its_modifier_on_the_bar_and_joins_the_held_ones() {
         let mut h = Hints::default();
         h.show_sticky(Mod::Alt);
         assert_eq!(h.bar_mods(), KeyModifiers::ALT);
+        h.bar_down(ModifierKeyCode::LeftShift);
+        assert_eq!(h.bar_mods(), KeyModifiers::ALT | KeyModifiers::SHIFT);
         h.close();
+        assert_eq!(h.bar_mods(), KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn release_all_forgets_every_held_modifier_and_the_held_list() {
+        let mut h = Hints::default();
+        h.bar_down(ModifierKeyCode::LeftShift);
+        h.down(Mod::Alt, Instant::now());
+        h.bar_down(ModifierKeyCode::LeftAlt);
+        h.tick(Instant::now() + HOLD_DELAY);
+        assert!(h.visible().is_some());
+        h.release_all();
         assert!(h.bar_mods().is_empty());
+        assert_eq!(h.visible(), None);
+        h.tick(Instant::now() + 10 * HOLD_DELAY);
+        assert_eq!(h.visible(), None, "no hold is left to show");
     }
 
     #[test]
