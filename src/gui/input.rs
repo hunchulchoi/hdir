@@ -108,7 +108,7 @@ pub fn key_events(key: &GuiKey, mods: GuiMods, state: KeyState) -> Vec<Event> {
 
 /// The events for Alt or Ctrl going down or up between two modifier states:
 /// the window reports them as a state, the app wants them as keys (the key
-/// list of a held modifier). Shift has no list; which side is unknown.
+/// list of a held modifier). Shift has no list but the function-key bar follows it; which side is unknown.
 pub fn modifier_events(old: GuiMods, new: GuiMods) -> Vec<Event> {
     let now = new.to_crossterm();
     let key = |code, down| {
@@ -120,6 +120,9 @@ pub fn modifier_events(old: GuiMods, new: GuiMods) -> Vec<Event> {
         Event::Key(KeyEvent::new_with_kind(KeyCode::Modifier(code), now, kind))
     };
     let mut out = Vec::new();
+    if old.shift != new.shift {
+        out.push(key(ModifierKeyCode::LeftShift, new.shift));
+    }
     if old.alt != new.alt {
         out.push(key(ModifierKeyCode::LeftAlt, new.alt));
     }
@@ -423,9 +426,23 @@ mod tests {
     }
 
     #[test]
-    fn shift_has_no_modifier_event() {
-        assert!(modifier_events(NONE, SHIFT).is_empty());
-        assert!(modifier_events(SHIFT, NONE).is_empty());
+    fn shift_has_a_modifier_event_for_the_function_key_bar() {
+        assert_eq!(
+            modifier_events(NONE, SHIFT),
+            vec![modifier(
+                ModifierKeyCode::LeftShift,
+                KeyModifiers::SHIFT,
+                KeyEventKind::Press
+            )]
+        );
+        assert_eq!(
+            modifier_events(SHIFT, NONE),
+            vec![modifier(
+                ModifierKeyCode::LeftShift,
+                KeyModifiers::NONE,
+                KeyEventKind::Release
+            )]
+        );
         // Alt joining Shift is still Alt going down, with Shift in the mods
         let both = GuiMods {
             shift: true,

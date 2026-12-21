@@ -117,12 +117,16 @@ fn write_ansi(w: &mut impl io::Write, cmd: impl crossterm::Command) -> io::Resul
 fn write_push(w: &mut impl io::Write, on: bool) -> io::Result<()> {
     if on {
         write_ansi(w, PushKeyboardEnhancementFlags(KEY_FLAGS))?;
+        // a modifier let go while another window has the focus is never
+        // reported: the app hears of the focus loss instead
+        write_ansi(w, crossterm::event::EnableFocusChange)?;
     }
     Ok(())
 }
 
 fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
     if pushed {
+        write_ansi(w, crossterm::event::DisableFocusChange)?;
         write_ansi(w, PopKeyboardEnhancementFlags)?;
     }
     Ok(())
@@ -998,12 +1002,12 @@ mod tests {
         assert!(out.is_empty());
         write_push(&mut out, true).unwrap();
         assert_eq!(
-            out, b"\x1b[>15u",
-            "disambiguate, types, alternates, all keys"
+            out, b"\x1b[>15u\x1b[?1004h",
+            "disambiguate, types, alternates, all keys; then focus reports"
         );
         out.clear();
         write_pop(&mut out, true).unwrap();
-        assert_eq!(out, b"\x1b[<1u");
+        assert_eq!(out, b"\x1b[?1004l\x1b[<1u");
     }
 
     fn env(f: impl FnOnce(&mut TermEnv)) -> TermEnv {

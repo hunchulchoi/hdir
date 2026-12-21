@@ -72,6 +72,15 @@ fn unbound_ctrl(app: &App) -> char {
     c
 }
 
+fn unbound_alt(app: &App) -> char {
+    ('a'..='z')
+        .find(|c| {
+            let ev = KeyEvent::new(KeyCode::Char(*c), ALT);
+            app.settings.keymap.lookup(Context::Panel, &ev).is_none()
+        })
+        .expect("some Alt letter is free")
+}
+
 fn shown(app: &App) -> Option<Mod> {
     app.hints.visible()
 }
@@ -642,4 +651,289 @@ fn the_alias_popup_has_no_key_list_and_its_form_takes_text() {
     later(HOLD_DELAY.as_millis() as u64);
     app.tick();
     assert_eq!(shown(&app), None);
+}
+
+// --- the function-key bar follows a held modifier at once (HDIR-200) ---
+
+const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+fn shift_down(app: &mut App) -> bool {
+    modifier(app, ModifierKeyCode::LeftShift, SHIFT, KeyEventKind::Press)
+}
+
+fn shift_up(app: &mut App) -> bool {
+    modifier(
+        app,
+        ModifierKeyCode::LeftShift,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    )
+}
+
+fn head_of(a: Action) -> String {
+    crate::screen::action_label(a).chars().take(2).collect()
+}
+
+fn bar_has(app: &mut App, mode: Mode, head: &str) -> bool {
+    let text = draw_text(app, 160, 30);
+    bar_row(&text, mode).contains(head)
+}
+
+fn bind(app: &mut App, src: &str) {
+    let cfg: crate::keymap::KeysConfig = toml::from_str(src).unwrap();
+    app.settings.keymap = crate::keymap::build(&cfg).0;
+}
+
+#[test]
+fn the_bar_shows_the_shift_labels_the_moment_shift_goes_down() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app) = app();
+        app.set_mode(mode);
+        let head = head_of(Action::NewFile);
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} plain");
+        shift_down(&mut app);
+        // no delay: the clock has not moved
+        assert!(bar_has(&mut app, mode, &head), "{mode:?} shift");
+        shift_up(&mut app);
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} released");
+    }
+}
+
+#[test]
+fn shift_alone_opens_no_popup() {
+    let (_t, mut app) = app();
+    shift_down(&mut app);
+    later(2 * HOLD_DELAY.as_millis() as u64);
+    app.tick();
+    assert_eq!(shown(&app), None);
+}
+
+#[test]
+fn the_bar_shows_the_ctrl_labels_of_the_user_keymap_at_once() {
+    for mode in [Mode::Classic, Mode::Dev] {
+        let (_t, mut app) = app();
+        app.set_mode(mode);
+        bind(&mut app, "[bind]\nnew_file = [\"Ctrl+F7\"]\n");
+        let head = head_of(Action::NewFile);
+        assert!(!bar_has(&mut app, mode, &head));
+        ctrl_down(&mut app);
+        assert!(bar_has(&mut app, mode, &head), "{mode:?}");
+        modifier(
+            &mut app,
+            ModifierKeyCode::LeftControl,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(!bar_has(&mut app, mode, &head), "{mode:?} released");
+    }
+}
+
+#[test]
+fn the_bar_shows_the_alt_labels_at_once_too() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::TrashView);
+    alt_down(&mut app);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+    alt_up(&mut app);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn two_held_modifiers_show_their_combination() {
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\ncopy = [\"Ctrl+Shift+F5\"]\n");
+    let mode = Mode::Classic;
+    let head = head_of(Action::Copy);
+    ctrl_down(&mut app);
+    assert!(!bar_has(&mut app, mode, &head), "Ctrl alone");
+    shift_down(&mut app);
+    assert!(bar_has(&mut app, mode, &head), "Ctrl+Shift");
+    shift_up(&mut app);
+    assert!(!bar_has(&mut app, mode, &head), "back to Ctrl");
+}
+
+#[test]
+fn without_release_events_the_bar_never_switches() {
+    // a terminal without the keyboard protocol sends no modifier events
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    later(5_000);
+    app.tick();
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn a_key_without_shift_restores_the_bar_when_the_release_was_lost() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+    chord(&mut app, 'z', KeyModifiers::NONE);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn a_key_with_shift_keeps_the_bar_while_shift_is_held() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    app.handle_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Down,
+        SHIFT,
+        KeyEventKind::Press,
+    )));
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn the_bar_is_plain_while_a_dialog_has_the_keys() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    app.dialog = Some((
+        Dialog::danger_choice("t", vec!["m".into()], "Delete", "Cancel"),
+        PendingAction::Notice,
+    ));
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+fn modifier_code(app: &mut App, code: ModifierKeyCode, down: bool) {
+    let (mods, kind) = if down {
+        (SHIFT, KeyEventKind::Press)
+    } else {
+        (KeyModifiers::NONE, KeyEventKind::Release)
+    };
+    modifier(app, code, mods, kind);
+}
+
+#[test]
+fn releasing_one_shift_while_the_other_is_down_keeps_the_bar() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    modifier_code(&mut app, ModifierKeyCode::LeftShift, true);
+    modifier_code(&mut app, ModifierKeyCode::RightShift, true);
+    modifier_code(&mut app, ModifierKeyCode::LeftShift, false);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+    modifier_code(&mut app, ModifierKeyCode::RightShift, false);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn holding_shift_over_a_sticky_alt_list_shows_alt_shift() {
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\ncopy = [\"Alt+Shift+F5\"]\n");
+    let c = unbound_alt(&app);
+    chord(&mut app, c, ALT);
+    assert_eq!(shown(&app), Some(Mod::Alt));
+    let head = head_of(Action::Copy);
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+    shift_down(&mut app);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn an_unbound_legacy_ctrl_key_does_not_drop_the_held_ctrl() {
+    // Ctrl+[ is turned into Esc before the list sees it; Ctrl is still down
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\nnew_file = [\"Ctrl+F7\"]\n");
+    let head = head_of(Action::NewFile);
+    ctrl_down(&mut app);
+    chord(&mut app, '[', CTRL);
+    assert!(bar_has(&mut app, Mode::Classic, &head));
+}
+
+#[test]
+fn focus_lost_restores_the_bar_and_the_held_state() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    alt_down(&mut app);
+    later(HOLD_DELAY.as_millis() as u64);
+    app.tick();
+    assert!(app.handle_event(Event::FocusLost), "redraw");
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+    assert_eq!(shown(&app), None);
+    later(5_000);
+    assert!(!app.tick(), "no hold left to show");
+}
+
+#[test]
+fn releasing_the_modifiers_after_a_suspend_clears_the_bar() {
+    let (_t, mut app) = app();
+    let head = head_of(Action::NewFile);
+    shift_down(&mut app);
+    app.release_modifiers();
+    assert!(!bar_has(&mut app, Mode::Classic, &head));
+}
+
+/// The bar row at 100 columns in Korean, whole: slot positions, cell widths
+/// (Hangul takes two) and the blank slots are all part of what is compared.
+fn bar_snapshot(app: &mut App, mode: Mode) -> String {
+    crate::i18n::with_lang(crate::i18n::Lang::Ko, || {
+        app.set_mode(mode);
+        bar_row(&draw_text(app, 100, 30), mode)
+    })
+}
+
+#[test]
+fn snapshot_the_plain_bar() {
+    let (_t, mut app) = app();
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Classic),
+        "2이름      │3보기      │4편집      │5복사      │6이동      │7새폴더    │8삭제      │9메뉴           "
+    );
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Dev),
+        "1도움     2이름     3보기     4편집     5복사     6이동     7새폴더   8삭제     9메뉴     10종료    "
+    );
+}
+
+#[test]
+fn snapshot_the_bar_with_shift_held() {
+    let (_t, mut app) = app();
+    shift_down(&mut app);
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Classic),
+        "2          │3로그 따라…│4          │5          │6이름 변경 │7새 파일 (…│8영구 삭제…│9               "
+    );
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Dev),
+        "1         2         3로그 따… 4         5         6이름 변경7새 파일 …8영구 삭… 9         10종료 (c…"
+    );
+    shift_up(&mut app);
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Dev),
+        "1도움     2이름     3보기     4편집     5복사     6이동     7새폴더   8삭제     9메뉴     10종료    "
+    );
+}
+
+#[test]
+fn snapshot_the_bar_with_ctrl_held_and_a_user_override() {
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\nnew_file = [\"Ctrl+F7\"]\n");
+    ctrl_down(&mut app);
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Classic),
+        "2          │3          │4          │5          │6          │7새 파일 (…│8          │9               "
+    );
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Dev),
+        "1         2         3         4         5         6         7새 파일 …8         9         10        "
+    );
+}
+
+#[test]
+fn snapshot_the_bar_with_alt_and_shift_held() {
+    let (_t, mut app) = app();
+    bind(&mut app, "[bind]\ncopy = [\"Alt+Shift+F5\"]\n");
+    alt_down(&mut app);
+    shift_down(&mut app);
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Classic),
+        "2          │3          │4          │5복사      │6          │7          │8          │9               "
+    );
+    assert_eq!(
+        bar_snapshot(&mut app, Mode::Dev),
+        "1         2         3         4         5복사     6         7         8         9         10        "
+    );
 }

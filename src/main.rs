@@ -118,6 +118,11 @@ fn run(
             }
             dirty |= r?;
         }
+        let suspended = app.has_pending_edit()
+            || app.has_pending_shell()
+            || app.has_pending_monitor()
+            || app.has_pending_master()
+            || app.has_pending_run();
         if app.has_pending_edit() {
             app.run_edit(|f| term::suspend(terminal, f));
             dirty = true;
@@ -137,6 +142,11 @@ fn run(
         if app.has_pending_run() {
             app.run_pending(|f| term::suspend(terminal, f));
             dirty = true;
+        }
+        if suspended {
+            // a modifier let go while a program had the terminal was never
+            // reported
+            app.release_modifiers();
         }
         dirty |= app.tick();
     }
