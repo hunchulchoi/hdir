@@ -746,17 +746,20 @@ fn hook_for<'a>(
 
 /// One local preview read, on a worker: the hook's output when a rule
 /// matches a plain file, else (or when the hook fails) the built-in read.
+/// The flag says the hook failed: the result is shown but not cached.
 fn read_local(
     runner: &PreviewRunner,
     hook: Option<&crate::preview_hook::Hook>,
     path: &std::path::Path,
-) -> Preview {
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (Preview, bool) {
     match hook {
         // a folder named like a match is not run through the command
         Some(h) if std::fs::metadata(path).is_ok_and(|m| m.is_file()) => {
-            crate::preview_hook::preview(h, path, || runner(path))
+            let r = crate::preview_hook::preview(h, path, cancel, || runner(path));
+            (r.preview, r.failed)
         }
-        _ => runner(path),
+        _ => (runner(path), false),
     }
 }
 
@@ -7946,6 +7949,7 @@ impl App {
                 let runner = Arc::clone(&self.preview_runner);
                 let cancel = Arc::clone(&st.cancel);
                 std::thread::spawn(move || {
+                    let hook_failed = std::cell::Cell::new(false);
                     let result =
                         preview_sched::guarded(|| match (&target.archive, &target.session) {
                             (Some(a), _) if !a.file => Preview::Info(
@@ -7962,8 +7966,15 @@ impl App {
                             (None, Some(sess)) => {
                                 remote_ops::preview(sess, &target.path, preview::Limits::PREVIEW)
                             }
-                            (None, None) => read_local(&runner, hook.as_ref(), &target.path),
+                            (None, None) => {
+                                let (p, failed) =
+                                    read_local(&runner, hook.as_ref(), &target.path, &cancel);
+                                hook_failed.set(failed);
+                                p
+                            }
                         });
+                    // a failed hook is not cached: it may work next time
+                    let key = key.filter(|_| !hook_failed.get());
                     let _ = tx.send((id, target, result, key, PreviewRead::Shown(w)));
                 });
             } else if st.workers.locked() && st.shown_for_wanted().is_none() {
@@ -28284,6 +28295,63 @@ mod tests {
             show(&mut app, "b.txt");
             show(&mut app, "a.json");
             assert_eq!(runs(&counter2), 1);
+        }
+
+        #[test]
+        fn a_failed_hook_is_not_cached_so_the_next_visit_tries_again() {
+            let (t, mut app) = dev_app();
+            fs::write(t.path().join("a.json"), "{}").unwrap();
+            fs::write(t.path().join("b.txt"), "x").unwrap();
+            app.active_panel_mut().reload();
+            let (sd, counter) = with_hook(&mut app, "exit 5\n");
+            show(&mut app, "a.json");
+            assert!(matches!(app.preview_shown(), Some(Preview::Text { .. })));
+            assert_eq!(runs(&counter), 1);
+            // the tool gets fixed (installed, load gone)
+            fs::write(
+                sd.path().join("stub.sh"),
+                format!("echo run >> '{}'\necho FIXED\n", counter.display()),
+            )
+            .unwrap();
+            show(&mut app, "b.txt");
+            show(&mut app, "a.json");
+            let Some(Preview::Styled { lines, .. }) = app.preview_shown() else {
+                panic!("{:?}", app.preview_shown());
+            };
+            assert_eq!(lines[0].spans[0].content, "FIXED");
+            assert_eq!(runs(&counter), 2);
+        }
+
+        #[test]
+        fn moving_on_kills_the_slow_hooks_so_plain_previews_do_not_wait_for_them() {
+            let (t, mut app) = dev_app();
+            for n in ["a", "b", "c"] {
+                fs::write(t.path().join(format!("{n}.json")), "{}").unwrap();
+            }
+            fs::write(t.path().join("z.txt"), "plain\n").unwrap();
+            app.active_panel_mut().reload();
+            let (_sd, counter) = with_hook(&mut app, "sleep 5\n");
+            // three slow hooks, each left behind by the cursor
+            for (i, n) in ["a.json", "b.json", "c.json"].iter().enumerate() {
+                cursor_to(&mut app, n);
+                app.tick();
+                let t0 = Instant::now();
+                while runs(&counter) <= i {
+                    app.tick();
+                    assert!(t0.elapsed() < Duration::from_secs(3), "hook {n} never ran");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let t0 = Instant::now();
+            cursor_to(&mut app, "z.txt");
+            app.tick();
+            settle_preview(&mut app);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "the plain preview waited for a hook: {:?}",
+                t0.elapsed()
+            );
+            assert!(matches!(app.preview_shown(), Some(Preview::Text { .. })));
         }
 
         #[test]

@@ -9,6 +9,9 @@ use unicode_width::UnicodeWidthChar;
 /// Columns a tab stops at.
 const TAB: usize = 4;
 
+/// Zero-width characters kept in a row; the rest of a run is dropped.
+const MAX_MARKS: usize = 8;
+
 /// Turns `text` into styled lines. The SGR state carries over from one
 /// line to the next (as it does on a terminal). A trailing `\n` does not
 /// add an empty line.
@@ -20,14 +23,28 @@ pub fn parse_lines(text: &str) -> Vec<Line<'static>> {
         match c {
             '\n' => out.push(b.finish_line()),
             '\x1b' => escape(&mut it, &mut b),
+            // the 8-bit forms of CSI and of the string introducers
+            '\u{9b}' => csi(&mut it, &mut b),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => string_seq(&mut it),
             '\t' => {
                 let n = TAB - b.col % TAB;
                 b.push_str(&" ".repeat(n), n);
+                b.marks = 0;
             }
             c if c.is_control() || is_invisible(c) => {}
             c => {
+                let w = c.width().unwrap_or(0);
+                if w == 0 {
+                    // a flood of combining marks is not kept whole
+                    if b.marks >= MAX_MARKS {
+                        continue;
+                    }
+                    b.marks += 1;
+                } else {
+                    b.marks = 0;
+                }
                 let mut tmp = [0u8; 4];
-                b.push_str(c.encode_utf8(&mut tmp), c.width().unwrap_or(0));
+                b.push_str(c.encode_utf8(&mut tmp), w);
             }
         }
     }
@@ -48,6 +65,8 @@ struct Builder {
     buf: String,
     style: Style,
     col: usize,
+    /// Zero-width characters in a row so far.
+    marks: usize,
 }
 
 impl Builder {
@@ -77,47 +96,12 @@ fn escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>, b: &mut Builder) {
     match it.peek().copied() {
         Some('[') => {
             it.next();
-            let mut params = String::new();
-            let mut inter = false;
-            while let Some(c) = it.peek().copied() {
-                match c {
-                    '\x30'..='\x3f' => params.push(c),
-                    '\x20'..='\x2f' => inter = true,
-                    '\x40'..='\x7e' => {
-                        it.next();
-                        if c == 'm' && !inter {
-                            b.flush();
-                            apply_sgr(&params, &mut b.style);
-                        }
-                        return;
-                    }
-                    _ => return,
-                }
-                it.next();
-            }
+            csi(it, b);
         }
         // OSC, DCS, SOS, PM, APC: a string up to BEL or ST
         Some(']' | 'P' | 'X' | '^' | '_') => {
             it.next();
-            while let Some(c) = it.peek().copied() {
-                match c {
-                    '\n' => return,
-                    '\x07' => {
-                        it.next();
-                        return;
-                    }
-                    '\x1b' => {
-                        it.next();
-                        if it.peek() == Some(&'\\') {
-                            it.next();
-                        }
-                        return;
-                    }
-                    _ => {
-                        it.next();
-                    }
-                }
-            }
+            string_seq(it);
         }
         // charset selection and the like: intermediates, then a final byte
         Some('\x20'..='\x2f') => {
@@ -131,6 +115,54 @@ fn escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>, b: &mut Builder) {
         None | Some('\n' | '\x1b') => {}
         Some(_) => {
             it.next();
+        }
+    }
+}
+
+/// The rest of a CSI sequence (after `ESC [` or U+009B): only SGR (`m`)
+/// does anything. A control character or the end of the text breaks it off
+/// there, and that character is not eaten.
+fn csi(it: &mut std::iter::Peekable<std::str::Chars<'_>>, b: &mut Builder) {
+    let mut params = String::new();
+    let mut inter = false;
+    while let Some(c) = it.peek().copied() {
+        match c {
+            '\x30'..='\x3f' => params.push(c),
+            '\x20'..='\x2f' => inter = true,
+            '\x40'..='\x7e' => {
+                it.next();
+                if c == 'm' && !inter {
+                    b.flush();
+                    apply_sgr(&params, &mut b.style);
+                }
+                return;
+            }
+            _ => return,
+        }
+        it.next();
+    }
+}
+
+/// The rest of a string sequence (OSC, DCS, ...): up to BEL or ST. A newline
+/// or the end of the text breaks it off.
+fn string_seq(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = it.peek().copied() {
+        match c {
+            '\n' => return,
+            '\x07' => {
+                it.next();
+                return;
+            }
+            '\x1b' => {
+                it.next();
+                if it.peek() == Some(&'\\') {
+                    it.next();
+                }
+                return;
+            }
+            _ => {
+                it.next();
+            }
         }
     }
 }
@@ -290,17 +322,30 @@ pub fn plain(line: &Line<'_>) -> String {
 /// of a wide character), keeping the span styles.
 pub fn clip_line(line: &Line<'static>, width: usize) -> Line<'static> {
     let mut left = width;
+    let mut marks = 0;
     let mut spans = Vec::new();
-    for s in &line.spans {
-        if left == 0 {
-            break;
-        }
+    'spans: for s in &line.spans {
         let mut kept = String::new();
         for c in s.content.chars() {
+            if left == 0 {
+                // nothing more can show: stop reading, not only copying
+                if !kept.is_empty() {
+                    spans.push(Span::styled(kept, s.style));
+                }
+                break 'spans;
+            }
             let w = c.width().unwrap_or(0);
+            if w == 0 {
+                if marks >= MAX_MARKS {
+                    continue;
+                }
+                marks += 1;
+            } else {
+                marks = 0;
+            }
             if w > left {
                 left = 0;
-                break;
+                continue;
             }
             left -= w;
             kept.push(c);
@@ -443,7 +488,7 @@ mod tests {
     #[test]
     fn control_bidi_and_zero_width_characters_are_removed() {
         assert_eq!(
-            texts(&p("a\x07b\x00c\u{7f}d\u{202e}e\u{200b}f\u{9b}g")),
+            texts(&p("a\x07b\x00c\u{7f}d\u{202e}e\u{200b}f\u{85}g")),
             ["abcdefg"]
         );
     }
@@ -451,6 +496,27 @@ mod tests {
     #[test]
     fn tabs_expand_to_the_next_stop() {
         assert_eq!(texts(&p("a\tb\nab\tc\n한\td")), ["a   b", "ab  c", "한  d"]);
+    }
+
+    #[test]
+    fn a_c1_csi_is_read_like_esc_bracket() {
+        let l = p("a\u{9b}31mb\u{9b}2Jc\u{9b}1");
+        assert_eq!(texts(&l), ["abc"]);
+        assert_eq!(l[0].spans[1].content, "bc");
+        assert_eq!(l[0].spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn a_flood_of_combining_marks_is_bounded() {
+        let flood = format!("a{}b", "\u{301}".repeat(1_000_000));
+        let l = p(&flood);
+        assert!(plain(&l[0]).chars().count() <= 20, "{}", plain(&l[0]).len());
+        assert!(plain(&l[0]).ends_with('b'));
+        // a line built by hand: clip does not copy what cannot show
+        let manual = Line::from(format!("abc{}", "\u{301}".repeat(1_000_000)));
+        assert_eq!(plain(&clip_line(&manual, 3)), "abc");
+        let manual = Line::from(format!("a{}", "\u{301}".repeat(1_000_000)));
+        assert!(plain(&clip_line(&manual, 5)).chars().count() <= 20);
     }
 
     #[test]

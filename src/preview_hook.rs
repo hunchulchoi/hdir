@@ -9,6 +9,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -70,6 +71,23 @@ pub fn resolve(v: Option<&toml::Value>) -> (PreviewHooks, Vec<String>) {
     // numbers in messages count the rules as written
     let mut numbers = Vec::new();
     for (i, item) in items.iter().enumerate() {
+        let unknown: Vec<&str> = item
+            .as_table()
+            .map(|t| {
+                t.keys()
+                    .map(String::as_str)
+                    .filter(|k| !KEYS.contains(k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !unknown.is_empty() {
+            let keys = unknown.join(", ");
+            warnings.push(crate::tr!(
+                "preview: 규칙 {}번의 알 수 없는 키 무시: {keys}",
+                "preview: rule {} has unknown keys, ignored: {keys}",
+                i + 1
+            ));
+        }
         match item.clone().try_into::<HookRule>() {
             Ok(r) => {
                 rules.push(r);
@@ -86,19 +104,24 @@ pub fn resolve(v: Option<&toml::Value>) -> (PreviewHooks, Vec<String>) {
             }
         }
     }
-    let (hooks, w) = PreviewHooks::build(rules, &numbers);
+    let (hooks, w) = PreviewHooks::build(rules, &numbers, cfg!(windows));
     warnings.extend(w);
     (hooks, warnings)
 }
 
 impl PreviewHooks {
     pub fn from_rules(rules: Vec<HookRule>) -> (Self, Vec<String>) {
+        Self::from_rules_on(rules, cfg!(windows))
+    }
+
+    /// [`Self::from_rules`] for a chosen platform (`windows`: no batch files).
+    pub fn from_rules_on(rules: Vec<HookRule>, windows: bool) -> (Self, Vec<String>) {
         let numbers: Vec<usize> = (1..=rules.len()).collect();
-        Self::build(rules, &numbers)
+        Self::build(rules, &numbers, windows)
     }
 
     /// Checks the rules; a bad one is dropped (or trimmed) with a warning.
-    fn build(rules: Vec<HookRule>, numbers: &[usize]) -> (Self, Vec<String>) {
+    fn build(rules: Vec<HookRule>, numbers: &[usize], windows: bool) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let mut hooks = Vec::new();
         for (rule, &n) in rules.into_iter().zip(numbers) {
@@ -127,6 +150,16 @@ impl PreviewHooks {
                     continue;
                 }
             };
+            // cmd.exe reads its arguments again, and killing a batch file
+            // leaves what it started: only a program is run on Windows
+            if windows && is_batch(&words[0]) {
+                let p = &words[0];
+                warnings.push(crate::tr!(
+                    "preview: 규칙 {n}번의 {p}은(는) 배치 파일이라 건너뜀 (.exe만 쓸 수 있음)",
+                    "preview: rule {n} runs a batch file ({p}), skipped (only .exe programs)"
+                ));
+                continue;
+            }
             let mut glob = rule.glob;
             let mut bad_glob = false;
             if let Some(g) = &glob
@@ -251,6 +284,65 @@ impl Hook {
     }
 }
 
+/// Pids of the hook commands running now. Each is the leader of its own
+/// process group (so the terminal's signals do not reach it): when hdir
+/// ends, [`kill_live`] ends them, from the final terminal restore.
+static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn register_live(pid: u32) {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+}
+
+fn unregister_live(pid: u32) {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| *p != pid);
+}
+
+fn live_snapshot() -> Vec<u32> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Kills the process groups of `pids` (unix only: on Windows a command
+/// that outlives hdir is not reached).
+pub fn kill_pids(pids: &[u32]) {
+    #[cfg(unix)]
+    for pid in pids {
+        if let Ok(pid) = i32::try_from(*pid) {
+            // SAFETY: plain syscall; each group was made for its child
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
+}
+
+/// Kills every hook command still running (hdir is ending). Not for a
+/// signal handler (it takes a lock): the main loop calls it after the
+/// signal was seen.
+pub fn kill_live() {
+    kill_pids(&live_snapshot());
+}
+
+/// Takes the pid off the registry when the command is over, however.
+struct Live(u32);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        unregister_live(self.0);
+    }
+}
+
+fn is_batch(program: &str) -> bool {
+    let p = program.to_lowercase();
+    p.ends_with(".cmd") || p.ends_with(".bat")
+}
+
+/// The keys of a `[[preview]]` table.
+const KEYS: [&str; 4] = ["ext", "glob", "cmd", "timeout_ms"];
+
 /// Read caps for [`run_argv`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
@@ -272,6 +364,8 @@ pub enum RunError {
     /// It ended with a failure (`None`: killed by a signal).
     Exit(Option<i32>),
     Timeout,
+    /// The result was no longer wanted (the cursor moved on).
+    Cancelled,
     /// It succeeded but printed nothing.
     Empty,
 }
@@ -284,12 +378,26 @@ pub struct Captured {
 }
 
 /// Runs `argv` (program first) with no stdin, collecting stdout up to the
-/// caps. Past the caps, or past `timeout`, the child (and on unix its
-/// process group) is killed. Blocks: call it from a worker thread.
-pub fn run_argv(argv: &[OsString], timeout: Duration, caps: Caps) -> Result<Captured, RunError> {
+/// caps. Past the caps, past `timeout` or once `cancel` is set, the child
+/// (and on unix its process group) is killed. Blocks, but never longer than
+/// `timeout`: a command that ended and left a grandchild on the pipe is
+/// given a moment to flush, then its output is taken as it is. Call it from
+/// a worker thread.
+pub fn run_argv(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+) -> Result<Captured, RunError> {
     use std::io::Read;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Instant;
+
+    /// How often the flags and the child are looked at.
+    const SLICE: Duration = Duration::from_millis(20);
+    /// Output still on the pipe after the command ended is waited for this long.
+    const GRACE: Duration = Duration::from_millis(150);
 
     let (program, args) = argv
         .split_first()
@@ -306,10 +414,12 @@ pub fn run_argv(argv: &[OsString], timeout: Duration, caps: Caps) -> Result<Capt
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
+    register_live(child.id());
+    let _live = Live(child.id());
     let deadline = Instant::now() + timeout;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = sync_channel::<Vec<u8>>(8);
-    // Not joined: a grandchild holding the pipe must not hold us.
+    // Never joined: a grandchild holding the pipe must not hold us.
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         while let Ok(n) = stdout.read(&mut buf) {
@@ -321,9 +431,45 @@ pub fn run_argv(argv: &[OsString], timeout: Duration, caps: Caps) -> Result<Capt
     let mut bytes: Vec<u8> = Vec::new();
     let mut newlines = 0;
     let mut truncated = false;
+    let mut eof = false;
+    let mut status = None;
+    let mut grace_ends: Option<Instant> = None;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
+        let now = Instant::now();
+        if cancel.load(Ordering::SeqCst) {
+            kill(&mut child);
+            return Err(RunError::Cancelled);
+        }
+        if now >= deadline {
+            kill(&mut child);
+            return Err(RunError::Timeout);
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    status = Some(st);
+                    grace_ends = Some(now + GRACE);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    kill(&mut child);
+                    return Err(RunError::Spawn(e.to_string()));
+                }
+            }
+        }
+        if status.is_some() && (eof || grace_ends.is_some_and(|g| now >= g)) {
+            break;
+        }
+        if truncated {
+            break;
+        }
+        let slice = deadline.saturating_duration_since(now).min(SLICE);
+        if eof {
+            // only the exit is awaited
+            std::thread::sleep(slice.min(Duration::from_millis(5)));
+            continue;
+        }
+        match rx.recv_timeout(slice) {
             Ok(chunk) => {
                 // where the last wanted line ends; past it, the rest is cut
                 let mut cut_at = chunk.len();
@@ -345,34 +491,16 @@ pub fn run_argv(argv: &[OsString], timeout: Duration, caps: Caps) -> Result<Capt
                     bytes.truncate(caps.max_bytes);
                     truncated = true;
                 }
-                if truncated {
-                    break;
-                }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                kill(&mut child);
-                return Err(RunError::Timeout);
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => eof = true,
         }
     }
     if truncated {
         kill(&mut child);
         return Ok(Captured { bytes, truncated });
     }
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(None) => {
-                kill(&mut child);
-                return Err(RunError::Timeout);
-            }
-            Err(e) => return Err(RunError::Spawn(e.to_string())),
-        }
-    };
+    let status = status.expect("the loop ends with the exit seen");
     if !status.success() {
         return Err(RunError::Exit(status.code()));
     }
@@ -384,22 +512,14 @@ pub fn run_argv(argv: &[OsString], timeout: Duration, caps: Caps) -> Result<Capt
 
 /// Kills the child (on unix its whole group) and reaps it.
 fn kill(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: plain syscall; the group was made for this child
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
+    kill_pids(&[child.id()]);
     let _ = child.kill();
     let _ = child.wait();
 }
 
 /// Runs the hook on `file` into coloured lines. Blocks.
-pub fn run(hook: &Hook, file: &Path) -> Result<Preview, RunError> {
-    let c = run_argv(&hook.argv(file), hook.timeout, Caps::DEFAULT)?;
+pub fn run(hook: &Hook, file: &Path, cancel: &AtomicBool) -> Result<Preview, RunError> {
+    let c = run_argv(&hook.argv(file), hook.timeout, Caps::DEFAULT, cancel)?;
     let mut text = String::from_utf8_lossy(&c.bytes).into_owned();
     if c.truncated {
         // a cut inside a character leaves a replacement mark at the end
@@ -408,6 +528,13 @@ pub fn run(hook: &Hook, file: &Path) -> Result<Preview, RunError> {
         }
     }
     let mut lines = crate::ansi::parse_lines(&text);
+    // only escapes and blanks: nothing to show
+    if lines
+        .iter()
+        .all(|l| crate::ansi::plain(l).trim().is_empty())
+    {
+        return Err(RunError::Empty);
+    }
     let mut truncated = c.truncated;
     if lines.len() > MAX_OUTPUT_LINES {
         lines.truncate(MAX_OUTPUT_LINES);
@@ -416,11 +543,36 @@ pub fn run(hook: &Hook, file: &Path) -> Result<Preview, RunError> {
     Ok(Preview::Styled { lines, truncated })
 }
 
+/// What [`preview`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookPreview {
+    pub preview: Preview,
+    /// The hook did not give the output (the built-in preview is shown, or
+    /// the result is stale): such a result is not cached, so a transient
+    /// failure is tried again on the next visit.
+    pub failed: bool,
+}
+
 /// The hook's preview, or `fallback()` with a note on top when it fails.
-pub fn preview(hook: &Hook, file: &Path, fallback: impl FnOnce() -> Preview) -> Preview {
-    match run(hook, file) {
-        Ok(p) => p,
-        Err(e) => with_note(fallback(), &failure_note(hook, &e)),
+pub fn preview(
+    hook: &Hook,
+    file: &Path,
+    cancel: &AtomicBool,
+    fallback: impl FnOnce() -> Preview,
+) -> HookPreview {
+    match run(hook, file, cancel) {
+        Ok(preview) => HookPreview {
+            preview,
+            failed: false,
+        },
+        Err(RunError::Cancelled) => HookPreview {
+            preview: Preview::Error(crate::i18n::t("취소됨", "Cancelled").into()),
+            failed: true,
+        },
+        Err(e) => HookPreview {
+            preview: with_note(fallback(), &failure_note(hook, &e)),
+            failed: true,
+        },
     }
 }
 
@@ -445,6 +597,7 @@ pub fn failure_note(hook: &Hook, err: &RunError) -> String {
             "미리보기 명령을 실행할 수 없음: {p} ({e})",
             "Preview command could not start: {p} ({e})"
         ),
+        RunError::Cancelled => crate::i18n::t("취소됨", "Cancelled").to_string(),
         RunError::Empty => crate::tr!(
             "미리보기 명령 출력 없음: {p}",
             "Preview command printed nothing: {p}"
@@ -469,7 +622,6 @@ pub fn with_note(p: Preview, note: &str) -> Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn rule(ext: &[&str], glob: Option<&str>, cmd: &str) -> HookRule {
         HookRule {
@@ -600,6 +752,42 @@ cmd = "cat"
         let (t, w) = from_toml("preview = [1, 2]");
         assert!(t.is_empty());
         assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    #[test]
+    fn an_unknown_key_warns_but_keeps_the_rule() {
+        let (t, w) =
+            from_toml("[[preview]]\next = [\"a\"]\ncmd = \"cat\"\ntimout_ms = 100\nextt = 1\n");
+        assert_eq!(t.len(), 1);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("timout_ms") && w[0].contains("extt"), "{w:?}");
+    }
+
+    #[test]
+    fn windows_refuses_batch_files_but_unix_does_not() {
+        let rules = |cmd: &str| vec![rule(&["x"], None, cmd)];
+        for cmd in [
+            "tools/jq.CMD {file}",
+            "bat.bat -x {file}",
+            "'a b/c.cmd' {file}",
+        ] {
+            let (t, w) = PreviewHooks::from_rules_on(rules(cmd), true);
+            assert!(t.is_empty() && w.len() == 1, "{cmd}: {w:?}");
+            let (t, w) = PreviewHooks::from_rules_on(rules(cmd), false);
+            assert!(t.len() == 1 && w.is_empty(), "{cmd}: {w:?}");
+        }
+        let (t, w) = PreviewHooks::from_rules_on(rules("tools/jq.exe {file}"), true);
+        assert!(t.len() == 1 && w.is_empty(), "{w:?}");
+        let (t, w) = PreviewHooks::from_rules_on(rules("jq {file}"), true);
+        assert!(t.len() == 1 && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn the_live_registry_holds_pids_until_they_leave() {
+        register_live(4_000_000_001);
+        assert!(live_snapshot().contains(&4_000_000_001));
+        unregister_live(4_000_000_001);
+        assert!(!live_snapshot().contains(&4_000_000_001));
     }
 
     // ---- matching ----
@@ -757,6 +945,7 @@ cmd = "cat"
     mod real {
         use super::*;
         use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
         use std::time::Instant;
 
         /// A hook that runs `sh <script> <file>`.
@@ -785,7 +974,7 @@ cmd = "cat"
                 "printf '\\033[1;31mred\\033[0m\\n%s\\n' \"$1\"\n",
                 2000,
             );
-            let p = run(&h, &file).unwrap();
+            let p = run(&h, &file, &AtomicBool::new(false)).unwrap();
             let Preview::Styled { lines, truncated } = &p else {
                 panic!("{p:?}")
             };
@@ -808,7 +997,10 @@ cmd = "cat"
                 200,
             );
             let t = Instant::now();
-            assert_eq!(run(&h, &file), Err(RunError::Timeout));
+            assert_eq!(
+                run(&h, &file, &AtomicBool::new(false)),
+                Err(RunError::Timeout)
+            );
             assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
             std::thread::sleep(Duration::from_millis(300));
             assert!(!marker.exists(), "the whole process group is killed");
@@ -826,6 +1018,7 @@ cmd = "cat"
                     max_bytes: 1000,
                     max_lines: 10_000,
                 },
+                &AtomicBool::new(false),
             )
             .unwrap();
             assert!(c.truncated);
@@ -838,6 +1031,7 @@ cmd = "cat"
                     max_bytes: 1 << 20,
                     max_lines: 7,
                 },
+                &AtomicBool::new(false),
             )
             .unwrap();
             assert!(c.truncated);
@@ -849,7 +1043,7 @@ cmd = "cat"
         fn a_flood_of_lines_is_capped_in_the_preview() {
             let d = tempfile::tempdir().unwrap();
             let (h, file) = script_hook(d.path(), "exec yes line\n", 5000);
-            let p = run(&h, &file).unwrap();
+            let p = run(&h, &file, &AtomicBool::new(false)).unwrap();
             let Preview::Styled { lines, truncated } = &p else {
                 panic!("{p:?}")
             };
@@ -862,12 +1056,16 @@ cmd = "cat"
         fn a_failing_command_falls_back_with_a_note() {
             let d = tempfile::tempdir().unwrap();
             let (h, file) = script_hook(d.path(), "echo partial\nexit 5\n", 2000);
-            assert_eq!(run(&h, &file), Err(RunError::Exit(Some(5))));
-            let p = preview(&h, &file, || Preview::Text {
+            assert_eq!(
+                run(&h, &file, &AtomicBool::new(false)),
+                Err(RunError::Exit(Some(5)))
+            );
+            let p = preview(&h, &file, &AtomicBool::new(false), || Preview::Text {
                 lines: vec!["built-in".into()],
                 truncated: false,
             });
-            let Preview::Text { lines, .. } = p else {
+            assert!(p.failed);
+            let Preview::Text { lines, .. } = p.preview else {
                 panic!()
             };
             assert_eq!(lines.len(), 2);
@@ -887,12 +1085,99 @@ cmd = "cat"
             )]);
             let h = t.find(Path::new("a.x")).unwrap();
             assert!(matches!(
-                run(h, Path::new("/tmp/a.x")),
+                run(h, Path::new("/tmp/a.x"), &AtomicBool::new(false)),
                 Err(RunError::Spawn(_))
             ));
             let d = tempfile::tempdir().unwrap();
             let (h, file) = script_hook(d.path(), "exit 0\n", 2000);
-            assert_eq!(run(&h, &file), Err(RunError::Empty));
+            assert_eq!(
+                run(&h, &file, &AtomicBool::new(false)),
+                Err(RunError::Empty)
+            );
+        }
+
+        #[test]
+        fn output_of_only_control_bytes_counts_as_empty() {
+            let d = tempfile::tempdir().unwrap();
+            let (h, file) = script_hook(
+                d.path(),
+                "printf '\\033[31m\\033[0m\\n\\033]0;t\\007\\n'\n",
+                2000,
+            );
+            assert_eq!(
+                run(&h, &file, &AtomicBool::new(false)),
+                Err(RunError::Empty)
+            );
+        }
+
+        #[test]
+        fn a_cancelled_run_kills_the_child_at_once() {
+            let d = tempfile::tempdir().unwrap();
+            let (h, file) = script_hook(d.path(), "sleep 10\n", 20_000);
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let c2 = std::sync::Arc::clone(&cancel);
+            let t = Instant::now();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                c2.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert_eq!(run(&h, &file, &cancel), Err(RunError::Cancelled));
+            assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+            let p = preview(&h, &file, &cancel, || Preview::Empty);
+            assert!(
+                p.failed && matches!(p.preview, Preview::Error(_)),
+                "no fallback read"
+            );
+        }
+
+        #[test]
+        fn a_child_that_left_a_grandchild_on_the_pipe_does_not_hold_the_worker() {
+            let d = tempfile::tempdir().unwrap();
+            let (h, file) = script_hook(d.path(), "sleep 5 &\necho hi\nexit 0\n", 4000);
+            let t = Instant::now();
+            let p = run(&h, &file, &AtomicBool::new(false)).unwrap();
+            assert_eq!(lines_of(&p), ["hi"]);
+            assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        }
+
+        #[test]
+        fn a_live_child_is_registered_and_forgotten_when_it_ends() {
+            let d = tempfile::tempdir().unwrap();
+            let pidfile = d.path().join("pid");
+            let (h, file) = script_hook(
+                d.path(),
+                &format!("echo $$ > '{}'\nsleep 10\n", pidfile.display()),
+                20_000,
+            );
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let (c2, h2, f2) = (std::sync::Arc::clone(&cancel), h.clone(), file.clone());
+            let worker = std::thread::spawn(move || run(&h2, &f2, &c2));
+            let pid = loop {
+                if let Some(n) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                {
+                    break n;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(live_snapshot().contains(&pid));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(worker.join().unwrap(), Err(RunError::Cancelled));
+            assert!(!live_snapshot().contains(&pid));
+        }
+
+        #[test]
+        fn kill_pids_kills_the_whole_group_of_a_child() {
+            use std::os::unix::process::CommandExt;
+            let mut c = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            kill_pids(&[c.id()]);
+            let st = c.wait().unwrap();
+            assert!(!st.success());
         }
 
         #[test]
@@ -903,7 +1188,10 @@ cmd = "cat"
                 "printf 'a\\033]0;t\\007b\\033[2J\\033[5;5Hc\\033[31'\n",
                 2000,
             );
-            assert_eq!(lines_of(&run(&h, &file).unwrap()), ["abc"]);
+            assert_eq!(
+                lines_of(&run(&h, &file, &AtomicBool::new(false)).unwrap()),
+                ["abc"]
+            );
         }
     }
 }
