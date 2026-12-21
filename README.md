@@ -437,13 +437,12 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 ### Git 상태 표시
 
-패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 새로 고침 키)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
+패널이 git 저장소 안의 로컬 폴더이면 각 줄 맨 오른쪽(스크롤 막대 바로 왼쪽)에 한 글자 표시가 붙고, 패널 제목에는 `(브랜치)`가 붙습니다. 화면에 보이는 항목(위아래로 조금 더)만 작업 스레드가 `git -C <폴더> status --porcelain=v1 -z --branch --ignored=matching --ignore-submodules=all --no-renames -- .`로 읽어 오며, 답이 오면 그때 그려 넣으므로 화면이 멈추지 않습니다. 폴더를 다시 읽을 때(파일 작업 뒤, 자동 새로 고침, 새로 고침 키)마다 다시 가져오고, 다른 폴더나 예전 목록의 답은 버립니다.
 
 | 표시 | 뜻 |
 |---|---|
 | `M` | 수정됨(아직 stage 안 함) |
-| `+` | stage 된 변경(추가·삭제 포함) |
-| `R` | 이름 바꿈·복사(stage 됨) |
+| `+` | stage 된 변경(추가·삭제·이름 바꿈 포함: 이름 바꿈 감지는 끄므로 `R`은 나오지 않음) |
 | `?` | 추적하지 않는 파일 |
 | `!` | 충돌(unmerged) |
 | `·` | `.gitignore`로 무시됨(어둡게) |
@@ -451,7 +450,11 @@ F키가 터미널에서 막히면 Alt+숫자(Alt+3 = F3 …)로도 됩니다. `v
 
 - git이 없거나 폴더가 저장소가 아니면 표시가 없고 화면은 예전과 똑같습니다(표시 열은 저장소 안에서만 한 칸을 차지합니다).
 - 원격(ssh) 패널, 압축 파일 안, 휴지통 보기, 찾기 목록에서는 git을 실행하지 않습니다.
-- 저장소를 열어 보기만 해도 저장소의 코드가 실행되지 않도록 합니다. `git status`는 상태가 달라 보이는 파일에 `filter.<이름>.clean`을 실행하고 `.gitattributes`는 저장소에 들어 있어서, 저장소 자체 설정(`.git/config`, 워크트리 설정, 거기서 include 한 파일)에 `filter.*`가 있으면 그 저장소는 git을 부르지 않고 표시도 없습니다. 상태는 `--ignore-submodules=all`(서브모듈의 설정을 읽지 않음), `core.fsmonitor=false`, `--no-optional-locks`로 실행하고, 폴더 이름은 셸을 거치지 않고 인자로 넘깁니다. 남는 위험: 사용자의 전역·시스템 설정 필터(git-lfs 등)는 쉘 프롬프트의 git 상태 표시처럼 그대로 실행됩니다.
+- **저장소를 열어 보기만 해도 저장소의 코드가 실행되지 않도록 합니다.** `git status`는 저장소가 지정한 프로그램을 실행할 수 있습니다: 상태가 달라 보이는 파일의 `filter.<이름>.clean`(`.gitattributes`도 저장소 안에 있음), 이름 바꿈 감지가 없는 객체를 읽으려 할 때 promisor 원격의 `core.sshCommand`·`uploadpack`, 서브모듈의 필터, fsmonitor 같은 것입니다. 위험한 키를 하나씩 막는 방식은 끝이 없으므로 **허용 목록**을 씁니다.
+  - 저장소 자체 설정(local·worktree, 그리고 `include`로 끌어온 것)의 **모든** 키가 아래 목록에 있을 때만 git을 부릅니다: `core.`의 `repositoryformatversion` `filemode` `bare` `logallrefupdates` `ignorecase` `precomposeunicode` `symlinks` `autocrlf` `eol` `safecrlf`, `remote.<이름>.`의 `url` `fetch` `pushurl`, `branch.<이름>.`의 `remote` `merge` `rebase`, `submodule.<이름>.`의 `url` `active`, `user.name` `user.email`, `init.defaultbranch`, `pull.rebase`, `push.default`, `extensions.worktreeconfig`, `gui.*`, `color.*`. 그 밖의 키가 하나라도 있으면(`remote.*.promisor`, `core.sshCommand`, `filter.*`, `lfs.*`, `diff.*`, `include*`, `core.hooksPath`, `protocol.*`, `extensions.*` ...) 또는 설정을 읽지 못하면 표시가 없습니다. 보통의 `git init`·`git clone`이 만든 저장소는 이 목록 안에 있습니다. 사용자의 전역·시스템 설정은 사용자 것이라 검사하지 않습니다.
+  - 폴더·상위 폴더(저장소 맨 위까지)·`.git/info/attributes`·그 아래 추적되는 `.gitattributes`에 `filter=`가 있으면 표시가 없습니다. 그래서 **git-lfs를 쓰는 저장소에는 표시가 나오지 않습니다**(저장소가 사용자의 전역 lfs 필터에 자기 `lfs.*` 설정을 먹이는 길을 막기 위한 대가).
+  - 그 위에 `--ignore-submodules=all`, `--no-renames`(`status.renames=false`), `core.fsmonitor=false`, `protocol.allow=never`, `GIT_NO_LAZY_FETCH=1`, `--no-optional-locks`로 실행하고, 폴더 이름은 셸을 거치지 않고 인자로 넘깁니다.
+  - 남는 위험: 사용자 자신의 전역·시스템 설정(전역 필터 등)은 쉘 프롬프트의 git 상태 표시처럼 그대로 적용됩니다.
 - 저장소 안의 폴더는 표시 열이 한 칸 생기고(변경이 없는 깨끗한 저장소도 마찬가지) 제목에 브랜치가 붙습니다. 의도한 동작입니다.
 - 폴더마다 저장소인지 여부와 설정 검사 결과는 30초 동안 기억합니다. git이 2초 안에 답하지 못하면 지난번 표시를 그대로 두고(표시가 깜박이지 않음) 그 저장소는 60초 동안 다시 부르지 않습니다. git 출력은 8 MiB까지만 읽고 넘으면 거기까지 읽은 줄로 표시합니다(무시된 항목이 맨 뒤라 먼저 빠집니다; `--ignored=matching`은 무시된 폴더를 한 줄로 묶어 크기를 줄여 주므로 그대로 둡니다). 실행 중인 git은 hdir가 끝날 때 함께 종료됩니다. Windows에서는 PATH의 절대 경로에서 `git.exe`를 찾아 실행합니다(현재 폴더는 찾지 않음).
 - 끄기: `[ui] git_status = false`(기본 `true`). 끄면 git을 전혀 실행하지 않습니다.
@@ -517,7 +520,7 @@ keyboard_enhancement = "auto"
 # 넓은 화면의 정보 열(오른쪽 패널 옆): "auto"(기본, third_column_min_width 이상일 때), true(120칸부터), false(끔)
 third_column = "auto"
 third_column_min_width = 180
-# 저장소 안의 로컬 폴더에 git 상태 표시(M + R ? ! · ●)와 브랜치: true(기본), false(git을 실행하지 않음)
+# 저장소 안의 로컬 폴더에 git 상태 표시(M + ? ! · ●)와 브랜치: true(기본), false(git을 실행하지 않음)
 git_status = true
 
 # 테마: 모드별 (classic = 기본 화면, dev = Ctrl+T 개발자 모드)

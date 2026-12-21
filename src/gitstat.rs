@@ -73,48 +73,91 @@ pub fn probe_args(dir: &Path) -> Vec<OsString> {
     a
 }
 
-/// Arguments that list the configuration keys of the filter drivers, with
-/// the scope each comes from.
+/// Arguments that list every configuration key with the scope it comes
+/// from (includes followed: the keys they pull in are listed too).
 pub fn config_args(dir: &Path) -> Vec<OsString> {
-    let mut a = base_args(dir);
-    a.extend(
-        [
-            "config",
-            "--show-scope",
-            "--name-only",
-            "--get-regexp",
-            "^filter\\.",
-        ]
-        .map(OsString::from),
-    );
+    let mut a = plain_args(dir);
+    a.extend(["config", "--show-scope", "--name-only", "--list"].map(OsString::from));
     a
 }
 
+/// What a repository's own configuration may hold for it to be browsed:
+/// keys that are inert for `git status`. Anything else (a filter driver,
+/// a promisor remote, `core.sshCommand`, `lfs.*`, `include*`, `diff.*`,
+/// `protocol.*`, `extensions.*`, ...) is refused: naming the harmful keys
+/// one by one would never be complete.
+fn key_is_inert(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let (section, rest) = key.split_once('.').unwrap_or((&key, ""));
+    // `section.subsection.variable` (the subsection may hold dots) or
+    // `section.variable`
+    let (sub, var) = match rest.rsplit_once('.') {
+        Some((sub, var)) => (Some(sub), var),
+        None => (None, rest),
+    };
+    match (section, sub, var) {
+        ("core", None, v) => matches!(
+            v,
+            "repositoryformatversion"
+                | "filemode"
+                | "bare"
+                | "logallrefupdates"
+                | "ignorecase"
+                | "precomposeunicode"
+                | "symlinks"
+                | "autocrlf"
+                | "eol"
+                | "safecrlf"
+        ),
+        ("remote", Some(_), v) => matches!(v, "url" | "fetch" | "pushurl"),
+        ("branch", Some(_), v) => matches!(v, "remote" | "merge" | "rebase"),
+        ("submodule", Some(_), v) => matches!(v, "url" | "active"),
+        ("user", None, v) => matches!(v, "name" | "email"),
+        ("init", None, v) => v == "defaultbranch",
+        ("pull", None, v) => v == "rebase",
+        ("push", None, v) => v == "default",
+        ("extensions", None, v) => v == "worktreeconfig",
+        ("gui", _, _) | ("color", _, _) => true,
+        _ => false,
+    }
+}
+
 /// Whether the repository's own configuration (local, worktree, or any
-/// file it includes) defines a filter driver. `out` is the output of
-/// [`config_args`]. The user's global and system filters (git-lfs) do not
-/// count: they are the user's own.
-pub fn parse_filters(out: &[u8]) -> bool {
+/// file it includes) is safe to browse: every key of it is
+/// [inert](key_is_inert). `out` is the output of [`config_args`]. The
+/// user's global and system settings do not count: they are the user's own.
+pub fn config_is_inert(out: &[u8]) -> bool {
     String::from_utf8_lossy(out)
         .lines()
         .filter(|l| !l.is_empty())
-        .any(|l| !matches!(l.split('\t').next(), Some("system" | "global")) || !l.contains('\t'))
+        .all(|l| match l.split_once('\t') {
+            Some(("system" | "global", _)) => true,
+            Some(("local" | "worktree", key)) => key_is_inert(key),
+            _ => false,
+        })
 }
 
-/// `-C dir` first. The folder is one argument (no shell reads it). A
-/// repository's own config must not start programs: `core.fsmonitor` is
-/// one that `git status` would run.
-fn base_args(dir: &Path) -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["-c", "core.fsmonitor=false", "--no-optional-locks", "-C"]
-        .map(OsString::from)
-        .into();
-    a.push(dir.as_os_str().to_owned());
+/// Whether the text of a `.gitattributes` (or `info/attributes`) assigns a
+/// filter anywhere (a macro included).
+pub fn attributes_assign_filter(text: &str) -> bool {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| l.contains("filter="))
+}
+
+/// Arguments that list the tracked `.gitattributes` files at and below `dir`.
+pub fn attributes_args(dir: &Path) -> Vec<OsString> {
+    let mut a = plain_args(dir);
+    a.extend(["ls-files", "-z", "--", ":(glob)**/.gitattributes"].map(OsString::from));
     a
 }
 
 /// Arguments of the status of `dir` and what is below it.
 pub fn status_args(dir: &Path) -> Vec<OsString> {
     let mut a = base_args(dir);
+    // rename detection reads old blobs: with a missing one a promisor
+    // remote would be asked for it
+    a.extend(["-c", "status.renames=false"].map(OsString::from));
     a.extend(
         [
             "status",
@@ -125,11 +168,39 @@ pub fn status_args(dir: &Path) -> Vec<OsString> {
             // a submodule has a config of its own, and its status would run
             // the filters in it
             "--ignore-submodules=all",
+            "--no-renames",
             "--",
             ".",
         ]
         .map(OsString::from),
     );
+    a
+}
+
+/// `-C dir` first. The folder is one argument (no shell reads it). Run with
+/// settings that make `git status` (and the probe) start nothing a
+/// repository's config could name: no fsmonitor, no protocol allowed (a
+/// lazy fetch of a missing object would use one), no index writes.
+fn base_args(dir: &Path) -> Vec<OsString> {
+    let mut a: Vec<OsString> = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.allow=never",
+        "--no-optional-locks",
+        "-C",
+    ]
+    .map(OsString::from)
+    .into();
+    a.push(dir.as_os_str().to_owned());
+    a
+}
+
+/// `-C dir` only: no `-c` (it would show in the config listing as a
+/// setting of scope `command`).
+fn plain_args(dir: &Path) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["--no-optional-locks", "-C"].map(OsString::from).into();
+    a.push(dir.as_os_str().to_owned());
     a
 }
 
@@ -260,6 +331,8 @@ pub fn run_capture(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // a missing object is an error, not a fetch from a remote
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -353,6 +426,21 @@ fn stop(child: &mut std::process::Child) {
     }
 }
 
+/// Reads an attributes file; absent is no, unreadable (or huge) is yes.
+fn attributes_file_assigns_filter(path: &Path) -> bool {
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > MAX {
+        return true;
+    }
+    attributes_assign_filter(&String::from_utf8_lossy(&buf))
+}
+
 /// Run git with `args` (see [`system_runner`]); `None` = could not run it
 /// or it took too long.
 pub type Runner = Arc<dyn Fn(&[OsString]) -> Option<Ran> + Send + Sync>;
@@ -430,22 +518,31 @@ impl Git {
 
     /// The badges of `dir`.
     ///
-    /// Browsing must not run a repository's code. `git status` runs the
-    /// clean filter of a file whose stat data differs from the index, and
-    /// `.gitattributes` (part of the repository) can give any file a filter,
-    /// so a repository whose own config (local, worktree, or an included
-    /// file) defines a filter driver is not asked at all; status is run
-    /// with `--ignore-submodules=all` (a submodule has a config of its own,
-    /// and its status would run the filters in it) and `core.fsmonitor=false`
-    /// (a program the config could name). Other keys that name programs
-    /// (`core.pager`, `diff.*.command`, `core.sshCommand`, hooks, an
-    /// alternate refs command) are not used by `status`.
+    /// Browsing must not run a repository's code. `git status` can run
+    /// programs the repository names: the clean filter of a file whose stat
+    /// data differs (`.gitattributes` is part of the repository), the ssh
+    /// command or upload-pack of a promisor remote asked for a missing
+    /// object (rename detection reads old blobs), the filters of a
+    /// submodule, an fsmonitor. Naming the harmful keys one by one is
+    /// whack-a-mole, so this is an allowlist: the repository's own config
+    /// (local, worktree, and what it includes) may only hold keys that are
+    /// inert for `status` ([`key_is_inert`]: `core.*` basics, `remote.*.url`,
+    /// `branch.*.remote`, `user.*`, ...); any other key, or a config that
+    /// cannot be read, means no badges. A `.gitattributes` that assigns a
+    /// filter (anywhere it applies, see `attributes_assign_filter`) means
+    /// none either: that closes routing files to the user's own filter with
+    /// the repository's `lfs.*` settings. So repositories that use git-lfs
+    /// get no badges. On top of that, status runs with
+    /// `--ignore-submodules=all`, `--no-renames` (and `status.renames=false`),
+    /// `core.fsmonitor=false`, `protocol.allow=never` and `GIT_NO_LAZY_FETCH=1`.
     ///
-    /// Residual risk: the user's own global and system filters (git-lfs)
-    /// still run, as they do in a shell prompt that shows the git state.
+    /// Residual risk: the user's own global and system config and filters
+    /// (git-lfs in repositories that do not use it, a global `core.pager`
+    /// is never run by `status`) still apply, as they do in a shell prompt
+    /// that shows the git state.
     ///
-    /// A git that answers late keeps the last good
-    /// answer on screen and is left alone for [`BACKOFF`].
+    /// A git that answers late keeps the last good answer on screen and is
+    /// left alone for [`BACKOFF`].
     pub fn fetch(&self, dir: &Path) -> Fetched<Badge> {
         let now = (self.clock)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -515,12 +612,43 @@ impl Git {
             return Some(Verdict::NotRepo);
         };
         let cfg = (self.runner)(&config_args(dir))?;
-        Some(match cfg.code {
-            // 1: no such key
-            Some(1) => Verdict::Repo(probe),
-            Some(0) if !parse_filters(&cfg.out) => Verdict::Repo(probe),
-            _ => Verdict::Unsafe,
+        if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
+            return Some(Verdict::Unsafe);
+        }
+        Some(if self.attributes_assign_filter(dir, &probe)? {
+            Verdict::Unsafe
+        } else {
+            Verdict::Repo(probe)
         })
+    }
+
+    /// Does any attributes file that applies to what `status` reads assign
+    /// a filter: the ones of the folder and its parents up to the top of
+    /// the work tree, `info/attributes`, and the tracked ones below. (With
+    /// a filter named there, a repository could route its files to the
+    /// user's own filter, such as git-lfs, with settings of its own.)
+    /// `None` when git did not answer in time; an unreadable file counts
+    /// as yes.
+    fn attributes_assign_filter(&self, dir: &Path, probe: &Probe) -> Option<bool> {
+        let levels = probe.prefix.split('/').filter(|c| !c.is_empty()).count();
+        let mut files: Vec<PathBuf> = dir
+            .ancestors()
+            .take(levels + 1)
+            .map(|a| a.join(".gitattributes"))
+            .collect();
+        files.push(probe.root.join(".git/info/attributes"));
+        let tracked = (self.runner)(&attributes_args(dir))?;
+        if tracked.code != Some(0) {
+            return Some(true);
+        }
+        files.extend(
+            tracked
+                .out
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .map(|n| dir.join(crate::platform::os_from_bytes(n.to_vec()))),
+        );
+        Some(files.iter().any(|f| attributes_file_assigns_filter(f)))
     }
 }
 
@@ -580,15 +708,20 @@ mod tests {
             [
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "protocol.allow=never",
                 "--no-optional-locks",
                 "-C",
                 "/tmp/a b",
+                "-c",
+                "status.renames=false",
                 "status",
                 "--porcelain=v1",
                 "-z",
                 "--branch",
                 "--ignored=matching",
                 "--ignore-submodules=all",
+                "--no-renames",
                 "--",
                 "."
             ]
@@ -967,6 +1100,198 @@ mod tests {
         assert!(r.active, "the superproject itself is fine");
     }
 
+    /// A staged rename with an edit, the old blob gone: rename detection
+    /// has to read it, and a promisor remote would be asked for it.
+    #[cfg(unix)]
+    fn promisor_repo(tmp: &Path) -> std::path::PathBuf {
+        let repo = tmp.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let body: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(repo.join("big.txt"), &body).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let oid = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD:big.txt"])
+            .output()
+            .unwrap()
+            .stdout;
+        let oid = String::from_utf8(oid).unwrap();
+        let oid = oid.trim();
+        git(&repo, &["mv", "big.txt", "big2.txt"]);
+        std::fs::write(repo.join("big2.txt"), format!("{body}one more\n")).unwrap();
+        git(&repo, &["add", "big2.txt"]);
+        let obj = repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        std::fs::remove_file(obj).unwrap();
+        repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_promisor_remote_with_a_ssh_command_is_never_asked() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = promisor_repo(tmp.path());
+        let marker = tmp.path().join("MARKER");
+        git(&repo, &["config", "remote.origin.promisor", "true"]);
+        git(
+            &repo,
+            &["config", "remote.origin.url", "ssh://example.invalid/x"],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch '{}' #", marker.display()),
+            ],
+        );
+        let f = fetch(&repo, &[]);
+        assert!(!marker.exists(), "the repository's ssh command ran");
+        assert!(!f.active && f.notes.is_empty(), "{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_promisor_remote_with_an_upload_pack_is_never_asked() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = promisor_repo(tmp.path());
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        let marker = tmp.path().join("MARKER");
+        git(&repo, &["config", "remote.origin.promisor", "true"]);
+        git(
+            &repo,
+            &["config", "remote.origin.url", &other.display().to_string()],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("touch '{}';", marker.display()),
+            ],
+        );
+        let f = fetch(&repo, &[]);
+        assert!(!marker.exists(), "the repository's upload-pack ran");
+        assert!(!f.active && f.notes.is_empty(), "{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_status_command_alone_does_not_fetch_either() {
+        // belt and braces: even with the config check out of the way, the
+        // command itself does no rename detection and no lazy fetch
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = promisor_repo(tmp.path());
+        let marker = tmp.path().join("MARKER");
+        git(&repo, &["config", "remote.origin.promisor", "true"]);
+        git(
+            &repo,
+            &["config", "remote.origin.url", "ssh://example.invalid/x"],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("touch '{}' #", marker.display()),
+            ],
+        );
+        let r = run_capture(OsStr::new("git"), &status_args(&repo), TIMEOUT, OUTPUT_CAP);
+        assert!(r.is_some());
+        assert!(!marker.exists(), "status itself fetched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_key_in_the_repository_config_refuses() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1").unwrap();
+        assert!(fetch(&repo, &[]).active, "the control: plain init is fine");
+        git(&repo, &["config", "lfs.extension.x.clean", "cat"]);
+        assert!(!fetch(&repo, &[]).active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cloned_repository_with_ordinary_keys_gets_badges() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join("a.txt"), "1").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "i"]);
+        let copy = tmp.path().join("copy");
+        let st = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&origin)
+            .arg(&copy)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(copy.join("a.txt"), "22").unwrap();
+        let f = fetch(&copy, &[]);
+        assert!(f.active, "{f:?}");
+        assert_eq!(f.notes, vec![(os("a.txt"), Badge::Modified)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gitattributes_with_a_filter_refuses_wherever_it_is() {
+        if !git_available() {
+            return;
+        }
+        for place in ["", "sub/", "sub/deep/"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("r");
+            std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("sub/deep/a"), "1").unwrap();
+            std::fs::write(repo.join("sub/b"), "1").unwrap();
+            std::fs::write(
+                repo.join(format!("{place}.gitattributes")),
+                "* filter=lfs\n",
+            )
+            .unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-q", "-m", "i"]);
+            // browsed from the top and from below
+            for dir in [repo.clone(), repo.join("sub"), repo.join("sub/deep")] {
+                let f = fetch(&dir, &[]);
+                assert!(!f.active, "attributes in {place:?}, browsed {dir:?}");
+            }
+        }
+        // attributes without a filter are fine
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        assert!(fetch(&repo, &[]).active);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_outside_any_repository_has_no_badges() {
@@ -982,37 +1307,113 @@ mod tests {
     // ---- the repository's own configuration ----
 
     #[test]
-    fn the_config_command_lists_filter_keys_with_their_scope() {
+    fn the_config_command_lists_every_key_with_its_scope_and_sets_none() {
         let a: Vec<String> = config_args(Path::new("/r"))
             .iter()
             .map(|x| x.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &a[a.len() - 5..],
-            [
-                "config",
-                "--show-scope",
-                "--name-only",
-                "--get-regexp",
-                "^filter\\."
-            ]
+            &a[a.len() - 4..],
+            ["config", "--show-scope", "--name-only", "--list"]
         );
         assert!(a.windows(2).any(|w| w == ["-C", "/r"]));
+        // a `-c` would itself show up in the listing (scope command)
+        assert!(!a.iter().any(|x| x == "-c"), "{a:?}");
     }
 
     #[test]
-    fn only_filters_of_the_repository_count() {
-        assert!(!parse_filters(b""));
-        assert!(!parse_filters(
-            b"global\tfilter.lfs.clean\nsystem\tfilter.lfs.smudge\n"
+    fn the_config_allowlist() {
+        let ok = [
+            "core.repositoryformatversion",
+            "core.filemode",
+            "core.bare",
+            "core.logallrefupdates",
+            "core.ignorecase",
+            "core.precomposeunicode",
+            "core.symlinks",
+            "core.autocrlf",
+            "core.eol",
+            "core.safecrlf",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "remote.origin.pushurl",
+            "remote.my.fork.url",
+            "branch.main.remote",
+            "branch.feat/x.merge",
+            "branch.main.rebase",
+            "user.name",
+            "user.email",
+            "init.defaultbranch",
+            "pull.rebase",
+            "push.default",
+            "submodule.sm.url",
+            "submodule.sm.active",
+            "gui.encoding",
+            "color.ui",
+            "color.status.added",
+            "extensions.worktreeconfig",
+        ];
+        for k in ok {
+            assert!(key_is_inert(k), "{k}");
+        }
+        let bad = [
+            "remote.origin.promisor",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "remote.origin.vcs",
+            "core.sshcommand",
+            "core.fsmonitor",
+            "core.hookspath",
+            "core.worktree",
+            "core.pager",
+            "core.attributesfile",
+            "core.untrackedcache",
+            "extensions.partialclone",
+            "extensions.objectformat",
+            "lfs.extension.x.clean",
+            "lfs.url",
+            "filter.x.clean",
+            "diff.x.command",
+            "include.path",
+            "includeif.gitdir:/x.path",
+            "protocol.ssh.allow",
+            "credential.helper",
+            "alias.x",
+            "core",
+            "core.",
+            "remote.url",
+            "branch.remote",
+            "",
+        ];
+        for k in bad {
+            assert!(!key_is_inert(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn only_the_keys_of_the_repository_count() {
+        assert!(config_is_inert(b""));
+        assert!(config_is_inert(
+            b"local\tcore.bare\nglobal\tfilter.lfs.clean\nsystem\tlfs.url\nglobal\tcore.pager\n"
         ));
-        assert!(parse_filters(b"local\tfilter.x.clean\n"));
-        assert!(parse_filters(
-            b"global\tfilter.lfs.clean\nworktree\tfilter.y.clean\n"
+        assert!(config_is_inert(b"worktree\tcore.filemode\n"));
+        assert!(!config_is_inert(
+            b"local\tcore.bare\nlocal\tfilter.x.clean\n"
         ));
-        assert!(parse_filters(b"command\tfilter.z.clean\n"));
-        assert!(parse_filters(b"somethingnew\tfilter.z.clean\n"));
-        assert!(parse_filters(b"filter.x.clean\n"), "no scope: not trusted");
+        assert!(!config_is_inert(b"worktree\tremote.o.promisor\n"));
+        assert!(!config_is_inert(b"command\tcore.fsmonitor\n"));
+        assert!(!config_is_inert(b"somethingnew\tcore.bare\n"));
+        assert!(!config_is_inert(b"core.bare\n"), "no scope: not trusted");
+    }
+
+    #[test]
+    fn attributes_that_assign_a_filter_are_found() {
+        assert!(attributes_assign_filter("* filter=lfs diff=lfs\n"));
+        assert!(attributes_assign_filter("*.txt text\n*.bin filter=x\n"));
+        assert!(attributes_assign_filter("[attr]m filter=x\n"));
+        assert!(!attributes_assign_filter("*.txt text eol=lf\n# filter=x\n"));
+        assert!(!attributes_assign_filter("*.bin -filter\n"));
+        assert!(!attributes_assign_filter(""));
     }
 
     // ---- the provider with a fake git ----
@@ -1039,11 +1440,11 @@ mod tests {
             calls: Arc::default(),
             now: Arc::new(Mutex::new(Instant::now())),
             status: Arc::new(Mutex::new(Some(ran(0, &z(&["## main", " M a.txt"]))))),
-            config: Arc::new(Mutex::new(ran(1, b""))),
+            config: Arc::new(Mutex::new(ran(0, b"local\tcore.bare\n"))),
         };
         let g = f.clone();
         let runner: Runner = Arc::new(move |args| {
-            let sub = ["rev-parse", "config", "status"]
+            let sub = ["rev-parse", "config", "ls-files", "status"]
                 .into_iter()
                 .find(|s| args.iter().any(|a| a == s))
                 .unwrap()
@@ -1052,6 +1453,7 @@ mod tests {
             match sub.as_str() {
                 "rev-parse" => Some(ran(0, b"true\n\n/repo\n")),
                 "config" => Some(g.config.lock().unwrap().clone()),
+                "ls-files" => Some(ran(0, b"")),
                 _ => g.status.lock().unwrap().clone(),
             }
         });
