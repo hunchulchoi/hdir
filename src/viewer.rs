@@ -265,9 +265,89 @@ pub struct Viewer {
     max_width: usize,
     md: Option<MdView>,
     ndjson: Option<NdjsonView>,
+    /// The line (1-based) to open at, taken by the first content that comes.
+    goto: Option<usize>,
+    /// Text the line at `goto` held when it was found (a snippet, maybe
+    /// cut): a line without it means the file changed since.
+    expect: Option<String>,
+    /// Lines of the file before the first one shown (a window read around a
+    /// far line).
+    skipped: usize,
+}
+
+/// Whether `line` still holds `snippet` (a search snippet: tabs as spaces,
+/// trimmed, maybe cut with `…` at the front), both composed.
+///
+/// Both sides are made alike first: the viewer shows a tab as four spaces
+/// and a control character as `·`, the snippet a tab as one space; so a
+/// tab is a space, a control character `·`, and a run of spaces one.
+fn still_holds(line: &str, snippet: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    fn alike(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.nfc() {
+            let c = match c {
+                '\t' => ' ',
+                c if c.is_control() => '·',
+                c => c,
+            };
+            if c == ' ' && out.ends_with(' ') {
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+    alike(line).contains(alike(snippet.trim_start_matches('…').trim()).as_str())
 }
 
 impl Viewer {
+    /// [`loading`](Self::loading) opening at `line` (1-based): it is marked
+    /// and shown, the source shown as it is (Markdown, JSON lines) so that
+    /// the line is the file's. `query` is what `n` finds next.
+    pub fn loading_at(path: PathBuf, line: usize, query: Option<String>) -> Self {
+        Self {
+            goto: Some(line),
+            query,
+            ..Self::loading(path)
+        }
+    }
+
+    /// The text the line held when it was found (see `expect`).
+    pub fn expecting(mut self, text: Option<String>) -> Self {
+        self.expect = text;
+        self
+    }
+
+    /// [`set_preview`](Self::set_preview) of a part of the file that starts
+    /// after `skipped` lines.
+    pub fn set_preview_at(&mut self, p: Preview, skipped: usize) {
+        self.load_content(p);
+        self.skipped = skipped;
+        if let Some(n) = self.goto.take() {
+            self.go_to_line(n);
+        }
+    }
+
+    /// Only a part of the file is here: what is searched is that part.
+    fn part_read(&self) -> bool {
+        self.skipped > 0
+            || matches!(
+                self.content,
+                Content::Text {
+                    truncated: true,
+                    ..
+                }
+            )
+    }
+
+    /// The text of the marked line (tests, and what is shown at a hit).
+    pub fn marked_line(&self) -> Option<&str> {
+        self.match_line
+            .and_then(|i| self.lines().get(i))
+            .map(String::as_str)
+    }
+
     pub fn loading(path: PathBuf) -> Self {
         Self {
             path,
@@ -288,6 +368,9 @@ impl Viewer {
             max_width: 0,
             md: None,
             ndjson: None,
+            goto: None,
+            expect: None,
+            skipped: 0,
         }
     }
 
@@ -380,7 +463,7 @@ impl Viewer {
     }
 
     /// Adopt the loaded preview.
-    pub fn set_preview(&mut self, p: Preview) {
+    fn load_content(&mut self, p: Preview) {
         self.scroll = 0;
         self.hscroll = 0;
         self.match_line = None;
@@ -389,6 +472,10 @@ impl Viewer {
         self.line_index.clear();
         self.md = None;
         self.ndjson = None;
+        // a whole file (a part sets it after: set_preview_at)
+        self.skipped = 0;
+        // kept for set_preview_at, which knows the part it is
+        let goto = self.goto;
         self.content = match p.into_plain() {
             Preview::Text { lines, truncated } => {
                 self.max_width = lines.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -405,8 +492,13 @@ impl Viewer {
                         index: HashMap::new(),
                         max_width: 0,
                     });
-                } else if crate::ndjson::is_jsonl_path(&self.path)
-                    || crate::ndjson::looks_like_ndjson(&lines)
+                    if goto.is_some() {
+                        // the source, so that line N is the file's line N
+                        self.md.as_mut().expect("just set").raw = true;
+                    }
+                } else if goto.is_none()
+                    && (crate::ndjson::is_jsonl_path(&self.path)
+                        || crate::ndjson::looks_like_ndjson(&lines))
                 {
                     self.ndjson = Some(NdjsonView::new(&lines));
                 }
@@ -425,6 +517,56 @@ impl Viewer {
             Preview::Info(m) => Content::Message(m),
             Preview::Styled { .. } => unreachable!("into_plain removes it"),
         };
+    }
+
+    /// Show a whole file (see [`set_preview_at`](Self::set_preview_at)).
+    pub fn set_preview(&mut self, p: Preview) {
+        self.set_preview_at(p, 0);
+    }
+
+    /// Mark line `n` (1-based) and scroll it into view, a little below the
+    /// top; past what was read: say so.
+    fn go_to_line(&mut self, n: usize) {
+        let Content::Text { truncated, .. } = &self.content else {
+            return;
+        };
+        let truncated = *truncated;
+        let skipped = self.skipped;
+        let len = self.lines().len();
+        let at = n.saturating_sub(1).saturating_sub(skipped);
+        if n > skipped && at < len {
+            self.match_line = Some(at);
+            self.scroll = at.saturating_sub(self.rows / 3).min(self.max_scroll());
+            let held = match self.expect.take() {
+                Some(e) => still_holds(&self.lines()[at], &e),
+                None => true,
+            };
+            if !held {
+                self.notice = Some(
+                    t(
+                        "검색 뒤 파일이 바뀜: 이 줄에 찾은 글자가 없음",
+                        "File changed since the search: the text is not on this line",
+                    )
+                    .to_string(),
+                );
+            } else if skipped > 0 {
+                self.notice = Some(crate::tr!(
+                    "큰 파일: {}번째 줄부터 일부만 읽음",
+                    "Big file: a part from line {} read",
+                    skipped + 1
+                ));
+            }
+        } else if truncated {
+            self.notice = Some(crate::tr!(
+                "{n}번째 줄은 읽은 앞부분({len}줄) 밖에 있음",
+                "Line {n} is past the {len} lines read"
+            ));
+        } else {
+            self.notice = Some(crate::tr!(
+                "{n}번째 줄이 없음 (파일이 바뀐 듯)",
+                "No line {n} (the file changed?)"
+            ));
+        }
     }
 
     fn lines(&self) -> &[String] {
@@ -572,6 +714,12 @@ impl Viewer {
                 self.scroll = idx.min(self.max_scroll());
                 self.notice = None;
             }
+            None if self.part_read() => {
+                self.notice = Some(crate::tr!(
+                    "찾을 수 없음: {q} (읽은 부분만 찾음)",
+                    "Not found: {q} (in the part read)"
+                ))
+            }
             None => self.notice = Some(crate::tr!("찾을 수 없음: {q}", "Not found: {q}")),
         }
     }
@@ -610,8 +758,10 @@ impl Viewer {
         let Content::Text { truncated, .. } = &self.content else {
             return String::new();
         };
+        // a part of the file counts in the file's lines
         let total = self.lines().len();
-        let n = (self.scroll + 1).min(total);
+        let n = (self.scroll + 1).min(total) + self.skipped;
+        let total = total + self.skipped;
         let mut s = format!("{n}/{total}");
         if let Some(nj) = &self.ndjson {
             s.push_str(&format!(" · [{}]", nj.mode.badge()));
@@ -1311,6 +1461,84 @@ mod tests {
     }
 
     #[test]
+    fn a_view_opened_at_a_line_marks_it_and_shows_it() {
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 40, Some("line39".into()));
+        v.set_preview(Preview::Text {
+            lines: (0..100).map(|i| format!("line{i}")).collect(),
+            truncated: false,
+        });
+        assert_eq!(v.match_line, Some(39));
+        let rows = draw(&mut v, 20, 8);
+        assert!(rows.iter().any(|r| r.contains("line39")), "{rows:?}");
+        // n goes on to the next match of the text
+        assert_eq!(v.query.as_deref(), Some("line39"));
+    }
+
+    #[test]
+    fn a_line_past_what_was_read_says_so() {
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 500, None);
+        v.set_preview(Preview::Text {
+            lines: (0..100).map(|i| format!("line{i}")).collect(),
+            truncated: true,
+        });
+        assert_eq!(v.match_line, None);
+        assert!(
+            v.notice.as_deref().is_some_and(|n| n.contains("500")),
+            "{:?}",
+            v.notice
+        );
+    }
+
+    #[test]
+    fn a_line_with_a_tab_still_holds_its_snippet() {
+        let mut v =
+            Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 1, None).expecting(Some("a b".into()));
+        v.set_preview(Preview::Text {
+            lines: vec!["a    b".into()],
+            truncated: false,
+        });
+        assert_eq!(v.notice, None);
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 1, None)
+            .expecting(Some("x\u{7}y".into()));
+        v.set_preview(Preview::Text {
+            lines: vec!["x·y".into()],
+            truncated: false,
+        });
+        assert_eq!(v.notice, None, "a control char as the viewer shows it");
+    }
+
+    #[test]
+    fn a_part_of_a_file_counts_and_searches_as_the_file() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let mut v = Viewer::loading_at(PathBuf::from("/tmp/a.txt"), 105, None);
+        v.set_preview_at(
+            Preview::Text {
+                lines: (101..=110).map(|i| format!("line{i}")).collect(),
+                truncated: true,
+            },
+            100,
+        );
+        assert_eq!(v.marked_line(), Some("line105"));
+        let rows = draw(&mut v, 60, 8);
+        assert!(rows.iter().any(|r| r.contains("/110")), "{rows:?}");
+        v.apply(Action::Search);
+        typed(&mut v, "nowhere");
+        enter(&mut v);
+        assert!(
+            v.notice.as_deref().is_some_and(|n| n.contains("part read")),
+            "{:?}",
+            v.notice
+        );
+        // a whole file read again counts from 1
+        v.set_preview(Preview::Text {
+            lines: vec!["x".into()],
+            truncated: false,
+        });
+        let rows = draw(&mut v, 60, 8);
+        assert!(rows.iter().any(|r| r.contains("1/1")), "{rows:?}");
+    }
+
+    #[test]
     fn match_line_is_highlighted() {
         let mut v = text(5);
         draw(&mut v, 20, 8);
@@ -1351,6 +1579,18 @@ mod md_tests {
             truncated: false,
         });
         v
+    }
+
+    #[test]
+    fn markdown_opened_at_a_line_shows_its_source_so_the_line_is_the_file_s() {
+        let mut v = Viewer::loading_at(PathBuf::from("/docs/a.md"), 3, None);
+        v.set_preview(Preview::Text {
+            lines: vec!["# Title".into(), "".into(), "**the** line".into()],
+            truncated: false,
+        });
+        assert_eq!(v.match_line, Some(2));
+        let (rows, _) = draw(&mut v, 30, 6);
+        assert!(rows.iter().any(|r| r.contains("**the** line")), "{rows:?}");
     }
 
     fn draw(v: &mut Viewer, w: u16, h: u16) -> (Vec<String>, ratatui::buffer::Buffer) {

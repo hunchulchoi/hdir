@@ -652,6 +652,8 @@ const MDIR_SEARCH: &[(Action, &[&str])] = &[
     (A::FeedPanel, &["Tab", "Alt+L"]),
     (A::SearchRegex, &["Alt+R"]),
     (A::SearchCase, &["Alt+C"]),
+    (A::ShowFolder, &["Alt+O"]),
+    (A::QuickView, &["Ctrl+Q", "Alt+Q"]),
     (A::Cancel, &["Esc"]),
 ];
 
