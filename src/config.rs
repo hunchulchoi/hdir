@@ -429,6 +429,8 @@ pub struct UiConfig {
     pub keyboard_enhancement: KeyboardMode,
     pub third_column: ThirdColumn,
     pub third_column_min_width: u16,
+    /// Git status badges in the panel rows (local folders in a repository).
+    pub git_status: bool,
 }
 
 impl Default for UiConfig {
@@ -437,6 +439,7 @@ impl Default for UiConfig {
             keyboard_enhancement: KeyboardMode::default(),
             third_column: ThirdColumn::default(),
             third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
+            git_status: true,
         }
     }
 }
@@ -483,6 +486,13 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 _ => warnings.push(crate::tr!(
                     "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
                     "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
+                )),
+            },
+            "git_status" => match val.as_bool() {
+                Some(b) => out.git_status = b,
+                None => warnings.push(crate::tr!(
+                    "config: [ui] git_status는 true/false여야 함, 무시",
+                    "config: [ui] git_status must be true or false, ignored"
                 )),
             },
             other => warnings.push(crate::tr!(
@@ -1884,6 +1894,19 @@ cmd = "x {}"
         let (ui, w) = ui_of("[ui]\nthird_column_min_width = 150\n");
         assert_eq!(ui.third_column_min_width, 150);
         assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn ui_git_status_is_on_by_default_and_reads_a_bool() {
+        assert!(ui_of("").0.git_status);
+        let (ui, w) = ui_of("[ui]\ngit_status = false\n");
+        assert!(!ui.git_status);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(ui_of("[ui]\ngit_status = true\n").0.git_status);
+        let (ui, w) = ui_of("[ui]\ngit_status = \"no\"\n");
+        assert!(ui.git_status, "a bad value keeps the default");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("git_status"));
     }
 
     #[test]
