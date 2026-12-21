@@ -1222,6 +1222,18 @@ pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(p)
 }
 
+/// An empty file `parent/name`; an existing name (a dangling link too) is an
+/// error, never replaced.
+pub fn make_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    validate_name(name)?;
+    let p = parent.join(name);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)?;
+    Ok(p)
+}
+
 /// `path` -> temp -> `target`, for a case-only rename. The temp step never
 /// replaces anything: a taken temp name is skipped for a fresh one.
 fn case_only_two_step(
@@ -1959,6 +1971,38 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn make_file_makes_an_empty_file_and_never_replaces() {
+        let t = tempdir().unwrap();
+        let p = make_file(t.path(), "새 파일 1.txt").unwrap();
+        assert_eq!(p, t.path().join("새 파일 1.txt"));
+        assert_eq!(fs::read(&p).unwrap(), b"");
+        fs::write(&p, "kept").unwrap();
+        assert_eq!(
+            make_file(t.path(), "새 파일 1.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"kept");
+        fs::create_dir(t.path().join("d")).unwrap();
+        assert!(make_file(t.path(), "d").is_err());
+        for bad in ["", "a/b", ".", ".."] {
+            assert_eq!(
+                make_file(t.path(), bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_file_does_not_follow_a_broken_link() {
+        let t = tempdir().unwrap();
+        std::os::unix::fs::symlink(t.path().join("gone"), t.path().join("l")).unwrap();
+        assert!(make_file(t.path(), "l").is_err());
+        assert!(!t.path().join("gone").exists());
     }
 
     #[test]

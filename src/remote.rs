@@ -786,6 +786,42 @@ pub fn rm_file_cmd(path: &[u8]) -> Vec<u8> {
     cat(&[b"rm -f -- ", &sh_quote(path)])
 }
 
+/// An empty file, never over an existing name (a dangling link too): the
+/// check, then `set -C` (noclobber) so a name that appears meanwhile fails.
+/// Exits [`RENAME_EXISTS`] when the name is taken.
+pub fn new_file_cmd(path: &[u8]) -> Vec<u8> {
+    let q = sh_quote(path);
+    cat(&[
+        b"if [ -e ",
+        &q,
+        b" ] || [ -L ",
+        &q,
+        format!(" ]; then exit {RENAME_EXISTS}; fi; set -C; : > ").as_bytes(),
+        &q,
+    ])
+}
+
+/// Exit code of [`rm_empty_cmd`] when the file is gone, not a plain file or
+/// no longer empty.
+pub const NOT_EMPTY: i32 = 18;
+
+/// Undo of [`new_file_cmd`]: remove the file only while it is still an empty
+/// plain file.
+pub fn rm_empty_cmd(path: &[u8]) -> Vec<u8> {
+    let q = sh_quote(path);
+    cat(&[
+        b"if [ -f ",
+        &q,
+        b" ] && [ ! -L ",
+        &q,
+        b" ] && [ ! -s ",
+        &q,
+        b" ]; then rm -f -- ",
+        &q,
+        format!("; else exit {NOT_EMPTY}; fi").as_bytes(),
+    ])
+}
+
 /// `rmdir` (fails unless the directory is empty): undo of a remote mkdir.
 pub fn rmdir_cmd(path: &[u8]) -> Vec<u8> {
     cat(&[b"rmdir -- ", &sh_quote(path)])
@@ -1663,6 +1699,51 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         let c = s(rename_cmd(b"/d/-a", b"/d/b\nc"));
         assert!(c.ends_with("mv -n -- '/d/-a' '/d/b\nc'"), "{c}");
         assert_eq!(RENAME_EXISTS, 17);
+    }
+
+    #[test]
+    fn new_file_commands_quote_and_check_first() {
+        assert_eq!(
+            s(new_file_cmd(b"/d/it's")),
+            "if [ -e '/d/it'\\''s' ] || [ -L '/d/it'\\''s' ]; then exit 17; fi; \
+             set -C; : > '/d/it'\\''s'"
+        );
+        assert_eq!(
+            s(rm_empty_cmd(b"/d/-a b")),
+            "if [ -f '/d/-a b' ] && [ ! -L '/d/-a b' ] && [ ! -s '/d/-a b' ]; \
+             then rm -f -- '/d/-a b'; else exit 18; fi"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_file_commands_run_by_a_real_sh() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let run = |c: Vec<u8>| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(std::ffi::OsStr::from_bytes(&c))
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        let p = t.path().join("한글 'q' $(x)\n-y");
+        let b = p.as_os_str().as_bytes();
+        assert_eq!(run(new_file_cmd(b)), Some(0));
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        assert_eq!(run(new_file_cmd(b)), Some(RENAME_EXISTS));
+        std::fs::write(&p, "kept").unwrap();
+        assert_eq!(run(rm_empty_cmd(b)), Some(NOT_EMPTY));
+        assert_eq!(std::fs::read(&p).unwrap(), b"kept");
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(run(rm_empty_cmd(b)), Some(0));
+        assert!(!p.exists());
+        assert_eq!(run(rm_empty_cmd(b)), Some(NOT_EMPTY), "gone already");
+        // a folder that cannot be written to is an error, not a success
+        let gone = t.path().join("no/such");
+        assert!(run(new_file_cmd(gone.as_os_str().as_bytes())) != Some(0));
     }
 
     #[test]

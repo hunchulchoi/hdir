@@ -312,6 +312,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::OpenTerminal => ("터미널 열기", "Open terminal"),
         A::ToggleExec => ("실행 권한", "Exec bit"),
         A::MakeSymlink => ("심볼릭 링크", "Symlink"),
+        A::NewFile => ("새 파일", "New file"),
         A::GoToPath => ("경로로 이동", "Go to path"),
         A::GoHome => ("홈", "Home"),
         A::History => ("최근 경로", "History"),
@@ -448,6 +449,7 @@ fn panel_menu() -> Group {
                 act('t', A::OpenTerminal),
                 act('x', A::ToggleExec),
                 act('y', A::MakeSymlink),
+                act('n', A::NewFile),
             ],
         ),
         group(

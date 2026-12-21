@@ -240,7 +240,9 @@ fn when_here(action: Action) -> Option<ListBlock> {
     match action {
         // there is no folder to make something in, to read the trash into
         // or to compare
-        Mkdir | TrashView | CompareDirs | Pack | MakeSymlink => Some(ListBlock::NotAFolder),
+        Mkdir | NewFile | TrashView | CompareDirs | Pack | MakeSymlink => {
+            Some(ListBlock::NotAFolder)
+        }
         // the files are from the search, not from a listing of hidden ones;
         // renaming a whole selection is not done yet (it takes one folder);
         // a permanent delete checks against the folder's listing on screen
@@ -280,16 +282,16 @@ fn when_other(action: Action) -> Option<ListBlock> {
         Copy | Move | CompareDirs => Some(ListBlock::NotAFolder),
         GoHome | CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent
         | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
-        | Mkdir | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit | QuitNoCd
-        | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith | Favorites
-        | History | Tree | FindFiles | FileJump | DirJump | Aliases | CommandPalette
-        | FeedPanel | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern
-        | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt | Properties | MultiRename
-        | CompareFiles | QuickView | FollowLog | DiskUsage | Monitor | GoToPath | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
-        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
-        | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
+        | Mkdir | NewFile | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit
+        | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
+        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
+        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
+        | Properties | MultiRename | CompareFiles | QuickView | FollowLog | DiskUsage | Monitor
+        | GoToPath | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath
+        | Checksum | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
+        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
+        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
         | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
         | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1

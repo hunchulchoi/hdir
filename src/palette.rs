@@ -41,15 +41,15 @@ pub fn offer(action: Action) -> Offer {
     use Action::*;
     match action {
         Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden
-        | View | Edit | Copy | Move | Mkdir | Rename | Delete | TrashView | Menu | Help | Quit
-        | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
-        | UnselectSameExt | MultiRename | CompareFiles | CompareDirs | QuickView | FollowLog
-        | DiskUsage | Monitor | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum
-        | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8
-        | Hotlist9 | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde
-        | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
+        | View | Edit | Copy | Move | Mkdir | NewFile | Rename | Delete | TrashView | Menu
+        | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight
+        | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
+        | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
+        | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
+        | QuickView | FollowLog | DiskUsage | Monitor | CycleColumns | CopyPath | Pack
+        | Checksum | CompareChecksum | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5
+        | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Properties | JobList | ShowFolder
+        | GoHome | GoToPath | OpenIde | OpenTerminal | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
         ToggleExec | Chmod | Chown | MakeSymlink => Offer::UnixTarget,
         CursorUp | CursorDown | PageUp | PageDown | Home | End | CommandPalette | Confirm
@@ -74,6 +74,7 @@ pub const ORDER: &[Action] = &{
         DeletePermanent,
         Rename,
         Mkdir,
+        NewFile,
         View,
         Edit,
         Properties,
@@ -494,6 +495,7 @@ mod tests {
             Copy,
             Move,
             Mkdir,
+            NewFile,
             Rename,
             Delete,
             DeletePermanent,
