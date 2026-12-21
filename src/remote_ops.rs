@@ -129,6 +129,25 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 /// Run `cmd`; a non-zero exit becomes the first stderr line.
+/// `build` over `paths`, in as many commands as one `ssh` call can carry
+/// ([`crate::remote::batches`]); every run is tried (the commands go on
+/// past a failing path), the first error is the answer.
+fn run_runs(
+    s: &RemoteSession,
+    paths: &[&[u8]],
+    build: impl Fn(&[&[u8]]) -> Vec<u8>,
+) -> Result<(), String> {
+    let mut first = Ok(());
+    for run in crate::remote::batches(paths, &build) {
+        if let Err(e) = run_ok(s, &build(&run))
+            && first.is_ok()
+        {
+            first = Err(e);
+        }
+    }
+    first
+}
+
 fn run_ok(s: &RemoteSession, cmd: &[u8]) -> Result<CmdOutput, String> {
     ok_or_stderr(s.exec(cmd).map_err(|e| e.message())?)
 }
@@ -234,7 +253,7 @@ pub fn chmod(
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_ok(s, &chmod_cmd(mode, recursive, &refs)).map(|_| ())
+    run_runs(s, &refs, |r| chmod_cmd(mode, recursive, r))
 }
 
 /// Toggle execute bits on remote non-symlink entries.
@@ -247,7 +266,7 @@ pub fn toggle_exec(s: &RemoteSession, paths: &[PathBuf]) -> Result<(), String> {
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_ok(s, &toggle_exec_cmd(&refs)).map(|_| ())
+    run_runs(s, &refs, toggle_exec_cmd)
 }
 
 /// `chown [-R] -h -- <spec> <paths...>` on a remote Unix host.
@@ -265,7 +284,7 @@ pub fn chown(
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_ok(s, &chown_cmd(spec, recursive, &refs)).map(|_| ())
+    run_runs(s, &refs, |r| chown_cmd(spec, recursive, r))
 }
 
 /// `ln -s -- <target> <link_path>` on a remote Unix host.
@@ -312,10 +331,20 @@ fn delete_args(cwd: &Path, names: &[OsString]) -> Result<(Vec<u8>, Vec<Vec<u8>>)
 /// resolves the home, `cwd` and every target physically and refuses (before
 /// any `rm`) to touch `/`, the remote home or an ancestor of it, even when
 /// reached through symlinks (see [`delete_cmd`]).
+///
+/// Many names go in as many scripts as one `ssh` call can carry, each with
+/// the same checks; the first that fails stops the rest.
 pub fn delete(s: &RemoteSession, cwd: &Path, names: &[OsString]) -> Result<(), String> {
     let (base, names) = delete_args(cwd, names)?;
     let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    let out = s.exec(&delete_cmd(&base, &refs)).map_err(|e| e.message())?;
+    for run in crate::remote::batches(&refs, |r| delete_cmd(&base, r)) {
+        delete_run(s, &delete_cmd(&base, &run))?;
+    }
+    Ok(())
+}
+
+fn delete_run(s: &RemoteSession, cmd: &[u8]) -> Result<(), String> {
+    let out = s.exec(cmd).map_err(|e| e.message())?;
     match out.code {
         Some(0) => Ok(()),
         Some(DELETE_PROTECTED) => Err(crate::tr!(
@@ -751,6 +780,73 @@ mod tests {
         let f = FakeCmd::new(|_| fail(1, "rmdir: failed: Directory not empty\n"));
         let s = session(f);
         assert!(rmdir(&s, &p("/srv/d")).unwrap_err().contains("not empty"));
+    }
+
+    #[test]
+    fn many_long_names_go_in_runs_that_one_ssh_call_can_carry() {
+        use crate::remote::{WRAPPED_BUDGET, login_safe_len};
+        let f = FakeCmd::new(|_| ok(""));
+        let s = session(Arc::clone(&f));
+        // 20 Hangul syllables: 60 bytes, 240 once wrapped
+        let names: Vec<OsString> = (0..3000)
+            .map(|i| OsString::from(format!("{}{i}", "한".repeat(20))))
+            .collect();
+        delete(&s, &p("/srv/data"), &names).unwrap();
+        let cmds = f.remote_cmds();
+        assert!(cmds.len() > 1, "one command would be too long");
+        let mut seen = 0;
+        for c in &cmds {
+            assert!(
+                login_safe_len(c.as_bytes()) <= WRAPPED_BUDGET,
+                "{}",
+                c.len()
+            );
+            seen += c
+                .matches("한한한한한한한한한한한한한한한한한한한한")
+                .count();
+        }
+        // as often as one name alone is named in its script
+        let one = crate::remote::delete_cmd(b"/srv/data", &["한".repeat(20).as_bytes()]);
+        let per = String::from_utf8(one)
+            .unwrap()
+            .matches("한한한한한한한한한한한한한한한한한한한한")
+            .count();
+        assert_eq!(seen, names.len() * per, "every name, in one run");
+        for (i, n) in names.iter().enumerate().step_by(97) {
+            let q = format!("'{}'", n.to_string_lossy());
+            let runs = cmds.iter().filter(|c| c.contains(&q)).count();
+            assert_eq!(runs, 1, "name {i}");
+        }
+        // chmod and the like too
+        let f = FakeCmd::new(|_| ok(""));
+        let s = session(Arc::clone(&f));
+        let paths: Vec<PathBuf> = names.iter().map(|n| p("/srv/data").join(n)).collect();
+        chmod(&s, 0o644, false, &paths).unwrap();
+        let cmds = f.remote_cmds();
+        assert!(cmds.len() > 1);
+        assert!(
+            cmds.iter()
+                .all(|c| login_safe_len(c.as_bytes()) <= WRAPPED_BUDGET)
+        );
+    }
+
+    #[test]
+    fn a_failing_run_of_a_batch_still_lets_the_others_run_and_is_reported() {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let f = FakeCmd::new(move |_| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                fail(1, "chmod: denied\n")
+            } else {
+                ok("")
+            }
+        });
+        let s = session(Arc::clone(&f));
+        let paths: Vec<PathBuf> = (0..3000)
+            .map(|i| p("/srv").join(format!("{}{i}", "한".repeat(20))))
+            .collect();
+        let err = chmod(&s, 0o644, false, &paths).unwrap_err();
+        assert!(err.contains("denied"), "{err}");
+        assert!(f.remote_cmds().len() > 1, "the other runs ran");
     }
 
     #[test]

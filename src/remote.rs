@@ -98,6 +98,12 @@ pub fn sh_quote(s: &[u8]) -> Vec<u8> {
 /// into the script and runs: `sh -c 'eval "$(printf "...")"'`. A script
 /// whose last bytes are newlines loses them (they end no command).
 pub fn login_safe(script: &[u8]) -> Vec<u8> {
+    // `sh` drops a NUL a printf makes (ksh cuts the script there): a path
+    // holding one would name another file. No command may hold one; one
+    // that does runs nothing.
+    if script.contains(&0) {
+        return LOGIN_SAFE_NUL.to_vec();
+    }
     let mut o = Vec::with_capacity(script.len() + 32);
     o.extend_from_slice(LOGIN_SAFE_HEAD);
     for &b in script {
@@ -111,6 +117,9 @@ pub fn login_safe(script: &[u8]) -> Vec<u8> {
     o
 }
 
+/// What [`login_safe`] sends for a script holding a NUL.
+const LOGIN_SAFE_NUL: &[u8] = b"sh -c 'echo hdir: NUL in a remote command >&2; exit 125'";
+
 const LOGIN_SAFE_HEAD: &[u8] = b"sh -c 'eval \"$(printf \"";
 const LOGIN_SAFE_TAIL: &[u8] = b"\")\"'";
 
@@ -118,6 +127,48 @@ const LOGIN_SAFE_TAIL: &[u8] = b"\")\"'";
 /// single quotes, to `sh` inside double quotes, and to `printf`.
 fn login_plain(b: u8) -> bool {
     (b' '..=b'~').contains(&b) && !b"'\"\\$`!%".contains(&b)
+}
+
+/// The longest command [`login_safe`] may make for one `ssh` call: Linux
+/// takes one argument of at most 128 KiB (`MAX_ARG_STRLEN`), and `sshd`
+/// passes the command as one (`shell -c CMD`).
+pub const WRAPPED_BUDGET: usize = 100 * 1024;
+
+/// How long [`login_safe`] makes `script`.
+pub fn login_safe_len(script: &[u8]) -> usize {
+    LOGIN_SAFE_HEAD.len()
+        + LOGIN_SAFE_TAIL.len()
+        + script
+            .iter()
+            .map(|&b| if login_plain(b) { 1 } else { 4 })
+            .sum::<usize>()
+}
+
+/// `items` in runs, each with the command `build` makes of it short enough
+/// once wrapped ([`WRAPPED_BUDGET`]); in order, none left out. An item too
+/// long for any command goes alone (the server refuses it).
+pub fn batches<'a>(items: &[&'a [u8]], build: impl Fn(&[&[u8]]) -> Vec<u8>) -> Vec<Vec<&'a [u8]>> {
+    // a command grows by the same for an item whatever else it holds
+    let base = login_safe_len(&build(&[]));
+    let mut out: Vec<Vec<&[u8]>> = Vec::new();
+    let mut len = base;
+    for &item in items {
+        // what one more of it adds (with the separator it brings)
+        let one = login_safe_len(&build(&[item]));
+        let cost = login_safe_len(&build(&[item, item])) - one;
+        let first = one - base;
+        match out.last_mut() {
+            Some(run) if len + cost <= WRAPPED_BUDGET => {
+                run.push(item);
+                len += cost;
+            }
+            _ => {
+                out.push(vec![item]);
+                len = base + first;
+            }
+        }
+    }
+    out
 }
 
 /// The script inside a [`login_safe`] command (for the tests' fake
@@ -1551,6 +1602,40 @@ mod tests {
         eprintln!("login shells tried: {ran:?}");
         let (_, code) = through("sh", &login_safe(b"exit 7")).unwrap();
         assert_eq!(code, Some(7));
+    }
+
+    #[test]
+    fn batches_keep_every_item_in_order_within_the_budget() {
+        let names: Vec<Vec<u8>> = (0..5000)
+            .map(|i| format!("{}'{i}", "한".repeat(20)).into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let runs = batches(&refs, rm_cmd);
+        assert!(runs.len() > 1);
+        for r in &runs {
+            assert!(login_safe(&rm_cmd(r)).len() <= WRAPPED_BUDGET);
+            assert_eq!(login_safe_len(&rm_cmd(r)), login_safe(&rm_cmd(r)).len());
+        }
+        let back: Vec<&[u8]> = runs.into_iter().flatten().collect();
+        assert_eq!(back, refs);
+        // an item too long for any command goes alone
+        let big = vec![b'\''; WRAPPED_BUDGET];
+        let runs = batches(&[b"a", &big, b"b"], rm_cmd);
+        assert_eq!(runs.len(), 3);
+        assert!(batches(&[], rm_cmd).is_empty());
+    }
+
+    #[test]
+    fn a_script_holding_a_nul_runs_nothing() {
+        let w = login_safe(b"rm -rf -- '/x\0/../..'");
+        assert!(!w.windows(2).any(|p| p == b"rm"));
+        assert!(login_unwrap(&w).is_none());
+        #[cfg(unix)]
+        {
+            let (out, code) = through("sh", &w).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(code, Some(125));
+        }
     }
 
     #[test]
