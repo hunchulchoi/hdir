@@ -5,13 +5,26 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::fetcher::{Fetched, Provider};
 
 /// How long one git process may take before it is killed.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most output of git that is read; the rest is cut (the ignored
+/// entries come last).
+pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// After a git process timed out for a folder or repository, it is left
+/// alone this long.
+pub const BACKOFF: Duration = Duration::from_secs(60);
+
+/// How long what was learned about a folder (repository or not, safe or
+/// not) is believed.
+pub const VERDICT_TTL: Duration = Duration::from_secs(30);
 
 /// What git says about one entry of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +61,44 @@ impl Badge {
 /// Arguments of the probe: is `dir` in a work tree, and where in it.
 pub fn probe_args(dir: &Path) -> Vec<OsString> {
     let mut a = base_args(dir);
-    a.extend(["rev-parse", "--is-inside-work-tree", "--show-prefix"].map(OsString::from));
+    a.extend(
+        [
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-prefix",
+            "--show-toplevel",
+        ]
+        .map(OsString::from),
+    );
     a
+}
+
+/// Arguments that list the configuration keys of the filter drivers, with
+/// the scope each comes from.
+pub fn config_args(dir: &Path) -> Vec<OsString> {
+    let mut a = base_args(dir);
+    a.extend(
+        [
+            "config",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ]
+        .map(OsString::from),
+    );
+    a
+}
+
+/// Whether the repository's own configuration (local, worktree, or any
+/// file it includes) defines a filter driver. `out` is the output of
+/// [`config_args`]. The user's global and system filters (git-lfs) do not
+/// count: they are the user's own.
+pub fn parse_filters(out: &[u8]) -> bool {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .any(|l| !matches!(l.split('\t').next(), Some("system" | "global")) || !l.contains('\t'))
 }
 
 /// `-C dir` first. The folder is one argument (no shell reads it). A
@@ -73,6 +122,9 @@ pub fn status_args(dir: &Path) -> Vec<OsString> {
             "-z",
             "--branch",
             "--ignored=matching",
+            // a submodule has a config of its own, and its status would run
+            // the filters in it
+            "--ignore-submodules=all",
             "--",
             ".",
         ]
@@ -81,15 +133,28 @@ pub fn status_args(dir: &Path) -> Vec<OsString> {
     a
 }
 
-/// The path of the folder inside its work tree (`""` at the top, else
-/// `sub/dir/`), or `None` when it is not in a work tree.
-pub fn parse_probe(out: &[u8]) -> Option<String> {
+/// Where a folder is in its work tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// The folder inside the work tree (`""` at the top, else `sub/dir/`).
+    pub prefix: String,
+    /// The top of the work tree.
+    pub root: PathBuf,
+}
+
+/// The answer of the probe, or `None` when the folder is not in a work tree.
+pub fn parse_probe(out: &[u8]) -> Option<Probe> {
     let text = String::from_utf8_lossy(out);
-    let mut lines = text.lines();
+    let mut lines = text.splitn(3, '\n');
     if lines.next()? != "true" {
         return None;
     }
-    Some(lines.next().unwrap_or("").to_string())
+    let prefix = lines.next()?.to_string();
+    let root = lines.next()?.trim_end_matches('\n');
+    (!root.is_empty()).then(|| Probe {
+        prefix,
+        root: PathBuf::from(root),
+    })
 }
 
 /// What `git status --porcelain=v1 -z --branch` said.
@@ -167,70 +232,308 @@ fn parse_branch(head: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// Run `program` and take its output; `None` when it cannot start, fails,
-/// or does not finish within `timeout` (then it is killed).
-pub fn run_capture(program: &OsStr, args: &[OsString], timeout: Duration) -> Option<Vec<u8>> {
+/// What a finished git process left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    /// The exit code (`None`: ended by a signal, or cut at the cap).
+    pub code: Option<i32>,
+    pub out: Vec<u8>,
+    /// The output went past the cap and was cut (the process was ended).
+    pub truncated: bool,
+}
+
+/// Run `program` and take its output; `None` when it cannot start or does
+/// not finish within `timeout` (then it is ended). Output past `cap` is
+/// cut and the process ended. Never waits unbounded: not for the exit
+/// after a kill, not for a pipe a stray child still holds.
+pub fn run_capture(
+    program: &OsStr,
+    args: &[OsString],
+    timeout: Duration,
+    cap: usize,
+) -> Option<Ran> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
-        .args(args)
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    /// How long a pipe is waited for after the process itself is gone.
+    const GRACE: Duration = Duration::from_millis(200);
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    // its own process group: ending it ends what it started, and the
+    // terminal's signals do not reach it (see `preview_hook::kill_live`)
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    crate::preview_hook::register_live(pid);
+    let _live = crate::preview_hook::Live(pid);
     let mut pipe = child.stdout.take()?;
-    // read on a thread so a full pipe never stalls the exit
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    });
-    let end = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if std::time::Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+    // read on a thread, never joined: a pipe a hung mount holds must not
+    // hold the worker
+    let (tx, rx) = channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
             }
         }
-    };
-    let out = reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| out)
+    });
+    let end = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let (mut code, mut exited, mut eof, mut truncated) = (None, None::<Instant>, false, false);
+    loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    code = st.code();
+                    exited = Some(Instant::now());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    stop(&mut child);
+                    return None;
+                }
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(chunk) => {
+                let room = cap.saturating_sub(out.len());
+                truncated = chunk.len() > room;
+                out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => eof = true,
+        }
+        let now = Instant::now();
+        if truncated {
+            stop(&mut child);
+            code = None;
+            break;
+        }
+        match exited {
+            Some(_) if eof => break,
+            Some(at) if now >= at + GRACE => {
+                // a stray child still holds the pipe: end it
+                crate::preview_hook::kill_pids(&[pid]);
+                break;
+            }
+            None if now >= end => {
+                stop(&mut child);
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(Ran {
+        code,
+        out,
+        truncated,
+    })
 }
 
-/// The badges of `dir`: nothing active when git is missing, `dir` is not in
-/// a work tree, or git takes too long.
-pub fn fetch(dir: &Path, _names: &[OsString]) -> Fetched<Badge> {
-    let git = OsStr::new("git");
-    let Some(prefix) = run_capture(git, &probe_args(dir), TIMEOUT).and_then(|o| parse_probe(&o))
-    else {
-        return Fetched::inactive();
-    };
-    let Some(out) = run_capture(git, &status_args(dir), TIMEOUT) else {
-        return Fetched::inactive();
-    };
-    let st = parse_status(&out, &prefix);
-    Fetched {
-        notes: st.badges.into_iter().collect(),
-        complete: true,
-        active: true,
-        label: st.branch,
+/// End the process (and its group) and wait for it a little: a process stuck
+/// in the kernel on a hung mount is given up on, not waited for.
+fn stop(child: &mut std::process::Child) {
+    crate::preview_hook::kill_pids(&[child.id()]);
+    let _ = child.kill();
+    let end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < end {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// The provider for [`crate::fetcher::Fetcher`].
+/// Run git with `args` (see [`system_runner`]); `None` = could not run it
+/// or it took too long.
+pub type Runner = Arc<dyn Fn(&[OsString]) -> Option<Ran> + Send + Sync>;
+
+/// The real thing: the `git` found on the PATH.
+pub fn system_runner() -> Runner {
+    Arc::new(|args| {
+        let git = git_program()?;
+        run_capture(git.as_os_str(), args, TIMEOUT, OUTPUT_CAP)
+    })
+}
+
+/// `name` (plus each of `exts`) in the absolute folders of `path`; a
+/// relative folder (the current one) is never searched.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_in_path(name: &str, path: &OsStr, exts: &[&str]) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .find_map(|d| {
+            exts.iter()
+                .map(|e| d.join(format!("{name}{e}")))
+                .find(|p| p.is_file())
+        })
+}
+
+/// What to start: on Windows the git found by searching the PATH (the
+/// current folder is not on it), elsewhere the name for the OS to resolve.
+fn git_program() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        find_in_path("git", &std::env::var_os("PATH")?, &[".exe", ".cmd"])
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("git"))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Verdict {
+    NotRepo,
+    /// The repository's own config has a filter driver: not run.
+    Unsafe,
+    Repo(Probe),
+}
+
+#[derive(Default)]
+struct State {
+    verdicts: HashMap<PathBuf, (Instant, Verdict)>,
+    /// A folder or repository root left alone until then.
+    backoff: HashMap<PathBuf, Instant>,
+    /// The last good answer per folder.
+    last: HashMap<PathBuf, Fetched<Badge>>,
+}
+
+/// Asks git for the badges of folders, with what it learns kept.
+pub struct Git {
+    runner: Runner,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    state: Mutex<State>,
+}
+
+impl Git {
+    pub fn new(runner: Runner, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Git {
+        Git {
+            runner,
+            clock,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn system() -> Git {
+        Git::new(system_runner(), Arc::new(Instant::now))
+    }
+
+    /// The badges of `dir`.
+    ///
+    /// Browsing must not run a repository's code. `git status` runs the
+    /// clean filter of a file whose stat data differs from the index, and
+    /// `.gitattributes` (part of the repository) can give any file a filter,
+    /// so a repository whose own config (local, worktree, or an included
+    /// file) defines a filter driver is not asked at all; status is run
+    /// with `--ignore-submodules=all` (a submodule has a config of its own,
+    /// and its status would run the filters in it) and `core.fsmonitor=false`
+    /// (a program the config could name). Other keys that name programs
+    /// (`core.pager`, `diff.*.command`, `core.sshCommand`, hooks, an
+    /// alternate refs command) are not used by `status`.
+    ///
+    /// Residual risk: the user's own global and system filters (git-lfs)
+    /// still run, as they do in a shell prompt that shows the git state.
+    ///
+    /// A git that answers late keeps the last good
+    /// answer on screen and is left alone for [`BACKOFF`].
+    pub fn fetch(&self, dir: &Path) -> Fetched<Badge> {
+        let now = (self.clock)();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.backoff.get(dir).is_some_and(|until| *until > now) {
+            return Self::stale(&st, dir);
+        }
+        let verdict = match st.verdicts.get(dir) {
+            Some((at, v)) if now.duration_since(*at) < VERDICT_TTL => v.clone(),
+            _ => {
+                let Some(v) = self.judge(dir) else {
+                    st.backoff.insert(dir.to_path_buf(), now + BACKOFF);
+                    return Self::stale(&st, dir);
+                };
+                st.verdicts.insert(dir.to_path_buf(), (now, v.clone()));
+                v
+            }
+        };
+        let Verdict::Repo(probe) = verdict else {
+            st.last.remove(dir);
+            return Fetched::inactive();
+        };
+        if st
+            .backoff
+            .get(&probe.root)
+            .is_some_and(|until| *until > now)
+        {
+            return Self::stale(&st, dir);
+        }
+        // (the lock is held while git runs: one worker asks, nobody waits)
+        let ran = (self.runner)(&status_args(dir));
+        let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
+            st.backoff.insert(probe.root.clone(), now + BACKOFF);
+            return Self::stale(&st, dir);
+        };
+        let mut out = r.out;
+        if r.truncated {
+            // only whole records
+            out.truncate(out.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1));
+        }
+        let parsed = parse_status(&out, &probe.prefix);
+        let fetched = Fetched {
+            notes: parsed.badges.into_iter().collect(),
+            complete: true,
+            active: true,
+            label: parsed.branch,
+        };
+        if st.last.len() >= 64 {
+            st.last.clear();
+        }
+        st.last.insert(dir.to_path_buf(), fetched.clone());
+        fetched
+    }
+
+    /// The last good answer for `dir`, or no badges.
+    fn stale(st: &State, dir: &Path) -> Fetched<Badge> {
+        st.last.get(dir).cloned().unwrap_or_else(Fetched::inactive)
+    }
+
+    /// Is `dir` in a work tree, and is it safe to ask git about it; `None`
+    /// when git did not answer in time (or is not there).
+    fn judge(&self, dir: &Path) -> Option<Verdict> {
+        let probe = (self.runner)(&probe_args(dir))?;
+        let Some(probe) = Some(probe)
+            .filter(|p| p.code == Some(0))
+            .and_then(|p| parse_probe(&p.out))
+        else {
+            return Some(Verdict::NotRepo);
+        };
+        let cfg = (self.runner)(&config_args(dir))?;
+        Some(match cfg.code {
+            // 1: no such key
+            Some(1) => Verdict::Repo(probe),
+            Some(0) if !parse_filters(&cfg.out) => Verdict::Repo(probe),
+            _ => Verdict::Unsafe,
+        })
+    }
+}
+
+/// The badges of `dir`, with nothing remembered between calls.
+pub fn fetch(dir: &Path, _names: &[OsString]) -> Fetched<Badge> {
+    Git::system().fetch(dir)
+}
+
+/// The provider for [`crate::fetcher::Fetcher`]: one [`Git`] for the whole
+/// run, so the probe, the backoff and the last answers are kept.
 pub fn provider() -> Provider<Badge> {
-    std::sync::Arc::new(fetch)
+    let git = Arc::new(Git::system());
+    Arc::new(move |dir, _| git.fetch(dir))
 }
 
 #[cfg(test)]
@@ -285,6 +588,7 @@ mod tests {
                 "-z",
                 "--branch",
                 "--ignored=matching",
+                "--ignore-submodules=all",
                 "--",
                 "."
             ]
@@ -310,9 +614,18 @@ mod tests {
 
     #[test]
     fn the_probe_gives_the_path_inside_the_work_tree() {
-        assert_eq!(parse_probe(b"true\nsub/dir/\n"), Some("sub/dir/".into()));
-        assert_eq!(parse_probe(b"true\n\n"), Some(String::new()));
-        assert_eq!(parse_probe(b"true\n"), Some(String::new()));
+        let p = |prefix: &str, root: &str| {
+            Some(Probe {
+                prefix: prefix.into(),
+                root: PathBuf::from(root),
+            })
+        };
+        assert_eq!(
+            parse_probe(b"true\nsub/dir/\n/top\n"),
+            p("sub/dir/", "/top")
+        );
+        assert_eq!(parse_probe(b"true\n\n/top dir\n"), p("", "/top dir"));
+        assert_eq!(parse_probe(b"true\n"), None, "no top: not understood");
         // inside the .git folder, or nothing at all
         assert_eq!(parse_probe(b"false\n\n"), None);
         assert_eq!(parse_probe(b""), None);
@@ -435,7 +748,12 @@ mod tests {
     #[test]
     fn a_process_that_takes_too_long_is_killed() {
         let start = std::time::Instant::now();
-        let out = run_capture(OsStr::new("sleep"), &[os("5")], Duration::from_millis(100));
+        let out = run_capture(
+            OsStr::new("sleep"),
+            &[os("5")],
+            Duration::from_millis(100),
+            1000,
+        );
         assert_eq!(out, None);
         assert!(start.elapsed() < Duration::from_secs(3));
     }
@@ -443,15 +761,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_and_failure_are_told_apart() {
-        let ok = run_capture(OsStr::new("echo"), &[os("hi")], Duration::from_secs(5));
-        assert_eq!(ok, Some(b"hi\n".to_vec()));
+        let t = Duration::from_secs(5);
+        let ok = run_capture(OsStr::new("echo"), &[os("hi")], t, 1000).unwrap();
         assert_eq!(
-            run_capture(OsStr::new("false"), &[], Duration::from_secs(5)),
+            (ok.code, ok.out, ok.truncated),
+            (Some(0), b"hi\n".to_vec(), false)
+        );
+        let bad = run_capture(OsStr::new("false"), &[], t, 1000).unwrap();
+        assert_eq!(bad.code, Some(1), "a failure is told from a timeout");
+        assert_eq!(
+            run_capture(OsStr::new("/nonexistent/prog"), &[], t, 1000),
             None
         );
-        assert_eq!(
-            run_capture(OsStr::new("/nonexistent/prog"), &[], Duration::from_secs(5)),
-            None
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_past_the_cap_is_cut_and_the_process_ended() {
+        let start = Instant::now();
+        // an endless writer
+        let r = run_capture(OsStr::new("yes"), &[], Duration::from_secs(5), 100_000).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.out.len(), 100_000);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stray_child_holding_the_pipe_does_not_hold_the_answer_up() {
+        let start = Instant::now();
+        let r = run_capture(
+            OsStr::new("sh"),
+            &[os("-c"), os("sleep 8 & echo hi")],
+            Duration::from_secs(5),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(r.out, b"hi\n");
+        assert_eq!(r.code, Some(0));
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
         );
     }
 
@@ -518,6 +869,104 @@ mod tests {
         );
     }
 
+    /// A repository whose own config sets a clean filter for every file:
+    /// `git status` would run it on a file whose stat data differs.
+    #[cfg(unix)]
+    fn hostile_repo(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let repo = tmp.join("repo");
+        let marker = tmp.join("MARKER");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let cmd = format!("touch '{}'; cat", marker.display());
+        git(&repo, &["config", "filter.x.clean", &cmd]);
+        // same size, other time: git must look at the content (the filter)
+        std::fs::write(repo.join("a.txt"), "2\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(repo.join("a.txt"))
+            .unwrap();
+        f.set_modified(old).unwrap();
+        (repo, marker)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_in_the_repository_config_is_never_run() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, marker) = hostile_repo(tmp.path());
+        let f = fetch(&repo, &[]);
+        assert!(!marker.exists(), "browsing ran the repository's filter");
+        assert!(!f.active && f.notes.is_empty(), "{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_hostile_fixture_does_run_the_filter_under_plain_git() {
+        // the premise of the test above: plain `git status` runs it
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, marker) = hostile_repo(tmp.path());
+        git(&repo, &["status", "--porcelain"]);
+        assert!(marker.exists());
+    }
+
+    /// The submodule has the hostile filter; the superproject is clean.
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_in_a_submodule_is_never_run() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (sub, sup) = (tmp.path().join("sub"), tmp.path().join("sup"));
+        let marker = tmp.path().join("MARKER");
+        for d in [&sub, &sup] {
+            std::fs::create_dir(d).unwrap();
+            git(d, &["init", "-q", "-b", "main"]);
+        }
+        std::fs::write(sub.join("a.txt"), "1\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(&sub, &["add", "."]);
+        git(&sub, &["commit", "-q", "-m", "i"]);
+        let url = sub.display().to_string();
+        git(
+            &sup,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "sm",
+            ],
+        );
+        git(&sup, &["commit", "-q", "-m", "s"]);
+        let inner = sup.join("sm");
+        let cmd = format!("touch '{}'; cat", marker.display());
+        git(&inner, &["config", "filter.x.clean", &cmd]);
+        std::fs::write(inner.join("a.txt"), "2\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(inner.join("a.txt"))
+            .unwrap();
+        f.set_modified(old).unwrap();
+        let r = fetch(&sup, &[]);
+        assert!(!marker.exists(), "the submodule's filter ran");
+        assert!(r.active, "the superproject itself is fine");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_outside_any_repository_has_no_badges() {
@@ -528,5 +977,206 @@ mod tests {
         let f = fetch(tmp.path(), &[]);
         assert!(!f.active);
         assert!(f.notes.is_empty());
+    }
+
+    // ---- the repository's own configuration ----
+
+    #[test]
+    fn the_config_command_lists_filter_keys_with_their_scope() {
+        let a: Vec<String> = config_args(Path::new("/r"))
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &a[a.len() - 5..],
+            [
+                "config",
+                "--show-scope",
+                "--name-only",
+                "--get-regexp",
+                "^filter\\."
+            ]
+        );
+        assert!(a.windows(2).any(|w| w == ["-C", "/r"]));
+    }
+
+    #[test]
+    fn only_filters_of_the_repository_count() {
+        assert!(!parse_filters(b""));
+        assert!(!parse_filters(
+            b"global\tfilter.lfs.clean\nsystem\tfilter.lfs.smudge\n"
+        ));
+        assert!(parse_filters(b"local\tfilter.x.clean\n"));
+        assert!(parse_filters(
+            b"global\tfilter.lfs.clean\nworktree\tfilter.y.clean\n"
+        ));
+        assert!(parse_filters(b"command\tfilter.z.clean\n"));
+        assert!(parse_filters(b"somethingnew\tfilter.z.clean\n"));
+        assert!(parse_filters(b"filter.x.clean\n"), "no scope: not trusted");
+    }
+
+    // ---- the provider with a fake git ----
+
+    #[derive(Clone)]
+    struct Fake {
+        calls: Arc<Mutex<Vec<String>>>,
+        now: Arc<Mutex<Instant>>,
+        /// The status answer; `None` = timed out.
+        status: Arc<Mutex<Option<Ran>>>,
+        config: Arc<Mutex<Ran>>,
+    }
+
+    fn ran(code: i32, out: &[u8]) -> Ran {
+        Ran {
+            code: Some(code),
+            out: out.to_vec(),
+            truncated: false,
+        }
+    }
+
+    fn fake() -> (Git, Fake) {
+        let f = Fake {
+            calls: Arc::default(),
+            now: Arc::new(Mutex::new(Instant::now())),
+            status: Arc::new(Mutex::new(Some(ran(0, &z(&["## main", " M a.txt"]))))),
+            config: Arc::new(Mutex::new(ran(1, b""))),
+        };
+        let g = f.clone();
+        let runner: Runner = Arc::new(move |args| {
+            let sub = ["rev-parse", "config", "status"]
+                .into_iter()
+                .find(|s| args.iter().any(|a| a == s))
+                .unwrap()
+                .to_string();
+            g.calls.lock().unwrap().push(sub.clone());
+            match sub.as_str() {
+                "rev-parse" => Some(ran(0, b"true\n\n/repo\n")),
+                "config" => Some(g.config.lock().unwrap().clone()),
+                _ => g.status.lock().unwrap().clone(),
+            }
+        });
+        let n = f.now.clone();
+        let git = Git::new(runner, Arc::new(move || *n.lock().unwrap()));
+        (git, f)
+    }
+
+    impl Fake {
+        fn count(&self, sub: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == sub)
+                .count()
+        }
+        fn advance(&self, d: Duration) {
+            *self.now.lock().unwrap() += d;
+        }
+    }
+
+    fn has_a(f: &Fetched<Badge>) -> bool {
+        f.notes == vec![(os("a.txt"), Badge::Modified)]
+    }
+
+    #[test]
+    fn the_probe_and_the_config_check_are_kept_per_folder_for_a_while() {
+        let (git, f) = fake();
+        let d = Path::new("/repo");
+        assert!(has_a(&git.fetch(d)));
+        assert!(has_a(&git.fetch(d)));
+        assert_eq!(
+            (f.count("rev-parse"), f.count("config"), f.count("status")),
+            (1, 1, 2)
+        );
+        git.fetch(Path::new("/repo/sub"));
+        assert_eq!(f.count("rev-parse"), 2, "another folder is asked");
+        f.advance(VERDICT_TTL + Duration::from_secs(1));
+        git.fetch(d);
+        assert_eq!((f.count("rev-parse"), f.count("config")), (3, 3));
+    }
+
+    #[test]
+    fn a_repository_with_its_own_filter_is_never_asked_for_status() {
+        let (git, f) = fake();
+        *f.config.lock().unwrap() = ran(0, b"local\tfilter.x.clean\n");
+        let r = git.fetch(Path::new("/repo"));
+        assert!(!r.active && r.notes.is_empty());
+        assert_eq!(f.count("status"), 0);
+    }
+
+    #[test]
+    fn the_users_own_filters_do_not_stop_it_and_a_config_error_does() {
+        let (git, f) = fake();
+        *f.config.lock().unwrap() = ran(0, b"global\tfilter.lfs.clean\n");
+        assert!(has_a(&git.fetch(Path::new("/repo"))));
+        let (git, f) = fake();
+        *f.config.lock().unwrap() = ran(129, b"");
+        assert!(!git.fetch(Path::new("/repo")).active);
+        assert_eq!(f.count("status"), 0);
+    }
+
+    #[test]
+    fn a_late_answer_keeps_the_last_good_one_and_git_is_left_alone_for_a_while() {
+        let (git, f) = fake();
+        let d = Path::new("/repo");
+        assert!(has_a(&git.fetch(d)));
+        *f.status.lock().unwrap() = None;
+        let r = git.fetch(d);
+        assert!(has_a(&r) && r.active, "the badges stay");
+        assert_eq!(f.count("status"), 2);
+        // backoff: not asked again, still the same answer
+        f.advance(Duration::from_secs(10));
+        assert!(has_a(&git.fetch(d)));
+        assert_eq!(f.count("status"), 2);
+        // another folder of the same repository is left alone too
+        git.fetch(Path::new("/repo/sub"));
+        assert_eq!(f.count("status"), 2);
+        // later it is asked again
+        f.advance(BACKOFF);
+        *f.status.lock().unwrap() = Some(ran(0, &z(&["## main", "?? n"])));
+        let r = git.fetch(d);
+        assert_eq!(r.notes, vec![(os("n"), Badge::Untracked)]);
+        assert_eq!(f.count("status"), 3);
+    }
+
+    #[test]
+    fn a_late_answer_with_nothing_before_is_no_badges() {
+        let (git, f) = fake();
+        *f.status.lock().unwrap() = None;
+        let r = git.fetch(Path::new("/repo"));
+        assert!(!r.active && r.notes.is_empty());
+    }
+
+    #[test]
+    fn a_cut_output_is_read_up_to_its_last_whole_record() {
+        let (git, f) = fake();
+        let mut out = z(&["## main", " M a.txt"]);
+        out.extend_from_slice(b"?? half-writ");
+        *f.status.lock().unwrap() = Some(Ran {
+            code: None,
+            out,
+            truncated: true,
+        });
+        let r = git.fetch(Path::new("/repo"));
+        assert!(has_a(&r) && r.active, "{r:?}");
+    }
+
+    #[test]
+    fn git_is_looked_for_in_absolute_path_folders_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("git.exe"), "").unwrap();
+        let path =
+            std::env::join_paths([PathBuf::from("."), PathBuf::from("rel"), a, b.clone()]).unwrap();
+        assert_eq!(
+            find_in_path("git", &path, &[".exe", ".cmd"]),
+            Some(b.join("git.exe"))
+        );
+        assert_eq!(find_in_path("git", &path, &[".cmd"]), None);
+        // a file in the current folder is not found through a relative entry
+        let rel = std::env::join_paths([PathBuf::from(".")]).unwrap();
+        assert_eq!(find_in_path("Cargo", &rel, &[".toml"]), None);
     }
 }

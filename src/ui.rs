@@ -2301,6 +2301,66 @@ mod tests {
     }
 
     #[test]
+    fn badges_snapshot_dev_mode_60x14() {
+        use crate::gitstat::Badge;
+        let (pa, pb) = badge_panels();
+        let pa = with_badges(
+            pa,
+            &[
+                ("src", Badge::Contains),
+                ("a.txt", Badge::Modified),
+                ("b.bin", Badge::Untracked),
+                ("c.log", Badge::Ignored),
+            ],
+        );
+        let buf = render_in(BOXED, &pa, &pb, 1, None, 60, 14);
+        let marks: Vec<String> = ["<DIR>", "5B", "1.5K", " 1B"]
+            .iter()
+            .map(|n| cells(&buf, row_with(&buf, n), 20, 29))
+            .collect();
+        assert_eq!(marks, ["   <DIR>●", "      5BM", "    1.5K?", "      1B·"]);
+    }
+
+    #[test]
+    fn the_cursor_row_keeps_its_colours_under_the_badge_in_classic_too() {
+        use crate::gitstat::Badge;
+        let (mut pa, pb) = badge_panels();
+        pa.cursor = 2;
+        let pa = with_badges(pa, &[("a.txt", Badge::Conflicted)]);
+        let buf = render_in(Mode::Classic, &pa, &pb, 0, None, 60, 12);
+        let y = row_with(&buf, "5B");
+        assert_eq!(cells(&buf, y, 28, 29), "!");
+        assert_eq!(buf[(28, y)].bg, th().cursor_bg);
+        assert_eq!(buf[(28, y)].fg, th().cursor_fg);
+        // the same row without the cursor shows the badge's own colour
+        let buf = render_in(Mode::Classic, &pa, &pb, 1, None, 60, 12);
+        assert_eq!(buf[(28, y)].fg, th().error);
+        assert_eq!(buf[(28, y)].bg, th().bg);
+    }
+
+    #[test]
+    fn very_narrow_panels_with_the_badge_column_do_not_panic() {
+        use crate::gitstat::Badge;
+        let (pa, _) = badge_panels();
+        let pa = with_badges(pa, &[("a.txt", Badge::Modified), ("src", Badge::Contains)]);
+        let theme = th();
+        let assoc = AssocTable::default();
+        let cols = Columns::default_set();
+        for w in 0..=12u16 {
+            for classic in [None, Some(&cols)] {
+                for icons in [false, true] {
+                    let area = Rect::new(0, 0, w, 8);
+                    let lines = panel_lines(&pa, true, &assoc, &theme, area, classic, icons);
+                    for l in &lines {
+                        let width: usize = l.spans.iter().map(|s| s.content.width()).sum();
+                        assert!(width <= w as usize, "w={w}: {width}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_title_names_the_branch_only_in_a_repository() {
         let (pa, _) = badge_panels();
         assert!(!title_for(&pa, 200).contains("(main)"));

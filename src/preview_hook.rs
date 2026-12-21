@@ -289,7 +289,7 @@ impl Hook {
 /// ends, [`kill_live`] ends them, from the final terminal restore.
 static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-fn register_live(pid: u32) {
+pub(crate) fn register_live(pid: u32) {
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
 }
 
@@ -327,7 +327,7 @@ pub fn kill_live() {
 }
 
 /// Takes the pid off the registry when the command is over, however.
-struct Live(u32);
+pub(crate) struct Live(pub(crate) u32);
 
 impl Drop for Live {
     fn drop(&mut self) {
