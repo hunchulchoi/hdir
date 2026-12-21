@@ -65,6 +65,40 @@ pub struct View<'a> {
     pub icons: bool,
     /// The Classic column set each panel shows.
     pub columns: [&'a Columns; 2],
+    /// The info column right of the panels (HDIR-246); decided by the app.
+    pub third: Option<ThirdView<'a>>,
+}
+
+/// The third column: its width and the commands for the situation. The
+/// preview on top is the view's own `preview` (unless Quick View shows it).
+#[derive(Debug, Clone, Copy)]
+pub struct ThirdView<'a> {
+    pub width: u16,
+    /// `(key, label)` rows, see `App::context_commands`.
+    pub commands: &'a [(String, String)],
+}
+
+/// `third_column = true` shows the column from this width.
+pub const THIRD_COLUMN_FLOOR: u16 = 120;
+/// Narrowest and widest the column gets.
+pub const THIRD_MIN: u16 = 36;
+pub const THIRD_MAX: u16 = 60;
+
+/// Width of the info column for a terminal `term_width` wide (0: none). It
+/// is a quarter of the width within [`THIRD_MIN`], [`THIRD_MAX`]. Under
+/// [`THIRD_COLUMN_FLOOR`] the panels would be squeezed, so never then.
+pub fn third_width(term_width: u16, setting: crate::config::ThirdColumn, min_width: u16) -> u16 {
+    use crate::config::ThirdColumn as T;
+    let fits = match setting {
+        T::Off => false,
+        T::On => term_width >= THIRD_COLUMN_FLOOR,
+        T::Auto => term_width >= min_width.max(THIRD_COLUMN_FLOOR),
+    };
+    if fits {
+        (term_width / 4).clamp(THIRD_MIN, THIRD_MAX)
+    } else {
+        0
+    }
 }
 
 /// F-key bar slots: the action each slot stands for and its label.
@@ -1074,12 +1108,21 @@ pub struct ClassicAreas {
     pub status: Rect,
     /// The current entry, today, the clock, F1 / F10.
     pub info: Rect,
+    /// The info column (HDIR-246): from the path row to the bottom line, at
+    /// the right edge. The rows above are narrowed to the panels.
+    pub third: Option<Rect>,
 }
 
 /// Rows around the Classic body.
 const CLASSIC_FIXED: u16 = 6;
 
 pub fn classic_areas(area: Rect) -> ClassicAreas {
+    classic_areas_with(area, 0)
+}
+
+/// [`classic_areas`] with an info column `third_width` wide at the right
+/// (0, or no room for it: none).
+pub fn classic_areas_with(area: Rect, third_width: u16) -> ClassicAreas {
     let r = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1092,7 +1135,7 @@ pub fn classic_areas(area: Rect) -> ClassicAreas {
             Constraint::Length(1),
         ])
         .split(area);
-    ClassicAreas {
+    let mut a = ClassicAreas {
         fkeys: r[0],
         path: r[1],
         top_line: r[2],
@@ -1100,7 +1143,34 @@ pub fn classic_areas(area: Rect) -> ClassicAreas {
         bottom_line: r[4],
         status: r[5],
         info: r[6],
+        third: None,
+    };
+    if third_width > 0 && third_width < area.width {
+        let main = area.width - third_width;
+        let narrow = |r: Rect| Rect { width: main, ..r };
+        a.third = Some(Rect {
+            x: area.x + main,
+            y: a.path.y,
+            width: third_width,
+            height: a.bottom_line.bottom().saturating_sub(a.path.y),
+        });
+        (a.path, a.top_line, a.body, a.bottom_line) = (
+            narrow(a.path),
+            narrow(a.top_line),
+            narrow(a.body),
+            narrow(a.bottom_line),
+        );
     }
+    a
+}
+
+/// Which panel (0 left, 1 right) a click at `(col, row)` lands in, given the
+/// info column's width; None for anything but a panel's rows.
+pub fn panel_at(area: Rect, third_width: u16, col: u16, row: u16) -> Option<usize> {
+    let body = classic_areas_with(area, third_width).body;
+    halves(body)
+        .iter()
+        .position(|h| h.contains(ratatui::layout::Position::new(col, row)))
 }
 
 /// The two panel columns of a row.
@@ -1325,7 +1395,7 @@ fn hline(width: u16, theme: &Theme) -> Paragraph<'static> {
 fn draw_classic(frame: &mut Frame, view: &View) {
     let area = frame.area();
     let theme = view.theme;
-    let a = classic_areas(area);
+    let a = classic_areas_with(area, view.third.map_or(0, |t| t.width));
     let w = area.width as usize;
 
     let top: Vec<(String, String)> = view.fkeys.iter().skip(1).take(8).cloned().collect();
@@ -1372,8 +1442,11 @@ fn draw_classic(frame: &mut Frame, view: &View) {
             r,
         );
     }
-    frame.render_widget(hline(area.width, theme), a.top_line);
-    frame.render_widget(hline(area.width, theme), a.bottom_line);
+    frame.render_widget(hline(a.top_line.width, theme), a.top_line);
+    frame.render_widget(hline(a.bottom_line.width, theme), a.bottom_line);
+    if let (Some(r), Some(third)) = (a.third, view.third) {
+        draw_third(frame, r, view, third.commands);
+    }
 
     let rows = a.body.height as usize;
     for (i, r) in halves(a.body).into_iter().enumerate() {
@@ -1457,6 +1530,65 @@ fn draw_classic(frame: &mut Frame, view: &View) {
         let x = a.status.x + (x as u16).min(a.status.width.saturating_sub(1));
         frame.set_cursor_position((x, a.status.y));
     }
+}
+
+/// The info column: the preview on top (Quick View already shows it in the
+/// other panel: then none) and the commands below, which take the rest.
+fn draw_third(frame: &mut Frame, area: Rect, view: &View, commands: &[(String, String)]) {
+    let theme = view.theme;
+    let mut rest = area;
+    if !view.quick {
+        let cmd_rows = commands.len() as u16 + 2;
+        // the commands keep what they need; the preview gets the rest
+        // (but at least a third of the height)
+        let top_h = area
+            .height
+            .saturating_sub(cmd_rows)
+            .max(area.height / 3)
+            .min(area.height);
+        let top = Rect {
+            height: top_h,
+            ..area
+        };
+        draw_preview(frame, top, view.preview.as_ref(), theme);
+        rest = Rect {
+            y: area.y + top_h,
+            height: area.height - top_h,
+            ..area
+        };
+    }
+    if rest.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.fg).bg(theme.bg);
+    let title = crate::i18n::t(" 명령 ", " Commands ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border).bg(theme.bg))
+        .title(title)
+        .style(base);
+    let inner = block.inner(rest);
+    frame.render_widget(block, rest);
+    let key_w = commands
+        .iter()
+        .map(|(k, _)| k.width())
+        .max()
+        .unwrap_or(0)
+        .min((inner.width as usize) / 2);
+    let key_style = Style::default().fg(theme.fkey_num_fg).bg(theme.bg);
+    let lines: Vec<Line> = commands
+        .iter()
+        .take(inner.height as usize)
+        .map(|(k, l)| {
+            let k = fit_width(k, key_w);
+            let room = (inner.width as usize).saturating_sub(key_w + 2);
+            Line::from(vec![
+                Span::styled(format!(" {k}"), key_style),
+                Span::styled(format!(" {}", fit_width(l, room)), base),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// What leads the input line: `: ` (`> ` in the boxed layout) for the
@@ -1648,6 +1780,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             columns,
+            third: None,
             panels: [a, b],
             active,
             status,
@@ -1682,6 +1815,7 @@ mod tests {
         let d = Columns::default_set();
         let view = View {
             columns: [&d, &d],
+            third: None,
             panels: [a, b],
             active,
             status: None,
@@ -1717,6 +1851,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2265,6 +2400,7 @@ mod tests {
                 f,
                 &View {
                     columns: [&Columns::default_set(), &Columns::default_set()],
+                    third: None,
                     panels: [&pa, &pb],
                     active: 0,
                     status: None,
@@ -2320,6 +2456,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [a, b],
             active,
             status: None,
@@ -2382,6 +2519,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [a, b],
             active: 0,
             status: None,
@@ -2653,6 +2791,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -2806,6 +2945,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, 24)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [&a, &b],
             active,
             status: None,
@@ -2982,6 +3122,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [&pa, &pb],
             active: 0,
             status: None,
@@ -3017,6 +3158,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             quick,
             panels: [&pa, &pb],
             active,
@@ -3272,6 +3414,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             panels: [a, b],
             active: 0,
             status: None,
@@ -3561,6 +3704,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         let view = View {
             columns: [&Columns::default_set(), &Columns::default_set()],
+            third: None,
             quick: false,
             preview: Some(pv),
             panels: [&pa, &pb],
@@ -3788,5 +3932,247 @@ mod en_tests {
                 r[1]
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod third_tests {
+    use super::*;
+    use crate::config::ThirdColumn as Tc;
+    use crate::keymap::{Context, Keymap};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn th() -> Theme {
+        crate::theme::builtin("mdir").unwrap()
+    }
+
+    #[test]
+    fn auto_shows_the_column_from_the_threshold_only() {
+        assert_eq!(third_width(179, Tc::Auto, 180), 0);
+        assert!(third_width(180, Tc::Auto, 180) > 0);
+        assert!(third_width(200, Tc::Auto, 180) > 0);
+        // the threshold is the config's
+        assert_eq!(third_width(149, Tc::Auto, 150), 0);
+        assert!(third_width(150, Tc::Auto, 150) > 0);
+    }
+
+    #[test]
+    fn off_never_shows_and_on_needs_the_floor() {
+        for w in [80, 120, 179, 200, 400] {
+            assert_eq!(third_width(w, Tc::Off, 180), 0, "{w}");
+        }
+        assert_eq!(third_width(119, Tc::On, 180), 0);
+        assert!(third_width(THIRD_COLUMN_FLOOR, Tc::On, 180) > 0);
+        assert!(
+            third_width(150, Tc::On, 180) > 0,
+            "true ignores the threshold"
+        );
+        // a threshold under the floor does not squeeze the panels either
+        assert_eq!(third_width(100, Tc::Auto, 60), 0);
+    }
+
+    #[test]
+    fn the_column_is_a_quarter_to_a_third_of_the_width_within_bounds() {
+        for w in [120u16, 150, 180, 200, 240, 400, 1000] {
+            let c = third_width(w, Tc::On, 180);
+            assert!((THIRD_MIN..=THIRD_MAX).contains(&c), "{w}: {c}");
+            assert!(c <= w / 3, "{w}: {c}");
+        }
+        assert_eq!(third_width(200, Tc::Auto, 180), 50);
+        assert_eq!(third_width(1000, Tc::Auto, 180), THIRD_MAX);
+    }
+
+    #[test]
+    fn three_columns_split_the_rows_and_keep_the_bars_full_width() {
+        let area = Rect::new(0, 0, 200, 40);
+        let plain = classic_areas(area);
+        assert!(plain.third.is_none());
+        let a = classic_areas_with(area, 50);
+        let third = a.third.unwrap();
+        assert_eq!((third.x, third.width), (150, 50));
+        assert_eq!(a.body.width, 150);
+        assert_eq!(
+            (a.path.width, a.top_line.width, a.bottom_line.width),
+            (150, 150, 150)
+        );
+        assert_eq!(
+            (third.y, third.bottom()),
+            (a.path.y, a.bottom_line.bottom())
+        );
+        for full in [a.fkeys, a.status, a.info] {
+            assert_eq!(full.width, 200);
+        }
+        assert_eq!(a.body.height, plain.body.height);
+        // a width of 0 is the old layout
+        assert_eq!(classic_areas_with(area, 0), plain);
+        // no room: no column
+        assert!(
+            classic_areas_with(Rect::new(0, 0, 40, 10), 50)
+                .third
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_click_in_the_right_half_of_the_panels_is_the_right_panel_with_three_columns() {
+        let area = Rect::new(0, 0, 200, 40);
+        let a = classic_areas_with(area, 50);
+        let (l, r) = (halves(a.body)[0], halves(a.body)[1]);
+        let y = a.body.y + 1;
+        assert_eq!(panel_at(area, 50, l.x + 1, y), Some(0));
+        assert_eq!(panel_at(area, 50, r.x + 1, y), Some(1));
+        assert_eq!(panel_at(area, 50, 149, y), Some(1), "last panel column");
+        assert_eq!(
+            panel_at(area, 50, 150, y),
+            None,
+            "the info column is no panel"
+        );
+        assert_eq!(panel_at(area, 50, 199, y), None);
+        // the same x is the right panel while the column is off
+        assert_eq!(panel_at(area, 0, 160, y), Some(1));
+        assert_eq!(panel_at(area, 50, 10, 0), None, "the F-key bar");
+    }
+
+    fn render(w: u16, third: Option<ThirdView>, p: &Preview, quick: bool) -> Vec<String> {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(a.path().join("f1.txt"), "hello").unwrap();
+        let (pa, pb) = (Panel::new(a.path()), Panel::new(b.path()));
+        let mut t = Terminal::new(TestBackend::new(w, 30)).unwrap();
+        let view = View {
+            columns: [&Columns::default_set(), &Columns::default_set()],
+            third,
+            quick,
+            panels: [&pa, &pb],
+            active: 0,
+            status: None,
+            shell: "zsh",
+            assoc: &AssocTable::default(),
+            os: "macos",
+            mode: Mode::Classic,
+            preview: Some(PreviewView {
+                title: "note.txt".into(),
+                body: PreviewBody::Ready(p),
+            }),
+            trash: [None, None],
+            theme: &th(),
+            panel_themes: [&th(), &th()],
+            fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
+            cmdline: None,
+            now: None,
+            icons: false,
+        };
+        t.draw(|f| draw(f, &view)).unwrap();
+        let buf = t.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn cmds() -> Vec<(String, String)> {
+        vec![
+            ("Ctrl+A".into(), "전체 선택".into()),
+            ("F5".into(), "복사".into()),
+        ]
+    }
+
+    /// The column's cells of a row (the last `width` cells).
+    fn tail(row: &str, width: usize) -> String {
+        let cells: Vec<char> = row.chars().collect();
+        cells[cells.len() - width..].iter().collect()
+    }
+
+    #[test]
+    fn a_text_file_shows_its_lines_on_top_and_the_commands_below() {
+        let p = Preview::Text {
+            lines: vec!["첫 줄".into(), "second line".into()],
+            truncated: false,
+        };
+        let c = cmds();
+        let rows = render(
+            200,
+            Some(ThirdView {
+                width: 50,
+                commands: &c,
+            }),
+            &p,
+            false,
+        );
+        let col: Vec<String> = rows.iter().map(|r| tail(r, 50).replace(' ', "")).collect();
+        let all = col.join("\n");
+        assert!(all.contains("미리보기:note.txt"), "{all}");
+        assert!(all.contains("첫줄") && all.contains("secondline"), "{all}");
+        assert!(all.contains("명령"), "{all}");
+        assert!(all.contains("Ctrl+A") && all.contains("전체선택"), "{all}");
+        assert!(all.contains("F5") && all.contains("복사"), "{all}");
+        // the preview is above the commands
+        let at = |s: &str| col.iter().position(|r| r.contains(s)).unwrap();
+        assert!(at("secondline") < at("명령") && at("명령") < at("Ctrl+A"));
+        // the panels keep their entries on the left
+        assert!(
+            rows.iter()
+                .any(|r| r.chars().take(150).collect::<String>().contains("f1"))
+        );
+        // the bars span the whole width
+        assert!(rows[0].replace(' ', "").contains("5복사"), "{:?}", rows[0]);
+        // the panels are not drawn into the column
+        assert!(!rows.iter().any(|r| tail(r, 50).contains("f1")));
+    }
+
+    #[test]
+    fn a_folder_shows_its_counts() {
+        let p = Preview::Dir {
+            files: 3,
+            dirs: 2,
+            total_size: 2048,
+            truncated: false,
+            errors: 0,
+        };
+        let c = cmds();
+        let rows = render(
+            200,
+            Some(ThirdView {
+                width: 50,
+                commands: &c,
+            }),
+            &p,
+            false,
+        );
+        let all: String = rows.iter().map(|r| tail(r, 50).replace(' ', "")).collect();
+        assert!(all.contains("폴더2개,파일3개"), "{all}");
+        assert!(all.contains("Ctrl+A"), "{all}");
+    }
+
+    #[test]
+    fn with_quick_view_the_column_is_the_commands_only_at_full_height() {
+        let p = Preview::Text {
+            lines: vec!["only once".into()],
+            truncated: false,
+        };
+        let c = cmds();
+        let rows = render(
+            200,
+            Some(ThirdView {
+                width: 50,
+                commands: &c,
+            }),
+            &p,
+            true,
+        );
+        let all = rows.join("\n");
+        assert_eq!(all.matches("only once").count(), 1, "shown once: the half");
+        let col = tail(&rows[1], 50).replace(' ', "");
+        assert!(col.contains("명령"), "the box starts at the top: {col}");
+        assert!(tail(&rows[2], 50).contains("Ctrl+A"));
+    }
+
+    #[test]
+    fn without_a_third_column_the_screen_is_the_old_one() {
+        let p = Preview::Empty;
+        let rows = render(200, None, &p, false);
+        assert!(!rows.join("").replace(' ', "").contains("명령"));
+        assert!(!rows.join("").replace(' ', "").contains("미리보기"));
+        // the right panel reaches the edge
+        assert!(rows[2].starts_with("──") && rows[2].ends_with("──"));
     }
 }

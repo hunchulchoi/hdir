@@ -273,6 +273,14 @@ fn act(key: char, a: Action) -> Item {
     }
 }
 
+/// The short menu name of an action, or its usual label.
+pub fn short_label(a: Action) -> String {
+    match short_name(a) {
+        Some((ko, en)) => t(ko, en).to_string(),
+        None => crate::screen::action_label(a).to_string(),
+    }
+}
+
 /// A name that fits the narrow columns of the popup.
 fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
     use Action as A;
@@ -298,6 +306,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::SelectSameExt => ("같은 확장자 선택", "Select same ext"),
         A::UnselectSameExt => ("같은 확장자 해제", "Unselect same ext"),
         A::QuickView => ("빠른 보기", "Quick view"),
+        A::ThirdColumn => ("정보 열", "Info column"),
         A::CycleColumns => ("열 전환", "Columns"),
         A::ToggleHidden => ("숨김 파일", "Hidden files"),
         A::ToggleMode => ("모드 전환", "Mode"),
@@ -425,6 +434,7 @@ fn panel_menu() -> Group {
             "View",
             vec![
                 act('q', A::QuickView),
+                act('t', A::ThirdColumn),
                 act('c', A::CycleColumns),
                 act('h', A::ToggleHidden),
                 act('m', A::ToggleMode),
@@ -986,6 +996,11 @@ mod tests {
             Some(Cmd::Sort(SortKey::Ext))
         );
         assert_eq!(cmd_at(&l, Context::Panel, "sr"), Some(Cmd::SortReverse));
+        assert_eq!(
+            cmd_at(&l, Context::Panel, "vt"),
+            Some(Cmd::Action(Action::ThirdColumn)),
+            "the info column toggle is in the view group"
+        );
         assert_eq!(
             cmd_at(&l, Context::Panel, "ea"),
             Some(Cmd::Action(Action::SelectAll))

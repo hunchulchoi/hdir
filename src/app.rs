@@ -1508,6 +1508,9 @@ pub struct App {
     /// Quick View: the other panel's area shows the cursor entry's preview
     /// (Classic layout, this run only).
     pub quick_view: bool,
+    /// The info column toggle of this run (`ThirdColumn`): `None` follows
+    /// `[ui] third_column`.
+    third_override: Option<bool>,
     /// Width of the last drawn screen; Quick View needs room for two halves.
     term_width: u16,
     term_height: u16,
@@ -1969,6 +1972,7 @@ impl App {
             next_load_id: 0,
             page_height: 1,
             quick_view: false,
+            third_override: None,
             term_width: 80,
             term_height: 24,
             perm_records: None,
@@ -7409,6 +7413,7 @@ impl App {
             Action::CompareFiles => self.open_compare(),
             Action::CompareDirs => self.open_dircmp(),
             Action::QuickView => self.toggle_quick_view(),
+            Action::ThirdColumn => self.toggle_third_column(),
             Action::FollowLog => self.toggle_follow(),
             Action::DiskUsage => self.toggle_du(),
             Action::Monitor => self.toggle_monitor(),
@@ -7624,7 +7629,7 @@ impl App {
     /// A preview is on screen (Dev's area or Quick View's half), so it is
     /// worth computing. Otherwise nothing is read.
     fn preview_enabled(&self) -> bool {
-        self.mode == Mode::Dev || self.quick_live()
+        self.mode == Mode::Dev || self.quick_live() || self.third_preview_wanted()
     }
 
     /// A preview is wanted and has not arrived yet.
@@ -9017,6 +9022,122 @@ impl App {
             "Column set {}/{total}",
             next + 1
         ));
+    }
+
+    /// `[ui]` settings, or what the toggle made of them this run.
+    fn third_setting(&self) -> (config::ThirdColumn, u16) {
+        let ui = &self.settings.ui;
+        match self.third_override {
+            Some(true) => (config::ThirdColumn::On, ui.third_column_min_width),
+            Some(false) => (config::ThirdColumn::Off, ui.third_column_min_width),
+            None => (ui.third_column, ui.third_column_min_width),
+        }
+    }
+
+    /// Width the info column would have, whatever covers the screen: none in
+    /// Dev mode or while a side pane (log follow, disk usage, monitor) takes
+    /// a panel's half.
+    fn third_wanted_width(&self) -> u16 {
+        if self.mode != Mode::Classic
+            || self.follow.is_some()
+            || self.du.is_some()
+            || self.monitor.is_some()
+        {
+            return 0;
+        }
+        let (setting, min) = self.third_setting();
+        ui::third_width(self.term_width, setting, min)
+    }
+
+    /// A full-screen view covers the panels (the column is part of them).
+    fn third_covered(&self) -> bool {
+        self.tree.is_some()
+            || self.screen.as_ref().is_some_and(|s| !s.is_modal())
+            || self.viewer.is_some()
+            || self.search.is_some()
+            || self.jump.is_some()
+            || self.compare.is_some()
+            || self.dircmp.is_some()
+            || self.rename.is_some()
+    }
+
+    /// Width of the info column on screen now (0: not shown).
+    fn third_width_now(&self) -> u16 {
+        if self.third_covered() {
+            0
+        } else {
+            self.third_wanted_width()
+        }
+    }
+
+    /// The column's preview is worth computing. The viewer keeps the answer
+    /// so that closing it on the same file needs no second read.
+    fn third_preview_wanted(&self) -> bool {
+        self.third_wanted_width() > 0 && (self.viewer.is_some() || !self.third_covered())
+    }
+
+    /// What the commands of the info column depend on.
+    fn third_situation(&self) -> crate::third::Situation {
+        use crate::third::{Place, Situation};
+        let in_trash = self.trash_views[self.active].is_some();
+        let p = self.active_panel();
+        let place = if p.location.is_archive() {
+            Place::InArchive
+        } else if p.location.session().is_none()
+            && p.current().is_some_and(|e| {
+                e.kind == EntryKind::File && crate::archive::kind_of(&e.name).is_some()
+            })
+        {
+            Place::OnArchive
+        } else {
+            Place::Plain
+        };
+        Situation {
+            ctx: if in_trash {
+                Context::Trash
+            } else {
+                Context::Panel
+            },
+            selected: if in_trash { 0 } else { p.selected.len() },
+            place,
+        }
+    }
+
+    /// The `(key, label)` rows of the info column.
+    fn third_commands(&self) -> Vec<(String, String)> {
+        crate::third::context_commands(
+            &self.settings.keymap,
+            &self.settings.leader,
+            &self.third_situation(),
+        )
+    }
+
+    fn toggle_third_column(&mut self) {
+        if self.mode != Mode::Classic {
+            self.status = Some(
+                crate::i18n::t(
+                    "정보 열은 클래식 화면에만 있음",
+                    "The info column is only in the Classic screen",
+                )
+                .into(),
+            );
+            return;
+        }
+        let (setting, min) = self.third_setting();
+        let on = ui::third_width(self.term_width, setting, min) > 0;
+        self.third_override = Some(!on);
+        self.status = Some(if on {
+            crate::i18n::t("정보 열 꺼짐", "Info column off").into()
+        } else if self.term_width < ui::THIRD_COLUMN_FLOOR {
+            crate::i18n::t(
+                "정보 열 켜짐 (창이 좁아 넓힐 때까지 보이지 않음)",
+                "Info column on (hidden until the window is wider)",
+            )
+            .into()
+        } else {
+            crate::i18n::t("정보 열 켜짐", "Info column on").into()
+        });
+        self.preview_refresh();
     }
 
     fn toggle_quick_view(&mut self) {
@@ -13338,6 +13459,12 @@ impl App {
             None
         };
         let themes = [self.panel_theme(0), self.panel_theme(1)];
+        let third_w = self.third_width_now();
+        let third_rows = if third_w > 0 {
+            self.third_commands()
+        } else {
+            Vec::new()
+        };
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -13371,6 +13498,10 @@ impl App {
                 self.settings.columns.get(self.panels[0].col_set),
                 self.settings.columns.get(self.panels[1].col_set),
             ],
+            third: (third_w > 0).then_some(ui::ThirdView {
+                width: third_w,
+                commands: &third_rows,
+            }),
         };
         let feed = self.search_feed_keys();
         let follow_full = self.follow_full();
@@ -42427,6 +42558,8 @@ mod tests {
     mod key_hint_popup;
     #[path = "leader_tests.rs"]
     mod leader_menu;
+    #[path = "third_tests.rs"]
+    mod third_column;
 
     mod disk_usage {
         use super::*;

@@ -403,10 +403,38 @@ pub enum KeyboardMode {
     Off,
 }
 
-/// `[ui]`: how the terminal is driven.
+/// `[ui] third_column`: the info column right of the two panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThirdColumn {
+    /// `"auto"` (default): shown when the window is wide enough
+    /// (`third_column_min_width`).
+    #[default]
+    Auto,
+    /// `true`: shown whenever it fits at all.
+    On,
+    /// `false`: never.
+    Off,
+}
+
+/// Width from which `third_column = "auto"` shows the column.
+pub const THIRD_COLUMN_MIN_WIDTH: u16 = 180;
+
+/// `[ui]`: how the terminal is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiConfig {
     pub keyboard_enhancement: KeyboardMode,
+    pub third_column: ThirdColumn,
+    pub third_column_min_width: u16,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        UiConfig {
+            keyboard_enhancement: KeyboardMode::default(),
+            third_column: ThirdColumn::default(),
+            third_column_min_width: THIRD_COLUMN_MIN_WIDTH,
+        }
+    }
 }
 
 /// Read `[ui]`; a wrong type or an unknown key is a warning and the default
@@ -435,6 +463,22 @@ pub fn resolve_ui(v: Option<&toml::Value>) -> (UiConfig, Vec<String>) {
                 None => warnings.push(crate::tr!(
                     "config: [ui] keyboard_enhancement는 \"auto\"/true/false여야 함, 무시",
                     "config: [ui] keyboard_enhancement must be \"auto\", true or false, ignored"
+                )),
+            },
+            "third_column" => match val.as_bool() {
+                None if val.as_str() == Some("auto") => out.third_column = ThirdColumn::Auto,
+                Some(true) => out.third_column = ThirdColumn::On,
+                Some(false) => out.third_column = ThirdColumn::Off,
+                None => warnings.push(crate::tr!(
+                    "config: [ui] third_column은 \"auto\"/true/false여야 함, 무시",
+                    "config: [ui] third_column must be \"auto\", true or false, ignored"
+                )),
+            },
+            "third_column_min_width" => match val.as_integer().map(u16::try_from) {
+                Some(Ok(n)) if n > 0 => out.third_column_min_width = n,
+                _ => warnings.push(crate::tr!(
+                    "config: [ui] third_column_min_width는 1~65535 정수여야 함, 무시",
+                    "config: [ui] third_column_min_width must be an integer from 1 to 65535, ignored"
                 )),
             },
             other => warnings.push(crate::tr!(
@@ -1687,6 +1731,41 @@ cmd = "x {}"
             let (ui, w) = ui_of(&format!("[ui]\nkeyboard_enhancement = {text}\n"));
             assert_eq!(ui.keyboard_enhancement, want, "{text}");
             assert!(w.is_empty(), "{text}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn ui_third_column_defaults_to_auto_at_180_and_reads_auto_true_false() {
+        let (ui, w) = ui_of("");
+        assert_eq!(ui.third_column, ThirdColumn::Auto);
+        assert_eq!(ui.third_column_min_width, 180);
+        assert!(w.is_empty());
+        assert_eq!(load_ui(None).third_column, ThirdColumn::Auto);
+        for (text, want) in [
+            ("false", ThirdColumn::Off),
+            ("true", ThirdColumn::On),
+            ("\"auto\"", ThirdColumn::Auto),
+        ] {
+            let (ui, w) = ui_of(&format!("[ui]\nthird_column = {text}\n"));
+            assert_eq!(ui.third_column, want, "{text}");
+            assert!(w.is_empty(), "{text}: {w:?}");
+        }
+        let (ui, w) = ui_of("[ui]\nthird_column_min_width = 150\n");
+        assert_eq!(ui.third_column_min_width, 150);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn ui_third_column_bad_values_warn_and_keep_the_default() {
+        for bad in ["\"no\"", "3"] {
+            let (ui, w) = ui_of(&format!("[ui]\nthird_column = {bad}\n"));
+            assert_eq!(ui.third_column, ThirdColumn::Auto, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+        }
+        for bad in ["\"wide\"", "-5", "0", "70000", "true"] {
+            let (ui, w) = ui_of(&format!("[ui]\nthird_column_min_width = {bad}\n"));
+            assert_eq!(ui.third_column_min_width, 180, "{bad}");
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
         }
     }
 
