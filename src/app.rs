@@ -3365,16 +3365,7 @@ impl App {
 
     /// Alt+F7: ask what to find under the active panel's folder.
     fn open_find_files(&mut self) {
-        if self.active_panel().location.is_remote() {
-            self.status = Some(
-                crate::i18n::t(
-                    "원격 패널에서는 파일 찾기를 아직 지원하지 않음",
-                    "Finding files is not available on remote panels yet",
-                )
-                .into(),
-            );
-            return;
-        }
+        // a remote panel searches on its server (`crate::grep_remote`)
         self.status = None;
         self.dialog = Some((
             Dialog::input_optional(
@@ -3391,17 +3382,23 @@ impl App {
 
     /// Start the search worker and show its results page.
     fn start_search(&mut self, pattern: String, text: String) {
-        if self.active_panel().location.is_remote() {
-            return;
-        }
         let root = self.active_panel().cwd.clone();
         let text = (!text.is_empty()).then_some(text);
+        // a remote panel: the search runs on its server
+        let session = self.active_panel().location.session().cloned();
         self.status = None;
-        self.spawn_search(root, pattern, text);
+        self.spawn_search(root, pattern, text, session);
     }
 
-    /// The results page of a search with the flags in use.
-    fn spawn_search(&mut self, root: PathBuf, pattern: String, text: Option<String>) {
+    /// The results page of a search with the flags in use: here, or on the
+    /// server of `session`.
+    fn spawn_search(
+        &mut self,
+        root: PathBuf,
+        pattern: String,
+        text: Option<String>,
+        session: Option<Arc<RemoteSession>>,
+    ) {
         let hidden = self.active_panel().show_hidden;
         // the walker slots are the tree walks' too: a search that finds
         // them taken (a worker stuck on a dead mount) waits, and says so
@@ -3417,9 +3414,15 @@ impl App {
             self.search_flags.regex = false;
         }
         let results_left = self.active == 0;
-        match crate::search_view::SearchView::spawn_flagged(
-            root, pattern, text, hidden, flags, slots,
-        ) {
+        let spawned = match session {
+            Some(s) => Ok(crate::search_view::SearchView::spawn_remote(
+                s, root, pattern, text, hidden, flags,
+            )),
+            None => crate::search_view::SearchView::spawn_flagged(
+                root, pattern, text, hidden, flags, slots,
+            ),
+        };
+        match spawned {
             Ok(mut view) => {
                 // the results where the active panel is, the preview beside
                 view.results_left = results_left;
@@ -4395,6 +4398,9 @@ impl App {
             self.toggle_search_flag(action);
             return;
         }
+        if self.remote_search_key(action) {
+            return;
+        }
         let page = self.page_height.max(1) as isize;
         let Some(view) = self.search.as_mut() else {
             return;
@@ -4444,6 +4450,54 @@ impl App {
         }
     }
 
+    /// Enter, F3, F4 and Alt+O on the results of a search on a server: the
+    /// viewer reads the file over the session, the folder is the panel's on
+    /// that server; the editor cannot open a server's file from here.
+    /// Whether the key was taken.
+    fn remote_search_key(&mut self, action: Action) -> bool {
+        let Some(view) = self.search.as_ref() else {
+            return false;
+        };
+        let Some(session) = view.session.clone() else {
+            return false;
+        };
+        let Some(hit) = view.current() else {
+            return matches!(
+                action,
+                Action::Enter | Action::View | Action::Edit | Action::ShowFolder
+            );
+        };
+        let path = view.path_of(hit);
+        let line = hit.line.as_ref().map(|l| l.0);
+        let to_folder = action == Action::ShowFolder || (action == Action::Enter && line.is_none());
+        match action {
+            _ if to_folder => {
+                self.search = None;
+                self.go_remote_found(&session, &path);
+            }
+            Action::Enter | Action::View if !hit.is_dir => {
+                let expect = hit.line.as_ref().map(|l| l.1.clone());
+                let query = view.text.clone().filter(|_| !view.flags.regex);
+                match line {
+                    Some(n) => self.view_remote_at(session, path, n, query, expect),
+                    None => self.view_remote(session, path),
+                }
+            }
+            Action::Edit => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "서버의 파일: Alt+O로 그 폴더에 가서 F4",
+                        "A file on the server: Alt+O to its folder, then F4",
+                    )
+                    .into(),
+                );
+            }
+            Action::Enter | Action::View => {}
+            _ => return false,
+        }
+        true
+    }
+
     /// Alt+R / Alt+C on the results: the same search again with the text
     /// read as a regular expression (or not), or with case mattering (or
     /// not). The choice holds for the next searches too. A text that is no
@@ -4474,10 +4528,11 @@ impl App {
             return;
         }
         let (root, pattern) = (view.root.clone(), view.pattern.clone());
+        let session = view.session.clone();
         self.search_flags = flags;
         // dropping the old page stops its walk
         self.search = None;
-        self.spawn_search(root, pattern, Some(text));
+        self.spawn_search(root, pattern, Some(text), session);
     }
 
     /// Tab on the search results: show them in the active panel as a list
@@ -4491,6 +4546,14 @@ impl App {
         let Some(view) = self.search.as_ref() else {
             return;
         };
+        if view.session.is_some() {
+            say(
+                self,
+                "서버에서 찾은 결과는 패널 목록으로 보낼 수 없음",
+                "Results found on a server cannot go to a panel list",
+            );
+            return;
+        }
         if matches!(view.state, State::Waiting | State::Running) {
             say(
                 self,
@@ -10116,6 +10179,47 @@ impl App {
         self.viewer_session = Some(session);
         self.viewer = Some(Viewer::loading(path.clone()));
         self.start_viewer_load(path);
+    }
+
+    /// The viewer on a server's file at `line` (a line found there): its
+    /// head as F3 reads it, or past that, the lines around `line`
+    /// ([`crate::grep_remote::window_cmd`]).
+    fn view_remote_at(
+        &mut self,
+        session: Arc<RemoteSession>,
+        path: PathBuf,
+        line: usize,
+        query: Option<String>,
+        expect: Option<String>,
+    ) {
+        self.status = None;
+        self.viewer_readonly = false;
+        self.viewer_session = Some(Arc::clone(&session));
+        self.viewer = Some(Viewer::loading_at(path.clone(), line, query).expecting(expect));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let head = remote_ops::preview(&session, &path, preview::Limits::VIEWER);
+            let short =
+                matches!(&head, Preview::Text { lines, truncated: true } if lines.len() < line);
+            let got = if short {
+                let bytes = crate::platform::remote_bytes(path.as_os_str());
+                let (cmd, first) = crate::grep_remote::window_cmd(&bytes, line);
+                match session.exec(&cmd) {
+                    Ok(out) if out.code == Some(0) && !out.stdout.is_empty() => (
+                        Preview::Text {
+                            lines: crate::grep_remote::window_lines(&out.stdout),
+                            truncated: true,
+                        },
+                        first - 1,
+                    ),
+                    _ => (head, 0),
+                }
+            } else {
+                (head, 0)
+            };
+            let _ = tx.send(got);
+        });
+        self.viewer_load = Some(ViewerLoad { rx });
     }
 
     /// Read `path` for the open viewer on a worker; replaces (abandons) any
@@ -20166,6 +20270,114 @@ mod tests {
             app.panels[1].reload();
             find(&mut app, "*.txt", "needle");
             assert!(!app.search.as_ref().unwrap().results_left);
+        }
+
+        /// The active panel on a (fake) server; the search's child queued.
+        fn remote_find(
+            text: &str,
+        ) -> (
+            TempDir,
+            App,
+            Arc<crate::testutil::FakeStreamCmd>,
+            crate::testutil::FakeChild,
+        ) {
+            let (t, mut app) = find_app();
+            let cmd = crate::testutil::FakeStreamCmd::new();
+            let child = cmd.child();
+            app.panels[0].location = Location::Remote(cmd.session());
+            alt_f7(&mut app);
+            type_text(&mut app, "*.txt");
+            press(&mut app, KeyCode::Enter);
+            type_text(&mut app, text);
+            press(&mut app, KeyCode::Enter);
+            (t, app, cmd, child)
+        }
+
+        #[test]
+        fn a_remote_panel_searches_on_its_server() {
+            let (_t, mut app, cmd, child) = remote_find("needle");
+            child.stdout(b"hdir-grep:rg\n./a.txt\x003:a needle\n./b.rs\x001:needle\n");
+            child.end(Some(0));
+            settle_search(&mut app);
+            let v = app.search.as_ref().expect("results open");
+            assert!(v.session.is_some());
+            assert_eq!(rels(&app), ["a.txt"]);
+            let dir = crate::platform::remote_bytes(app.panels[0].cwd.as_os_str()).into_owned();
+            assert_eq!(
+                cmd.remote_cmds()[0].as_bytes(),
+                crate::grep_remote::grep_cmd(
+                    &dir,
+                    Some("needle"),
+                    crate::search::Flags::default(),
+                    false
+                )
+            );
+        }
+
+        #[test]
+        fn alt_r_on_remote_results_searches_the_server_again() {
+            let (_t, mut app, cmd, child) = remote_find("need.e");
+            child.stdout(b"hdir-grep:rg\n");
+            child.end(Some(1));
+            settle_search(&mut app);
+            let again = cmd.child();
+            press_mods(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
+            again.stdout(b"hdir-grep:rg\n./a.txt\x001:needle\n");
+            again.end(Some(0));
+            settle_search(&mut app);
+            let v = app.search.as_ref().unwrap();
+            assert!(v.session.is_some() && v.flags.regex);
+            assert_eq!(v.hits.len(), 1);
+            let sent = cmd.remote_cmds();
+            assert_eq!(sent.len(), 2);
+            assert!(!sent[1].contains(" -F"), "a regex this time: {}", sent[1]);
+        }
+
+        #[test]
+        fn enter_on_a_remote_hit_lands_on_its_line() {
+            let (_t, mut app, cmd, child) = remote_find("needle");
+            child.stdout(b"hdir-grep:rg\n./a.txt\x003:a needle\n");
+            child.end(Some(0));
+            settle_search(&mut app);
+            // what the server's viewer read gives: the size, then the head
+            *cmd.run_out.lock().unwrap() = b"19\nx\ny\na needle\nz\n".to_vec();
+            press(&mut app, KeyCode::Enter);
+            viewer_loaded(&mut app);
+            let v = app.viewer.as_ref().unwrap();
+            assert_eq!(v.marked_line(), Some("a needle"), "{:?}", v.notice);
+        }
+
+        #[test]
+        fn remote_results_open_over_the_session_and_say_what_they_cannot_do() {
+            let (_t, mut app, _cmd, child) = remote_find("needle");
+            child.stdout(b"hdir-grep:nul\n./a.txt\x003:a needle\n");
+            child.end(Some(0));
+            settle_search(&mut app);
+            press(&mut app, KeyCode::F(4));
+            assert!(app.pending_edit.is_none());
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("Alt+O")),
+                "{:?}",
+                app.status
+            );
+            press(&mut app, KeyCode::Tab);
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("서버")),
+                "{:?}",
+                app.status
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(app.viewer_session.is_some(), "read over the session");
+            let v = app.viewer.as_ref().expect("viewer open");
+            assert!(v.path.ends_with("a.txt"));
+            app.viewer = None;
+            app.viewer_session = None;
+            press_mods(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+            assert!(app.search.is_none(), "went to the folder");
+            assert!(
+                app.active_panel().location.is_remote(),
+                "on the server still"
+            );
         }
 
         #[test]
@@ -33083,16 +33295,11 @@ mod tests {
         }
 
         #[test]
-        fn finding_files_is_for_local_panels_for_now() {
+        fn finding_files_on_a_remote_panel_asks_as_on_a_local_one() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
             press_mods(&mut app, KeyCode::F(7), KeyModifiers::ALT);
-            assert!(app.dialog.is_none() && app.search.is_none());
-            assert!(
-                app.status.as_deref().unwrap().contains("원격"),
-                "{:?}",
-                app.status
-            );
+            assert!(matches!(app.dialog, Some((_, PendingAction::FindName))));
         }
 
         #[test]
