@@ -7269,7 +7269,7 @@ impl App {
                 return;
             }
             let cwd = self.active_panel().cwd.clone();
-            let argv = remote::remote_shell_argv(
+            let argv = remote::remote_tty_argv(
                 &session.target,
                 &crate::platform::remote_bytes(cwd.as_os_str()),
                 &crate::sysmon::remote_script(&cfg.remote_command),
@@ -7290,17 +7290,22 @@ impl App {
                     cwd: self.active_panel().real_cwd(),
                 });
             }
-            crate::sysmon::LocalPlan::BuiltinMonitor => {
+            crate::sysmon::LocalPlan::BuiltinMonitor(name) => {
                 if self.monitor.is_none() {
                     self.toggle_monitor();
                 }
-                self.status = Some(
+                let hint = if name == "btop" {
                     crate::i18n::t(
-                        "btop이 없어 내장 모니터를 엽니다 (btop4win을 설치하면 btop을 실행)",
-                        "btop not found: opened the built-in monitor (install btop4win to run btop)",
+                        " (btop4win을 설치하면 btop을 실행)",
+                        " (install btop4win to run btop)",
                     )
-                    .into(),
-                );
+                } else {
+                    ""
+                };
+                self.status = Some(crate::tr!(
+                    "{name}이(가) 없어 내장 모니터를 엽니다{hint}",
+                    "{name} not found: opened the built-in monitor{hint}"
+                ));
             }
             crate::sysmon::LocalPlan::Unavailable(why) => self.status = Some(why),
         }
@@ -7323,6 +7328,13 @@ impl App {
             Err(crate::i18n::t("실행되지 않음", "Not run").into());
         let outcome = suspend(&mut || {
             let r = launcher.run_shell(&job.argv, &job.cwd);
+            // what ssh or the program said on the terminal goes away with
+            // the alternate screen: let it be read first
+            match &r {
+                Ok(0) => {}
+                Ok(code) => launcher.wait_key_after(*code),
+                Err(_) => launcher.wait_key(),
+            }
             let out = r.as_ref().map(|_| ()).map_err(Clone::clone);
             result = r;
             out
@@ -24881,6 +24893,36 @@ mod tests {
         }
 
         #[test]
+        fn windows_with_a_missing_configured_command_names_that_command() {
+            let (_t, mut app, _f) = setup(&[], true, "[monitor]\ncommand = \"glances\"\n");
+            app.panel_action(Action::SystemMonitor);
+            assert!(app.monitor.is_some());
+            let s = app.status.clone().unwrap();
+            assert!(s.contains("glances") && !s.contains("btop"), "{s}");
+        }
+
+        #[test]
+        fn a_failed_run_waits_for_a_key_so_its_message_can_be_read() {
+            let (_t, mut app, f) = setup(&["btop"], false, "");
+            *f.result.lock().unwrap() = Ok(255);
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert_eq!(log[2], "wait_key", "{log:?}");
+            assert_eq!(log[3], "resume", "the key is read inside the suspend");
+            f.log.lock().unwrap().clear();
+            *f.result.lock().unwrap() = Err("no such program".into());
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert!(log.contains(&"wait_key".to_string()), "{log:?}");
+            // a clean exit goes straight back
+            f.log.lock().unwrap().clear();
+            *f.result.lock().unwrap() = Ok(0);
+            app.panel_action(Action::SystemMonitor);
+            let log = run(&mut app, &f);
+            assert!(!log.contains(&"wait_key".to_string()), "{log:?}");
+        }
+
+        #[test]
         fn windows_with_btop_runs_it() {
             let (_t, mut app, f) = setup(&["btop"], true, "");
             app.panel_action(Action::SystemMonitor);
@@ -24892,27 +24934,18 @@ mod tests {
         fn a_server_panel_runs_the_chain_there_over_the_master_with_a_tty() {
             // the local machine has no btop: it is the server that is looked at
             let (_t, mut app, f) = setup(&[], false, "");
-            let sess = remote(&mut app, "/srv/it's d");
+            remote(&mut app, "/srv/it's d");
             app.panel_action(Action::SystemMonitor);
             assert!(app.has_pending_monitor());
             let log = run(&mut app, &f);
-            let want = crate::remote::remote_shell_argv(
-                &sess.target,
-                b"/srv/it's d",
-                &crate::sysmon::remote_script(&[]),
-            );
-            let want: Vec<_> = want.iter().map(|a| a.to_string_lossy()).collect();
-            assert_eq!(log[1], format!("shell {} @.", want.join("|")));
-            assert!(
-                log[1].contains("|-t|") && log[1].contains("ControlPath="),
-                "{}",
-                log[1]
-            );
-            assert!(
-                log[1].contains("exec 'btop'") && log[1].contains("exec 'top'"),
-                "{}",
-                log[1]
-            );
+            // written out, not built by the code under test; the folder being
+            // gone must not stop the monitor (`;`, not `&&`)
+            let want = "shell ssh|-o|ControlPath=/tmp/hdir-1/cm-%C|-o|ConnectTimeout=10|\
+                -o|ServerAliveInterval=15|-o|ServerAliveCountMax=2|-t|--|prod-web|\
+                cd -- '/srv/it'\\''s d' 2>/dev/null; {\n\
+                command -v 'btop' >/dev/null 2>&1 && exec 'btop' || \
+                command -v 'htop' >/dev/null 2>&1 && exec 'htop' || exec 'top'\n} @.";
+            assert_eq!(log[1], want);
         }
 
         #[test]
@@ -24946,7 +24979,10 @@ mod tests {
             app.trash_views[0] = Some(TrashView::new(app.panels[0].cwd.clone()));
             app.panel_action(Action::SystemMonitor);
             assert!(!app.has_pending_monitor());
-            assert!(app.status.is_some());
+            assert_eq!(
+                app.status.as_deref(),
+                Some("휴지통에서는 시스템 모니터를 열 수 없음")
+            );
         }
 
         #[test]

@@ -20,8 +20,9 @@ pub struct MonitorConfig {
 pub enum LocalPlan {
     /// Run this argv (program first) on the terminal.
     Run(Vec<String>),
-    /// No external monitor here: open the built-in pane (Windows).
-    BuiltinMonitor,
+    /// No external monitor here: open the built-in pane (Windows). The
+    /// text is the program that was looked for first, for the message.
+    BuiltinMonitor(String),
     /// Nothing to run; the text is for the status line.
     Unavailable(String),
 }
@@ -32,11 +33,19 @@ pub enum LocalPlan {
 pub fn local_plan(configured: &[String], windows: bool, have: &dyn Fn(&str) -> bool) -> LocalPlan {
     let defaults: &[&str] = if windows { &["btop"] } else { DEFAULT_CHAIN };
     let entries = words_of(configured, !windows, defaults);
-    if let Some(argv) = entries.into_iter().find(|w| have(&w[0])) {
-        return LocalPlan::Run(argv);
+    let first = entries[0][0].clone();
+    // a relative path would depend on the folder the panel is in: only a
+    // bare name (looked up on PATH) or an absolute path is run
+    let runnable = |w: &&Vec<String>| {
+        let p = &w[0];
+        let has_sep = p.contains('/') || (windows && p.contains('\\'));
+        !has_sep || std::path::Path::new(p).is_absolute()
+    };
+    if let Some(argv) = entries.iter().filter(runnable).find(|w| have(&w[0])) {
+        return LocalPlan::Run(argv.clone());
     }
     if windows {
-        return LocalPlan::BuiltinMonitor;
+        return LocalPlan::BuiltinMonitor(first);
     }
     let names: Vec<String> = words_of(configured, true, DEFAULT_CHAIN)
         .into_iter()
@@ -69,24 +78,19 @@ impl Env {
     }
 }
 
-/// Whether `program` is an executable file in a `PATH` folder; on Windows
-/// `btop` is also `btop.exe` (and the other launchable endings).
+/// Whether `program` is a file in a `PATH` folder. On Windows `btop` means
+/// `btop.exe` (what `Command` finds); a `.cmd` / `.bat` shim cannot be
+/// started by it, so it does not count.
 pub fn on_path(program: &str, path: Option<&std::ffi::OsStr>, windows: bool) -> bool {
     if program.is_empty() {
         return false;
     }
-    let endings: &[&str] = if windows {
-        &["", ".exe", ".cmd", ".bat", ".com"]
+    let file = if windows && !program.to_ascii_lowercase().ends_with(".exe") {
+        format!("{program}.exe")
     } else {
-        &[""]
+        program.to_string()
     };
-    path.is_some_and(|p| {
-        std::env::split_paths(p).any(|d| {
-            endings
-                .iter()
-                .any(|e| d.join(format!("{program}{e}")).is_file())
-        })
-    })
+    path.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(&file).is_file()))
 }
 
 /// Each configured entry split into words (the broken and empty ones are
@@ -173,9 +177,12 @@ mod tests {
         // htop / top are not there to fall back to, even if something answers
         assert_eq!(
             local_plan(&[], true, &only(&["htop", "top"])),
-            LocalPlan::BuiltinMonitor
+            LocalPlan::BuiltinMonitor("btop".into())
         );
-        assert_eq!(local_plan(&[], true, &only(&[])), LocalPlan::BuiltinMonitor);
+        assert_eq!(
+            local_plan(&[], true, &only(&[])),
+            LocalPlan::BuiltinMonitor("btop".into())
+        );
         // a program the user named is theirs to ask for
         assert_eq!(
             local_plan(&v(&["glances"]), true, &only(&["glances"])),
@@ -183,7 +190,8 @@ mod tests {
         );
         assert_eq!(
             local_plan(&v(&["glances"]), true, &only(&[])),
-            LocalPlan::BuiltinMonitor
+            LocalPlan::BuiltinMonitor("glances".into()),
+            "the message names what was asked for"
         );
     }
 
@@ -227,10 +235,48 @@ mod tests {
         assert!(on_path("btop.exe", p, false));
         assert!(!on_path("btop", p, false), "no extension added off Windows");
         assert!(on_path("btop", p, true));
-        assert!(on_path("htop", p, true), "a plain name still counts");
+        assert!(on_path("btop.exe", p, true));
+        assert!(
+            !on_path("htop", p, true),
+            "Command finds only .exe: a bare file is no program there"
+        );
+        // a .cmd / .bat shim cannot be started by Command: not a monitor
+        std::fs::write(b.path().join("glances.cmd"), "").unwrap();
+        std::fs::write(b.path().join("bpytop.bat"), "").unwrap();
+        std::fs::write(b.path().join("old.com"), "").unwrap();
+        for n in ["glances", "bpytop", "old"] {
+            assert!(!on_path(n, p, true), "{n}");
+        }
         assert!(!on_path("top", p, false), "a folder is not a program");
         assert!(!on_path("btop", None, true));
         assert!(!on_path("", p, false));
+    }
+
+    #[test]
+    fn a_relative_path_command_is_not_run_but_an_absolute_one_is() {
+        for bad in ["./btop", "bin/btop", "../x/btop --a"] {
+            assert!(
+                matches!(
+                    local_plan(&v(&[bad]), false, &|_| true),
+                    LocalPlan::Unavailable(_)
+                ),
+                "{bad}"
+            );
+        }
+        // it is skipped, the next entry is still tried
+        assert_eq!(
+            local_plan(&v(&["./btop", "htop"]), false, &|_| true),
+            LocalPlan::Run(v(&["htop"]))
+        );
+        assert_eq!(
+            local_plan(&v(&["/opt/m/btop -x"]), false, &|_| true),
+            LocalPlan::Run(v(&["/opt/m/btop", "-x"]))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            local_plan(&v(&["C:\\Tools\\btop.exe"]), true, &|_| true),
+            LocalPlan::Run(v(&["C:\\Tools\\btop.exe"]))
+        );
     }
 
     #[test]

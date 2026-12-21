@@ -596,12 +596,13 @@ pub fn resolve_monitor(v: Option<&toml::Value>) -> (crate::sysmon::MonitorConfig
         };
         let mut bad = false;
         for item in items {
-            match item.as_str().map(str::trim) {
-                Some(s) if !s.is_empty() && !s.contains(['\0', '\n', '\r']) => {
+            // not trimmed: `my\ ` ends in an escaped space that is part of it
+            match item.as_str() {
+                Some(s) if !s.trim().is_empty() && !s.contains(['\0', '\n', '\r']) => {
                     slot.push(s.to_string())
                 }
                 // an empty string is "nothing", not a mistake
-                Some("") => {}
+                Some(s) if s.trim().is_empty() => {}
                 _ => bad = true,
             }
         }
@@ -1247,7 +1248,7 @@ cmd = "x {}"
 
         write_cfg(
             tmp.path(),
-            "[monitor]\ncommand = \" btop --utf-force \"\nremote_command = [\"htop\", \"top\"]\n",
+            "[monitor]\ncommand = \"btop --utf-force\"\nremote_command = [\"htop\", \"top\"]\n",
         );
         let s = load_settings(Some(tmp.path()));
         assert!(s.warnings.is_empty(), "{:?}", s.warnings);
@@ -1262,6 +1263,12 @@ cmd = "x {}"
         assert!(s.monitor.command.is_empty());
         assert_eq!(s.monitor.remote_command, vec!["ok"]);
         assert_eq!(s.warnings.len(), 3, "{:?}", s.warnings);
+
+        // an escaped trailing space is part of the word, not padding
+        write_cfg(tmp.path(), "[monitor]\ncommand = [\"my\\\\ \", \"  \"]\n");
+        let s = load_settings(Some(tmp.path()));
+        assert_eq!(s.monitor.command, vec!["my\\ "]);
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
 
         write_cfg(tmp.path(), "monitor = \"btop\"\n");
         let s = load_settings(Some(tmp.path()));
