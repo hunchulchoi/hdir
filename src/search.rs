@@ -14,15 +14,138 @@ use crate::pattern::Matcher;
 
 /// Hits kept at most; the walk stops there.
 pub const MAX_RESULTS: usize = 5000;
+/// Matching lines kept of one file; more are counted in [`Summary::trimmed`].
+pub const PER_FILE: usize = 100;
 /// Files larger than this are not read for text (counted as skipped).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How the text is read: as a regular expression or as plain text, and
+/// whether case matters. Both off: plain text, case-blind (as before).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub regex: bool,
+    pub case: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Query {
     pub name: Matcher,
-    /// Text to find inside files (case-blind); `None`: names only.
+    /// Text to find inside files (see `flags`); `None`: names only.
     pub text: Option<String>,
     pub show_hidden: bool,
+    pub flags: Flags,
+}
+
+/// The text to find, ready to match a line.
+#[derive(Debug, Clone)]
+pub enum Needle {
+    /// Plain text, case-blind: the needle folded by [`fold_chars`].
+    Folded(Vec<char>),
+    /// A regular expression (plain text is escaped into one).
+    Re(regex::Regex),
+}
+
+impl Needle {
+    /// The needle for `text`; an error says why a regular expression is not
+    /// one.
+    pub fn compile(text: &str, regex: bool, case: bool) -> Result<Needle, String> {
+        let text = compose(text);
+        if !regex && !case {
+            return Ok(Needle::Folded(fold_chars(&text).0));
+        }
+        let src = if regex {
+            text.into_owned()
+        } else {
+            regex::escape(&text)
+        };
+        regex::RegexBuilder::new(&src)
+            .case_insensitive(!case)
+            // the crate's default, said here: a huge pattern is an error
+            .size_limit(10 << 20)
+            .build()
+            .map(Needle::Re)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The char column of the first match in `line` (a line as
+    /// [`line_text`] gives it).
+    fn first(&self, line: &str) -> Option<usize> {
+        match self {
+            Needle::Folded(n) => {
+                let (folded, from) = fold_chars(line);
+                find_chars(&folded, n, 0).map(|at| from[at])
+            }
+            Needle::Re(r) => r.find(line).map(|m| line[..m.start()].chars().count()),
+        }
+    }
+
+    /// Every match in `text` as `(start, end)` char positions, left to right
+    /// and not overlapping; an empty match marks nothing.
+    pub fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        match self {
+            Needle::Folded(n) => {
+                let (folded, from) = fold_chars(text);
+                let mut out = Vec::new();
+                let mut at = 0;
+                while let Some(found) = find_chars(&folded, n, at) {
+                    out.push((from[found], from[found + n.len() - 1] + 1));
+                    at = found + n.len();
+                }
+                out
+            }
+            Needle::Re(r) => r
+                .find_iter(text)
+                .filter(|m| !m.is_empty())
+                .map(|m| {
+                    let start = text[..m.start()].chars().count();
+                    (start, start + m.as_str().chars().count())
+                })
+                .collect(),
+        }
+    }
+}
+
+/// `s` composed (NFC), so that Hangul written as jamo (as a Mac may) is the
+/// Hangul typed.
+fn compose(s: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if s.is_ascii() {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.nfc().collect())
+    }
+}
+
+/// `text` lowercased char by char (a final sigma as any sigma), with the
+/// char of `text` each folded char came from: one fold for finding a line
+/// and for marking it, so that what is found is what is marked.
+fn fold_chars(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut folded = Vec::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        for l in c.to_lowercase() {
+            folded.push(if l == 'ς' { 'σ' } else { l });
+            from.push(i);
+        }
+    }
+    (folded, from)
+}
+
+/// Where `needle` is in `hay` at or after `from`; an empty needle is nowhere.
+fn find_chars(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&at| hay[at..at + needle.len()] == *needle)
+}
+
+/// A line as read (`\n` or `\r\n` at its end, maybe) as it is matched and
+/// shown: without the line break, so that a regex `$` is its end, and
+/// composed.
+fn line_text(chunk: &[u8]) -> String {
+    let body = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    compose(&String::from_utf8_lossy(body)).into_owned()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +161,9 @@ pub struct Hit {
     pub size: Option<u64>,
     /// Modification time, same rules (a folder has one).
     pub modified: Option<std::time::SystemTime>,
+    /// Where the text matched in the snippet of `line`: `(start, end)` char
+    /// positions, for show.
+    pub spans: Vec<(usize, usize)>,
 }
 
 /// Size and modification time of `path` itself: one lstat, never following a
@@ -59,6 +185,8 @@ pub struct Summary {
     pub cancelled: bool,
     /// Folders and files that could not be read, and files too big to read.
     pub skipped: usize,
+    /// Files with more than [`PER_FILE`] matching lines (the rest not shown).
+    pub trimmed: usize,
 }
 
 /// Longest stretch of a line read at once; a longer line is read in parts
@@ -142,8 +270,12 @@ fn snippet(text: &str, col: usize) -> String {
     }
 }
 
+/// A matching line: its number (1-based), its snippet and the spans in it.
+type LineHit = (usize, String, Vec<(usize, usize)>);
+
 enum Scan {
-    Hit(usize, String),
+    /// The matching lines (at most [`PER_FILE`]), and whether there were more.
+    Hits(Vec<LineHit>, bool),
     Miss,
     /// The stop flag was seen.
     Stopped,
@@ -151,8 +283,8 @@ enum Scan {
     Skipped,
 }
 
-/// The first line of `path` holding `needle` (already folded).
-fn scan(path: &Path, needle: &str, stop: &dyn Fn() -> bool) -> Scan {
+/// The lines of `path` that `needle` matches.
+fn scan(path: &Path, needle: &Needle, stop: &dyn Fn() -> bool) -> Scan {
     use std::io::{BufRead, BufReader, Read};
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
@@ -177,29 +309,45 @@ fn scan(path: &Path, needle: &str, stop: &dyn Fn() -> bool) -> Scan {
     }
     let (mut line, mut continued) = (0, false);
     let mut chunk = Vec::new();
+    let mut hits: Vec<LineHit> = Vec::new();
     loop {
         if stop() {
             return Scan::Stopped;
         }
         chunk.clear();
         match (&mut reader).take(MAX_CHUNK).read_until(b'\n', &mut chunk) {
-            Ok(0) => return Scan::Miss,
+            Ok(0) => break,
             Ok(_) => {}
             Err(_) => return Scan::Skipped,
         }
         if chunk.contains(&0) {
-            return Scan::Miss; // binary after all
+            // binary after all: lines found before it are dropped too
+            return Scan::Miss;
         }
         if !continued {
             line += 1;
         }
         continued = !chunk.ends_with(b"\n");
-        let text = String::from_utf8_lossy(&chunk);
-        let folded = crate::pattern::fold_text(&text);
-        if let Some(at) = folded.find(needle) {
-            let col = folded[..at].chars().count();
-            return Scan::Hit(line, snippet(&text, col));
+        // a long line read in parts is one line: its first match only (a
+        // part is matched on its own, so `^` and `\b` also hold where a
+        // part starts)
+        if hits.last().is_some_and(|h| h.0 == line) {
+            continue;
         }
+        let text = line_text(&chunk);
+        if let Some(col) = needle.first(&text) {
+            if hits.len() == PER_FILE {
+                return Scan::Hits(hits, true);
+            }
+            let shown = snippet(&text, col);
+            let spans = needle.spans(&shown);
+            hits.push((line, shown, spans));
+        }
+    }
+    if hits.is_empty() {
+        Scan::Miss
+    } else {
+        Scan::Hits(hits, false)
     }
 }
 
@@ -208,7 +356,15 @@ fn scan(path: &Path, needle: &str, stop: &dyn Fn() -> bool) -> Scan {
 /// it (`a`, `a/x`, `a-b`, `a.txt`: not as one string, where `-` and `.` come
 /// before `/`).
 pub fn sort_hits(hits: &mut [Hit]) {
-    hits.sort_by(|a, b| a.rel.cmp(&b.rel));
+    // the lines of one file by number
+    hits.sort_by(|a, b| {
+        a.rel.cmp(&b.rel).then_with(|| {
+            a.line
+                .as_ref()
+                .map(|l| l.0)
+                .cmp(&b.line.as_ref().map(|l| l.0))
+        })
+    });
 }
 
 /// Where hits go; false when nobody listens any more (the walk ends).
@@ -241,13 +397,14 @@ impl Env {
 struct Finder {
     root: PathBuf,
     name: crate::pattern::Matcher,
-    /// The text to find, folded; None: names only.
-    needle: Option<String>,
+    /// The text to find; None: names only.
+    needle: Option<Needle>,
     cancel: Arc<AtomicBool>,
     sink: Sink,
     /// Hits reserved (at most [`MAX_RESULTS`]).
     found: AtomicUsize,
     skipped: AtomicUsize,
+    trimmed: AtomicUsize,
     /// A hit beyond the cap was found.
     capped: AtomicBool,
     /// The sink refused a hit: nobody listens.
@@ -255,19 +412,22 @@ struct Finder {
 }
 
 impl Finder {
-    fn new(root: &Path, query: &Query, cancel: Arc<AtomicBool>, sink: Sink) -> Finder {
+    fn new(
+        root: &Path,
+        query: &Query,
+        needle: Option<Needle>,
+        cancel: Arc<AtomicBool>,
+        sink: Sink,
+    ) -> Finder {
         Finder {
             root: root.to_path_buf(),
             name: query.name.clone(),
-            needle: query
-                .text
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .map(crate::pattern::fold_text),
+            needle,
             cancel,
             sink,
             found: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            trimmed: AtomicUsize::new(0),
             capped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         }
@@ -302,7 +462,18 @@ impl Finder {
     /// Send a hit now. A place is reserved first, so that the cap holds
     /// exactly under any number of threads, and `capped` only says so when
     /// there was one hit more.
-    fn emit(&self, path: &Path, is_dir: bool, line: Option<(usize, String)>) -> crate::pwalk::Flow {
+    fn emit(&self, path: &Path, is_dir: bool) -> crate::pwalk::Flow {
+        self.emit_line(path, is_dir, None, stat_of(path, is_dir))
+    }
+
+    /// [`emit`](Self::emit) for a matching line, the file's stat read once.
+    fn emit_line(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        line: Option<LineHit>,
+        (size, modified): (Option<u64>, Option<std::time::SystemTime>),
+    ) -> crate::pwalk::Flow {
         use crate::pwalk::Flow;
         if self.stopped() {
             return Flow::Quit;
@@ -312,13 +483,17 @@ impl Finder {
             return Flow::Quit;
         }
         let rel = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
-        let (size, modified) = stat_of(path, is_dir);
+        let (line, spans) = match line {
+            Some((n, text, spans)) => (Some((n, text)), spans),
+            None => (None, Vec::new()),
+        };
         let hit = Hit {
             rel,
             is_dir,
             line,
             size,
             modified,
+            spans,
         };
         if (self.sink)(hit) {
             Flow::Continue
@@ -334,7 +509,7 @@ impl crate::pwalk::Visit for Finder {
         use crate::pwalk::Flow;
         // a folder (or a link to one) is a hit by its name, in a name search
         if self.needle.is_none() && self.name.filters(f.name, true) {
-            return self.emit(f.path, true, None);
+            return self.emit(f.path, true);
         }
         Flow::Continue
     }
@@ -356,7 +531,7 @@ impl crate::pwalk::Visit for Finder {
         }
         if self.needle.is_none() {
             // taken here: a name match needs nothing more
-            return match self.emit(leaf.path, false, None) {
+            return match self.emit(leaf.path, false) {
                 Flow::Quit => Flow::Quit,
                 _ => Flow::Skip,
             };
@@ -385,7 +560,19 @@ impl crate::pwalk::Visit for Finder {
             return Flow::Continue;
         };
         match scan(path, needle, &|| self.stopped()) {
-            Scan::Hit(line, snippet) => self.emit(path, false, Some((line, snippet))),
+            Scan::Hits(lines, more) => {
+                let stat = stat_of(path, false);
+                for line in lines {
+                    if matches!(self.emit_line(path, false, Some(line), stat), Flow::Quit) {
+                        // cut by the cap, not by PER_FILE: not a trimmed one
+                        return Flow::Quit;
+                    }
+                }
+                if more {
+                    self.trimmed.fetch_add(1, Ordering::Relaxed);
+                }
+                Flow::Continue
+            }
             Scan::Miss => Flow::Continue,
             Scan::Stopped => Flow::Quit,
             Scan::Skipped => {
@@ -420,7 +607,15 @@ pub fn run_with(
 ) -> Summary {
     // walked from the exact spelling: every name below is read as it is
     let root = &crate::platform::walk_root(root);
-    let finder = Arc::new(Finder::new(root, query, Arc::clone(cancel), sink));
+    let needle = match query.text.as_deref().filter(|t| !t.is_empty()) {
+        None => None,
+        Some(t) => match Needle::compile(t, query.flags.regex, query.flags.case) {
+            Ok(n) => Some(n),
+            // checked before a search starts: nothing is found, not names
+            Err(_) => return Summary::default(),
+        },
+    };
+    let finder = Arc::new(Finder::new(root, query, needle, Arc::clone(cancel), sink));
     let rules = crate::pwalk::Rules {
         hidden: query.show_hidden,
         // the root's device only (empty when devices tell nothing)
@@ -441,6 +636,7 @@ pub fn run_with(
         // cut short, and not by the cap: the user, or nobody listening
         cancelled: !complete && !capped,
         skipped: finder.skipped.load(Ordering::SeqCst),
+        trimmed: finder.trimmed.load(Ordering::SeqCst),
     }
 }
 
@@ -454,7 +650,203 @@ mod tests {
             name: Matcher::new(name),
             text: text.map(String::from),
             show_hidden: false,
+            flags: Flags::default(),
         }
+    }
+
+    fn folded(t: &str) -> Needle {
+        Needle::compile(t, false, false).unwrap()
+    }
+
+    fn qf(name: &str, text: &str, regex: bool, case: bool) -> Query {
+        Query {
+            flags: Flags { regex, case },
+            ..q(name, Some(text))
+        }
+    }
+
+    fn lines_of(hits: &[Hit]) -> Vec<(String, usize)> {
+        hits.iter()
+            .map(|h| {
+                (
+                    h.rel.to_string_lossy().replace('\\', "/"),
+                    h.line.as_ref().unwrap().0,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_matching_line_of_a_file_is_a_hit_in_line_order() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a.txt"), "needle 1\nno\nNEEDLE 3\nneedle 4\n").unwrap();
+        fs::write(t.path().join("b.txt"), "x\nneedle\n").unwrap();
+        let (hits, s) = search(t.path(), &q("*", Some("needle")));
+        assert_eq!(
+            lines_of(&hits),
+            [
+                ("a.txt".into(), 1),
+                ("a.txt".into(), 3),
+                ("a.txt".into(), 4),
+                ("b.txt".into(), 2)
+            ]
+        );
+        assert_eq!(s.found, 4, "the cap counts lines");
+        assert_eq!(hits[1].line.as_ref().unwrap().1, "NEEDLE 3");
+        // the size and the time are the file's, on each of its lines
+        assert!(
+            hits.iter()
+                .all(|h| h.size.is_some() && h.modified.is_some())
+        );
+    }
+
+    #[test]
+    fn one_file_gives_at_most_per_file_lines_and_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let body = "hit\n".repeat(PER_FILE + 5);
+        fs::write(t.path().join("log.txt"), body).unwrap();
+        fs::write(t.path().join("z.txt"), "hit\n").unwrap();
+        let (hits, s) = search(t.path(), &q("*", Some("hit")));
+        assert_eq!(hits.len(), PER_FILE + 1, "the other file is still found");
+        assert_eq!(s.trimmed, 1);
+        assert_eq!(hits[PER_FILE - 1].line.as_ref().unwrap().0, PER_FILE);
+    }
+
+    #[test]
+    fn a_regex_and_the_case_flag_choose_the_lines() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("m.rs"),
+            "fn main() {}\nlet fnord = 1;\nFn Upper()\n// fn_x\n",
+        )
+        .unwrap();
+        let find = |text: &str, regex: bool, case: bool| {
+            let (hits, _) = search(t.path(), &qf("*", text, regex, case));
+            hits.iter()
+                .map(|h| h.line.as_ref().unwrap().0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find(r"fn \w+\(", true, false), [1, 3], "case-blind regex");
+        assert_eq!(find(r"fn \w+\(", true, true), [1], "case-sensitive regex");
+        assert_eq!(find("fn", false, true), [1, 2, 4], "case-sensitive literal");
+        assert_eq!(find("fn", false, false), [1, 2, 3, 4]);
+        // a literal is not a regex: the dot and the brackets are text
+        assert_eq!(find("main()", false, false), [1]);
+        assert_eq!(find("f.", false, false), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_regex_end_anchor_matches_every_line_lf_or_crlf() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(
+            t.path().join("i.rs"),
+            "import a;\nimport b;\r\nimport c; // x\nimport d;",
+        )
+        .unwrap();
+        let (hits, _) = search(t.path(), &qf("*", "^import .*;$", true, false));
+        assert_eq!(
+            lines_of(&hits).iter().map(|l| l.1).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        assert_eq!(hits[1].line.as_ref().unwrap().1, "import b;", "no CR shown");
+    }
+
+    #[test]
+    fn a_line_longer_than_a_chunk_keeps_its_number_and_the_next_line_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let long = format!("{}needle\nneedle\n", "a".repeat(MAX_CHUNK as usize + 10));
+        fs::write(t.path().join("l.txt"), long).unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        assert_eq!(
+            lines_of(&hits).iter().map(|l| l.1).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(hits[0].spans.len(), 1, "marked in the part shown");
+    }
+
+    #[test]
+    fn letters_that_lowercase_to_two_keep_the_match_in_the_snippet() {
+        let t = tempfile::tempdir().unwrap();
+        // each İ lowercases to two chars: the window must not drift past
+        let line = format!("{}needle{}", "İ".repeat(120), "z".repeat(300));
+        fs::write(t.path().join("i.txt"), line).unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("needle")));
+        let snip = &hits[0].line.as_ref().unwrap().1;
+        assert!(snip.contains("needle"), "{snip}");
+        assert_eq!(hits[0].spans.len(), 1, "{snip}");
+    }
+
+    #[test]
+    fn decomposed_hangul_and_greek_sigma_are_found_and_marked() {
+        let t = tempfile::tempdir().unwrap();
+        // 한글 as jamo (NFD), as a Mac writes names and some files
+        fs::write(
+            t.path().join("k.txt"),
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af} 끝\n",
+        )
+        .unwrap();
+        fs::write(t.path().join("g.txt"), "ΟΔΟΣ\n").unwrap();
+        fs::write(t.path().join("h.txt"), "μια οδος\n").unwrap();
+        for (file, needle) in [("k.txt", "한글"), ("g.txt", "οδος"), ("h.txt", "ΟΔΟΣ")] {
+            let (hits, _) = search(t.path(), &q(file, Some(needle)));
+            assert_eq!(hits.len(), 1, "{file} {needle}");
+            assert_eq!(
+                hits[0].spans.len(),
+                1,
+                "{file} {needle}: {:?}",
+                hits[0].line
+            );
+        }
+        // a regex and a case-sensitive search compose the line too
+        let (hits, _) = search(t.path(), &qf("k.txt", "^한글", true, true));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].spans, [(0, 2)]);
+    }
+
+    #[test]
+    fn files_cut_short_by_the_result_cap_are_not_counted_as_trimmed() {
+        let t = tempfile::tempdir().unwrap();
+        let body = "hit\n".repeat(PER_FILE + 1);
+        for i in 0..(MAX_RESULTS / PER_FILE + 10) {
+            fs::write(t.path().join(format!("{i:03}.txt")), &body).unwrap();
+        }
+        let (hits, s) = search(t.path(), &q("*", Some("hit")));
+        assert!(s.capped);
+        assert_eq!(hits.len(), MAX_RESULTS);
+        // only files whose PER_FILE lines all got in are trimmed ones
+        assert!(s.trimmed <= MAX_RESULTS / PER_FILE, "{}", s.trimmed);
+    }
+
+    #[test]
+    fn a_bad_regex_is_an_error_before_any_walk() {
+        assert!(Needle::compile("a(", true, false).is_err());
+        assert!(Needle::compile("a(", false, false).is_ok(), "a literal");
+        assert!(Needle::compile("[", false, true).is_ok());
+    }
+
+    #[test]
+    fn the_spans_mark_every_match_in_the_shown_text() {
+        let n = Needle::compile("needle", false, false).unwrap();
+        assert_eq!(n.spans("the NEEDLE and needle"), [(4, 10), (15, 21)]);
+        let n = Needle::compile("찾을", false, false).unwrap();
+        assert_eq!(n.spans("…글자 찾을 것, 또 찾을"), [(4, 6), (12, 14)]);
+        let n = Needle::compile(r"\d+", true, false).unwrap();
+        assert_eq!(n.spans("a12 b3"), [(1, 3), (5, 6)]);
+        let n = Needle::compile("A", false, true).unwrap();
+        assert_eq!(n.spans("aAa"), [(1, 2)]);
+        // an empty match marks nothing (and does not loop)
+        let n = Needle::compile("x*", true, false).unwrap();
+        assert_eq!(n.spans("ab"), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn a_hit_carries_the_spans_of_its_snippet() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("k.txt"), "\t한글 찾을 글자 찾을\n").unwrap();
+        let (hits, _) = search(t.path(), &q("*", Some("찾을")));
+        let (_, snippet) = hits[0].line.clone().unwrap();
+        assert_eq!(snippet, "한글 찾을 글자 찾을");
+        assert_eq!(hits[0].spans, [(3, 5), (9, 11)]);
     }
 
     use std::sync::{Arc, Mutex};
@@ -1002,10 +1394,10 @@ mod tests {
         fs::write(t.path().join("big.txt"), line.repeat(500)).unwrap();
         let polls = AtomicUsize::new(0);
         let stop = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
-        let r = scan(&t.path().join("big.txt"), "needle", &stop);
+        let r = scan(&t.path().join("big.txt"), &folded("needle"), &stop);
         assert!(matches!(r, Scan::Stopped));
         assert!(polls.load(Ordering::SeqCst) <= 5, "stopped inside the file");
-        let r = scan(&t.path().join("big.txt"), "needle", &|| false);
+        let r = scan(&t.path().join("big.txt"), &folded("needle"), &|| false);
         assert!(matches!(r, Scan::Miss));
     }
 
@@ -1071,6 +1463,10 @@ mod tests {
             Finder::new(
                 Path::new("/r"),
                 query,
+                query
+                    .text
+                    .as_deref()
+                    .map(|t| Needle::compile(t, false, false).unwrap()),
                 Arc::new(AtomicBool::new(false)),
                 Arc::clone(&sink),
             )
@@ -1222,10 +1618,11 @@ mod tests {
         let finder = Finder::new(
             t.path(),
             &q("*", None),
+            None,
             Arc::new(AtomicBool::new(false)),
             sink,
         );
-        finder.emit(&gone, false, None);
+        finder.emit(&gone, false);
         let got = got.lock().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].size, got[0].modified), (None, None));

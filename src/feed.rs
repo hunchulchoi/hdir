@@ -96,8 +96,11 @@ impl Vfs for ListVfs {
 /// Placeholder entries for hits (before the first re-read fills in sizes and
 /// times): one per file, in the list's default order.
 pub fn entries_from_hits(hits: &[Hit]) -> Vec<Entry> {
+    // a file with many matching lines is one entry
+    let mut seen = std::collections::HashSet::new();
     let mut items: Vec<Entry> = hits
         .iter()
+        .filter(|h| seen.insert(h.rel.clone()))
         .map(|h| {
             let name = base_name(h.rel.as_os_str());
             Entry {
@@ -260,18 +263,18 @@ fn when_here(action: Action) -> Option<ListBlock> {
         | FocusLeft | FocusRight | ToggleSelect | View | Edit | Copy | Move | Rename | Delete
         | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft
         | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles | FileJump | DirJump
-        | CommandPalette | Aliases | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | CompareFiles | QuickView | ThirdColumn | FollowLog | FollowPause
-        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
-        | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown
-        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm | Cancel
-        | CopyPathMenu | ToggleExec | Chmod | Chown => None,
+        | CommandPalette | Aliases | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort
+        | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | UnselectSameExt | Properties | CompareFiles | QuickView | ThirdColumn | FollowLog
+        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
+        | CompareChecksum | OpenIde | OpenTerminal | DirToRight | DirToLeft | DirSkip
+        | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | ToggleEqual
+        | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob
+        | JobList | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown
+        | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3
+        | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | GoHome | Confirm
+        | Cancel | CopyPathMenu | ToggleExec | Chmod | Chown => None,
     }
 }
 
@@ -285,19 +288,19 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | Mkdir | NewFile | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit
         | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
         | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
-        | CommandPalette | FeedPanel | ShowFolder | Sort | Filter | SelectPattern
-        | UnselectPattern | InvertSelect | SelectAll | SelectSameExt | UnselectSameExt
-        | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn | FollowLog
-        | DiskUsage | Monitor | SystemMonitor | GoToPath | FollowPause | FollowFilter
-        | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum | DirToRight
-        | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft | DirShowOnlyRight
-        | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs | DirContent | NextHunk
-        | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown
-        | ToggleJson | Expand | Collapse | ExpandAll | CollapseAll | CancelJob | JobList
-        | ScrollLeft | ScrollRight | Search | SearchNext | ItemUp | ItemDown | Separator
-        | AddLabeled | AddPair | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4
-        | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod
-        | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
+        | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
+        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
+        | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn
+        | FollowLog | DiskUsage | Monitor | SystemMonitor | GoToPath | FollowPause
+        | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum | CompareChecksum
+        | DirToRight | DirToLeft | DirSkip | DirClear | DirApply | DirShowOnlyLeft
+        | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer | DirSubdirs
+        | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
+        | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
+        | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
+        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
     }
 }
 
@@ -372,6 +375,17 @@ mod tests {
         assert_eq!(got[0].size, 0);
         assert_eq!(got[0].modified, None);
         assert!(got[0].extra.no_size, "still unread until the first re-read");
+    }
+
+    #[test]
+    fn a_file_with_many_matching_lines_is_one_entry() {
+        let line = |n| Hit {
+            line: Some((n, "x".into())),
+            ..hit("a.txt", false)
+        };
+        let got = entries_from_hits(&[line(1), line(5), hit("b.txt", false), line(9)]);
+        let names: Vec<_> = got.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
     }
 
     #[test]
