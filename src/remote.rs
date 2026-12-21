@@ -205,19 +205,61 @@ pub const FOLLOW_READY: &str = "hdir-follow-ready";
 /// `tail -F` (macOS) waits for it without a word.
 pub const FOLLOW_MISSING: &str = "hdir-follow-missing";
 
-/// Wrap `cmd` (one command, without a trailing `&`) so that it ends when the
-/// script's stdin closes (HDIR-252). sshd sends no SIGHUP when the local ssh
-/// is killed, so a quiet program would stay on the server until its next
-/// write hit EPIPE. The watcher holds stdin on fd 3: `read` is a builtin, so
-/// no helper process is left when the watcher is killed after the program
-/// ended by itself. The script exits with the program's status.
+/// Wrap `cmd` so that it ends when the script's stdin closes (HDIR-252).
+/// sshd sends no SIGHUP when the local ssh is killed, so a quiet program
+/// would stay on the server until its next write hit EPIPE. The watcher holds
+/// stdin on fd 3: `read` is a builtin, so no helper process is left when the
+/// watcher is killed after the program ended by itself. The script exits with
+/// the program's status (143 once the watcher killed it).
+///
+/// `cmd` must be ONE simple command (words and quoted words, no top-level
+/// `;`, `&`, `|`, newline; no `VAR=x` prefix: put it before). It runs as
+/// `( exec cmd )`, so `$p` is the program itself and the kill reaches it.
+/// A compound command would make `exec` fail or `$p` the wrong process;
+/// debug builds panic on one.
 pub fn until_stdin_closes(cmd: &[u8]) -> Vec<u8> {
+    debug_assert!(
+        !has_top_level_separator(cmd),
+        "one simple command: {}",
+        String::from_utf8_lossy(cmd)
+    );
     cat(&[
-        b"exec 3<&0; ",
+        b"exec 3<&0; ( exec ",
         cmd,
-        b" & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
+        b" ) & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
 c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
     ])
+}
+
+/// A `;`, `&`, `|`, `(`, `)`, `` ` `` or newline outside quotes (also `$(`).
+fn has_top_level_separator(cmd: &[u8]) -> bool {
+    let mut quote = 0u8;
+    let mut i = 0;
+    while i < cmd.len() {
+        let c = cmd[i];
+        match quote {
+            b'\'' => {
+                if c == b'\'' {
+                    quote = 0;
+                }
+            }
+            b'"' => match c {
+                b'"' => quote = 0,
+                b'\\' => i += 1,
+                b'`' => return true,
+                b'$' if cmd.get(i + 1) == Some(&b'(') => return true,
+                _ => {}
+            },
+            _ => match c {
+                b'\'' | b'"' => quote = c,
+                b'\\' => i += 1,
+                b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'\n' => return true,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The remote command that follows `path` (`tail -F` of the last 200 lines).
@@ -243,7 +285,8 @@ pub fn follow_cmd(path: &[u8]) -> Vec<u8> {
         format!(" ] || echo {FOLLOW_MISSING} >&2; ").as_bytes(),
         // once tail is over its pid may be another process: the waiting
         // group must not signal it later (see `until_stdin_closes`)
-        &until_stdin_closes(&cat(&[b"LC_ALL=C tail -n 200 -F -- ", &q])),
+        b"LC_ALL=C; export LC_ALL; ",
+        &until_stdin_closes(&cat(&[b"tail -n 200 -F -- ", &q])),
     ]);
     cat(&[b"sh -c ", &sh_quote(&script)])
 }
@@ -1284,11 +1327,11 @@ mod tests {
     fn follow_cmd_has_the_wrapper_that_leaves_nothing_behind() {
         let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
         for part in [
-            "exec 3<&0; LC_ALL=C tail -n 200 -F -- ",
-            " & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & ",
+            "LC_ALL=C; export LC_ALL; exec 3<&0; ( exec tail -n 200 -F -- ",
+            " ) & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & ",
             // tail is over: nothing may signal its pid any more
             "wait $p; r=$?; kill $c 2>/dev/null; exit $r",
-            "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; exec 3",
+            "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; LC_ALL=C; export LC_ALL; exec 3",
         ] {
             assert!(script.contains(part), "{part}: {script}");
         }
@@ -1301,10 +1344,51 @@ mod tests {
         let s = String::from_utf8(until_stdin_closes(b"tail -F -- 'a b'")).unwrap();
         assert_eq!(
             s,
-            "exec 3<&0; tail -F -- 'a b' & p=$!; \
+            "exec 3<&0; ( exec tail -F -- 'a b' ) & p=$!; \
 { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & \
 c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         );
+    }
+
+    #[test]
+    fn a_compound_command_is_refused_and_quoted_separators_are_not() {
+        for bad in [
+            &b"a; b"[..],
+            b"a && b",
+            b"a || b",
+            b"a | b",
+            b"a & b",
+            b"if x; then y; fi",
+            b"a\nb",
+            b"a `b`",
+            b"a \"$(b)\"",
+            b"(a)",
+        ] {
+            assert!(
+                has_top_level_separator(bad),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        for good in [
+            &b"tail -F -- 'a;b && c | d'"[..],
+            b"\"$D\" logs 'x y'",
+            b"tail -- 'it'\\''s; x'",
+            b"tail \"a;b\"",
+        ] {
+            assert!(
+                !has_top_level_separator(good),
+                "{}",
+                String::from_utf8_lossy(good)
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "one simple command")]
+    #[cfg(debug_assertions)]
+    fn until_stdin_closes_panics_in_debug_on_a_compound_command() {
+        until_stdin_closes(b"cd /x && tail -F y");
     }
 
     #[test]
@@ -1475,7 +1559,8 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 let pid = pid_of(t.path());
                 assert!(alive(pid), "{shell}");
                 drop(child.stdin.take());
-                wait_within(&mut child, 10);
+                // killed by the watcher: SIGTERM
+                assert_eq!(wait_within(&mut child, 10), Some(143), "{shell}");
                 assert!(gone_within(pid, 10), "{shell}: the tail is gone");
 
                 // the whole follow command, too
@@ -1484,9 +1569,64 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 let mut child = run_with(shell, &bin, &cmd);
                 let pid = pid_of(t.path());
                 drop(child.stdin.take());
-                wait_within(&mut child, 10);
+                assert_eq!(wait_within(&mut child, 10), Some(143), "{shell}");
                 assert!(gone_within(pid, 10), "{shell}: follow_cmd leaves no tail");
             }
+        }
+
+        /// Pids still in process group `pgid`.
+        fn group_members(pgid: u32) -> Vec<u32> {
+            let out = Command::new("ps")
+                .args(["-A", "-o", "pgid=,pid="])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.split_whitespace().map(|n| n.parse::<u32>().ok());
+                    match (f.next()??, f.next()??) {
+                        (g, p) if g == pgid => Some(p),
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+
+        #[test]
+        fn nothing_of_the_script_is_left_when_the_program_ends_by_itself() {
+            use std::os::unix::process::CommandExt;
+            for shell in shells() {
+                let t = tempfile::tempdir().unwrap();
+                let bin = fake_tail(t.path(), "exit 7");
+                let script = until_stdin_closes(b"tail -F x");
+                let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+                let mut child = Command::new(shell)
+                    .arg("-c")
+                    .arg(String::from_utf8(script).unwrap())
+                    .env("PATH", path)
+                    .process_group(0)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let pgid = child.id();
+                assert_eq!(wait_within(&mut child, 10), Some(7), "{shell}");
+                // stdin is still open: only the watcher could hold on
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !group_members(pgid).is_empty() && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert_eq!(group_members(pgid), Vec::<u32>::new(), "{shell}");
+                drop(child.stdin.take());
+            }
+        }
+
+        #[test]
+        fn the_program_is_the_background_job_so_the_kill_reaches_it() {
+            // `$p` must be the program: no shell is left in between
+            let s = String::from_utf8(until_stdin_closes(b"sleep 60")).unwrap();
+            assert!(s.contains("( exec sleep 60 ) & p=$!"), "{s}");
         }
 
         #[test]
