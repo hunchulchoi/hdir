@@ -137,24 +137,67 @@ pub fn config_is_inert(out: &[u8]) -> bool {
         })
 }
 
-/// Whether the text of a `.gitattributes` (or `info/attributes`) assigns a
-/// filter anywhere (a macro included).
-pub fn attributes_assign_filter(text: &str) -> bool {
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| l.contains("filter="))
-}
-
-/// Arguments that list the tracked `.gitattributes` files at and below `dir`.
-pub fn attributes_args(dir: &Path) -> Vec<OsString> {
+/// Arguments that list the filter drivers defined anywhere, with their scope.
+pub fn filters_args(dir: &Path) -> Vec<OsString> {
     let mut a = plain_args(dir);
-    a.extend(["ls-files", "-z", "--", ":(glob)**/.gitattributes"].map(OsString::from));
+    a.extend(
+        [
+            "config",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ]
+        .map(OsString::from),
+    );
     a
 }
 
-/// Arguments of the status of `dir` and what is below it.
-pub fn status_args(dir: &Path) -> Vec<OsString> {
+/// The names of the filter drivers in the output of [`filters_args`]:
+/// `filter.<name>.<key>` where the name is what lies between the first and
+/// the last dot. `None` when a line is not understood or a name could not
+/// be passed on the command line.
+pub fn parse_filter_names(out: &[u8]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for line in String::from_utf8_lossy(out)
+        .lines()
+        .filter(|l| !l.is_empty())
+    {
+        let (_scope, key) = line.split_once('\t')?;
+        let rest = key.strip_prefix("filter.")?;
+        let (name, _var) = rest.rsplit_once('.')?;
+        // `-c name=value` splits at the first `=`
+        if name.is_empty() || name.contains(['=', '\n', '\r', '\0']) {
+            return None;
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Some(names)
+}
+
+/// What switches the filter drivers `names` off for one git command: with
+/// nothing to run, the clean and smudge steps (and `status`, which looks at
+/// the content of a file whose stat data changed) run no program, whatever
+/// the repository's attributes say.
+pub fn neutralize_args(names: &[String]) -> Vec<OsString> {
+    let mut a = Vec::new();
+    for n in names {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            a.push(OsString::from("-c"));
+            a.push(OsString::from(format!("filter.{n}.{setting}")));
+        }
+    }
+    a
+}
+
+/// Arguments of the status of `dir` and what is below it, with the filter
+/// drivers `filters` (see [`parse_filter_names`]) switched off.
+pub fn status_args(dir: &Path, filters: &[String]) -> Vec<OsString> {
     let mut a = base_args(dir);
+    a.extend(neutralize_args(filters));
     // rename detection reads old blobs: with a missing one a promisor
     // remote would be asked for it
     a.extend(["-c", "status.renames=false"].map(OsString::from));
@@ -323,6 +366,17 @@ pub fn run_capture(
     timeout: Duration,
     cap: usize,
 ) -> Option<Ran> {
+    run_capture_env(program, args, timeout, cap, &[])
+}
+
+/// [`run_capture`] with more environment variables for the process.
+pub fn run_capture_env(
+    program: &OsStr,
+    args: &[OsString],
+    timeout: Duration,
+    cap: usize,
+    envs: &[(OsString, OsString)],
+) -> Option<Ran> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -330,6 +384,7 @@ pub fn run_capture(
     const GRACE: Duration = Duration::from_millis(200);
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
         .env("GIT_OPTIONAL_LOCKS", "0")
         // a missing object is an error, not a fetch from a remote
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -426,30 +481,20 @@ fn stop(child: &mut std::process::Child) {
     }
 }
 
-/// Reads an attributes file; absent is no, unreadable (or huge) is yes.
-fn attributes_file_assigns_filter(path: &Path) -> bool {
-    use std::io::Read;
-    const MAX: u64 = 1024 * 1024;
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
-    };
-    let mut buf = Vec::new();
-    if file.take(MAX + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > MAX {
-        return true;
-    }
-    attributes_assign_filter(&String::from_utf8_lossy(&buf))
-}
-
 /// Run git with `args` (see [`system_runner`]); `None` = could not run it
 /// or it took too long.
 pub type Runner = Arc<dyn Fn(&[OsString]) -> Option<Ran> + Send + Sync>;
 
 /// The real thing: the `git` found on the PATH.
 pub fn system_runner() -> Runner {
-    Arc::new(|args| {
+    system_runner_env(Vec::new())
+}
+
+/// [`system_runner`] with more environment variables for git.
+pub fn system_runner_env(envs: Vec<(OsString, OsString)>) -> Runner {
+    Arc::new(move |args| {
         let git = git_program()?;
-        run_capture(git.as_os_str(), args, TIMEOUT, OUTPUT_CAP)
+        run_capture_env(git.as_os_str(), args, TIMEOUT, OUTPUT_CAP, &envs)
     })
 }
 
@@ -482,9 +527,11 @@ fn git_program() -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 enum Verdict {
     NotRepo,
-    /// The repository's own config has a filter driver: not run.
+    /// The repository's own config has keys that are not known to be inert
+    /// (or git could not be read): not run.
     Unsafe,
-    Repo(Probe),
+    /// A work tree, and the names of the user's filter drivers.
+    Repo(Probe, Vec<String>),
 }
 
 #[derive(Default)]
@@ -520,26 +567,27 @@ impl Git {
     ///
     /// Browsing must not run a repository's code. `git status` can run
     /// programs the repository names: the clean filter of a file whose stat
-    /// data differs (`.gitattributes` is part of the repository), the ssh
-    /// command or upload-pack of a promisor remote asked for a missing
-    /// object (rename detection reads old blobs), the filters of a
+    /// data differs (`.gitattributes`, wherever it is, is the repository's),
+    /// the ssh command or upload-pack of a promisor remote asked for a
+    /// missing object (rename detection reads old blobs), the filters of a
     /// submodule, an fsmonitor. Naming the harmful keys one by one is
-    /// whack-a-mole, so this is an allowlist: the repository's own config
-    /// (local, worktree, and what it includes) may only hold keys that are
-    /// inert for `status` ([`key_is_inert`]: `core.*` basics, `remote.*.url`,
-    /// `branch.*.remote`, `user.*`, ...); any other key, or a config that
-    /// cannot be read, means no badges. A `.gitattributes` that assigns a
-    /// filter (anywhere it applies, see `attributes_assign_filter`) means
-    /// none either: that closes routing files to the user's own filter with
-    /// the repository's `lfs.*` settings. So repositories that use git-lfs
-    /// get no badges. On top of that, status runs with
-    /// `--ignore-submodules=all`, `--no-renames` (and `status.renames=false`),
-    /// `core.fsmonitor=false`, `protocol.allow=never` and `GIT_NO_LAZY_FETCH=1`.
+    /// whack-a-mole, so the repository's own config (local, worktree, and
+    /// what it includes) is checked against an allowlist: it may only hold
+    /// keys that are inert for `status` ([`key_is_inert`]: `core.*` basics,
+    /// `remote.*.url`, `branch.*.remote`, `user.*`, ...); any other key, or a
+    /// config that cannot be read, means no badges.
     ///
-    /// Residual risk: the user's own global and system config and filters
-    /// (git-lfs in repositories that do not use it, a global `core.pager`
-    /// is never run by `status`) still apply, as they do in a shell prompt
-    /// that shows the git state.
+    /// The filter drivers of the user (global and system config: git-lfs) are
+    /// run by `status` too, for files the repository's attributes route to
+    /// them, and attributes can come from many places (untracked files below,
+    /// symlinked folders, a common dir). Looking for the files is a hunt
+    /// that loses; instead every filter name found is switched off for the
+    /// command (`-c filter.<name>.clean=` ...), so no filter runs for this
+    /// read-only status, git-lfs repositories included.
+    ///
+    /// On top of that, status runs with `--ignore-submodules=all`,
+    /// `--no-renames` (and `status.renames=false`), `core.fsmonitor=false`,
+    /// `protocol.allow=never` and `GIT_NO_LAZY_FETCH=1`.
     ///
     /// A git that answers late keeps the last good answer on screen and is
     /// left alone for [`BACKOFF`].
@@ -560,7 +608,7 @@ impl Git {
                 v
             }
         };
-        let Verdict::Repo(probe) = verdict else {
+        let Verdict::Repo(probe, filters) = verdict else {
             st.last.remove(dir);
             return Fetched::inactive();
         };
@@ -572,7 +620,7 @@ impl Git {
             return Self::stale(&st, dir);
         }
         // (the lock is held while git runs: one worker asks, nobody waits)
-        let ran = (self.runner)(&status_args(dir));
+        let ran = (self.runner)(&status_args(dir, &filters));
         let Some(r) = ran.filter(|r| r.code == Some(0) || r.truncated) else {
             st.backoff.insert(probe.root.clone(), now + BACKOFF);
             return Self::stale(&st, dir);
@@ -615,40 +663,19 @@ impl Git {
         if cfg.code != Some(0) || !config_is_inert(&cfg.out) {
             return Some(Verdict::Unsafe);
         }
-        Some(if self.attributes_assign_filter(dir, &probe)? {
-            Verdict::Unsafe
-        } else {
-            Verdict::Repo(probe)
+        // the user's own filters (global, system) are switched off for the
+        // read: the allowlist has made sure there are none in the repository
+        let filters = (self.runner)(&filters_args(dir))?;
+        let names = match filters.code {
+            // 1: no such key
+            Some(1) => Some(Vec::new()),
+            Some(0) => parse_filter_names(&filters.out),
+            _ => None,
+        };
+        Some(match names {
+            Some(names) => Verdict::Repo(probe, names),
+            None => Verdict::Unsafe,
         })
-    }
-
-    /// Does any attributes file that applies to what `status` reads assign
-    /// a filter: the ones of the folder and its parents up to the top of
-    /// the work tree, `info/attributes`, and the tracked ones below. (With
-    /// a filter named there, a repository could route its files to the
-    /// user's own filter, such as git-lfs, with settings of its own.)
-    /// `None` when git did not answer in time; an unreadable file counts
-    /// as yes.
-    fn attributes_assign_filter(&self, dir: &Path, probe: &Probe) -> Option<bool> {
-        let levels = probe.prefix.split('/').filter(|c| !c.is_empty()).count();
-        let mut files: Vec<PathBuf> = dir
-            .ancestors()
-            .take(levels + 1)
-            .map(|a| a.join(".gitattributes"))
-            .collect();
-        files.push(probe.root.join(".git/info/attributes"));
-        let tracked = (self.runner)(&attributes_args(dir))?;
-        if tracked.code != Some(0) {
-            return Some(true);
-        }
-        files.extend(
-            tracked
-                .out
-                .split(|b| *b == 0)
-                .filter(|n| !n.is_empty())
-                .map(|n| dir.join(crate::platform::os_from_bytes(n.to_vec()))),
-        );
-        Some(files.iter().any(|f| attributes_file_assigns_filter(f)))
     }
 }
 
@@ -698,7 +725,7 @@ mod tests {
 
     #[test]
     fn the_status_command_is_limited_to_the_folder_and_safe() {
-        let args = status_args(Path::new("/tmp/a b"));
+        let args = status_args(Path::new("/tmp/a b"), &[]);
         let s: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -738,7 +765,7 @@ mod tests {
         ] {
             let a = probe_args(Path::new(name));
             assert!(a.contains(&os(name)), "{name}: {a:?}");
-            let b = status_args(Path::new(name));
+            let b = status_args(Path::new(name), &[]);
             assert_eq!(b.iter().filter(|x| **x == os(name)).count(), 1);
             let at = b.iter().position(|x| *x == os("-C")).unwrap();
             assert_eq!(b[at + 1], os(name));
@@ -1209,7 +1236,12 @@ mod tests {
                 &format!("touch '{}' #", marker.display()),
             ],
         );
-        let r = run_capture(OsStr::new("git"), &status_args(&repo), TIMEOUT, OUTPUT_CAP);
+        let r = run_capture(
+            OsStr::new("git"),
+            &status_args(&repo, &[]),
+            TIMEOUT,
+            OUTPUT_CAP,
+        );
         assert!(r.is_some());
         assert!(!marker.exists(), "status itself fetched");
     }
@@ -1257,39 +1289,141 @@ mod tests {
         assert_eq!(f.notes, vec![(os("a.txt"), Badge::Modified)]);
     }
 
+    // ---- the user's own filters (a global git-lfs stand-in) ----
+
+    /// A global config with a clean filter `lfs` that touches a marker, and
+    /// a git that reads it.
+    #[cfg(unix)]
+    fn with_global_filter(tmp: &Path) -> (Git, std::path::PathBuf) {
+        let marker = tmp.join("MARKER");
+        let cfg = tmp.join("global.cfg");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[filter \"lfs\"]\n\tclean = touch '{}'; cat\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let envs = vec![(os("GIT_CONFIG_GLOBAL"), cfg.into_os_string())];
+        (
+            Git::new(system_runner_env(envs), Arc::new(Instant::now)),
+            marker,
+        )
+    }
+
+    /// `repo` with a committed `sub/b.txt`, rewritten with the same size and
+    /// an old time: git has to look at its content (and so at its filter).
+    #[cfg(unix)]
+    fn touched_repo(tmp: &Path) -> std::path::PathBuf {
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("sub/deep/b.txt"), "1\n").unwrap();
+        std::fs::write(repo.join("sub/b.txt"), "1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "i"]);
+        for f in ["sub/deep/b.txt", "sub/b.txt"] {
+            std::fs::write(repo.join(f), "2\n").unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+            let h = std::fs::File::options()
+                .write(true)
+                .open(repo.join(f))
+                .unwrap();
+            h.set_modified(old).unwrap();
+        }
+        repo
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_gitattributes_with_a_filter_refuses_wherever_it_is() {
+    fn a_global_filter_does_not_run_for_an_untracked_attributes_file_below() {
         if !git_available() {
             return;
         }
-        for place in ["", "sub/", "sub/deep/"] {
+        for place in ["sub", "sub/deep"] {
             let tmp = tempfile::tempdir().unwrap();
-            let repo = tmp.path().join("r");
-            std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
-            git(&repo, &["init", "-q", "-b", "main"]);
-            std::fs::write(repo.join("sub/deep/a"), "1").unwrap();
-            std::fs::write(repo.join("sub/b"), "1").unwrap();
-            std::fs::write(
-                repo.join(format!("{place}.gitattributes")),
-                "* filter=lfs\n",
-            )
-            .unwrap();
-            git(&repo, &["add", "."]);
-            git(&repo, &["commit", "-q", "-m", "i"]);
-            // browsed from the top and from below
-            for dir in [repo.clone(), repo.join("sub"), repo.join("sub/deep")] {
-                let f = fetch(&dir, &[]);
-                assert!(!f.active, "attributes in {place:?}, browsed {dir:?}");
-            }
+            let repo = touched_repo(tmp.path());
+            let (g, marker) = with_global_filter(tmp.path());
+            std::fs::write(repo.join(place).join(".gitattributes"), "* filter=lfs\n").unwrap();
+            let f = g.fetch(&repo);
+            assert!(!marker.exists(), "{place}: the global filter ran");
+            assert!(f.active, "{place}: {f:?}");
+            assert!(f.notes.iter().any(|(n, _)| *n == os("sub")), "{place}");
         }
-        // attributes without a filter are fine
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_global_filter_does_not_run_through_a_symlinked_folder() {
+        if !git_available() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("r");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        std::fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
-        assert!(fetch(&repo, &[]).active);
+        let repo = touched_repo(tmp.path());
+        let (g, marker) = with_global_filter(tmp.path());
+        std::fs::write(repo.join(".gitattributes"), "* filter=lfs\n").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(repo.join("sub"), &link).unwrap();
+        let f = g.fetch(&link);
+        assert!(!marker.exists(), "the global filter ran");
+        assert!(f.active, "{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_global_filter_does_not_run_for_attributes_in_a_common_dir() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = touched_repo(tmp.path());
+        let (g, marker) = with_global_filter(tmp.path());
+        // the repository's git dir becomes a thin one whose `commondir`
+        // is where everything else (and `info/attributes`) lives
+        let store = tmp.path().join("store");
+        std::fs::rename(repo.join(".git"), &store).unwrap();
+        std::fs::create_dir_all(store.join("info")).unwrap();
+        std::fs::write(store.join("info/attributes"), "* filter=lfs\n").unwrap();
+        let thin = repo.join(".git");
+        std::fs::create_dir(&thin).unwrap();
+        std::fs::copy(store.join("HEAD"), thin.join("HEAD")).unwrap();
+        std::fs::copy(store.join("index"), thin.join("index")).unwrap();
+        std::fs::write(thin.join("commondir"), format!("{}\n", store.display())).unwrap();
+        let plain = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .unwrap();
+        assert!(plain.status.success(), "the fixture is a repository");
+        let f = g.fetch(&repo);
+        assert!(!marker.exists(), "the global filter ran");
+        assert!(f.active, "{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_and_a_git_lfs_repository_get_badges() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = touched_repo(tmp.path());
+        let (g, marker) = with_global_filter(tmp.path());
+        let wt = tmp.path().join("wt");
+        git(&repo, &["stash", "-q"]);
+        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("sub/b.txt"), "22\n").unwrap();
+        let f = g.fetch(&wt);
+        assert!(f.active, "a linked worktree has a .git file: {f:?}");
+        assert!(f.notes.iter().any(|(n, _)| *n == os("sub")));
+        // a repository that routes its files to git-lfs
+        git(&repo, &["stash", "pop", "-q"]);
+        std::fs::write(repo.join(".gitattributes"), "* filter=lfs\n").unwrap();
+        let f = g.fetch(&repo);
+        assert!(f.active, "{f:?}");
+        assert!(!marker.exists(), "the user's filter is switched off");
     }
 
     #[cfg(unix)]
@@ -1407,13 +1541,72 @@ mod tests {
     }
 
     #[test]
-    fn attributes_that_assign_a_filter_are_found() {
-        assert!(attributes_assign_filter("* filter=lfs diff=lfs\n"));
-        assert!(attributes_assign_filter("*.txt text\n*.bin filter=x\n"));
-        assert!(attributes_assign_filter("[attr]m filter=x\n"));
-        assert!(!attributes_assign_filter("*.txt text eol=lf\n# filter=x\n"));
-        assert!(!attributes_assign_filter("*.bin -filter\n"));
-        assert!(!attributes_assign_filter(""));
+    fn filter_names_are_what_lies_between_the_first_and_the_last_dot() {
+        let out = b"global\tfilter.lfs.clean\nglobal\tfilter.lfs.smudge\nsystem\tfilter.lfs.process\nglobal\tfilter.my.odd name.clean\nglobal\tfilter.a.b.c.required\n";
+        assert_eq!(
+            parse_filter_names(out),
+            Some(vec![
+                "a.b.c".to_string(),
+                "lfs".to_string(),
+                "my.odd name".to_string()
+            ])
+        );
+        assert_eq!(parse_filter_names(b""), Some(vec![]));
+        // not understood, or not passable as `-c name=value`
+        assert_eq!(parse_filter_names(b"filter.x.clean\n"), None);
+        assert_eq!(parse_filter_names(b"global\tother.x.clean\n"), None);
+        assert_eq!(parse_filter_names(b"global\tfilter.a=b.clean\n"), None);
+        assert_eq!(parse_filter_names(b"global\tfilter.clean\n"), None);
+    }
+
+    #[test]
+    fn the_filters_query_sets_nothing_itself() {
+        let a: Vec<String> = filters_args(Path::new("/r"))
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &a[a.len() - 5..],
+            [
+                "config",
+                "--show-scope",
+                "--name-only",
+                "--get-regexp",
+                "^filter\\."
+            ]
+        );
+        assert!(!a.iter().any(|x| x == "-c"));
+    }
+
+    #[test]
+    fn every_filter_is_switched_off_with_four_settings() {
+        assert!(neutralize_args(&[]).is_empty());
+        let a: Vec<String> = neutralize_args(&["lfs".into(), "my.odd name".into()])
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        let want: Vec<String> = [
+            "lfs.clean=",
+            "lfs.smudge=",
+            "lfs.process=",
+            "lfs.required=false",
+            "my.odd name.clean=",
+            "my.odd name.smudge=",
+            "my.odd name.process=",
+            "my.odd name.required=false",
+        ]
+        .iter()
+        .flat_map(|k| ["-c".to_string(), format!("filter.{k}")])
+        .collect();
+        assert_eq!(a, want);
+        // and they are part of the status command, before `status`
+        let s: Vec<String> = status_args(Path::new("/r"), &["lfs".into()])
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        let at = s.iter().position(|x| x == "filter.lfs.clean=").unwrap();
+        assert!(at < s.iter().position(|x| x == "status").unwrap());
+        assert_eq!(s[at - 1], "-c");
     }
 
     // ---- the provider with a fake git ----
@@ -1425,6 +1618,10 @@ mod tests {
         /// The status answer; `None` = timed out.
         status: Arc<Mutex<Option<Ran>>>,
         config: Arc<Mutex<Ran>>,
+        /// The answer for the filter names.
+        filters: Arc<Mutex<Ran>>,
+        /// What the status commands were given.
+        status_args: Arc<Mutex<Vec<Vec<String>>>>,
     }
 
     fn ran(code: i32, out: &[u8]) -> Ran {
@@ -1441,19 +1638,28 @@ mod tests {
             now: Arc::new(Mutex::new(Instant::now())),
             status: Arc::new(Mutex::new(Some(ran(0, &z(&["## main", " M a.txt"]))))),
             config: Arc::new(Mutex::new(ran(0, b"local\tcore.bare\n"))),
+            filters: Arc::new(Mutex::new(ran(1, b""))),
+            status_args: Arc::default(),
         };
         let g = f.clone();
         let runner: Runner = Arc::new(move |args| {
-            let sub = ["rev-parse", "config", "ls-files", "status"]
+            let mut sub = ["rev-parse", "config", "status"]
                 .into_iter()
                 .find(|s| args.iter().any(|a| a == s))
                 .unwrap()
                 .to_string();
+            if sub == "config" && args.iter().any(|a| a == "--get-regexp") {
+                sub = "filters".into();
+            }
             g.calls.lock().unwrap().push(sub.clone());
+            if sub == "status" {
+                let a = args.iter().map(|a| a.to_string_lossy().into_owned());
+                g.status_args.lock().unwrap().push(a.collect());
+            }
             match sub.as_str() {
                 "rev-parse" => Some(ran(0, b"true\n\n/repo\n")),
                 "config" => Some(g.config.lock().unwrap().clone()),
-                "ls-files" => Some(ran(0, b"")),
+                "filters" => Some(g.filters.lock().unwrap().clone()),
                 _ => g.status.lock().unwrap().clone(),
             }
         });
@@ -1513,6 +1719,35 @@ mod tests {
         assert!(has_a(&git.fetch(Path::new("/repo"))));
         let (git, f) = fake();
         *f.config.lock().unwrap() = ran(129, b"");
+        assert!(!git.fetch(Path::new("/repo")).active);
+        assert_eq!(f.count("status"), 0);
+    }
+
+    #[test]
+    fn the_users_filters_are_switched_off_in_the_status_command() {
+        let (git, f) = fake();
+        *f.filters.lock().unwrap() = ran(
+            0,
+            b"global\tfilter.lfs.clean\nsystem\tfilter.lfs.smudge\nglobal\tfilter.x.y.process\n",
+        );
+        assert!(has_a(&git.fetch(Path::new("/repo"))));
+        let a = f.status_args.lock().unwrap()[0].clone();
+        for k in [
+            "filter.lfs.clean=",
+            "filter.x.y.smudge=",
+            "filter.lfs.required=false",
+        ] {
+            assert!(a.iter().any(|x| x == k), "{k} in {a:?}");
+        }
+    }
+
+    #[test]
+    fn filters_that_cannot_be_listed_or_named_refuse() {
+        let (git, f) = fake();
+        *f.filters.lock().unwrap() = ran(128, b"");
+        assert!(!git.fetch(Path::new("/repo")).active);
+        let (git, f) = fake();
+        *f.filters.lock().unwrap() = ran(0, b"global\tfilter.a=b.clean\n");
         assert!(!git.fetch(Path::new("/repo")).active);
         assert_eq!(f.count("status"), 0);
     }
