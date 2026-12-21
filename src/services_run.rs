@@ -32,6 +32,12 @@ pub trait Transport: Send + Sync {
     /// A program that is not there is the exit code
     /// [`crate::services::MISSING_CODE`].
     fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput;
+    /// Run an action (start, stop...) like [`run`](Self::run); on a
+    /// server, stopping it (the time is up, the pane closed) stops it there
+    /// too, so no second action can meet it still running.
+    fn run_action(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        self.run(argv, limit, cancel)
+    }
     /// Start `argv` as a child that keeps running (the journal).
     fn stream(&self, argv: &[String]) -> Result<Stream, String>;
     /// The argv that runs `argv` on the terminal (`sudo`); the app suspends
@@ -178,6 +184,19 @@ impl RemoteTransport {
 }
 
 impl Transport for RemoteTransport {
+    fn run_action(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        let script = remote_script(argv, Mode::Follow);
+        match crate::monitor_remote::run_streamed(&self.session, &script, cancel, limit, OUTPUT_CAP)
+        {
+            Ok(out) => out,
+            Err(why) => CmdOutput {
+                code: None,
+                stdout: Vec::new(),
+                stderr: why.into_bytes(),
+            },
+        }
+    }
+
     fn run(&self, argv: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         match run_bounded(
             &self.session,
@@ -294,7 +313,7 @@ pub fn run_op(
     match plan(op, scope, unit, root)? {
         Plan::Terminal(argv) => Ok(Answer::NeedsTerminal(argv)),
         Plan::Worker(argv) => {
-            let out = t.run(&argv, OP_TIMEOUT, cancel);
+            let out = t.run_action(&argv, OP_TIMEOUT, cancel);
             if out.code == Some(0) {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let first = text.lines().map(str::trim).find(|l| !l.is_empty());

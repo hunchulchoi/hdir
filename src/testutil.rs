@@ -135,6 +135,16 @@ impl Cmd for FakeCmd {
         self.cancellable.lock().unwrap().push(strs(argv));
         self.run_transfer(argv)
     }
+    /// A stream is answered as a run that has already ended: what `run`
+    /// answers, then its exit code (an action that ends by itself).
+    fn spawn_stream(&self, argv: &[OsString]) -> Result<Stream, String> {
+        let out = self.run(argv);
+        Ok(Stream {
+            stdout: Box::new(std::io::Cursor::new(out.stdout)),
+            stderr: Box::new(std::io::Cursor::new(out.stderr)),
+            handle: Arc::new(Ended(out.code)),
+        })
+    }
     /// A pipe is answered as one argv: `["pipe", <from...>, "|", <to...>]`;
     /// the reply is the `to` side's (the `from` side succeeds), unless its
     /// stderr starts with `from:`: then it is the sending side's.
@@ -154,6 +164,19 @@ impl Cmd for FakeCmd {
             return (out, fail(141, "broken pipe\n"));
         }
         (ok(""), out)
+    }
+}
+
+/// The handle of a [`FakeCmd`] stream: it has ended with this code.
+struct Ended(Option<i32>);
+
+impl StreamHandle for Ended {
+    fn kill(&self) {}
+    fn wait(&self) -> Option<i32> {
+        self.0
+    }
+    fn wait_for(&self, _limit: std::time::Duration) -> Option<Option<i32>> {
+        Some(self.0)
     }
 }
 

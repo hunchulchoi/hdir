@@ -31,6 +31,12 @@ pub trait Transport: Send + Sync {
     /// Run `docker <args>` to completion. Blocks: a worker only. A program
     /// that is not there is the exit code [`crate::docker::MISSING_CODE`].
     fn run(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput;
+    /// Run an action (start, stop...) like [`run`](Self::run); on a
+    /// server, stopping it (the time is up, the pane closed) stops it there
+    /// too, so no second action can meet it still running.
+    fn run_action(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        self.run(args, limit, cancel)
+    }
     /// Start `docker <args>` as a child that keeps running (the logs).
     fn stream(&self, args: &[String]) -> Result<Stream, String>;
     /// The argv that runs `docker <args>` on the terminal (the shell in a
@@ -155,6 +161,19 @@ impl RemoteTransport {
 }
 
 impl Transport for RemoteTransport {
+    fn run_action(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
+        let script = remote_script_follow(self.command.as_deref(), args);
+        match crate::monitor_remote::run_streamed(&self.session, &script, cancel, limit, OUTPUT_CAP)
+        {
+            Ok(out) => out,
+            Err(why) => CmdOutput {
+                code: None,
+                stdout: Vec::new(),
+                stderr: why.into_bytes(),
+            },
+        }
+    }
+
     fn run(&self, args: &[String], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
         match run_bounded(
             &self.session,
@@ -347,7 +366,7 @@ pub fn fetch(t: &dyn Transport, cancel: &AtomicBool) -> Result<Listing, DockerEr
 /// One action on a container: what docker printed, or why it failed.
 pub fn run_op(t: &dyn Transport, op: Op, id: &str, cancel: &AtomicBool) -> Result<String, String> {
     let args = op_args(op, id)?;
-    let out = t.run(&args, OP_TIMEOUT, cancel);
+    let out = t.run_action(&args, OP_TIMEOUT, cancel);
     if out.code == Some(0) {
         let text = String::from_utf8_lossy(&out.stdout);
         let first = text.lines().map(str::trim).find(|l| !l.is_empty());

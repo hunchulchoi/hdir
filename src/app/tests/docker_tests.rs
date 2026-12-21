@@ -485,7 +485,6 @@ fn f6_suspends_and_runs_docker_exec_with_bash_then_sh_on_the_terminal() {
     let (fake, _t, mut app) = env();
     let term = term();
     app.launcher = term.clone();
-    let cwd = app.panels[0].real_cwd();
     assert!(!app.has_pending_monitor());
     press(&mut app, KeyCode::F(6));
     assert!(app.has_pending_monitor(), "queued for the main loop");
@@ -513,7 +512,10 @@ fn f6_suspends_and_runs_docker_exec_with_bash_then_sh_on_the_terminal() {
             format!(
                 "shell fake-docker|exec|-it|--|{}|sh|-c|{SHELL_PICK} @{}",
                 id('a'),
-                cwd.display()
+                // the home: focus may have moved to a server's panel
+                std::env::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/"))
+                    .display()
             ),
             "resume".to_string()
         ]

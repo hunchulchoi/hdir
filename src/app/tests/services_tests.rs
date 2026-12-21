@@ -445,7 +445,6 @@ fn a_system_unit_without_root_runs_sudo_systemctl_on_the_terminal_and_the_list_i
     let (fake, _t, mut app) = env();
     let term = term();
     app.launcher = term.clone();
-    let cwd = app.panels[0].real_cwd();
     press(&mut app, KeyCode::F(5));
     confirm(&mut app);
     wait_for(&mut app, "queued for the terminal", |a| {
@@ -468,7 +467,10 @@ fn a_system_unit_without_root_runs_sudo_systemctl_on_the_terminal_and_the_list_i
             "suspend".to_string(),
             format!(
                 "shell fake-tty|sudo|systemctl|restart|--|foo.service @{}",
-                cwd.display()
+                // the home: focus may have moved to a server's panel
+                std::env::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("/"))
+                    .display()
             ),
             "resume".to_string()
         ]
