@@ -148,7 +148,9 @@ fn generic_kind() -> &'static str {
     t("바이너리", "Binary")
 }
 
-fn clean_line(line: &str) -> String {
+/// A line as the viewer shows it: a tab as four spaces, a control
+/// character (an escape sequence's ESC too) as `·`.
+pub(crate) fn clean_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for c in line.chars() {
         match c {

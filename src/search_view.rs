@@ -143,11 +143,20 @@ struct PreviewState {
     newest: Arc<std::sync::atomic::AtomicU64>,
     /// The page is closed: the reader ends.
     closed: Arc<AtomicBool>,
-    /// Reader threads started (tests).
+    /// Reader threads started.
     threads: usize,
+    /// Where readers send, to start another.
+    tx: Option<mpsc::Sender<Read>>,
+    /// When the hit wanted was asked for, until it came.
+    asked: Option<std::time::Instant>,
     /// The text as matched, to mark it in the preview.
     needle: Option<search::Needle>,
 }
+
+/// A reader that has not answered for this long is taken as stuck (a dead
+/// mount): the next hit gets another reader, up to [`MAX_READERS`].
+const STUCK: std::time::Duration = std::time::Duration::from_secs(3);
+const MAX_READERS: usize = 4;
 
 /// A read asked of the preview reader: its number, the hit, the file.
 type Request = (u64, (PathBuf, usize), PathBuf);
@@ -180,7 +189,7 @@ fn preview_reader(
             key.1,
             PREVIEW_BEFORE,
             PREVIEW_AFTER,
-            usize::MAX,
+            (usize::MAX, usize::MAX),
             &stale,
         )
         .map(|w| Window {
@@ -209,28 +218,47 @@ pub fn read_window(
     before: usize,
     after: usize,
 ) -> Result<Window, String> {
-    read_window_until(path, line, before, after, usize::MAX, &|| false)
+    read_window_until(path, line, before, after, (usize::MAX, usize::MAX), &|| {
+        false
+    })
 }
 
-/// Lines around `line` for the viewer, at most about [`VIEW_BYTES`] of
-/// them: half of it before the line at most, the line, then what fits.
+/// Lines around `line` for the viewer, at most about [`VIEW_BYTES`] and
+/// [`VIEW_LINES`] of them (half before the line at most, the line, then
+/// what fits), cleaned as the viewer shows a file: the file is untrusted,
+/// and no escape sequence reaches the terminal.
 pub fn read_view_window(path: &Path, line: usize) -> Result<Window, String> {
-    read_window_until(path, line, usize::MAX, usize::MAX, VIEW_BYTES, &|| false)
+    let mut w = read_window_until(
+        path,
+        line,
+        usize::MAX,
+        usize::MAX,
+        (VIEW_BYTES, VIEW_LINES),
+        &|| false,
+    )?;
+    for l in &mut w.lines {
+        *l = crate::preview::clean_line(l);
+    }
+    Ok(w)
 }
 
-/// What [`read_view_window`] keeps.
+/// What [`read_view_window`] keeps (as the viewer reads a whole file).
 pub const VIEW_BYTES: usize = 4 * 1024 * 1024;
+pub const VIEW_LINES: usize = 100_000;
 
 /// [`read_window`] that gives up when `stop` says so, and keeps at most
-/// about `max_bytes` (half of it before `line`; the line itself always).
+/// about `max` bytes and lines (half of each before `line`; the line itself
+/// always). A line counts one byte more than its text, so empty lines
+/// fill the room too.
 fn read_window_until(
     path: &Path,
     line: usize,
     before: usize,
     after: usize,
-    max_bytes: usize,
+    max: (usize, usize),
     stop: &dyn Fn() -> bool,
 ) -> Result<Window, String> {
+    let (max_bytes, max_lines) = max;
     use std::io::{BufRead, BufReader, Read};
     let fail = |e: std::io::Error| crate::tr!("읽을 수 없음: {e}", "Cannot read: {e}");
     let mut open = std::fs::OpenOptions::new();
@@ -278,17 +306,17 @@ fn read_window_until(
             break;
         }
         if n >= first {
-            if n > line && bytes >= max_bytes {
+            if n > line && (bytes >= max_bytes || lines.len() >= max_lines) {
                 break;
             }
             // as the search read it: composed, so the text is marked
             let text = search::line_text(&chunk);
-            bytes += text.len();
+            bytes += text.len() + 1;
             lines.push_back(text);
             // before the line: keep the last half of the room only
-            while n < line && bytes > max_bytes / 2 {
+            while n < line && (bytes > max_bytes / 2 || lines.len() > max_lines / 2) {
                 let gone = lines.pop_front().expect("over the room");
-                bytes -= gone.len();
+                bytes -= gone.len() + 1;
                 first += 1;
             }
         }
@@ -308,8 +336,11 @@ impl Drop for SearchView {
     /// are never joined here).
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        // under the lock: a reader about to wait sees it or is woken
+        let (lock, wake) = &*self.pv.slot;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.pv.closed.store(true, Ordering::Relaxed);
-        self.pv.slot.1.notify_all();
+        wake.notify_all();
     }
 }
 
@@ -541,15 +572,16 @@ impl SearchView {
         if let Some(key) = key.filter(|k| Some(k) != self.pv.want.as_ref()) {
             if self.pv.rx.is_none() {
                 let (tx, rx) = mpsc::channel();
-                let (slot, newest, closed) = (
-                    Arc::clone(&self.pv.slot),
-                    Arc::clone(&self.pv.newest),
-                    Arc::clone(&self.pv.closed),
-                );
-                std::thread::spawn(move || preview_reader(slot, newest, closed, tx));
                 self.pv.rx = Some(rx);
-                self.pv.threads += 1;
+                self.pv.tx = Some(tx);
+                self.start_reader();
+            } else if self.pv.asked.is_some_and(|t| t.elapsed() > STUCK)
+                && self.pv.threads < MAX_READERS
+            {
+                // the reader is stuck on the last hit: another takes this one
+                self.start_reader();
             }
+            self.pv.asked = Some(std::time::Instant::now());
             // the exact path, as F3 opens it (`foo.` is not `foo`)
             let path = crate::platform::exact(&self.root.join(&key.0));
             let num = self.pv.newest.fetch_add(1, Ordering::Relaxed) + 1;
@@ -567,6 +599,7 @@ impl SearchView {
                 Ok(got) => {
                     if Some(&got.0) == self.pv.want.as_ref() {
                         self.pv.got = Some(got);
+                        self.pv.asked = None;
                         changed = true;
                     }
                 }
@@ -579,6 +612,20 @@ impl SearchView {
                 }
             }
         }
+    }
+
+    /// One more preview reader on the page's slot.
+    fn start_reader(&mut self) {
+        let Some(tx) = self.pv.tx.clone() else {
+            return;
+        };
+        let (slot, newest, closed) = (
+            Arc::clone(&self.pv.slot),
+            Arc::clone(&self.pv.newest),
+            Arc::clone(&self.pv.closed),
+        );
+        std::thread::spawn(move || preview_reader(slot, newest, closed, tx));
+        self.pv.threads += 1;
     }
 
     /// The lines around the hit under the cursor, once read.
@@ -1452,6 +1499,23 @@ mod tests {
             drawn(&mut v, 120, h);
             v.preview_full = !v.preview_full;
         }
+    }
+
+    #[test]
+    fn the_viewer_window_is_cleaned_and_bounded_in_lines() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("e.txt");
+        std::fs::write(&p, "a\x1b[31mb\tc\n").unwrap();
+        let w = read_view_window(&p, 1).unwrap();
+        assert_eq!(w.lines, ["a·[31mb    c"], "no escape reaches the screen");
+        // empty lines still count: the window does not grow past its cap
+        let mut body = "\n".repeat(300_000);
+        body.push_str("end\n");
+        std::fs::write(&p, body).unwrap();
+        let w = read_view_window(&p, 300_001).unwrap();
+        assert!(w.lines.len() <= VIEW_LINES + 1, "{}", w.lines.len());
+        assert_eq!(w.lines.last().map(String::as_str), Some("end"));
+        assert_eq!(w.first + w.lines.len() - 1, 300_001);
     }
 
     #[test]
