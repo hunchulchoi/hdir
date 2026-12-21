@@ -76,6 +76,9 @@ pub struct ThirdView<'a> {
     pub width: u16,
     /// `(key, label)` rows, see `App::context_commands`.
     pub commands: &'a [(String, String)],
+    /// No preview part: the commands take the whole height (Quick View
+    /// shows it already, or the target is remote and not read).
+    pub commands_only: bool,
 }
 
 /// `third_column = true` shows the column from this width.
@@ -1445,7 +1448,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
     frame.render_widget(hline(a.top_line.width, theme), a.top_line);
     frame.render_widget(hline(a.bottom_line.width, theme), a.bottom_line);
     if let (Some(r), Some(third)) = (a.third, view.third) {
-        draw_third(frame, r, view, third.commands);
+        draw_third(frame, r, view, third.commands, third.commands_only);
     }
 
     let rows = a.body.height as usize;
@@ -1534,10 +1537,16 @@ fn draw_classic(frame: &mut Frame, view: &View) {
 
 /// The info column: the preview on top (Quick View already shows it in the
 /// other panel: then none) and the commands below, which take the rest.
-fn draw_third(frame: &mut Frame, area: Rect, view: &View, commands: &[(String, String)]) {
+fn draw_third(
+    frame: &mut Frame,
+    area: Rect,
+    view: &View,
+    commands: &[(String, String)],
+    commands_only: bool,
+) {
     let theme = view.theme;
     let mut rest = area;
-    if !view.quick {
+    if !(view.quick || commands_only) {
         let cmd_rows = commands.len() as u16 + 2;
         // the commands keep what they need; the preview gets the rest
         // (but at least a third of the height)
@@ -4093,6 +4102,7 @@ mod third_tests {
             200,
             Some(ThirdView {
                 width: 50,
+                commands_only: false,
                 commands: &c,
             }),
             &p,
@@ -4133,6 +4143,7 @@ mod third_tests {
             200,
             Some(ThirdView {
                 width: 50,
+                commands_only: false,
                 commands: &c,
             }),
             &p,
@@ -4154,6 +4165,7 @@ mod third_tests {
             200,
             Some(ThirdView {
                 width: 50,
+                commands_only: false,
                 commands: &c,
             }),
             &p,
@@ -4174,5 +4186,51 @@ mod third_tests {
         assert!(!rows.join("").replace(' ', "").contains("미리보기"));
         // the right panel reaches the edge
         assert!(rows[2].starts_with("──") && rows[2].ends_with("──"));
+    }
+
+    /// `classic_areas` as it was before the info column: one vertical split.
+    fn old_classic_areas(area: Rect) -> [Rect; 7] {
+        let r = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        [r[0], r[1], r[2], r[3], r[4], r[5], r[6]]
+    }
+
+    #[test]
+    fn without_a_column_the_areas_are_the_old_ones_at_every_size() {
+        for (w, h) in [
+            (80, 24),
+            (120, 40),
+            (179, 50),
+            (250, 60),
+            (1, 1),
+            (0, 0),
+            (3, 2),
+            (10, 7),
+        ] {
+            let area = Rect::new(0, 0, w, h);
+            let a = classic_areas_with(area, 0);
+            let got = [
+                a.fkeys,
+                a.path,
+                a.top_line,
+                a.body,
+                a.bottom_line,
+                a.status,
+                a.info,
+            ];
+            assert_eq!(got, old_classic_areas(area), "{w}x{h}");
+            assert!(a.third.is_none());
+            assert_eq!(classic_areas(area), a);
+        }
     }
 }

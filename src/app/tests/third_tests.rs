@@ -81,7 +81,15 @@ fn the_toggle_says_what_it_did_and_when_the_window_is_too_narrow() {
         draw_text(&mut app, 100, 30);
         app.third_override = Some(false);
         app.panel_action(Action::ThirdColumn);
-        assert!(app.status.as_deref().unwrap().contains("wider"));
+        let said = app.status.clone().unwrap();
+        assert!(said.contains("on") && said.contains("hidden"), "{said}");
+        // wide enough but a side pane covers the panels: not drawn either
+        draw_text(&mut app, 200, 30);
+        app.third_override = Some(false);
+        app.toggle_monitor();
+        app.panel_action(Action::ThirdColumn);
+        let said = app.status.clone().unwrap();
+        assert!(said.contains("hidden"), "{said}");
     });
 }
 
@@ -219,4 +227,76 @@ fn clicks_map_to_the_panels_with_the_column_on() {
     let y = ui::classic_areas_with(area, w).body.y;
     assert_eq!(ui::panel_at(area, w, 140, y), Some(1));
     assert_eq!(ui::panel_at(area, w, 200 - w, y), None);
+}
+
+#[test]
+fn refused_actions_follow_the_archive_and_list_rules() {
+    // (archive here, archive other) / (list here, list other)
+    let none = (false, false);
+    assert!(!third_refused(Action::Pack, none, none));
+    assert!(third_refused(Action::Pack, (true, false), none), "archive");
+    assert!(third_refused(Action::Undo, (true, false), none));
+    assert!(third_refused(Action::Mkdir, none, (true, false)), "list");
+    assert!(!third_refused(Action::Copy, none, none));
+    assert!(!third_refused(Action::Monitor, (true, false), none));
+    // every action archive_block refuses is refused, none other (by archive)
+    for a in [
+        Action::Rename,
+        Action::Delete,
+        Action::Move,
+        Action::FindFiles,
+    ] {
+        assert_eq!(
+            third_refused(a, (true, false), none),
+            archive_block(a, true, false).is_some(),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn the_situation_knows_the_parent_entry_and_a_local_other_panel() {
+    let (_t, mut app) = app_with_files();
+    app.active_panel_mut().cursor = 0;
+    assert_eq!(app.active_panel().current().unwrap().name, "..");
+    assert!(app.third_situation().on_parent);
+    assert!(app.third_situation().other_local);
+    cursor_to(&mut app, "note.txt");
+    assert!(!app.third_situation().on_parent);
+}
+
+#[test]
+fn the_column_leaves_out_what_the_parent_entry_cannot_do() {
+    let (_t, mut app) = app_with_files();
+    app.active_panel_mut().cursor = 0;
+    let rows = with_lang(Lang::En, || app.third_commands());
+    assert!(
+        !rows.iter().any(|(k, _)| k == "F5" || k == "F8"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn the_column_is_byte_for_byte_the_old_screen_when_it_is_off() {
+    fn noon() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+    let (t, _) = app_with_files();
+    let mut auto = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    let mut off = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+    off.settings.ui.third_column = ThirdColumn::Off;
+    for app in [&mut auto, &mut off] {
+        app.clock = noon;
+    }
+    let draw = |app: &mut App, w: u16| {
+        let mut term = Terminal::new(TestBackend::new(w, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend().buffer().clone()
+    };
+    // under the threshold `auto` is the same screen as `false`, cell by cell
+    for w in [179, 120, 80] {
+        assert_eq!(draw(&mut auto, w), draw(&mut off, w), "{w}");
+    }
+    // and over it they differ
+    assert_ne!(draw(&mut auto, 200), draw(&mut off, 200));
 }

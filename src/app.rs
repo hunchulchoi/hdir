@@ -1215,6 +1215,14 @@ fn current_uid() -> u32 {
     0
 }
 
+/// An action the panels' state refuses (an archive, a found-files list):
+/// the info column does not offer it. The same two predicates the key
+/// handler answers with, so they cannot drift.
+fn third_refused(action: Action, arch: (bool, bool), list: (bool, bool)) -> bool {
+    archive_block(action, arch.0, arch.1).is_some()
+        || crate::feed::list_block(action, list.0, list.1).is_some()
+}
+
 /// Why an action is not done inside (or into) an archive panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveBlock {
@@ -9073,7 +9081,15 @@ impl App {
     /// The column's preview is worth computing. The viewer keeps the answer
     /// so that closing it on the same file needs no second read.
     fn third_preview_wanted(&self) -> bool {
-        self.third_wanted_width() > 0 && (self.viewer.is_some() || !self.third_covered())
+        self.third_wanted_width() > 0
+            && (self.viewer.is_some() || !self.third_covered())
+            && !self.third_remote()
+    }
+
+    /// The active panel is an ssh one: reading a file there costs a round
+    /// trip per cursor stop, which only Quick View (asked for) does.
+    fn third_remote(&self) -> bool {
+        self.active_panel().location.session().is_some()
     }
 
     /// What the commands of the info column depend on.
@@ -9100,6 +9116,8 @@ impl App {
             },
             selected: if in_trash { 0 } else { p.selected.len() },
             place,
+            on_parent: !in_trash && p.current().is_some_and(|e| e.kind == EntryKind::Parent),
+            other_local: matches!(self.other_panel().location, Location::Local),
         }
     }
 
@@ -9109,6 +9127,14 @@ impl App {
             &self.settings.keymap,
             &self.settings.leader,
             &self.third_situation(),
+            &|a| {
+                let (here, other) = (self.active_panel(), self.other_panel());
+                third_refused(
+                    a,
+                    (here.location.is_archive(), other.location.is_archive()),
+                    (here.is_list(), other.is_list()),
+                )
+            },
         )
     }
 
@@ -9126,16 +9152,17 @@ impl App {
         let (setting, min) = self.third_setting();
         let on = ui::third_width(self.term_width, setting, min) > 0;
         self.third_override = Some(!on);
+        // what the screen does now, not what was asked for
         self.status = Some(if on {
             crate::i18n::t("정보 열 꺼짐", "Info column off").into()
-        } else if self.term_width < ui::THIRD_COLUMN_FLOOR {
+        } else if self.third_width_now() > 0 {
+            crate::i18n::t("정보 열 켜짐", "Info column on").into()
+        } else {
             crate::i18n::t(
-                "정보 열 켜짐 (창이 좁아 넓힐 때까지 보이지 않음)",
-                "Info column on (hidden until the window is wider)",
+                "정보 열 켬 (지금은 창 너비나 화면 때문에 숨겨짐)",
+                "Info column on (hidden for now: window width or screen)",
             )
             .into()
-        } else {
-            crate::i18n::t("정보 열 켜짐", "Info column on").into()
         });
         self.preview_refresh();
     }
@@ -13500,6 +13527,7 @@ impl App {
             ],
             third: (third_w > 0).then_some(ui::ThirdView {
                 width: third_w,
+                commands_only: quick || self.third_remote(),
                 commands: &third_rows,
             }),
         };
@@ -29812,6 +29840,32 @@ mod tests {
             // the remote panel is still the remote listing, one half only
             assert!(app.panels[1].location.is_remote());
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data"));
+        }
+
+        #[test]
+        fn the_third_column_makes_no_remote_preview_reads_but_keeps_its_commands() {
+            let (_t, mut app, f) = env();
+            serve_files(&f, "remote text\n");
+            app.preview_debounce = Duration::ZERO;
+            connect_prod(&mut app);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            let before = cmds(&f).len();
+            let text = draw_app(&mut app, 200, 30).join("\n").replace(' ', "");
+            assert!(text.contains("┌명령"), "the column is on: {text}");
+            for _ in 0..20 {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!app.preview_pending());
+            assert!(app.preview_shown().is_none());
+            assert_eq!(cmds(&f).len(), before, "no read over ssh");
+            let text = draw_app(&mut app, 200, 30).join("\n").replace(' ', "");
+            assert!(!text.contains("미리보기:"), "{text}");
+            // Quick View is the user's own opt-in: it still reads
+            press_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+            wait_preview(&mut app);
+            assert!(cmds(&f).len() > before);
         }
 
         #[test]

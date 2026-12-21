@@ -4,7 +4,7 @@
 
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
-use crate::leader::Leader;
+use crate::leader::{Cmd, Leader, Node};
 
 /// What the cursor is on, for choosing commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,20 @@ pub struct Situation {
     /// Marked entries in the active panel.
     pub selected: usize,
     pub place: Place,
+    /// The cursor is on `..`: nothing to copy, move, delete or rename.
+    pub on_parent: bool,
+    /// The other panel is a local folder (the only place to extract to).
+    pub other_local: bool,
+}
+
+/// Does the place accept the entry: a command it runs, or a group with at
+/// least one such command inside.
+fn offered(node: &Node, refused: &dyn Fn(Action) -> bool) -> bool {
+    match node {
+        Node::Cmd(Cmd::Action(a)) => !refused(*a),
+        Node::Cmd(_) => true,
+        Node::Group(g) => g.items.iter().any(|i| offered(&i.node, refused)),
+    }
 }
 
 /// One situational row: the action and a label that replaces its usual name.
@@ -49,13 +63,24 @@ fn picks(s: &Situation) -> Vec<Pick> {
             plain(A::SelectAll),
         ];
     }
+    if s.on_parent {
+        // `..` can be entered, and the folder around it made
+        return vec![plain(A::Enter), plain(A::Mkdir)];
+    }
     match (s.place, s.selected) {
-        (Place::InArchive, _) => vec![
-            named(A::Copy, "다른 패널로 풀기", "Extract to the other panel"),
-            plain(A::View),
-            plain(A::Parent),
-            plain(A::ToggleSelect),
-        ],
+        (Place::InArchive, _) => {
+            let mut v = Vec::new();
+            // extracting needs a local folder on the other side
+            if s.other_local {
+                v.push(named(
+                    A::Copy,
+                    "다른 패널로 풀기",
+                    "Extract to the other panel",
+                ));
+            }
+            v.extend([plain(A::View), plain(A::Parent), plain(A::ToggleSelect)]);
+            v
+        }
         (Place::OnArchive, 0) => vec![
             named(A::Enter, "압축 파일 열기", "Open archive"),
             plain(A::View),
@@ -94,9 +119,17 @@ fn picks(s: &Situation) -> Vec<Pick> {
 /// `(key, label)` rows: first what fits the situation (with the keymap's
 /// first key for each; an action without a key has no row), then the `\`
 /// leader menu's own entries.
-pub fn context_commands(km: &Keymap, leader: &Leader, s: &Situation) -> Vec<(String, String)> {
+pub fn context_commands(
+    km: &Keymap,
+    leader: &Leader,
+    s: &Situation,
+    refused: &dyn Fn(Action) -> bool,
+) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for (action, name) in picks(s) {
+        if refused(action) {
+            continue;
+        }
         let Some(key) = km.keys_for(s.ctx, action).first().map(|k| k.to_string()) else {
             continue;
         };
@@ -107,8 +140,8 @@ pub fn context_commands(km: &Keymap, leader: &Leader, s: &Situation) -> Vec<(Str
         rows.push((key, label));
     }
     if let (Some(lead), Some(menu)) = (leader.keys.first(), leader.menu_for(s.ctx)) {
-        for (key, label) in menu.rows() {
-            rows.push((format!("{lead} {key}"), label));
+        for item in menu.items.iter().filter(|i| offered(&i.node, refused)) {
+            rows.push((format!("{lead} {}", item.key), item.text()));
         }
     }
     rows
@@ -125,7 +158,9 @@ mod tests {
 
     fn rows(s: &Situation) -> Vec<(String, String)> {
         let st = settings();
-        with_lang(Lang::En, || context_commands(&st.keymap, &st.leader, s))
+        with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, s, &|_| false)
+        })
     }
 
     fn sit(selected: usize, place: Place) -> Situation {
@@ -133,6 +168,8 @@ mod tests {
             ctx: Context::Panel,
             selected,
             place,
+            on_parent: false,
+            other_local: true,
         }
     }
 
@@ -217,7 +254,7 @@ mod tests {
         let mut st = settings();
         st.leader.keys.clear();
         let r = with_lang(Lang::En, || {
-            context_commands(&st.keymap, &st.leader, &sit(0, Place::Plain))
+            context_commands(&st.keymap, &st.leader, &sit(0, Place::Plain), &|_| false)
         });
         assert!(!r.is_empty());
         assert!(
@@ -233,6 +270,8 @@ mod tests {
             ctx: Context::Trash,
             selected: 0,
             place: Place::Plain,
+            on_parent: false,
+            other_local: true,
         };
         let r = rows(&s);
         assert!(labels(&r).contains("Restore"), "{r:?}");
@@ -244,8 +283,69 @@ mod tests {
     fn the_korean_labels_are_used_in_korean() {
         let st = settings();
         let r = with_lang(Lang::Ko, || {
-            context_commands(&st.keymap, &st.leader, &sit(0, Place::OnArchive))
+            context_commands(&st.keymap, &st.leader, &sit(0, Place::OnArchive), &|_| {
+                false
+            })
         });
         assert!(r[0].1.contains("압축"), "{r:?}");
+    }
+
+    #[test]
+    fn leader_entries_the_place_refuses_are_left_out_and_empty_groups_with_them() {
+        use Action as A;
+        let st = settings();
+        let refuse = |a: Action| matches!(a, A::Undo | A::ConnectLeft | A::ConnectRight | A::Pack);
+        let r = with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, &sit(0, Place::InArchive), &refuse)
+        });
+        let own_end = r.iter().position(|(k, _)| k.starts_with("\\ ")).unwrap();
+        let lead = &r[own_end..];
+        assert!(!lead.iter().any(|(_, l)| l == "Undo"), "{lead:?}");
+        assert!(
+            !lead.iter().any(|(_, l)| l.starts_with("Remote")),
+            "{lead:?}"
+        );
+        assert!(
+            lead.iter().any(|(_, l)| l.starts_with("Tools")),
+            "partly allowed: {lead:?}"
+        );
+        assert!(lead.iter().any(|(_, l)| l == "Monitor"), "{lead:?}");
+        // the situation rows obey it too
+        let sel = with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, &sit(2, Place::Plain), &refuse)
+        });
+        assert!(!own(&sel).iter().any(|(_, l)| l == "Pack"), "{sel:?}");
+    }
+
+    #[test]
+    fn on_the_parent_entry_only_rows_that_work_there_show() {
+        let st = settings();
+        let s = Situation {
+            on_parent: true,
+            ..sit(0, Place::Plain)
+        };
+        let r = with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, &s, &|_| false)
+        });
+        for banned in ["Copy", "Move", "Delete", "Rename", "View", "Edit"] {
+            assert!(!labels(own(&r)).contains(banned), "{banned}: {r:?}");
+        }
+        assert!(has(&r, "Enter", ""), "{r:?}");
+        assert!(r.iter().any(|(k, _)| k.starts_with("\\ ")), "leader stays");
+    }
+
+    #[test]
+    fn extract_shows_only_when_the_other_panel_is_local() {
+        let st = settings();
+        let mut s = sit(0, Place::InArchive);
+        let on = with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, &s, &|_| false)
+        });
+        assert!(has(&on, "F5", "Extract"));
+        s.other_local = false;
+        let off = with_lang(Lang::En, || {
+            context_commands(&st.keymap, &st.leader, &s, &|_| false)
+        });
+        assert!(!labels(own(&off)).contains("Extract"), "{off:?}");
     }
 }
