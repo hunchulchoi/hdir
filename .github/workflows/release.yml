@@ -1,12 +1,15 @@
 # A tag `v<version>` builds the Debian and RPM packages, attaches them to a
 # GitHub release and publishes them as signed apt and dnf repositories on
-# GitHub Pages (https://hunchulchoi.github.io/hdir). Run by hand on a branch, it only
-# builds the packages. The Homebrew formula lives in hunchulchoi/homebrew-tap.
+# GitHub Pages (https://hunchulchoi.github.io/hdir). Run by hand on a branch, or
+# for a pull request that changes the packaging, it only builds and installs
+# the packages. The Homebrew formula lives in hunchulchoi/homebrew-tap.
 name: release
 
 on:
   push:
     tags: ["v[0-9]*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, "scripts/build-*.sh", "scripts/*-repo.sh"]
   workflow_dispatch:
 
 permissions:
@@ -49,6 +52,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq dpkg-dev
           sh scripts/build-deb.sh "$VERSION" out
           sudo apt-get install -y ./out/*.deb
           [ "$(/usr/bin/hdir --version)" = "hdir $VERSION" ]
@@ -57,6 +62,7 @@ jobs:
           name: deb-${{ matrix.runner }}
           path: out/*.deb
           if-no-files-found: error
+          overwrite: true
 
   rpm:
     strategy:
@@ -101,11 +107,16 @@ jobs:
           name: rpm-${{ matrix.runner }}
           path: out/*.rpm
           if-no-files-found: error
+          overwrite: true
 
   publish:
     needs: [deb, rpm]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    # each release replaces the whole site: one at a time
+    concurrency:
+      group: publish-packages
+      cancel-in-progress: false
     timeout-minutes: 15
     permissions:
       contents: write # the release

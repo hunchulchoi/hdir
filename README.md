@@ -33,6 +33,7 @@ brew install hunchulchoi/tap/hdir
 apt (Debian 12, Ubuntu 22.04 이상, amd64·arm64):
 
 ```sh
+sudo apt install -y curl ca-certificates
 sudo curl -fsSL -o /usr/share/keyrings/hdir.gpg https://hunchulchoi.github.io/hdir/apt/hdir.gpg
 echo 'deb [signed-by=/usr/share/keyrings/hdir.gpg] https://hunchulchoi.github.io/hdir/apt stable main' | sudo tee /etc/apt/sources.list.d/hdir.list
 sudo apt update && sudo apt install hdir
@@ -44,6 +45,8 @@ dnf (Fedora, RHEL·Rocky·Alma 9 이상, x86_64·aarch64):
 sudo curl -fsSL -o /etc/yum.repos.d/hdir.repo https://hunchulchoi.github.io/hdir/rpm/hdir.repo
 sudo dnf install hdir
 ```
+
+apt와 dnf 저장소의 서명 키 지문은 `1202 91F1 C352 5712 5CE4  DA69 1499 E3B2 1683 F2F1`입니다. dnf는 처음 설치할 때 이 키를 받을지 묻습니다.
 
 모든 패키지는 터미널용 `hdir`만 설치합니다(창 버전 `hdir-gui`는 없음). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
 
