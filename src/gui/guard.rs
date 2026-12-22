@@ -19,16 +19,6 @@ pub fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-/// [`guarded`], then `end`: it runs however the window ended.
-pub fn guarded_then(
-    f: impl FnOnce() -> anyhow::Result<()>,
-    end: impl FnOnce(),
-) -> anyhow::Result<()> {
-    let result = guarded(f);
-    end();
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,20 +49,6 @@ mod tests {
         assert!(format!("{e:#}").contains("owned"));
         let e = guarded(|| std::panic::panic_any(7u8)).unwrap_err();
         assert!(!format!("{e:#}").is_empty());
-    }
-
-    #[test]
-    fn the_ending_runs_however_the_window_ended() {
-        use std::cell::Cell;
-        let ran = Cell::new(0);
-        let end = || ran.set(ran.get() + 1);
-        assert!(guarded_then(|| Ok(()), end).is_ok());
-        assert_eq!(ran.get(), 1);
-        assert!(guarded_then(|| Err(anyhow::anyhow!("plain")), end).is_err());
-        assert_eq!(ran.get(), 2);
-        let e = guarded_then(|| panic!("boom"), end).unwrap_err();
-        assert!(format!("{e:#}").contains("boom"));
-        assert_eq!(ran.get(), 3);
     }
 
     #[test]
