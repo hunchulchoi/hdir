@@ -1858,6 +1858,8 @@ pub struct App {
     pending_edit: Option<EditJob>,
     /// The rename an undo in flight takes back, `(old, new)` path.
     undone_rename: Option<(PathBuf, PathBuf)>,
+    /// What the running undo takes away ([`UndoOp::takes_away`]).
+    undone_gone: (Option<String>, Vec<PathBuf>),
     /// The downloaded copy behind `pending_edit` when the file is remote.
     pending_remote_edit: Option<RemoteEditCtx>,
     /// Uploads of edited remote files in flight.
@@ -2388,6 +2390,7 @@ impl App {
             editor_runner: editor::system_runner(),
             pending_edit: None,
             undone_rename: None,
+            undone_gone: Default::default(),
             pending_remote_edit: None,
             uploads: Vec::new(),
             uploader: Arc::new(remote_ops::upload_replace),
@@ -12978,6 +12981,8 @@ impl App {
                         p.list_renamed(&to, &from);
                     }
                 }
+                let (host, gone) = std::mem::take(&mut self.undone_gone);
+                self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 let msg = match done.message {
                     Ok(m) | Err(m) => m,
@@ -14866,6 +14871,8 @@ impl App {
             UndoOp::Rename { from, to } => Some((from.clone(), to.clone())),
             _ => None,
         };
+        let (host, gone) = op.takes_away();
+        self.undone_gone = (host.map(str::to_string), gone);
         let runner = Arc::clone(&self.undo_runner);
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
             BgResult::Undo(runner(op))

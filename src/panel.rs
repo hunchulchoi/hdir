@@ -139,61 +139,60 @@ fn is_dirlike(e: &Entry) -> bool {
     )
 }
 
+/// The groups of a listing, in the order shown: `..`, folders, files.
+fn group_of(e: &Entry) -> u8 {
+    match e.kind {
+        EntryKind::Parent => 0,
+        _ if is_dirlike(e) => 1,
+        _ => 2,
+    }
+}
+
+/// Where `e` belongs in a listing sorted by `key`, not reversed: its group
+/// first. No two entries of a folder have the same place.
+fn place_of(e: &Entry, key: SortKey) -> (u8, u128, String, String, OsString) {
+    let (num, text) = match key {
+        SortKey::Name => (0u128, String::new()),
+        SortKey::Ext => {
+            let ext = match e.name.rfind('.') {
+                Some(i) if i > 0 && !is_dirlike(e) => e.name[i + 1..].to_lowercase(),
+                _ => String::new(),
+            };
+            (0, ext)
+        }
+        // a folder's own size means nothing here: folders go by name
+        SortKey::Size if is_dirlike(e) => (0, String::new()),
+        SortKey::Size => (u128::from(u64::MAX - e.size), String::new()),
+        SortKey::Time => {
+            let t = e
+                .modified
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (u128::MAX - t, String::new())
+        }
+    };
+    (
+        group_of(e),
+        num,
+        text,
+        e.name.to_lowercase(),
+        e.os_name.clone(),
+    )
+}
+
 /// Order `entries` by `sort`: `..` first, then folders, then files.
 pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
-    let dirlike = |e: &Entry| {
-        matches!(
-            e.kind,
-            EntryKind::Dir
-                | EntryKind::Symlink {
-                    target_is_dir: true
-                }
-        )
-    };
-    let group = |e: &Entry| match e.kind {
-        EntryKind::Parent => 0u8,
-        _ if dirlike(e) => 1,
-        _ => 2,
-    };
     // one key per entry (a big folder is not lowercased per comparison)
-    entries.sort_by_cached_key(|e| {
-        let (num, text) = match sort.key {
-            SortKey::Name => (0u128, String::new()),
-            SortKey::Ext => {
-                let ext = match e.name.rfind('.') {
-                    Some(i) if i > 0 && !dirlike(e) => e.name[i + 1..].to_lowercase(),
-                    _ => String::new(),
-                };
-                (0, ext)
-            }
-            // a folder's own size means nothing here: folders go by name
-            SortKey::Size if dirlike(e) => (0, String::new()),
-            SortKey::Size => (u128::from(u64::MAX - e.size), String::new()),
-            SortKey::Time => {
-                let t = e
-                    .modified
-                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                (u128::MAX - t, String::new())
-            }
-        };
-        (
-            group(e),
-            num,
-            text,
-            e.name.to_lowercase(),
-            e.os_name.clone(),
-        )
-    });
+    entries.sort_by_cached_key(|e| place_of(e, sort.key));
     if sort.reverse {
         // within each group: `..`, folders and files keep their places
         let mut start = 0;
         while start < entries.len() {
-            let g = group(&entries[start]);
+            let g = group_of(&entries[start]);
             let end = start
                 + entries[start..]
                     .iter()
-                    .take_while(|e| group(e) == g)
+                    .take_while(|e| group_of(e) == g)
                     .count();
             entries[start..end].reverse();
             start = end;
@@ -429,7 +428,11 @@ impl Panel {
             return;
         }
         let removed = self.removed.get_or_insert_default();
-        removed.paths.extend(near);
+        for p in near {
+            if !removed.paths.contains(&p) {
+                removed.paths.push(p);
+            }
+        }
         removed.reload = None;
     }
 
@@ -449,31 +452,39 @@ impl Panel {
 
     /// Put the cursor where `gone`, no longer listed, would be: the next
     /// entry in the order shown, else the one before. Where the order cannot
-    /// tell (by date, a file by size): the first entry.
+    /// tell (by date, a file by size, a list of found files): `..`, so that a
+    /// key pressed too soon does not act on an entry nobody chose.
+    ///
+    /// The listing is in order, so this looks at a few entries only.
     pub fn cursor_where(&mut self, gone: &Vanished) {
-        let top = self.top_rows();
-        self.cursor = top.min(self.last_index());
-        if self.sort.key == SortKey::Time || (self.sort.key == SortKey::Size && gone.file) {
+        let Sort { key, reverse } = self.sort;
+        if key == SortKey::Time || (key == SortKey::Size && gone.file) || self.is_list() {
+            self.cursor = 0;
             return;
         }
-        let mut before = self.entries.clone();
-        before.push(Entry {
-            name: gone.name.to_string_lossy().into_owned(),
-            os_name: gone.name.clone(),
-            kind: if gone.file {
-                EntryKind::File
-            } else {
-                EntryKind::Dir
+        let gone = place_of(
+            &Entry {
+                name: gone.name.to_string_lossy().into_owned(),
+                os_name: gone.name.clone(),
+                kind: if gone.file {
+                    EntryKind::File
+                } else {
+                    EntryKind::Dir
+                },
+                ..parent_entry()
             },
-            ..parent_entry()
+            key,
+        );
+        let next = self.entries.partition_point(|e| {
+            let e = place_of(e, key);
+            // (only the order within a group is reversed)
+            if reverse && e.0 == gone.0 {
+                e > gone
+            } else {
+                e < gone
+            }
         });
-        sort_entries(&mut before, self.sort);
-        let names =
-            |list: &[Entry]| -> Vec<OsString> { list.iter().map(|e| e.os_name.clone()).collect() };
-        let old = names(&before);
-        if let Some(at) = old.iter().position(|n| *n == gone.name) {
-            self.cursor = crate::keep::cursor(&old, at, &names(&self.entries), top);
-        }
+        self.cursor = next.min(self.last_index());
     }
 
     fn apply_listing(&mut self, listing: (Vec<Entry>, usize)) {
@@ -1910,6 +1921,104 @@ mod tests {
         let after = p.begin_reload(2, None);
         assert!(p.finish_load(load_of(&after, false)));
         assert!(p.removed.is_none());
+    }
+
+    #[test]
+    fn the_same_folder_deleted_by_several_jobs_is_kept_once() {
+        let (_t, mut p) = forty();
+        let gone = [p.cwd.clone(), p.cwd.parent().unwrap().to_path_buf()];
+        for _ in 0..3 {
+            p.watch_removed(&gone);
+        }
+        assert_eq!(p.removed.as_ref().unwrap().paths, gone);
+    }
+
+    /// Checked against sorting the vanished entry into the listing.
+    #[test]
+    fn the_place_of_a_vanished_entry_is_found_without_going_through_the_listing() {
+        let entry = |name: &str, file: bool, size: u64| Entry {
+            name: name.into(),
+            os_name: name.into(),
+            size,
+            kind: if file {
+                EntryKind::File
+            } else {
+                EntryKind::Dir
+            },
+            ..parent_entry()
+        };
+        let folders = ["Beta", "a", "b.d", "가 나", "z"];
+        let files = [
+            "A.txt", "a.rs", "b", "c.TXT", "d'.rs", ".x", "하.txt", "zz.zip",
+        ];
+        let t = tempfile::tempdir().unwrap();
+        let mut p = Panel::new(t.path());
+        let before = crate::keep::neighbour_searches();
+        let mut wanted = Vec::new();
+        let mut got = Vec::new();
+        for key in [SortKey::Name, SortKey::Ext, SortKey::Size] {
+            for reverse in [false, true] {
+                let sort = Sort { key, reverse };
+                let mut all = vec![parent_entry()];
+                all.extend(folders.iter().map(|n| entry(n, false, 0)));
+                all.extend(
+                    files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| entry(n, true, i as u64 % 3)),
+                );
+                sort_entries(&mut all, sort);
+                p.sort = sort;
+                for at in 1..all.len() {
+                    let file = all[at].kind == EntryKind::File;
+                    if file && key == SortKey::Size {
+                        continue;
+                    }
+                    let mut left = all.clone();
+                    let gone = left.remove(at);
+                    let next = left.get(at).unwrap_or(&left[at - 1]).name.clone();
+                    p.entries = left;
+                    p.cursor_where(&Vanished {
+                        name: gone.os_name,
+                        file,
+                    });
+                    wanted.push((sort, gone.name.clone(), next));
+                    got.push((sort, gone.name, p.current().unwrap().name.clone()));
+                }
+            }
+        }
+        assert_eq!(got, wanted);
+        assert_eq!(crate::keep::neighbour_searches(), before);
+    }
+
+    #[test]
+    fn where_the_order_cannot_tell_the_cursor_goes_to_the_row_of_the_parent() {
+        let (_t, mut p) = forty();
+        let gone = |file| Vanished {
+            name: "f20".into(),
+            file,
+        };
+        for (key, file) in [
+            (SortKey::Time, false),
+            (SortKey::Time, true),
+            (SortKey::Size, true),
+        ] {
+            p.set_sort(Sort {
+                key,
+                reverse: false,
+            });
+            p.cursor = 7;
+            p.cursor_where(&gone(file));
+            assert_eq!(p.current().unwrap().name, "..", "{key:?}");
+        }
+        // only `..` left
+        p.set_sort(Sort::default());
+        p.entries.truncate(1);
+        p.cursor_where(&gone(false));
+        assert_eq!(p.cursor, 0);
+        p.entries.clear();
+        p.cursor_where(&gone(false));
+        assert_eq!(p.cursor, 0);
     }
 
     #[test]
