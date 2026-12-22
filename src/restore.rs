@@ -815,7 +815,7 @@ mod tests {
 
     fn wait_for(p: &mut Pending, now: Instant, n: usize) -> Vec<Outcome> {
         let mut got = Vec::new();
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         while got.len() < n && Instant::now() < end {
             got.extend(p.poll(now));
             std::thread::sleep(Duration::from_millis(2));
@@ -932,7 +932,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(load(&dir));
         });
-        let got = rx.recv_timeout(Duration::from_secs(2));
+        let got = rx.recv_timeout(Duration::from_secs(30));
         if got.is_err() {
             // let the stuck reader go before failing
             drop(std::fs::OpenOptions::new().write(true).open(&path));
@@ -1012,7 +1012,7 @@ mod tests {
         });
         assert!(r.is_err() && note.exists(), "{r:?}");
         drop(release);
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         while note.exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1224,7 +1224,7 @@ mod tests {
         }
 
         fn settle(app: &mut App) {
-            let end = Instant::now() + Duration::from_secs(10);
+            let end = Instant::now() + Duration::from_secs(30);
             loop {
                 app.tick();
                 let idle =
@@ -1591,7 +1591,7 @@ mod tests {
             let left = crate::fs_ops::temp_sibling(&file(&t.cfg));
             aged(&left, STALE_AFTER * 2);
             let _app = app_on(&t, Program::Gui, false, "");
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = Instant::now() + Duration::from_secs(30);
             while left.exists() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }

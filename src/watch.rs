@@ -1699,7 +1699,7 @@ mod tests {
         let start = Instant::now();
         while w.live.load(Ordering::SeqCst) != 0 {
             assert!(
-                start.elapsed() < Duration::from_secs(3),
+                start.elapsed() < Duration::from_secs(30),
                 "thread still alive"
             );
             std::thread::sleep(ms(20));

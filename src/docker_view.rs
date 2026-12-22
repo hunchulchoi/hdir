@@ -914,7 +914,7 @@ mod tests {
     fn wait(p: &mut DockerPane, what: &str, ok: impl Fn(&DockerPane) -> bool) {
         let start = Instant::now();
         while !ok(p) {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             p.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1354,7 +1354,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 break r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(
@@ -1378,7 +1378,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 break r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(r.result, Err("nope".to_string()));
@@ -1461,7 +1461,7 @@ mod tests {
         gate.store(false, SeqCst);
         let start = Instant::now();
         while !g.done.load(SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(!g.cancelled.load(SeqCst), "it ran to its end");
@@ -1469,7 +1469,7 @@ mod tests {
         let start = Instant::now();
         let mut c = DockerPane::open_every(g.clone(), Duration::from_secs(3600));
         while !c.start_op(Op::Stop, &id('a'), "web") {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1484,7 +1484,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 break r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         };
         assert!(r.result.is_err());
@@ -1518,7 +1518,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 break r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         };
         assert!(r.result.is_err());

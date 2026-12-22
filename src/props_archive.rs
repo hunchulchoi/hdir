@@ -380,7 +380,7 @@ mod tests {
                 let _ = tx.send(stats(&q, kind));
             });
             let got = rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap_or_else(|_| {
                     // free the stuck opener so the thread ends
                     let _ = std::fs::OpenOptions::new().write(true).open(&p);

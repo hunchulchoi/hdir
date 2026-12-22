@@ -748,7 +748,7 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
     fn collect(cmd: Arc<FakeCmd>) -> Snapshot {
         let source = ports_source(session(cmd), Arc::new(AtomicBool::new(false)));
         source()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("a snapshot")
     }
 

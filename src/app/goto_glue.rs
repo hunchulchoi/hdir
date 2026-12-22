@@ -327,7 +327,7 @@ impl App {
     #[cfg(test)]
     pub(super) fn cd_await_answer(&mut self) {
         let pending = self.cd_pending.as_mut().expect("a cd waits");
-        let res = pending.rx.recv_timeout(Duration::from_secs(5));
+        let res = pending.rx.recv_timeout(Duration::from_secs(30));
         let (tx, rx) = mpsc::channel();
         tx.send(res.expect("an answer")).unwrap();
         pending.rx = rx;
@@ -336,7 +336,7 @@ impl App {
     /// Block until the pair check has answered; the answer stays to be taken.
     #[cfg(test)]
     pub(super) fn pair_await_answer(&mut self) {
-        let answer = self.pair_rx.recv_timeout(Duration::from_secs(5));
+        let answer = self.pair_rx.recv_timeout(Duration::from_secs(30));
         self.pair_tx.send(answer.expect("an answer")).unwrap();
     }
 

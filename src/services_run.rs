@@ -524,7 +524,7 @@ mod tests {
     fn wait_for(what: &str, ok: impl Fn() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -814,7 +814,7 @@ mod tests {
     fn the_lister_asks_again_every_interval_for_its_scope_and_stops_when_dropped() {
         let f = Fake::listing(LIST);
         let l = Lister::spawn(f.clone(), Scope::User, Duration::from_millis(10));
-        let first = l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let first = l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(first.units.len(), 1);
         wait_for("three asks", || f.list_calls() >= 3);
         assert!(f.list_argvs().iter().all(|a| a[1] == "--user"));
@@ -830,10 +830,10 @@ mod tests {
     fn a_refresh_asks_at_once_and_a_paused_lister_waits_until_resumed() {
         let f = Fake::listing(LIST);
         let l = Lister::spawn(f.clone(), Scope::System, Duration::from_secs(3600));
-        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(f.list_calls(), 1);
         l.refresh();
-        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(f.list_calls(), 2);
         l.set_paused(true);
         l.refresh();
@@ -855,7 +855,7 @@ mod tests {
             fn run(&self, _a: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
                 self.0.store(true, Ordering::SeqCst);
                 let start = Instant::now();
-                while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 self.1

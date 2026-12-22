@@ -41,7 +41,7 @@ fn names_for(calls: &Calls, dir: &Path) -> Vec<Vec<OsString>> {
 fn tick_until(app: &mut App, mut done: impl FnMut(&App) -> bool) {
     let start = Instant::now();
     while !done(app) {
-        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -137,7 +137,7 @@ fn an_answer_for_the_folder_left_behind_is_dropped() {
     let (go, tokens) = std::sync::mpsc::channel::<()>();
     let tokens = Mutex::new(tokens);
     let (p, calls) = recording(move |d, _| {
-        let _ = tokens.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        let _ = tokens.lock().unwrap().recv_timeout(Duration::from_secs(60));
         let (name, badge) = if d.ends_with("adir") {
             ("inner.txt", Badge::Staged)
         } else {

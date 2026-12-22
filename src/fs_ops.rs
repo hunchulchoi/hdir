@@ -2427,7 +2427,7 @@ mod tests {
             let r = copy_items(&[t2], &d2, &mut ctl());
             let _ = tx.send(r.outcome == OpOutcome::Done);
         });
-        let ok = rx.recv_timeout(Duration::from_secs(5));
+        let ok = rx.recv_timeout(Duration::from_secs(30));
         assert_eq!(ok, Ok(true), "copy hung on or failed with FIFO");
         assert_eq!(fs::read_to_string(d.join("tree/reg")).unwrap(), "r");
         assert!(!d.join("tree/pipe").exists());

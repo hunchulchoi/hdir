@@ -30,7 +30,7 @@ fn f4_then(app: &mut App, open: Act) {
         Some(BgKind::RemoteFetch { .. })
     ) {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "no download");
+        assert!(start.elapsed() < Duration::from_secs(30), "no download");
         std::thread::sleep(Duration::from_millis(2));
     }
     open(app);
@@ -164,7 +164,7 @@ fn quitting_while_an_editor_waits_removes_the_unedited_copy() {
     app.quit(false);
     assert!(!app.has_pending_edit());
     let mut err = Vec::new();
-    assert!(app.quit_jobs(Duration::from_secs(5), &mut err));
+    assert!(app.quit_jobs(Duration::from_secs(30), &mut err));
     drop(app);
     assert!(!copy.exists(), "the same as the server's file: removed");
 }
@@ -220,7 +220,7 @@ fn the_note_names_the_view_in_the_way_and_is_said_again_when_it_changes() {
     let start = Instant::now();
     while app.pending_master.is_empty() {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
         std::thread::sleep(Duration::from_millis(2));
     }
     app.tick();

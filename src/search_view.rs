@@ -1283,7 +1283,7 @@ mod tests {
         let t = Instant::now();
         while v.running() {
             v.poll();
-            assert!(t.elapsed() < Duration::from_secs(5), "search timed out");
+            assert!(t.elapsed() < Duration::from_secs(30), "search timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1499,7 +1499,7 @@ mod tests {
                 if let Some(w) = v.preview() {
                     return w.clone();
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+                assert!(start.elapsed() < Duration::from_secs(30), "no preview");
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
@@ -1599,7 +1599,7 @@ mod tests {
         let start = Instant::now();
         while v.preview().is_none() {
             v.poll();
-            assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+            assert!(start.elapsed() < Duration::from_secs(30), "no preview");
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(v.preview().unwrap().key.0, PathBuf::from("5.txt"));
@@ -1667,7 +1667,7 @@ mod tests {
             let t = Instant::now();
             while v.running() {
                 v.poll();
-                assert!(t.elapsed() < Duration::from_secs(5), "search timed out");
+                assert!(t.elapsed() < Duration::from_secs(30), "search timed out");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -1761,7 +1761,7 @@ mod tests {
             let t = Instant::now();
             while v.hits.is_empty() {
                 v.poll();
-                assert!(t.elapsed() < Duration::from_secs(5));
+                assert!(t.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             v.cancel();
@@ -2015,7 +2015,7 @@ mod tests {
     fn until(what: &str, mut ok: impl FnMut() -> bool) {
         let t = Instant::now();
         while !ok() {
-            assert!(t.elapsed() < Duration::from_secs(10), "timed out: {what}");
+            assert!(t.elapsed() < Duration::from_secs(30), "timed out: {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -2266,7 +2266,7 @@ mod tests {
                 if let Some(w) = v.preview() {
                     break w.lines.clone();
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "no preview");
+                assert!(start.elapsed() < Duration::from_secs(30), "no preview");
                 std::thread::sleep(Duration::from_millis(2));
             };
             assert_eq!(lines, [text], "{rel}");

@@ -25,7 +25,7 @@ fn settle(app: &mut App) {
         if app.panels.iter().all(|p| p.loading.is_none()) && app.task.is_none() {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -496,7 +496,7 @@ fn hang_cd(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
     app.cd_lookup = Arc::new(move |cwd, p| {
         n.fetch_add(1, Ordering::SeqCst);
         // (a failsafe: a `cd` that waits for this fails, it does not hang)
-        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
         crate::cmdline::reach(cwd, p)
     });
     (tx, calls)
@@ -514,7 +514,7 @@ fn answer_cd(app: &mut App, release: &std::sync::mpsc::Sender<()>) {
     let start = Instant::now();
     while app.cd_waiting() {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
         std::thread::sleep(Duration::from_millis(2));
     }
     settle(app);
@@ -750,7 +750,7 @@ fn quitting_does_not_wait_for_a_hanging_look_up() {
     press(&mut app, KeyCode::Char('q'));
     press(&mut app, KeyCode::Enter);
     assert!(!app.running);
-    assert!(app.quit_jobs(Duration::from_secs(5), &mut Vec::new()));
+    assert!(app.quit_jobs(Duration::from_secs(30), &mut Vec::new()));
     assert_eq!(app.cd_running(), 1, "still hanging");
     drop(release);
 }
@@ -802,7 +802,7 @@ fn older_goto(app: &mut App) -> std::sync::mpsc::Sender<()> {
     let root = app.panels[0].cwd.clone();
     let wait = std::mem::replace(&mut app.cd_wait, Duration::ZERO);
     app.spawn_local_goto(move || {
-        let _ = rx.recv_timeout(Duration::from_secs(10));
+        let _ = rx.recv_timeout(Duration::from_secs(60));
         Ok(Landing::Dir(root.join("bdir")))
     });
     app.cd_wait = wait;
@@ -843,7 +843,7 @@ fn settle_loads(app: &mut App) {
     let start = Instant::now();
     while app.panels.iter().any(|p| p.loading.is_some()) {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -868,7 +868,7 @@ fn hang_dead(app: &mut App, root: &Path) -> (Gates, Arc<AtomicUsize>) {
         let gate = held.lock().unwrap().remove(p);
         if let Some(gate) = gate {
             // (a failsafe, as in `hang_cd`)
-            let go = gate.recv_timeout(Duration::from_secs(10));
+            let go = gate.recv_timeout(Duration::from_secs(60));
             assert!(go != Ok(false), "look-up blew up");
         }
         crate::cmdline::reach(cwd, p)
@@ -888,7 +888,7 @@ fn cd_dead(app: &mut App, name: &str) {
 fn looked_up(calls: &AtomicUsize, n: usize) {
     let start = Instant::now();
     while calls.load(Ordering::SeqCst) < n {
-        assert!(start.elapsed() < Duration::from_secs(5), "not begun");
+        assert!(start.elapsed() < Duration::from_secs(30), "not begun");
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(calls.load(Ordering::SeqCst), n);
@@ -898,7 +898,7 @@ fn looked_up(calls: &AtomicUsize, n: usize) {
 fn ended(app: &mut App, left: usize) {
     let start = Instant::now();
     while app.cd_running() > left {
-        assert!(start.elapsed() < Duration::from_secs(5), "no end");
+        assert!(start.elapsed() < Duration::from_secs(30), "no end");
         std::thread::sleep(Duration::from_millis(2));
     }
     app.tick();

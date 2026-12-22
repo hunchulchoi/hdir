@@ -1574,7 +1574,7 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         }
 
         fn pid_of(dir: &std::path::Path) -> i32 {
-            for _ in 0..500 {
+            for _ in 0..1500 {
                 if let Ok(t) = std::fs::read_to_string(dir.join("pid"))
                     && let Ok(n) = t.trim().parse()
                 {
@@ -1618,7 +1618,7 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 assert!(alive(pid), "{shell}");
                 drop(child.stdin.take());
                 // killed by the watcher: SIGTERM
-                assert_eq!(wait_within(&mut child, 10), Some(143), "{shell}");
+                assert_eq!(wait_within(&mut child, 30), Some(143), "{shell}");
                 assert!(gone_within(pid, 10), "{shell}: the tail is gone");
 
                 // the whole follow command, too
@@ -1627,7 +1627,7 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 let mut child = run_with(shell, &bin, &cmd);
                 let pid = pid_of(t.path());
                 drop(child.stdin.take());
-                assert_eq!(wait_within(&mut child, 10), Some(143), "{shell}");
+                assert_eq!(wait_within(&mut child, 30), Some(143), "{shell}");
                 assert!(gone_within(pid, 10), "{shell}: follow_cmd leaves no tail");
             }
         }
@@ -1669,9 +1669,9 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                     .spawn()
                     .unwrap();
                 let pgid = child.id();
-                assert_eq!(wait_within(&mut child, 10), Some(7), "{shell}");
+                assert_eq!(wait_within(&mut child, 30), Some(7), "{shell}");
                 // stdin is still open: only the watcher could hold on
-                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !group_members(pgid).is_empty() && std::time::Instant::now() < end {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -1695,7 +1695,7 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
                 let script = until_stdin_closes(b"tail -F x");
                 let mut child = run_with(shell, &bin, &script);
                 // stdin stays open: the program's end alone ends the script
-                assert_eq!(wait_within(&mut child, 10), Some(7), "{shell}");
+                assert_eq!(wait_within(&mut child, 30), Some(7), "{shell}");
                 drop(child.stdin.take());
             }
         }

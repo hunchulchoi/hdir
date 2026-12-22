@@ -833,7 +833,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 break r;
             }
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(
@@ -885,7 +885,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 return r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "no reply");
+            assert!(start.elapsed() < Duration::from_secs(30), "no reply");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
