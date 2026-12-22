@@ -239,9 +239,10 @@ impl App {
         }
     }
 
-    /// A connection is ready: open it in its panel, or, with a window open
-    /// or the panel used since, say how to (the connection stays up, so
-    /// asking again asks for no password).
+    /// A connection succeeded: open it in its panel, or, with a window open
+    /// or the panel used since, say how to. (Asking again is quick where ssh
+    /// shares the connection; on Windows it logs in anew, so the note says
+    /// no more than that the server answered.)
     pub(super) fn connected(&mut self, idx: usize, attempt: u64, est: Established) {
         let Some(from) = self.connect_from[idx]
             .take()
@@ -265,8 +266,8 @@ impl App {
             let name = crate::search_view::clean(&est.session.name);
             let again = crate::search_view::clean(&from.again);
             self.status = Some(crate::tr!(
-                "{name} 연결 준비됨 · :{again} 로 열기",
-                "{name} is ready · :{again} opens it"
+                "{name} 접속 확인 · 열려면 :{again}",
+                "{name} answered · :{again} opens it"
             ));
             return;
         }
@@ -339,6 +340,11 @@ impl App {
         self.pair_tx.send(answer.expect("an answer")).unwrap();
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn remote_running(&self) -> usize {
+        self.remote_running.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub(super) fn cd_waiting(&self) -> bool {
         self.cd_pending.is_some()
@@ -403,12 +409,16 @@ impl App {
     /// does: after that the next input gives it up. Its thread counts with
     /// the `cd` look-ups, so that hung ones never pile up.
     fn start_goto(&mut self, kind: BgKind, work: impl FnOnce() -> BgResult + Send + 'static) {
-        if self.cd_running.load(Ordering::SeqCst) >= CD_LOOKUPS {
+        let count = match kind {
+            BgKind::RemoteCd { .. } => &self.remote_running,
+            _ => &self.cd_running,
+        };
+        if count.load(Ordering::SeqCst) >= CD_LOOKUPS {
             self.status = Some(unanswered_note().into());
             return;
         }
-        self.cd_running.fetch_add(1, Ordering::SeqCst);
-        let running = WalkerGuard(Arc::clone(&self.cd_running));
+        count.fetch_add(1, Ordering::SeqCst);
+        let running = WalkerGuard(Arc::clone(count));
         let (tx, rx) = mpsc::channel();
         let started = (self.cd_spawn)(Box::new(move || {
             // (dropped in the reverse order, also by a panic)

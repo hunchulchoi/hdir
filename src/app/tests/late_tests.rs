@@ -3,11 +3,15 @@
 //! ssh connection that succeeds late.
 
 #[cfg(unix)]
-use super::ssh_panels::{FakeSsh, connect_prod, env as ssh_env, script, submit, wait_remote};
+use super::ssh_panels::{
+    FakeSsh, connect_prod, env as ssh_env, env_with, run_master_ok, script, submit, wait_remote,
+};
 use super::*;
 use crate::goto::Landing;
 use crate::places::HotEntry;
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -224,6 +228,7 @@ fn hung_pair() -> (TempDir, App, PathBuf, Gate) {
     let root = app.panels[0].cwd.clone();
     let gate = Gate::new();
     let g = gate.clone();
+    app.cd_wait = Duration::ZERO;
     app.place_check = Arc::new(move |_| {
         g.wait();
         true
@@ -262,6 +267,7 @@ fn any_key_cancels_a_local_folder_chosen_on_a_server_panel() {
             g.wait();
             true
         });
+        app.cd_wait = Duration::ZERO;
         app.go_to_place(t.path().join("adir"));
         assert!(waiting_note(&app), "{what}: {:?}", app.status);
         act(&mut app);
@@ -278,6 +284,7 @@ fn a_pair_checked_before_the_key_is_applied_first() {
     let root = app.panels[0].cwd.clone();
     let (answered, done) = channel();
     let answered = Mutex::new(answered);
+    app.cd_wait = Duration::ZERO;
     app.place_check = Arc::new(move |_| {
         let _ = answered.lock().unwrap().send(());
         true
@@ -322,7 +329,7 @@ fn remote(app: &App) -> bool {
 #[cfg(unix)]
 fn ready_note(app: &App) -> bool {
     let note = app.status.as_deref().unwrap_or_default();
-    note.contains("연결 준비됨") && note.contains(":ssh prod")
+    note.contains("접속 확인") && note.contains(":ssh prod")
 }
 
 #[cfg(unix)]
@@ -454,4 +461,194 @@ fn a_ctrl_g_thread_that_cannot_start_is_said() {
             .contains("no threads")
     );
     assert!(app.task.is_none() && app.cd_running() == 0);
+}
+
+// ---- the short wait of the hotlist's checks ----
+
+/// A disk that answers soon, but not before the caller's next statement.
+fn answers_soon(app: &mut App) {
+    app.place_check = Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        true
+    });
+}
+
+/// Panel `i` was sent to a folder ending in `name` (there already, or on the
+/// loader's way).
+fn sent_to(app: &App, i: usize, name: &str) -> bool {
+    let p = &app.panels[i];
+    p.loading
+        .as_ref()
+        .map_or(&p.cwd, |r| &r.dir)
+        .ends_with(name)
+}
+
+#[test]
+fn a_key_right_after_choosing_a_pair_neither_cancels_it_nor_comes_first() {
+    let (_t, mut app) = fixture();
+    let root = app.panels[0].cwd.clone();
+    answers_soon(&mut app);
+    app.go_to_entry(HotEntry::pair(root.join("adir"), root.join("bdir"), None));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.active, 1);
+    assert!(!cancelled(&app), "{:?}", app.status);
+    assert!(sent_to(&app, 0, "adir") && sent_to(&app, 1, "bdir"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pair_with_a_server_panel_is_waited_for_once_too() {
+    let (t, mut app, _f) = ssh_env();
+    connect_prod(&mut app);
+    answers_soon(&mut app);
+    let (l, r) = (t.path().join("adir"), t.path().join("bdir"));
+    app.go_to_entry(HotEntry::pair(l, r, None));
+    press(&mut app, KeyCode::Down);
+    assert!(!cancelled(&app), "{:?}", app.status);
+    assert!(!app.panels[1].location.is_remote());
+    assert!(sent_to(&app, 0, "adir") && sent_to(&app, 1, "bdir"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_right_after_choosing_a_folder_on_a_server_panel_does_not_cancel_it() {
+    let (t, mut app, _f) = ssh_env();
+    connect_prod(&mut app);
+    answers_soon(&mut app);
+    app.go_to_place(t.path().join("adir"));
+    press(&mut app, KeyCode::Down);
+    assert!(!cancelled(&app), "{:?}", app.status);
+    assert!(!app.panels[1].location.is_remote());
+    assert!(sent_to(&app, 1, "adir"));
+}
+
+// ---- the password prompt waits for the windows to close ----
+
+/// `:ssh prod` on a server that wants a password; `open` is pressed before
+/// the server has said so.
+#[cfg(unix)]
+fn login_wanted(open: Act) -> (TempDir, App, Arc<FakeSsh>) {
+    let (t, mut app, fake) = env_with(false);
+    submit(&mut app, "ssh prod");
+    open(&mut app);
+    let start = Instant::now();
+    while app.pending_master.is_empty() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (t, app, fake)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_password_prompt_does_not_take_the_terminal_from_an_open_window() {
+    let windows: [(&str, Act); 3] = [
+        ("command line", |a| press(a, KeyCode::Char(':'))),
+        ("dialog", |a| press(a, KeyCode::F(7))),
+        ("viewer", |a| {
+            cursor_to(a, "f.txt");
+            press(a, KeyCode::F(3));
+        }),
+    ];
+    for (what, open) in windows {
+        let (_t, mut app, fake) = login_wanted(open);
+        app.tick();
+        assert!(!app.has_pending_master(), "{what}");
+        let note = app.status.clone().unwrap_or_default();
+        assert!(
+            note.contains("prod") && note.contains("비밀번호"),
+            "{what}: {note}"
+        );
+        // said once
+        app.status = None;
+        app.tick();
+        assert!(app.status.is_none(), "{what}: {:?}", app.status);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.has_pending_master(), "{what}: starts once it is closed");
+        run_master_ok(&mut app);
+        wait_remote(&mut app);
+        assert!(remote(&app), "{what}: {:?}", app.status);
+        assert_eq!(fake.interactive.lock().unwrap().len(), 1, "{what}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_password_prompt_with_no_window_open_starts_at_once() {
+    let (_t, app, _fake) = login_wanted(|_| {});
+    assert!(app.has_pending_master());
+}
+
+#[cfg(unix)]
+#[test]
+fn keys_typed_ahead_are_discarded_before_ssh_asks() {
+    let (_t, mut app, fake) = login_wanted(|_| {});
+    let discarded = Arc::new(AtomicUsize::new(0));
+    let (n, ssh) = (Arc::clone(&discarded), Arc::clone(&fake));
+    app.discard_input = Arc::new(move || {
+        assert!(
+            ssh.interactive.lock().unwrap().is_empty(),
+            "before ssh runs"
+        );
+        n.fetch_add(1, Ordering::SeqCst);
+    });
+    app.run_master(|f| {
+        assert_eq!(discarded.load(Ordering::SeqCst), 0, "once hdir let go");
+        Ok(f())
+    });
+    assert_eq!(discarded.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.interactive.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_server_look_ups_do_not_refuse_local_ones() {
+    let (_t, mut app, fake) = ssh_env();
+    connect_prod(&mut app);
+    let gate = Gate::new();
+    let g = gate.clone();
+    script(&fake, move |a| {
+        if crate::testutil::remote_cmd(a).is_some_and(|c| c.contains("$PWD")) {
+            g.wait();
+        }
+        None
+    });
+    for _ in 0..4 {
+        unwaited(&mut app, |a| submit(a, "cd sub"));
+        assert!(app.task.is_some(), "{:?}", app.status);
+    }
+    unwaited(&mut app, |a| submit(a, "cd sub"));
+    assert!(app.status.clone().unwrap().contains("응답하지 않음"));
+    assert_eq!(app.remote_running(), 4);
+    press(&mut app, KeyCode::Tab);
+    submit(&mut app, "cd adir");
+    let sent = app.panels[0].loading.as_ref().map(|r| r.dir.clone());
+    assert!(
+        sent.is_some_and(|d| d.ends_with("adir")),
+        "{:?}",
+        app.status
+    );
+    press_mods(&mut app, KeyCode::Char('g'), CTRL);
+    type_str(&mut app, "~");
+    press(&mut app, KeyCode::Enter);
+    let note = app.status.clone().unwrap_or_default();
+    assert!(!note.contains("응답하지 않음"), "{note}");
+    gate.open();
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_with_a_connection_ready_but_not_shown() {
+    let (_t, mut app, _fake, gate) = hung_ssh();
+    submit(&mut app, "cd adir");
+    gate.open();
+    settle_all(&mut app);
+    assert!(ready_note(&app), "{:?}", app.status);
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.running && !app.is_connecting() && !app.has_pending_master());
+    let mut problems = Vec::new();
+    assert!(app.quit_jobs(Duration::from_secs(5), &mut problems));
+    assert!(problems.is_empty());
 }
