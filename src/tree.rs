@@ -6033,7 +6033,8 @@ mod tests {
         assert_eq!(sum.found, 300);
         assert_eq!(rx.hits.lock().unwrap().len(), 300);
         let batches = rx.batches.load(Ordering::SeqCst);
-        assert!(batches * 10 <= 300, "{batches} batches for 300 hits");
+        // one at GATHER_HITS, and one with the rest at the end
+        assert_eq!(batches, 2, "batches for 300 hits");
     }
 
     #[test]
@@ -6069,7 +6070,9 @@ mod tests {
         let root = t.path();
         let (env, counts) = fuzzy_env(root, &root.join("h"), 5);
         let rx = Receiver::new(false);
-        let (spec, send) = (fuzzy_spec(root, "zqm"), rx.send());
+        let (mut spec, send) = (fuzzy_spec(root, "zqm"), rx.send());
+        // only the end hands over: never between a match and its eviction
+        spec.gather = std::time::Duration::from_secs(3600);
         let worker = std::thread::spawn(move || find_fuzzy(&env, &spec, send));
         until("walked", || {
             counts.matched.load(Ordering::SeqCst) >= 60
