@@ -5,7 +5,7 @@ use hdir::app::App;
 use hdir::burst::{Filter, Step};
 use hdir::config;
 use hdir::key_hints;
-use hdir::startup::{self, Prepared};
+use hdir::startup::{self, Leave, Prepared};
 use hdir::term;
 use hdir::ttyguard;
 use ratatui::crossterm::event::{self, Event};
@@ -27,7 +27,16 @@ fn main() -> ExitCode {
     };
     let startup::Launch { mut app, cwd_file } = *launch;
     let result = run_app(&mut app);
-    ExitCode::from(startup::finish(&mut app, cwd_file.as_deref(), result))
+    let code = startup::finish_as(
+        Leave::Asked,
+        &term::stop_requested,
+        &mut app,
+        cwd_file.as_deref(),
+        result,
+    );
+    // nothing is left to wait for: a signal ends what may still hang
+    term::remove_signal_handlers();
+    ExitCode::from(code)
 }
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {
