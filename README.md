@@ -196,6 +196,8 @@ source /path/to/hdir/shell/hdir.fish
 - **그 밖의 터미널**(위 목록에 없는 터미널, tmux 안, 지원을 알리지 않는 ssh 접속 등): 수정 키만 눌린 것을 알 수 없으므로, **아무 동작도 묶여 있지 않은 Alt+키 / Ctrl+키**를 누르면 같은 목록이 뜹니다. 다음 키를 누를 때까지 떠 있고, Esc는 목록만 닫으며, 다른 키는 목록을 닫고 평소대로 처리됩니다.
 - **설정**: `config.toml`의 `[ui] keyboard_enhancement`는 `"auto"`(기본), `true`, `false`입니다. `auto`는 환경 변수로 알아볼 수 있는 터미널(kitty, WezTerm, Ghostty, foot)에서만 켜고, tmux·screen 안이나 알 수 없는 터미널에서는 터미널에 아무것도 묻지 않으므로 시작이 느려지지 않습니다. `true`는 어떤 터미널이든 지원 여부를 물어 보고(응답이 없으면 최대 2초 기다림) 켭니다. `false` 또는 환경 변수 `HDIR_NO_KEYBOARD_ENHANCEMENT=1`이면 끕니다(옛 방식 그대로, 목록은 위의 "묶이지 않은 키" 방식으로만 뜸). **지원되는 터미널에서 글자 입력(한글·AltGr·조합 문자)이 이상하면 `keyboard_enhancement = false`로 끄세요.** SIGTERM·SIGHUP·SIGINT로 끝나도 터미널 설정은 원래대로 되돌립니다. 단 편집기·셸 같은 외부 프로그램이 떠 있는 동안의 SIGINT(Ctrl+C 포함)는 그 프로그램의 것으로 보고 hdir는 무시하므로, 그때 hdir를 끝내려면 SIGTERM을 보내세요. 시작할 때 이미 무시 상태였던 신호(`(hdir &)`, 런처)는 그대로 둡니다.
 
+With the Korean input source on, a command key arrives as Hangul: hdir then runs and answers nothing and says so in a small box (Ctrl/Alt chords with a jamo work as the Latin chord; where text is typed, Hangul is text). `hangul_notice = false` turns the box off.
+
 Hold Alt or Ctrl alone for about half a second and a list of the keys that use it opens at the bottom of the screen ("Alt+M System monitor" ...); release to close it, or press a key with it held and that key runs as usual. The function-key bar shows the Alt+F1..F10 (Ctrl+F1..F10) labels meanwhile. "Hold to show" needs a terminal that reports modifier-only keys (kitty keyboard protocol: kitty, WezTerm, Ghostty, foot) or the `hdir-gui` window. In every other terminal, pressing an Alt+key or Ctrl+key that has no binding opens the same list instead; it stays until the next key (Esc only closes it; any other key closes it and is handled as usual). It never opens while typing into the command line, filter, dialogs, the palette or the help search. `[ui] keyboard_enhancement` is `"auto"` (default: only kitty, WezTerm, Ghostty and foot, never in tmux or screen, nothing is asked so startup is not slowed), `true` (ask any terminal; waits up to 2 s for an answer) or `false`; `HDIR_NO_KEYBOARD_ENHANCEMENT=1` also turns it off. If typing misbehaves in a supported terminal (IME, AltGr, composed characters), set `keyboard_enhancement = false`.
 
 ### 리더 키 (`\`)
@@ -228,6 +230,8 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+
+**한글 입력 상태**: 명령 키를 받는 곳에 한글이 들어오면(`ㅇ`, `ㅂ`, `가` 등) 아무것도 실행·응답하지 않고 안내 창을 띄웁니다. 영문으로 바꿔 다시 누르면 됩니다(Esc·Enter·Space는 창만 닫고, 다른 키는 창을 닫고 그대로 동작합니다. 확인 창 위에서는 닫기만 합니다). 글자를 입력하는 곳과, 글자가 필터를 여는 창(Docker·서비스·프로세스·포트)에서는 한글이 그대로 글자입니다. Ctrl/Alt와 함께 온 자모는 같은 자리의 영문 조합으로 동작합니다. 설정 파일에 한글 키를 묶었으면 그 설정을 따릅니다. 끄려면 `hangul_notice = false`.
 
 #### 다른 화면의 메뉴
 
@@ -699,6 +703,9 @@ auto_refresh = true
 
 # 시작 화면: true(기본), false면 띄우지 않음
 splash = true
+
+# 명령 키 자리에 한글이 들어오면 안내 창: true(기본), false면 띄우지 않음
+hangul_notice = true
 
 # 닫았다가 다시 열 때 마지막 위치로: "gui"(기본, hdir-gui 창만), true(터미널의 오른쪽 패널도), false(안 함)
 restore = "gui"
