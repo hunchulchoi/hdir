@@ -1,7 +1,7 @@
 //! winit key types to the window-independent ones in [`super::input`].
 
-use winit::event::{ElementState, Ime};
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::event::{ElementState, Ime, Modifiers};
+use winit::keyboard::{Key, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey, PhysicalKey};
 
 use super::input::{GuiKey, GuiMods, KeyState};
 
@@ -233,6 +233,32 @@ pub fn held_mods(state: ModifiersState, lalt: bool, ralt: bool, mac: bool) -> Gu
         alt: mods.alt && !(mac && right_only),
         ..mods
     }
+}
+
+/// What [`held_of`] reads of winit's `Modifiers`, which tests cannot build
+/// with a side down.
+pub trait ModifierSides {
+    fn state(&self) -> ModifiersState;
+    fn lalt_state(&self) -> ModifiersKeyState;
+    fn ralt_state(&self) -> ModifiersKeyState;
+}
+
+impl ModifierSides for Modifiers {
+    fn state(&self) -> ModifiersState {
+        Modifiers::state(self)
+    }
+    fn lalt_state(&self) -> ModifiersKeyState {
+        Modifiers::lalt_state(self)
+    }
+    fn ralt_state(&self) -> ModifiersKeyState {
+        Modifiers::ralt_state(self)
+    }
+}
+
+/// [`held_mods`] of what winit reports.
+pub fn held_of(m: &impl ModifierSides, mac: bool) -> GuiMods {
+    let down = |s| s == ModifiersKeyState::Pressed;
+    held_mods(m.state(), down(m.lalt_state()), down(m.ralt_state()), mac)
 }
 
 pub fn key_state(state: ElementState, repeat: bool) -> KeyState {
@@ -664,13 +690,19 @@ mod tests {
         assert_eq!(typed(&events), " ");
     }
 
+    /// The left Option on a key that would start an accent: winit has put
+    /// the key on the keyboard in its place, so it is a chord like any other.
     #[test]
-    fn a_right_option_dead_key_is_no_chord() {
-        assert!(mac(Key::Dead(Some('´')), ch("e"), KeyCode::KeyE, false, right()).is_empty());
+    fn a_left_option_on_a_dead_key_position_is_a_chord() {
+        assert_eq!(
+            mac(ch("e"), ch("e"), KeyCode::KeyE, false, left()),
+            pressed('e', KeyModifiers::ALT)
+        );
     }
 
-    /// With the input method on, a dead key and its letter come as a
-    /// composition, not as key events.
+    /// The right Option's dead key gives no key event at all: with the input
+    /// method on (the gate keeps it so) winit queues none while composing.
+    /// The accent and its letter come as a composition, with no chord.
     #[test]
     fn a_right_option_accent_is_composed_and_committed() {
         let mut gate = ImeGate::default();
@@ -696,7 +728,7 @@ mod tests {
     fn both_options_are_alt() {
         let both = option(ModifiersState::empty(), true, true);
         assert_eq!(
-            mac(ch("@"), ch("l"), KeyCode::KeyL, false, both),
+            mac(ch("l"), ch("l"), KeyCode::KeyL, false, both),
             pressed('l', KeyModifiers::ALT)
         );
     }
@@ -735,6 +767,28 @@ mod tests {
         // AltGr on Windows: Ctrl+Alt, as it was
         let altgr = ModifiersState::ALT | ModifiersState::CONTROL;
         assert_eq!(held_mods(altgr, false, true, false), gui_mods(altgr));
+    }
+
+    /// winit's `Modifiers` cannot be built with a side down here.
+    struct Sides(ModifiersKeyState, ModifiersKeyState);
+
+    impl ModifierSides for Sides {
+        fn state(&self) -> ModifiersState {
+            ModifiersState::ALT
+        }
+        fn lalt_state(&self) -> ModifiersKeyState {
+            self.0
+        }
+        fn ralt_state(&self) -> ModifiersKeyState {
+            self.1
+        }
+    }
+
+    #[test]
+    fn the_held_sides_are_read_the_right_way_round() {
+        use ModifiersKeyState::{Pressed, Unknown};
+        assert!(held_of(&Sides(Pressed, Unknown), true).alt, "left");
+        assert!(!held_of(&Sides(Unknown, Pressed), true).alt, "right");
     }
 
     #[cfg(target_os = "macos")]

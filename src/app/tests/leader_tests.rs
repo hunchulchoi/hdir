@@ -79,6 +79,47 @@ fn esc_closes_without_doing_anything() {
     assert!(app.running, "Esc was not a quit");
 }
 
+/// A German layout types `\` with Option+Shift+7 (the GUI's right Option).
+#[test]
+fn a_leader_symbol_typed_with_shift_opens_the_menu_and_a_chord_does_not() {
+    for c in ['\\', '₩'] {
+        let (_t, mut app) = fixture();
+        press_mods(&mut app, KeyCode::Char(c), KeyModifiers::SHIFT);
+        assert!(open(&app), "{c}");
+    }
+    for mods in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ] {
+        let (_t, mut app) = fixture();
+        press_mods(&mut app, KeyCode::Char('\\'), mods);
+        assert!(!open(&app), "{mods:?}");
+    }
+}
+
+#[test]
+fn a_letter_set_as_the_leader_does_not_open_with_shift() {
+    let (_t, mut app) = fixture();
+    app.settings.leader.keys = vec!['j', 'J'];
+    press_mods(&mut app, KeyCode::Char('J'), KeyModifiers::SHIFT);
+    assert!(!open(&app));
+    press(&mut app, KeyCode::Char('j'));
+    assert!(open(&app));
+}
+
+/// A terminal may send `1` with Shift for `!`.
+#[test]
+fn a_digit_set_as_the_leader_does_not_open_with_shift() {
+    let (_t, mut app) = fixture();
+    app.settings.leader.keys = vec!['1'];
+    press_mods(&mut app, KeyCode::Char('1'), KeyModifiers::SHIFT);
+    assert!(!open(&app));
+    press(&mut app, KeyCode::Char('1'));
+    assert!(open(&app));
+}
+
 #[test]
 fn the_leader_key_again_closes_it() {
     let (_t, mut app) = fixture();

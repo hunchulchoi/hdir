@@ -86,8 +86,10 @@ impl App {
         let KeyCode::Char(c) = key.code else {
             return false;
         };
+        // a symbol may be typed with Shift (`\` on a German layout)
+        let shifted_symbol = key.modifiers == KeyModifiers::SHIFT && !c.is_alphanumeric();
         if key.kind == KeyEventKind::Release
-            || !key.modifiers.is_empty()
+            || !(key.modifiers.is_empty() || shifted_symbol)
             || !self.settings.leader.is_leader(c)
             || self.settings.leader.menu_for(ctx).is_none()
         {

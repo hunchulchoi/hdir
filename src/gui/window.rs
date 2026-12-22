@@ -15,7 +15,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{Ime, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersKeyState};
+use winit::keyboard::Key;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::ending::{QuitFrom, Session, quit_asked};
@@ -328,12 +328,7 @@ impl Gui<'_> {
 
     /// The modifiers held, as hdir counts them.
     fn held(&self) -> input::GuiMods {
-        winit_keys::held_mods(
-            self.mods.state(),
-            self.mods.lalt_state() == ModifiersKeyState::Pressed,
-            self.mods.ralt_state() == ModifiersKeyState::Pressed,
-            cfg!(target_os = "macos"),
-        )
+        winit_keys::held_of(&self.mods, cfg!(target_os = "macos"))
     }
 
     /// The left Option is Alt: macOS's input method stays out of its chords.
