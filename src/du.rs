@@ -5,7 +5,10 @@
 //!
 //! What is counted: allocated blocks (`st_blocks * 512`, like `du`) on unix,
 //! the apparent length elsewhere. A hardlinked file counts once per run
-//! (unix). Symlinks are not followed (the link itself counts). A folder on
+//! (unix), under the sibling a worker reaches first: with several workers
+//! that depends on timing, so the split between two folders that share a
+//! file can differ from run to run (the total does not). Symlinks (on
+//! Windows also junctions) are not followed (the link itself counts). A folder on
 //! another device is not entered (see `pwalk::may_enter`): it counts only
 //! itself and is marked. What cannot be read counts as far as it can be
 //! read and is marked with an error count; the run never fails for it.
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::pwalk;
@@ -27,6 +30,12 @@ pub const ALLOCATED: bool = cfg!(unix);
 
 /// How often a worker reports a folder that is still being counted.
 const REPORT_EVERY: Duration = Duration::from_millis(40);
+
+/// A folder being listed looks at the clock every this many entries.
+const PROGRESS_CHECK: usize = 64;
+
+/// How long an idle worker waits before it looks at the cancel flag.
+const IDLE_LOOK: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -225,7 +234,39 @@ pub fn bar_text(size: u64, max: u64, width: usize) -> String {
 /// from several threads). Returns when everything is counted or `cancel`
 /// was seen; the last message is always `Msg::End`.
 pub fn run(root: &Path, cancel: &AtomicBool, threads: usize, send: &(dyn Fn(Msg) + Sync)) {
-    run_with(root, cancel, threads, send, &|md, _| dir_key(md));
+    run_with(
+        root,
+        cancel,
+        threads,
+        send,
+        &|md, _| dir_key(md),
+        &read_ents,
+    );
+}
+
+/// One entry of a folder as a listing gives it.
+pub struct Ent {
+    pub name: OsString,
+    pub path: PathBuf,
+    /// The entry's own metadata (links not followed).
+    pub md: std::io::Result<Metadata>,
+}
+
+/// The entries of a listing, each possibly unreadable.
+pub type EntIter = Box<dyn Iterator<Item = std::io::Result<Ent>>>;
+
+/// How a folder is listed (tests feed their own).
+pub type ListFn<'a> = dyn Fn(&Path) -> std::io::Result<EntIter> + Sync + 'a;
+
+/// The listing of the file system.
+fn read_ents(dir: &Path) -> std::io::Result<EntIter> {
+    Ok(Box::new(std::fs::read_dir(dir)?.map(|e| {
+        e.map(|e| Ent {
+            name: e.file_name(),
+            path: e.path(),
+            md: e.metadata(),
+        })
+    })))
 }
 
 /// What identifies a folder (and where it is), so one reached twice is told.
@@ -238,13 +279,36 @@ pub fn run_with(
     threads: usize,
     send: &(dyn Fn(Msg) + Sync),
     dir_key: &DirKeyFn,
+    list: &ListFn,
+) {
+    walk(
+        root,
+        cancel,
+        threads,
+        send,
+        dir_key,
+        list,
+        &AtomicUsize::new(0),
+    );
+}
+
+/// [`run_with`] that counts in `idle` how often a worker woke with nothing
+/// to do.
+fn walk(
+    root: &Path,
+    cancel: &AtomicBool,
+    threads: usize,
+    send: &(dyn Fn(Msg) + Sync),
+    dir_key: &DirKeyFn,
+    list: &ListFn,
+    idle: &AtomicUsize,
 ) {
     let end = |error: Option<String>| Msg::End {
         cancelled: cancel.load(Relaxed),
         error,
     };
     let root_md = std::fs::symlink_metadata(root);
-    let listing = match std::fs::read_dir(root) {
+    let listing = match list(root) {
         Ok(l) => l,
         Err(e) => return send(end(Some(e.to_string()))),
     };
@@ -267,9 +331,9 @@ pub fn run_with(
             root_errors += 1;
             continue;
         };
-        let path = ent.path();
+        let path = ent.path;
         let mut row = Row {
-            name: ent.file_name(),
+            name: ent.name,
             kind: Kind::Other,
             size: 0,
             errors: 0,
@@ -277,7 +341,7 @@ pub fn run_with(
             other_dev: false,
             dup: false,
         };
-        match std::fs::symlink_metadata(&path) {
+        match ent.md {
             Err(_) => row.errors = 1,
             Ok(md) => {
                 if md.is_dir() {
@@ -314,52 +378,79 @@ pub fn run_with(
         .collect();
     let outstanding = AtomicUsize::new(dirs.len());
     let stack = Mutex::new(dirs);
+    // idle workers wait here for a job (or the end), not poll
+    let more = Condvar::new();
     send(Msg::Listed(rows));
     if root_errors > 0 {
         send(Msg::Unreadable(root_errors));
     }
+    // the next folder to count; None when all is counted or cancelled
+    let take = || {
+        let mut jobs = stack.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.load(Relaxed) {
+                return None;
+            }
+            if let Some(job) = jobs.pop() {
+                return Some(job);
+            }
+            if outstanding.load(Acquire) == 0 {
+                return None;
+            }
+            idle.fetch_add(1, Relaxed);
+            // a cancel is only a flag: look at it now and then
+            jobs = more
+                .wait_timeout(jobs, IDLE_LOOK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    };
     let work = || {
         let mut last = Instant::now();
         loop {
-            if cancel.load(Relaxed) {
+            let Some((id, path)) = take() else {
                 return;
-            }
-            let job = stack.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            let Some((id, path)) = job else {
-                if outstanding.load(Acquire) == 0 {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
             };
             let mut size = 0u64;
             let mut bad = 0u32;
             let mut sub: Vec<(usize, PathBuf)> = Vec::new();
-            match std::fs::read_dir(&path) {
+            match list(&path) {
                 Err(_) => bad += 1,
                 Ok(rd) => {
-                    for ent in rd {
+                    for (n, ent) in rd.enumerate() {
                         if cancel.load(Relaxed) {
                             break;
+                        }
+                        // a long folder shows how far it is
+                        if n % PROGRESS_CHECK == PROGRESS_CHECK - 1
+                            && last.elapsed() >= REPORT_EVERY
+                        {
+                            last = Instant::now();
+                            send(Msg::Size {
+                                id,
+                                size: sizes[id].load(Acquire) + size,
+                                errors: errors[id].load(Acquire) + bad,
+                                done: false,
+                            });
                         }
                         let Ok(ent) = ent else {
                             bad += 1;
                             continue;
                         };
                         // not following links: the entry's own metadata
-                        let Ok(md) = ent.metadata() else {
+                        let Ok(md) = ent.md else {
                             bad += 1;
                             continue;
                         };
                         if md.is_dir() {
                             // a folder seen before (a bind mount, a loop) is
                             // not counted or entered again
-                            if !seen.first(dir_key(&md, &ent.path())) {
+                            if !seen.first(dir_key(&md, &ent.path)) {
                                 continue;
                             }
                             size += entry_size(&md);
-                            if pwalk::may_enter(&allowed, &|_| dev_of(&md), &ent.path()) {
-                                sub.push((id, ent.path()));
+                            if pwalk::may_enter(&allowed, &|_| dev_of(&md), &ent.path) {
+                                sub.push((id, ent.path));
                             }
                         } else if first_sight(&md) {
                             size += entry_size(&md);
@@ -371,7 +462,11 @@ pub fn run_with(
             // reaches zero while a part of it is still queued
             open[id].fetch_add(sub.len(), AcqRel);
             outstanding.fetch_add(sub.len(), AcqRel);
-            stack.lock().unwrap_or_else(|e| e.into_inner()).extend(sub);
+            if !sub.is_empty() {
+                let mut jobs = stack.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.extend(sub);
+                more.notify_all();
+            }
             sizes[id].fetch_add(size, AcqRel);
             errors[id].fetch_add(bad, AcqRel);
             let done = open[id].fetch_sub(1, AcqRel) == 1;
@@ -384,7 +479,12 @@ pub fn run_with(
                     done,
                 });
             }
-            outstanding.fetch_sub(1, AcqRel);
+            if outstanding.fetch_sub(1, AcqRel) == 1 {
+                // all counted: wake the idle ones to leave (under the lock,
+                // so none is between its check and its wait)
+                let _jobs = stack.lock().unwrap_or_else(|e| e.into_inner());
+                more.notify_all();
+            }
         }
     };
     std::thread::scope(|s| {
@@ -403,6 +503,9 @@ pub struct Scan {
     cancel: Arc<AtomicBool>,
     /// Also called on cancel: a remote run kills its `ssh` child with it.
     stop: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Alive as long as the worker thread is (a local run only: a remote
+    /// one is killed with its `ssh`).
+    live: Weak<()>,
 }
 
 impl Scan {
@@ -411,9 +514,12 @@ impl Scan {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         let failed = tx.clone();
+        let token = Arc::new(());
+        let live = Arc::downgrade(&token);
         let spawned = std::thread::Builder::new()
             .name("hdir-du".into())
             .spawn(move || {
+                let _alive = token;
                 let stop = Arc::clone(&flag);
                 // nobody listens any more: stop counting
                 let send = move |m: Msg| {
@@ -433,7 +539,20 @@ impl Scan {
             rx,
             cancel,
             stop: None,
+            live,
         }
+    }
+
+    /// A handle that tells whether the worker thread still runs after the
+    /// scan is gone.
+    pub fn live(&self) -> Weak<()> {
+        self.live.clone()
+    }
+
+    /// Does the worker thread still run (it may be stuck on a dead mount
+    /// long after the scan was cancelled)?
+    pub fn thread_runs(&self) -> bool {
+        self.live.strong_count() > 0
     }
 
     /// A scan run by someone else (the remote one): `stop` is called when
@@ -447,6 +566,7 @@ impl Scan {
             rx,
             cancel,
             stop: Some(Box::new(stop)),
+            live: Weak::new(),
         }
     }
 
@@ -456,7 +576,15 @@ impl Scan {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             stop: None,
+            live: Weak::new(),
         }
+    }
+
+    /// A scan whose thread is the holder of `token` (tests).
+    #[cfg(test)]
+    pub fn held_by(mut self, token: &Arc<()>) -> Self {
+        self.live = Arc::downgrade(token);
+        self
     }
 
     pub fn cancel(&self) {
@@ -751,6 +879,7 @@ mod tests {
             threads,
             &|m| apply(&mut rows.lock().unwrap(), &m),
             &dup_names,
+            &read_ents,
         );
         rows.into_inner().unwrap()
     }
@@ -875,5 +1004,173 @@ mod tests {
         assert_eq!(calls.load(Relaxed), 1);
         drop(scan);
         assert_eq!(calls.load(Relaxed), 2, "dropping cancels too");
+    }
+
+    /// Real metadata of a folder and of a one-byte file, for listings that
+    /// are made up.
+    fn samples(t: &tempfile::TempDir) -> (Metadata, Metadata) {
+        let r = root_of(t);
+        fs::create_dir(r.join("sample-dir")).unwrap();
+        write(&r.join("sample-file"), 1);
+        (
+            fs::symlink_metadata(r.join("sample-dir")).unwrap(),
+            fs::symlink_metadata(r.join("sample-file")).unwrap(),
+        )
+    }
+
+    /// A root holding one folder `big` of `n` files; every 100 files the
+    /// listing of `big` waits `pause`.
+    fn flat(
+        root: &Path,
+        (dir_md, file_md): (Metadata, Metadata),
+        n: usize,
+        pause: Duration,
+    ) -> impl Fn(&Path) -> std::io::Result<EntIter> + Sync {
+        let root = root.to_path_buf();
+        move |dir: &Path| -> std::io::Result<EntIter> {
+            if dir == root {
+                return Ok(Box::new(std::iter::once(Ok(Ent {
+                    name: "big".into(),
+                    path: root.join("big"),
+                    md: Ok(dir_md.clone()),
+                }))));
+            }
+            let (dir, file_md) = (dir.to_path_buf(), file_md.clone());
+            Ok(Box::new((0..n).map(move |i| {
+                if i % 100 == 99 {
+                    std::thread::sleep(pause);
+                }
+                Ok(Ent {
+                    name: format!("f{i}").into(),
+                    path: dir.join(format!("f{i}")),
+                    md: Ok(file_md.clone()),
+                })
+            })))
+        }
+    }
+
+    #[test]
+    fn a_long_folder_reports_its_size_so_far_before_it_ends() {
+        let t = tempfile::tempdir().unwrap();
+        let both = samples(&t);
+        let (own, each) = (entry_size(&both.0), entry_size(&both.1));
+        let root = PathBuf::from("/fake-root");
+        let list = flat(&root, both, 1000, Duration::from_millis(60));
+        let msgs = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let send = |m| msgs.lock().unwrap().push(m);
+        run_with(&root, &cancel, 1, &send, &|md, _| dir_key(md), &list);
+        let sizes: Vec<(u64, bool)> = msgs
+            .into_inner()
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Size { size, done, .. } => Some((*size, *done)),
+                _ => None,
+            })
+            .collect();
+        let last = sizes.last().copied().unwrap();
+        assert_eq!(last, (own + 1000 * each, true));
+        assert!(
+            sizes
+                .iter()
+                .any(|&(s, done)| !done && s > own && s < last.0),
+            "a size before the end: {sizes:?}"
+        );
+        assert!(sizes.windows(2).all(|w| w[0].0 <= w[1].0), "only grows");
+    }
+
+    #[test]
+    fn idle_workers_wait_instead_of_polling() {
+        let t = tempfile::tempdir().unwrap();
+        let root = PathBuf::from("/fake-root");
+        // one folder that takes ~300 ms; three workers have nothing to do
+        let list = flat(&root, samples(&t), 300, Duration::from_millis(100));
+        let idle = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        walk(
+            &root,
+            &cancel,
+            4,
+            &|_| {},
+            &|md, _| dir_key(md),
+            &list,
+            &idle,
+        );
+        let woke = idle.load(Relaxed);
+        assert!(woke < 100, "{woke} wake-ups of idle workers in 300 ms");
+    }
+
+    #[test]
+    fn an_entry_of_the_folder_that_cannot_be_read_is_reported_as_unreadable() {
+        let t = tempfile::tempdir().unwrap();
+        let (_, file_md) = samples(&t);
+        let root = PathBuf::from("/fake-root");
+        let list = move |dir: &Path| -> std::io::Result<EntIter> {
+            let ok = Ent {
+                name: "ok".into(),
+                path: dir.join("ok"),
+                md: Ok(file_md.clone()),
+            };
+            let no_md = Ent {
+                name: "nomd".into(),
+                path: dir.join("nomd"),
+                md: Err(std::io::Error::other("gone")),
+            };
+            Ok(Box::new(
+                vec![Ok(ok), Err(std::io::Error::other("bad")), Ok(no_md)].into_iter(),
+            ))
+        };
+        let msgs = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let send = |m| msgs.lock().unwrap().push(m);
+        run_with(&root, &cancel, 1, &send, &|md, _| dir_key(md), &list);
+        let msgs = msgs.into_inner().unwrap();
+        assert!(msgs.contains(&Msg::Unreadable(1)), "{msgs:?}");
+        let Some(Msg::Listed(rows)) = msgs.first() else {
+            panic!("listed first: {msgs:?}");
+        };
+        assert_eq!(rows.len(), 2, "the bad entry has no row");
+        assert_eq!(by_name(rows, "nomd").errors, 1, "no metadata: one error");
+        assert_eq!(by_name(rows, "ok").errors, 0);
+    }
+
+    /// A junction is a folder that is somewhere else: it counts as itself
+    /// and is not entered (no admin rights needed to make one).
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_not_entered() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root_of(&t);
+        fs::create_dir_all(r.join("target")).unwrap();
+        write(&r.join("target/payload"), 50_000);
+        fs::create_dir_all(r.join("sub/deep")).unwrap();
+        write(&r.join("sub/deep/own"), 10);
+        // mklink wants the plain path, not the `\\?\` one `canonicalize` gives
+        let plain = t.path();
+        let mklink = |link: PathBuf| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(plain.join("target"))
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "mklink: {status:?}");
+        };
+        mklink(plain.join("link"));
+        // cmd reads `/deep` as a switch: the path must use backslashes
+        mklink(plain.join("sub").join("deep").join("link2"));
+        let (rows, end) = count(&r, 2);
+        assert!(matches!(end, Msg::End { error: None, .. }));
+        assert_eq!(by_name(&rows, "target").size, 50_000);
+        assert!(
+            by_name(&rows, "link").size < 50_000,
+            "the junction's target was counted: {rows:?}"
+        );
+        assert!(
+            by_name(&rows, "sub").size < 50_000,
+            "a junction below was entered"
+        );
+        assert!(by_name(&rows, "link").errors == 0 && by_name(&rows, "link").done);
     }
 }
