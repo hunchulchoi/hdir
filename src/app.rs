@@ -9102,7 +9102,7 @@ impl App {
         match msg {
             ChecksumResult::Single { source, result } => match result {
                 Ok(Some(d)) => {
-                    let (lines, cut) = crate::checksum::single_lines(&source, &d);
+                    let list = crate::checksum::single_lines(&source, &d);
                     let opts = vec![
                         crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
                         crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
@@ -9112,11 +9112,12 @@ impl App {
                         self,
                         Dialog::choice_with_default(
                             crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
-                            lines,
+                            list.lines,
                             opts,
                             0,
                         )
-                        .cut_lines(cut),
+                        .cut_lines(list.cut)
+                        .spare_lines(list.spare),
                         PendingAction::Checksum {
                             sha256: d.sha256,
                             md5: d.md5,
@@ -9142,7 +9143,7 @@ impl App {
                 result,
             } => match result {
                 Ok(Some((l, r))) => {
-                    let (same, lines, cut) = crate::checksum::compare_lines(&left, &l, &right, &r);
+                    let (same, list) = crate::checksum::compare_lines(&left, &l, &right, &r);
                     let opts = vec![
                         crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
                         crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
@@ -9160,11 +9161,12 @@ impl App {
                         self,
                         Dialog::choice_with_default(
                             crate::i18n::t("체크섬 비교", "Compare checksums"),
-                            lines,
+                            list.lines,
                             opts,
                             2,
                         )
-                        .cut_lines(cut),
+                        .cut_lines(list.cut)
+                        .spare_lines(list.spare),
                         PendingAction::Checksum {
                             sha256: l.sha256,
                             md5: l.md5,
@@ -26707,14 +26709,18 @@ mod tests {
 
         /// The result window of `action` as rows of text at `width` columns.
         fn drawn(app: &App, width: u16) -> String {
+            drawn_in(app, width, 24)
+        }
+
+        fn drawn_in(app: &App, width: u16, height: u16) -> String {
             let (dialog, _) = app.dialog.as_ref().expect("no window");
             let mut term =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             term.draw(|f| crate::dialog::render(f, f.area(), dialog))
                 .unwrap();
             let buf = term.backend().buffer().clone();
             let mut out = String::new();
-            for y in 0..24 {
+            for y in 0..height {
                 let mut x = 0;
                 while x < width {
                     let s = buf[(x, y)].symbol();
@@ -26771,6 +26777,53 @@ mod tests {
                 match app.dialog.take() {
                     Some((_, PendingAction::Checksum { sha256, .. })) => assert_eq!(sha256, SHA),
                     other => panic!("unexpected dialog: {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn the_buttons_and_the_verdict_stay_on_low_screens() {
+            const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            for action in [Action::Checksum, Action::CompareChecksum] {
+                let (_t, mut app) = in_deep_folders();
+                app.panel_action(action);
+                wait_checksum(&mut app);
+                let compare = action == Action::CompareChecksum;
+                for (width, height) in [(80, 24), (60, 18), (60, 14), (40, 10)] {
+                    let text = drawn_in(&app, width, height);
+                    println!("{width}x{height}\n{text}");
+                    let at = format!("{action:?} {width}x{height}:\n{text}");
+                    assert!(text.contains("[ 닫기 ]"), "{at}");
+                    assert!(text.contains('└'), "{at}");
+                    let first = if compare {
+                        "결과: 일치"
+                    } else {
+                        "파일: app.log"
+                    };
+                    assert!(text.contains(first), "{at}");
+                    let digests: String =
+                        text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    let whole = digests.matches(SHA).count();
+                    let missing = text.contains("… (줄임)");
+                    match height {
+                        // the folders go first, and nothing else
+                        14 if compare => {
+                            assert!(!text.contains("폴더:"), "{at}");
+                            assert_eq!(whole, 2, "{at}");
+                            assert!(!missing, "{at}");
+                        }
+                        // then whole lines, never half a digest
+                        10 if compare => {
+                            assert!(missing, "{at}");
+                            assert_eq!(whole, 1, "{at}");
+                        }
+                        10 => assert_eq!(whole, 1, "{at}"),
+                        _ => {
+                            assert!(text.contains("폴더:"), "{at}");
+                            assert_eq!(whole, if compare { 2 } else { 1 }, "{at}");
+                            assert!(!missing, "{at}");
+                        }
+                    }
                 }
             }
         }
