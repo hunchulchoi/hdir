@@ -1151,18 +1151,20 @@ impl TreeView {
                 rows_changed = true;
             }
         }
-        // a listing read before the match existed: read it again, once
-        if let Some(parent) = crate::platform::parent_exact(&path)
-            && let Some(Children::Ready(subs)) = self.children.get(&parent)
-            && !subs.iter().any(|s| s.path == path)
-            && self
-                .search
-                .as_mut()
-                .is_some_and(|s| s.reread.insert(parent.clone()))
-        {
-            self.children.insert(parent.clone(), Children::Loading);
-            self.reads.push(parent);
-            rows_changed = true;
+        // a listing read before the match, or a folder on the way to it,
+        // existed: read it again, once (what it held stays until then: the
+        // tree below must not go away meanwhile)
+        for step in chain(&path) {
+            if let Some(parent) = crate::platform::parent_exact(&step)
+                && let Some(Children::Ready(subs)) = self.children.get(&parent)
+                && !subs.iter().any(|s| s.path == step)
+                && self
+                    .search
+                    .as_mut()
+                    .is_some_and(|s| s.reread.insert(parent.clone()))
+            {
+                self.reads.push(parent);
+            }
         }
         if let Some(s) = self.search.as_mut() {
             s.opened.extend(opened);
@@ -4785,6 +4787,36 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_below_a_folder_that_is_new_makes_the_old_listing_above_it_read_again_once() {
+        let mut t = TreeView::new(Path::new("/"));
+        t.wanted();
+        t.loaded(Path::new("/"), Ok(vec![sub("/", "a")]));
+        t.loaded(Path::new("/a"), Ok(vec![sub("/a", "old")]));
+        t.search_open();
+        t.search_toggle_scope();
+        type_into(&mut t, "leaf");
+        // `/a/new/mid` was made after `/a` was read
+        let hit = PathBuf::from("/a/new/mid/leaf");
+        t.search_found_push(vec![hit.clone(), PathBuf::from("/a/new/mid/leaf2")]);
+        let mut reads = t.take_reads();
+        reads.sort();
+        assert_eq!(reads, ["/a", "/a/new", "/a/new/mid"].map(PathBuf::from));
+        let old = Path::new("/a/old");
+        assert!(t.rows().iter().any(|r| r.path == old), "still shown");
+        t.loaded(
+            Path::new("/a"),
+            Ok(vec![sub("/a", "new"), sub("/a", "old")]),
+        );
+        t.loaded(Path::new("/a/new"), Ok(vec![sub("/a/new", "mid")]));
+        let subs = vec![sub("/a/new/mid", "leaf"), sub("/a/new/mid", "leaf2")];
+        t.loaded(Path::new("/a/new/mid"), Ok(subs));
+        assert!(t.rows().iter().any(|r| r.path == hit), "it can be seen");
+        t.search_step(1);
+        t.search_step(-1);
+        assert!(t.take_reads().is_empty(), "nothing is out of date now");
+    }
+
+    #[test]
     fn a_walk_stops_once_it_has_listed_too_many_subfolders() {
         let kids: Vec<String> = (0..50).map(|i| format!("k{i:02}")).collect();
         let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
@@ -6706,15 +6738,12 @@ mod split_tests {
         let mut t = found_tree(1000);
         t.take_reads();
         draw(&mut t, 100, 24, &footer("", false, None));
-        let h = t.hit_window(100).total; // (only to see the total)
-        assert_eq!(h, 1000);
-        let page = t.search_status().0;
-        assert_eq!(page, 1);
+        let rows = t.search_hit_rows(); // the list as it was drawn
+        assert!((15..=22).contains(&rows), "{rows}");
         let before = t.search_status().0;
+        assert_eq!(before, 1);
         t.search_page(1);
-        let after = t.search_status().0;
-        assert!(after > before + 1, "a page is more than a row: {after}");
-        let rows = after - before;
+        assert_eq!(t.search_status().0, before + rows, "a page is the list");
         assert!(
             t.take_reads().len() <= 3,
             "one landing, not a step per match passed"
@@ -6989,23 +7018,6 @@ mod split_tests {
             let mut t = found_tree(30);
             draw(&mut t, w, h, &footer("1/30", true, Some("note")));
         }
-    }
-
-    #[test]
-    fn dump_of_the_split_screen() {
-        with_lang(Lang::Ko, || {
-            let mut t = found_tree(1000);
-            for _ in 0..3 {
-                t.search_step(1);
-            }
-            let b = draw(
-                &mut t,
-                100,
-                24,
-                &footer("4/1000+ · 찾는 중 120", true, None),
-            );
-            println!("{}", text(&b).join("\n"));
-        });
     }
 
     /// `/`, `/a`, `/a/b`: the cursor on `/a/b`.
