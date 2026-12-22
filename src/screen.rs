@@ -688,7 +688,7 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
 /// pages: what the field syntax is and how plain lines are treated.
 pub fn log_filter_help_lines() -> Vec<String> {
     let mut out = vec![format!("[{}]", t("로그 필터 (f)", "Log filter (f)"))];
-    let rows: [(&str, &str); 7] = [
+    let rows: [(&str, &str); 6] = [
         (
             "level=error req_id",
             t(
@@ -714,22 +714,15 @@ pub fn log_filter_help_lines() -> Vec<String> {
         (
             "level!=debug  !health",
             t(
-                "일반(JSON 아닌) 줄은 글자로만 찾음",
-                "plain (non-JSON) lines are matched as text",
-            ),
-        ),
-        (
-            "",
-            t(
-                "(식 전체를 글자로 봄. JSON 줄과 다름)",
-                "(the whole pattern; unlike JSON lines)",
+                "JSON 아닌 줄은 식 전체를 글자로 찾음",
+                "non-JSON lines: whole pattern as text",
             ),
         ),
         (
             "{ ...",
             t(
-                "필드 조건에 맞지 않음 (64KiB 초과도)",
-                "never matches a field (nor over 64 KiB)",
+                "잘렸거나 64KiB 넘는 JSON 줄은 필드 조건에 안 맞음",
+                "a cut or oversized JSON line never matches a field",
             ),
         ),
     ];
