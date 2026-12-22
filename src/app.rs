@@ -24552,6 +24552,20 @@ mod tests {
     }
 
     #[test]
+    fn with_the_vim_preset_ctrl_u_still_clears_the_query() {
+        let (_t, mut app, _root, _g) = find_tree("[keys]\npreset = \"vim\"\n");
+        // (the preset is on: `j` moves in the tree)
+        let before = app.tree.as_ref().unwrap().cursor().to_path_buf();
+        press(&mut app, KeyCode::Char('k'));
+        assert_ne!(app.tree.as_ref().unwrap().cursor(), before);
+        press(&mut app, KeyCode::Char('/'));
+        type_keys(&mut app, "d-");
+        assert_eq!(app.tree.as_ref().unwrap().search_query(), "d-");
+        press_mods(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.tree.as_ref().unwrap().search_query(), "");
+    }
+
+    #[test]
     fn backspace_in_the_tree_goes_up_one_level_and_in_the_search_it_deletes() {
         let (_t, mut app) = fixture();
         alt_f10(&mut app);
