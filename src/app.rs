@@ -6862,6 +6862,10 @@ impl App {
         }
         if let Some(u) = self.under_quit.take() {
             self.dialog = u.dialog;
+            let now = self.mono_ms();
+            if let Some((dialog, _)) = &mut self.dialog {
+                dialog.shown_again(now);
+            }
             self.cmdline = u.cmdline;
             self.filter_input = u.filter;
             self.held_no = Some(answered);
@@ -37759,6 +37763,46 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert!(tmp.path().join("src/b.txt").exists(), "nothing deleted yet");
+        }
+
+        #[test]
+        fn a_permanent_delete_comes_back_on_cancel_and_not_yet_settled() {
+            for no in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (tmp, mut app) = fixture_job();
+                focus(&mut app, "b.txt");
+                press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+                let start = Instant::now();
+                while !app.perm_ready() {
+                    app.tick();
+                    assert!(start.elapsed() < Duration::from_secs(20), "never checked");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                press(&mut app, KeyCode::Char('y'));
+                let highlighted = |app: &App| match &app.dialog {
+                    Some((
+                        Dialog::Choice { selected, .. },
+                        PendingAction::DeletePermanent { .. },
+                    )) => *selected,
+                    d => panic!("{d:?}"),
+                };
+                assert_eq!(highlighted(&app), 0, "on Delete");
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.task = Some(BgTask {
+                    rx,
+                    kind: BgKind::Undo,
+                });
+                close_twice(&mut app);
+                // long after the `y`: only "no" itself is recent
+                std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
+                press(&mut app, no);
+                assert_eq!(highlighted(&app), 1, "back on Cancel");
+                // a quick `y` and Enter after it is no decision either
+                press(&mut app, KeyCode::Char('y'));
+                app.task = None;
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(highlighted(&app), 0, "still asking");
+                assert!(tmp.path().join("src/b.txt").exists());
+            }
         }
 
         #[test]

@@ -199,6 +199,22 @@ impl Dialog {
         }
     }
 
+    /// The dialog is shown again after another one took its place. A red
+    /// question starts over: Cancel is highlighted, and the key that closed
+    /// the other one, at `now` (ms), counts for the settle time.
+    pub fn shown_again(&mut self, now: u64) {
+        self.note_key(now);
+        if let Dialog::Choice {
+            danger: true,
+            options,
+            selected,
+            ..
+        } = self
+        {
+            *selected = options.len().saturating_sub(1);
+        }
+    }
+
     /// [`handle_key`](Self::handle_key) with the time of the key in ms. A red
     /// question ignores Enter on `Delete` until [`SETTLE_MS`] have passed
     /// since the previous key (a release counts, a repeat of a held key
