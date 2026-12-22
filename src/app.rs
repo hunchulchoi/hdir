@@ -57,7 +57,16 @@ pub use crate::ui::panel_rows;
 pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 
 /// Background archive creation (`.zip` / `.tar.gz`) state.
+/// What the job list needs to know about a job that is not in the queue.
+#[derive(Default)]
+struct BesideRow {
+    /// Never a queue job's id, and never used twice.
+    id: JobId,
+    what: String,
+}
+
 struct PackJob {
+    row: BesideRow,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<Option<crate::archive_io::PackReport>, String>>,
     dest: PathBuf,
@@ -65,6 +74,7 @@ struct PackJob {
 
 /// Background chmod / chown / toggle-exec / symlink job state.
 struct PermJob {
+    row: BesideRow,
     cancel: Arc<AtomicBool>,
     rx: Receiver<PermResult>,
 }
@@ -112,6 +122,7 @@ fn checksum_waits_msg() -> &'static str {
 
 /// Background SHA-256 / MD5 calculation state.
 struct ChecksumJob {
+    row: BesideRow,
     cancel: Arc<AtomicBool>,
     rx: Receiver<ChecksumResult>,
 }
@@ -6772,6 +6783,57 @@ impl App {
 
     // ---- job list ----
 
+    fn beside_row(&mut self, what: String) -> BesideRow {
+        BesideRow {
+            id: JobId::MAX - self.next_id(),
+            what,
+        }
+    }
+
+    /// The jobs that run beside the queue, for the list.
+    fn beside(&self) -> Vec<tasks::Beside> {
+        use crate::i18n::t;
+        let job = |row: &BesideRow, cancel: &AtomicBool, kind| tasks::Beside {
+            id: row.id,
+            kind,
+            what: row.what.clone(),
+            cancelling: cancel.load(Ordering::Relaxed),
+        };
+        let pack = self.pack.as_ref();
+        let perm = self.perm.as_ref();
+        let sum = self.checksum.as_ref();
+        [
+            pack.map(|j| job(&j.row, &j.cancel, t("압축", "Archive"))),
+            perm.map(|j| job(&j.row, &j.cancel, t("권한·링크", "Perm/link"))),
+            sum.map(|j| job(&j.row, &j.cancel, t("체크섬", "Checksum"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn list_ids(&self) -> Vec<(JobId, bool)> {
+        tasks::list_ids(&self.queue, &self.beside())
+    }
+
+    /// Cancel the job beside the queue that has this id; false when none has.
+    fn cancel_beside(&mut self, id: JobId) -> bool {
+        use crate::i18n::t;
+        let (cancel, told) = if let Some(j) = self.pack.as_ref().filter(|j| j.row.id == id) {
+            (&j.cancel, t("압축 취소 중…", "Cancelling archive…"))
+        } else if let Some(j) = self.perm.as_ref().filter(|j| j.row.id == id) {
+            let told = t("권한/소유자 작업 취소 중…", "Cancelling permission change…");
+            (&j.cancel, told)
+        } else if let Some(j) = self.checksum.as_ref().filter(|j| j.row.id == id) {
+            (&j.cancel, t("체크섬 계산 취소 중…", "Cancelling checksum…"))
+        } else {
+            return false;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        self.status = Some(told.into());
+        true
+    }
+
     fn open_job_list(&mut self) {
         self.status = None;
         self.set_list_row(0);
@@ -6784,18 +6846,16 @@ impl App {
         let Some(pos) = self.job_list else {
             return 0;
         };
-        let rows = self.queue.rows();
+        let rows = self.list_ids();
         let last = rows.len().saturating_sub(1);
-        match pos.id.and_then(|id| rows.iter().position(|j| j.id == id)) {
+        match pos.id.and_then(|id| rows.iter().position(|r| r.0 == id)) {
             Some(i) => i,
             // its job was dropped from the list: stay near, but never on a
             // live job (the next Delete would cancel it)
             None => {
                 let row = pos.row.min(last);
                 match rows.get(row) {
-                    Some(j) if !j.state.finished() => {
-                        rows.iter().rposition(|j| j.state.finished()).unwrap_or(row)
-                    }
+                    Some((_, false)) => rows.iter().rposition(|r| r.1).unwrap_or(row),
                     _ => row,
                 }
             }
@@ -6803,7 +6863,7 @@ impl App {
     }
 
     fn set_list_row(&mut self, row: usize) {
-        let id = self.queue.rows().get(row).map(|j| j.id);
+        let id = self.list_ids().get(row).map(|r| r.0);
         self.job_list = Some(ListPos { id, row });
     }
 
@@ -6814,10 +6874,9 @@ impl App {
         }
         let row = self.list_row();
         self.status = self
-            .queue
-            .rows()
+            .list_ids()
             .get(row)
-            .and_then(|j| j.note.clone())
+            .and_then(|r| self.queue.get(r.0)?.note.clone())
             .map(|n| n.chars().take(200).collect());
     }
 
@@ -6833,7 +6892,7 @@ impl App {
             return;
         }
         let cur = self.list_row();
-        let last = self.queue.rows().len().saturating_sub(1);
+        let last = self.list_ids().len().saturating_sub(1);
         let page = self.page_height.max(1);
         let plain = !key
             .modifiers
@@ -6845,9 +6904,9 @@ impl App {
             _ if opener => return self.close_job_list(),
             KeyCode::Enter => {
                 let asking = self
-                    .queue
-                    .rows()
+                    .list_ids()
                     .get(cur)
+                    .and_then(|r| self.queue.get(r.0))
                     .filter(|j| j.asking && j.state == tasks::State::Running)
                     .map(|j| j.id);
                 self.close_job_list();
@@ -6882,7 +6941,7 @@ impl App {
             }
             KeyCode::Char('c') if plain => {
                 self.queue.clear_finished();
-                self.set_list_row(cur.min(self.queue.rows().len().saturating_sub(1)));
+                self.set_list_row(cur.min(self.list_ids().len().saturating_sub(1)));
             }
             _ => {}
         }
@@ -6894,13 +6953,16 @@ impl App {
 
     /// Cancel the job on list row `row` (waiting or running) and no other.
     fn cancel_listed(&mut self, row: usize) {
-        let Some(id) = self.queue.rows().get(row).map(|j| j.id) else {
+        let Some(id) = self.list_ids().get(row).map(|r| r.0) else {
             return;
         };
         // the user's cursor was on a job that has been dropped from the list
         // meanwhile: nothing is cancelled in its place
         if self.job_list.is_some_and(|p| p.id.is_some_and(|i| i != id)) {
             self.status = Some(crate::i18n::t("이미 끝난 작업", "That job is already over").into());
+            return;
+        }
+        if self.cancel_beside(id) {
             return;
         }
         match self.queue.cancel(id) {
@@ -7945,24 +8007,17 @@ impl App {
                 } else if let Some(job) = self.job.as_mut() {
                     job.handle.cancel();
                     job.cancelling = true;
-                    self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
-                } else if let Some(pk) = self.pack.as_ref() {
-                    pk.cancel.store(true, Ordering::Relaxed);
-                    self.status =
-                        Some(crate::i18n::t("압축 취소 중…", "Cancelling archive…").into());
-                } else if let Some(pm) = self.perm.as_ref() {
-                    pm.cancel.store(true, Ordering::Relaxed);
-                    self.status = Some(
-                        crate::i18n::t(
-                            "권한/소유자 작업 취소 중…",
-                            "Cancelling permission change…",
-                        )
-                        .into(),
-                    );
-                } else if let Some(cs) = self.checksum.as_ref() {
-                    cs.cancel.store(true, Ordering::Relaxed);
-                    self.status =
-                        Some(crate::i18n::t("체크섬 계산 취소 중…", "Cancelling checksum…").into());
+                    let mut told = crate::i18n::t("취소 중…", "Cancelling…").to_string();
+                    if !self.beside().is_empty() {
+                        let keys = self.job_list_keys();
+                        told.push_str(&crate::tr!(
+                            " 다른 작업은 작업 목록({keys})에서 취소",
+                            " Cancel the other jobs in the job list ({keys})"
+                        ));
+                    }
+                    self.status = Some(told);
+                } else if let Some(id) = self.beside().first().map(|b| b.id) {
+                    self.cancel_beside(id);
                 } else if self.active_panel().is_list() {
                     // no job to stop: Esc leaves the list, as Backspace does
                     self.panel_action(Action::Parent);
@@ -8634,7 +8689,8 @@ impl App {
             });
         match started {
             Ok(_) => {
-                self.perm = Some(PermJob { cancel, rx });
+                let row = self.beside_row(busy_msg.clone());
+                self.perm = Some(PermJob { row, cancel, rx });
                 self.status = Some(busy_msg);
             }
             Err(e) => {
@@ -8951,7 +9007,13 @@ impl App {
             });
         match started {
             Ok(_) => {
-                self.pack = Some(PackJob { cancel, rx, dest });
+                let row = self.beside_row(crate::platform::shown(&dest));
+                self.pack = Some(PackJob {
+                    row,
+                    cancel,
+                    rx,
+                    dest,
+                });
                 self.status = Some(
                     crate::i18n::t(
                         "압축 생성 중… (Esc 취소)",
@@ -9185,8 +9247,9 @@ impl App {
             "체크섬 계산 중: {name}… (Esc 취소)",
             "Calculating checksum: {name}… (Esc to cancel)"
         );
+        let what = name.to_string();
         let source = Self::checksum_source(name, &path);
-        self.spawn_checksum(status, move |cancel| ChecksumResult::Single {
+        self.spawn_checksum(status, what, move |cancel| ChecksumResult::Single {
             source,
             result: crate::checksum::hash_file(&path, cancel, |_| {}).map_err(|e| e.to_string()),
         });
@@ -9196,6 +9259,7 @@ impl App {
     fn spawn_checksum(
         &mut self,
         status: String,
+        what: String,
         work: impl FnOnce(&AtomicBool) -> ChecksumResult + Send + 'static,
     ) {
         if let Some(prev) = self.checksum.take() {
@@ -9211,7 +9275,8 @@ impl App {
             });
         self.status = Some(match spawned {
             Ok(_) => {
-                self.checksum = Some(ChecksumJob { cancel, rx });
+                let row = self.beside_row(what);
+                self.checksum = Some(ChecksumJob { row, cancel, rx });
                 status
             }
             Err(e) => crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"),
@@ -9237,9 +9302,10 @@ impl App {
             "양쪽 파일 체크섬 비교 중… (Esc 취소)",
             "Comparing file checksums… (Esc to cancel)",
         );
+        let what = format!("{left_name} ↔ {right_name}");
         let left = Self::checksum_source(left_name, &left_path);
         let right = Self::checksum_source(right_name, &right_path);
-        self.spawn_checksum(status.into(), move |cancel| {
+        self.spawn_checksum(status.into(), what, move |cancel| {
             use crate::checksum::Side;
             let result = crate::checksum::compare_files(&left_path, &right_path, cancel, |_, _| {});
             let result = result.map_err(|failed| {
@@ -14865,11 +14931,13 @@ impl App {
             let cur = self.list_row();
             // what the popup has room for was seen
             let room = usize::from(frame.area().height.saturating_sub(4)).max(cur + 1);
-            self.queue.mark_seen(room);
+            let beside = self.beside();
+            // what runs beside the queue is drawn above the finished jobs
+            self.queue.mark_seen(room.saturating_sub(beside.len()));
             menu::render(
                 frame,
                 frame.area(),
-                &tasks::list_menu(&self.queue, cur),
+                &tasks::list_menu(&self.queue, &beside, cur),
                 &self.theme,
             );
         }
@@ -16525,6 +16593,7 @@ mod tests {
         ) -> mpsc::Sender<Result<Option<crate::archive_io::PackReport>, String>> {
             let (tx, rx) = mpsc::channel();
             app.pack = Some(PackJob {
+                row: BesideRow::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 rx,
                 dest: PathBuf::from("a b.zip"),
@@ -16552,6 +16621,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             app.perm = Some(PermJob {
+                row: BesideRow::default(),
                 cancel: Arc::clone(&cancel),
                 rx,
             });
@@ -27041,6 +27111,7 @@ mod tests {
             let (_t, mut app) = fixture();
             let (tx, rx) = mpsc::channel();
             app.checksum = Some(ChecksumJob {
+                row: BesideRow::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 rx,
             });
@@ -27056,6 +27127,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             app.checksum = Some(ChecksumJob {
+                row: BesideRow::default(),
                 cancel: Arc::clone(&cancel),
                 rx,
             });
@@ -27339,6 +27411,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             app2.checksum = Some(ChecksumJob {
+                row: BesideRow::default(),
                 cancel: Arc::clone(&cancel),
                 rx,
             });
@@ -38731,6 +38804,7 @@ mod tests {
                 let kind = match what {
                     "checksum" => {
                         app.checksum = Some(ChecksumJob {
+                            row: BesideRow::default(),
                             cancel: Arc::new(AtomicBool::new(false)),
                             rx: crx,
                         });
@@ -41078,6 +41152,119 @@ mod tests {
                 lines.contains("작업 목록") && lines.contains("Alt+J"),
                 "{lines}"
             );
+        }
+
+        // ---- HDIR-271: jobs beside the queue ----
+
+        fn beside_perm(app: &mut App) -> (mpsc::Sender<PermResult>, Arc<AtomicBool>) {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let row = app.beside_row("chmod 755 x".into());
+            app.perm = Some(PermJob {
+                row,
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            (tx, cancel)
+        }
+
+        #[test]
+        fn a_permission_change_is_cancelled_in_the_list_and_the_copy_goes_on() {
+            let (_tmp, mut app) = one_running_one_waiting();
+            let (_tx, cancel) = beside_perm(&mut app);
+            app.open_job_list();
+            // running, waiting, then the one beside them
+            let ids = app.list_ids();
+            assert_eq!(ids.len(), 3);
+            assert_eq!(ids[2].0, app.perm.as_ref().unwrap().row.id);
+            press(&mut app, KeyCode::End);
+            press(&mut app, KeyCode::Delete);
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(!app.job.as_ref().unwrap().cancelling, "the copy goes on");
+            assert_eq!(app.queue.waiting(), 1);
+            assert!(app.status.as_deref().unwrap().contains("권한"));
+            assert!(app.beside()[0].cancelling);
+        }
+
+        #[test]
+        fn delete_on_the_first_row_still_cancels_the_copy_only() {
+            let (_tmp, mut app) = one_running_one_waiting();
+            let (_tx, cancel) = beside_perm(&mut app);
+            app.open_job_list();
+            press(&mut app, KeyCode::Delete);
+            assert!(app.job.as_ref().unwrap().cancelling);
+            assert!(!cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn delete_never_reaches_a_newer_change_than_the_cursor_was_on() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, _) = beside_perm(&mut app);
+            app.open_job_list();
+            tx.send(Ok(PermEnd::Done("ok".into()))).unwrap();
+            app.tick_perm();
+            let (_tx, newer) = beside_perm(&mut app);
+            press(&mut app, KeyCode::Delete);
+            assert!(!newer.load(Ordering::Relaxed));
+            assert!(app.status.as_deref().unwrap().contains("이미 끝난"));
+        }
+
+        #[test]
+        fn a_change_beside_the_queue_does_not_hold_it_up_or_count_as_waiting() {
+            let (_tmp, mut app) = fixture_job();
+            let (_tx, _cancel) = beside_perm(&mut app);
+            assert_eq!(app.queue.active(), 0);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            wait_idle(&mut app);
+            assert!(app.perm.is_some(), "the copy ran beside it");
+            // the finished copy comes after it
+            assert!(!app.list_ids()[0].1 && app.list_ids()[1].1);
+        }
+
+        #[test]
+        fn esc_stops_the_copy_first_and_says_where_the_other_is_stopped() {
+            let (_tmp, mut app) = one_running_one_waiting();
+            let (_tx, cancel) = beside_perm(&mut app);
+            app.panel_action(Action::CancelJob);
+            assert!(app.job.as_ref().unwrap().cancelling);
+            assert!(!cancel.load(Ordering::Relaxed));
+            let told = app.status.clone().unwrap();
+            assert!(
+                told.contains("작업 목록") && told.contains("Alt+J"),
+                "{told}"
+            );
+            // alone, Esc stops it
+            let (_tmp, mut app) = fixture_job();
+            let (_tx, cancel) = beside_perm(&mut app);
+            app.panel_action(Action::CancelJob);
+            assert!(cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn the_list_draws_the_jobs_beside_the_queue() {
+            let (_tmp, mut app) = fixture_job();
+            let (_tx, _cancel) = beside_perm(&mut app);
+            app.open_job_list();
+            let mut t =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let shown = |app: &mut App, t: &mut ratatui::Terminal<_>| {
+                t.draw(|f| app.draw(f)).unwrap();
+                let b: &ratatui::backend::TestBackend = t.backend();
+                b.buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .replace(' ', "")
+            };
+            let text = shown(&mut app, &mut t);
+            assert!(
+                text.contains("실행중") && text.contains("권한·링크"),
+                "{text}"
+            );
+            assert!(text.contains("chmod755x"), "{text}");
+            press(&mut app, KeyCode::Delete);
+            assert!(shown(&mut app, &mut t).contains("취소중"));
         }
 
         // ---- HDIR-162 x HDIR-174: one quit question ----
@@ -46491,6 +46678,7 @@ mod tests {
             fs::write(t.path().join("made.zip"), vec![b'x'; 10_000]).unwrap();
             let (tx, rx) = mpsc::channel();
             app.pack = Some(PackJob {
+                row: BesideRow::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 rx,
                 dest: t.path().join("made.zip"),

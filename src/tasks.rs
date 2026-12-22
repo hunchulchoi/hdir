@@ -852,9 +852,50 @@ pub fn row_text<P>(j: &Job<P>) -> String {
     )
 }
 
-/// The job list as a popup menu, the cursor on row `cursor`.
-pub fn list_menu<P>(q: &Queue<P>, cursor: usize) -> crate::menu::Menu {
-    let rows = q.rows();
+/// A job that runs beside the queue (it neither waits in it nor holds it
+/// up), as the list shows it while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    pub id: JobId,
+    pub kind: &'static str,
+    pub what: String,
+    pub cancelling: bool,
+}
+
+fn beside_text(b: &Beside) -> String {
+    use crate::ui::fit_width;
+    let state = if b.cancelling {
+        crate::i18n::t("취소 중", "cancelling")
+    } else {
+        State::Running.label()
+    };
+    format!(
+        "{} {} {} {}",
+        fit_width("-", 4),
+        fit_width(state, 14),
+        fit_width(b.kind, 10),
+        crate::dialog::middle(&b.what, 46)
+    )
+}
+
+/// The rows of the list, each with whether it is over: the running and the
+/// waiting jobs, what runs beside them, then the finished jobs.
+pub fn list_ids<P>(q: &Queue<P>, beside: &[Beside]) -> Vec<(JobId, bool)> {
+    let mut ids: Vec<_> = q
+        .rows()
+        .iter()
+        .map(|j| (j.id, j.state.finished()))
+        .collect();
+    let at = q.active();
+    ids.splice(at..at, beside.iter().map(|b| (b.id, false)));
+    ids
+}
+
+/// The job list as a popup menu, the cursor on row `cursor` of [`list_ids`].
+pub fn list_menu<P>(q: &Queue<P>, beside: &[Beside], cursor: usize) -> crate::menu::Menu {
+    let mut rows: Vec<String> = q.rows().iter().map(|j| row_text(j)).collect();
+    let at = q.active();
+    rows.splice(at..at, beside.iter().map(beside_text));
     let title = crate::tr!(
         "작업 목록 ({}) · Del 취소 · c 지우기 · Esc 닫기",
         "Jobs ({}) · Del cancel · c clear · Esc close",
@@ -863,7 +904,7 @@ pub fn list_menu<P>(q: &Queue<P>, cursor: usize) -> crate::menu::Menu {
     let items = if rows.is_empty() {
         vec![crate::i18n::t("작업 없음", "No jobs").to_string()]
     } else {
-        rows.iter().map(|j| row_text(j)).collect()
+        rows
     };
     crate::menu::Menu::new(&title, items, cursor)
 }
@@ -1663,7 +1704,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         let th = crate::theme::builtin("mdir").unwrap();
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| crate::menu::render(f, f.area(), &list_menu(q, cursor), &th))
+        t.draw(|f| crate::menu::render(f, f.area(), &list_menu(q, &[], cursor), &th))
             .unwrap();
         let buf = t.backend().buffer().clone();
         (0..h)
