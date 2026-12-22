@@ -5574,6 +5574,22 @@ impl App {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
             && self.settings.keymap.lookup(Context::Tree, &key) == Some(Action::Cancel);
+        // the page keys of the tree page through the matches; a key that is
+        // text, moves the caret, deletes, or is Ctrl+G does that
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let free = match key.code {
+            KeyCode::Char('g' | 'G') if key.modifiers.contains(KeyModifiers::CONTROL) => false,
+            KeyCode::Char(_) => chord,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Insert | KeyCode::F(_) => true,
+            _ => false,
+        };
+        let pages = match self.settings.keymap.lookup(Context::Tree, &key) {
+            Some(Action::PageUp) if free => -1,
+            Some(Action::PageDown) if free => 1,
+            _ => 0,
+        };
         let Some(tree) = self.tree.as_mut() else {
             return;
         };
@@ -5605,6 +5621,8 @@ impl App {
                     self.stop_find();
                 }
             }
+            // Home and End move the caret of the query: not the list's
+            _ if pages != 0 => tree.search_page(pages),
             // Ctrl+G: fuzzy matching on or off (fixed, like Tab; a key the
             // user gave the tree's close action keeps that job, above)
             KeyCode::Char('g' | 'G')
@@ -5616,9 +5634,6 @@ impl App {
             }
             KeyCode::Up => tree.search_step(-1),
             KeyCode::Down => tree.search_step(1),
-            // Home and End move the caret of the query: not the list's
-            KeyCode::PageUp => tree.search_page(-1),
-            KeyCode::PageDown => tree.search_page(1),
             KeyCode::Tab => {
                 tree.search_toggle_scope();
                 again = true;
@@ -24494,6 +24509,46 @@ mod tests {
             assert!(!draw_text(&mut app, 100, 24).contains("찾은 폴더"));
             let _ = root;
         }
+    }
+
+    #[test]
+    fn the_page_keys_of_the_tree_page_through_the_matches_too() {
+        let (_t, mut app, _root, _g) = find_tree(
+            "[keys.tree]\npage_down = [\"Ctrl+D\", \"d\", \"Ctrl+G\", \"Ctrl+Left\"]\npage_up = [\"F7\", \"Ctrl+U\"]\n",
+        );
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Tab);
+        type_keys(&mut app, "d-"); // `d` is text here, whatever it is bound to
+        advance(300);
+        app.tick();
+        settle_find(&mut app);
+        draw_text(&mut app, 100, 24);
+        let status = |app: &App| app.tree.as_ref().unwrap().search_status();
+        let (pos, total) = status(&app);
+        assert!(total >= 2 && pos == 1, "{pos}/{total}");
+        press_mods(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(status(&app), (total, total));
+        press(&mut app, KeyCode::F(7));
+        assert_eq!(status(&app), (1, total));
+        press_mods(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        press_mods(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(status(&app), (1, total));
+        let tree = |app: &App| app.tree.as_ref().unwrap().search_query().to_string();
+        assert_eq!(tree(&app), "d-", "asked for: not the key that clears");
+        // a caret key and Ctrl+G keep their job
+        press_mods(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(app.tree.as_ref().unwrap().search_caret(), 1);
+        assert_eq!(status(&app), (1, total));
+        press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(app.tree.as_ref().unwrap().search_fuzzy());
+        press_mods(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        advance(300);
+        app.tick();
+        settle_find(&mut app);
+        assert_eq!(status(&app), (1, total));
+        // the keys they replaced do nothing
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(status(&app), (1, total));
     }
 
     #[test]
