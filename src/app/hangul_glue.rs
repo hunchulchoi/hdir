@@ -12,7 +12,7 @@ use super::*;
 use crate::ports_view::is_cursor_action;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 /// The box on screen: the character it names, and when the last key that
@@ -285,7 +285,7 @@ impl App {
             .title_bottom(hint)
             .style(base);
         let text: Vec<Line> = lines.iter().map(|l| Line::raw(format!(" {l}"))).collect();
-        frame.render_widget(Clear, rect);
+        crate::dialog::clear(frame, rect);
         frame.render_widget(Paragraph::new(text).block(block), rect);
     }
 
