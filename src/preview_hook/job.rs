@@ -6,9 +6,10 @@
 //! outside. std gives no handle of the first thread on stable, so the
 //! process's threads are found in a system snapshot.
 //!
-//! When anything here fails the hook still runs, without a job.
+//! When anything here fails the hook still runs, without a job: then only the
+//! program itself can be ended, not what it started.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
@@ -23,14 +24,22 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
 };
 
-/// The jobs of the hooks running now, by the program's pid. Each handle is
-/// used and closed only under the lock.
-static JOBS: Mutex<Vec<(u32, OwnedHandle)>> = Mutex::new(Vec::new());
+/// What ending a hook goes through.
+enum Held {
+    /// The program and what it started.
+    Job(OwnedHandle),
+    /// No job could be had: the program alone.
+    Process(OwnedHandle),
+}
 
-fn jobs() -> MutexGuard<'static, Vec<(u32, OwnedHandle)>> {
+/// The hooks running now, by the program's pid. Each handle is used and
+/// closed only under the lock.
+static JOBS: Mutex<Vec<(u32, Held)>> = Mutex::new(Vec::new());
+
+fn jobs() -> MutexGuard<'static, Vec<(u32, Held)>> {
     JOBS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -101,18 +110,51 @@ pub(super) fn resume(child: &Child) -> bool {
     resumed
 }
 
-/// The job of one run, in [`JOBS`]. Dropped, it ends whatever is left in the
-/// job; [`Contained::release`] leaves it running.
+/// The entry of one run in [`JOBS`]. Dropped, its handle is closed, which ends
+/// whatever is left in a job; [`Contained::release`] leaves that running.
 pub(super) struct Contained {
     pid: u32,
 }
 
 impl Contained {
+    /// Lists `child` with its job, or else with a handle to itself.
+    fn list(child: &Child, job: Option<OwnedHandle>) -> Option<Contained> {
+        let held = match job {
+            Some(job) => Held::Job(job),
+            None => Held::Process(child.as_handle().try_clone_to_owned().ok()?),
+        };
+        jobs().push((child.id(), held));
+        Some(Contained { pid: child.id() })
+    }
+
     /// The command ended by itself: what it left running stays, as on unix.
     pub(super) fn release(self) {
-        if let Some((_, job)) = jobs().iter().find(|(p, _)| *p == self.pid) {
-            set_limits(job, 0);
+        self.release_with(|job| set_limits(job, 0));
+    }
+
+    /// [`Contained::release`] with the step that can fail given by the caller.
+    pub(super) fn release_with(self, clear: impl FnOnce(&OwnedHandle) -> bool) {
+        let mut list = jobs();
+        let Some(i) = list.iter().position(|(p, _)| *p == self.pid) else {
+            return;
+        };
+        let (_, held) = list.remove(i);
+        if let Held::Job(job) = held
+            && !clear(&job)
+        {
+            // closing it would end what is to stay: it is left open, and
+            // goes with hdir
+            std::mem::forget(job);
         }
+        // before `self` is dropped, which takes the lock again
+        drop(list);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_job(&self) -> bool {
+        jobs()
+            .iter()
+            .any(|(p, h)| *p == self.pid && matches!(h, Held::Job(_)))
     }
 }
 
@@ -122,11 +164,17 @@ impl Drop for Contained {
     }
 }
 
-/// Ends everything in the job of `pid`, if it has one.
+/// Ends the hook of `pid`, if it is listed: its whole job, or without one the
+/// program.
 pub(super) fn terminate(pid: u32) {
-    if let Some((_, job)) = jobs().iter().find(|(p, _)| *p == pid) {
-        // SAFETY: the job is open while it is in the list and we hold it
-        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+    if let Some((_, held)) = jobs().iter().find(|(p, _)| *p == pid) {
+        // SAFETY: the handle is open while it is in the list and we hold it
+        unsafe {
+            match held {
+                Held::Job(job) => TerminateJobObject(job.as_raw_handle(), 1),
+                Held::Process(process) => TerminateProcess(process.as_raw_handle(), 1),
+            };
+        }
     }
 }
 
@@ -153,11 +201,10 @@ pub(super) fn spawn_with(
         drop(job);
         let _ = child.kill();
         let _ = child.wait();
-        return Ok((cmd.creation_flags(0).spawn()?, None));
+        let child = cmd.creation_flags(0).spawn()?;
+        let contained = Contained::list(&child, None);
+        return Ok((child, contained));
     }
-    let contained = job.map(|job| {
-        jobs().push((child.id(), job));
-        Contained { pid: child.id() }
-    });
+    let contained = Contained::list(&child, job);
     Ok((child, contained))
 }

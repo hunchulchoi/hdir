@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::job;
-use super::{Caps, RunError, kill_pids, run_argv};
+use super::{Caps, RunError, kill_live, kill_pids, run_argv, run_argv_with};
 
 /// Waited for at most; reached only when something is wrong.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -54,12 +54,23 @@ fn helper() {
                 let argv: Vec<_> = helper_argv("print", None);
                 run_argv(&argv, PATIENCE, Caps::DEFAULT, &AtomicBool::new(false)).unwrap();
             };
+            // far fewer than the runs: one handle left per run shows
+            const SLACK: u32 = 5;
             (0..5).for_each(|_| once());
-            let before = handle_count();
+            let before = settled_handle_count();
             (0..30).for_each(|_| once());
             // the reader threads' handles go a moment after the run
-            wait_until("the handles to be closed", || handle_count() < before + 15);
+            let what = format!("the handles to return to {before} (+{SLACK})");
+            wait_until(&what, || handle_count() <= before + SLACK);
             println!("handles-ok");
+        }
+        // alone in its process: `kill_live` ends every hook there is
+        "kill-live" => {
+            let r = start_waiting_hook();
+            kill_live();
+            assert!(r.grandchild.ends_within(PATIENCE));
+            assert_eq!(r.worker.join().unwrap(), Err(RunError::Exit(Some(1))));
+            println!("kill-live-ok");
         }
         other => panic!("unknown mode {other}"),
     }
@@ -94,6 +105,19 @@ fn handle_count() -> u32 {
     let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) };
     assert_ne!(ok, 0);
     n
+}
+
+/// The count once it has held still for a while.
+fn settled_handle_count() -> u32 {
+    let (mut last, mut same) = (handle_count(), 0);
+    wait_until("the handle count to settle", || {
+        std::thread::sleep(Duration::from_millis(50));
+        let n = handle_count();
+        same = if n == last { same + 1 } else { 0 };
+        last = n;
+        same >= 10
+    });
+    last
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -147,19 +171,32 @@ fn pid_file(dir: &tempfile::TempDir) -> PathBuf {
 struct Running {
     worker: std::thread::JoinHandle<Result<super::Captured, RunError>>,
     cancel: Arc<AtomicBool>,
+    /// Set: the hook's clock jumps past its timeout.
+    expire: Arc<AtomicBool>,
     child_pid: u32,
     _child: Proc,
     grandchild: Proc,
     _dir: tempfile::TempDir,
 }
 
-fn start_waiting_hook(timeout: Duration) -> Running {
+fn start_waiting_hook() -> Running {
+    // never reached by the program's start, however slow the machine
+    const TIMEOUT: Duration = Duration::from_secs(3600);
     let dir = tempfile::tempdir().unwrap();
     let file = pid_file(&dir);
     let argv = helper_argv("parent-waits", Some(&file));
     let cancel = Arc::new(AtomicBool::new(false));
     let c2 = Arc::clone(&cancel);
-    let worker = std::thread::spawn(move || run_argv(&argv, timeout, Caps::DEFAULT, &c2));
+    let expire = Arc::new(AtomicBool::new(false));
+    let e2 = Arc::clone(&expire);
+    let worker = std::thread::spawn(move || {
+        let now = || {
+            let late = e2.load(Ordering::SeqCst);
+            Instant::now() + if late { TIMEOUT * 2 } else { Duration::ZERO }
+        };
+        let try_wait = std::process::Child::try_wait;
+        run_argv_with(&argv, TIMEOUT, Caps::DEFAULT, &c2, try_wait, now)
+    });
     let mut pids = None;
     wait_until("the grandchild", || {
         pids = read_pids(&file);
@@ -173,6 +210,7 @@ fn start_waiting_hook(timeout: Duration) -> Running {
     Running {
         worker,
         cancel,
+        expire,
         child_pid,
         _child: Proc::open(child_pid),
         grandchild: Proc::open(grandchild_pid),
@@ -182,8 +220,8 @@ fn start_waiting_hook(timeout: Duration) -> Running {
 
 #[test]
 fn a_timed_out_hook_takes_its_grandchild_with_it() {
-    // long enough for the hook to start its grandchild on a slow machine
-    let r = start_waiting_hook(Duration::from_secs(20));
+    let r = start_waiting_hook();
+    r.expire.store(true, Ordering::SeqCst);
     assert_eq!(r.worker.join().unwrap(), Err(RunError::Timeout));
     assert!(r.grandchild.ends_within(PATIENCE));
     assert!(!job::holds(r.child_pid), "the job is closed with the run");
@@ -191,7 +229,7 @@ fn a_timed_out_hook_takes_its_grandchild_with_it() {
 
 #[test]
 fn a_cancelled_hook_takes_its_grandchild_with_it() {
-    let r = start_waiting_hook(PATIENCE * 3);
+    let r = start_waiting_hook();
     r.cancel.store(true, Ordering::SeqCst);
     assert_eq!(r.worker.join().unwrap(), Err(RunError::Cancelled));
     assert!(r.grandchild.ends_within(PATIENCE));
@@ -199,11 +237,16 @@ fn a_cancelled_hook_takes_its_grandchild_with_it() {
 
 #[test]
 fn killing_a_live_hook_ends_its_grandchild() {
-    let r = start_waiting_hook(PATIENCE * 3);
+    let r = start_waiting_hook();
     // what `kill_live` does when hdir ends, for this hook only
     kill_pids(&[r.child_pid]);
     assert!(r.grandchild.ends_within(PATIENCE));
-    assert!(r.worker.join().unwrap().is_err());
+    assert_eq!(r.worker.join().unwrap(), Err(RunError::Exit(Some(1))));
+}
+
+#[test]
+fn kill_live_ends_a_running_hook_and_its_grandchild() {
+    helper_passes("kill-live", "kill-live-ok");
 }
 
 #[test]
@@ -247,7 +290,7 @@ fn spawned_waiting(
 fn closing_the_job_ends_the_whole_tree() {
     // what the system does with the handle when hdir is gone
     let (mut child, contained, c, g) = spawned_waiting(|cmd| job::spawn(cmd).unwrap());
-    assert!(contained.is_some(), "a job was made");
+    assert!(contained.as_ref().unwrap().has_job(), "a job was made");
     drop(contained);
     assert!(c.ends_within(PATIENCE) && g.ends_within(PATIENCE));
     child.wait().unwrap();
@@ -257,10 +300,13 @@ fn closing_the_job_ends_the_whole_tree() {
 fn a_hook_still_runs_when_no_job_can_be_made() {
     let (mut child, contained, c, g) =
         spawned_waiting(|cmd| job::spawn_with(cmd, |_| None, job::resume).unwrap());
-    assert!(contained.is_none());
+    assert!(!contained.as_ref().unwrap().has_job());
     assert!(!c.ends_within(Duration::from_millis(100)), "it is running");
-    child.kill().unwrap();
+    // `kill_live` and the timeout path both come through here
+    kill_pids(&[child.id()]);
+    assert!(c.ends_within(PATIENCE), "the hook itself is ended");
     child.wait().unwrap();
+    drop(contained);
     drop(g);
 }
 
@@ -274,21 +320,37 @@ fn a_hook_that_cannot_be_resumed_is_started_again_without_suspending() {
         })
         .unwrap()
     });
-    assert!(contained.is_none());
+    assert!(!contained.as_ref().unwrap().has_job());
     let first = first.expect("resume was asked");
     assert!(first.ends_within(PATIENCE), "the suspended one is ended");
     assert!(!c.ends_within(Duration::from_millis(100)), "it is running");
-    child.kill().unwrap();
+    kill_pids(&[child.id()]);
+    assert!(c.ends_within(PATIENCE), "the hook itself is ended");
     child.wait().unwrap();
+    drop(contained);
     drop(g);
 }
 
 #[test]
+fn releasing_a_job_that_keeps_its_limit_leaves_the_tree_running() {
+    let (mut child, contained, c, g) = spawned_waiting(|cmd| job::spawn(cmd).unwrap());
+    // the limit cannot be cleared: closing the handle would end everything
+    contained.unwrap().release_with(|_| false);
+    assert!(!job::holds(child.id()));
+    assert!(!g.ends_within(Duration::from_millis(500)));
+    assert!(!c.ends_within(Duration::ZERO));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn repeated_hooks_leak_no_handles() {
-    let out = command(&helper_argv("leak", None)).output().unwrap();
+    helper_passes("leak", "handles-ok");
+}
+
+/// Runs a [`helper`] that checks something in a process of its own.
+fn helper_passes(mode: &str, ok: &str) {
+    let out = command(&helper_argv(mode, None)).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && text.contains("handles-ok"),
-        "{out:?}"
-    );
+    assert!(out.status.success() && text.contains(ok), "{out:?}");
 }

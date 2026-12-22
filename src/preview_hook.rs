@@ -400,10 +400,13 @@ pub fn run_argv(
     caps: Caps,
     cancel: &AtomicBool,
 ) -> Result<Captured, RunError> {
-    run_argv_with(argv, timeout, caps, cancel, std::process::Child::try_wait)
+    let try_wait = std::process::Child::try_wait;
+    let now = std::time::Instant::now;
+    run_argv_with(argv, timeout, caps, cancel, try_wait, now)
 }
 
-/// [`run_argv`] with the way the child is looked at given by the caller.
+/// [`run_argv`] with the way the child is looked at and the clock of the
+/// timeout given by the caller.
 fn run_argv_with(
     argv: &[OsString],
     timeout: Duration,
@@ -412,6 +415,7 @@ fn run_argv_with(
     mut try_wait: impl FnMut(
         &mut std::process::Child,
     ) -> std::io::Result<Option<std::process::ExitStatus>>,
+    mut clock: impl FnMut() -> std::time::Instant,
 ) -> Result<Captured, RunError> {
     use std::io::Read;
     use std::sync::atomic::Ordering;
@@ -445,7 +449,7 @@ fn run_argv_with(
     let (mut child, job) = job::spawn(&mut cmd).map_err(spawn_error)?;
     register_live(child.id());
     let _live = Live(child.id());
-    let deadline = Instant::now() + timeout;
+    let deadline = clock() + timeout;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = sync_channel::<Vec<u8>>(8);
     // Never joined: a grandchild holding the pipe must not hold us.
@@ -464,7 +468,7 @@ fn run_argv_with(
     let mut status = None;
     let mut grace_ends: Option<Instant> = None;
     loop {
-        let now = Instant::now();
+        let now = clock();
         if cancel.load(Ordering::SeqCst) {
             kill(&mut child);
             return Err(RunError::Cancelled);
@@ -1227,6 +1231,7 @@ cmd = "cat"
                     pid = child.id();
                     Err(std::io::Error::other("wait broke"))
                 },
+                Instant::now,
             )
             .unwrap_err();
             assert_eq!(err, RunError::Spawn("wait broke".into()));
