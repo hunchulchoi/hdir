@@ -154,6 +154,8 @@ struct NdjsonView {
     /// Plain text copy of each row (for search, hscroll, and `lines()`).
     plain: Vec<String>,
     max_width: usize,
+    /// The "field filters are for JSON lines" notice was given already.
+    plain_notice_done: bool,
 }
 
 impl NdjsonView {
@@ -164,6 +166,7 @@ impl NdjsonView {
             rows: Vec::new(),
             plain: Vec::new(),
             max_width: 0,
+            plain_notice_done: false,
         };
         v.rebuild(raw_lines);
         v
@@ -623,6 +626,37 @@ impl Viewer {
             nj.filter = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         self.rebuild_ndjson();
+        self.notice = self.field_filter_notice();
+    }
+
+    /// What to tell about a field filter (`key=value`): its pattern is no
+    /// valid regex (plain lines never match), or, once per viewer, that plain
+    /// lines are matched as text.
+    fn field_filter_notice(&mut self) -> Option<String> {
+        let (Some(nj), Content::Text { lines, .. }) = (self.ndjson.as_mut(), &self.content) else {
+            return None;
+        };
+        let pat = nj.filter.as_deref()?;
+        crate::ndjson::parse_filter(pat)?;
+        if crate::ndjson::compile_plain_fallback(pat).is_none() {
+            return Some(crate::tr!(
+                "'{pat}'는 올바른 정규식이 아님: 일반 줄은 걸러지지 않음",
+                "'{pat}' is not a valid regex: plain lines never match"
+            ));
+        }
+        if nj.plain_notice_done
+            || !crate::ndjson::mostly_plain(lines.iter().take(200).map(|l| l.as_str()))
+        {
+            return None;
+        }
+        nj.plain_notice_done = true;
+        Some(
+            crate::i18n::t(
+                "필드 필터는 JSON 줄에만 적용됨: 일반 줄은 글자 그대로 찾음 (예: level!=debug도 글자로)",
+                "Field filters apply to JSON lines: plain lines are matched as text (even level!=debug)",
+            )
+            .to_string(),
+        )
     }
 
     /// Active NDJSON render mode, if this viewer is showing NDJSON.
@@ -1892,5 +1926,33 @@ mod en_tests {
         });
         logv.set_json_filter("status=500");
         assert_eq!(logv.lines(), &["ts=2 STATUS=500 boom".to_string()]);
+    }
+
+    fn text_viewer(lines: &[&str]) -> Viewer {
+        let mut v = Viewer::loading(PathBuf::from("/tmp/app.log"));
+        v.set_preview(Preview::Text {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            truncated: false,
+        });
+        v
+    }
+
+    #[test]
+    fn a_field_filter_on_a_mostly_plain_file_tells_once_and_a_bad_regex_tells_always() {
+        with_lang(Lang::En, || {
+            let mut v = text_viewer(&["a=1", "b=2", r#"{"a":1}"#]);
+            v.set_json_filter("level!=debug");
+            let n = v.notice.clone().expect("notice");
+            assert!(n.contains("plain lines are matched as text"), "{n}");
+            v.set_json_filter("level=error");
+            assert!(v.notice.is_none(), "only once");
+            v.set_json_filter("msg~[");
+            let n = v.notice.clone().expect("notice");
+            assert!(n.contains("not a valid regex"), "{n}");
+
+            let mut j = text_viewer(&[r#"{"a":1}"#, r#"{"a":2}"#, "x"]);
+            j.set_json_filter("a=1");
+            assert!(j.notice.is_none());
+        });
     }
 }

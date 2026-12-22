@@ -481,6 +481,45 @@ fn covers(ranges: &[Range<usize>], at: usize) -> bool {
     ranges.iter().any(|r| r.contains(&at))
 }
 
+/// `line` with the filter and search hits (byte ranges in the text of all its
+/// spans joined) drawn over its own styles.
+fn overlay_hits(
+    line: &Line<'static>,
+    filter: &[Range<usize>],
+    search: &[Range<usize>],
+    current: bool,
+    filter_style: Style,
+    search_style: Style,
+) -> Line<'static> {
+    if filter.is_empty() && search.is_empty() {
+        return line.clone();
+    }
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut off = 0;
+    for span in &line.spans {
+        for (b, c) in span.content.char_indices() {
+            let at = off + b;
+            let style = if covers(search, at) {
+                if current {
+                    search_style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    search_style
+                }
+            } else if covers(filter, at) {
+                filter_style
+            } else {
+                span.style
+            };
+            match out.last_mut() {
+                Some(last) if last.style == style => last.content.to_mut().push(c),
+                _ => out.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        off += span.content.len();
+    }
+    Line::from(out)
+}
+
 fn window_styled_line(
     line: &Line<'static>,
     from: usize,
@@ -586,8 +625,36 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
             && let Some(j) = crate::ndjson::parse_line(&line.text)
         {
             let styled = crate::ndjson::summary_spans(&j, base);
-            rows.push(Line::from(window_styled_line(&styled, from, w, base)));
-            continue;
+            let plain: String = styled.spans.iter().map(|s| s.content.as_ref()).collect();
+            let raw_filter = pane.core.filter_ranges(&line.text);
+            let raw_search = pane.core.search_ranges(&line.text);
+            let filter = if raw_filter.is_empty() {
+                Vec::new()
+            } else {
+                pane.core.filter_ranges(&plain)
+            };
+            let search = if raw_search.is_empty() {
+                Vec::new()
+            } else {
+                pane.core.search_ranges(&plain)
+            };
+            // A hit that the summary does not show (a key left out, a nested
+            // value) is drawn on the raw line instead, so `/` never lands on
+            // a line that shows nothing.
+            let hidden = (!raw_search.is_empty() && search.is_empty())
+                || (!raw_filter.is_empty() && filter.is_empty());
+            if !hidden {
+                let drawn = overlay_hits(
+                    &styled,
+                    &filter,
+                    &search,
+                    current == Some(row),
+                    filter_style,
+                    search_style,
+                );
+                rows.push(Line::from(window_styled_line(&drawn, from, w, base)));
+                continue;
+            }
         }
         let (filter, search) = match line.kind {
             LineKind::Text => (
@@ -1246,5 +1313,63 @@ mod tests {
         let joined = rows.join("\n");
         assert!(!joined.contains("[JSON]"), "{joined}");
         assert!(joined.contains("\"level\":\"error\""), "{joined}");
+    }
+
+    fn cell_bgs(p: &mut FollowPane, w: u16, h: u16) -> (Vec<String>, Vec<bool>) {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, Rect::new(0, 0, w, h), p, &th(), "hint"))
+            .unwrap();
+        let buf = t.backend().buffer();
+        let want = th().cursor_bg;
+        let rows = rows(buf, w, h);
+        let lit: Vec<bool> = (0..w)
+            .map(|x| (1..h).any(|y| buf[(x, y)].bg == want))
+            .collect();
+        (rows, lit)
+    }
+
+    #[test]
+    fn follow_view_search_hit_is_drawn_on_a_json_summary_row() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, "{\"level\":\"info\",\"msg\":\"find needle now\"}\n");
+        assert!(p.core.search("needle"));
+        let (rows, lit) = cell_bgs(&mut p, 60, 6);
+        let row = rows.iter().find(|r| r.contains("needle")).unwrap();
+        assert!(row.contains("[INFO] find needle now"), "{row}");
+        let x = row.to_string();
+        let x = x[..x.find("needle").unwrap()].chars().count();
+        let lit_x: Vec<usize> = (0..lit.len()).filter(|&i| lit[i]).collect();
+        assert_eq!(lit_x, (x..x + 6).collect::<Vec<_>>(), "{row}");
+    }
+
+    #[test]
+    fn follow_view_a_hit_the_summary_does_not_show_falls_back_to_the_raw_line() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        let mut o = String::from("{\"msg\":\"m\"");
+        for i in 0..9 {
+            o.push_str(&format!(",\"k{i}\":{i}"));
+        }
+        o.push_str(",\"zz\":\"needle\"}\n");
+        feed(&mut p, &o);
+        assert!(p.core.search("needle"));
+        let (rows, lit) = cell_bgs(&mut p, 120, 6);
+        let row = rows.iter().find(|r| r.contains("needle")).unwrap();
+        assert!(row.contains("\"zz\""), "{row}");
+        assert_eq!(lit.iter().filter(|&&b| b).count(), 6);
+        // the summary of the same line says that keys were left out
+        p.core.search("k3");
+        let (rows, _) = cell_bgs(&mut p, 120, 6);
+        assert!(rows.iter().any(|r| r.contains("…+2")), "{rows:?}");
+    }
+
+    #[test]
+    fn follow_view_summary_only_text_is_not_highlighted_when_the_raw_line_has_no_hit() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, "{\"level\":\"info\",\"msg\":\"hello\",\"a\":1}\n");
+        // smart case: the capitals make it case-sensitive; `[INFO]` is only in the summary
+        p.core.search("INFO");
+        let (rows, lit) = cell_bgs(&mut p, 60, 6);
+        assert!(rows.iter().any(|r| r.contains("[INFO] hello")), "{rows:?}");
+        assert!(lit.iter().all(|&b| !b), "{lit:?}");
     }
 }

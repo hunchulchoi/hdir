@@ -219,6 +219,8 @@ fn code_options(name: &str) -> (&'static [&'static str], &'static str) {
             (&["--cmd", "--remote-expr", "--remote-send"], "cSsuUlW")
         }
         "nano" => (&["--speller", "--rcfile"], "sf"),
+        // zsh: -A/-H name an array or hash, and its subscript is arithmetic
+        "stat" | "zstat" => (&[], "AH"),
         _ => (&[], ""),
     }
 }
@@ -259,11 +261,17 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
     if name == "mpv" {
         // its options take one or two dashes, and many load a script
         return args.iter().copied().find(|a| {
-            let a = a.trim_matches(['\'', '"']);
+            // the shell drops quotes and backslashes: `\--x` and `'--'x` are `--x`
+            let a: String = a
+                .chars()
+                .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                .collect();
             a.starts_with('-')
-                && ["script", "include", "conf", "ipc", "profile", "ytdl"]
-                    .iter()
-                    .any(|w| a.contains(w))
+                && [
+                    "script", "include", "conf", "ipc", "profile", "ytdl", "command",
+                ]
+                .iter()
+                .any(|w| a.contains(w))
         });
     }
     if name == "tar"
@@ -416,6 +424,17 @@ mod tests {
             ("gvim", &["-U", "x"]),
             ("mpv", &["--include=x"]),
             ("mpv", &["--input-conf=x"]),
+            ("mpv", &["--input-commands=x"]),
+            ("mpv", &["--input-commands", "x"]),
+            // sh drops the backslash and the quotes: these are the same option
+            ("mpv", &["\\--input-commands=x"]),
+            ("mpv", &["-\\-script=x"]),
+            ("mpv", &["'--'scr\\ipt=x"]),
+            ("stat", &["-A", "x"]),
+            ("stat", &["-H", "x"]),
+            ("zstat", &["-A", "x"]),
+            ("zstat", &["-H{file}"]),
+            ("zstat", &["-lA", "x"]),
             ("nano", &["-f", "x"]),
         ] {
             assert!(code_argument(name, args).is_some(), "{name} {args:?}");
@@ -429,6 +448,10 @@ mod tests {
             ("vim", &["+10", "x"]),
             ("grep", &["-c", "x"]),
             ("rg", &["-i", "x"]),
+            ("stat", &["-c", "%s", "x"]),
+            ("stat", &["-f", "%z", "x"]),
+            ("zstat", &["x"]),
+            ("mpv", &["--fs", "x"]),
         ] {
             assert_eq!(code_argument(name, args), None, "{name} {args:?}");
         }

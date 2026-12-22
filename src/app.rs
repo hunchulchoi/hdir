@@ -9,7 +9,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 
 use crate::assoc::{self, AssocRule, DefaultAction, RunMode};
 use crate::cmdline::{self, CdTarget, CmdEvent, CmdLine, History, LocationCmd};
@@ -645,6 +647,16 @@ fn place_wait_msg() -> &'static str {
 /// Whether a folder can be listed; a test can replace it.
 pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
+/// How long `cd` waits for its look-up before it goes on without it.
+const CD_WAIT: Duration = Duration::from_millis(150);
+/// `cd` look-ups running at once, replaced ones that still hang included (a
+/// dead drive never piles up threads); a further one is refused.
+const CD_LOOKUPS: usize = 4;
+
+/// Looks up where the path typed for `cd` leads (from a folder); a test can
+/// replace it.
+pub type CdLookup = Arc<dyn Fn(&Path, &Path) -> Result<cmdline::Reached, String> + Send + Sync>;
+
 /// Folders chosen for a remote panel checked at once; after that only the
 /// latest choice waits (a dead mount never piles up threads).
 const PLACE_CHECKS: usize = 4;
@@ -983,6 +995,10 @@ pub struct PreviewState {
     pub ahead_delay: Duration,
     /// A local read running this long is given up (its slot freed).
     pub stuck_after: Duration,
+    /// How far tests moved the clock of the stuck-read deadlines on, so that
+    /// they need not wait for one (nor pass one because the computer is slow).
+    #[cfg(test)]
+    pub(crate) clock_ahead: Duration,
     /// The worker reading `wanted`, while it runs.
     wanted_worker: Option<u64>,
     /// Results with another id are stale and dropped.
@@ -1014,6 +1030,8 @@ impl PreviewState {
             preloader: Preloader::default(),
             ahead_delay: Duration::from_millis(150),
             stuck_after: preview_sched::STUCK_AFTER,
+            #[cfg(test)]
+            clock_ahead: Duration::ZERO,
             wanted_worker: None,
             latest_id: 0,
             shown: None,
@@ -1021,6 +1039,14 @@ impl PreviewState {
             rx,
             cancel: Arc::default(),
         }
+    }
+
+    /// The time the stuck-read deadlines are measured by.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.clock_ahead;
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// Tell the running worker to stop; the next one starts clean.
@@ -2040,6 +2066,9 @@ pub struct App {
     cleanup_folder: Option<cleanup_glue::Folder>,
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
     cleanup_rescan: bool,
+    /// Per panel: the load that goes up from a folder a job of hdir's took
+    /// away, and what vanished there (see [`App::follow_removed`]).
+    leaving: [Option<(u64, crate::panel::Vanished)>; 2],
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -2094,6 +2123,18 @@ pub struct App {
     place_asked: Vec<PathBuf>,
     place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
+    pub cd_lookup: CdLookup,
+    pub cd_wait: Duration,
+    /// Starts the thread of a `cd` look-up.
+    pub cd_spawn: ZoxSpawn,
+    /// The `cd` still looking its path up, if any: until the user does
+    /// something else.
+    cd_pending: Option<goto_glue::CdPending>,
+    /// The goto or remote `cd` in [`BgTask`] is older than a `cd` that
+    /// waits (or waited): its answer is not wanted.
+    goto_void: bool,
+    /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
+    cd_running: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -2483,6 +2524,7 @@ impl App {
             cleanup_folder: None,
             cleanup_delete: None,
             cleanup_rescan: false,
+            leaving: [None, None],
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -2517,6 +2559,18 @@ impl App {
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
+            cd_pending: None,
+            goto_void: false,
+            cd_running: Arc::default(),
+            cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
+            cd_lookup: Arc::new(cmdline::reach),
+            // (tests take the answer at once however slow the machine is; one
+            // that is about the waiting sets its own)
+            cd_wait: if cfg!(test) {
+                Duration::from_secs(60)
+            } else {
+                CD_WAIT
+            },
             clock: std::time::SystemTime::now,
             drawn_minute: None,
             splash_wanted: false,
@@ -5943,6 +5997,20 @@ impl App {
                 self.handle_key(key);
                 true
             }
+            // (nothing else is done with these, but they are the user's)
+            Event::Paste(_) => self.cancel_cd_on_click(),
+            Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) =>
+            {
+                self.cancel_cd_on_click()
+            }
             // a key let go is activity too: a red question counts it
             Event::Key(_) => {
                 self.note_release();
@@ -5959,6 +6027,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // (a modifier alone does nothing yet)
+        let cancelled = key.kind != KeyEventKind::Release
+            && !matches!(key.code, KeyCode::Modifier(_))
+            && self.cancel_cd_on_input();
+        self.handle_user_key(key);
+        if cancelled {
+            self.say_cd_cancelled();
+        }
+    }
+
+    fn handle_user_key(&mut self, key: KeyEvent) {
         // the keyboard protocol reports some keys otherwise than the old way
         // did: bring them to the old form here, once
         // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
@@ -7596,35 +7675,25 @@ impl App {
     }
 
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
-        // `cd path` reads the disk on the UI thread, as `cd` always did (the
-        // tests and the habit of `:cd x` followed by a keypress rely on the
-        // folder being chosen at once); Ctrl+G is the one on a worker
-        let resolved = if let CdTarget::Path(p) = target {
-            // `cd file`: the file's folder, the cursor on the file (what the
-            // folder calls it is read on a worker)
-            match cmdline::reach(cwd, p) {
-                Ok(cmdline::Reached::Dir(dir)) => Ok(dir),
-                Ok(cmdline::Reached::Entry { dir, name }) => {
-                    self.spawn_local_goto(move || Ok(crate::goto::entry_landing(dir, &name)));
-                    return;
-                }
-                Ok(cmdline::Reached::Missing { err, .. }) | Err(err) => Err(err),
-            }
-        } else {
-            let prev = self.prev_dirs[self.active].as_deref();
-            cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev)
-        };
-        match resolved {
-            Ok(dir) => {
-                self.invalidate_probe();
-                let id = self.next_id();
-                let req = self
-                    .active_panel_mut()
-                    .begin_change_dir(id, dir, None, LoadKind::Enter);
-                self.dispatch(self.active, req);
-            }
+        // a typed path is looked up on the disk, which may not answer: on a
+        // worker. `cd`, `cd ~` and `cd -` read nothing.
+        if let CdTarget::Path(p) = target {
+            self.cd_to_path(cwd.to_path_buf(), p.clone());
+            return;
+        }
+        let prev = self.prev_dirs[self.active].as_deref();
+        match cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev) {
+            Ok(dir) => self.cd_enter(self.active, dir),
             Err(e) => self.status = Some(e),
         }
+    }
+
+    /// `cd` found its folder.
+    fn cd_enter(&mut self, idx: usize, dir: PathBuf) {
+        self.invalidate_probe();
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Enter);
+        self.dispatch(idx, req);
     }
 
     // ---- ssh panels (HDIR-35/43/44) ----
@@ -7874,6 +7943,7 @@ impl App {
     }
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
+        self.drop_cd(idx);
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
@@ -7931,6 +8001,7 @@ impl App {
     }
 
     fn switch_local(&mut self, idx: usize) {
+        self.drop_cd(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         if self.panels[idx].location.is_archive() {
@@ -8702,7 +8773,7 @@ impl App {
                 changed = true;
             }
         }
-        let now = Instant::now();
+        let now = self.preview.now();
         let gave_up = self.preview.workers.expire(now);
         if let Some(w) = self.preview.wanted_worker
             && gave_up.contains(&w)
@@ -8834,10 +8905,8 @@ impl App {
             .filter(|c| self.settings.preview.find(&c.path).is_none())
             .collect();
         let st = &mut self.preview;
-        let Some((r, c)) = st
-            .preloader
-            .next(&cands, &st.cache, Instant::now(), st.stuck_after)
-        else {
+        let now = st.now();
+        let Some((r, c)) = st.preloader.next(&cands, &st.cache, now, st.stuck_after) else {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
@@ -11357,6 +11426,8 @@ impl App {
     fn open_viewer_help(&mut self) {
         let mut lines = screen::help_lines_for(&self.settings.keymap, &[Context::Viewer]);
         self.add_leader_help(&mut lines, Context::Viewer);
+        lines.push(String::new());
+        lines.extend(screen::log_filter_help_lines());
         self.open_help_box(crate::i18n::t("도움말 (뷰어)", "Help (viewer)"), lines);
     }
 
@@ -12313,8 +12384,10 @@ impl App {
             let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
+            let failed = res.result.is_err();
             if self.panels[idx].finish_load(res) {
                 changed = true;
+                self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
                 // around in it and out again is not a trip somewhere else
                 if self.panels[idx].real_cwd() != before_real {
@@ -12376,6 +12449,7 @@ impl App {
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
+                self.leave_removed(idx, id, failed);
             }
         }
         // disk space trails its listing (so after it here, even when both
@@ -12393,6 +12467,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
+        let task = task | self.tick_cd();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.tick_pair()
@@ -12562,6 +12637,8 @@ impl App {
                     .filter(|(_, r)| r.is_ok())
                     .map(|(p, _)| p.clone())
                     .collect();
+                let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
+                self.follow_removed(None, &asked);
                 let ok = done.len();
                 let first = failed
                     .first()
@@ -12774,6 +12851,10 @@ impl App {
                 self.du_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
+                let session = self.panels[panel].location.session();
+                if let Some(host) = session.map(|s| s.name.clone()) {
+                    self.follow_removed(Some(&host), &paths);
+                }
                 self.reload_both();
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -13033,6 +13114,34 @@ impl App {
         }
     }
 
+    /// A job deleted or moved away `gone` on `host` (`None`: this
+    /// computer). A panel inside one of them goes to the folder above once
+    /// the reload that follows finds its folder gone (the loader looks, not
+    /// the UI thread).
+    fn follow_removed(&mut self, host: Option<&str>, gone: &[PathBuf]) {
+        for panel in &mut self.panels {
+            if panel.location.session().map(|s| s.name.as_str()) == host {
+                panel.watch_removed(gone);
+            }
+        }
+    }
+
+    /// Panel `idx` finished the load `id`; `failed`: its folder could not be
+    /// read.
+    fn leave_removed(&mut self, idx: usize, id: u64, failed: bool) {
+        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id)
+            && !failed
+        {
+            self.panels[idx].cursor_where(&gone);
+        }
+        if failed && let Some((dir, gone)) = self.panels[idx].take_folder_above() {
+            let id = self.next_id();
+            let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Parent);
+            self.leaving[idx] = Some((id, gone));
+            self.dispatch(idx, req);
+        }
+    }
+
     fn reload_both(&mut self) {
         for i in 0..2 {
             self.reload_after_op(i, None);
@@ -13188,11 +13297,14 @@ impl App {
         ) {
             self.dialog = None;
         }
-        let (paths, exact) = self
+        let (paths, exact, host) = self
             .queue
             .get(job.id)
-            .map(|j| (j.meta.paths.clone(), j.meta.exact))
+            .map(|j| (j.meta.paths.clone(), j.meta.exact, j.meta.host.clone()))
             .unwrap_or_default();
+        if matches!(job.kind, JobKind::Delete | JobKind::Move) {
+            self.follow_removed(host.as_deref(), &paths);
+        }
         let end = ending(exact, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
@@ -32345,6 +32457,36 @@ mod tests {
         }
 
         #[test]
+        fn a_server_reached_and_left_again_drops_a_waiting_cd() {
+            let (t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            app.cd_wait = Duration::ZERO;
+            app.cd_lookup = Arc::new(move |cwd, p| {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                crate::cmdline::reach(cwd, p)
+            });
+            submit(&mut app, "cd adir");
+            assert!(app.cd_waiting());
+            // (no key from here on)
+            app.connect_by_name(0, "prod", None);
+            wait_remote(&mut app);
+            assert!(app.panels[0].location.is_remote());
+            assert!(!app.cd_waiting());
+            app.switch_local(0);
+            release.send(()).unwrap();
+            let start = Instant::now();
+            while app.cd_running() > 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "no end");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            wait_remote(&mut app);
+            assert_eq!(app.panels[0].cwd, root);
+            drop(t);
+        }
+
+        #[test]
         fn following_a_log_on_a_remote_panel_opens_a_pane_on_that_server() {
             let (_t, mut app, _f) = env();
             connect_prod(&mut app);
@@ -47114,6 +47256,9 @@ mod tests {
     #[path = "cleanup_tests.rs"]
     mod cleanup_view_app;
 
+    #[path = "cursor_tests.rs"]
+    mod cursor_after_delete;
+
     #[path = "monitor_tests.rs"]
     mod monitor_pane;
 
@@ -47564,6 +47709,22 @@ mod tests {
             assert_eq!(req.focus, Some(OsString::from("sub dir")));
             assert!(app.panels[0].location.is_remote(), "still the server");
             assert!(!app.du.as_ref().unwrap().focused);
+        }
+
+        #[test]
+        fn jump_does_nothing_when_the_panel_is_on_the_same_host_as_another_user() {
+            let (_t, mut app, _f) = env();
+            let (cmd, _s, _child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            select(&mut app, "sub dir");
+            // same host and port, another login: another server for a file
+            app.panels[0].location = Location::Remote(cmd.session_at("other@example.com"));
+            let cwd = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char('o'));
+            assert_eq!(app.panels[0].cwd, cwd);
+            assert!(app.panels[0].loading.is_none());
+            assert!(app.status.is_some());
         }
 
         #[test]
