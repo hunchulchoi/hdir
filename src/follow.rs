@@ -100,6 +100,8 @@ pub struct Follow {
     cur_w: usize,
 
     filter: Option<(String, LineFilter)>,
+    /// Parsed visible lines by number (see `prime_json`).
+    json_cache: std::collections::HashMap<u64, Option<crate::ndjson::JsonLine>>,
     /// Render JSON object lines as colored one-line summaries (auto for `.jsonl`/`.ndjson`,
     /// toggled with `ToggleJson`).
     pub json_mode: bool,
@@ -186,6 +188,7 @@ impl Follow {
             cut: false,
             cur_w: 0,
             filter: None,
+            json_cache: std::collections::HashMap::new(),
             json_mode: false,
             scan_low: None,
             query: None,
@@ -517,6 +520,60 @@ impl Follow {
                 .map_or(0, |l| l.text.len())
     }
 
+    /// Parse the visible lines (`count` shown lines from `top`) that are not
+    /// parsed yet and forget every other line: a frame then costs no JSON
+    /// parsing for the lines it showed before, and the cache never holds more
+    /// than the screen. Lines are keyed by their number in the ring (never
+    /// reused), a line still being written is left out, so an entry is
+    /// valid until the line is evicted, and a follower is replaced as a whole.
+    pub fn prime_json(&mut self, top: usize, count: usize) {
+        let end = top.saturating_add(count).min(self.shown.len());
+        let seqs: Vec<u64> = (top.min(end)..end).map(|i| self.shown[i]).collect();
+        self.json_cache.retain(|k, _| seqs.binary_search(k).is_ok());
+        for seq in seqs {
+            if self.json_cache.contains_key(&seq) {
+                continue;
+            }
+            let Some(line) = seq
+                .checked_sub(self.base)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| self.lines.get(i))
+            else {
+                continue;
+            };
+            if line.open || line.kind != LineKind::Text {
+                continue;
+            }
+            self.json_cache
+                .insert(seq, crate::ndjson::parse_line(&line.text));
+        }
+    }
+
+    /// What `prime_json` found for the `i`-th shown line: `None` if it was
+    /// not looked at, `Some(None)` if it is not a JSON object.
+    pub fn json_entry(&self, i: usize) -> Option<Option<&crate::ndjson::JsonLine>> {
+        self.json_cache.get(self.shown.get(i)?).map(Option::as_ref)
+    }
+
+    /// Lines in the parse cache.
+    pub fn json_cache_len(&self) -> usize {
+        self.json_cache.len()
+    }
+
+    /// Whether a JSON filter would look at lines that are not objects too.
+    pub fn json_fallback(&self) -> bool {
+        matches!(
+            self.filter,
+            Some((
+                _,
+                LineFilter::Json {
+                    fallback: Some(_),
+                    ..
+                }
+            ))
+        )
+    }
+
     /// Lines that pass the filter.
     pub fn shown_len(&self) -> usize {
         self.shown.len()
@@ -757,6 +814,12 @@ impl Follow {
 
     /// Where the filter matches in `text` (for highlighting).
     pub fn filter_ranges(&self, text: &str) -> Vec<Range<usize>> {
+        self.filter_ranges_known(text, None)
+    }
+
+    /// Like `filter_ranges`; `is_object` is what the JSON parser said of
+    /// `text` already (`None`: not known, parse here).
+    pub fn filter_ranges_known(&self, text: &str, is_object: Option<bool>) -> Vec<Range<usize>> {
         match self.filter.as_ref() {
             Some((_, LineFilter::Regex(re))) => ranges(re, text),
             Some((
@@ -765,7 +828,7 @@ impl Follow {
                     fallback: Some(re), ..
                 },
             )) if !crate::ndjson::is_cut_json(text)
-                && crate::ndjson::parse_line(text).is_none() =>
+                && !is_object.unwrap_or_else(|| crate::ndjson::parse_line(text).is_some()) =>
             {
                 ranges(re, text)
             }
