@@ -42180,6 +42180,31 @@ mod tests {
             assert!(app.earlier_problem(&[link.join("a.txt")], None).is_some());
         }
 
+        /// HDIR-293: a blocker is named again only by a delete that touches
+        /// what it blocked, not by one that only meets the blocked job.
+        #[cfg(unix)]
+        #[test]
+        fn a_blocker_is_listed_only_for_what_it_blocked() {
+            let (tmp, mut app, _fake) = app_with_dir_and_fake_trash();
+            focus(&mut app, "a.txt");
+            confirm_to(&mut app, KeyCode::F(5), "no-such-folder"); // job 1 fails
+            wait_idle(&mut app);
+            let link = tmp.path().join("lnk");
+            std::os::unix::fs::symlink(tmp.path().join("src"), &link).unwrap();
+            let linked = link.join("a.txt");
+            let b = tmp.path().join("src/d");
+            app.queue_trash(vec![linked.clone(), b.clone()], &[]); // job 2
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Failed);
+            let ids = |app: &App, p: PathBuf| app.earlier_problem(&[p], None).map(|q| q.0);
+            assert_eq!(ids(&app, tmp.path().join("src/c 'ㄱ'")), None);
+            assert_eq!(ids(&app, b), Some(vec![2]), "b was not blocked");
+            assert_eq!(ids(&app, linked), Some(vec![2, 1]), "as written");
+            // and by the resolved path
+            let real = fs::canonicalize(tmp.path().join("src")).unwrap();
+            assert_eq!(ids(&app, real.join("a.txt")), Some(vec![2, 1]));
+        }
+
         // Lows
 
         #[test]

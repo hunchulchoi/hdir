@@ -821,6 +821,67 @@ fn after_a_delete_that_failed_it_asks_again_as_f8_does() {
     assert_eq!(fake.names(), [DMG]);
 }
 
+/// F8 and yes on the marked `name`.
+#[cfg(unix)]
+fn delete_marked(app: &mut App, name: &str) {
+    mark(app, name);
+    press(app, KeyCode::F(8));
+    press(app, KeyCode::Enter);
+}
+
+/// HDIR-293: what the worker blocked is a problem of the cleanup job too, so
+/// the next question lists it and one yes deletes.
+#[cfg(unix)]
+#[test]
+fn an_item_blocked_through_a_link_is_listed_by_the_next_question() {
+    let (_t, mut app, fake) = fixture_trash();
+    let d = downloads();
+    let other = tempfile::tempdir().unwrap();
+    let link = other.path().join("lnk");
+    std::os::unix::fs::symlink(d.path(), &link).unwrap();
+
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    fake.fail_paths
+        .lock()
+        .unwrap()
+        .insert(d.path().join(OLD), "denied".into());
+    delete_marked(&mut app, OLD); // job 1 fails
+    settle_delete(&mut app);
+    fake.fail_paths.lock().unwrap().clear();
+    press(&mut app, KeyCode::Esc);
+
+    inject(&mut app, &link);
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    assert!(view(&app).candidates()[0].path.starts_with(&link));
+    delete_marked(&mut app, OLD); // job 2: the worker blocks it
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 0);
+    let job = app.queue.get(2).unwrap();
+    assert!(job.state.problem(), "{:?}", job.state);
+    let note = job.note.clone().unwrap_or_default();
+    assert!(note.contains("#1"), "{note}");
+
+    // the blocked item is still marked
+    if selected(&app).is_empty() {
+        mark(&mut app, OLD);
+    }
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    match &app.dialog {
+        Some((_, PendingAction::CleanupTrashAfterProblem { asked, .. })) => {
+            assert_eq!(asked, &[2, 1]);
+        }
+        other => panic!("no second question: {}", other.is_some()),
+    }
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(fake.names(), [OLD]);
+}
+
 #[test]
 fn help_opens_over_the_view_and_returns_to_it() {
     let (_t, _d, mut app, _fake) = opened();
