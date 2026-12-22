@@ -536,17 +536,19 @@ fn buttons_lines(
     lines
 }
 
-/// What the keys of a red two-button question do, at two lengths.
-fn danger_hints() -> [String; 2] {
+/// What the keys of a red two-button question do, longest first. `yes` is
+/// the button `y` moves to.
+fn danger_hints(yes: &str) -> [String; 3] {
     [
         crate::tr!(
-            "←/→/Tab: 고르기   Y: 삭제 고르기   Enter: 고른 버튼   N/Esc: 취소",
-            "←/→/Tab: choose   Y: pick Delete   Enter: highlighted button   N/Esc: Cancel"
+            "←/→/Tab: 고르기   Y: {yes} 고르기   Enter: 고른 버튼   N/Esc: 취소",
+            "←/→/Tab: choose   Y: pick {yes}   Enter: highlighted button   N/Esc: Cancel"
         ),
         crate::tr!(
-            "Y: 삭제 고르기  N/Esc: 취소",
-            "Y: pick Delete  N/Esc: Cancel"
+            "Y: {yes} 고르기  N/Esc: 취소",
+            "Y: pick {yes}  N/Esc: Cancel"
         ),
+        crate::tr!("Y: 고르기  N/Esc: 취소", "Y: pick  N/Esc: Cancel"),
     ]
 }
 
@@ -686,16 +688,16 @@ fn danger_plan(
     let buttons_w =
         options.iter().map(|o| o.width() + 4).sum::<usize>() + options.len().saturating_sub(1);
     let max_w = (area.width as usize).saturating_sub(4);
+    let hints = danger_hints(options.first().map_or("", String::as_str));
     let wanted = message
         .iter()
         .map(|m| clean(m).width())
         .max()
         .unwrap_or(0)
         .max(buttons_w)
-        .max(danger_hints()[0].width());
+        .max(hints[0].width());
     let box_w = (wanted + 4).max(40).min(max_w);
     let inner_w = box_w.saturating_sub(4);
-    let hints = danger_hints();
     let hint = hints.iter().find(|h| h.width() <= inner_w)?;
     if buttons_w > inner_w {
         return None;
@@ -1769,6 +1771,30 @@ mod tests {
         let text = plan_text(&delete_dialog(), 80, 24).unwrap();
         assert!(text.contains("Y: 삭제 고르기"), "{text}");
         assert!(!text.contains("Y: 삭제   "), "{text}");
+    }
+
+    #[test]
+    fn the_hint_names_the_button_y_moves_to() {
+        let d = |label: &str| {
+            Dialog::danger_choice("t", vec!["m".into(), "name".into()], label, "취소")
+        };
+        let text = plan_text(&d("덮어쓰기"), 80, 24).unwrap();
+        assert!(text.contains("Y: 덮어쓰기 고르기"), "{text}");
+        assert!(!text.contains("삭제"), "{text}");
+        // a long name does not take away the answer where a short one fits
+        let long = "아주 긴 이름의 버튼";
+        let text = plan_text(&d(long), 40, 24).unwrap();
+        assert!(text.contains("Y: 고르기  N/Esc: 취소"), "{text}");
+    }
+
+    #[test]
+    fn the_hint_names_the_button_y_goes_to() {
+        let d = Dialog::danger_choice("t", vec!["m".into()], "덮어쓰기", "취소");
+        for width in [80, 44] {
+            let text = plan_text(&d, width, 24).unwrap();
+            assert!(text.contains("Y: 덮어쓰기 고르기"), "{width}: {text}");
+            assert!(!text.contains("삭제"), "{width}: {text}");
+        }
     }
 
     // ---- the settle time, the total on the first line, hidden characters ----
