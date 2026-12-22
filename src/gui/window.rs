@@ -15,7 +15,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{Key, ModifiersState};
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use super::ending::{QuitFrom, Session, quit_asked};
@@ -124,7 +124,9 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         dumped: false,
         #[cfg(target_os = "macos")]
         menu_quit: None,
-        next_tick: Instant::now(),
+        ticker: Ticker {
+            next: Instant::now(),
+        },
         error: None,
     };
     let ran = event_loop.run_app(&mut gui);
@@ -152,6 +154,38 @@ fn handle_until<E>(
     changed
 }
 
+/// When [`crate::app::App::tick`] runs next.
+struct Ticker {
+    next: Instant,
+}
+
+impl Ticker {
+    /// Whether a tick is due at `now`; if so the next one is [`TICK`] later.
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + TICK;
+        true
+    }
+}
+
+/// The display scale changed: the renderer gets the font size for it. Gives
+/// the event that tells the app the grid of a `size` window, if it changed.
+fn rescaled(terminal: &mut Terminal<Raster>, scale: f64, size: (u32, u32)) -> Option<Event> {
+    let cell = terminal.backend_mut().rescale(grid::font_px(scale))?;
+    let Ok(()) = terminal.clear();
+    grid::resize_event(size.0, size.1, cell)
+}
+
+/// The events after which a due tick runs, besides `about_to_wait`.
+fn runs_tick(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::RedrawRequested
+    )
+}
+
 struct Gui<'a> {
     session: &'a mut Session,
     /// Signals are caught while the loop runs.
@@ -171,7 +205,7 @@ struct Gui<'a> {
     /// Cmd+Q and the application menu's Quit.
     #[cfg(target_os = "macos")]
     menu_quit: Option<MenuQuit>,
-    next_tick: Instant,
+    ticker: Ticker,
     error: Option<anyhow::Error>,
 }
 
@@ -219,6 +253,41 @@ impl Gui<'_> {
         let size = window.inner_size();
         raster.resize(size.width, size.height);
         Ok((window, surface, Terminal::new(raster)?))
+    }
+
+    /// `App::tick` when it is due. Besides `about_to_wait`, the events of
+    /// [`runs_tick`] ask: Windows runs its own loop while a window is dragged
+    /// or resized, so `about_to_wait` waits for its end. (On macOS winit's run
+    /// loop observer and timer are in the common modes, so it keeps running.)
+    /// A window held still in that Windows loop sends nothing: no tick then.
+    fn tick(&mut self, now: Instant) {
+        if term::termination_requested() || self.error.is_some() {
+            return;
+        }
+        let Some(app) = self.session.app() else {
+            return;
+        };
+        if self.ticker.due(now) && app.running && app.tick() {
+            self.redraws.changed();
+        }
+    }
+
+    /// The window moved to a display with another scale.
+    fn scale_changed(&mut self, scale_factor: f64) {
+        let (Some(window), Some(terminal)) = (self.window.as_ref(), self.terminal.as_mut()) else {
+            return;
+        };
+        let size = window.inner_size();
+        let event = rescaled(terminal, scale_factor, (size.width, size.height));
+        self.cell = terminal.backend().cell_size();
+        let (min_w, min_h) = grid::min_window_px(self.cell);
+        if min_w > 0 && min_h > 0 {
+            window.set_min_inner_size(Some(PhysicalSize::new(min_w, min_h)));
+        }
+        self.redraws
+            .resized(grid::can_draw(size.width, size.height, self.cell));
+        // a `Resized` usually follows, but not when the pixel size is the same
+        self.feed(event.into_iter().collect());
     }
 
     fn feed(&mut self, events: Vec<Event>) {
@@ -334,6 +403,20 @@ fn sb_err(e: softbuffer::SoftBufferError) -> anyhow::Error {
     anyhow!("{e}")
 }
 
+/// The key as if no modifier were held.
+fn key_without_modifiers(event: &winit::event::KeyEvent) -> Key {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        event.key_without_modifiers()
+    }
+    // only macOS asks (see [`winit_keys::typed_key`])
+    #[cfg(not(target_os = "macos"))]
+    {
+        event.logical_key.clone()
+    }
+}
+
 fn load_winit_icon(preferred_size: u32) -> Option<Icon> {
     let decoded = icon::app_icon(preferred_size)?;
     Icon::from_rgba(decoded.rgba, decoded.width, decoded.height).ok()
@@ -348,6 +431,13 @@ fn window_attributes() -> WindowAttributes {
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
         attrs.with_taskbar_icon(load_winit_icon(64))
+    };
+    // Option is Alt, as hdir's keys need: no symbols and no dead keys, which
+    // the input method would otherwise keep to itself
+    #[cfg(target_os = "macos")]
+    let attrs = {
+        use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS};
+        attrs.with_option_as_alt(OptionAsAlt::Both)
     };
     attrs
 }
@@ -432,9 +522,24 @@ impl ApplicationHandler for Gui<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if runs_tick(&event) {
+            let now = Instant::now();
+            self.tick(now);
+            // `about_to_wait` may not come to ask for the picture; a redraw
+            // request is drawing already
+            if !matches!(event, WindowEvent::RedrawRequested)
+                && self.redraws.should_request(now)
+                && let Some(w) = &self.window
+            {
+                w.request_redraw();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
             WindowEvent::Occluded(false) => self.redraws.uncovered(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_changed(scale_factor);
+            }
             WindowEvent::Resized(size) => {
                 let can_draw = grid::can_draw(size.width, size.height, self.cell);
                 self.redraws.resized(can_draw);
@@ -484,7 +589,14 @@ impl ApplicationHandler for Gui<'_> {
                 {
                     return;
                 }
-                let key = winit_keys::gui_key(&event.logical_key);
+                let key = winit_keys::typed_key(
+                    &event.logical_key,
+                    &key_without_modifiers(&event),
+                    event.physical_key,
+                    self.mods.super_key(),
+                    mods,
+                    cfg!(target_os = "macos"),
+                );
                 let state = winit_keys::key_state(event.state, event.repeat);
                 self.feed(input::key_events(&key, mods, state));
             }
@@ -546,12 +658,10 @@ impl ApplicationHandler for Gui<'_> {
             return;
         }
         let now = Instant::now();
-        if now >= self.next_tick {
-            if app.tick() {
-                self.redraws.changed();
-            }
-            self.next_tick = now + TICK;
-        }
+        self.tick(now);
+        let Some(app) = self.session.app() else {
+            return;
+        };
         // edit / shell / master / run need a terminal to suspend into
         if app.cancel_pending_actions(&crate::tr!(
             "GUI에서는 아직 지원하지 않음 (HDIR-159)",
@@ -568,13 +678,14 @@ impl ApplicationHandler for Gui<'_> {
         {
             w.request_redraw();
         }
-        let wake = self.redraws.wake(now, self.next_tick);
+        let wake = self.redraws.wake(now, self.ticker.next);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fakefont::FakeFont;
     use super::*;
     use std::cell::Cell;
 
@@ -594,5 +705,87 @@ mod tests {
         assert_eq!(seen.get(), 1);
         assert!(!handle_until([1], || true, |_| panic!("not handled")));
         assert!(!handle_until([1, 2], || false, |_| false));
+    }
+
+    fn fake_terminal(scale: f64, size: (u32, u32)) -> Terminal<Raster> {
+        let px = grid::font_px(scale);
+        let cell = CellSize { w: px / 2, h: px };
+        let mut raster = Raster::new(Box::new(FakeFont::new(cell.w, cell.h)), cell);
+        raster.resize(size.0, size.1);
+        Terminal::new(raster).unwrap()
+    }
+
+    fn paint(t: &mut Terminal<Raster>) {
+        draw_frame(t, |f| {
+            f.buffer_mut()
+                .set_string(0, 0, "abc 한글", ratatui::style::Style::new());
+        });
+    }
+
+    #[test]
+    fn a_scale_change_gives_new_cells_grid_and_an_empty_glyph_cache() {
+        let size = (800, 400);
+        let mut t = fake_terminal(1.0, size);
+        paint(&mut t);
+        assert!(t.backend().cache_len() > 0);
+
+        let ev = rescaled(&mut t, 2.0, size);
+        assert_eq!(t.backend().cell_size(), CellSize { w: 20, h: 40 });
+        assert_eq!(ev, Some(Event::Resize(40, 10)));
+        assert_eq!(t.backend().cache_len(), 0, "no mask of the old scale");
+        assert_eq!(t.backend().damage(), Damage::Full);
+
+        // the Resized that follows, with the window's new pixel size
+        let size = (1600, 800);
+        t.backend_mut().resize(size.0, size.1);
+        t.clear().unwrap();
+        paint(&mut t);
+        assert_eq!(t.size().unwrap(), ratatui::layout::Size::new(80, 20));
+        let mut fresh = fake_terminal(2.0, size);
+        paint(&mut fresh);
+        assert_eq!(t.backend().pixels(), fresh.backend().pixels());
+    }
+
+    #[test]
+    fn a_scale_change_back_and_an_unchanged_size_still_redraw_right() {
+        let size = (800, 400);
+        let mut t = fake_terminal(2.0, size);
+        paint(&mut t);
+        // no Resized follows when the window keeps its pixel size
+        let ev = rescaled(&mut t, 1.0, size);
+        assert_eq!(ev, Some(Event::Resize(80, 20)));
+        paint(&mut t);
+        let mut fresh = fake_terminal(1.0, size);
+        paint(&mut fresh);
+        assert_eq!(t.backend().pixels(), fresh.backend().pixels());
+    }
+
+    #[test]
+    fn a_resize_a_move_and_a_redraw_run_a_due_tick() {
+        let at = winit::dpi::PhysicalPosition::new(10, 20);
+        assert!(runs_tick(&WindowEvent::Resized(PhysicalSize::new(
+            800, 600
+        ))));
+        assert!(runs_tick(&WindowEvent::RedrawRequested));
+        // Windows sends only this while the title bar is dragged
+        assert!(runs_tick(&WindowEvent::Moved(at)));
+        assert!(!runs_tick(&WindowEvent::Focused(true)));
+        assert!(!runs_tick(&WindowEvent::CloseRequested));
+    }
+
+    #[test]
+    fn a_tick_is_due_once_per_interval_however_often_it_is_asked() {
+        let start = Instant::now();
+        let mut ticker = Ticker { next: start };
+        assert!(ticker.due(start));
+        for ms in [0, 1, 20, 49] {
+            assert!(!ticker.due(start + Duration::from_millis(ms)), "{ms} ms");
+        }
+        assert_eq!(ticker.next, start + TICK, "asking early does not move it");
+        assert!(ticker.due(start + TICK));
+        // a long stall gives one tick, not a burst
+        let late = start + Duration::from_secs(5);
+        assert!(ticker.due(late));
+        assert!(!ticker.due(late));
     }
 }
