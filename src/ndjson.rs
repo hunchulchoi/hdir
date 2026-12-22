@@ -104,6 +104,8 @@ pub struct JsonLine {
     pub level: Option<Level>,
     pub message: Option<String>,
     pub extras: Vec<(String, String)>,
+    /// Keys left out of `extras` by the cap (shown as `…+N`).
+    pub extras_omitted: usize,
     pub value: Value,
 }
 
@@ -117,6 +119,30 @@ pub fn is_jsonl_path(path: &Path) -> bool {
 /// Fast check: does `line` look like a JSON object after optional UTF-8 BOM and whitespace?
 fn strip_bom_and_ws(line: &str) -> &str {
     line.strip_prefix('\u{FEFF}').unwrap_or(line).trim()
+}
+
+/// Whether the line starts (after BOM and whitespace) with `{`, whatever its
+/// length: a line like that that does not parse is a damaged JSON record, not
+/// plain text.
+pub fn looks_like_json_object(line: &str) -> bool {
+    strip_bom_and_ws(line).starts_with('{')
+}
+
+/// Whether most of the sampled non-empty lines are plain text (do not start
+/// with `{`). Used to tell the user what a field filter does on such a log.
+pub fn mostly_plain<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut plain, mut json) = (0usize, 0usize);
+    for l in lines {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if looks_like_json_object(l) {
+            json += 1;
+        } else {
+            plain += 1;
+        }
+    }
+    plain > json
 }
 
 fn starts_like_object(line: &str) -> bool {
@@ -233,13 +259,15 @@ pub fn parse_line(raw: &str) -> Option<JsonLine> {
     }
 
     let mut extras = Vec::new();
+    let mut extras_omitted = 0;
     for (k, v) in obj {
         if Some(k.as_str()) == ts_key || Some(k.as_str()) == lvl_key || Some(k.as_str()) == msg_key
         {
             continue;
         }
         if extras.len() >= MAX_SUMMARY_EXTRAS {
-            break;
+            extras_omitted += 1;
+            continue;
         }
         extras.push((sanitize(k), scalar_string(v)));
     }
@@ -249,6 +277,7 @@ pub fn parse_line(raw: &str) -> Option<JsonLine> {
         level,
         message,
         extras,
+        extras_omitted,
         value,
     })
 }
@@ -276,6 +305,12 @@ pub fn summary_plain(j: &JsonLine) -> String {
         out.push('=');
         out.push_str(v);
     }
+    if j.extras_omitted > 0 {
+        if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push_str(&format!("…+{}", j.extras_omitted));
+    }
     out
 }
 
@@ -299,6 +334,12 @@ pub fn summary_spans(j: &JsonLine, base: Style) -> Line<'static> {
         }
         spans.push(Span::styled(format!("{k}="), base.fg(Color::Cyan)));
         spans.push(Span::styled(v.clone(), muted));
+    }
+    if j.extras_omitted > 0 {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" ", base));
+        }
+        spans.push(Span::styled(format!("…+{}", j.extras_omitted), muted));
     }
     if spans.is_empty() {
         spans.push(Span::styled("{}".to_string(), muted));
@@ -368,11 +409,14 @@ fn split_filter_tokens(expr: &str) -> Vec<String> {
             let can_open_quote = (c == '"' || c == '\'')
                 && (cur.is_empty() || cur.ends_with('=') || cur.ends_with('~'));
             if can_open_quote {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == c) {
-                    for &ch in &chars[i + 1..i + 1 + rel_end] {
-                        cur.push(ch);
-                    }
-                    i += rel_end + 2;
+                // The closing quote must end the token (followed by whitespace or the end),
+                // so an apostrophe inside the value (`msg~'it's broken'`) stays literal.
+                let close = (i + 1..n).find(|&j| {
+                    chars[j] == c && chars.get(j + 1).is_none_or(|n| n.is_ascii_whitespace())
+                });
+                if let Some(end) = close {
+                    cur.extend(&chars[i + 1..end]);
+                    i = end + 1;
                     continue;
                 }
                 // Unmatched quote: keep literal
@@ -504,7 +548,9 @@ fn value_eq(actual: &Value, want: &str, is_level: bool) -> bool {
         Value::Number(n) => n.to_string() == want,
         Value::Bool(b) => b.to_string().eq_ignore_ascii_case(want),
         Value::Null => want.eq_ignore_ascii_case("null"),
-        _ => actual == want,
+        // An array matches when any element does (`tags=db` on `"tags":["db","slow"]`).
+        Value::Array(a) => a.iter().any(|e| value_eq(e, want, false)),
+        _ => false,
     }
 }
 
@@ -544,7 +590,8 @@ impl FieldFilter {
 
     /// Evaluate a parsed JSON line against this field filter, or fall back to
     /// `fallback` (case-insensitive regex) for non-JSON lines.
-    /// A valid JSON object that fails the field filter is NEVER passed to `fallback`.
+    /// A valid JSON object that fails the field filter is NEVER passed to `fallback`;
+    /// neither is a line that starts with `{` but does not parse (cut or damaged).
     pub fn matches_or_fallback(
         &self,
         raw: &str,
@@ -553,6 +600,10 @@ impl FieldFilter {
     ) -> bool {
         if let Some(j) = parsed {
             self.matches_value(&j.value)
+        } else if looks_like_json_object(raw) {
+            // A damaged or oversized JSON record is not plain text: no field
+            // condition can be decided on it, so it never matches.
+            false
         } else {
             fallback.is_some_and(|re| re.is_match(raw))
         }
@@ -715,5 +766,71 @@ mod tests {
             }
         }
         assert_eq!(hits, 1000);
+    }
+
+    #[test]
+    fn a_quote_closes_only_at_the_end_of_a_token() {
+        let f = parse_filter("msg~'it's broken' level=error").unwrap();
+        assert_eq!(f.clauses.len(), 2);
+        assert_eq!(f.clauses[0].op, Op::Contains("it's broken".into()));
+        let g = parse_filter(r#"msg="a b""#).unwrap();
+        assert_eq!(g.clauses[0].op, Op::Eq("a b".into()));
+    }
+
+    #[test]
+    fn eq_matches_an_array_when_any_element_equals_and_ne_is_its_opposite() {
+        let v: Value = serde_json::from_str(r#"{"tags":["db","Slow"],"n":[1,2]}"#).unwrap();
+        assert!(parse_filter("tags=slow").unwrap().matches_value(&v));
+        assert!(parse_filter("n=2").unwrap().matches_value(&v));
+        assert!(!parse_filter("tags=web").unwrap().matches_value(&v));
+        assert!(parse_filter("tags!=web").unwrap().matches_value(&v));
+        assert!(!parse_filter("tags!=db").unwrap().matches_value(&v));
+    }
+
+    #[test]
+    fn a_json_looking_line_that_does_not_parse_never_matches_a_field_filter() {
+        let f = parse_filter(".req_id").unwrap();
+        let re = compile_plain_fallback(".req_id");
+        let ok = r#"{"req_id":null}"#;
+        let cut = r#"{"msg":"x","req_id":"abc","more":"yyyy…"#;
+        let big = format!(r#"{{"req_id":"{}"}}"#, "a".repeat(MAX_JSON_LINE_BYTES));
+        for raw in [ok, cut, big.as_str(), "  \u{FEFF}{broken"] {
+            let parsed = parse_line(raw);
+            assert!(
+                !f.matches_or_fallback(raw, parsed.as_ref(), re.as_ref()),
+                "{raw:.40}"
+            );
+        }
+        // a plain line still uses the fallback
+        assert!(f.matches_or_fallback("plain req_id here", None, re.as_ref()));
+    }
+
+    #[test]
+    fn summary_says_how_many_keys_the_cap_left_out() {
+        let mut o = String::from(r#"{"msg":"m""#);
+        for i in 0..12 {
+            o.push_str(&format!(r#","k{i:02}":{i}"#));
+        }
+        o.push('}');
+        let j = parse_line(&o).unwrap();
+        assert_eq!(j.extras.len(), 8);
+        assert_eq!(j.extras_omitted, 4);
+        assert!(summary_plain(&j).ends_with(" …+4"));
+        let text: String = summary_spans(&j, Style::default())
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert!(text.ends_with(" …+4"), "{text}");
+        let few = parse_line(r#"{"msg":"m","a":1}"#).unwrap();
+        assert_eq!(few.extras_omitted, 0);
+        assert!(!summary_plain(&few).contains('…'));
+    }
+
+    #[test]
+    fn mostly_plain_counts_lines_that_do_not_start_with_a_brace() {
+        assert!(mostly_plain(["a=1", "b=2", r#"{"a":1}"#, ""]));
+        assert!(!mostly_plain([r#"{"a":1}"#, "x", "{broken"]));
+        assert!(!mostly_plain(["", "  "]));
     }
 }

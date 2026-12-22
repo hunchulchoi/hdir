@@ -2868,6 +2868,33 @@ mod follow_keys_tests {
     }
 
     #[test]
+    fn the_viewer_and_follow_contexts_bind_capital_j_and_f_for_the_json_log_view() {
+        let km = Keymap::preset("mdir").unwrap();
+        for ctx in [Context::Viewer, Context::Follow] {
+            assert_eq!(
+                look(&km, ctx, KeyCode::Char('J'), NONE),
+                Some(Action::ToggleJson),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                look(&km, ctx, KeyCode::Char('J'), SHIFT),
+                Some(Action::ToggleJson),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                look(&km, ctx, KeyCode::Char('f'), NONE),
+                Some(Action::FollowFilter),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                look(&km, ctx, KeyCode::Char('f'), KeyModifiers::CONTROL),
+                Some(Action::FollowFilter),
+                "{ctx:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_follow_actions_have_config_names_and_the_follow_section_remaps() {
         for (name, a) in [
             ("follow_log", Action::FollowLog),
