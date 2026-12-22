@@ -2742,8 +2742,24 @@ impl App {
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
+        let unsaved = self.restore.report.as_deref();
+        let unsaved = unsaved.and_then(crate::restore::take_report);
+        if let Some(e) = &unsaved {
+            let note = crate::tr!(
+                "마지막 위치를 저장하지 못했습니다: {e}",
+                "The last place was not saved: {e}"
+            );
+            self.status = Some(match self.status.take() {
+                Some(s) => format!("{note} · {s}"),
+                None => note,
+            });
+        }
         // a warning needs to be read: it wins over the start screen
-        if self.splash_wanted && self.settings.splash && self.settings.warnings.is_empty() {
+        if self.splash_wanted
+            && self.settings.splash
+            && self.settings.warnings.is_empty()
+            && unsaved.is_none()
+        {
             self.show_splash(crate::splash::SHOW_FOR);
         }
     }
@@ -3573,6 +3589,11 @@ impl App {
         if !self.settings.restore.applies(run.program) {
             return;
         }
+        let swept = dir.clone();
+        // nobody waits for it; a thread that cannot start leaves the files
+        let _ = std::thread::Builder::new()
+            .name("hdir-restore-sweep".into())
+            .spawn(move || crate::restore::sweep_stale(&swept, std::time::SystemTime::now()));
         let Some(saved) = crate::restore::load(&dir) else {
             return;
         };
@@ -23045,6 +23066,40 @@ mod tests {
         }
 
         #[test]
+        fn a_choice_that_did_not_open_is_forgotten() {
+            let (t, _c, mut app) = dj_app("", None);
+            let late = t.path().join("late");
+            app.visits.visit(&late, 1_700_000_000);
+            alt_z(&mut app);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.visit_now.is_some());
+            settle_panel(&mut app);
+            app.tick();
+            assert!(app.visit_now.is_none());
+            // it is there now, and only passed through: not a chosen folder
+            fs::create_dir(&late).unwrap();
+            app.go_to_place(late.clone());
+            settle_panel(&mut app);
+            app.tick();
+            assert_eq!(app.panels[0].cwd, late);
+            assert_eq!(visited(&app, &late), Some(1.0));
+        }
+
+        #[test]
+        fn the_folder_of_a_found_files_list_is_offered() {
+            let (_t, _c, mut app) = dj_app("", None);
+            let root = app.panels[0].cwd.clone();
+            app.visits.visit(&root, 1_700_000_000);
+            alt_z(&mut app);
+            assert!(rows(&app).is_empty(), "the panel is in it");
+            press(&mut app, KeyCode::Esc);
+            let session = crate::feed::ListSession::new(root.clone(), "*.txt".into(), false, None);
+            app.panels[0].feed_list(Arc::new(session), Vec::new());
+            alt_z(&mut app);
+            assert_eq!(rows(&app), [root.display().to_string()]);
+        }
+
+        #[test]
         fn visits_are_saved_in_their_own_file_and_forgetting_is_saved_too() {
             let (t, cfg, mut app) = dj_app("", None);
             let a = t.path().join("adir");
@@ -29343,21 +29398,21 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    /// Tick until no panel is loading (5s timeout).
+    /// Tick until no panel is loading (at most 30 s, for busy computers).
     fn settle(app: &mut App) {
         let start = Instant::now();
         while app.panels.iter().any(|p| p.loading.is_some()) {
-            assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
 
-    /// Tick until the background task (if any) has been applied (5s timeout).
+    /// Tick until the background task (if any) has been applied (at most 30 s).
     fn settle_task(app: &mut App) {
         let start = Instant::now();
         while app.task.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5), "task timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "task timed out");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -38214,7 +38269,7 @@ mod tests {
         fn went_in(app: &mut App, from: &Path) -> bool {
             let start = Instant::now();
             while app.panels[0].loading.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+                assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }

@@ -20,6 +20,7 @@ fn main() -> ExitCode {
         std::env::args_os().skip(1),
         true,
         Some(startup::Program::Terminal),
+        startup::UserDirs::system(),
     ) {
         Prepared::Run(l) => l,
         Prepared::Exit(code) => return ExitCode::from(code),

@@ -801,13 +801,31 @@ mod poll_backend {
     pub const POLL_MIN: Duration = Duration::from_secs(1);
     pub const POLL_MAX: Duration = Duration::from_secs(60);
 
-    /// Time to the next look, given how long the last one took: slow
+    /// Time to the next look, given how long one takes (see [`Pace`]): slow
     /// folders (huge ones) are looked at less often. The folder is open only
     /// while it is listed, and on Windows that open handle is what refuses a
     /// rename of a parent folder: at 30 times the scan it is open about 3%
     /// of the time.
     pub fn poll_interval(scan: Duration) -> Duration {
         scan.saturating_mul(30).clamp(POLL_MIN, POLL_MAX)
+    }
+
+    /// The time to the next look from the last few: only a folder that is slow
+    /// every time is slow. One slow look among them is the computer being busy;
+    /// after it the wait is three times the look, so that a huge folder is not
+    /// kept open while the first looks at it are made.
+    #[derive(Default)]
+    pub struct Pace([Option<Duration>; 3]);
+
+    impl Pace {
+        /// The last look took `scan`: how long to wait for the next one.
+        pub fn next(&mut self, scan: Duration) -> Duration {
+            self.0.rotate_left(1);
+            self.0[2] = Some(scan);
+            // (None, a look that has not been made, is less than any time)
+            let usual = self.0.iter().min().copied().flatten().unwrap_or_default();
+            poll_interval(usual).max(scan.saturating_mul(3).min(POLL_MAX))
+        }
     }
 
     /// Unreadable entries in a row after which a listing is given up.
@@ -927,7 +945,19 @@ mod poll_backend {
         if is_remote_path(&job.path) {
             return; // not watched, and not worth a message
         }
-        let mut last = snapshot(&job.path);
+        poll_with(job, stop, snapshot);
+    }
+
+    /// [`run_poll`] with the look at the folder given (tests make slow ones).
+    pub(super) fn poll_with(
+        job: &WatchJob,
+        stop: &Receiver<()>,
+        mut look: impl FnMut(&Path) -> Option<u64>,
+    ) {
+        let mut pace = Pace::default();
+        let started = Instant::now();
+        let mut last = look(&job.path);
+        let mut interval = pace.next(started.elapsed());
         if last.is_none() {
             job.failed(FailKind::Other, "folder not readable".into());
             return;
@@ -935,12 +965,11 @@ mod poll_backend {
         if job.asked.elapsed() > CATCH_UP {
             job.changed();
         }
-        let mut interval = POLL_MIN;
         // until the sender is dropped (or sends)
         while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
             let started = Instant::now();
-            let now = snapshot(&job.path);
-            interval = poll_interval(started.elapsed());
+            let now = look(&job.path);
+            interval = pace.next(started.elapsed());
             if now != last {
                 // gone (unreadable) and back are changes like any other
                 last = now;
@@ -1511,7 +1540,7 @@ mod tests {
                 Some(other) => panic!("unexpected {other:?}"),
                 None => {}
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "no event in 5s");
+            assert!(start.elapsed() < WAIT, "no event");
         }
         w.unwatch(7);
     }
@@ -1531,7 +1560,7 @@ mod tests {
                 Some(WatchMsg::Changed(_)) => {}
                 None => std::thread::sleep(ms(20)),
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "no failure in 5s");
+            assert!(start.elapsed() < WAIT, "no failure");
         }
     }
 
@@ -1569,7 +1598,7 @@ mod tests {
                 Some(WatchMsg::Failed { .. }) => panic!("a wait is no failure"),
                 _ => {}
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "no catch-up");
+            assert!(start.elapsed() < WAIT, "no catch-up");
             std::thread::sleep(ms(20));
         }
         assert!(w.waiting.is_empty());
@@ -1688,17 +1717,21 @@ mod tests {
         settle(&mut w, QUIET);
         std::fs::remove_dir_all(&dir).unwrap();
         // the report of the vanishing is not what this test waits for
-        wait_changed(&mut w, 1, |_| {});
+        wait_changed(&mut w, 1, "the folder vanishing", |_| {});
         settle(&mut w, QUIET);
         std::fs::create_dir(&dir).unwrap();
         // the watch looks again every few seconds (the poll backend on a slow
-        // machine: every 30 scans): change a file until it has
-        wait_changed(&mut w, 1, |n| grow(&dir.join("poke"), n));
+        // machine: later, see `Pace`): change a file until it has
+        wait_changed(&mut w, 1, "the folder coming back", |n| {
+            grow(&dir.join("poke"), n)
+        });
         // ... then everything reported so far is read, for longer than any
         // backend's recheck, and a NEW file must be seen (not only the
         // message the re-registration itself sends)
         settle(&mut w, RECHECKED);
-        wait_changed(&mut w, 1, |n| grow(&dir.join("marker.txt"), n));
+        wait_changed(&mut w, 1, "a new file in the folder", |n| {
+            grow(&dir.join("marker.txt"), n)
+        });
     }
 
     /// `mv dir dir2; mkdir dir`: the watch must follow the path (the new
@@ -1741,8 +1774,57 @@ mod tests {
         settle(&mut w, QUIET);
         std::fs::remove_dir_all(&dir).unwrap();
         // no poking: only the vanishing itself may be what is reported
-        wait_changed(&mut w, 1, |_| {});
+        wait_changed(&mut w, 1, "the folder vanishing", |_| {});
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn watch_poll_only_a_folder_that_is_slow_every_time_is_looked_at_less() {
+        let mut pace = poll_backend::Pace::default();
+        let (slow, quick) = (ms(1000), ms(1));
+        let second = Duration::from_secs(1);
+        assert_eq!(pace.next(slow), second * 3, "not one after the other");
+        assert_eq!(pace.next(slow), second * 3);
+        assert_eq!(pace.next(slow), second * 30, "three in a row");
+        assert_eq!(pace.next(ms(500)), second * 15);
+        assert_eq!(pace.next(quick), second);
+        assert_eq!(pace.next(slow * 9), second * 27);
+        assert_eq!(pace.next(slow * 40), poll_backend::POLL_MAX);
+        assert_eq!(pace.next(slow * 9), poll_backend::POLL_MAX);
+    }
+
+    /// A busy computer can take seconds for one look at a small folder; the
+    /// next look must not be put off for a minute because of it.
+    #[test]
+    fn watch_poll_one_slow_look_does_not_put_off_the_next_ones() {
+        let (tx, _rx) = mpsc::channel();
+        let job = WatchJob {
+            id: 1,
+            path: std::env::temp_dir(),
+            asked: Instant::now(),
+            backend: Backend::Poll,
+            tx,
+            dirty: Arc::default(),
+        };
+        let (stop, stopped) = mpsc::channel();
+        let (looked, looks) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut n = 0;
+            poll_backend::poll_with(&job, &stopped, |_| {
+                n += 1;
+                let _ = looked.send(n);
+                if n == 2 {
+                    std::thread::sleep(ms(1500));
+                }
+                Some(0)
+            });
+        });
+        let start = Instant::now();
+        while looks.recv_timeout(Duration::from_secs(20)) != Ok(3) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no third look");
+        }
+        drop(stop);
+        thread.join().unwrap();
     }
 
     /// Listing, stat and reading must not look like changes (that would be a
@@ -1767,17 +1849,18 @@ mod tests {
         assert_eq!(w.try_recv(), None);
     }
 
-    /// Longest wait for a message: the poll backend (Windows) on a slow
-    /// runner looks late; elsewhere a broken watcher should fail fast.
+    /// Longest wait for a message: the poll backend (Windows) on a busy
+    /// computer may look as late as after [`poll_backend::POLL_MAX`];
+    /// elsewhere a broken watcher should fail fast.
     const WAIT: Duration = if cfg!(windows) {
-        Duration::from_secs(30)
+        poll_backend::POLL_MAX.saturating_add(Duration::from_secs(30))
     } else {
         Duration::from_secs(10)
     };
 
     /// Silence that means "nothing more is on its way". The poll backend
-    /// (Windows) looks every 30 scans, at least 1 s apart: this covers scans
-    /// of up to 200 ms.
+    /// (Windows) looks every 1 s, or 30 scans when all are slow: this covers
+    /// scans of up to 200 ms, and one slow one of up to 2 s.
     const QUIET: Duration = if cfg!(windows) {
         Duration::from_millis(6000)
     } else {
@@ -1815,7 +1898,8 @@ mod tests {
     /// Wait (up to [`WAIT`], returning as soon as it holds) for a change message
     /// of `id`, calling `poke(n)` every 100 ms meanwhile: a slow runner may
     /// look late, or lose an event, so the action is repeated, not awaited.
-    fn wait_changed(w: &mut NotifyWatcher, id: WatchId, mut poke: impl FnMut(u32)) {
+    /// `step` says in a failure what was waited for.
+    fn wait_changed(w: &mut NotifyWatcher, id: WatchId, step: &str, mut poke: impl FnMut(u32)) {
         let start = Instant::now();
         let mut n = 0;
         loop {
@@ -1824,10 +1908,14 @@ mod tests {
                     assert_eq!(got, id);
                     return;
                 }
-                Some(f @ WatchMsg::Failed { .. }) => panic!("watch failed: {f:?}"),
+                Some(f @ WatchMsg::Failed { .. }) => panic!("{step}: watch failed: {f:?}"),
                 None => {}
             }
-            assert!(start.elapsed() < WAIT, "nothing reported");
+            assert!(
+                start.elapsed() < WAIT,
+                "{step}: nothing reported in {:?}",
+                start.elapsed()
+            );
             if n % 5 == 0 {
                 poke(n / 5);
             }
@@ -2036,7 +2124,7 @@ mod tests {
         fn watching(dir: &Path) -> NotifyWatcher {
             let mut w = poller();
             w.watch(1, dir);
-            std::thread::sleep(ms(300));
+            std::thread::sleep(ms(1000));
             drain(&mut w);
             w
         }
@@ -2047,13 +2135,13 @@ mod tests {
             let d = t.path();
             let mut w = watching(d);
             std::fs::write(d.join("a.txt"), "1").unwrap();
-            assert!(got_change(&mut w, 5), "create");
+            assert!(got_change(&mut w, 30), "create");
             std::fs::write(d.join("a.txt"), "12345").unwrap();
-            assert!(got_change(&mut w, 5), "modify");
+            assert!(got_change(&mut w, 30), "modify");
             std::fs::rename(d.join("a.txt"), d.join("b.txt")).unwrap();
-            assert!(got_change(&mut w, 5), "rename");
+            assert!(got_change(&mut w, 30), "rename");
             std::fs::remove_file(d.join("b.txt")).unwrap();
-            assert!(got_change(&mut w, 5), "delete");
+            assert!(got_change(&mut w, 30), "delete");
         }
 
         #[test]
@@ -2090,12 +2178,12 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let mut w = watching(&dir);
             std::fs::remove_dir_all(&dir).unwrap();
-            assert!(got_change(&mut w, 5), "gone");
+            assert!(got_change(&mut w, 30), "gone");
             assert!(!got_change(&mut w, 2), "gone is said once");
             std::fs::create_dir(&dir).unwrap();
-            assert!(got_change(&mut w, 5), "back");
+            assert!(got_change(&mut w, 30), "back");
             std::fs::write(dir.join("new.txt"), "x").unwrap();
-            assert!(got_change(&mut w, 5), "and watched again");
+            assert!(got_change(&mut w, 30), "and watched again");
         }
 
         #[test]
@@ -2108,7 +2196,7 @@ mod tests {
                 if let Some(WatchMsg::Failed { id: 1, .. }) = w.try_recv() {
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "no failure");
+                assert!(start.elapsed() < Duration::from_secs(30), "no failure");
                 std::thread::sleep(ms(20));
             }
         }
@@ -2134,7 +2222,7 @@ mod tests {
             w.watch(1, t.path());
             std::thread::sleep(ms(700));
             w.unwatch(100);
-            assert!(got_change(&mut w, 5));
+            assert!(got_change(&mut w, 30));
         }
 
         /// The point of this backend: the folder is not held open, so it

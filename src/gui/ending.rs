@@ -282,6 +282,83 @@ mod tests {
         assert!(s.app().is_none());
     }
 
+    /// A window's end with `report` as the note of a failed save, and the
+    /// next start on the same folders.
+    fn end_noting(e: &Env, s: &mut Session, report: &Path) -> u8 {
+        s.app().unwrap().restore.report = Some(report.to_path_buf());
+        let code = s.end(Ok(()), || {});
+        assert!(written(&e.cwd_file), "the other steps ran");
+        code
+    }
+
+    fn next_start(e: &Env, report: &Path) -> App {
+        let start = e._t.path().join("한글 it's dir");
+        let mut app = App::new(start.clone(), start);
+        app.want_restore(startup::Program::Gui, false);
+        app.want_splash();
+        app.restore.report = Some(report.to_path_buf());
+        app.configure(Some(e.cfg.clone()), Some("truecolor"));
+        app
+    }
+
+    fn told(app: &App) -> bool {
+        app.status
+            .as_deref()
+            .is_some_and(|s| s.contains("마지막 위치를 저장하지 못했습니다"))
+    }
+
+    #[test]
+    fn a_save_that_fails_is_told_once_at_the_next_start() {
+        let (e, mut s) = env();
+        let report = e._t.path().join("cache 한글").join("report");
+        // a folder where the file goes: the rename over it fails
+        std::fs::create_dir_all(restore::file(&e.cfg)).unwrap();
+        assert_eq!(
+            end_noting(&e, &mut s, &report),
+            0,
+            "the exit is not stopped"
+        );
+        let app = next_start(&e, &report);
+        assert!(told(&app), "{:?}", app.status);
+        assert!(!app.splash_active(), "the notice is to be read");
+        assert!(!told(&next_start(&e, &report)), "only once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_config_folder_keeps_the_old_place_and_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (e, mut s) = env();
+        let report = e._t.path().join("report");
+        std::fs::create_dir_all(&e.cfg).unwrap();
+        std::fs::write(restore::file(&e.cfg), "old").unwrap();
+        let mode = |m| std::fs::set_permissions(&e.cfg, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let code = end_noting(&e, &mut s, &report);
+        let names: Vec<_> = std::fs::read_dir(&e.cfg)
+            .unwrap()
+            .map(|x| x.unwrap().file_name())
+            .collect();
+        let kept = std::fs::read_to_string(restore::file(&e.cfg)).unwrap();
+        mode(0o700).unwrap();
+        assert_eq!((code, kept.as_str()), (0, "old"));
+        assert_eq!(names, [restore::FILE], "no temporary file");
+        assert!(told(&next_start(&e, &report)));
+    }
+
+    #[test]
+    fn a_good_save_drops_an_older_note() {
+        let (e, mut s) = env();
+        let report = e._t.path().join("report");
+        std::fs::write(&report, "old failure").unwrap();
+        assert_eq!(end_noting(&e, &mut s, &report), 0);
+        assert!(!report.exists());
+    }
+
     #[test]
     fn the_menus_quit_is_the_close_button() {
         use std::time::Instant;
