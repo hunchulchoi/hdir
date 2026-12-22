@@ -27,6 +27,7 @@ use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::winit_keys;
 use crate::app::App;
+use crate::term;
 
 /// Initial size in cells.
 const COLS: u16 = 100;
@@ -100,6 +101,10 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
 /// The caller has already called [`App::configure`].
 pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
+    // Ctrl+C in the shell that started the window, a kill, a hangup: they
+    // close it like the terminal front end, rather than end the process with
+    // hook commands left running (nothing to catch on Windows)
+    term::install_signal_handlers();
     let mut gui = Gui {
         app,
         fonts: Some(fonts),
@@ -114,7 +119,10 @@ pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
         next_tick: Instant::now(),
         error: None,
     };
-    event_loop.run_app(&mut gui)?;
+    let ran = event_loop.run_app(&mut gui);
+    // the wait for uploads after this can be cut short by a second signal
+    term::remove_signal_handlers();
+    ran?;
     gui.error.map_or(Ok(()), Err)
 }
 
@@ -439,7 +447,18 @@ impl ApplicationHandler for Gui<'_> {
         }
     }
 
+    /// The last call of the loop. On macOS the app menu's Quit ends the
+    /// process without `run_app` returning: this is all that still runs.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::preview_hook::kill_live();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if term::termination_requested() {
+            self.app.terminate();
+            event_loop.exit();
+            return;
+        }
         if self.error.is_some() {
             return;
         }

@@ -16,6 +16,11 @@ use serde::Deserialize;
 
 use crate::preview::Preview;
 
+#[cfg(windows)]
+mod job;
+#[cfg(all(test, windows))]
+mod job_tests;
+
 /// Used when a rule has no `timeout_ms`.
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 /// The longest `timeout_ms` taken as sane.
@@ -284,9 +289,10 @@ impl Hook {
     }
 }
 
-/// Pids of the hook commands running now. Each is the leader of its own
-/// process group (so the terminal's signals do not reach it): when hdir
-/// ends, [`kill_live`] ends them, from the final terminal restore.
+/// Pids of the hook commands running now. On unix each is the leader of its
+/// own process group (so the terminal's signals do not reach it): when hdir
+/// ends, [`kill_live`] ends them, from the final terminal restore or when the
+/// window closes. On Windows a hook's program has a job (see `job`).
 static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn register_live(pid: u32) {
@@ -303,8 +309,9 @@ fn live_snapshot() -> Vec<u32> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Kills the process groups of `pids` (unix only: on Windows a command
-/// that outlives hdir is not reached).
+/// Kills the process groups (unix) or the jobs (Windows) of `pids`. A pid
+/// without a job (git, or a job that could not be made) is not reached here
+/// on Windows.
 pub fn kill_pids(pids: &[u32]) {
     #[cfg(unix)]
     for pid in pids {
@@ -315,7 +322,11 @@ pub fn kill_pids(pids: &[u32]) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    for pid in pids {
+        job::terminate(*pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pids;
 }
 
@@ -379,7 +390,7 @@ pub struct Captured {
 
 /// Runs `argv` (program first) with no stdin, collecting stdout up to the
 /// caps. Past the caps, past `timeout` or once `cancel` is set, the child
-/// (and on unix its process group) is killed. Blocks, but never longer than
+/// and what it started (its process group, or its job on Windows) is killed. Blocks, but never longer than
 /// `timeout`: a command that ended and left a grandchild on the pipe is
 /// given a moment to flush, then its output is taken as it is. Call it from
 /// a worker thread.
@@ -388,6 +399,19 @@ pub fn run_argv(
     timeout: Duration,
     caps: Caps,
     cancel: &AtomicBool,
+) -> Result<Captured, RunError> {
+    run_argv_with(argv, timeout, caps, cancel, std::process::Child::try_wait)
+}
+
+/// [`run_argv`] with the way the child is looked at given by the caller.
+fn run_argv_with(
+    argv: &[OsString],
+    timeout: Duration,
+    caps: Caps,
+    cancel: &AtomicBool,
+    mut try_wait: impl FnMut(
+        &mut std::process::Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
 ) -> Result<Captured, RunError> {
     use std::io::Read;
     use std::sync::atomic::Ordering;
@@ -413,7 +437,12 @@ pub fn run_argv(
         // its own group, so the kill reaches what the command started
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
+    let spawn_error = |e: std::io::Error| RunError::Spawn(e.to_string());
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn().map_err(spawn_error)?;
+    // the job is closed, ending what is left in it, unless released below
+    #[cfg(windows)]
+    let (mut child, job) = job::spawn(&mut cmd).map_err(spawn_error)?;
     register_live(child.id());
     let _live = Live(child.id());
     let deadline = Instant::now() + timeout;
@@ -445,7 +474,7 @@ pub fn run_argv(
             return Err(RunError::Timeout);
         }
         if status.is_none() {
-            match child.try_wait() {
+            match try_wait(&mut child) {
                 Ok(Some(st)) => {
                     status = Some(st);
                     grace_ends = Some(now + GRACE);
@@ -501,6 +530,10 @@ pub fn run_argv(
         return Ok(Captured { bytes, truncated });
     }
     let status = status.expect("the loop ends with the exit seen");
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.release();
+    }
     if !status.success() {
         return Err(RunError::Exit(status.code()));
     }
@@ -510,7 +543,7 @@ pub fn run_argv(
     Ok(Captured { bytes, truncated })
 }
 
-/// Kills the child (on unix its whole group) and reaps it.
+/// Kills the child and what it started, and reaps the child.
 fn kill(child: &mut std::process::Child) {
     kill_pids(&[child.id()]);
     let _ = child.kill();
@@ -1178,6 +1211,31 @@ cmd = "cat"
             kill_pids(&[c.id()]);
             let st = c.wait().unwrap();
             assert!(!st.success());
+        }
+
+        #[test]
+        fn a_failing_try_wait_ends_and_reaps_the_child_and_shows_the_error() {
+            let d = tempfile::tempdir().unwrap();
+            let (h, file) = script_hook(d.path(), "sleep 30\n", 20_000);
+            let mut pid = 0;
+            let err = run_argv_with(
+                &h.argv(&file),
+                h.timeout(),
+                Caps::DEFAULT,
+                &AtomicBool::new(false),
+                |child| {
+                    pid = child.id();
+                    Err(std::io::Error::other("wait broke"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, RunError::Spawn("wait broke".into()));
+            assert!(failure_note(&h, &err).contains("wait broke"));
+            // a zombie would still take signal 0: only a reaped child is gone
+            // SAFETY: signal 0 only asks whether the process exists
+            let gone = unsafe { libc::kill(pid as i32, 0) } == -1;
+            assert!(gone, "child {pid} was not ended and reaped");
+            assert!(!live_snapshot().contains(&pid));
         }
 
         #[test]
