@@ -125,7 +125,7 @@ pub fn parse_cd(cmd: &str, home: Option<&Path>) -> Option<CdTarget> {
 ///
 /// On Windows a path may lack only a part of its root. `D:foo` is taken from
 /// `cwd` on its own drive and from the root of any other (hdir has no current
-/// folder there, see [`drive_root`]); `\\foo` is on the drive of `cwd`.
+/// folder there, see [`drive_root`]); `\foo` is on the drive of `cwd`.
 fn join_raw(cwd: &Path, p: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -1023,7 +1023,7 @@ mod reach_tests {
         let whole = b.to_string_lossy().into_owned();
         assert_eq!(&whole[1..3], ":\\", "a drive path: {whole}");
         let (drive, rooted) = whole.split_at(2);
-        // (from a folder on the same drive that is not the current one)
+        // (from the folder that holds them, so on the same drive)
         for (typed, name) in [
             (format!("{drive}f.txt"), "f.txt"),
             (format!("{drive}dot."), "dot."),
@@ -1049,6 +1049,31 @@ mod reach_tests {
         // not there: still the folder and the name
         let gone = reach(&b, Path::new(&format!("{drive}gone."))).unwrap();
         assert!(matches!(gone, Reached::Missing { name, .. } if name == "gone."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reach_on_windows_takes_a_drive_relative_path_from_another_drive() {
+        let (_d, b) = base();
+        std::fs::write(b.join("f.txt"), "x").unwrap();
+        let whole = b.to_string_lossy().into_owned();
+        assert_eq!(&whole[1..3], ":\\", "a drive path: {whole}");
+        // `C:Users\…` seen from a folder on another drive is taken from the
+        // root of C. That folder is only text: its drive need not exist.
+        let (drive, rooted) = whole.split_at(2);
+        let other = if drive.eq_ignore_ascii_case("q:") {
+            r"R:\w"
+        } else {
+            r"Q:\w"
+        };
+        let typed = format!("{drive}{}\\f.txt", &rooted[1..]);
+        match reach(Path::new(other), Path::new(&typed)) {
+            Ok(Reached::Entry { dir, name }) => {
+                assert!(same_dir(&dir, &b), "{dir:?}");
+                assert_eq!(name, OsString::from("f.txt"));
+            }
+            got => panic!("{typed}: {got:?}"),
+        }
     }
 
     #[cfg(windows)]

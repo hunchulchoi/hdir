@@ -645,6 +645,16 @@ fn place_wait_msg() -> &'static str {
 /// Whether a folder can be listed; a test can replace it.
 pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
+/// How long `cd` waits for its look-up before it goes on without it.
+const CD_WAIT: Duration = Duration::from_millis(150);
+/// `cd` look-ups running at once, replaced ones that still hang included (a
+/// dead drive never piles up threads); a further one is refused.
+const CD_LOOKUPS: usize = 4;
+
+/// Looks up where the path typed for `cd` leads (from a folder); a test can
+/// replace it.
+pub type CdLookup = Arc<dyn Fn(&Path, &Path) -> Result<cmdline::Reached, String> + Send + Sync>;
+
 /// Folders chosen for a remote panel checked at once; after that only the
 /// latest choice waits (a dead mount never piles up threads).
 const PLACE_CHECKS: usize = 4;
@@ -2091,6 +2101,12 @@ pub struct App {
     place_asked: Vec<PathBuf>,
     place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
+    pub cd_lookup: CdLookup,
+    pub cd_wait: Duration,
+    /// The latest `cd` still looking its path up, if any.
+    cd_pending: Option<goto_glue::CdPending>,
+    /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
+    cd_running: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -2512,6 +2528,16 @@ impl App {
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
+            cd_pending: None,
+            cd_running: Arc::default(),
+            cd_lookup: Arc::new(cmdline::reach),
+            // (tests take the answer at once however slow the machine is; one
+            // that is about the waiting sets its own)
+            cd_wait: if cfg!(test) {
+                Duration::from_secs(60)
+            } else {
+                CD_WAIT
+            },
             clock: std::time::SystemTime::now,
             drawn_minute: None,
             splash_wanted: false,
@@ -7585,35 +7611,25 @@ impl App {
     }
 
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
-        // `cd path` reads the disk on the UI thread, as `cd` always did (the
-        // tests and the habit of `:cd x` followed by a keypress rely on the
-        // folder being chosen at once); Ctrl+G is the one on a worker
-        let resolved = if let CdTarget::Path(p) = target {
-            // `cd file`: the file's folder, the cursor on the file (what the
-            // folder calls it is read on a worker)
-            match cmdline::reach(cwd, p) {
-                Ok(cmdline::Reached::Dir(dir)) => Ok(dir),
-                Ok(cmdline::Reached::Entry { dir, name }) => {
-                    self.spawn_local_goto(move || Ok(crate::goto::entry_landing(dir, &name)));
-                    return;
-                }
-                Ok(cmdline::Reached::Missing { err, .. }) | Err(err) => Err(err),
-            }
-        } else {
-            let prev = self.prev_dirs[self.active].as_deref();
-            cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev)
-        };
-        match resolved {
-            Ok(dir) => {
-                self.invalidate_probe();
-                let id = self.next_id();
-                let req = self
-                    .active_panel_mut()
-                    .begin_change_dir(id, dir, None, LoadKind::Enter);
-                self.dispatch(self.active, req);
-            }
+        // a typed path is looked up on the disk, which may not answer: on a
+        // worker. `cd`, `cd ~` and `cd -` read nothing.
+        if let CdTarget::Path(p) = target {
+            self.cd_to_path(cwd.to_path_buf(), p.clone());
+            return;
+        }
+        let prev = self.prev_dirs[self.active].as_deref();
+        match cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev) {
+            Ok(dir) => self.cd_enter(self.active, dir),
             Err(e) => self.status = Some(e),
         }
+    }
+
+    /// `cd` found its folder.
+    fn cd_enter(&mut self, idx: usize, dir: PathBuf) {
+        self.invalidate_probe();
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Enter);
+        self.dispatch(idx, req);
     }
 
     // ---- ssh panels (HDIR-35/43/44) ----
@@ -12244,6 +12260,9 @@ impl App {
 
     /// Hand a panel's pending load request to the background loader.
     fn dispatch(&mut self, idx: usize, req: LoadRequest) {
+        if req.kind != LoadKind::Reload {
+            self.void_cd(idx);
+        }
         let hidden = self.panels[idx].show_hidden;
         // Local panels use the loader's default reader; remote ones list over
         // ssh, archives from their entry list. A request may read from
@@ -12382,6 +12401,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
+        let task = task | self.tick_cd();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.tick_pair()

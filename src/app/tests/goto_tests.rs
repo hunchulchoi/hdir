@@ -476,3 +476,313 @@ fn another_load_does_not_undo_the_hidden_files_of_a_goto_it_replaced() {
     settle(&mut app);
     assert!(app.panels[0].show_hidden, "kept on: the safe side");
 }
+
+// ---- HDIR-279: `cd` waits only a moment for its look-up ----
+
+/// Every `cd` look-up hangs until something is sent to the returned sender;
+/// the counter is how many were started.
+fn hang_cd(app: &mut App) -> (std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = std::sync::Mutex::new(rx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&calls);
+    app.cd_wait = Duration::ZERO;
+    app.cd_lookup = Arc::new(move |cwd, p| {
+        n.fetch_add(1, Ordering::SeqCst);
+        // (a failsafe: a `cd` that waits for this fails, it does not hang)
+        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        crate::cmdline::reach(cwd, p)
+    });
+    (tx, calls)
+}
+
+fn cd_no_wait(app: &mut App, cmd: &str) {
+    press(app, KeyCode::Char(':'));
+    type_str(app, cmd);
+    press(app, KeyCode::Enter);
+}
+
+/// The held look-up answers; wait until it was taken and the loads are done.
+fn answer_cd(app: &mut App, release: &std::sync::mpsc::Sender<()>) {
+    release.send(()).unwrap();
+    let start = Instant::now();
+    while app.cd_waiting() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    settle(app);
+}
+
+#[test]
+fn a_cd_that_hangs_leaves_the_screen_free_and_is_applied_when_it_answers() {
+    let (_t, mut app, root) = env();
+    let (release, _) = hang_cd(&mut app);
+    app.cd_wait = CD_WAIT;
+    cd_no_wait(&mut app, "cd adir");
+    assert!(app.cd_waiting(), "Enter came back before the answer");
+    assert!(app.status.clone().unwrap_or_default().contains("이동 중"));
+    assert!(at(&app, &root) && app.panels[0].loading.is_none());
+    press(&mut app, KeyCode::Down);
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root.join("adir")), "{:?}", app.panels[0].cwd);
+    assert!(app.status.is_none(), "{:?}", app.status);
+    app.cd_wait = Duration::from_secs(60);
+    app.cd_lookup = Arc::new(crate::cmdline::reach);
+    submit(&mut app, "cd -");
+    assert!(at(&app, &root));
+}
+
+#[test]
+fn a_quick_cd_is_chosen_at_once() {
+    let (_t, mut app, root) = env();
+    cd_no_wait(&mut app, "cd adir");
+    assert!(!app.cd_waiting() && app.task.is_none());
+    let asked = app.panels[0].loading.as_ref().map(|r| r.dir.clone());
+    assert!(
+        same_dir(&asked.expect("the load has begun"), &root.join("adir")),
+        "no tick was needed"
+    );
+}
+
+#[test]
+fn a_late_answer_keeps_what_cd_does_with_errors_files_and_hidden_files() {
+    let (_t, mut app, root) = env();
+    let (release, _) = hang_cd(&mut app);
+    cd_no_wait(&mut app, "cd nope");
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root));
+    let note = app.status.clone().unwrap_or_default();
+    assert!(note.starts_with("nope: "), "{note}");
+
+    cd_no_wait(&mut app, "cd \"adir/한글 'q' 파일.txt\"");
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root.join("adir")));
+    assert_eq!(on(&app), "한글 'q' 파일.txt");
+
+    cd_no_wait(&mut app, &format!("cd \"{}\"", root.join(".h").display()));
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root));
+    assert_eq!(on(&app), ".h");
+    assert!(app.panels[0].show_hidden);
+}
+
+#[test]
+fn a_late_answer_goes_to_the_panel_that_asked() {
+    let (_t, mut app, root) = env();
+    let (release, _) = hang_cd(&mut app);
+    cd_no_wait(&mut app, "cd adir/inner.txt");
+    app.active = 1;
+    // (the other panel going somewhere is not this one's business)
+    app.go_local_dir(1, root.join("bdir"));
+    settle(&mut app);
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root.join("adir")), "{:?}", app.panels[0].cwd);
+    assert_eq!(on(&app), "inner.txt");
+    assert!(same_dir(&app.panels[1].cwd, &root.join("bdir")));
+}
+
+#[test]
+fn a_late_answer_is_dropped_when_the_user_went_elsewhere() {
+    let (_t, mut app, root) = env();
+    let (release, _) = hang_cd(&mut app);
+    cd_no_wait(&mut app, "cd adir");
+    app.go_local_dir(0, root.join("bdir"));
+    settle(&mut app);
+    answer_cd(&mut app, &release);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.panels[0].cwd);
+    assert!(app.status.clone().unwrap_or_default().contains("취소"));
+}
+
+#[test]
+fn a_late_answer_is_dropped_after_a_round_trip_or_another_place_asked_for() {
+    let (_t, mut app, root) = env();
+    for case in ["there and back", "cd -", "Ctrl+G"] {
+        app.cd_wait = Duration::from_secs(60);
+        app.cd_lookup = Arc::new(crate::cmdline::reach);
+        submit(&mut app, "cd adir");
+        submit(&mut app, &format!("cd \"{}\"", root.display()));
+        let (release, _) = hang_cd(&mut app);
+        cd_no_wait(&mut app, "cd bdir");
+        let want = match case {
+            "there and back" => {
+                app.go_local_dir(0, root.join("adir"));
+                settle(&mut app);
+                app.go_local_dir(0, root.clone());
+                settle(&mut app);
+                root.clone()
+            }
+            "cd -" => {
+                cd_no_wait(&mut app, "cd -");
+                settle_loads(&mut app);
+                root.join("adir")
+            }
+            _ => {
+                // (the cursor's own folder: nothing moves)
+                press_mods(&mut app, KeyCode::Char('g'), CTRL);
+                type_str(&mut app, ".");
+                press(&mut app, KeyCode::Enter);
+                settle(&mut app);
+                root.clone()
+            }
+        };
+        answer_cd(&mut app, &release);
+        assert!(at(&app, &want), "{case}: {:?}", app.panels[0].cwd);
+        app.cd_wait = Duration::from_secs(60);
+        app.cd_lookup = Arc::new(crate::cmdline::reach);
+        submit(&mut app, &format!("cd \"{}\"", root.display()));
+    }
+}
+
+/// Like [`settle`], with a `cd` still waiting.
+fn settle_loads(app: &mut App) {
+    let start = Instant::now();
+    while app.panels.iter().any(|p| p.loading.is_some()) {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The `cd` look-ups of the folders `d1`..`d5` (made here) hang until their
+/// gate is sent `true` (`false`: the look-up panics); any other path answers.
+type Gates = std::collections::HashMap<&'static str, std::sync::mpsc::Sender<bool>>;
+
+fn hang_dead(app: &mut App, root: &Path) -> (Gates, Arc<AtomicUsize>) {
+    let (mut gates, mut held) = (Gates::new(), std::collections::HashMap::new());
+    for name in ["d1", "d2", "d3", "d4", "d5"] {
+        fs::create_dir(root.join(name)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        gates.insert(name, tx);
+        held.insert(PathBuf::from(name), rx);
+    }
+    let held = std::sync::Mutex::new(held);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&calls);
+    app.cd_lookup = Arc::new(move |cwd, p| {
+        n.fetch_add(1, Ordering::SeqCst);
+        let gate = held.lock().unwrap().remove(p);
+        if let Some(gate) = gate {
+            // (a failsafe, as in `hang_cd`)
+            let go = gate.recv_timeout(Duration::from_secs(10));
+            assert!(go != Ok(false), "look-up blew up");
+        }
+        crate::cmdline::reach(cwd, p)
+    });
+    (gates, calls)
+}
+
+/// `cd` to a dead place: not waited for.
+fn cd_dead(app: &mut App, name: &str) {
+    app.cd_wait = Duration::ZERO;
+    cd_no_wait(app, &format!("cd {name}"));
+    app.cd_wait = Duration::from_secs(60);
+}
+
+/// Wait until only `left` look-ups are running, then take what came.
+fn ended(app: &mut App, left: usize) {
+    let start = Instant::now();
+    while app.cd_running() > left {
+        assert!(start.elapsed() < Duration::from_secs(5), "no end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick();
+    settle_loads(app);
+}
+
+#[test]
+fn a_second_cd_goes_through_while_the_first_hangs_and_the_late_answer_does_nothing() {
+    let (_t, mut app, root) = env();
+    let (gates, calls) = hang_dead(&mut app, &root);
+    cd_dead(&mut app, "d1");
+    cd_no_wait(&mut app, "cd bdir");
+    assert!(!app.cd_waiting(), "the first is no longer waited for");
+    settle_loads(&mut app);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.status);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    gates["d1"].send(true).unwrap();
+    ended(&mut app, 0);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.panels[0].cwd);
+    assert!(app.status.is_none(), "without a word: {:?}", app.status);
+}
+
+#[test]
+fn the_latest_of_two_hanging_cds_is_the_one_applied() {
+    let (_t, mut app, root) = env();
+    let (gates, _) = hang_dead(&mut app, &root);
+    cd_dead(&mut app, "d1");
+    cd_dead(&mut app, "d2");
+    gates["d1"].send(true).unwrap();
+    ended(&mut app, 1);
+    assert!(at(&app, &root) && app.cd_waiting());
+    assert!(app.status.clone().unwrap_or_default().contains("이동 중"));
+    gates["d2"].send(true).unwrap();
+    ended(&mut app, 0);
+    assert!(at(&app, &root.join("d2")), "{:?}", app.panels[0].cwd);
+}
+
+#[test]
+fn a_fifth_look_up_is_refused_until_one_ends() {
+    let (_t, mut app, root) = env();
+    let (gates, calls) = hang_dead(&mut app, &root);
+    for name in ["d1", "d2", "d3", "d4"] {
+        cd_dead(&mut app, name);
+        assert!(app.cd_waiting(), "{name}");
+    }
+    cd_no_wait(&mut app, "cd bdir");
+    assert!(
+        app.status
+            .clone()
+            .unwrap_or_default()
+            .contains("작업 진행 중")
+    );
+    assert_eq!(app.cd_running(), 4);
+    assert!(at(&app, &root) && app.panels[0].loading.is_none());
+    // another place was asked for: the fourth is not applied either
+    gates["d4"].send(true).unwrap();
+    ended(&mut app, 3);
+    assert!(at(&app, &root), "{:?}", app.panels[0].cwd);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    // room again
+    cd_no_wait(&mut app, "cd bdir");
+    settle_loads(&mut app);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.status);
+}
+
+#[test]
+fn a_look_up_that_panics_frees_its_place() {
+    let (_t, mut app, root) = env();
+    let (gates, _) = hang_dead(&mut app, &root);
+    for name in ["d1", "d2", "d3", "d4"] {
+        cd_dead(&mut app, name);
+    }
+    gates["d1"].send(false).unwrap();
+    ended(&mut app, 3);
+    cd_no_wait(&mut app, "cd bdir");
+    settle_loads(&mut app);
+    assert!(at(&app, &root.join("bdir")), "{:?}", app.status);
+}
+
+#[test]
+fn cd_works_while_a_file_task_runs() {
+    let (_t, mut app, root) = env();
+    let (tx, rx) = std::sync::mpsc::channel::<BgResult>();
+    app.task = Some(BgTask {
+        rx,
+        kind: BgKind::OpenOsTrash,
+    });
+    cd_no_wait(&mut app, "cd adir");
+    settle_loads(&mut app);
+    assert!(at(&app, &root.join("adir")), "{:?}", app.status);
+    drop(tx);
+}
+
+#[test]
+fn a_look_up_that_dies_is_said_and_frees_the_slot() {
+    let (_t, mut app, root) = env();
+    app.cd_lookup = Arc::new(|_, _| panic!("look-up blew up"));
+    cd_no_wait(&mut app, "cd adir");
+    assert!(!app.cd_waiting());
+    assert!(app.status.is_some());
+    assert!(at(&app, &root));
+}

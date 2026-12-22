@@ -68,18 +68,20 @@ pub enum Landing {
 pub fn land(cwd: &Path, path: &Path) -> Result<Landing, String> {
     Ok(match crate::cmdline::reach(cwd, path)? {
         Reached::Dir(d) => Landing::Dir(d),
-        Reached::Entry { dir, name } => entry_landing(dir, &name),
+        Reached::Entry { dir, name } => entry_landing(dir, &name)?,
         Reached::Missing { dir, name, err } => Landing::Missing { dir, name, err },
     })
 }
 
 /// The file `name` of `dir` (it is there): the name as the disk spells it
-/// and whether it is hidden. Reads the disk.
-pub fn entry_landing(dir: PathBuf, name: &OsStr) -> Landing {
-    let name = on_disk_name(&dir, name);
-    let hidden = std::fs::symlink_metadata(crate::platform::exact(&dir.join(&name)))
+/// and whether it is hidden. Reads the disk. An error when the name cannot
+/// be spelled exactly (read under another spelling it could be another item).
+pub fn entry_landing(dir: PathBuf, name: &OsStr) -> Result<Landing, String> {
+    let name = on_disk_name(&dir, name)?;
+    let exact = crate::platform::try_exact(&dir.join(&name))?;
+    let hidden = std::fs::symlink_metadata(exact)
         .is_ok_and(|m| crate::panel::is_hidden(&name.to_string_lossy(), &m));
-    Landing::Entry { dir, name, hidden }
+    Ok(Landing::Entry { dir, name, hidden })
 }
 
 /// What was typed, tried in the order of [`candidates`]: the first form that
@@ -105,11 +107,14 @@ pub fn land_typed(input: &str, cwd: &Path, home: Option<&Path>) -> Result<Landin
 
 /// The entry of `dir` that `name` means: the one spelled so; else, when the
 /// disk ignores case, the one that differs in case only (when it is the only one).
-pub fn on_disk_name(dir: &Path, name: &OsStr) -> OsString {
-    let stat = |n: &OsStr| std::fs::symlink_metadata(crate::platform::exact(&dir.join(n))).is_ok();
+/// An error when the typed name cannot be spelled exactly.
+pub fn on_disk_name(dir: &Path, name: &OsStr) -> Result<OsString, String> {
+    let stat = |n: &OsStr| {
+        crate::platform::try_exact(&dir.join(n)).map(|p| std::fs::symlink_metadata(p).is_ok())
+    };
     // not there as typed: nothing to fold, whatever the disk
-    if !stat(name) {
-        return name.to_os_string();
+    if !stat(name)? {
+        return Ok(name.to_os_string());
     }
     // there as typed, and not under the other case: a disk that tells the
     // cases apart, so the typed name is the exact one (no listing needed)
@@ -126,29 +131,29 @@ pub fn on_disk_name(dir: &Path, name: &OsStr) -> OsString {
             }
         })
         .collect();
-    if flipped.as_str() == name.to_string_lossy() || !stat(OsStr::new(&flipped)) {
-        return name.to_os_string();
+    if flipped.as_str() == name.to_string_lossy() || !stat(OsStr::new(&flipped))? {
+        return Ok(name.to_os_string());
     }
     // a disk that ignores case (or one holding both spellings): list it
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return name.to_os_string();
+        return Ok(name.to_os_string());
     };
     let want = name.to_string_lossy().to_lowercase();
     let (mut like, mut count) = (None, 0);
     for e in rd.flatten() {
         let n = e.file_name();
         if n == name {
-            return n;
+            return Ok(n);
         }
         if n.to_string_lossy().to_lowercase() == want {
             like = Some(n);
             count += 1;
         }
     }
-    match like {
+    Ok(match like {
         Some(n) if count == 1 => n,
         _ => name.to_os_string(),
-    }
+    })
 }
 
 /// The path of a `file://` URL on this machine (no host, or `localhost`).
@@ -438,7 +443,7 @@ mod tests {
         let (_d, b) = tmp();
         std::fs::write(b.join("readme.md"), "x").unwrap();
         std::fs::write(b.join("Other.TXT"), "x").unwrap();
-        let on = |n: &str| on_disk_name(&b, OsStr::new(n));
+        let on = |n: &str| on_disk_name(&b, OsStr::new(n)).unwrap();
         assert_eq!(on("readme.md"), OsString::from("readme.md"));
         assert_eq!(on("nothing"), OsString::from("nothing"));
         // does this disk ignore case?
@@ -468,16 +473,16 @@ mod tests {
             let n = std::fs::read_dir(&b).unwrap().count();
             if n == 2 {
                 assert_eq!(
-                    on_disk_name(&b, OsStr::new("a.txt")),
+                    on_disk_name(&b, OsStr::new("a.txt")).unwrap(),
                     OsString::from("a.txt")
                 );
                 assert_eq!(
-                    on_disk_name(&b, OsStr::new("A.TXT")),
+                    on_disk_name(&b, OsStr::new("A.TXT")).unwrap(),
                     OsString::from("A.TXT")
                 );
                 // two that differ in case only, none exact: leave it
                 assert_eq!(
-                    on_disk_name(&b, OsStr::new("A.txt")),
+                    on_disk_name(&b, OsStr::new("A.txt")).unwrap(),
                     OsString::from("A.txt")
                 );
             }
@@ -498,6 +503,7 @@ mod tests {
             .status();
         assert!(hide.unwrap().success());
         let l = super::entry_landing(t.path().to_path_buf(), std::ffi::OsStr::new("foo."));
+        let l = l.unwrap();
         match l {
             super::Landing::Entry { name, hidden, .. } => {
                 assert_eq!(name, "Foo.");
@@ -505,5 +511,16 @@ mod tests {
             }
             _ => panic!("not an entry"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_cannot_be_addressed_exactly_is_an_error_not_another_item() {
+        // a device path has no exact spelling for `foo.`
+        let dir = std::path::Path::new(r"\\.\hdir-none\x");
+        let name = std::ffi::OsStr::new("foo.");
+        assert!(crate::platform::try_exact(&dir.join(name)).is_err());
+        assert!(super::on_disk_name(dir, name).is_err());
+        assert!(super::entry_landing(dir.to_path_buf(), name).is_err());
     }
 }
