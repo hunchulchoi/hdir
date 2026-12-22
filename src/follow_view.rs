@@ -491,6 +491,9 @@ fn overlay_hits(
     filter_style: Style,
     search_style: Style,
 ) -> Line<'static> {
+    if filter.is_empty() && search.is_empty() {
+        return line.clone();
+    }
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut off = 0;
     for span in &line.spans {
@@ -630,7 +633,11 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
             } else {
                 pane.core.filter_ranges(&plain)
             };
-            let search = pane.core.search_ranges(&plain);
+            let search = if raw_search.is_empty() {
+                Vec::new()
+            } else {
+                pane.core.search_ranges(&plain)
+            };
             // A hit that the summary does not show (a key left out, a nested
             // value) is drawn on the raw line instead, so `/` never lands on
             // a line that shows nothing.
@@ -1353,5 +1360,16 @@ mod tests {
         p.core.search("k3");
         let (rows, _) = cell_bgs(&mut p, 120, 6);
         assert!(rows.iter().any(|r| r.contains("…+2")), "{rows:?}");
+    }
+
+    #[test]
+    fn follow_view_summary_only_text_is_not_highlighted_when_the_raw_line_has_no_hit() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, "{\"level\":\"info\",\"msg\":\"hello\",\"a\":1}\n");
+        // smart case: the capitals make it case-sensitive; `[INFO]` is only in the summary
+        p.core.search("INFO");
+        let (rows, lit) = cell_bgs(&mut p, 60, 6);
+        assert!(rows.iter().any(|r| r.contains("[INFO] hello")), "{rows:?}");
+        assert!(lit.iter().all(|&b| !b), "{lit:?}");
     }
 }

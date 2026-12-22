@@ -764,7 +764,11 @@ impl Follow {
                 LineFilter::Json {
                     fallback: Some(re), ..
                 },
-            )) if !crate::ndjson::looks_like_json_object(text) => ranges(re, text),
+            )) if !crate::ndjson::is_cut_json(text)
+                && crate::ndjson::parse_line(text).is_none() =>
+            {
+                ranges(re, text)
+            }
             _ => Vec::new(),
         }
     }
@@ -1600,7 +1604,7 @@ mod tests {
             f.refilter(100);
         }
         assert_eq!(f.texts(), vec!["plain req_id"]);
-        assert!(f.filter_ranges("{\"msg\":\"req_id").is_empty());
+        assert!(f.filter_ranges("{\"msg\":\"req_id…").is_empty());
     }
 
     #[test]
@@ -1634,5 +1638,17 @@ mod tests {
         feed_str(&mut h, "a\nb\n");
         h.set_filter("a|b").unwrap();
         assert!(h.notice.is_none());
+    }
+
+    #[test]
+    fn follow_a_short_plain_line_starting_with_a_brace_is_matched_as_text() {
+        let mut f = Follow::new();
+        feed_str(&mut f, "{req} failed\n{\"a\":1}\n");
+        f.set_filter(".req").unwrap();
+        while f.filtering() {
+            f.refilter(100);
+        }
+        assert_eq!(f.texts(), vec!["{req} failed"]);
+        assert!(!f.filter_ranges("{req} failed").is_empty());
     }
 }

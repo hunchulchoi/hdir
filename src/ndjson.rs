@@ -128,6 +128,14 @@ pub fn looks_like_json_object(line: &str) -> bool {
     strip_bom_and_ws(line).starts_with('{')
 }
 
+/// A line that starts like a JSON object and was cut (it ends with the `…`
+/// cut marker) or is over [`MAX_JSON_LINE_BYTES`]: a damaged record, which no
+/// field condition can be decided on. A short line that merely starts with `{`
+/// (`{req} failed`) is plain text.
+pub fn is_cut_json(line: &str) -> bool {
+    looks_like_json_object(line) && (line.len() > MAX_JSON_LINE_BYTES || line.ends_with('…'))
+}
+
 /// Whether most of the sampled non-empty lines are plain text (do not start
 /// with `{`). Used to tell the user what a field filter does on such a log.
 pub fn mostly_plain<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
@@ -591,7 +599,7 @@ impl FieldFilter {
     /// Evaluate a parsed JSON line against this field filter, or fall back to
     /// `fallback` (case-insensitive regex) for non-JSON lines.
     /// A valid JSON object that fails the field filter is NEVER passed to `fallback`;
-    /// neither is a line that starts with `{` but does not parse (cut or damaged).
+    /// neither is a cut or oversized line that starts with `{`.
     pub fn matches_or_fallback(
         &self,
         raw: &str,
@@ -600,8 +608,8 @@ impl FieldFilter {
     ) -> bool {
         if let Some(j) = parsed {
             self.matches_value(&j.value)
-        } else if looks_like_json_object(raw) {
-            // A damaged or oversized JSON record is not plain text: no field
+        } else if is_cut_json(raw) {
+            // A cut or oversized JSON record is not plain text: no field
             // condition can be decided on it, so it never matches.
             false
         } else {
@@ -832,5 +840,21 @@ mod tests {
         assert!(mostly_plain(["a=1", "b=2", r#"{"a":1}"#, ""]));
         assert!(!mostly_plain([r#"{"a":1}"#, "x", "{broken"]));
         assert!(!mostly_plain(["", "  "]));
+    }
+
+    #[test]
+    fn a_short_plain_line_that_starts_with_a_brace_still_uses_the_text_fallback() {
+        let f = parse_filter(".req").unwrap();
+        let re = compile_plain_fallback(".req");
+        assert!(f.matches_or_fallback("{req} failed", None, re.as_ref()));
+        // cut (marker) or over the limit: never
+        assert!(!f.matches_or_fallback("{\"req\":\"a…", None, re.as_ref()));
+        assert!(!is_cut_json("{req} failed"));
+        assert!(is_cut_json("{\"a\":1…"));
+        assert!(is_cut_json(&format!(
+            "{{{}",
+            "a".repeat(MAX_JSON_LINE_BYTES)
+        )));
+        assert!(!is_cut_json("plain…"));
     }
 }
