@@ -119,6 +119,9 @@ pub struct Candidate {
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub reason: Reason,
+    /// The content is in the cloud only: deleting frees little here and
+    /// deletes the cloud copy too.
+    pub cloud_only: bool,
     /// What [`recheck`] compares against.
     seen: Stamp,
     /// The same for the kept file of a duplicate.
@@ -151,6 +154,9 @@ pub struct Report {
     /// Files left out of the duplicates because they could not be read or
     /// changed while being read.
     pub skipped: usize,
+    /// Files left out of the duplicates because reading them would download
+    /// them.
+    pub cloud_only: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +189,62 @@ const INSTALLERS: &[&str] = &[
     ".msix",
 ];
 
+/// macOS `SF_DATALESS` (sys/stat.h, not in the libc crate): the content is
+/// held by a file provider (iCloud Drive and others) and reading fetches it.
+#[cfg(any(target_os = "macos", test))]
+fn dataless_flags(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
+/// Windows `FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN` and
+/// `RECALL_ON_DATA_ACCESS`: reading fetches the content.
+#[cfg(any(windows, test))]
+fn recall_attributes(attributes: u32) -> bool {
+    attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+}
+
+/// Windows `FILE_ATTRIBUTE_HIDDEN` and `SYSTEM` (desktop.ini).
+#[cfg(any(windows, test))]
+fn hidden_attributes(attributes: u32) -> bool {
+    attributes & (0x2 | 0x4) != 0
+}
+
+/// Whether the content is not on this machine, so that reading the file
+/// would download it. Told by the metadata alone; Linux has no such mark.
+fn is_cloud_only(md: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        dataless_flags(md.st_flags())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        recall_attributes(md.file_attributes())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = md;
+        false
+    }
+}
+
+/// How the scan asks about and opens a file, so a test can answer itself.
+struct Access<'a> {
+    /// [`is_cloud_only`] of the metadata of a path.
+    cloud: &'a dyn Fn(&Path, &fs::Metadata) -> bool,
+    open: &'a dyn Fn(&Path) -> io::Result<Option<fs::File>>,
+}
+
+impl Access<'static> {
+    fn real() -> Self {
+        Access {
+            cloud: &|_, md| is_cloud_only(md),
+            open: &crate::platform::open_source,
+        }
+    }
+}
+
 /// The suffix of `list` (lower case) that `name` ends with, whatever the case.
 fn suffix_of(name: &[u8], list: &[&'static str]) -> Option<&'static str> {
     list.iter().copied().find(|s| {
@@ -202,6 +264,7 @@ struct Entry {
     /// The file has other names (Unix; elsewhere only names in this folder
     /// are seen).
     linked: bool,
+    cloud: bool,
 }
 
 impl Entry {
@@ -232,8 +295,7 @@ fn hidden(name: &OsStr, md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM (desktop.ini)
-        if md.file_attributes() & 0x6 != 0 {
+        if hidden_attributes(md.file_attributes()) {
             return true;
         }
     }
@@ -270,16 +332,28 @@ fn newest_within(dir: &Path, cancel: &AtomicBool) -> Option<SystemTime> {
 }
 
 /// The direct children that could be candidates.
-fn list(root: &Path, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
+fn list(root: &Path, cancel: &AtomicBool, access: &Access) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for e in fs::read_dir(root)? {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let e = e?;
-        // gone or unreadable since the listing: nothing to offer
-        let Ok(md) = fs::symlink_metadata(e.path()) else {
+        // gone or unreadable since the listing: nothing to offer. The entry's
+        // own metadata is for the cloud mark: Windows tells `RECALL_ON_OPEN`
+        // only there. Its size and time may lag (NTFS), so they are asked
+        // of the file, unless that is in the cloud. Neither follows a link.
+        let Ok(listed) = e.metadata() else {
             continue;
+        };
+        let cloud = listed.is_file() && (access.cloud)(&e.path(), &listed);
+        let md = if cloud {
+            listed
+        } else {
+            match fs::symlink_metadata(e.path()) {
+                Ok(md) => md,
+                Err(_) => continue,
+            }
         };
         let name = e.file_name();
         if hidden(&name, &md) || !(md.is_file() || md.is_dir()) {
@@ -294,6 +368,7 @@ fn list(root: &Path, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
         out.push(Entry {
             id: file_id(&e.path(), false).ok(),
             linked: has_other_names(&md),
+            cloud,
             path: e.path(),
             name,
             is_dir,
@@ -388,16 +463,29 @@ fn as_listed(f: &fs::File, e: &Entry) -> io::Result<bool> {
     Ok(md.is_file() && md.len() == e.len && md.modified().ok() == e.modified)
 }
 
-/// SHA-256 of the first `limit` bytes. `Ok(None)`: cancelled. An error when
-/// the file cannot be read or is not the one listed, before or after.
+/// What came of hashing one file.
+enum Digest {
+    Done(Hash),
+    /// Not opened: its content went to the cloud since the listing.
+    Cloud,
+    Cancelled,
+}
+
+/// SHA-256 of the first `limit` bytes. An error when the file cannot be read
+/// or is not the one listed, before or after.
 fn digest(
     e: &Entry,
     limit: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
-) -> io::Result<Option<Hash>> {
+    access: &Access,
+) -> io::Result<Digest> {
     let changed = || io::Error::other("changed while being read");
-    let mut f = crate::platform::open_source(&e.path)?.ok_or_else(changed)?;
+    // asked again right before the open
+    if (access.cloud)(&e.path, &fs::symlink_metadata(&e.path)?) {
+        return Ok(Digest::Cloud);
+    }
+    let mut f = (access.open)(&e.path)?.ok_or_else(changed)?;
     let (dev, ino) = crate::platform::handle_key(&f)?;
     if e.id != Some(FileId(dev, ino)) || !as_listed(&f, e)? {
         return Err(changed());
@@ -408,7 +496,7 @@ fn digest(
     let mut read = 0u64;
     while read < size {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Ok(Digest::Cancelled);
         }
         let want = (size - read).min(CHUNK as u64) as usize;
         let n = match f.read(&mut buf[..want]) {
@@ -428,25 +516,38 @@ fn digest(
     if !as_listed(&f, e)? {
         return Err(changed());
     }
-    Ok(Some(sha.finalize()))
+    Ok(Digest::Done(sha.finalize()))
+}
+
+/// Files that could not be compared after all.
+#[derive(Default)]
+struct LeftOut {
+    /// Unreadable, or changed while being read.
+    skipped: usize,
+    /// Gone to the cloud since the listing.
+    cloud: HashSet<PathBuf>,
 }
 
 /// Split `files` by the hash of their first `limit` bytes; what cannot be
-/// hashed is counted in `skipped`. Only sets of two or more come back.
+/// hashed goes to `left`. Only sets of two or more come back.
 /// `None`: cancelled.
 fn by_hash<'a>(
     files: &[&'a Entry],
     limit: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
-    skipped: &mut usize,
+    left: &mut LeftOut,
+    access: &Access,
 ) -> Option<Vec<Vec<&'a Entry>>> {
     let mut sets: BTreeMap<Hash, Vec<&Entry>> = BTreeMap::new();
     for &e in files {
-        match digest(e, limit, cancel, progress) {
-            Ok(Some(h)) => sets.entry(h).or_default().push(e),
-            Ok(None) => return None,
-            Err(_) => *skipped += 1,
+        match digest(e, limit, cancel, progress, access) {
+            Ok(Digest::Done(h)) => sets.entry(h).or_default().push(e),
+            Ok(Digest::Cloud) => {
+                left.cloud.insert(e.path.clone());
+            }
+            Ok(Digest::Cancelled) => return None,
+            Err(_) => left.skipped += 1,
         }
     }
     Some(sets.into_values().filter(|s| s.len() > 1).collect())
@@ -458,7 +559,7 @@ struct Duplicates {
     extra: HashMap<PathBuf, (PathBuf, Stamp)>,
     /// Every name of a kept file.
     kept: HashSet<PathBuf>,
-    skipped: usize,
+    left: LeftOut,
 }
 
 /// The exact duplicates among `files` (regular, not empty). `None`:
@@ -467,6 +568,7 @@ fn duplicates(
     files: &[&Entry],
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
+    access: &Access,
 ) -> Option<Duplicates> {
     let mut out = Duplicates::default();
     let mut sizes: BTreeMap<u64, Vec<&Entry>> = BTreeMap::new();
@@ -482,7 +584,7 @@ fn duplicates(
         let mut ones: Vec<&Entry> = Vec::new();
         for e in same_size {
             let Some(FileId(dev, ino)) = e.id else {
-                out.skipped += 1;
+                out.left.skipped += 1;
                 continue;
             };
             let of_file = names.entry((dev, ino)).or_default();
@@ -494,12 +596,12 @@ fn duplicates(
         if ones.len() < 2 {
             continue;
         }
-        let skipped = &mut out.skipped;
-        let mut sets = by_hash(&ones, PREFIX, cancel, progress, skipped)?;
+        let left = &mut out.left;
+        let mut sets = by_hash(&ones, PREFIX, cancel, progress, left, access)?;
         if size > PREFIX {
             let mut whole = Vec::new();
             for set in sets {
-                whole.extend(by_hash(&set, size, cancel, progress, skipped)?);
+                whole.extend(by_hash(&set, size, cancel, progress, left, access)?);
             }
             sets = whole;
         }
@@ -624,7 +726,18 @@ pub fn scan(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> io::Result<Option<Report>> {
-    let entries = list(root, cancel)?;
+    scan_with(root, now, options, cancel, progress, &Access::real())
+}
+
+fn scan_with(
+    root: &Path,
+    now: SystemTime,
+    options: &Options,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    access: &Access,
+) -> io::Result<Option<Report>> {
+    let entries = list(root, cancel, access)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
@@ -639,7 +752,9 @@ pub fn scan(
         .filter(|e| !e.is_dir && e.len > 0)
         .filter(|e| suffix_of(e.name.as_encoded_bytes(), PARTIAL).is_none())
         .collect();
-    let Some(dups) = duplicates(&files, cancel, progress) else {
+    // neither offered as a copy nor kept: comparing would download them
+    let (away, files): (Vec<&Entry>, Vec<&Entry>) = files.into_iter().partition(|e| e.cloud);
+    let Some(dups) = duplicates(&files, cancel, progress, access) else {
         return Ok(None);
     };
     let found = offered
@@ -655,6 +770,7 @@ pub fn scan(
                 size: (!e.is_dir).then_some(e.len),
                 modified: e.modified,
                 reason,
+                cloud_only: e.cloud || dups.left.cloud.contains(&e.path),
                 seen: e.stamp(),
                 kept,
             })
@@ -665,7 +781,8 @@ pub fn scan(
     }
     Ok(Some(Report {
         groups: group(found),
-        skipped: dups.skipped,
+        skipped: dups.left.skipped,
+        cloud_only: away.len() + dups.left.cloud.len(),
     }))
 }
 
@@ -1393,5 +1510,119 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let scan = Scan::spawn(t.path().join("no"), now(), Options::default());
         assert!(matches!(last(&scan), Msg::Failed(e) if !e.is_empty()));
+    }
+
+    #[test]
+    fn cloud_only_is_read_from_the_flags_and_attributes() {
+        // SF_DATALESS
+        assert!(dataless_flags(0x4000_0000));
+        assert!(dataless_flags(0x4000_0020));
+        assert!(!dataless_flags(0));
+        assert!(!dataless_flags(0x8020));
+        // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+        for a in [0x1000, 0x4_0000, 0x40_0000] {
+            assert!(recall_attributes(a | 0x20), "{a:#x}");
+        }
+        // ARCHIVE, REPARSE_POINT, PINNED
+        assert!(!recall_attributes(0x20 | 0x400 | 0x8_0000));
+    }
+
+    #[test]
+    fn hidden_and_system_attributes() {
+        assert!(hidden_attributes(0x2));
+        assert!(hidden_attributes(0x4));
+        assert!(hidden_attributes(0x26));
+        // READONLY, ARCHIVE, DIRECTORY, NORMAL
+        assert!(!hidden_attributes(0x1 | 0x20 | 0x10 | 0x80));
+    }
+
+    /// Scan with the files named in `cloud` not being here, as told after
+    /// `local` questions about each. Also the names of the files opened.
+    fn run_cloud(root: &Path, cloud: &[&str], local: usize) -> (Report, Vec<String>) {
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let asked = std::cell::RefCell::new(std::collections::HashMap::new());
+        let opened = std::cell::RefCell::new(Vec::new());
+        let access = Access {
+            cloud: &|p, _| {
+                let mut asked = asked.borrow_mut();
+                let n = asked.entry(name(p)).or_insert(0);
+                *n += 1;
+                *n > local && cloud.contains(&name(p).as_str())
+            },
+            open: &|p| {
+                opened.borrow_mut().push(name(p));
+                crate::platform::open_source(p)
+            },
+        };
+        let cancel = AtomicBool::new(false);
+        let o = Options::default();
+        let r = scan_with(root, now(), &o, &cancel, &mut |_| {}, &access)
+            .unwrap()
+            .unwrap();
+        (r, opened.into_inner())
+    }
+
+    fn marked(r: &Report) -> Vec<(String, bool)> {
+        r.groups
+            .iter()
+            .flat_map(|g| &g.items)
+            .map(|c| {
+                let name = c.path.file_name().unwrap().to_string_lossy();
+                (name.into_owned(), c.cloud_only)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cloud_only_file_is_never_opened_compared_or_kept() {
+        let t = tempfile::tempdir().unwrap();
+        // the one that would be kept: plainest and oldest
+        file(t.path(), "a.txt", b"same", 100 * DAY);
+        file(t.path(), "b (1).txt", b"same", HOUR);
+        file(t.path(), "b (2).txt", b"same", 2 * HOUR);
+        file(t.path(), "c (1).txt", b"same", HOUR);
+        let (r, opened) = run_cloud(t.path(), &["a.txt", "c (1).txt"], 0);
+        assert!(!opened.iter().any(|n| n == "a.txt" || n == "c (1).txt"));
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        assert_eq!(names(&r, Kind::Duplicate), ["b (1).txt"]);
+        assert_eq!(kept_of(&r.groups[0].items[0]), "b (2).txt");
+        assert_eq!((r.cloud_only, r.skipped), (2, 0));
+        // old by its time: no reading needed, but marked
+        assert_eq!(
+            marked(&r),
+            [("b (1).txt".into(), false), ("a.txt".into(), true)]
+        );
+    }
+
+    #[test]
+    fn cloud_only_is_marked_on_the_other_groups() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "u.part", b"u", 100 * DAY);
+        file(t.path(), "a.zip", b"zipped", HOUR);
+        filled(t.path(), "a");
+        file(t.path(), "i.dmg", b"inst", HOUR);
+        file(t.path(), "o.txt", b"old", 100 * DAY);
+        let all = ["u.part", "a.zip", "i.dmg", "o.txt"];
+        let (r, opened) = run_cloud(t.path(), &all, 0);
+        assert!(opened.is_empty());
+        assert_eq!(marked(&r), all.map(|n| (n.to_string(), true)));
+        // the unfinished one is not looked at for duplicates anyway
+        assert_eq!(r.cloud_only, 3);
+        for c in r.groups.iter().flat_map(|g| &g.items) {
+            assert_eq!(recheck(c), Ok(()));
+        }
+    }
+
+    #[test]
+    fn file_evicted_after_the_listing_is_not_opened() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.txt", b"same", 100 * DAY);
+        file(t.path(), "b.txt", b"same", HOUR);
+        file(t.path(), "c.txt", b"same", HOUR);
+        let (r, opened) = run_cloud(t.path(), &["a.txt"], 1);
+        assert_eq!(opened, ["b.txt", "c.txt"]);
+        assert_eq!(names(&r, Kind::Duplicate), ["c.txt"]);
+        assert_eq!((r.cloud_only, r.skipped), (1, 0));
+        assert!(marked(&r).contains(&("a.txt".into(), true)));
     }
 }
