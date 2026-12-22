@@ -633,11 +633,21 @@ mod tests {
         while steady < 10 && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
             let now = child.stdout_taken();
-            steady = if now == last { steady + 1 } else { 0 };
+            // a reader that has not started yet is not a full queue
+            steady = if now == last && now > 0 {
+                steady + 1
+            } else {
+                0
+            };
             last = now;
         }
         assert!(steady >= 10, "the reader never settled: {last}");
         assert!(last < sent, "the queue is full: {last} of {sent} read");
+        // (state events take some of the queue too)
+        assert!(
+            last >= QUEUE / 2,
+            "it read until the queue was full: {last}"
+        );
         let gone = f.take_exit().unwrap();
         drop(f);
         child.wait_killed();
