@@ -36,6 +36,8 @@ fn helper() {
         "parent-waits" | "parent-exits" => {
             let pids = PathBuf::from(arg("hdir-pids=").unwrap());
             // inherits the output pipe
+            // left behind on purpose: the tests look at who ends it
+            #[allow(clippy::zombie_processes)]
             let grandchild = command(&helper_argv("sleep", None)).spawn().unwrap();
             let tmp = pids.with_extension("tmp");
             let text = format!("{} {}", std::process::id(), grandchild.id());
