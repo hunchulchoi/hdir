@@ -7,6 +7,7 @@
 //! keys, and after a limit, so drawing and ticking never starve. Whatever is
 //! left unread is seen by the next round as "queued before the draw".
 
+use crossterm::event::Event;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,11 @@ pub fn drain<E>(
             return Ok(dirty);
         }
     }
+}
+
+/// Whether `ev` is input someone typed, pasted or clicked.
+pub fn is_typed(ev: &Event) -> bool {
+    matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
 }
 
 /// Events that are not keys to act on (a key release, a modifier alone) are
@@ -400,5 +406,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reads, MAX_DISCARD);
+    }
+
+    #[test]
+    fn keys_pastes_and_clicks_are_typed_input_and_nothing_else_is() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        let click = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        for ev in [
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Event::Paste("y\n".into()),
+            Event::Mouse(click),
+        ] {
+            assert!(is_typed(&ev), "{ev:?}");
+        }
+        for ev in [Event::Resize(80, 24), Event::FocusGained, Event::FocusLost] {
+            assert!(!is_typed(&ev), "{ev:?}");
+        }
     }
 }

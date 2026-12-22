@@ -821,10 +821,21 @@ struct WaitingEdit {
     ctx: RemoteEditCtx,
 }
 
+/// The server said a file is not writable: the `sudoedit` question, waiting
+/// for the windows to close.
+struct WaitingAsk {
+    ticket: u64,
+    panel: usize,
+    session: Arc<RemoteSession>,
+    cwd: PathBuf,
+    remote: PathBuf,
+}
+
 /// What a waiting note was said for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ticket {
     Login(u64),
+    Ask(u64),
     Edit(u64),
     Run(u64),
 }
@@ -1905,6 +1916,9 @@ pub struct App {
     waiting_edit: Option<WaitingEdit>,
     /// A program on a downloaded copy, waiting the same way, with its ticket.
     waiting_run: Option<(u64, RunJob)>,
+    waiting_ask: Option<WaitingAsk>,
+    /// What the waiting edit or program with this ticket took the place of.
+    waiting_instead: Option<(Ticket, String)>,
     /// Uploads of edited remote files in flight.
     uploads: Vec<Upload>,
     /// Uploads an edited copy; tests may swap in a fake.
@@ -2443,6 +2457,8 @@ impl App {
             undone_rename: None,
             waiting_edit: None,
             waiting_run: None,
+            waiting_ask: None,
+            waiting_instead: None,
             uploads: Vec::new(),
             uploader: Arc::new(remote_ops::upload_replace),
             failed_copies: Vec::new(),
@@ -7998,6 +8014,16 @@ impl App {
                 ),
             ));
         }
+        if let Some(ask) = &self.waiting_ask {
+            let name = clean(ask.remote.file_name().unwrap_or_default());
+            return Some((
+                Ticket::Ask(ask.ticket),
+                crate::tr!(
+                    "{name} sudoedit 확인이 기다림",
+                    "The sudoedit question for {name} waits"
+                ),
+            ));
+        }
         if let Some(w) = &self.waiting_edit
             && !self.clear_for(w)
         {
@@ -8029,6 +8055,10 @@ impl App {
             return false;
         }
         self.waiting_said = Some((ticket, windows));
+        let what = match &self.waiting_instead {
+            Some((t, gone)) if *t == ticket => format!("{gone} · {what}"),
+            _ => what,
+        };
         let close = match view_name(windows) {
             Some(view) => crate::tr!(
                 "{view} 화면을 닫으면 계속",
@@ -8783,6 +8813,14 @@ impl App {
                 self.status = None;
                 let ticket = self.next_id();
                 // the newest one wins: a copy it replaces was never edited
+                if let Some(old) = self.waiting_edit.take()
+                    && old.ctx.remote != remote
+                {
+                    let gone = crate::search_view::clean(&old.job.name.to_string_lossy());
+                    let gone = crate::tr!("{gone} 편집 취소", "Edit of {gone} dropped");
+                    self.status = Some(gone.clone());
+                    self.waiting_instead = Some((Ticket::Edit(ticket), gone));
+                }
                 self.waiting_edit = Some(WaitingEdit {
                     ticket,
                     from_viewer,
@@ -10843,7 +10881,16 @@ impl App {
         if let Some(path) = self.viewer.as_ref().map(|v| v.path.clone()) {
             self.start_viewer_load(path); // show what the editor saved
         }
-        self.reload_after_op(job.panel, Some(job.name));
+        // a late editor: the panel may have moved on since the key, and a
+        // file of the same name elsewhere is not the one that was edited
+        let focus = remote.as_ref().is_none_or(|ctx| {
+            let p = &self.panels[job.panel];
+            p.location
+                .session()
+                .is_some_and(|s| s.name == ctx.session.name)
+                && ctx.remote.parent() == Some(p.cwd.as_path())
+        });
+        self.reload_after_op(job.panel, focus.then_some(job.name));
         let edited = outcome.as_ref().is_ok_and(Result::is_ok);
         let mut status = match outcome {
             Ok(Ok(())) => crate::tr!("편집 완료: {name}", "Edited: {name}"),
@@ -12717,7 +12764,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
-        let task = task | self.tick_cd() | self.note_waiting();
+        let task = task | self.tick_cd() | self.open_waiting_ask() | self.note_waiting();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.tick_pair()
@@ -13364,7 +13411,16 @@ impl App {
         match self.pending_run.take() {
             Some(mut job) => {
                 job.temp = Some(dir);
-                self.waiting_run = Some((self.next_id(), job));
+                let ticket = self.next_id();
+                if let Some((_, old)) = self.waiting_run.take()
+                    && old.key != job.key
+                {
+                    let gone = crate::search_view::clean(&old.name.to_string_lossy());
+                    let gone = crate::tr!("{gone} 실행 취소", "{gone} will not be run");
+                    self.status = Some(gone.clone());
+                    self.waiting_instead = Some((Ticket::Run(ticket), gone));
+                }
+                self.waiting_run = Some((ticket, job));
             }
             None => self.keep_temp.push(dir),
         }
@@ -35788,7 +35844,7 @@ mod tests {
             }
         }
 
-        fn probe_answers(f: &FakeSsh, answer: &'static str) {
+        pub(super) fn probe_answers(f: &FakeSsh, answer: &'static str) {
             script(f, move |a| {
                 let c = crate::testutil::remote_cmd(a)?;
                 (c.starts_with("f=") && c.contains("echo HDIR_ACCESS=N")).then(|| out(0, answer))
@@ -47619,7 +47675,6 @@ mod tests {
     mod trash_select;
     #[path = "fetch_tests.rs"]
     mod viewport_fetch;
-    #[cfg(unix)]
     #[path = "waiting_tests.rs"]
     mod waiting;
 

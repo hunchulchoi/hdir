@@ -77,12 +77,12 @@ fn run(
     // `App::discard_input`)
     let drop_queued = |late: bool| {
         if late {
-            let is_typed =
-                |e: &Event| matches!(e, Event::Key(_) | Event::Paste(_) | Event::Mouse(_));
             // a terminal that cannot be read gives the program nothing either
-            let _ = filter
-                .borrow_mut()
-                .discard(&mut || raw_poll(), &mut event::read, &is_typed);
+            let _ = filter.borrow_mut().discard(
+                &mut || raw_poll(),
+                &mut event::read,
+                &hdir::burst::is_typed,
+            );
         }
     };
     while app.running {
