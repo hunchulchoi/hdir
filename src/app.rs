@@ -56,7 +56,20 @@ pub use crate::ui::panel_rows;
 /// Reverses one op off the UI thread.
 pub type UndoRunner = Arc<dyn Fn(UndoOp) -> UndoApplied + Send + Sync>;
 
-/// Background archive creation (`.zip` / `.tar.gz`) state.
+fn server_link_end(r: Result<(), String>, name: &str) -> PermResult {
+    match r {
+        Ok(()) => Ok(PermEnd::Done(crate::tr!(
+            "심볼릭 링크 생성 완료: {name}",
+            "Created symlink: {name}"
+        ))),
+        Err(e) if e == crate::session::cancelled_msg() => Ok(PermEnd::Cancelled(crate::tr!(
+            "심볼릭 링크 생성 취소됨: 서버에는 만들어졌을 수 있음: {name}",
+            "Symlink cancelled: it may have been made on the server: {name}"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 /// What the job list needs to know about a job that is not in the queue.
 #[derive(Default)]
 struct BesideRow {
@@ -65,6 +78,7 @@ struct BesideRow {
     what: String,
 }
 
+/// Background archive creation (`.zip` / `.tar.gz`) state.
 struct PackJob {
     row: BesideRow,
     cancel: Arc<AtomicBool>,
@@ -8010,7 +8024,7 @@ impl App {
                     job.handle.cancel();
                     job.cancelling = true;
                     let mut told = crate::i18n::t("취소 중…", "Cancelling…").to_string();
-                    if !self.beside().is_empty() {
+                    if self.beside().iter().any(|b| !b.cancelling) {
                         let keys = self.job_list_keys();
                         told.push_str(&crate::tr!(
                             " 다른 작업은 작업 목록({keys})에서 취소",
@@ -14337,14 +14351,11 @@ impl App {
                 let name_owned = name.to_string();
                 self.spawn_perm(
                     crate::tr!("심볼릭 링크 생성 중: {name}…", "Creating symlink: {name}…"),
-                    move |_cancel| match remote {
-                        Some(sess) => {
-                            crate::remote_ops::symlink(&sess, &target, &link_path)?;
-                            Ok(PermEnd::Done(crate::tr!(
-                                "심볼릭 링크 생성 완료: {name_owned}",
-                                "Created symlink: {name_owned}"
-                            )))
-                        }
+                    move |cancel| match remote {
+                        Some(sess) => server_link_end(
+                            crate::remote_ops::symlink(&sess, &target, &link_path, &cancel),
+                            &name_owned,
+                        ),
                         None => {
                             crate::perms::local_symlink(&target, &link_path)?;
                             Ok(PermEnd::Done(crate::tr!(
@@ -41270,11 +41281,61 @@ mod tests {
                 told.contains("작업 목록") && told.contains("Alt+J"),
                 "{told}"
             );
+            // nothing left to stop there: no hint
+            cancel.store(true, Ordering::Relaxed);
+            app.panel_action(Action::CancelJob);
+            assert_eq!(app.status.as_deref(), Some("취소 중…"));
             // alone, Esc stops it
             let (_tmp, mut app) = fixture_job();
             let (_tx, cancel) = beside_perm(&mut app);
             app.panel_action(Action::CancelJob);
             assert!(cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn each_kind_beside_the_queue_is_cancelled_on_its_own() {
+            for at in 0..3 {
+                let (_tmp, mut app) = fixture_job();
+                let flag = || Arc::new(AtomicBool::new(false));
+                let flags = [flag(), flag(), flag()];
+                let row = app.beside_row("a.zip".into());
+                let (_t1, rx) = mpsc::channel();
+                app.pack = Some(PackJob {
+                    row,
+                    cancel: Arc::clone(&flags[0]),
+                    rx,
+                    dest: PathBuf::from("a.zip"),
+                });
+                let row = app.beside_row("chmod".into());
+                let (_t2, rx) = mpsc::channel();
+                app.perm = Some(PermJob {
+                    row,
+                    cancel: Arc::clone(&flags[1]),
+                    rx,
+                });
+                let row = app.beside_row("big.iso".into());
+                let (_t3, rx) = mpsc::channel();
+                app.checksum = Some(ChecksumJob {
+                    row,
+                    cancel: Arc::clone(&flags[2]),
+                    rx,
+                });
+                app.open_job_list();
+                for _ in 0..at {
+                    press(&mut app, KeyCode::Down);
+                }
+                press(&mut app, KeyCode::Delete);
+                let hit: Vec<bool> = flags.iter().map(|f| f.load(Ordering::Relaxed)).collect();
+                assert_eq!(hit, [at == 0, at == 1, at == 2]);
+            }
+        }
+
+        #[test]
+        fn a_cancelled_server_link_says_it_may_be_there() {
+            let stopped = server_link_end(Err(crate::session::cancelled_msg().into()), "l");
+            assert!(matches!(&stopped, Ok(PermEnd::Cancelled(m)) if m.contains("서버")));
+            assert!(matches!(server_link_end(Ok(()), "l"), Ok(PermEnd::Done(_))));
+            assert!(server_link_end(Err("denied".into()), "l").is_err());
         }
 
         #[test]
