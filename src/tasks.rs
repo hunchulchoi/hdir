@@ -140,7 +140,7 @@ impl Meta {
 
     fn index_real(&mut self) {
         self.idx.real = match &self.real {
-            Real::Known(v) => PathSet::new(v),
+            Real::Known(_) | Real::Partly(_) => PathSet::new(&self.real.resolved()),
             _ => PathSet::default(),
         };
     }
@@ -162,9 +162,11 @@ impl Meta {
         let mut at = keep.iter();
         self.paths.retain(|_| at.next() == Some(&true));
         // resolved paths are one for each path, in the same order
-        if let Real::Known(real) = &mut self.real {
-            let mut at = keep.iter();
-            real.retain(|_| at.next() == Some(&true));
+        let mut at = keep.iter();
+        match &mut self.real {
+            Real::Known(real) => real.retain(|_| at.next() == Some(&true)),
+            Real::Partly(real) => real.retain(|_| at.next() == Some(&true)),
+            _ => {}
         }
         self.index();
     }
@@ -194,8 +196,23 @@ pub enum Real {
     /// Being resolved: until it is known, the job may be anywhere.
     Pending,
     Known(Vec<PathBuf>),
-    /// Could not be resolved: the job may be anywhere.
+    /// Only some could be resolved: one place for each path of the job, in
+    /// its order. The others are known as spelled, so a job still running
+    /// may be anywhere.
+    Partly(Vec<Option<PathBuf>>),
+    /// None could be resolved: the job may be anywhere.
     Unknown,
+}
+
+impl Real {
+    /// The paths that were resolved.
+    fn resolved(&self) -> Vec<PathBuf> {
+        match self {
+            Real::Known(v) => v.clone(),
+            Real::Partly(v) => v.iter().flatten().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Paths normalized once (see [`lexical`]), with every ancestor, so that
@@ -297,17 +314,20 @@ fn touches(a: &Side, b: &Side) -> bool {
 /// resolved, plus the name (the item itself is not followed: a delete
 /// removes a link, not what it points at). IO: call it on a worker.
 pub fn resolve(paths: &[PathBuf]) -> Real {
-    let mut out = Vec::new();
-    for p in paths {
-        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
-            return Real::Unknown;
-        };
-        match std::fs::canonicalize(parent) {
-            Ok(dir) => out.push(dir.join(name)),
-            Err(_) => return Real::Unknown,
-        }
+    let out: Vec<Option<PathBuf>> = paths
+        .iter()
+        .map(|p| {
+            let dir = std::fs::canonicalize(p.parent()?).ok()?;
+            Some(dir.join(p.file_name()?))
+        })
+        .collect();
+    if out.iter().all(Option::is_some) {
+        Real::Known(out.into_iter().flatten().collect())
+    } else if out.iter().all(Option::is_none) {
+        Real::Unknown
+    } else {
+        Real::Partly(out)
     }
-    Real::Known(out)
 }
 
 /// The names that were selected when a job was confirmed, and where.
@@ -534,10 +554,7 @@ impl<P> Queue<P> {
             nonempty: !paths.is_empty(),
             spelled: PathSet::new(paths),
             real: real.clone(),
-            real_set: match real {
-                Real::Known(v) => PathSet::new(v),
-                _ => PathSet::default(),
-            },
+            real_set: PathSet::new(&real.resolved()),
         }];
         while let Some(h) = work.pop() {
             if !h.nonempty {
@@ -768,9 +785,10 @@ impl<P> Queue<P> {
     }
 
     /// [`Queue::finished_problem_on`] with the caller saying which jobs ran
-    /// on the host in question. A job whose folder could not be resolved is
-    /// compared by its paths as spelled: it is over, and would otherwise be
-    /// met by every delete for as long as it is listed.
+    /// on the host in question. Where a finished job's folder could not be
+    /// resolved, its paths are compared as spelled: it is over, and would
+    /// otherwise be met by every delete for as long as it is listed. One
+    /// that is still being resolved may be anywhere.
     pub fn finished_problem_where(
         &self,
         paths: &[PathBuf],
@@ -784,10 +802,14 @@ impl<P> Queue<P> {
         };
         probe.index();
         let probe = probe.side();
+        // the resolved part of it; the spelled paths are compared anyway
+        let in_part = Real::Known(Vec::new());
         self.past.iter().rev().find(|j| {
             let mut theirs = j.meta.side();
-            if matches!(theirs.real, Real::Pending | Real::Unknown) {
-                theirs.real = &Real::Spelled;
+            match theirs.real {
+                Real::Unknown => theirs.real = &Real::Spelled,
+                Real::Partly(_) => theirs.real = &in_part,
+                _ => {}
             }
             j.state.problem() && here(&j.meta) && touches(&theirs, &probe)
         })
@@ -800,9 +822,9 @@ impl<P> Queue<P> {
         self.past
             .iter()
             .filter(|j| j.state.problem() && j.meta.host.is_none())
-            .filter_map(|j| match &j.meta.real {
-                Real::Known(v) => Some((j.id, v.clone())),
-                _ => None,
+            .filter_map(|j| {
+                let v = j.meta.real.resolved();
+                (!v.is_empty()).then_some((j.id, v))
             })
             .collect()
     }
@@ -1602,16 +1624,131 @@ mod tests {
 
     #[test]
     fn a_failed_job_whose_folder_was_not_checked_only_asks_about_its_own_paths() {
-        for real in [Real::Unknown, Real::Pending] {
+        let mut q = q();
+        let id = q.enqueue(meta(Kind::Move, &["/gone/한글 a's"]), "A").id;
+        q.set_real(id, Real::Unknown);
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        let other = [PathBuf::from("/x/y")];
+        assert!(q.finished_problem_on(&other, None).is_none());
+        let own = [PathBuf::from("/gone/한글 a's")];
+        assert!(q.finished_problem_on(&own, None).is_some());
+    }
+
+    #[test]
+    fn a_failed_job_whose_folder_is_still_being_checked_asks_about_any_path() {
+        // a slow or stuck mount: the delete may reach the same data by a link,
+        // and the worker has nothing resolved to stop it with
+        let mut q = q();
+        let id = q.enqueue(meta(Kind::Move, &["/slow/한글 a's"]), "A").id;
+        q.set_real(id, Real::Pending);
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        let other = [PathBuf::from("/x/y")];
+        assert!(q.finished_problem_on(&other, None).is_some());
+        assert!(q.problem_reals().is_empty());
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_resolved_does_not_lose_the_others() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        let file = root.join("data/한글 a's.txt");
+        std::fs::write(&file, "x").unwrap();
+        let gone = root.join("gone/x");
+        let sources = [gone.clone(), file.clone()];
+        let mut q = q();
+        let m = Meta {
+            kind: Kind::Copy,
+            paths: sources.to_vec(),
+            ..Meta::default()
+        };
+        let id = q.enqueue(m, "A").id;
+        q.set_real(id, resolve(&sources));
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        assert_eq!(q.problem_reals(), vec![(id, vec![file.clone()])]);
+        assert!(q.finished_problem_on(&[gone], None).is_some());
+        assert!(q.finished_problem_on(&[root.join("other")], None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partly_resolved_job_is_met_through_links() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        let file = root.join("data/한글 a's.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(root.join("data"), root.join("lnk")).unwrap();
+        let linked = root.join("lnk/한글 a's.txt");
+        let sources = [root.join("gone/x"), linked.clone()];
+        let mut q = q();
+        let m = Meta {
+            kind: Kind::Copy,
+            paths: sources.to_vec(),
+            ..Meta::default()
+        };
+        let id = q.enqueue(m, "A").id;
+        q.set_real(id, resolve(&sources));
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        // the job went through the link: a delete by the real path is asked
+        assert!(q.finished_problem_on(&[file], None).is_some());
+        // and the worker stops the other spellings
+        assert_eq!(blocked_by(&[linked], &q.problem_reals()).len(), 1);
+    }
+
+    /// The job by the real path, the delete through a link: the question
+    /// does not resolve on the UI thread, so the worker is what stops it.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_through_a_link_to_a_resolved_source_is_stopped_by_the_worker() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        let file = root.join("data/a b's");
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(root.join("data"), root.join("lnk")).unwrap();
+        let linked = root.join("lnk/a b's");
+        let sources = [root.join("gone/x"), file];
+        let mut q = q();
+        let m = Meta {
+            kind: Kind::Copy,
+            paths: sources.to_vec(),
+            ..Meta::default()
+        };
+        let id = q.enqueue(m, "A").id;
+        q.set_real(id, resolve(&sources));
+        q.next_start();
+        q.finish(id, State::Failed, None);
+        assert!(
+            q.finished_problem_on(std::slice::from_ref(&linked), None)
+                .is_none()
+        );
+        assert_eq!(blocked_by(&[linked], &q.problem_reals()).len(), 1);
+    }
+
+    #[test]
+    fn narrowing_a_partly_resolved_job_keeps_the_paths_lined_up() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let sources = [root.join("gone/x"), root.join("a"), root.join("b")];
+        for (left, want) in [(2, vec![root.join("b")]), (0, Vec::new())] {
             let mut q = q();
-            let id = q.enqueue(meta(Kind::Move, &["/gone/한글 a's"]), "A").id;
-            q.set_real(id, real.clone());
+            let m = Meta {
+                kind: Kind::Copy,
+                paths: sources.to_vec(),
+                itemized: true,
+                ..Meta::default()
+            };
+            let id = q.enqueue(m, "A").id;
+            q.set_real(id, resolve(&sources));
             q.next_start();
-            q.finish(id, State::Failed, None);
-            let other = [PathBuf::from("/x/y")];
-            assert!(q.finished_problem_on(&other, None).is_none(), "{real:?}");
-            let own = [PathBuf::from("/gone/한글 a's")];
-            assert!(q.finished_problem_on(&own, None).is_some(), "{real:?}");
+            q.finish_holding(id, State::Partial, None, &[sources[left].clone()], 1);
+            let got: Vec<PathBuf> = q.problem_reals().into_iter().flat_map(|(_, v)| v).collect();
+            assert_eq!(got, want, "{left}");
         }
     }
 

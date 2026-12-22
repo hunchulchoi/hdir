@@ -308,6 +308,10 @@ pub enum PendingAction {
     TrashAfterProblem {
         paths: Vec<PathBuf>,
     },
+    /// The same for a local permanent delete, after its red question.
+    DeletePermanentAfterProblem {
+        targets: Vec<crate::permdel::Target>,
+    },
     /// The same for the cleanup view's delete.
     CleanupTrashAfterProblem {
         items: Vec<crate::cleanup::Candidate>,
@@ -14099,7 +14103,7 @@ impl App {
     /// only when nothing else runs or waits, and it must start at once: a
     /// permanent delete never waits behind another job and then runs on its
     /// own.
-    fn run_permanent_delete(&mut self, targets: Vec<PermTarget>) {
+    fn run_permanent_delete(&mut self, targets: Vec<PermTarget>, asked: bool) {
         if self.busy() || self.quitting {
             self.status = Some(perm_busy_msg());
             return;
@@ -14111,6 +14115,11 @@ impl App {
             targets,
             home: self.home_dir.clone(),
             system: self.system_dirs.clone(),
+            blockers: if asked {
+                Vec::new()
+            } else {
+                self.queue.problem_reals()
+            },
         });
         self.enqueue(Plan::new(
             tasks::Kind::Purge,
@@ -15186,7 +15195,18 @@ impl App {
                 }
             }
             (PendingAction::DeletePermanent { targets, .. }, DialogResult::Chosen(0)) => {
-                self.run_permanent_delete(targets)
+                let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+                if let Some(msg) = self.earlier_problem(&paths, None) {
+                    self.dialog = Some((
+                        Self::ask_again_dialog(msg),
+                        PendingAction::DeletePermanentAfterProblem { targets },
+                    ));
+                } else {
+                    self.run_permanent_delete(targets, false);
+                }
+            }
+            (PendingAction::DeletePermanentAfterProblem { targets }, DialogResult::Chosen(1)) => {
+                self.run_permanent_delete(targets, true);
             }
             (
                 PendingAction::RemoteDeleteAfterProblem {
@@ -39928,6 +39948,33 @@ mod tests {
         }
 
         #[test]
+        fn a_folder_copied_only_in_part_stays_held_after_narrowing() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            fs::create_dir(tmp.path().join("dst/d")).unwrap();
+            fs::write(tmp.path().join("dst/d/inner.txt"), "OLD").unwrap();
+            fs::write(tmp.path().join("src/b.txt"), "B").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            select_names(&mut app, &["d", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_pending_question(&mut app);
+            app.dialog = None;
+            let d = app.panels[0].cwd.join("d");
+            app.queue_trash(vec![d.clone()], false);
+            release(&mut app); // d/inner.txt is skipped
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Partial);
+            assert_eq!(app.queue.get(1).unwrap().meta.paths, vec![d.clone()]);
+            assert_eq!(state_of(&app, 2), State::Cancelled, "{}", note_of(&app, 2));
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(
+                app.earlier_problem(std::slice::from_ref(&d), None)
+                    .is_some()
+            );
+        }
+
+        #[test]
         fn a_second_copy_waits_in_line_and_runs_after_the_first() {
             let (tmp, mut app) = fixture_job();
             hold_first(&mut app, &tmp);
@@ -45972,6 +46019,152 @@ mod tests {
             }
         }
 
+        /// Job 1: a copy of `name` to a folder that is not there.
+        fn failed_copy_of(app: &mut App, name: &str) {
+            cursor_to(app, name);
+            press(app, KeyCode::F(5));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = "no-such-folder".to_string();
+                *cursor = value.chars().count();
+            }
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+            assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
+        }
+
+        #[test]
+        fn a_permanent_delete_after_a_failed_copy_asks_again_with_cancel_as_default() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let (t, _h, mut app, _f) = env();
+                    failed_copy_of(&mut app, "한글 파일.txt");
+                    shift(&mut app, KeyCode::F(8));
+                    yes(&mut app);
+                    let want =
+                        crate::i18n::t("앞 작업이 끝나지 않음", "An earlier job did not finish");
+                    match &app.dialog {
+                        Some((
+                            Dialog::Choice {
+                                title,
+                                selected: 0,
+                                message,
+                                ..
+                            },
+                            _,
+                        )) => {
+                            assert_eq!(title, want);
+                            assert!(message[0].contains("#1"), "{message:?}");
+                        }
+                        other => panic!("no second question: {other:?}"),
+                    }
+                    assert!(app.job.is_none());
+                    press(&mut app, KeyCode::Enter); // the default: Cancel
+                    wait_idle(&mut app);
+                    assert!(app.dialog.is_none());
+                    assert!(t.path().join("한글 파일.txt").exists());
+                });
+            }
+        }
+
+        #[test]
+        fn confirming_the_second_question_deletes_for_good() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "it's.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            assert!(matches!(
+                &app.dialog,
+                Some((
+                    Dialog::Choice { selected: 0, .. },
+                    PendingAction::DeletePermanentAfterProblem { .. }
+                ))
+            ));
+            assert!(app.job.is_none(), "asked first");
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(!t.path().join("it's.txt").exists());
+        }
+
+        #[test]
+        fn an_unrelated_permanent_delete_is_not_asked_again() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "f.txt");
+            cursor_to(&mut app, "it's.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            assert!(app.dialog.is_none(), "{:?}", app.dialog);
+            wait_idle(&mut app);
+            assert!(!t.path().join("it's.txt").exists());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_permanent_delete_through_a_link_after_a_problem_job_is_stopped_by_the_worker() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "f.txt");
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            let target = |name: &str| {
+                let path = link.join(name);
+                let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
+                assert!(record.is_some());
+                crate::permdel::Target {
+                    path,
+                    kind: crate::permdel::Kind::File,
+                    record,
+                    listing_stale: false,
+                }
+            };
+            app.run_permanent_delete(vec![target("f.txt"), target("it's.txt")], false);
+            wait_idle(&mut app);
+            assert!(t.path().join("f.txt").exists(), "stopped");
+            assert!(!t.path().join("it's.txt").exists(), "the rest goes on");
+            let job = app.queue.get(2).unwrap();
+            assert!(job.state.problem(), "{:?}", job.state);
+            let note = job.note.clone().unwrap_or_default();
+            assert!(note.contains("#1"), "{note}");
+            // trying again asks: the stopped delete is listed
+            assert!(app.earlier_problem(&[link.join("f.txt")], None).is_some());
+            // and a confirmed second question goes through
+            app.run_permanent_delete(vec![target("f.txt")], true);
+            wait_idle(&mut app);
+            assert!(!t.path().join("f.txt").exists());
+        }
+
+        /// A blocked item still counts when the batch is judged as a whole.
+        #[cfg(unix)]
+        #[test]
+        fn a_blocked_item_that_is_also_protected_still_refuses_the_whole_batch() {
+            let (t, _h, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.system_dirs = vec![root.join("adir")];
+            failed_copy_of(&mut app, "adir");
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            let targets = [("adir", PermKind::Dir), ("f.txt", PermKind::File)]
+                .map(|(name, kind)| {
+                    let path = link.join(name);
+                    let record =
+                        crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
+                    assert!(record.is_some());
+                    crate::permdel::Target {
+                        path,
+                        kind,
+                        record,
+                        listing_stale: false,
+                    }
+                })
+                .to_vec();
+            app.run_permanent_delete(targets, false);
+            wait_idle(&mut app);
+            assert!(root.join("adir").join("inner.txt").exists());
+            assert!(root.join("f.txt").exists(), "the whole batch is refused");
+        }
+
         #[test]
         fn f8_still_moves_to_the_trash() {
             let (t, _h, mut app, fake) = env();
@@ -46259,6 +46452,9 @@ mod tests {
             cursor_to(&mut app, "inner.txt");
             shift(&mut app, KeyCode::F(8));
             yes(&mut app);
+            // the refused job is listed and covers it: asked once more
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert!(!root.join("adir").join("inner.txt").exists());
         }
@@ -46368,7 +46564,7 @@ mod tests {
                 }
             });
             app.perm_delete_hook = Some(hook);
-            app.run_permanent_delete(targets);
+            app.run_permanent_delete(targets, false);
             assert!(app.job.is_some(), "it started at once, through the line");
         }
 
@@ -46688,7 +46884,7 @@ mod tests {
         #[test]
         fn a_worker_that_died_is_not_reported_as_zero_deleted_and_leaves_a_barrier() {
             let (_t, _h, mut app, _f) = env();
-            app.run_permanent_delete(vec![]);
+            app.run_permanent_delete(vec![], false);
             assert!(app.job.is_some());
             let before = app.undo.len();
             app.finish_job(OpReport::failed("worker panicked"));
@@ -47571,7 +47767,7 @@ mod tests {
             calm(&mut app);
             let targets = targets(&app);
             app.quitting = true;
-            app.run_permanent_delete(targets);
+            app.run_permanent_delete(targets, false);
             assert!(app.job.is_none() && app.queue.active() == 0);
             assert!(t.path().join("f.txt").exists());
         }

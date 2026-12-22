@@ -436,6 +436,27 @@ pub fn delete_all(
     delete_all_with(targets, home, system, &Probe::real(), cancel, progress)
 }
 
+/// [`delete_all`] that also leaves the `held` paths alone, each failing with
+/// its reason. They still count when the batch is judged as a whole.
+pub fn delete_all_held(
+    targets: &[Target],
+    home: Option<&Path>,
+    system: &[PathBuf],
+    held: &[(PathBuf, String)],
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, &Path),
+) -> Report {
+    run_all(
+        targets,
+        home,
+        system,
+        held,
+        &Probe::real(),
+        cancel,
+        progress,
+    )
+}
+
 /// Which file object a path is: a volume and a number on it (Unix: device
 /// and inode; Windows: volume serial and file index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +551,22 @@ pub fn delete_all_with(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(usize, &Path),
 ) -> Report {
+    run_all(targets, home, system, &[], probe, cancel, progress)
+}
+
+fn run_all(
+    targets: &[Target],
+    home: Option<&Path>,
+    system: &[PathBuf],
+    held: &[(PathBuf, String)],
+    probe: &Probe<'_>,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, &Path),
+) -> Report {
+    let held: std::collections::HashMap<&Path, &str> = held
+        .iter()
+        .map(|(p, why)| (p.as_path(), why.as_str()))
+        .collect();
     // `$HOME` may be missing or wrong, so the account's own home counts too.
     // A home that does not exist is still protected as written, but it is
     // not a home the delete can lean on; one that cannot be examined at all
@@ -611,6 +648,10 @@ pub fn delete_all_with(
             break;
         }
         progress(i, &t.path);
+        if let Some(why) = held.get(t.path.as_path()) {
+            report.failed.push((t.path.clone(), why.to_string()));
+            continue;
+        }
         match delete_one(
             t,
             homes.as_deref(),
