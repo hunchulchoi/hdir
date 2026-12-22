@@ -1041,7 +1041,7 @@ mod tests {
         });
         let slow = vec![
             OsString::from("-c"),
-            OsString::from(format!("sleep 10 & echo $! > {}; wait", pidfile.display())),
+            OsString::from(format!("sleep 30 & echo $! > {}; wait", pidfile.display())),
         ];
         let start = std::time::Instant::now();
         let out2 = run_program("/bin/sh", &slow, &c_bg, |_| {});
@@ -1050,10 +1050,16 @@ mod tests {
         if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
             && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
         {
-            std::thread::sleep(Duration::from_millis(50));
+            // it is there until init reaps it, which takes a while on a busy
+            // machine; by itself it would live for 30 s
             // SAFETY: kill(pid, 0) only checks whether the process exists.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "grandchild pid {pid} should have been terminated");
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "grandchild pid {pid} should have been terminated"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
