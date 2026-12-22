@@ -1486,7 +1486,6 @@ mod tests {
 
     // ---- timeouts ----
 
-    #[cfg(unix)]
     /// A terminal that closes sends SIGHUP to hdir's process group: what an
     /// upload runs must not be in it, or it dies with the window (HDIR-289).
     #[cfg(unix)]
@@ -1514,6 +1513,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(30));
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_limited_kills_a_hanging_child() {
         let start = std::time::Instant::now();
