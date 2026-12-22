@@ -1110,7 +1110,9 @@ fn hangups_after_a_terminal_closed_under_a_command_do_not_cut_the_end_short() {
     p.wait_text("inside");
     let began = Instant::now();
     p.close();
-    while p.running() && began.elapsed() < LONG {
+    // the cwd file comes after the save that hangs; once all is done hdir
+    // lets go of the signals, and a last one could then be what ends it
+    while p.running() && !home.path("cwd").exists() && began.elapsed() < LONG {
         p.signal(libc::SIGHUP);
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1125,8 +1127,14 @@ fn ctrl_c_still_cuts_the_wait_of_a_quit_short() {
     stuck_history(&home);
     p.send(b"q");
     p.wait_text(SCREEN_LEFT);
-    p.drain(Duration::from_millis(300));
-    p.signal(libc::SIGINT);
+    // more than once: hdir lets go of the signal just after that text, and
+    // on a busy machine a later single one could come after the wait
+    // (read on: macOS keeps a process whose output nobody takes from ending)
+    let began = Instant::now();
+    while p.running() && began.elapsed() < LONG {
+        p.signal(libc::SIGINT);
+        p.drain(Duration::from_millis(10));
+    }
     let st = p.exit();
     assert_eq!(st.signal(), Some(libc::SIGINT), "{st:?}");
 }
@@ -1241,7 +1249,9 @@ fn an_upload_survives_the_terminal() {
     p.send(b"\x1b[B");
     p.drain(Duration::from_millis(600));
     p.send(b"\r");
-    p.wait_text("fakebox:");
+    // "fakebox connected" (drawn over "Connecting…", so in pieces); the path
+    // in the title may be cut on the left
+    p.wait_text("connect");
     p.drain(Duration::from_secs(1));
     // down from `..` to the file, F4
     p.send(b"\x1b[B");
