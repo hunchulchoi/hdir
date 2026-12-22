@@ -128,13 +128,14 @@ type PermResult = Result<PermEnd, String>;
 
 fn local_perm_end(r: crate::perms::BatchReport, ko: &str, en: &str) -> PermResult {
     let text = r.summary(ko, en);
-    if r.cancelled && r.failed.is_empty() {
-        Ok(PermEnd::Cancelled(text))
-    } else if !r.cancelled && r.changed > 0 && !r.failed.is_empty() {
-        let left = r.failed.len();
+    if r.changed > 0 && !r.failed.is_empty() {
+        // cancelled on the way, how many are left is not known
+        let left = if r.cancelled { 0 } else { r.failed.len() };
         Ok(PermEnd::Partial { text, left })
     } else if !r.failed.is_empty() {
         Err(text)
+    } else if r.cancelled {
+        Ok(PermEnd::Cancelled(text))
     } else {
         Ok(PermEnd::Done(text))
     }
@@ -157,6 +158,59 @@ fn checksum_waits_msg() -> &'static str {
         "체크섬 계산 완료: 열린 창이나 입력을 마치면 결과가 나옵니다",
         "Checksum done: finish the open window or input to see it",
     )
+}
+
+/// How a checksum ended, for the job list (`None`: the worker sent nothing).
+fn checksum_end(msg: Option<&ChecksumResult>) -> (tasks::State, String) {
+    use crate::i18n::t;
+    use tasks::State::{Cancelled, Done, Failed};
+    let Some(msg) = msg else {
+        let m = t(
+            "체크섬 계산 실패: 작업이 결과 없이 끝남",
+            "Checksum failed: the worker ended without a result",
+        );
+        return (Failed, m.into());
+    };
+    match msg {
+        ChecksumResult::Single { source, result } => match result {
+            Ok(Some(_)) => (Done, t("체크섬 계산 완료", "Checksum done").into()),
+            Ok(None) => (
+                Cancelled,
+                t("체크섬 계산 취소됨", "Checksum cancelled").into(),
+            ),
+            Err(e) => {
+                let name = crate::dialog::middle(&source.name, 30);
+                let m = crate::tr!(
+                    "체크섬 계산 실패: {name}: {e}",
+                    "Checksum failed: {name}: {e}"
+                );
+                (Failed, m)
+            }
+        },
+        ChecksumResult::Compare {
+            left,
+            right,
+            result,
+        } => match result {
+            Ok(Some((l, r))) => {
+                let same = crate::checksum::compare_lines(left, l, right, r).0;
+                let m = if same {
+                    t("체크섬 일치", "Checksums match")
+                } else {
+                    t("체크섬 불일치", "Checksums differ")
+                };
+                (Done, m.into())
+            }
+            Ok(None) => {
+                let m = t("체크섬 비교 취소됨", "Checksum compare cancelled");
+                (Cancelled, m.into())
+            }
+            Err(e) => (
+                Failed,
+                crate::tr!("체크섬 비교 실패: {e}", "Checksum compare failed: {e}"),
+            ),
+        },
+    }
 }
 
 /// Background SHA-256 / MD5 calculation state.
@@ -6919,18 +6973,6 @@ impl App {
             .record(row.id, kind, row.what, state, note.into(), 0);
     }
 
-    /// [`Self::record_beside`], and say it in the status line.
-    fn end_beside(
-        &mut self,
-        row: BesideRow,
-        kind: tasks::Kind,
-        state: tasks::State,
-        message: String,
-    ) {
-        self.record_beside(row, kind, state, &message);
-        self.status = Some(message);
-    }
-
     fn list_ids(&self) -> Vec<(JobId, bool)> {
         tasks::list_ids(&self.queue, &self.beside())
     }
@@ -6969,8 +7011,9 @@ impl App {
         let last = rows.len().saturating_sub(1);
         match pos.id.and_then(|id| rows.iter().position(|r| r.0 == id)) {
             Some(i) => i,
-            // its job was dropped from the list: stay near, but never on a
-            // live job (the next Delete would cancel it)
+            // its job was dropped from the list: stay near, on a finished job
+            // if there is one. With none it shows on a live job; the bound id
+            // stays, so a Delete there cancels nothing (see `cancel_listed`)
             None => {
                 let row = pos.row.min(last);
                 match rows.get(row) {
@@ -6995,8 +7038,12 @@ impl App {
         self.status = self
             .list_ids()
             .get(row)
-            .and_then(|r| self.queue.get(r.0)?.note.clone())
-            .map(|n| n.chars().take(200).collect());
+            .and_then(|r| self.queue.get(r.0)?.note.as_deref())
+            // it may quote file names, and the status line draws it as it is
+            .map(|n| {
+                let n: String = n.chars().take(200).collect();
+                crate::compare_view::sanitize(&n.replace('\n', " "))
+            });
     }
 
     fn close_job_list(&mut self) {
@@ -7076,16 +7123,20 @@ impl App {
         let Some(id) = self.list_ids().get(row).map(|r| r.0) else {
             return;
         };
-        // the user's cursor was on a job that has been dropped from the list
-        // meanwhile: nothing is cancelled in its place
-        if self.job_list.is_some_and(|p| p.id.is_some_and(|i| i != id)) {
-            self.status = Some(
-                crate::i18n::t(
+        // only the job the cursor was put on: not one that took the place of a
+        // job dropped from the list, nor one that came into an empty list
+        if let Some(pos) = self.job_list.filter(|p| p.id != Some(id)) {
+            let told = match pos.id {
+                Some(_) => crate::i18n::t(
                     "이미 끝난 작업 (취소할 작업은 ↑↓로 고르세요)",
                     "That job is already over (pick a job to cancel with ↑↓)",
-                )
-                .into(),
-            );
+                ),
+                None => crate::i18n::t(
+                    "취소할 작업을 ↑↓로 고르세요",
+                    "Pick a job to cancel with ↑↓",
+                ),
+            };
+            self.status = Some(told.into());
             return;
         }
         if self.cancel_beside(id) {
@@ -9424,15 +9475,22 @@ impl App {
         work: impl FnOnce(&AtomicBool) -> ChecksumResult + Send + 'static,
     ) {
         if let Some(prev) = self.checksum.take() {
-            prev.cancel.store(true, Ordering::Relaxed);
-            // its result is dropped from here on
-            let note = crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled");
-            self.record_beside(
-                prev.row,
-                tasks::Kind::Checksum,
-                tasks::State::Cancelled,
-                note,
-            );
+            let asked = prev.cancel.swap(true, Ordering::Relaxed);
+            // its result is dropped from here on: what it already sent is
+            // how it ended
+            let (end, replaced) = match prev.rx.try_recv() {
+                Ok(msg) => (checksum_end(Some(&msg)), false),
+                Err(TryRecvError::Disconnected) => (checksum_end(None), false),
+                Err(TryRecvError::Empty) => {
+                    let note = crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled");
+                    ((tasks::State::Cancelled, note.into()), !asked)
+                }
+            };
+            let id = prev.row.id;
+            self.record_beside(prev.row, tasks::Kind::Checksum, end.0, &end.1);
+            if replaced {
+                self.queue.not_a_problem(id);
+            }
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -9528,13 +9586,13 @@ impl App {
         let Some(row) = self.checksum.take().map(|c| c.row) else {
             return changed;
         };
+        let (state, note) = checksum_end(msg.as_ref());
+        self.record_beside(row, tasks::Kind::Checksum, state, &note);
+        // a result is shown in its window; anything else in the status line
+        if state != tasks::State::Done {
+            self.status = Some(note.clone());
+        }
         let Some(msg) = msg else {
-            let m = crate::i18n::t(
-                "체크섬 계산 실패: 작업이 결과 없이 끝남",
-                "Checksum failed: the worker ended without a result",
-            );
-            let failed = tasks::State::Failed;
-            self.end_beside(row, tasks::Kind::Checksum, failed, m.into());
             return true;
         };
         let show = |app: &mut App, dlg: Dialog, pending: PendingAction, status: Option<String>| {
@@ -9545,93 +9603,64 @@ impl App {
             }
         };
         match msg {
-            ChecksumResult::Single { source, result } => match result {
-                Ok(Some(d)) => {
-                    let done = crate::i18n::t("체크섬 계산 완료", "Checksum done");
-                    self.record_beside(row, tasks::Kind::Checksum, tasks::State::Done, done);
-                    let list = crate::checksum::single_lines(&source, &d);
-                    let opts = vec![
-                        crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
-                        crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
-                        crate::i18n::t("닫기", "Close").to_string(),
-                    ];
-                    show(
-                        self,
-                        Dialog::choice_with_default(
-                            crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
-                            list.lines,
-                            opts,
-                            0,
-                        )
-                        .cut_lines(list.cut)
-                        .spare_lines(list.spare),
-                        PendingAction::Checksum {
-                            sha256: d.sha256,
-                            md5: d.md5,
-                        },
-                        None,
-                    );
-                }
-                Ok(None) => {
-                    let m = crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled");
-                    let cancelled = tasks::State::Cancelled;
-                    self.end_beside(row, tasks::Kind::Checksum, cancelled, m.into());
-                }
-                Err(e) => {
-                    let name = crate::dialog::middle(&source.name, 30);
-                    let m = crate::tr!(
-                        "체크섬 계산 실패: {name}: {e}",
-                        "Checksum failed: {name}: {e}"
-                    );
-                    self.end_beside(row, tasks::Kind::Checksum, tasks::State::Failed, m);
-                }
-            },
+            ChecksumResult::Single {
+                source,
+                result: Ok(Some(d)),
+            } => {
+                let list = crate::checksum::single_lines(&source, &d);
+                let opts = vec![
+                    crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
+                    crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
+                    crate::i18n::t("닫기", "Close").to_string(),
+                ];
+                show(
+                    self,
+                    Dialog::choice_with_default(
+                        crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
+                        list.lines,
+                        opts,
+                        0,
+                    )
+                    .cut_lines(list.cut)
+                    .spare_lines(list.spare),
+                    PendingAction::Checksum {
+                        sha256: d.sha256,
+                        md5: d.md5,
+                    },
+                    None,
+                );
+            }
             ChecksumResult::Compare {
                 left,
                 right,
-                result,
-            } => match result {
-                Ok(Some((l, r))) => {
-                    let (same, list) = crate::checksum::compare_lines(&left, &l, &right, &r);
-                    let opts = vec![
-                        crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
-                        crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
-                        crate::i18n::t("닫기", "Close").to_string(),
-                    ];
-                    let told = if same {
-                        crate::i18n::t("체크섬 일치", "Checksums match")
-                    } else {
-                        crate::i18n::t("체크섬 불일치", "Checksums differ")
-                    };
-                    self.record_beside(row, tasks::Kind::Checksum, tasks::State::Done, told);
-                    let status = Some(told.into());
-                    show(
-                        self,
-                        Dialog::choice_with_default(
-                            crate::i18n::t("체크섬 비교", "Compare checksums"),
-                            list.lines,
-                            opts,
-                            2,
-                        )
-                        .cut_lines(list.cut)
-                        .spare_lines(list.spare),
-                        PendingAction::Checksum {
-                            sha256: l.sha256,
-                            md5: l.md5,
-                        },
-                        status,
-                    );
-                }
-                Ok(None) => {
-                    let m = crate::i18n::t("체크섬 비교 취소됨", "Checksum compare cancelled");
-                    let cancelled = tasks::State::Cancelled;
-                    self.end_beside(row, tasks::Kind::Checksum, cancelled, m.into());
-                }
-                Err(e) => {
-                    let m = crate::tr!("체크섬 비교 실패: {e}", "Checksum compare failed: {e}");
-                    self.end_beside(row, tasks::Kind::Checksum, tasks::State::Failed, m);
-                }
-            },
+                result: Ok(Some((l, r))),
+            } => {
+                let (_, list) = crate::checksum::compare_lines(&left, &l, &right, &r);
+                let opts = vec![
+                    crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
+                    crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
+                    crate::i18n::t("닫기", "Close").to_string(),
+                ];
+                let status = Some(note);
+                show(
+                    self,
+                    Dialog::choice_with_default(
+                        crate::i18n::t("체크섬 비교", "Compare checksums"),
+                        list.lines,
+                        opts,
+                        2,
+                    )
+                    .cut_lines(list.cut)
+                    .spare_lines(list.spare),
+                    PendingAction::Checksum {
+                        sha256: l.sha256,
+                        md5: l.md5,
+                    },
+                    status,
+                );
+            }
+            // said already
+            _ => {}
         }
         true
     }
@@ -16947,7 +16976,10 @@ mod tests {
                 Ok(PermEnd::Partial { text, left: 1 }) if text.contains("1개 실패")
             ));
             assert!(end(report(0, 1, false)).is_err_and(|e| e.contains("1개 실패")));
-            assert!(end(report(2, 1, true)).is_err_and(|e| e.contains("1개 실패")));
+            assert!(matches!(
+                end(report(2, 1, true)),
+                Ok(PermEnd::Partial { text, .. }) if text.contains("1개 실패")
+            ));
             let server = |r| server_perm_end(r, "권한 변경", "chmod", "ok".into());
             assert!(matches!(server(Ok(())), Ok(PermEnd::Done(_))));
             let stopped = server(Err(crate::session::cancelled_msg().into()));
@@ -41592,6 +41624,10 @@ mod tests {
                     local_perm_end(report(1, 0, true), "권", "p"),
                     State::Cancelled,
                 ),
+                (
+                    local_perm_end(report(1, 1, true), "권", "p"),
+                    State::Partial,
+                ),
                 (Err("denied".into()), State::Failed),
             ] {
                 let (_tmp, mut app) = fixture_job();
@@ -41734,6 +41770,96 @@ mod tests {
             assert!(tasks::row_text(app.queue.rows()[0]).contains("first"));
             assert_eq!(app.status.as_deref(), Some("second…"));
             drop(release);
+        }
+
+        #[test]
+        fn delete_in_a_list_opened_empty_cancels_nothing_until_a_job_is_chosen() {
+            let (_tmp, mut app) = fixture_job();
+            app.open_job_list();
+            let (_tx, cancel) = beside_perm(&mut app);
+            press(&mut app, KeyCode::Delete);
+            press(&mut app, KeyCode::Char('x'));
+            assert!(!cancel.load(Ordering::Relaxed));
+            assert!(app.status.as_deref().unwrap().contains("↑↓"));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Delete);
+            assert!(cancel.load(Ordering::Relaxed));
+        }
+
+        /// A checksum that has already sent `result` when this returns.
+        fn checksum_answered(app: &mut App, result: Result<Option<()>, String>) {
+            let (tx, rx) = mpsc::channel();
+            let result = result.map(|d| {
+                d.map(|()| crate::checksum::Digests {
+                    sha256: "a".into(),
+                    md5: "b".into(),
+                })
+            });
+            tx.send(ChecksumResult::Single {
+                source: App::checksum_source("first".into(), Path::new("first")),
+                result,
+            })
+            .unwrap();
+            let row = app.beside_row("first".into());
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.checksum = Some(ChecksumJob { row, cancel, rx });
+        }
+
+        fn second_checksum(app: &mut App) {
+            app.spawn_checksum("second…".into(), "second".into(), |_| {
+                ChecksumResult::Single {
+                    source: App::checksum_source("second".into(), Path::new("second")),
+                    result: Ok(None),
+                }
+            });
+        }
+
+        #[test]
+        fn a_replaced_checksum_that_had_answered_is_listed_as_it_ended() {
+            use tasks::State;
+            for (result, state) in [
+                (Ok(Some(())), State::Done),
+                (Err("unreadable".into()), State::Failed),
+            ] {
+                let (_tmp, mut app) = fixture_job();
+                checksum_answered(&mut app, result);
+                second_checksum(&mut app);
+                assert_eq!(ended(&app)[0].0, state);
+                assert_eq!(app.status.as_deref(), Some("second…"));
+            }
+        }
+
+        #[test]
+        fn replacing_a_checksum_is_not_a_problem_but_cancelling_one_is() {
+            for asked in [false, true] {
+                let (_tmp, mut app) = fixture_job();
+                let (release, held) = mpsc::channel::<()>();
+                app.spawn_checksum("…".into(), "first".into(), move |_| {
+                    let _ = held.recv();
+                    ChecksumResult::Single {
+                        source: App::checksum_source("first".into(), Path::new("first")),
+                        result: Ok(None),
+                    }
+                });
+                if asked {
+                    app.panel_action(Action::CancelJob);
+                }
+                second_checksum(&mut app);
+                assert_eq!(ended(&app)[0].0, tasks::State::Cancelled);
+                assert_eq!(app.queue.problems(), usize::from(asked));
+                drop(release);
+            }
+        }
+
+        #[test]
+        fn the_reason_of_a_listed_job_is_cleaned_for_the_status_line() {
+            let (_tmp, mut app) = fixture_job();
+            let (tx, _) = beside_perm(&mut app);
+            tx.send(Err("a\nb\u{1b}[31m\u{202e}c 'q' 한글".into()))
+                .unwrap();
+            app.tick_perm();
+            app.open_job_list();
+            assert_eq!(app.status.as_deref(), Some("a b?[31m?c 'q' 한글"));
         }
 
         #[test]
