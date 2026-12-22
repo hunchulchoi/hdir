@@ -76,6 +76,7 @@ pub fn prepare_with(
     let mut app = App::new(start.clone(), start);
     if let Some(program) = restore {
         app.want_restore(program, opts.start_dir.is_some());
+        app.restore.report = report_path(program, dirs::cache_dir());
     }
     app.base_lang = lang;
     // keys already on their way must not answer a question that opens by itself
@@ -89,6 +90,13 @@ pub fn prepare_with(
         app,
         cwd_file: opts.cwd_file,
     }))
+}
+
+/// Where a failed save of the last place is noted for the next start. The
+/// terminal shows it as it ends; the window cannot.
+fn report_path(program: Program, cache: Option<PathBuf>) -> Option<PathBuf> {
+    let cache = cache.filter(|_| program == Program::Gui)?;
+    Some(cache.join(crate::APP_NAME).join("last-place-error"))
 }
 
 /// `eprintln!` for the end of hdir: it panics when stderr cannot be written
@@ -225,9 +233,11 @@ fn aliases(q: &mut Quit) {
 fn place(q: &mut Quit) {
     if q.result.is_ok()
         && let Some((dir, saved)) = q.app.place_to_save()
-        && let Err(e) = crate::restore::save_within(crate::restore::SAVE_WAIT, move || {
-            crate::restore::save(&dir, &saved)
-        })
+        && let Err(e) = crate::restore::save_reported(
+            q.app.restore.report.as_deref(),
+            crate::restore::SAVE_WAIT,
+            move || crate::restore::save(&dir, &saved),
+        )
     {
         say!(
             "hdir: {}: {e}",
@@ -319,6 +329,15 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<OsString> {
         a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_the_window_notes_a_failed_save_for_later() {
+        let cache = Path::new("캐시 'q'");
+        let note = report_path(Program::Gui, Some(cache.into())).unwrap();
+        assert!(note.starts_with(cache.join(crate::APP_NAME)), "{note:?}");
+        assert_eq!(report_path(Program::Terminal, Some(cache.into())), None);
+        assert_eq!(report_path(Program::Gui, None), None);
     }
 
     #[test]

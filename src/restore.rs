@@ -14,8 +14,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -378,14 +378,97 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// Read `<dir>/last-place.toml`; a missing, damaged, huge or newer file is
-/// no place.
-pub fn load(dir: &Path) -> Option<Saved> {
-    let path = file(dir);
-    if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+/// The text of a small regular file (a link to one too). Anything else is not
+/// opened: opening a FIFO waits for a writer.
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    decode(&String::from_utf8(std::fs::read(&path).ok()?).ok()?)
+    String::from_utf8(std::fs::read(path).ok()?).ok()
+}
+
+/// Read `<dir>/last-place.toml`; a missing, damaged, huge or newer file, or
+/// something that is not a file, is no place.
+pub fn load(dir: &Path) -> Option<Saved> {
+    decode(&read_small(&file(dir))?)
+}
+
+/// A temporary file of ours older than this belongs to no save still running:
+/// the end of a run waits for its uploads at most 120 s after the save.
+pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Remove the temporary files that saves of the place left behind: a save
+/// given up on ([`save_within`]) ends with the process before its rename.
+/// Blocking.
+pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let ours = format!("-{FILE}");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".hdir-tmp-") || !name.ends_with(&ours) {
+            continue;
+        }
+        // the entry itself, not what a link points at
+        let stale = entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STALE_AFTER))
+        });
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// [`save_within`] that keeps the failure for the next start.
+pub fn save_reported(
+    report: Option<&Path>,
+    max: Duration,
+    job: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let Some(report) = report.map(Path::to_path_buf) else {
+        return save_within(max, job);
+    };
+    let note = report.clone();
+    // the job drops the note itself: it may finish after it was given up on.
+    // `saved` keeps that from coming between the giving up and the note.
+    let saved = Arc::new(Mutex::new(false));
+    let done = Arc::clone(&saved);
+    let result = save_within(max, move || {
+        job()?;
+        let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        let _ = std::fs::remove_file(note);
+        Ok(())
+    });
+    if let Err(e) = &result {
+        let text = e.clone();
+        // bounded too: the note's disk may be as stuck as the config folder's.
+        // A plain write: a note cut short still says something, and leaves no
+        // temporary file behind.
+        let _ = save_within(max, move || {
+            let saved = saved.lock().unwrap_or_else(|e| e.into_inner());
+            if *saved {
+                return Ok(());
+            }
+            if let Some(dir) = report.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&report, text).map_err(|e| e.to_string())
+        });
+    }
+    result
+}
+
+/// The failure kept by [`save_reported`], once.
+pub fn take_report(report: &Path) -> Option<String> {
+    let text = read_small(report)?;
+    let _ = std::fs::remove_file(report);
+    Some(text.chars().filter(|c| !c.is_control()).collect())
 }
 
 /// Write the file atomically (a temporary file, then a rename: two windows
@@ -513,6 +596,10 @@ pub struct Session {
     pub landed: [Option<PathBuf>; 2],
     /// How long a saved folder may take.
     pub wait: Duration,
+    /// Where a failed save is noted for the next start (the window has no
+    /// other place to say it). Outside the config folder, which may be what
+    /// failed. `None`: not noted.
+    pub report: Option<PathBuf>,
 }
 
 impl Default for Session {
@@ -524,6 +611,7 @@ impl Default for Session {
             held: [None, None],
             landed: [None, None],
             wait: FIND_WAIT,
+            report: None,
         }
     }
 }
@@ -793,6 +881,105 @@ mod tests {
         assert!(save(&blocker.join("inside"), &s).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_place_of_the_file_does_not_hold_the_load() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let path = file(t.path());
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = channel();
+        let dir = t.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(&dir));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        if got.is_err() {
+            // let the stuck reader go before failing
+            drop(std::fs::OpenOptions::new().write(true).open(&path));
+        }
+        assert_eq!(got.ok(), Some(None), "load waited for the FIFO");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_still_read() {
+        let t = tempfile::tempdir().unwrap();
+        let (real, cfg) = (t.path().join("real"), t.path().join("cfg"));
+        std::fs::create_dir(&cfg).unwrap();
+        let s = saved(Some(place(abs("a"), None)), None, 0);
+        std::fs::write(&real, encode(&s)).unwrap();
+        std::os::unix::fs::symlink(&real, file(&cfg)).unwrap();
+        assert_eq!(load(&cfg), Some(s));
+    }
+
+    fn aged(path: &Path, age: Duration) {
+        std::fs::write(path, "x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn only_old_temporary_files_of_the_saved_place_are_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let ours = || crate::fs_ops::temp_sibling(&file(t.path()));
+        let (old, young) = (ours(), ours());
+        let other = crate::fs_ops::temp_sibling(&t.path().join("favorites.toml"));
+        aged(&old, STALE_AFTER * 2);
+        aged(&young, Duration::from_secs(1));
+        aged(&other, STALE_AFTER * 2);
+        aged(&file(t.path()), STALE_AFTER * 2);
+        sweep_stale(t.path(), std::time::SystemTime::now());
+        assert!(!old.exists(), "an old leftover goes");
+        assert!(young.exists(), "another window may be writing it");
+        assert!(other.exists() && file(t.path()).exists());
+        // a clock that is behind the file's: keep
+        sweep_stale(t.path(), std::time::SystemTime::UNIX_EPOCH);
+        assert!(young.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_saved_and_loaded() {
+        use std::os::unix::ffi::OsStringExt;
+        let t = tempfile::tempdir().unwrap();
+        // only in the file's text: not every file system takes such a name
+        let s = saved(
+            Some(Place {
+                dir: PathBuf::from(OsString::from_vec(b"/tmp/\xff\xfe-dir".to_vec())),
+                name: Some(OsString::from_vec(b"na\xffme 'q'".to_vec())),
+            }),
+            None,
+            0,
+        );
+        save(t.path(), &s).unwrap();
+        assert_eq!(load(t.path()), Some(s));
+    }
+
+    #[test]
+    fn a_save_given_up_on_leaves_a_note_that_its_late_success_takes_back() {
+        let t = tempfile::tempdir().unwrap();
+        let note = t.path().join("note");
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let r = save_reported(Some(&note), Duration::from_millis(200), move || {
+            let _ = hold.recv();
+            Ok(())
+        });
+        assert!(r.is_err() && note.exists(), "{r:?}");
+        drop(release);
+        let end = Instant::now() + Duration::from_secs(5);
+        while note.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!note.exists(), "it was saved after all");
+    }
+
     #[test]
     fn save_within_returns_the_result_or_gives_up() {
         assert_eq!(save_within(Duration::from_secs(5), || Ok(())), Ok(()));
@@ -885,6 +1072,7 @@ mod tests {
     }
 
     mod with_app {
+        use super::aged;
         use super::*;
         use crate::app::App;
 
@@ -1297,6 +1485,38 @@ mod tests {
             app.configure(None, Some("truecolor"));
             assert!(app.restore.pending.is_none());
             assert!(app.place_to_save().is_none());
+        }
+
+        #[test]
+        fn a_start_removes_an_old_temporary_file() {
+            let t = tree();
+            let left = crate::fs_ops::temp_sibling(&file(&t.cfg));
+            aged(&left, STALE_AFTER * 2);
+            let _app = app_on(&t, Program::Gui, false, "");
+            let end = Instant::now() + Duration::from_secs(5);
+            while left.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!left.exists(), "the leftover stayed");
+        }
+
+        #[test]
+        fn the_note_of_a_failed_save_stays_through_the_way_back() {
+            let t = tree();
+            write_saved(&t.cfg, &two_places(&t, 1));
+            let note = t.cfg.join("note");
+            std::fs::write(&note, "이유").unwrap();
+            let mut app = App::new(t.start.clone(), t.start.clone());
+            app.want_restore(Program::Gui, false);
+            app.restore.report = Some(note);
+            app.configure(Some(t.cfg.clone()), Some("truecolor"));
+            settle(&mut app);
+            assert!(here(&app, 0, &t.a));
+            assert!(
+                app.status.as_deref().is_some_and(|s| s.contains("이유")),
+                "{:?}",
+                app.status
+            );
         }
 
         #[test]
