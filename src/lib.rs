@@ -59,6 +59,7 @@ pub mod keymap;
 pub mod launcher;
 pub mod leader;
 pub mod loader;
+pub mod mark;
 pub mod markdown;
 pub mod menu;
 pub mod monitor;
