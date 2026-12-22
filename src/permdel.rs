@@ -943,11 +943,11 @@ pub(crate) mod by_fd {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    fn cstr(b: &[u8]) -> io::Result<CString> {
+    pub(crate) fn cstr(b: &[u8]) -> io::Result<CString> {
         CString::new(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
-    fn check(r: libc::c_int) -> io::Result<libc::c_int> {
+    pub(crate) fn check(r: libc::c_int) -> io::Result<libc::c_int> {
         if r < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -956,7 +956,7 @@ pub(crate) mod by_fd {
     }
 
     /// `path` opened as a folder.
-    fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
         let p = cstr(path.as_os_str().as_bytes())?;
         // SAFETY: a valid C string; the fd is owned from here on
         let fd = check(unsafe {
@@ -970,7 +970,7 @@ pub(crate) mod by_fd {
     }
 
     /// The folder `name` in `dir`, refused when it is a link.
-    fn open_child(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+    pub(crate) fn open_child(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
         // SAFETY: a live fd and a valid C string
         let fd = check(unsafe {
             libc::openat(
@@ -984,7 +984,7 @@ pub(crate) mod by_fd {
     }
 
     /// What `name` in `dir` is itself (a link is not followed).
-    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    pub(crate) fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
         // SAFETY: plain data filled in by the call
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a live fd, a valid C string, a writable stat
@@ -999,7 +999,7 @@ pub(crate) mod by_fd {
         Ok(st)
     }
 
-    fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+    pub(crate) fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
         // SAFETY: plain data filled in by the call
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a live fd and a writable stat
@@ -1007,12 +1007,12 @@ pub(crate) mod by_fd {
         Ok(st)
     }
 
-    fn id(st: &libc::stat) -> FileId {
+    pub(crate) fn id(st: &libc::stat) -> FileId {
         #[allow(clippy::unnecessary_cast)] // the types differ between systems
         FileId(st.st_dev as u64, st.st_ino as u64)
     }
 
-    fn is_dir(st: &libc::stat) -> bool {
+    pub(crate) fn is_dir(st: &libc::stat) -> bool {
         st.st_mode & libc::S_IFMT == libc::S_IFDIR
     }
 
@@ -1023,7 +1023,7 @@ pub(crate) mod by_fd {
     }
 
     /// The names in `dir` (not `.` and `..`).
-    fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    pub(crate) fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
         // fdopendir takes the fd over: give it its own copy
         // SAFETY: a live fd
         let copy = check(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;

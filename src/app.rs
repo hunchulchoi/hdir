@@ -26283,7 +26283,7 @@ mod tests {
             assert!(cmds.iter().any(|c| c.contains("chmod -- a+x")), "{cmds:?}");
             assert!(
                 cmds.iter()
-                    .any(|c| c.contains("chmod -R -- 0755 \"$p\"")
+                    .any(|c| c.contains("-depth ! -type l -exec chmod 0755 {} +")
                         && c.contains("'/srv/app/a b.sh'")),
                 "{cmds:?}"
             );
