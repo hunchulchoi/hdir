@@ -63,9 +63,12 @@ pub fn normalize_dir(dir: &[u8]) -> Vec<u8> {
 /// - `hdir-du:0` GNU: `-a -0 -d 1`, NUL-ended records (names with newlines)
 /// - `hdir-du:1` BusyBox: `-a -d 1`, newline-ended
 /// - `hdir-du:2` BSD, macOS: `-d 1` (folders only; the files' sizes come
-///   from the listing), newline-ended. Its names are printed with `?` for
-///   what the locale cannot print, so it runs in a UTF-8 locale (the
-///   others print the bytes as they are).
+///   from the listing, which are lengths), newline-ended. Its names are
+///   printed with `?` for what the locale cannot print, so it runs in a
+///   UTF-8 locale the server has (en_US, else C.UTF-8, else C). It counts
+///   apparent sizes (`-A`) when it can, as the files' lengths are: one unit
+///   in a pane. Without `-A` the folders are counted by allocated blocks and
+///   the files by length (a server that old is rare).
 pub fn du_cmd(dir: &[u8]) -> Vec<u8> {
     let norm = normalize_dir(dir);
     let mut q = sh_quote(&norm);
@@ -84,7 +87,14 @@ LC_ALL=C du -x -k -a -0 -d 1 -- "
         b" & elif du -k -a -d 0 /dev/null >/dev/null 2>&1; then echo hdir-du:1; \
 LC_ALL=C du -x -k -a -d 1 -- ",
         &q,
-        b" & else echo hdir-du:2; LC_ALL=en_US.UTF-8 du -x -k -d 1 -- ",
+        // BSD: a UTF-8 locale the server has (`locale -a` lists them), else
+        // C; `-A` (apparent size) when `du` takes it, so that the files,
+        // whose sizes are the listing's lengths, and the folders are in one
+        // unit
+        b" & else echo hdir-du:2; l=C; for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do \
+if locale -a 2>/dev/null | grep -qx \"$c\"; then l=$c; break; fi; done; \
+a=; if du -A -k -d 0 /dev/null >/dev/null 2>&1; then a=-A; fi; \
+LC_ALL=$l du -x -k $a -d 1 -- ",
         &q,
         // `read` is a builtin: the watcher holds the pipe by itself, and
         // killing it (after `du` ended by itself) lets go of it, with no
@@ -235,6 +245,37 @@ pub fn attribute_error(line: &str, dir: &[u8], names: &[String]) -> Option<usize
         .map(|(i, _)| i)
 }
 
+/// The text of a GNU `du` error line with its quoting undone: `\NNN` (octal
+/// bytes), `\\`, `\'`, `\"`, `\n`, `\t`.
+fn unescape_gnu(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let octal = b
+            .get(i + 1..i + 4)
+            .filter(|d| d[0] <= b'3' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        if let Some(d) = octal {
+            out.push(d.iter().fold(0u8, |n, c| (n << 3) | (c - b'0')));
+            i += 4;
+            continue;
+        }
+        match b[i + 1] {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            c @ (b'\\' | b'\'' | b'"') => out.push(c),
+            c => out.extend([b'\\', c]),
+        }
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Whether a stderr line is something `du` said (and not a banner or the
 /// shell's noise on the way out).
 fn is_du_line(line: &str) -> bool {
@@ -378,7 +419,14 @@ impl Tally {
             self.kept.remove(0);
         }
         self.kept.push(line.to_string());
-        match attribute_error(line, &self.dir, &self.texts) {
+        // GNU `du` under `LC_ALL=C` writes non-ASCII bytes as `\355\225\234`
+        let found = attribute_error(line, &self.dir, &self.texts).or_else(|| {
+            let plain = unescape_gnu(line);
+            (plain != line)
+                .then(|| attribute_error(&plain, &self.dir, &self.texts))
+                .flatten()
+        });
+        match found {
             Some(id) => {
                 self.errors[id] += 1;
                 // only the error count: sizes only grow, a done row stays
@@ -416,8 +464,12 @@ impl Tally {
             });
             return msgs;
         }
-        if let Some(rec) = self.records.finish() {
-            self.record(&rec, &mut msgs);
+        // `du` ends every record: one without its end was cut (the output
+        // stopped in it). It may name another child by its first letters, so
+        // it is not taken; it is told as something that could not be read
+        if self.records.finish().is_some() {
+            self.root_errors += 1;
+            msgs.push(Msg::Unreadable(self.root_errors));
         }
         self.send_apparent(&mut msgs);
         if let Some((k, p)) = self.held.take() {
@@ -723,8 +775,11 @@ mod tests {
             "echo hdir-du:0; LC_ALL=C du -x -k -a -0 -d 1 -- '/srv/x'/ &",
             "du -k -a -d 0 /dev/null >/dev/null 2>&1",
             "echo hdir-du:1; LC_ALL=C du -x -k -a -d 1 -- '/srv/x'/ &",
-            // BSD and macOS: `-a` and `-d` do not go together
-            "echo hdir-du:2; LC_ALL=en_US.UTF-8 du -x -k -d 1 -- '/srv/x'/ &",
+            // BSD and macOS: `-a` and `-d` do not go together; a UTF-8 locale
+            // the server has, apparent sizes when `du` can (one unit in a pane)
+            "echo hdir-du:2; l=C; for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do",
+            "du -A -k -d 0 /dev/null >/dev/null 2>&1",
+            "LC_ALL=$l du -x -k $a -d 1 -- '/srv/x'/ &",
             "p=$!",
             "{ while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
         ] {
@@ -1063,6 +1118,86 @@ mod tests {
     }
 
     #[test]
+    fn gnu_error_lines_with_escaped_names_still_reach_their_rows() {
+        // GNU du under LC_ALL=C prints non-ASCII bytes as octal escapes
+        let rows = [
+            row("한", Kind::Dir),
+            row("a\\b", Kind::Dir),
+            row("it's", Kind::Dir),
+            row("t\tab", Kind::Dir),
+        ];
+        let mut t = tally("/d", &rows);
+        for (line, id) in [
+            (
+                "du: cannot read directory '/d/\\355\\225\\234/x': Permission denied",
+                0,
+            ),
+            ("du: cannot access '/d/a\\\\b': Permission denied", 1),
+            ("du: cannot access '/d/it\\'s': Permission denied", 2),
+            ("du: cannot access '/d/t\\tab': Permission denied", 3),
+        ] {
+            assert_eq!(
+                t.stderr_line(line),
+                [Msg::Size {
+                    id,
+                    size: 0,
+                    errors: 1,
+                    done: false
+                }],
+                "{line}"
+            );
+        }
+        // BSD and BusyBox print the name as it is, even a backslash in it
+        let mut t = tally("/d", &[row("a\\b", Kind::Dir)]);
+        assert_eq!(
+            t.stderr_line("du: /d/a\\b: Permission denied"),
+            [Msg::Size {
+                id: 0,
+                size: 0,
+                errors: 1,
+                done: false
+            }]
+        );
+        // an escaped name that is no row is the folder's problem
+        let mut t = tally("/d", &rows);
+        assert_eq!(
+            t.stderr_line("du: cannot access '/d/\\355': Permission denied"),
+            [Msg::Unreadable(1)]
+        );
+    }
+
+    #[test]
+    fn a_record_cut_short_at_the_end_is_reported_not_taken() {
+        for (header, cut) in [
+            (&b"hdir-du:0\n"[..], &b"1\t/d/a\x004\t/d/a"[..]),
+            (&b"hdir-du:1\n"[..], &b"1\t/d/a\n4\t/d/a"[..]),
+        ] {
+            let rows = [row("a", Kind::File), row("ab", Kind::File)];
+            let mut t = tally("/d", &rows);
+            t.stdout(header);
+            t.stdout(cut);
+            let m = t.end(Some(1), false);
+            assert!(m.contains(&Msg::Unreadable(1)), "{m:?}");
+            // `ab` was cut to `a`: it is not taken for it
+            assert!(
+                !m.iter()
+                    .any(|m| matches!(m, Msg::Size { id: 0, size, .. } if *size == 4 * 1024)),
+                "{m:?}"
+            );
+            assert!(
+                m.iter().any(|m| matches!(
+                    m,
+                    Msg::End {
+                        error: None,
+                        cancelled: false
+                    }
+                )),
+                "{m:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_end_depends_on_the_exit_code_and_on_whether_anything_came() {
         let rows = [row("a", Kind::File)];
         let end = |m: &[Msg]| m.last().cloned().unwrap();
@@ -1106,8 +1241,6 @@ mod tests {
         // any other code (du killed, a signal, no code) is no normal end:
         // an error, and the rows that did not come are not made up
         for code in [Some(2), Some(137), Some(143), None] {
-            let mut t = tally("/d", &rows);
-            t.stdout(b"hdir-du:0\n1\t/d/a\x001\t/d\x00");
             let rows2 = [row("a", Kind::File), row("b", Kind::File)];
             let mut t2 = tally("/d", &rows2);
             t2.stdout(b"hdir-du:0\n1\t/d/a\x00");
@@ -1126,7 +1259,6 @@ mod tests {
                 m.iter().all(|m| !matches!(m, Msg::Size { .. })),
                 "{code:?}: unseen rows are not marked done: {m:?}"
             );
-            drop(t);
         }
         // ssh's own failure: the connection, even with output
         let mut t = tally("/d", &rows);
@@ -1254,6 +1386,67 @@ mod tests {
             assert!(got_any(&msgs, 1), "{msgs:?}");
         }
 
+        /// Runs the script with a `du` and a `locale` that are shims; what
+        /// the `du` prints (its locale and arguments) is returned.
+        fn run_shimmed(locales: &str, du_accepts_a: bool) -> String {
+            let t = tempfile::tempdir().unwrap();
+            crate::testutil::write_script(
+                &t.path().join("du"),
+                "#!/bin/sh\ncase \"$*\" in\n*-A*/dev/null) [ -n \"$HAS_A\" ] && exit 0; exit 1;;\n\
+*/dev/null) exit 1;; esac\necho \"LC=$LC_ALL ARGS=$*\"\n",
+            );
+            crate::testutil::write_script(
+                &t.path().join("locale"),
+                &format!("#!/bin/sh\nprintf '%s\\n' {locales}\n"),
+            );
+            let work = tempfile::tempdir().unwrap();
+            let cmd = du_cmd(work.path().as_os_str().as_encoded_bytes());
+            let path = format!(
+                "{}:{}",
+                t.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut c = Command::new("sh");
+            c.arg("-c")
+                .arg(String::from_utf8(cmd).unwrap())
+                .env("PATH", path)
+                .env_remove("HAS_A")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if du_accepts_a {
+                c.env("HAS_A", "1");
+            }
+            let mut child = c.spawn().unwrap();
+            let stdin = child.stdin.take();
+            let out = child.wait_with_output().unwrap();
+            drop(stdin);
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        #[test]
+        fn the_bsd_branch_uses_a_utf8_locale_the_server_has_else_c() {
+            for (locales, want) in [
+                ("en_US.UTF-8 C", "LC=en_US.UTF-8 "),
+                ("POSIX C.UTF-8", "LC=C.UTF-8 "),
+                ("en_US.utf8 C.UTF-8", "LC=en_US.utf8 "),
+                ("POSIX", "LC=C "),
+                ("''", "LC=C "),
+            ] {
+                let out = run_shimmed(locales, false);
+                assert!(out.starts_with("hdir-du:2\n"), "{out}");
+                assert!(out.contains(want), "{locales}: {out}");
+            }
+        }
+
+        #[test]
+        fn the_bsd_branch_asks_for_apparent_sizes_when_du_can_so_files_and_folders_agree() {
+            let out = run_shimmed("C", true);
+            assert!(out.contains("ARGS=-x -k -A -d 1 -- "), "{out}");
+            let out = run_shimmed("C", false);
+            assert!(out.contains("ARGS=-x -k -d 1 -- "), "{out}");
+        }
+
         fn got_any(msgs: &[Msg], id: usize) -> bool {
             msgs.iter().any(
                 |m| matches!(m, Msg::Size { id: i, size, done: true, .. } if *i == id && *size > 0),
@@ -1261,26 +1454,33 @@ mod tests {
         }
 
         /// How many `sleep <secs>` processes run here.
-        fn sleepers(secs: u32) -> usize {
+        /// `None` when there is no `ps` to ask.
+        fn sleepers(secs: u32) -> Option<usize> {
             let out = Command::new("ps")
                 .args(["-ax", "-o", "args="])
                 .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                // Rocky's single-binary coreutils shows
-                // "/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep N"
-                .filter(|l| {
-                    let mut w = l.split_whitespace().rev();
-                    w.next() == Some(&*secs.to_string())
-                        && w.next()
-                            .is_some_and(|c| c == "sleep" || c.ends_with("/sleep"))
-                })
-                .count()
+                .ok()?;
+            Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    // Rocky's single-binary coreutils shows
+                    // "/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep N"
+                    .filter(|l| {
+                        let mut w = l.split_whitespace().rev();
+                        w.next() == Some(&*secs.to_string())
+                            && w.next()
+                                .is_some_and(|c| c == "sleep" || c.ends_with("/sleep"))
+                    })
+                    .count(),
+            )
         }
 
         #[test]
         fn closing_stdin_stops_a_du_that_is_still_counting() {
+            if sleepers(1).is_none() {
+                eprintln!("skipped: no `ps` here to see the du left behind");
+                return;
+            }
             let t = tempfile::tempdir().unwrap();
             // a `du` that never ends (it fails the probes on /dev/null, so
             // the script takes its last branch and starts it on the folder)
@@ -1309,7 +1509,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let start = std::time::Instant::now();
-            while sleepers(secs) == 0 {
+            while sleepers(secs) == Some(0) {
                 assert!(
                     start.elapsed() < std::time::Duration::from_secs(20),
                     "never started"
@@ -1324,7 +1524,7 @@ mod tests {
                 "ended by the stop, not by itself: {status:?}"
             );
             let start = std::time::Instant::now();
-            while sleepers(secs) != 0 {
+            while sleepers(secs) != Some(0) {
                 assert!(
                     start.elapsed() < std::time::Duration::from_secs(20),
                     "du left behind"

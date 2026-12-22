@@ -805,9 +805,17 @@ impl RemoteSession {
     }
 
     fn exec_result(&self, out: CmdOutput) -> Result<CmdOutput, SessionError> {
+        self.exec_result_with(out, true)
+    }
+
+    /// `mark_dead`: whether exit 255 (ssh's own failure) marks the session
+    /// dead. A caller that is not the panel leaves that to the panel.
+    fn exec_result_with(&self, out: CmdOutput, mark_dead: bool) -> Result<CmdOutput, SessionError> {
         match out.code {
             Some(255) => {
-                self.set_alive(false);
+                if mark_dead {
+                    self.set_alive(false);
+                }
                 Err(SessionError::Disconnected)
             }
             None => Err(SessionError::Spawn(first_line(
@@ -867,14 +875,7 @@ impl RemoteSession {
         let out = self
             .cmd
             .run_cancellable(&exec_argv(&self.target, remote_cmd), cancel);
-        match out.code {
-            Some(255) => Err(SessionError::Disconnected),
-            None => Err(SessionError::Spawn(first_line(
-                &out.stderr,
-                &crate::tr!("ssh 실행 실패", "Failed to run ssh"),
-            ))),
-            Some(_) => Ok(out),
-        }
+        self.exec_result_with(out, false)
     }
 
     /// Like [`scp`](Self::scp), stopped when `cancel` is set.

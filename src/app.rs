@@ -47546,6 +47546,22 @@ mod tests {
         }
 
         #[test]
+        fn jump_does_nothing_when_the_panel_is_on_the_same_host_as_another_user() {
+            let (_t, mut app, _f) = env();
+            let (cmd, _s, _child) = on_server(&mut app);
+            open(&mut app);
+            wait_rows(&mut app);
+            select(&mut app, "sub dir");
+            // same host and port, another login: another server for a file
+            app.panels[0].location = Location::Remote(cmd.session_at("other@example.com"));
+            let cwd = app.panels[0].cwd.clone();
+            press(&mut app, KeyCode::Char('o'));
+            assert_eq!(app.panels[0].cwd, cwd);
+            assert!(app.panels[0].loading.is_none());
+            assert!(app.status.is_some());
+        }
+
+        #[test]
         fn jump_does_nothing_when_the_panel_is_no_longer_on_that_server() {
             let (_t, mut app, _f) = env();
             let (_cmd, _s, _child) = on_server(&mut app);
