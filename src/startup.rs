@@ -91,6 +91,17 @@ pub fn prepare_with(
     }))
 }
 
+/// `eprintln!` for the end of hdir: it panics when stderr cannot be written
+/// (the terminal is gone), which would cut the end short.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    };
+}
+
 /// After the loop: wait for the folder history and favorites to be saved, stopped jobs to clean up and
 /// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
 pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
@@ -100,7 +111,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
     }
     app.finish_visits();
     if !app.flush_visits(Duration::from_secs(2)) {
-        eprintln!(
+        say!(
             "hdir: {}",
             crate::tr!(
                 "폴더 기록이 저장되지 않았을 수 있음",
@@ -109,7 +120,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
         );
     }
     if !app.flush_favorites(Duration::from_secs(2)) {
-        eprintln!(
+        say!(
             "hdir: {}",
             crate::tr!(
                 "즐겨찾기가 저장되지 않았을 수 있음",
@@ -118,7 +129,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
         );
     }
     if !app.flush_aliases(crate::aliases::SAVE_WAIT) {
-        eprintln!(
+        say!(
             "hdir: {}",
             crate::tr!(
                 "별칭이 저장되지 않았을 수 있음",
@@ -134,7 +145,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
             crate::restore::save(&dir, &saved)
         })
     {
-        eprintln!(
+        say!(
             "hdir: {}: {e}",
             crate::tr!("마지막 위치를 저장하지 못함", "last place not saved")
         );
@@ -146,7 +157,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
     let job_clean = app.quit_jobs(Duration::from_secs(5), &mut std::io::stderr());
     // Rename failures that never got their turn on screen.
     for line in app.leftover_notices() {
-        eprintln!(
+        say!(
             "hdir: {}: {line}",
             crate::tr!("이름 변경 실패", "rename failed")
         );
@@ -156,13 +167,13 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
     let uploaded = app.quit_uploads(Duration::from_secs(120), &mut std::io::stderr());
     let mut ok = uploaded && job_clean;
     if let Err(e) = result {
-        eprintln!("hdir: {e}");
+        say!("hdir: {e}");
         ok = false;
     }
     if let Some(path) = cwd_file
         && let Err(e) = cli::write_cwd_file(path, app.exit_cwd())
     {
-        eprintln!("hdir: --cwd-file {}: {e}", path.display());
+        say!("hdir: --cwd-file {}: {e}", path.display());
         ok = false;
     }
     u8::from(!ok)

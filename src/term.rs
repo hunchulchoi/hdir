@@ -3,7 +3,7 @@
 //! The raw operations sit behind `TermOps` so the failure and recovery paths
 //! can be tested with a recording fake.
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write as _};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -159,7 +159,9 @@ fn keyboard_mode() -> KeyboardMode {
 }
 
 fn keys_supported() -> bool {
-    *KEYS_SUPPORTED.get_or_init(|| supports_keyboard_enhancement().unwrap_or(false))
+    *KEYS_SUPPORTED.get_or_init(|| {
+        crate::ttyguard::inside(|| supports_keyboard_enhancement().unwrap_or(false))
+    })
 }
 
 /// A SIGTERM, SIGHUP or SIGINT came: the main loop ends and restores the
@@ -168,9 +170,20 @@ static STOP_TERM: AtomicBool = AtomicBool::new(false);
 /// A SIGINT came (a `kill -INT`, or a Ctrl+C meant for a child).
 static STOP_INT: AtomicBool = AtomicBool::new(false);
 
-/// Has a termination signal come?
+/// Must hdir end? A termination signal came, or the terminal is gone.
 pub fn termination_requested() -> bool {
-    STOP_TERM.load(Ordering::SeqCst) || STOP_INT.load(Ordering::SeqCst)
+    stop_requested() || STOP_INT.load(Ordering::SeqCst)
+}
+
+/// [`termination_requested`] without SIGINT: what ends a wait that stands
+/// where a child's Ctrl+C is not forgotten yet ("press any key").
+pub fn stop_requested() -> bool {
+    terminate_signalled() || crate::ttyguard::lost()
+}
+
+/// Has a SIGTERM or a SIGHUP come?
+pub(crate) fn terminate_signalled() -> bool {
+    STOP_TERM.load(Ordering::SeqCst)
 }
 
 #[cfg(unix)]
@@ -505,7 +518,8 @@ fn hook_body(
 /// terminal is restored.
 pub fn report_worker_panics() {
     for line in report_lines(&LOG) {
-        eprintln!("{line}");
+        // not `eprintln!`, which panics when nobody can read
+        let _ = writeln!(io::stderr(), "{line}");
     }
 }
 
@@ -587,6 +601,10 @@ pub fn suspend<T>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     f: impl FnOnce() -> T,
 ) -> io::Result<T> {
+    // nothing is started for a terminal that is gone
+    if crate::ttyguard::gone() {
+        return Err(io::Error::other("the terminal is gone"));
+    }
     let (result, fresh) = suspend_with(&mut CrosstermOps, f, || {
         Terminal::new(CrosstermBackend::new(io::stdout()))
     })?;
