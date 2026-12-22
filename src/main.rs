@@ -14,6 +14,8 @@ use std::cell::RefCell;
 fn main() -> ExitCode {
     // before any thread: the umask can only be read by setting it
     hdir::archive_io::init_umask();
+    // macOS may start it with only 256 open files (HDIR-267)
+    hdir::platform::raise_open_file_limit();
     let launch = match startup::prepare_with(
         std::env::args_os().skip(1),
         true,
