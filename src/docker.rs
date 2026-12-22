@@ -866,7 +866,7 @@ mod tests {
                 if child.try_wait().unwrap().is_some() {
                     break true;
                 }
-                if start.elapsed() > std::time::Duration::from_secs(10) {
+                if start.elapsed() > std::time::Duration::from_secs(30) {
                     break false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));

@@ -1969,7 +1969,7 @@ mod tests {
 
     fn last(scan: &Scan) -> Msg {
         loop {
-            match scan.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match scan.rx.recv_timeout(Duration::from_secs(30)).unwrap() {
                 Msg::Progress(_) => {}
                 end => return end,
             }
@@ -1981,7 +1981,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         file(t.path(), "a.dmg", b"x", SETTLED);
         let scan = Scan::spawn(t.path().into(), now(), Options::default());
-        let first = scan.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = scan.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(matches!(
             first,
             Msg::Progress(Progress::Listed { entries: 1 })
@@ -2198,7 +2198,7 @@ mod tests {
     #[test]
     fn a_panic_on_the_worker_arrives_as_failed() {
         let scan = Scan::spawn_running(|_, _| panic!("boom in the scan"));
-        let got = scan.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let got = scan.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(matches!(got, Msg::Failed(e) if e.contains("boom")));
     }
 

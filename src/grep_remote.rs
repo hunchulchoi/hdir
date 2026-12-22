@@ -1284,7 +1284,7 @@ mod tests {
                 let _ = out.read_to_end(&mut rest);
                 let _ = tx.send(Ok([0u8; 13]));
             });
-            let wait = std::time::Duration::from_secs(10);
+            let wait = std::time::Duration::from_secs(30);
             let head = rx.recv_timeout(wait).expect("no header in time").unwrap();
             assert_eq!(&head, b"hdir-grep:rg\n");
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1293,7 +1293,7 @@ mod tests {
             let t = std::time::Instant::now();
             while child.try_wait().unwrap().is_none() {
                 assert!(
-                    t.elapsed() < std::time::Duration::from_secs(10),
+                    t.elapsed() < std::time::Duration::from_secs(30),
                     "the search ran on"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));

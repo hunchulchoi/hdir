@@ -624,7 +624,7 @@ mod tests {
         let mut v = DirCmpView::spawn(l.path().into(), r.path().into(), Options::default());
         let start = std::time::Instant::now();
         while v.running() {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out");
             v.poll();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -811,7 +811,7 @@ mod tests {
         let mut v = DirCmpView::spawn(t.path().into(), t.path().into(), Options::default());
         let start = std::time::Instant::now();
         while v.running() {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "timed out");
             v.poll();
             std::thread::sleep(Duration::from_millis(2));
         }

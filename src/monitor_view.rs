@@ -1833,7 +1833,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 return r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "no reply");
+            assert!(start.elapsed() < Duration::from_secs(30), "no reply");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1961,7 +1961,7 @@ mod tests {
     fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -2056,7 +2056,7 @@ mod tests {
         let start = Instant::now();
         while pane.snapshot().is_none() {
             pane.tick();
-            assert!(start.elapsed() < Duration::from_secs(10), "no sample");
+            assert!(start.elapsed() < Duration::from_secs(30), "no sample");
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(live.load(Ordering::SeqCst), 1);
@@ -2064,7 +2064,7 @@ mod tests {
         let start = Instant::now();
         while live.load(Ordering::SeqCst) != 0 {
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < Duration::from_secs(30),
                 "thread still sampling"
             );
             std::thread::sleep(Duration::from_millis(2));

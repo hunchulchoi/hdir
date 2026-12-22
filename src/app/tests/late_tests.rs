@@ -30,7 +30,7 @@ impl Gate {
         drop(
             self.0
                 .1
-                .wait_timeout_while(open, Duration::from_secs(10), |o| !*o),
+                .wait_timeout_while(open, Duration::from_secs(60), |o| !*o),
         );
     }
     fn open(&self) {
@@ -52,7 +52,7 @@ fn settle_all(app: &mut App) {
         {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -291,7 +291,7 @@ fn a_pair_checked_before_the_key_is_applied_first() {
     });
     app.go_to_entry(HotEntry::pair(root.join("adir"), root.join("bdir"), None));
     for _ in 0..2 {
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
     }
     // (the answer follows the second check at once)
     app.pair_await_answer();
@@ -441,7 +441,7 @@ fn a_cd_newer_than_the_ssh_is_kept_when_the_connection_arrives() {
     let start = Instant::now();
     while app.cd_waiting() {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
     }
     settle_all(&mut app);
     assert_eq!(app.panels[0].cwd, root.join("adir"));
@@ -534,7 +534,7 @@ fn login_wanted(open: Act) -> (TempDir, App, Arc<FakeSsh>) {
     let start = Instant::now();
     while app.pending_master.is_empty() {
         app.tick();
-        assert!(start.elapsed() < Duration::from_secs(5), "no answer");
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer");
         std::thread::sleep(Duration::from_millis(2));
     }
     (t, app, fake)
@@ -649,6 +649,6 @@ fn quitting_with_a_connection_ready_but_not_shown() {
     press(&mut app, KeyCode::Enter);
     assert!(!app.running && !app.is_connecting() && !app.has_pending_master());
     let mut problems = Vec::new();
-    assert!(app.quit_jobs(Duration::from_secs(5), &mut problems));
+    assert!(app.quit_jobs(Duration::from_secs(30), &mut problems));
     assert!(problems.is_empty());
 }

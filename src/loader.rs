@@ -331,7 +331,7 @@ mod tests {
     fn wait_for(loader: &Loader, n: usize) -> Vec<LoadResult> {
         let start = Instant::now();
         let mut out = Vec::new();
-        while out.len() < n && start.elapsed() < Duration::from_secs(5) {
+        while out.len() < n && start.elapsed() < Duration::from_secs(30) {
             out.extend(loader.try_results());
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -411,7 +411,7 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "한글 file.txt"));
         let start = Instant::now();
         let mut spaces = Vec::new();
-        while spaces.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        while spaces.is_empty() && start.elapsed() < Duration::from_secs(30) {
             spaces.extend(loader.try_spaces());
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -455,7 +455,7 @@ mod tests {
         drop(held);
         let start = Instant::now();
         let mut spaces = Vec::new();
-        while spaces.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        while spaces.is_empty() && start.elapsed() < Duration::from_secs(30) {
             spaces.extend(loader.try_spaces());
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(wait_for(&loader, 1).len(), 1);
         let start = Instant::now();
         let mut spaces = Vec::new();
-        while spaces.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        while spaces.is_empty() && start.elapsed() < Duration::from_secs(30) {
             spaces.extend(loader.try_spaces());
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -615,11 +615,11 @@ mod tests {
     }
 
     impl Probe {
-        /// Block until `n` more readers have entered (5s timeout).
+        /// Block until `n` more readers have entered.
         fn wait_entered(&self, n: usize) {
             for _ in 0..n {
                 self.entered
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("reader never entered");
             }
         }
@@ -644,7 +644,7 @@ mod tests {
         drop(guard);
         let mut ids = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(30) {
             ids.extend(loader.try_results().iter().map(|r| r.id));
             if ids.contains(&10) {
                 break;

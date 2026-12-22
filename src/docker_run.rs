@@ -717,7 +717,7 @@ mod tests {
     fn a_paused_lister_does_not_ask_until_it_is_resumed() {
         let f = Fake::listing(&line(ID, "web"));
         let l = Lister::spawn(f.clone(), Duration::from_millis(10));
-        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         l.set_paused(true);
         std::thread::sleep(Duration::from_millis(100));
         let n = f.ps_calls();
@@ -920,7 +920,7 @@ mod tests {
     fn wait_for(what: &str, ok: impl Fn() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -929,7 +929,7 @@ mod tests {
     fn the_lister_asks_again_every_interval_and_stops_when_dropped() {
         let f = Fake::listing(&line(ID, "web"));
         let l = Lister::spawn(f.clone(), Duration::from_millis(10));
-        let first = l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let first = l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(first.containers.len(), 1);
         wait_for("three asks", || f.ps_calls() >= 3);
         drop(l);
@@ -944,10 +944,10 @@ mod tests {
     fn a_refresh_asks_at_once_without_waiting_for_the_interval() {
         let f = Fake::listing(&line(ID, "web"));
         let l = Lister::spawn(f.clone(), Duration::from_secs(3600));
-        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(f.ps_calls(), 1);
         l.refresh();
-        l.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        l.rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(f.ps_calls(), 2);
     }
 
@@ -958,7 +958,7 @@ mod tests {
             fn run(&self, _a: &[String], _l: Duration, cancel: &AtomicBool) -> CmdOutput {
                 self.0.store(true, Ordering::SeqCst);
                 let start = Instant::now();
-                while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 self.1

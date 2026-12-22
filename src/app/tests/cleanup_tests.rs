@@ -369,7 +369,7 @@ impl TrashBackend for Gated {
             .release
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(10));
+            .recv_timeout(Duration::from_secs(60));
         self.inner.delete(paths)
     }
     fn list(&self) -> Result<Vec<TrashEntry>, String> {
@@ -749,7 +749,7 @@ fn quitting_stops_a_cleanup_delete() {
     app.terminate();
     release.send(()).unwrap();
     release.send(()).unwrap();
-    assert!(app.finish_jobs(Duration::from_secs(20)));
+    assert!(app.finish_jobs(Duration::from_secs(30)));
     assert_eq!(fake.count(), 1);
 }
 

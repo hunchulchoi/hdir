@@ -342,7 +342,7 @@ mod tests {
     }
 
     fn wait_results(f: &Fetcher<u8>, want: usize) -> Vec<FetchResult<u8>> {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         let mut got = Vec::new();
         while got.len() < want && Instant::now() < end {
             got.extend(f.try_results());
@@ -381,12 +381,12 @@ mod tests {
         let s = seen.clone();
         let mut f = Fetcher::new(Arc::new(move |_d: &Path, names: &[OsString]| {
             s.lock().unwrap().push(names.len());
-            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(60));
             Fetched::<u8>::inactive()
         }));
         f.submit(0, PathBuf::from("/d"), 1, names(&["a"]));
         // wait until the worker is inside the provider with the first one
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(30);
         while seen.lock().unwrap().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(2));
         }

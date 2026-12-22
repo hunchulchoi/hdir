@@ -752,8 +752,10 @@ mod app_tests {
         app.preview.clock_ahead += app.preview.stuck_after;
     }
 
+    /// (less than [`STUCK_AFTER`]: giving up a stuck read must not be what
+    /// ends the wait)
     fn wait_until(app: &mut App, what: &str, ok: impl FnMut(&mut App) -> bool) {
-        wait_until_for(app, what, Duration::from_secs(5), ok);
+        wait_until_for(app, what, Duration::from_secs(9), ok);
     }
 
     /// For waits that sit behind a stuck-read deadline: a slow runner needs

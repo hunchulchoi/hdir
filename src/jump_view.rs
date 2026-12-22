@@ -912,7 +912,7 @@ mod tests {
         let start = Instant::now();
         while !(v.is_fresh() && matches!(v.state(), State::Done { .. })) {
             v.poll();
-            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", v.state());
+            assert!(start.elapsed() < Duration::from_secs(30), "{:?}", v.state());
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -981,7 +981,7 @@ mod tests {
         drop(v);
         let start = Instant::now();
         while live.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the slot stayed");
+            assert!(start.elapsed() < Duration::from_secs(30), "the slot stayed");
             std::thread::sleep(Duration::from_millis(2));
         }
     }

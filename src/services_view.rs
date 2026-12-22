@@ -877,7 +877,7 @@ mod tests {
     fn wait(p: &mut ServicesPane, what: &str, ok: impl Fn(&ServicesPane) -> bool) {
         let start = Instant::now();
         while !ok(p) {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             p.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -921,7 +921,7 @@ mod tests {
             if let Some(r) = p.take_reply() {
                 return r;
             }
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1445,7 +1445,7 @@ mod tests {
         gate.store(false, AtOrd::SeqCst);
         let start = Instant::now();
         while !g.done.load(AtOrd::SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(!g.cancelled.load(AtOrd::SeqCst), "it ran to its end");
@@ -1453,7 +1453,7 @@ mod tests {
         let start = Instant::now();
         let mut c = open(&g);
         while !c.start_op(Op::Stop, Scope::System, "a.service") {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
     }

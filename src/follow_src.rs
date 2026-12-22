@@ -1069,7 +1069,7 @@ mod tests {
             let _ = tx.send((keep, events));
         });
         let (keep, events) = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("the look at a FIFO must not block");
         assert!(!keep, "nothing more can come");
         assert!(

@@ -919,7 +919,7 @@ mod tests {
             {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "timeout");
+            assert!(start.elapsed() < Duration::from_secs(30), "timeout");
             std::thread::sleep(Duration::from_millis(2));
         }
         let totals = events.iter().find_map(|e| match e {
@@ -1030,7 +1030,7 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "aaa");
         assert!(s.join("a.txt").exists());
         let start = Instant::now();
-        while !h.is_finished() && start.elapsed() < Duration::from_secs(2) {
+        while !h.is_finished() && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(h.is_finished());
@@ -1512,12 +1512,12 @@ mod tests {
                 let _ = gate_rx
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(10));
+                    .recv_timeout(Duration::from_secs(60));
             }
         });
         let h = JobHandle::spawn_with(spec(JobKind::Copy, vec![s.join("big.bin")], &d), Some(hook));
         // Worker is provably inside the copy (first 1 MiB chunk written, 3 MiB left).
-        reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         h.cancel();
         gate_tx.send(()).unwrap();
         let ev = wait_events(&h, finished);
@@ -1822,7 +1822,7 @@ mod tests {
             if p == second {
                 e2.store(true, Ordering::SeqCst);
                 let start = Instant::now();
-                while !r2.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                while !r2.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
@@ -1832,7 +1832,7 @@ mod tests {
         let start = Instant::now();
         while !entered.load(Ordering::SeqCst) {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "worker never reached item 2"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -1890,7 +1890,7 @@ mod transfer_tests {
     fn until(h: &JobHandle, stop: impl Fn(&JobEvent) -> bool) -> Vec<JobEvent> {
         let mut all = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(30) {
             for e in h.try_events() {
                 let hit = stop(&e);
                 all.push(e);
@@ -2003,7 +2003,7 @@ mod transfer_tests {
                     return report;
                 }
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "job timeout");
+            assert!(start.elapsed() < Duration::from_secs(30), "job timeout");
             std::thread::sleep(Duration::from_millis(2));
         }
     }

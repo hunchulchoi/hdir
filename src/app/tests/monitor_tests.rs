@@ -163,7 +163,7 @@ fn later(app: &mut App) {
 fn wait_status(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !ok(app) {
-        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }

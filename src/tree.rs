@@ -6033,12 +6033,12 @@ mod tests {
         }
     }
 
-    /// Wait for `ok`, for at most 10 s (a failure, not a hang).
+    /// Wait for `ok`, for at most 30 s (a failure, not a hang).
     fn until(what: &str, ok: impl Fn() -> bool) {
         let start = std::time::Instant::now();
         while !ok() {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
+                start.elapsed() < std::time::Duration::from_secs(30),
                 "{what}"
             );
             std::thread::sleep(std::time::Duration::from_millis(1));

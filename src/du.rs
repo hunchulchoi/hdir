@@ -811,7 +811,7 @@ mod tests {
         let scan = Scan::spawn(r);
         scan.cancel();
         let start = Instant::now();
-        while scan.rx.recv_timeout(Duration::from_secs(10)).is_ok() {}
+        while scan.rx.recv_timeout(Duration::from_secs(30)).is_ok() {}
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 

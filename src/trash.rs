@@ -1099,7 +1099,7 @@ pub mod fake {
             let gate = self.gate.lock().unwrap().clone();
             if let Some(g) = gate {
                 let start = std::time::Instant::now();
-                while !g.load(Ordering::SeqCst) && start.elapsed().as_secs() < 2 {
+                while !g.load(Ordering::SeqCst) && start.elapsed().as_secs() < 60 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
@@ -1212,7 +1212,7 @@ pub mod fake {
             let gate = self.open_gate.lock().unwrap().clone();
             if let Some(g) = gate {
                 let start = std::time::Instant::now();
-                while !g.load(Ordering::SeqCst) && start.elapsed().as_secs() < 2 {
+                while !g.load(Ordering::SeqCst) && start.elapsed().as_secs() < 60 {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }

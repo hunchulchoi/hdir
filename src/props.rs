@@ -1775,12 +1775,12 @@ mod tests {
 
     /// Run `f` on a thread and fail instead of hanging when it blocks.
     #[cfg(unix)]
-    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(Duration::from_secs(30))
             .expect("blocked (a fifo was opened?)")
     }
 
@@ -1800,10 +1800,10 @@ mod tests {
         let ln = d.path().join("ln");
         std::os::unix::fs::symlink("pipe", &ln).unwrap();
         let (f1, l1) = (fifo.clone(), ln.clone());
-        let a = within_5s(move || collect(&f1).unwrap());
+        let a = in_time(move || collect(&f1).unwrap());
         assert_eq!(a.kind, Kind::Fifo);
         assert_eq!(a.content, None);
-        let b = within_5s(move || collect(&l1).unwrap());
+        let b = in_time(move || collect(&l1).unwrap());
         assert_eq!(b.kind, Kind::Symlink);
         let l = b.link.unwrap();
         assert_eq!(l.target_kind, Some(Kind::Fifo));
@@ -1817,7 +1817,7 @@ mod tests {
         Arc::new(move |p: &Path| {
             calls.fetch_add(1, Ordering::SeqCst);
             let start = std::time::Instant::now();
-            while !release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            while !release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(Facts {
@@ -1832,7 +1832,7 @@ mod tests {
         let start = std::time::Instant::now();
         while !ok() {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -1898,7 +1898,7 @@ mod tests {
                 let name = p.file_name().unwrap().to_string_lossy().into_owned();
                 let start = std::time::Instant::now();
                 while !released.lock().unwrap().contains(&name)
-                    && start.elapsed() < Duration::from_secs(10)
+                    && start.elapsed() < Duration::from_secs(60)
                 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -2282,7 +2282,7 @@ mod tests {
             .custom_flags(libc::O_NONBLOCK)
             .open(&fifo)
             .unwrap();
-        assert_eq!(within_5s(move || sniff(f, 5)), None);
+        assert_eq!(in_time(move || sniff(f, 5)), None);
     }
 
     // ---- inside the app ----

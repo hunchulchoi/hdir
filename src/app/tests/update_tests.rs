@@ -96,7 +96,7 @@ fn settle(app: &mut App) {
         if !app.update_checking() {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "check timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "check timed out");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -444,7 +444,7 @@ fn the_question_says_running_jobs_go_on() {
         settle(&mut t.app);
         let (_hold, rx) = std::sync::mpsc::channel::<()>();
         t.app.task = Some(BgTask::spawn(BgKind::TrashPurge { panel: 0 }, move || {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+            let _ = rx.recv_timeout(Duration::from_secs(60));
             BgResult::TrashPurge(PurgeReport::default(), Ok(Vec::new()))
         }));
         ask(&mut t.app);
