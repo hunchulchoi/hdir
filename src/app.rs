@@ -6189,7 +6189,7 @@ impl App {
 
     /// Work that quitting would cut short: queued or running jobs, a
     /// background task that changes something, a running delete, an archive
-    /// being made, an upload. These are asked about even with
+    /// being made, a permission or owner change, an upload. These are asked about even with
     /// `confirm_quit = false`; a listing, a reload or a checksum is not.
     fn quit_cuts_short(&self) -> bool {
         self.queue.running().is_some()
@@ -6201,6 +6201,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|t| t.kind.changes_something())
             || self.pack.is_some()
+            || self.perm.is_some()
             || self.has_uploads()
     }
 
@@ -6295,6 +6296,16 @@ impl App {
                 crate::i18n::t(
                     "압축 파일을 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다.",
                     "An archive is being made. Quitting cancels it and waits up to 5 seconds.",
+                )
+                .into(),
+            );
+        }
+        if self.perm.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 멈추도록 요청하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
+                    "Permissions or owners are being changed, or a link is being made. Quitting asks it to stop and waits up to 5 seconds; what it has already changed is not undone, and work on a server may go on there.",
                 )
                 .into(),
             );
@@ -14032,13 +14043,17 @@ impl App {
                 }
                 if dest.exists() {
                     self.dialog = Some((
-                        Dialog::confirm(
+                        // starts on Cancel: the Enter that accepted the name
+                        // must not go on to replace a file for good
+                        Dialog::danger_choice(
                             crate::i18n::t("덮어쓰기 확인", "Overwrite archive?"),
                             vec![crate::tr!(
-                                "이미 존재하는 파일을 덮어쓸까요? {}",
-                                "Overwrite existing file? {}",
+                                "이미 있는 파일을 덮어씁니다 · 되돌릴 수 없습니다: {}",
+                                "An existing file will be replaced · cannot be undone: {}",
                                 dest.display()
                             )],
+                            crate::i18n::t("덮어쓰기", "Overwrite"),
+                            crate::i18n::t("취소", "Cancel"),
                         ),
                         PendingAction::PackOverwrite {
                             sources,
@@ -14056,7 +14071,7 @@ impl App {
                     dest,
                     kind,
                 },
-                DialogResult::Confirmed,
+                DialogResult::Chosen(0),
             ) => {
                 self.start_pack(sources, dest, kind, true);
             }
@@ -16422,6 +16437,56 @@ mod tests {
             let _tx = running_pack(&mut app);
             app.request_quit();
             assert!(app.running && asked(&app).is_some());
+        }
+
+        /// A recursive chmod that has not ended, and its cancel flag.
+        fn running_perm(app: &mut App) -> (mpsc::Sender<Result<String, String>>, Arc<AtomicBool>) {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.perm = Some(PermJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            (tx, cancel)
+        }
+
+        #[test]
+        fn quitting_names_a_permission_change_that_runs_and_does_not_stop_it_unasked() {
+            for confirm_quit in [false, true] {
+                let (_t, mut app) = fixture();
+                app.settings.confirm_quit = confirm_quit;
+                let (tx, cancel) = running_perm(&mut app);
+                hit(&mut app, Q);
+                assert!(app.running, "{confirm_quit}");
+                let (_, danger, text) = asked(&app).expect("the quit question");
+                assert!(danger, "{confirm_quit}");
+                assert!(text.contains("권한·소유자"), "{text}");
+                assert!(!cancel.load(Ordering::Relaxed), "it goes on");
+                // it ends while the question shows: no longer named
+                tx.send(Ok("done".into())).unwrap();
+                app.tick();
+                let (_, danger, text) = asked(&app).expect("still asked");
+                assert!(!danger && !text.contains("권한·소유자"), "{text}");
+            }
+            // yes stops it
+            let (_t, mut app) = quiet();
+            let (_tx, cancel) = running_perm(&mut app);
+            app.request_quit();
+            assert!(app.running && asked(&app).is_some());
+            app.request_quit();
+            assert!(!app.running && cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn harmless_work_under_a_dialog_does_not_add_a_question_to_the_second_close() {
+            let (_t, mut app) = fixture();
+            let _tx = running_task_of(&mut app, BgKind::TrashList { panel: 0 });
+            app.dialog = Some((Dialog::input("mkdir", "name", "x"), PendingAction::Notice));
+            app.request_quit();
+            assert!(app.running && app.dialog.is_some());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("바로")));
+            app.request_quit();
+            assert!(!app.running, "as the message said");
         }
 
         #[test]
@@ -27096,6 +27161,81 @@ mod tests {
 
     mod pack_archive {
         use super::*;
+
+        /// Alt+F5 on f.txt with the name of an archive that exists, accepted.
+        fn over_an_existing_archive() -> (TempDir, App, PathBuf) {
+            let (t, mut app) = fixture();
+            let dest = t.path().join("old.zip");
+            fs::write(&dest, "OLD").unwrap();
+            app.dialog = Some((
+                Dialog::input("pack", "to", &dest.to_string_lossy()),
+                PendingAction::Pack {
+                    sources: vec![t.path().join("f.txt")],
+                    dest_dir: t.path().to_path_buf(),
+                },
+            ));
+            perm_delete::use_fake_time(&mut app);
+            press(&mut app, KeyCode::Enter);
+            (t, app, dest)
+        }
+
+        fn highlighted(app: &App) -> usize {
+            match &app.dialog {
+                Some((
+                    Dialog::Choice {
+                        danger: true,
+                        selected,
+                        options,
+                        message,
+                        ..
+                    },
+                    PendingAction::PackOverwrite { .. },
+                )) => {
+                    assert_eq!(options, &["덮어쓰기", "취소"]);
+                    assert!(message[0].contains("old.zip"), "{message:?}");
+                    *selected
+                }
+                d => panic!("expected the red overwrite question: {d:?}"),
+            }
+        }
+
+        #[test]
+        fn enter_alone_never_overwrites_an_archive() {
+            for keys in [
+                vec![KeyCode::Enter],
+                vec![KeyCode::Esc],
+                vec![KeyCode::Char('n')],
+                // too quick: a paste, not a decision
+                vec![KeyCode::Char('y'), KeyCode::Enter, KeyCode::Esc],
+            ] {
+                let (_t, mut app, dest) = over_an_existing_archive();
+                assert_eq!(highlighted(&app), 1, "Cancel");
+                for k in &keys {
+                    press(&mut app, *k);
+                }
+                assert!(app.dialog.is_none() && app.pack.is_none(), "{keys:?}");
+                assert_eq!(fs::read_to_string(&dest).unwrap(), "OLD", "{keys:?}");
+            }
+        }
+
+        #[test]
+        fn choosing_overwrite_replaces_the_archive() {
+            for choose in [KeyCode::Char('y'), KeyCode::Left] {
+                let (_t, mut app, dest) = over_an_existing_archive();
+                press(&mut app, choose);
+                assert_eq!(highlighted(&app), 0, "{choose:?} only moves there");
+                assert!(app.pack.is_none());
+                perm_delete::later(crate::dialog::SETTLE_MS);
+                press(&mut app, KeyCode::Enter);
+                let start = Instant::now();
+                while app.pack.is_some() {
+                    app.tick_pack();
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(fs::read(&dest).unwrap().starts_with(b"PK"), "{choose:?}");
+            }
+        }
 
         #[test]
         fn pack_creates_zip_in_other_panel_and_refuses_remote() {
