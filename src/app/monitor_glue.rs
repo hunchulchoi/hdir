@@ -78,7 +78,12 @@ impl App {
                 pane.full = false;
             }
             Outcome::Notice(msg) => self.status = Some(msg),
-            Outcome::Kill { pid, name, port } => self.ask_kill(pid, &name, port),
+            Outcome::Kill { pid, name, port } => {
+                self.ask_kill(pid, &name, port);
+                if key.code == KeyCode::Char('!') {
+                    self.guard_new_question(key.code);
+                }
+            }
             Outcome::Cwd(pid) => {
                 let panel = self.active;
                 if let Some(p) = self.monitor.as_mut()

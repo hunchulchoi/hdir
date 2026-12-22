@@ -339,12 +339,10 @@ fn backslash_a_opens_the_alias_manager() {
 }
 
 #[test]
-fn backslash_in_the_alias_manager_is_text_and_opens_no_menu() {
+fn backslash_in_the_alias_form_is_text_and_opens_no_menu() {
     let (_t, mut app) = configured("", None);
     alt_a(&mut app);
     assert!(app.alias_view.is_some());
-    leader(&mut app);
-    assert!(!open(&app), "not even in the list");
     // a new alias: the name field takes the backslash as text
     keys(&mut app, "a");
     assert!(app.alias_view.as_ref().unwrap().form.is_some());
@@ -398,7 +396,9 @@ fn the_overlay_predicates_agree_for_every_state() {
         let (_t, mut app) = configured("", None);
         setup(&mut app);
         let ctx = app.hint_context();
-        // the menu opens exactly where the key list may show
+        let view = app.leader_view();
+        // the menu opens where the key list may show, and in the lists that
+        // have a menu of their own
         match ctx {
             Some(Context::Panel) => assert!(!app.takes_keys(), "{name}"),
             Some(Context::Trash | Context::Viewer) => assert!(app.takes_keys(), "{name}"),
@@ -407,14 +407,15 @@ fn the_overlay_predicates_agree_for_every_state() {
         // text being typed is never a place for the menu
         if app.typing_text() {
             assert_eq!(ctx, None, "{name}");
+            assert_eq!(view, None, "{name}");
         }
         // and the key really is text there: no menu, whatever the key does
         let before = app.leader.is_some();
         leader(&mut app);
         assert_eq!(
             app.leader.is_some(),
-            ctx.is_some() && app.dispatch_context().is_some_and(|c| c == ctx.unwrap()),
-            "{name}: opened = hint_context allows it ({before})"
+            view.is_some(),
+            "{name}: opened = leader_view allows it ({before})"
         );
     }
 }
