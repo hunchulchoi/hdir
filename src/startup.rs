@@ -402,6 +402,23 @@ mod tests {
     }
 
     #[test]
+    fn finish_counts_and_saves_the_folder_hdir_is_left_in() {
+        let t = tempfile::tempdir().unwrap();
+        for leave in [Leave::Asked, Leave::Unasked] {
+            let cfg = tempfile::tempdir().unwrap();
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.configure(Some(cfg.path().to_path_buf()), None);
+            app.tick(); // (too short a stay to count by itself)
+            finish_as(leave, &mut app, None, Ok(()));
+            // (the end does not wait for a slow disk: the test does)
+            app.flush_visits(Duration::from_secs(30));
+            let saved = crate::frecency::load(cfg.path()).db;
+            let counts: Vec<f64> = saved.entries().iter().map(|e| e.count).collect();
+            assert_eq!(counts, [1.0], "{}", names(leave).join(" "));
+        }
+    }
+
+    #[test]
     fn finish_reports_a_loop_error_as_1() {
         let t = tempfile::tempdir().unwrap();
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
