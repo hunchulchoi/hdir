@@ -6173,7 +6173,7 @@ impl App {
 
     /// Work that quitting would cut short: queued or running jobs, a
     /// background task that changes something, a running delete, an archive
-    /// being made, an upload. These are asked about even with
+    /// being made, a permission or owner change, an upload. These are asked about even with
     /// `confirm_quit = false`; a listing, a reload or a checksum is not.
     fn quit_cuts_short(&self) -> bool {
         self.queue.running().is_some()
@@ -6185,6 +6185,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|t| t.kind.changes_something())
             || self.pack.is_some()
+            || self.perm.is_some()
             || self.has_uploads()
     }
 
@@ -6279,6 +6280,16 @@ impl App {
                 crate::i18n::t(
                     "압축 파일을 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다.",
                     "An archive is being made. Quitting cancels it and waits up to 5 seconds.",
+                )
+                .into(),
+            );
+        }
+        if self.perm.is_some() {
+            danger = true;
+            lines.push(
+                crate::i18n::t(
+                    "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
+                    "Permissions or owners are being changed, or a link is being made. Quitting cancels it and waits up to 5 seconds; what it has already changed is not undone, and work on a server may go on there.",
                 )
                 .into(),
             );
@@ -16398,6 +16409,56 @@ mod tests {
             let _tx = running_pack(&mut app);
             app.request_quit();
             assert!(app.running && asked(&app).is_some());
+        }
+
+        /// A recursive chmod that has not ended, and its cancel flag.
+        fn running_perm(app: &mut App) -> (mpsc::Sender<Result<String, String>>, Arc<AtomicBool>) {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.perm = Some(PermJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            (tx, cancel)
+        }
+
+        #[test]
+        fn quitting_names_a_permission_change_that_runs_and_does_not_stop_it_unasked() {
+            for confirm_quit in [false, true] {
+                let (_t, mut app) = fixture();
+                app.settings.confirm_quit = confirm_quit;
+                let (tx, cancel) = running_perm(&mut app);
+                hit(&mut app, Q);
+                assert!(app.running, "{confirm_quit}");
+                let (_, danger, text) = asked(&app).expect("the quit question");
+                assert!(danger, "{confirm_quit}");
+                assert!(text.contains("권한·소유자"), "{text}");
+                assert!(!cancel.load(Ordering::Relaxed), "it goes on");
+                // it ends while the question shows: no longer named
+                tx.send(Ok("done".into())).unwrap();
+                app.tick();
+                let (_, danger, text) = asked(&app).expect("still asked");
+                assert!(!danger && !text.contains("권한·소유자"), "{text}");
+            }
+            // yes stops it
+            let (_t, mut app) = quiet();
+            let (_tx, cancel) = running_perm(&mut app);
+            app.request_quit();
+            assert!(app.running && asked(&app).is_some());
+            app.request_quit();
+            assert!(!app.running && cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn harmless_work_under_a_dialog_does_not_add_a_question_to_the_second_close() {
+            let (_t, mut app) = fixture();
+            let _tx = running_task_of(&mut app, BgKind::TrashList { panel: 0 });
+            app.dialog = Some((Dialog::input("mkdir", "name", "x"), PendingAction::Notice));
+            app.request_quit();
+            assert!(app.running && app.dialog.is_some());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("바로")));
+            app.request_quit();
+            assert!(!app.running, "as the message said");
         }
 
         #[test]
