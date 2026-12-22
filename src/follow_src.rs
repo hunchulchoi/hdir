@@ -1148,11 +1148,12 @@ mod tests {
         let (a, a_open, a_exit) = blocked_worker(&gate);
         let (b, b_open, b_exit) = blocked_worker(&gate);
         let (c, c_open, c_exit) = blocked_worker(&gate);
+        let now = Instant::now();
         // still running: not stopped yet, so not counted
-        assert_eq!(gate.stuck(Instant::now() + STUCK_AFTER * 2), 0);
+        assert_eq!(gate.stuck(now + STUCK_AFTER * 2), 0);
         drop((a, b));
-        assert_eq!(gate.stuck(Instant::now()), 0, "inside the grace");
-        let later = Instant::now() + STUCK_AFTER + Duration::from_millis(500);
+        assert_eq!(gate.stuck(now), 0, "inside the grace");
+        let later = now + STUCK_AFTER + Duration::from_millis(500);
         assert_eq!(gate.stuck(later), 2);
         assert!(gate.refuses(later), "the cap is reached");
         assert_eq!(MAX_STUCK, 2);

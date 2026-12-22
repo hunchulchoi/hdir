@@ -121,12 +121,23 @@ impl FollowPane {
 
     /// Follow the same file again. The lines, the filter and the search stay;
     /// a marker shows where it started anew.
-    pub fn reopen(&mut self) {
+    pub fn reopen(&mut self) -> Result<(), &'static str> {
+        self.reopen_unless(crate::follow_src::local_blocked())
+    }
+
+    /// [`Self::reopen`] with the gate's verdict given: a local follow is
+    /// not started while `blocked` says why not (a remote one has no
+    /// thread to count).
+    pub fn reopen_unless(&mut self, blocked: Option<&'static str>) -> Result<(), &'static str> {
+        if let Some(why) = blocked.filter(|_| self.session.is_none()) {
+            return Err(why);
+        }
         let mut fresh = Self::open_on(self.session.clone(), self.path.clone());
         self.follower = fresh.follower.take();
         self.state = fresh.state;
         self.worker_gone = false;
         self.core.marker(&marker_text(&Marker::Reopened));
+        Ok(())
     }
 
     pub fn with_follower(path: PathBuf, follower: Follower) -> Self {
@@ -248,7 +259,8 @@ impl FollowPane {
             Action::SwitchPanel => return Outcome::Unfocus,
             Action::Cancel if self.full => self.full = false,
             Action::FollowLog if self.can_reopen() => {
-                self.reopen();
+                // a local pane never gets here (`can_reopen` wants a session)
+                let _ = self.reopen();
                 return Outcome::None;
             }
             Action::Cancel | Action::Quit | Action::FollowLog => return Outcome::Close,
@@ -1371,5 +1383,17 @@ mod tests {
         let (rows, lit) = cell_bgs(&mut p, 60, 6);
         assert!(rows.iter().any(|r| r.contains("[INFO] hello")), "{rows:?}");
         assert!(lit.iter().all(|&b| !b), "{lit:?}");
+    }
+
+    #[test]
+    fn follow_view_a_local_reopen_is_refused_while_the_gate_says_so() {
+        let (_tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut p = FollowPane::with_follower(
+            PathBuf::from("/none"),
+            crate::follow_src::Follower::detached(rx),
+        );
+        assert_eq!(p.reopen_unless(Some("stuck")), Err("stuck"));
+        assert!(p.core.texts().is_empty(), "no marker, nothing restarted");
+        assert_eq!(p.reopen_unless(None), Ok(()));
     }
 }
