@@ -42,6 +42,7 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
         config::colorterm_value(std::env::var("COLORTERM").ok(), cfg!(windows)).as_deref(),
     );
     app.enable_auto_refresh();
+    app.enable_update_check();
 
     let result = run(&mut terminal, app);
     ttyguard::close();

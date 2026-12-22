@@ -749,6 +749,16 @@ pub fn can_answer_in(dialog: &Dialog, area: Rect) -> bool {
             let colors = Colors::from_theme(&theme);
             danger_plan(message, options, *selected, area, Style::default(), &colors).is_some()
         }
+        // as `render` lays it out: nothing given up for want of height
+        Dialog::Confirm {
+            message,
+            wrap: true,
+            ..
+        } => {
+            let inner_w = (area.width as usize).saturating_sub(8);
+            let lines: usize = message.iter().map(|m| wrap_line(m, inner_w).len()).sum();
+            lines <= (area.height as usize).saturating_sub(4)
+        }
         _ => true,
     }
 }

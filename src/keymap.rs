@@ -135,6 +135,9 @@ pub enum Action {
     /// The cleanup view for the active panel's own (local) folder. No
     /// default key: the palette.
     CleanFolder,
+    /// Check for a newer hdir and run the command that installs it (asks
+    /// first). No default key: the leader menu `\ U` or the palette.
+    Update,
     /// Suspend hdir and run btop (htop, top) on the terminal; on a server
     /// panel it runs there over `ssh -t`. No default key: the leader menu
     /// `\ x b` or the palette.

@@ -330,6 +330,7 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::DiskUsage => ("디스크 사용량", "Disk usage"),
         A::CleanDownloads => ("다운로드 정리", "Clean Downloads"),
         A::CleanFolder => ("이 폴더 정리", "Clean this folder"),
+        A::Update => ("업데이트", "Update hdir"),
         A::FollowLog => ("로그 따라가기", "Follow log"),
         A::CompareFiles => ("파일 비교", "Compare files"),
         A::CompareDirs => ("폴더 비교", "Compare folders"),
@@ -445,6 +446,7 @@ fn panel_menu() -> Group {
         act('?', A::Help),
         act('w', A::JobList),
         act('D', A::DeletePermanent),
+        act('U', A::Update),
         // not `q`: that is how one tries to leave a menu
         act('Q', A::QuitNoCd),
         group(

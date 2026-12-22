@@ -136,6 +136,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # the site holds one version: publishing an older tag again would take
+      # everyone back to it
+      - name: this is the newest tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          echo "newest: $newest, this: $TAG"
+          [ "$newest" = "$TAG" ]
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: deb-*
@@ -160,6 +169,11 @@ jobs:
           sh scripts/apt-repo.sh debs site/apt "$key"
           sh scripts/rpm-repo.sh rpms site/rpm "$key" https://hunchulchoi.github.io/hdir/rpm
           rm -rf "$GNUPGHOME"
+      # what hdir reads to learn of a new version (src/update.rs)
+      - name: newest version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: printf '%s\n' "${TAG#v}" > site/latest.txt
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}
