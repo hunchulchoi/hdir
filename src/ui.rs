@@ -17,7 +17,7 @@ use crate::keymap::{Action, Context, Keymap};
 use crate::panel::{Entry, EntryKind, Panel};
 use crate::preview::Preview;
 use crate::theme::Theme;
-use crate::trash::{TrashEntry, TrashView, format_local};
+use crate::trash::{TrashEntry, TrashSort, TrashView, format_local};
 use crate::vfs::Location;
 
 /// What the Dev-mode preview area shows.
@@ -647,15 +647,7 @@ fn draw_trash_panel(
         theme.border
     };
     let room = (area.width as usize).saturating_sub(4);
-    let mut title = trash_title(tv);
-    if unicode_width::UnicodeWidthStr::width(title.as_str()) > room {
-        // the way back only when it fits: "Trash" (and that it is still
-        // being read) must stay readable
-        title = crate::i18n::t("휴지통", "Trash").to_string();
-        if tv.loading {
-            title.push_str(crate::i18n::t(" 읽는 중…", " Loading…"));
-        }
-    }
+    let title = trash_title(tv, room);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border).bg(theme.bg))
@@ -669,9 +661,12 @@ fn draw_trash_panel(
     );
 }
 
-/// "Trash · Esc ← folder": the name of the folder Esc (or Backspace) goes
-/// back to, so the way out is on screen.
-fn trash_title(tv: &TrashView) -> String {
+/// "Trash · newest first · Esc ← folder": the order, and the name of the
+/// folder Esc (or Backspace) goes back to, so the way out is on screen.
+/// What does not fit in `room` is left out: "Trash" (and that it is still
+/// being read) must stay readable, and an order other than the usual one
+/// matters more than the way back.
+fn trash_title(tv: &TrashView, room: usize) -> String {
     let back = tv
         .prev_cwd
         .file_name()
@@ -683,10 +678,17 @@ fn trash_title(tv: &TrashView) -> String {
     } else {
         ""
     };
-    format!(
-        "{}{loading} · Esc ← {back}",
-        crate::i18n::t("휴지통", "Trash")
-    )
+    let head = format!("{}{loading}", crate::i18n::t("휴지통", "Trash"));
+    let order = tv.sort.label();
+    let second = if tv.sort == TrashSort::Newest {
+        format!("{head} · Esc ← {back}")
+    } else {
+        format!("{head} · {order}")
+    };
+    [format!("{head} · {order} · Esc ← {back}"), second]
+        .into_iter()
+        .find(|t| unicode_width::UnicodeWidthStr::width(t.as_str()) <= room)
+        .unwrap_or(head)
 }
 
 /// The visible rows of a trash view in `area`, plus its error.
@@ -757,12 +759,12 @@ fn trash_status(tv: &TrashView) -> String {
         None => String::new(),
     };
     let n = tv.entries.len();
-    let mut s = crate::tr!("{place}휴지통 {n}개", "{place}{n} in trash");
-    if !tv.selected.is_empty() {
-        let k = tv.selected.len();
-        s.push_str(&crate::tr!(" · 선택 {k}개", " · {k} selected"));
+    let s = crate::tr!("{place}휴지통 {n}개", "{place}{n} in trash");
+    // the selection first: a long path must not push it off the line
+    match tv.selection_summary() {
+        Some(summary) => format!("{summary} · {s}"),
+        None => s,
     }
-    s
 }
 
 pub fn default_status(panel: &Panel) -> String {
@@ -1482,15 +1484,7 @@ fn draw_classic(frame: &mut Frame, view: &View) {
                     tail_width(&format!("{label}: {title}"), room)
                 }
             }
-            // the way back only when it fits: "Trash" must stay readable
-            Some(tv) => {
-                let full = trash_title(tv);
-                if unicode_width::UnicodeWidthStr::width(full.as_str()) <= room {
-                    full
-                } else {
-                    crate::i18n::t("휴지통", "Trash").to_string()
-                }
-            }
+            Some(tv) => trash_title(tv, room),
             None => classic_title(view.panels[i], room),
         };
         let mut style = path_style;
@@ -3381,6 +3375,40 @@ mod tests {
         v.end();
         let buf = render_trash(&v, 0, 80);
         assert!(trow(&buf, 22).contains("원래 위치: 알 수 없음"));
+    }
+
+    #[test]
+    fn trash_view_shows_its_order_and_the_selection_total() {
+        let mut v = trash_view();
+        let buf = render_trash(&v, 0, 80);
+        assert!(
+            left_half(&buf, 1).contains("최신순"),
+            "{}",
+            left_half(&buf, 1)
+        );
+        v.set_sort(crate::trash::TrashSort::Largest);
+        v.select_all();
+        let buf = render_trash(&v, 0, 80);
+        assert!(
+            left_half(&buf, 1).contains("크기순"),
+            "{}",
+            left_half(&buf, 1)
+        );
+        let status = trow(&buf, 22);
+        assert!(
+            status.contains("3개 선택 · 1.5K 이상 (크기 모름 1개)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_trash_title_keeps_a_changed_order() {
+        let mut v = TrashView::new(PathBuf::from("/srv/archive-2026-q4-long-name"));
+        v.set_entries(Vec::new());
+        v.set_sort(crate::trash::TrashSort::Largest);
+        let buf = render_trash(&v, 0, 80);
+        let title = left_half(&buf, 1);
+        assert!(title.contains("크기순"), "{title}");
     }
 
     #[test]

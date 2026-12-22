@@ -106,6 +106,7 @@ source /path/to/hdir/shell/hdir.fish
 | F7 | 새 폴더 | F8 | 삭제 (휴지통) |
 | Shift+F7 | 새 파일 (빈 파일, 이미 있는 이름은 덮어쓰지 않음; Ctrl+Z는 아직 비어 있을 때만 지움) | | |
 | Alt+F8 | 휴지통 보기 (F5/Enter 복원 · F7 비우기 · F8 영구 삭제 · Esc/Backspace 이전 폴더로) | F9 | 메뉴 |
+| `+` (휴지통 보기) | 오래된 항목 선택 (N일 이상, 기본 30) | Ctrl+S / Alt+S (휴지통 보기) | 최신순 / 크기순 |
 | F10 / `q` | 종료 (cd) | Shift+F10 / Ctrl+X | 종료 (cd 없음) |
 | Tab | 패널 전환 | Space / Insert | 선택 |
 | ← | 왼쪽 패널로 | → | 오른쪽 패널로 |
@@ -168,7 +169,7 @@ tmux·zellij·herdr 같은 터미널 멀티플렉서는 Alt/Ctrl 조합을 먼�
 | `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크 | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
-휴지통 보기: `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기. 뷰어: `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+휴지통 보기: `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기. 뷰어: `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
 
 설정(`config.toml`):
 
@@ -195,6 +196,8 @@ a = "undo"
 Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view and the viewer, and lists the keys at the bottom. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); Backspace goes up a level; Esc or `\` closes it; an unknown key closes it and says so. `\` is plain text wherever you type, and in the directory tree it keeps meaning Home. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
+
+휴지통 정리(휴지통 보기, Linux·Windows. macOS는 Alt+F8이 Finder의 휴지통을 엽니다): `+`를 누르면 일수를 묻고(처음 값 30, 1~36500) Enter로 지운 지 N×24시간이 지난 항목만 선택합니다. 그때까지의 선택은 바뀌고, 해당하는 항목이 없으면 알리고 선택을 그대로 둡니다(남은 선택이 있으면 `기존 선택 유지`와 개수·크기를 함께 보여 줍니다). 지운 시각을 모르는 항목은 고르지 않습니다. Ctrl+S / Alt+S는 최신순(기본)과 크기순을 바꾸며, 크기를 모르는 항목(폴더 등)은 크기순에서 뒤에 최신순으로 놓입니다. 선택이 있으면 상태 줄에 개수와 크기의 합이 나옵니다. 크기를 모르는 항목이 섞이면 합은 `1.5K 이상 (크기 모름 1개)`처럼 최소값이고, 모두 모르면 합 없이 개수만 나옵니다. 선택만으로는 아무것도 지우지 않으며, 삭제는 F8과 확인 창을 거칩니다. 키는 `[keys.trash]`의 `select_older`, `sort`로 바꿀 수 있습니다.
 
 영구 삭제(Shift+F8 / Shift+Delete, F9 메뉴)는 휴지통을 거치지 않고 선택한 항목(선택이 없으면 커서 항목, `..`은 제외)을 바로 지웁니다. F8은 그대로 휴지통으로 보냅니다. **되돌릴 수 없습니다.**
 

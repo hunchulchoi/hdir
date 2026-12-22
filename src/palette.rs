@@ -59,9 +59,8 @@ pub fn offer(action: Action) -> Offer {
         | DirContent | NextHunk | PrevHunk | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
         | Collapse | ExpandAll | CollapseAll | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | FeedPanel
-        | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull | EmptyTrash => {
-            Offer::No
-        }
+        | SearchRegex | SearchCase | FollowPause | FollowFilter | FollowFull | EmptyTrash
+        | SelectOlder => Offer::No,
     }
 }
 
@@ -508,6 +507,7 @@ mod tests {
             DeletePermanent,
             TrashView,
             EmptyTrash,
+            SelectOlder,
             Menu,
             Help,
             Quit,

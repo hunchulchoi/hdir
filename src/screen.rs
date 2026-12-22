@@ -417,6 +417,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
         ),
         Action::TrashView => ("휴지통 보기", "View trash"),
         Action::EmptyTrash => ("휴지통 비우기", "Empty trash"),
+        Action::SelectOlder => (
+            "오래된 항목 선택 (휴지통)",
+            "Select items older than N days (trash)",
+        ),
         Action::SelectAll => (
             "전체 선택 (다시 누르면 해제)",
             "Select all (again to clear)",
