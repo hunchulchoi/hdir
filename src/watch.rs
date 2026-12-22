@@ -1685,22 +1685,20 @@ mod tests {
         let mut w = NotifyWatcher::new();
         w.watch(1, &dir);
         wait_until_watching(&mut w, 1, &dir);
-        settle(&mut w);
+        settle(&mut w, QUIET);
         std::fs::remove_dir_all(&dir).unwrap();
-        std::thread::sleep(ms(300));
         // the report of the vanishing is not what this test waits for
-        drain(&mut w);
+        wait_changed(&mut w, 1, |_| {});
+        settle(&mut w, QUIET);
         std::fs::create_dir(&dir).unwrap();
         // the watch looks again every few seconds (the poll backend on a slow
-        // machine: every 30 scans): toggle a file (the folder does not grow)
-        // until it has
-        wait_changed(&mut w, 1, |n| toggle(&dir.join("poke"), n));
-        // ... then everything reported so far is read, and a NEW file must be
-        // seen (not only the message the re-registration itself sends)
-        settle(&mut w);
-        wait_changed(&mut w, 1, |n| {
-            let _ = std::fs::write(dir.join("marker.txt"), vec![b'x'; n as usize + 1]);
-        });
+        // machine: every 30 scans): change a file until it has
+        wait_changed(&mut w, 1, |n| grow(&dir.join("poke"), n));
+        // ... then everything reported so far is read, for longer than any
+        // backend's recheck, and a NEW file must be seen (not only the
+        // message the re-registration itself sends)
+        settle(&mut w, QUIET.max(RETRY + ms(1000)));
+        wait_changed(&mut w, 1, |n| grow(&dir.join("marker.txt"), n));
     }
 
     /// `mv dir dir2; mkdir dir`: the watch must follow the path (the new
@@ -1740,7 +1738,7 @@ mod tests {
         let mut w = NotifyWatcher::new();
         w.watch(1, &dir);
         wait_until_watching(&mut w, 1, &dir);
-        settle(&mut w);
+        settle(&mut w, QUIET);
         std::fs::remove_dir_all(&dir).unwrap();
         // no poking: only the vanishing itself may be what is reported
         wait_changed(&mut w, 1, |_| {});
@@ -1777,20 +1775,21 @@ mod tests {
         Duration::from_secs(10)
     };
 
-    /// Silence that means "nothing more is on its way": longer than the poll
-    /// backend's shortest look (1 s) on Windows.
+    /// Silence that means "nothing more is on its way". The poll backend
+    /// (Windows) looks every 30 scans, at least 1 s apart: this covers scans
+    /// of up to 200 ms.
     const QUIET: Duration = if cfg!(windows) {
-        Duration::from_millis(3000)
+        Duration::from_millis(6000)
     } else {
         Duration::from_millis(400)
     };
 
-    /// Read messages until [`QUIET`] passes without one (at most [`WAIT`]),
+    /// Read messages until `quiet` passes without one (at most [`WAIT`]),
     /// so what a later wait sees is newer than what came before.
-    fn settle(w: &mut NotifyWatcher) {
+    fn settle(w: &mut NotifyWatcher, quiet: Duration) {
         let start = Instant::now();
         let mut last = Instant::now();
-        while last.elapsed() < QUIET && start.elapsed() < WAIT {
+        while last.elapsed() < quiet && start.elapsed() < WAIT {
             match w.try_recv() {
                 Some(f @ WatchMsg::Failed { .. }) => panic!("watch failed: {f:?}"),
                 Some(_) => last = Instant::now(),
@@ -1799,14 +1798,11 @@ mod tests {
         }
     }
 
-    /// Change the folder listing at `path` on every call: create it, then
-    /// remove it, so a long wait does not grow the folder.
-    fn toggle(path: &Path, n: u32) {
-        if n.is_multiple_of(2) {
-            let _ = std::fs::write(path, b"x");
-        } else {
-            let _ = std::fs::remove_file(path);
-        }
+    /// Change the file at `path` on every call by making it longer. Unlike
+    /// creating and removing it in turn, a poll can't find it the same as
+    /// last time, and the folder doesn't fill up during a long wait.
+    fn grow(path: &Path, n: u32) {
+        let _ = std::fs::write(path, vec![b'x'; n as usize + 1]);
     }
 
     /// Wait (up to [`WAIT`], returning as soon as it holds) for a change message
@@ -1824,10 +1820,7 @@ mod tests {
                 Some(f @ WatchMsg::Failed { .. }) => panic!("watch failed: {f:?}"),
                 None => {}
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "nothing reported"
-            );
+            assert!(start.elapsed() < WAIT, "nothing reported");
             if n % 5 == 0 {
                 poke(n / 5);
             }
@@ -1842,7 +1835,7 @@ mod tests {
         let start = Instant::now();
         let mut n = 0;
         loop {
-            toggle(&dir.join("probe"), n);
+            grow(&dir.join("probe"), n);
             n += 1;
             std::thread::sleep(ms(50));
             match w.try_recv() {
