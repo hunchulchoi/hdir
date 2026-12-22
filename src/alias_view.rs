@@ -119,8 +119,18 @@ impl AliasView {
             KeyCode::PageDown if plain => self.go(self.cursor + page.max(1), len),
             _ => {}
         }
-        let current = store.entries().get(self.cursor).cloned();
         match keymap.lookup(Context::Menu, &key) {
+            Some(action) => self.act(action, store),
+            None => Event::None,
+        }
+    }
+
+    /// A menu-context action on the list (not the form).
+    pub fn act(&mut self, action: Action, store: &mut AliasStore) -> Event {
+        let len = store.entries().len();
+        self.clamp(len);
+        let current = store.entries().get(self.cursor).cloned();
+        match Some(action) {
             Some(Action::CursorUp) => self.go(self.cursor.saturating_sub(1), len),
             Some(Action::CursorDown) => self.go(self.cursor + 1, len),
             Some(Action::Home) => self.go(0, len),
@@ -128,7 +138,7 @@ impl AliasView {
             Some(Action::Enter | Action::Rename) => match current {
                 Some(e) => self.form = Some(Form::new(Some(self.cursor), &e.name, &e.cmd)),
                 // nothing to edit: Enter starts a new one
-                None if keymap.lookup(Context::Menu, &key) == Some(Action::Enter) => {
+                None if action == Action::Enter => {
                     self.form = Some(Form::new(None, "", ""));
                 }
                 None => {}
@@ -136,11 +146,7 @@ impl AliasView {
             Some(Action::AddLabeled) => self.form = Some(Form::new(None, "", "")),
             Some(Action::Delete) if current.is_some() => return Event::Delete(self.cursor),
             Some(Action::ItemUp | Action::ItemDown) => {
-                let delta = if keymap.lookup(Context::Menu, &key) == Some(Action::ItemUp) {
-                    -1
-                } else {
-                    1
-                };
+                let delta = if action == Action::ItemUp { -1 } else { 1 };
                 if let Some(to) = store.move_by(self.cursor, delta) {
                     self.cursor = to;
                     return Event::Changed;
@@ -237,6 +243,8 @@ pub struct Keys {
     pub down: String,
     pub cmdline: String,
     pub close: String,
+    /// The leader key, when the list has its menu.
+    pub menu: String,
 }
 
 impl Keys {
@@ -255,6 +263,7 @@ impl Keys {
             down: first(Action::ItemDown),
             cmdline: first(Action::CommandLine),
             close: first(Action::Cancel),
+            menu: String::new(),
         }
     }
 
@@ -287,13 +296,14 @@ impl Keys {
         ];
         let cmdline = Self::part(&self.cmdline, t("명령줄", "cmd"));
         let close = Self::part(&self.close, t("닫기", "close"));
+        let menu = Self::part(&self.menu, t("메뉴", "menu"));
         // everything, then without the command line, then what is needed to
         // start and to leave
         let mut full: Vec<Option<String>> = base.to_vec();
-        full.extend([cmdline, close.clone()]);
+        full.extend([cmdline, menu.clone(), close.clone()]);
         let mut mid: Vec<Option<String>> = base.to_vec();
-        mid.push(close.clone());
-        let short: Vec<Option<String>> = vec![Self::part(&self.add, t("추가", "add")), close];
+        mid.extend([menu.clone(), close.clone()]);
+        let short: Vec<Option<String>> = vec![Self::part(&self.add, t("추가", "add")), menu, close];
         // the title is drawn between the borders with a space on each side
         let avail = width.saturating_sub(4);
         for parts in [full, mid, short] {

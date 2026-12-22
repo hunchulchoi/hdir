@@ -2576,6 +2576,7 @@ impl App {
     pub fn open_help(&mut self) {
         let mut lines = screen::help_lines(&self.settings.keymap);
         self.add_leader_help(&mut lines, Context::Panel);
+        lines.extend(crate::leader::help_other_views(&self.settings.leader));
         self.open_help_box(crate::i18n::t("도움말", "Help"), lines);
     }
 
@@ -2700,7 +2701,11 @@ impl App {
             menu: Menu::new(crate::i18n::t("즐겨찾기", "Favorites"), items, cursor)
                 .keeping_end_after(2)
                 .with_notes(notes)
-                .with_rules(rules),
+                .with_rules(rules)
+                .with_hint(
+                    self.leader_hint_key(Context::Favorites)
+                        .map(|c| crate::tr!("{c} 메뉴", "{c} menu")),
+                ),
             kind: MenuKind::Favorites,
         });
     }
@@ -4593,9 +4598,16 @@ impl App {
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
-        let Some(action) = self.settings.keymap.lookup(Context::Search, &key) else {
-            return;
-        };
+        match self.settings.keymap.lookup(Context::Search, &key) {
+            Some(action) => self.search_action(action),
+            None => {
+                self.open_leader(&key, Context::Search);
+            }
+        }
+    }
+
+    /// What a key or a leader menu entry does on the search results.
+    fn search_action(&mut self, action: Action) {
         if action == Action::FeedPanel {
             self.feed_panel();
             return;
@@ -5308,6 +5320,11 @@ impl App {
                 tree.search_toggle_scope();
                 again = true;
             }
+            // the plain way to Ctrl+G
+            KeyCode::BackTab => {
+                tree.search_toggle_fuzzy();
+                again = true;
+            }
             _ => {
                 again = tree.search_edit(|text, caret| {
                     dialog::input_key(text, caret, key);
@@ -5539,9 +5556,22 @@ impl App {
             self.favorites_digit(c as usize - '0' as usize);
             return;
         }
-        let Some(action) = self.settings.keymap.lookup(Context::Menu, &key) else {
-            return;
-        };
+        match self.settings.keymap.lookup(Context::Menu, &key) {
+            Some(action) => self.menu_action(action),
+            None if in_favorites => {
+                self.open_leader(&key, Context::Favorites);
+            }
+            None => {}
+        }
+    }
+
+    /// A menu-context action on the open menu (also from the favorites'
+    /// leader menu).
+    fn menu_action(&mut self, action: Action) {
+        let in_favorites = matches!(
+            self.menu.as_ref().map(|m| &m.kind),
+            Some(MenuKind::Favorites)
+        );
         if in_favorites {
             let row = self.menu.as_ref().map_or(0, |m| m.menu.cursor);
             if self.favorites_menu_action(action, row) {
@@ -6503,16 +6533,41 @@ impl App {
     }
 
     fn handle_alias_key(&mut self, key: KeyEvent) {
-        use crate::alias_view::Event;
         let page = self.page_height.max(1);
         if self.alias_paste_drops(&key) {
+            return;
+        }
+        let Some(view) = self.alias_view.as_ref() else {
+            return;
+        };
+        let km = &self.settings.keymap;
+        if view.form.is_none()
+            && km.lookup(Context::Menu, &key).is_none()
+            && km.lookup(Context::Panel, &key) != Some(Action::Aliases)
+            && self.open_leader(&key, Context::Aliases)
+        {
             return;
         }
         let Some(view) = self.alias_view.as_mut() else {
             return;
         };
         let in_form = view.form.is_some();
-        match view.key(key, &mut self.aliases, &self.settings.keymap, page) {
+        let event = view.key(key, &mut self.aliases, &self.settings.keymap, page);
+        self.alias_event(event, in_form);
+    }
+
+    /// An entry of the aliases' leader menu.
+    fn alias_action(&mut self, action: Action) {
+        let Some(view) = self.alias_view.as_mut() else {
+            return;
+        };
+        let event = view.act(action, &mut self.aliases);
+        self.alias_event(event, false);
+    }
+
+    fn alias_event(&mut self, event: crate::alias_view::Event, in_form: bool) {
+        use crate::alias_view::Event;
+        match event {
             Event::None => {}
             Event::Close => self.alias_view = None,
             Event::Changed => {
@@ -10285,7 +10340,9 @@ impl App {
         let Some(pane) = self.du.as_mut() else {
             return;
         };
-        match pane.key(key, &self.settings.keymap) {
+        let out = pane.key(key, &self.settings.keymap);
+        let asks = matches!(out, du_view::Outcome::Delete(_));
+        match out {
             du_view::Outcome::Close => self.du = None,
             du_view::Outcome::Unfocus => {
                 pane.focused = false;
@@ -10312,6 +10369,9 @@ impl App {
                 None => self.ask_trash(vec![path.clone()], &[path.into_os_string()]),
             },
             du_view::Outcome::None => {}
+        }
+        if asks && key.code == KeyCode::Char('!') {
+            self.guard_new_question(key.code);
         }
     }
 
@@ -14701,6 +14761,7 @@ impl App {
             }),
         };
         let feed = self.search_feed_keys();
+        let leader_key = self.leader_hint_key(Context::Search);
         let follow_full = self.follow_full();
         let follow_rect = (self.follow.is_some()
             && !follow_full
@@ -14841,9 +14902,12 @@ impl App {
             let hint = &viewer_hint;
             viewer::render(frame, v, &self.theme, hint);
         } else if let Some(sv) = self.search.as_mut() {
+            let menu = leader_key
+                .map(|c| crate::tr!("{c} 메뉴 · ", "{c} menu · "))
+                .unwrap_or_default();
             let hint = crate::tr!(
-                "Enter 보기/이동 · {feed} 패널로 · F4 편집 · Esc 닫기 · Alt+O 폴더 · Alt+Q 미리보기 · Alt+R 정규식 · Alt+C 대소문자",
-                "Enter view/go · {feed} to panel · F4 edit · Esc close · Alt+O folder · Alt+Q preview · Alt+R regex · Alt+C case"
+                "Enter 보기/이동 · {feed} 패널로 · {menu}F4 편집 · Esc 닫기 · Alt+O 폴더 · Alt+Q 미리보기 · Alt+R 정규식 · Alt+C 대소문자",
+                "Enter view/go · {feed} to panel · {menu}F4 edit · Esc close · Alt+O folder · Alt+Q preview · Alt+R regex · Alt+C case"
             );
             // a message set here (an editor that cannot start) shows too
             let hint = match status_text.as_ref() {
@@ -14938,6 +15002,7 @@ impl App {
         }
         if let Some(dv) = self.dir_jump.as_mut() {
             let hint = crate::dirjump_view::hint_line(
+                dv.on_list,
                 self.status.as_deref(),
                 notice.as_deref(),
                 crate::dirjump_view::popup_width(frame.area().width),
@@ -14958,8 +15023,10 @@ impl App {
                 &self.theme,
             );
         }
+        let alias_menu = self.leader_hint_key(Context::Aliases);
         if let Some(v) = self.alias_view.as_mut() {
-            let keys = crate::alias_view::Keys::of(&self.settings.keymap);
+            let mut keys = crate::alias_view::Keys::of(&self.settings.keymap);
+            keys.menu = alias_menu.map(String::from).unwrap_or_default();
             crate::alias_view::render(frame, v, &self.aliases, &self.theme, &keys);
         }
         if let Some(p) = self.props.open.as_mut() {
@@ -19148,7 +19215,7 @@ mod tests {
                     "│ 1 웹 \"서버\"  /srv/web      │",
                     "│────────────────────────────│",
                     "│ 2 /srv/docs                │",
-                    "└────────────────────────────┘",
+                    "└ \\ menu ────────────────────┘",
                 ]
             );
         });
@@ -24183,12 +24250,8 @@ mod tests {
                 "the key is no text, the text stays"
             );
             for (lang, tag, key) in [
-                (crate::i18n::Lang::En, "[opened·fuzzy]", "Ctrl+G fuzzy off"),
-                (
-                    crate::i18n::Lang::Ko,
-                    "[열린 폴더·퍼지]",
-                    "Ctrl+G 퍼지 끄기",
-                ),
+                (crate::i18n::Lang::En, "[opened·fuzzy]", "⇧Tab fuzzy off"),
+                (crate::i18n::Lang::Ko, "[열린 폴더·퍼지]", "⇧Tab 퍼지 끄기"),
             ] {
                 let text = crate::i18n::with_lang(lang, || draw_text(&mut app, 80, 24));
                 assert!(text.contains(tag), "{lang:?} {cfg:?}\n{text}");
@@ -24200,7 +24263,7 @@ mod tests {
             let text =
                 crate::i18n::with_lang(crate::i18n::Lang::En, || draw_text(&mut app, 80, 24));
             assert!(
-                text.contains("[opened]") && text.contains("Ctrl+G fuzzy "),
+                text.contains("[opened]") && text.contains("⇧Tab fuzzy "),
                 "{text}"
             );
             assert!(!text.contains("fuzzy off"), "{text}");
@@ -46500,6 +46563,8 @@ mod tests {
     mod key_hint_popup;
     #[path = "leader_tests.rs"]
     mod leader_menu;
+    #[path = "leader_view_tests.rs"]
+    mod leader_views;
     #[path = "third_tests.rs"]
     mod third_column;
     #[path = "trash_select_tests.rs"]

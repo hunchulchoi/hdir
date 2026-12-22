@@ -114,15 +114,45 @@ impl App {
     }
 
     pub(super) fn handle_docker_key(&mut self, key: KeyEvent) {
+        // `\` is text only in the filter being typed
+        if self.settings.keymap.lookup(Context::Panel, &key).is_none()
+            && !self.docker.as_ref().is_some_and(DockerPane::typing)
+            && self.open_leader(&key, Context::Docker)
+        {
+            return;
+        }
         let Some(pane) = self.docker.as_mut() else {
             return;
         };
         let out = pane.key(key, &self.settings.keymap);
+        self.docker_outcome(out);
+    }
+
+    /// An entry of the pane's leader menu: its action, or its F key.
+    pub(super) fn docker_command(&mut self, cmd: crate::leader::Cmd) {
+        use crate::leader::Cmd;
+        let Some(pane) = self.docker.as_mut() else {
+            return;
+        };
+        let out = match cmd {
+            Cmd::Action(a) => pane.act(a),
+            Cmd::Key(n) => pane.key(
+                KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE),
+                &self.settings.keymap,
+            ),
+            _ => return,
+        };
+        self.docker_outcome(out);
+    }
+
+    fn docker_outcome(&mut self, out: Outcome) {
         match out {
             Outcome::Close => self.docker = None,
             Outcome::Unfocus => {
-                pane.focused = false;
-                pane.full = false;
+                if let Some(pane) = self.docker.as_mut() {
+                    pane.focused = false;
+                    pane.full = false;
+                }
             }
             Outcome::Notice(msg) => self.status = Some(msg),
             Outcome::Logs { id, name } => self.open_docker_logs(&id, &name),
@@ -290,7 +320,8 @@ impl App {
             && !(self.term_width < ui::QUICK_VIEW_MIN_WIDTH && self.follow_makes_way()))
         .then(|| ui::follow_area(self.mode, area, self.active));
         let width = rect.unwrap_or(area).width.saturating_sub(3);
-        let hint = docker_view::hint(&self.settings.keymap, width.into());
+        let menu = self.settings.leader.keys.first().copied();
+        let hint = docker_view::hint(&self.settings.keymap, width.into(), menu);
         let hint = match (notice, full) {
             (Some(n), true) => format!("{n} · {hint}"),
             _ => hint,

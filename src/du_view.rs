@@ -208,6 +208,10 @@ impl DuPane {
 
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
         let plain = key.modifiers == KeyModifiers::NONE;
+        // a symbol may come with Shift
+        let chordless = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // Esc is "cancel a job" in the panel's table: here it closes
         let action = if plain && key.code == KeyCode::Esc {
             Some(Action::Cancel)
@@ -240,6 +244,11 @@ impl DuPane {
                 return self.selected_path().map_or(Outcome::None, Outcome::Delete);
             }
             None if plain && key.code == KeyCode::Char('o') => return self.jump(),
+            // plain ways to F8 and F3, where function keys do not arrive
+            _ if chordless && key.code == KeyCode::Char('!') => {
+                return self.selected_path().map_or(Outcome::None, Outcome::Delete);
+            }
+            _ if chordless && key.code == KeyCode::Char('+') => self.full = !self.full,
             _ => {}
         }
         Outcome::None
@@ -329,6 +338,14 @@ pub fn hint(km: &Keymap, width: usize) -> String {
             .first()
             .map(ToString::to_string)
             .unwrap_or_default()
+    };
+    // the plain keys for the two F keys
+    let key = |a: Action| match (a, key(a)) {
+        (Action::Delete, k) if k.is_empty() => "!".to_string(),
+        (Action::Delete, k) => format!("{k}/!"),
+        (Action::View, k) if k.is_empty() => "+".to_string(),
+        (Action::View, k) => format!("{k}/+"),
+        (_, k) => k,
     };
     let items = [
         (Action::Enter, t("하위", "into")),

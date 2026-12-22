@@ -638,6 +638,11 @@ fn context_label(c: Context) -> &'static str {
         Context::Compare => t("파일 비교", "File compare"),
         Context::DirCompare => t("폴더 비교", "Folder compare"),
         Context::Follow => t("로그 따라가기", "Log follow"),
+        Context::Cleanup => t("다운로드 정리", "Cleanup"),
+        Context::Docker => "Docker",
+        Context::Services => t("서비스", "Services"),
+        Context::Favorites => t("즐겨찾기", "Favorites"),
+        Context::Aliases => t("별칭", "Aliases"),
     }
 }
 
@@ -672,6 +677,42 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(cleanup_help_lines());
     out.push(String::new());
     out.extend(update_help_lines());
+    out.push(String::new());
+    out.extend(pane_help_lines());
+    out
+}
+
+/// The plain keys for F keys where there is no leader menu (HDIR-266); the
+/// jumps and the tree search have theirs in their own sections.
+pub fn pane_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t("F키 대신 (창·양식)", "Instead of F keys (panes, forms)")
+    )];
+    let rows: [(&str, &str); 3] = [
+        (
+            "!",
+            t(
+                "디스크 사용량·모니터: F8 (삭제·종료, 확인 창)",
+                "disk usage, monitor: F8 (delete, end; asks)",
+            ),
+        ),
+        (
+            "+",
+            t(
+                "디스크 사용량·모니터: F3 (전체 화면)",
+                "disk usage, monitor: F3 (full screen)",
+            ),
+        ),
+        (
+            "Tab, Space",
+            t(
+                "일괄 이름 변경의 정규식·대소문자 칸 (F5·F6)",
+                "batch rename: regex and case boxes (F5, F6)",
+            ),
+        ),
+    ];
+    out.extend(rows.into_iter().map(|(k, what)| rule_help_row(k, what)));
     out
 }
 
@@ -790,7 +831,7 @@ pub fn dir_jump_help_lines() -> Vec<String> {
             ),
         ),
         (
-            "F8",
+            "F8, Tab 8",
             t(
                 "hdir 기록에서 지움 (나머지는 그대로)",
                 "forget from hdir's history (rest stays)",
@@ -831,7 +872,10 @@ pub fn jump_help_lines() -> Vec<String> {
                 "go to its folder, cursor on it",
             ),
         ),
-        ("F3", t("파일 보기 (Esc로 돌아옴)", "view (Esc comes back)")),
+        (
+            "F3, Shift+Tab",
+            t("파일 보기 (Esc로 돌아옴)", "view (Esc comes back)"),
+        ),
         (
             "↑ ↓ PageUp PageDown",
             t(
@@ -875,7 +919,7 @@ pub fn tree_search_help_lines() -> Vec<String> {
             ),
         ),
         (
-            "Ctrl+G",
+            "Ctrl+G, Shift+Tab",
             t(
                 "퍼지 검색 켜기·끄기 (트리가 열린 동안 유지)",
                 "fuzzy search on / off (kept per tree)",

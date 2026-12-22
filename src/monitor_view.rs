@@ -309,6 +309,14 @@ impl MonitorPane {
     }
 
     fn overview_key(&mut self, key: &KeyEvent, km: &Keymap) -> Outcome {
+        if key.code == KeyCode::Char('+')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.full = !self.full;
+            return Outcome::None;
+        }
         let action = lookup(key, km);
         self.common_key(action).unwrap_or(Outcome::None)
     }
@@ -351,7 +359,14 @@ impl MonitorPane {
                 KeyCode::Char('>') => return self.step_sort(1),
                 KeyCode::Char('<') => return self.step_sort(-1),
                 KeyCode::Char('=') => return self.reverse_sort(),
-                KeyCode::F(8) | KeyCode::Delete => return self.kill_request(),
+                // plain ways to F8 and F3 (not while the filter is typed)
+                KeyCode::Char('!') | KeyCode::F(8) | KeyCode::Delete => {
+                    return self.kill_request();
+                }
+                KeyCode::Char('+') => {
+                    self.full = !self.full;
+                    return Outcome::None;
+                }
                 _ => {}
             }
         }
@@ -478,7 +493,15 @@ pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
             .map(ToString::to_string)
             .unwrap_or_default()
     };
-    let view = (key(Action::View), t("전체", "full"));
+    // `!` and `+` are the plain keys for F8 and F3
+    let with = |k: String, plain: &str| {
+        if k.is_empty() {
+            plain.to_string()
+        } else {
+            format!("{k}/{plain}")
+        }
+    };
+    let view = (with(key(Action::View), "+"), t("전체", "full"));
     let panel = (key(Action::SwitchPanel), t("패널", "panel"));
     let close = ("Esc".to_string(), t("닫기", "close"));
     let tabs = ("[ ]".to_string(), t("탭", "tab"));
@@ -488,7 +511,7 @@ pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
         Tab::Processes => vec![
             close,
             tabs,
-            ("F8".into(), t("종료", "end")),
+            ("F8/!".into(), t("종료", "end")),
             ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("< > =".into(), t("정렬", "sort")),
@@ -498,7 +521,7 @@ pub fn hint(km: &Keymap, width: usize, tab: Tab) -> String {
         Tab::Ports => vec![
             close,
             tabs,
-            ("F8".into(), t("종료", "end")),
+            ("F8/!".into(), t("종료", "end")),
             ("/".into(), t("필터", "filter")),
             ("Enter".into(), t("작업 폴더", "cwd")),
             ("r".into(), t("새로고침", "refresh")),
