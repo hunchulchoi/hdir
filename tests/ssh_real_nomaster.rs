@@ -505,7 +505,8 @@ fn follow_until(f: &hdir::follow_src::Follower, want: &str, seen: &mut String) {
     while !seen.contains(want) {
         match f.rx.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(Event::Data(d)) => seen.push_str(&String::from_utf8_lossy(&d)),
-            Ok(_) => {}
+            // what the follower says of itself shows when it fails
+            Ok(other) => seen.push_str(&format!("<{other:?}>")),
             Err(e) => panic!("waiting for {want:?}: {e}; seen {seen:?}"),
         }
     }
