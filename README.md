@@ -145,7 +145,7 @@ source /path/to/hdir/shell/hdir.fish
 . C:\path\to\hdir\shell\hdir.ps1
 ```
 
-`:`를 누르면 명령줄이 열립니다. `cd <경로>`, `cd -`, `cd`는 hdir 안에서 처리하고, 그 밖의 명령은 `$SHELL -c`로 실행합니다. Windows에서는 `pwsh -NoProfile -Command`로 실행하고, `cd D:`는 그 드라이브의 루트로 갑니다. 원격 패널에서는 그 서버에서 실행합니다.
+`:`를 누르면 명령줄이 열립니다. `cd <경로>`, `cd -`, `cd`는 hdir 안에서 처리하고, 그 밖의 명령은 `$SHELL -c`로 실행합니다. Windows에서는 `pwsh -NoProfile -Command`로 실행하고, `cd D:`는 그 드라이브의 루트로 갑니다. 로컬 `cd <경로>`가 바로 끝나지 않으면(끊긴 네트워크 드라이브 등) 화면을 멈추지 않고 기다리며, 그동안 키 입력·클릭·붙여넣기가 있으면 이동을 취소하고 그 입력은 평소대로 처리합니다. 원격 패널에서는 그 서버에서 실행합니다.
 
 ## 기본 키 (`mdir` 프리셋)
 

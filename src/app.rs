@@ -9,7 +9,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 
 use crate::assoc::{self, AssocRule, DefaultAction, RunMode};
 use crate::cmdline::{self, CdTarget, CmdEvent, CmdLine, History, LocationCmd};
@@ -644,6 +646,16 @@ fn place_wait_msg() -> &'static str {
 
 /// Whether a folder can be listed; a test can replace it.
 pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// How long `cd` waits for its look-up before it goes on without it.
+const CD_WAIT: Duration = Duration::from_millis(150);
+/// `cd` look-ups running at once, replaced ones that still hang included (a
+/// dead drive never piles up threads); a further one is refused.
+const CD_LOOKUPS: usize = 4;
+
+/// Looks up where the path typed for `cd` leads (from a folder); a test can
+/// replace it.
+pub type CdLookup = Arc<dyn Fn(&Path, &Path) -> Result<cmdline::Reached, String> + Send + Sync>;
 
 /// Folders chosen for a remote panel checked at once; after that only the
 /// latest choice waits (a dead mount never piles up threads).
@@ -2097,6 +2109,18 @@ pub struct App {
     place_asked: Vec<PathBuf>,
     place_wanted: Option<PlaceChoice>,
     pub place_check: PlaceCheck,
+    pub cd_lookup: CdLookup,
+    pub cd_wait: Duration,
+    /// Starts the thread of a `cd` look-up.
+    pub cd_spawn: ZoxSpawn,
+    /// The `cd` still looking its path up, if any: until the user does
+    /// something else.
+    cd_pending: Option<goto_glue::CdPending>,
+    /// The goto or remote `cd` in [`BgTask`] is older than a `cd` that
+    /// waits (or waited): its answer is not wanted.
+    goto_void: bool,
+    /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
+    cd_running: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -2521,6 +2545,18 @@ impl App {
             pair_running: 0,
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
+            cd_pending: None,
+            goto_void: false,
+            cd_running: Arc::default(),
+            cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
+            cd_lookup: Arc::new(cmdline::reach),
+            // (tests take the answer at once however slow the machine is; one
+            // that is about the waiting sets its own)
+            cd_wait: if cfg!(test) {
+                Duration::from_secs(60)
+            } else {
+                CD_WAIT
+            },
             clock: std::time::SystemTime::now,
             drawn_minute: None,
             splash_wanted: false,
@@ -5947,6 +5983,20 @@ impl App {
                 self.handle_key(key);
                 true
             }
+            // (nothing else is done with these, but they are the user's)
+            Event::Paste(_) => self.cancel_cd_on_click(),
+            Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) =>
+            {
+                self.cancel_cd_on_click()
+            }
             // a key let go is activity too: a red question counts it
             Event::Key(_) => {
                 self.note_release();
@@ -5963,6 +6013,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // (a modifier alone does nothing yet)
+        let cancelled = key.kind != KeyEventKind::Release
+            && !matches!(key.code, KeyCode::Modifier(_))
+            && self.cancel_cd_on_input();
+        self.handle_user_key(key);
+        if cancelled {
+            self.say_cd_cancelled();
+        }
+    }
+
+    fn handle_user_key(&mut self, key: KeyEvent) {
         // the keyboard protocol reports some keys otherwise than the old way
         // did: bring them to the old form here, once
         // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
@@ -7600,35 +7661,25 @@ impl App {
     }
 
     fn change_dir_to(&mut self, cwd: &Path, target: &CdTarget) {
-        // `cd path` reads the disk on the UI thread, as `cd` always did (the
-        // tests and the habit of `:cd x` followed by a keypress rely on the
-        // folder being chosen at once); Ctrl+G is the one on a worker
-        let resolved = if let CdTarget::Path(p) = target {
-            // `cd file`: the file's folder, the cursor on the file (what the
-            // folder calls it is read on a worker)
-            match cmdline::reach(cwd, p) {
-                Ok(cmdline::Reached::Dir(dir)) => Ok(dir),
-                Ok(cmdline::Reached::Entry { dir, name }) => {
-                    self.spawn_local_goto(move || Ok(crate::goto::entry_landing(dir, &name)));
-                    return;
-                }
-                Ok(cmdline::Reached::Missing { err, .. }) | Err(err) => Err(err),
-            }
-        } else {
-            let prev = self.prev_dirs[self.active].as_deref();
-            cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev)
-        };
-        match resolved {
-            Ok(dir) => {
-                self.invalidate_probe();
-                let id = self.next_id();
-                let req = self
-                    .active_panel_mut()
-                    .begin_change_dir(id, dir, None, LoadKind::Enter);
-                self.dispatch(self.active, req);
-            }
+        // a typed path is looked up on the disk, which may not answer: on a
+        // worker. `cd`, `cd ~` and `cd -` read nothing.
+        if let CdTarget::Path(p) = target {
+            self.cd_to_path(cwd.to_path_buf(), p.clone());
+            return;
+        }
+        let prev = self.prev_dirs[self.active].as_deref();
+        match cmdline::resolve_cd(cwd, target, self.home_dir.as_deref(), prev) {
+            Ok(dir) => self.cd_enter(self.active, dir),
             Err(e) => self.status = Some(e),
         }
+    }
+
+    /// `cd` found its folder.
+    fn cd_enter(&mut self, idx: usize, dir: PathBuf) {
+        self.invalidate_probe();
+        let id = self.next_id();
+        let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Enter);
+        self.dispatch(idx, req);
     }
 
     // ---- ssh panels (HDIR-35/43/44) ----
@@ -7878,6 +7929,7 @@ impl App {
     }
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
+        self.drop_cd(idx);
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
@@ -7935,6 +7987,7 @@ impl App {
     }
 
     fn switch_local(&mut self, idx: usize) {
+        self.drop_cd(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         if self.panels[idx].location.is_archive() {
@@ -12320,6 +12373,7 @@ impl App {
             let failed = res.result.is_err();
             if self.panels[idx].finish_load(res) {
                 changed = true;
+                self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
                 // around in it and out again is not a trip somewhere else
                 if self.panels[idx].real_cwd() != before_real {
@@ -12399,6 +12453,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
+        let task = task | self.tick_cd();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.tick_pair()
@@ -32385,6 +32440,36 @@ mod tests {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn a_server_reached_and_left_again_drops_a_waiting_cd() {
+            let (t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            app.cd_wait = Duration::ZERO;
+            app.cd_lookup = Arc::new(move |cwd, p| {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                crate::cmdline::reach(cwd, p)
+            });
+            submit(&mut app, "cd adir");
+            assert!(app.cd_waiting());
+            // (no key from here on)
+            app.connect_by_name(0, "prod", None);
+            wait_remote(&mut app);
+            assert!(app.panels[0].location.is_remote());
+            assert!(!app.cd_waiting());
+            app.switch_local(0);
+            release.send(()).unwrap();
+            let start = Instant::now();
+            while app.cd_running() > 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "no end");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            wait_remote(&mut app);
+            assert_eq!(app.panels[0].cwd, root);
+            drop(t);
         }
 
         #[test]
