@@ -1758,7 +1758,8 @@ pub struct App {
     pack: Option<PackJob>,
     perm: Option<PermJob>,
     checksum: Option<ChecksumJob>,
-    pending_checksum: Option<(Dialog, PendingAction, Option<String>)>,
+    /// Finished checksums waiting for the panels to be free, oldest first.
+    pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
     /// ssh ControlPath template (`cm-%C` inside a private directory).
@@ -2196,7 +2197,7 @@ impl App {
             pack: None,
             perm: None,
             checksum: None,
-            pending_checksum: None,
+            pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
             // Windows OpenSSH has no ControlMaster: an empty path means
             // one connection per command (see remote::uses_master)
@@ -8897,29 +8898,40 @@ impl App {
                 return;
             }
         };
+        let status = crate::tr!(
+            "체크섬 계산 중: {name}… (Esc 취소)",
+            "Calculating checksum: {name}… (Esc to cancel)"
+        );
+        self.spawn_checksum(status, move |cancel| ChecksumResult::Single {
+            name,
+            result: crate::checksum::hash_file(&path, cancel, |_| {}).map_err(|e| e.to_string()),
+        });
+    }
+
+    /// Run `work` on a thread in place of the checksum running now.
+    fn spawn_checksum(
+        &mut self,
+        status: String,
+        work: impl FnOnce(&AtomicBool) -> ChecksumResult + Send + 'static,
+    ) {
         if let Some(prev) = self.checksum.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        let name_bg = name.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("hdir-checksum".into())
             .spawn(move || {
-                let res = crate::checksum::hash_file(&path, &cancel_bg, |_| {})
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(ChecksumResult::Single {
-                    name: name_bg,
-                    result: res,
-                });
-            })
-            .ok();
-        self.checksum = Some(ChecksumJob { cancel, rx });
-        self.status = Some(crate::tr!(
-            "체크섬 계산 중: {name}… (Esc 취소)",
-            "Calculating checksum: {name}… (Esc to cancel)"
-        ));
+                let _ = tx.send(work(&cancel_bg));
+            });
+        self.status = Some(match spawned {
+            Ok(_) => {
+                self.checksum = Some(ChecksumJob { cancel, rx });
+                status
+            }
+            Err(e) => crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"),
+        });
     }
 
     fn start_checksum_compare(&mut self) {
@@ -8937,56 +8949,44 @@ impl App {
                 return;
             }
         };
-        if let Some(prev) = self.checksum.take() {
-            prev.cancel.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("hdir-checksum".into())
-            .spawn(move || {
-                let both = (|| -> Result<Option<_>, String> {
-                    let Some(l) = crate::checksum::hash_file(&left_path, &cancel_bg, |_| {})
-                        .map_err(|e| e.to_string())?
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(r) = crate::checksum::hash_file(&right_path, &cancel_bg, |_| {})
-                        .map_err(|e| e.to_string())?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((l, r)))
-                })();
-                let _ = tx.send(ChecksumResult::Compare {
-                    left_name,
-                    right_name,
-                    result: both,
-                });
-            })
-            .ok();
-        self.checksum = Some(ChecksumJob { cancel, rx });
-        self.status = Some(
-            crate::i18n::t(
-                "양쪽 파일 체크섬 비교 중… (Esc 취소)",
-                "Comparing file checksums… (Esc to cancel)",
-            )
-            .into(),
+        let status = crate::i18n::t(
+            "양쪽 파일 체크섬 비교 중… (Esc 취소)",
+            "Comparing file checksums… (Esc to cancel)",
         );
+        self.spawn_checksum(status.into(), move |cancel| {
+            let hash = |path: &Path| {
+                crate::checksum::hash_file(path, cancel, |_| {}).map_err(|e| e.to_string())
+            };
+            let both = || -> Result<Option<_>, String> {
+                let Some(l) = hash(&left_path)? else {
+                    return Ok(None);
+                };
+                Ok(hash(&right_path)?.map(|r| (l, r)))
+            };
+            ChecksumResult::Compare {
+                result: both(),
+                left_name,
+                right_name,
+            }
+        });
+    }
+
+    /// Show the oldest finished checksum, once nothing else is open: it
+    /// must not take the keys meant for another window.
+    fn show_checksum(&mut self) -> bool {
+        if !self.calm() || self.leader.is_some() {
+            return false;
+        }
+        let Some((dlg, pending, status)) = self.pending_checksum.pop_front() else {
+            return false;
+        };
+        self.dialog = Some((dlg, pending));
+        self.status = status;
+        true
     }
 
     fn tick_checksum(&mut self) -> bool {
-        let mut changed = false;
-        if self.dialog.is_none()
-            && let Some((dlg, pending, status)) = self.pending_checksum.take()
-        {
-            self.dialog = Some((dlg, pending));
-            if status.is_some() {
-                self.status = status;
-            }
-            changed = true;
-        }
+        let changed = self.show_checksum();
         let Some(job) = self.checksum.as_ref() else {
             return changed;
         };
@@ -8995,17 +8995,28 @@ impl App {
             Err(TryRecvError::Empty) => return changed,
             Err(TryRecvError::Disconnected) => {
                 self.checksum = None;
-                self.status = None;
+                self.status = Some(
+                    crate::i18n::t(
+                        "체크섬 계산 실패: 작업이 결과 없이 끝남",
+                        "Checksum failed: the worker ended without a result",
+                    )
+                    .into(),
+                );
                 return true;
             }
         };
         self.checksum = None;
         let show = |app: &mut App, dlg: Dialog, pending: PendingAction, status: Option<String>| {
-            if app.dialog.is_none() {
-                app.dialog = Some((dlg, pending));
-                app.status = status;
-            } else {
-                app.pending_checksum = Some((dlg, pending, status));
+            app.pending_checksum.push_back((dlg, pending, status));
+            app.status = None;
+            if !app.show_checksum() {
+                app.status = Some(
+                    crate::i18n::t(
+                        "체크섬 계산 완료: 열린 창을 닫으면 결과가 나옵니다",
+                        "Checksum done: close the open window to see it",
+                    )
+                    .into(),
+                );
             }
         };
         match msg {
@@ -26335,6 +26346,135 @@ mod tests {
             }
         }
 
+        /// An app with the cursor of both panels on `name` (content `abc`).
+        fn on_file(name: &str) -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            fs::write(t.path().join(name), b"abc").unwrap();
+            point_at(&mut app, name);
+            (t, app)
+        }
+
+        fn point_at(app: &mut App, name: &str) {
+            for p in &mut app.panels {
+                p.reload();
+                p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+            }
+        }
+
+        fn title(app: &App) -> Option<&str> {
+            match &app.dialog {
+                Some((Dialog::Choice { title, .. }, PendingAction::Checksum { .. })) => Some(title),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn a_result_waits_under_any_window_and_shows_once_it_closes() {
+            for open in [
+                Action::Help,
+                Action::CommandPalette,
+                Action::Menu,
+                Action::Properties,
+                Action::JobList,
+            ] {
+                let (_t, mut app) = on_file("x.bin");
+                app.panel_action(Action::Checksum);
+                app.panel_action(open);
+                assert!(!app.calm(), "{open:?} opened nothing");
+                wait_checksum(&mut app);
+                for _ in 0..3 {
+                    app.tick_checksum();
+                }
+                assert!(app.dialog.is_none(), "over {open:?}");
+                assert!(
+                    app.status.as_deref().is_some_and(|s| s.contains("완료")),
+                    "{open:?}: {:?}",
+                    app.status
+                );
+                press(&mut app, KeyCode::Esc);
+                assert!(app.calm(), "{open:?} did not close");
+                assert!(app.tick_checksum());
+                assert!(title(&app).is_some(), "after {open:?}");
+            }
+        }
+
+        #[test]
+        fn results_that_wait_are_all_shown_in_their_order() {
+            let (_t, mut app) = on_file("x.bin");
+            app.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            app.dialog = None;
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 (SHA-256 / MD5)"));
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 (SHA-256 / MD5)"), "one at a time");
+            app.dialog = None;
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 비교"));
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("일치")));
+            app.dialog = None;
+            assert!(!app.tick_checksum());
+        }
+
+        #[test]
+        fn a_worker_that_ends_without_an_answer_is_reported() {
+            let (_t, mut app) = fixture();
+            let (tx, rx) = mpsc::channel();
+            app.checksum = Some(ChecksumJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+            });
+            drop(tx);
+            assert!(app.tick_checksum());
+            assert!(app.checksum.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("실패")));
+        }
+
+        #[test]
+        fn esc_on_the_panel_cancels_the_running_checksum() {
+            let (_t, mut app) = fixture();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.checksum = Some(ChecksumJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            press(&mut app, KeyCode::Esc);
+            assert!(cancel.load(Ordering::Relaxed));
+            tx.send(ChecksumResult::Single {
+                name: "x".into(),
+                result: Ok(None),
+            })
+            .unwrap();
+            assert!(app.tick_checksum());
+            assert!(app.dialog.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("취소됨")));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_fifo_and_a_symlink_are_refused_without_hanging() {
+            let (t, mut app) = on_file("x.bin");
+            let fifo = t.path().join("pipe");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            std::os::unix::fs::symlink(t.path().join("x.bin"), t.path().join("ln")).unwrap();
+            for action in [Action::Checksum, Action::CompareChecksum] {
+                point_at(&mut app, "pipe");
+                app.panel_action(action);
+                wait_checksum(&mut app);
+                assert!(app.dialog.is_none());
+                assert!(app.status.as_deref().is_some_and(|s| s.contains("실패")));
+                point_at(&mut app, "ln");
+                app.panel_action(action);
+                assert!(app.checksum.is_none());
+                assert!(app.status.as_deref().is_some_and(|s| s.contains("링크")));
+            }
+        }
+
         #[test]
         fn checksum_single_and_compare_work_and_refuse_remote() {
             let (t, mut app) = fixture();
@@ -26411,7 +26551,7 @@ mod tests {
                 app2.dialog,
                 Some((Dialog::Input { .. }, PendingAction::Notice))
             ));
-            assert!(app2.pending_checksum.is_some());
+            assert_eq!(app2.pending_checksum.len(), 1);
             app2.dialog = None;
             assert!(app2.tick_checksum());
             assert!(matches!(
@@ -26443,7 +26583,6 @@ mod tests {
             drop(tx);
             assert!(app2.tick_checksum());
             assert!(app2.checksum.is_none());
-            assert!(app2.status.is_none());
         }
     }
 

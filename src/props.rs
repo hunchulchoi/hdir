@@ -650,12 +650,9 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
                     Err(why) => f.archive_note = Some(why),
                 }
             }
-            if meta.len() <= PROPS_HASH_LIMIT {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                if let Ok(Some(d)) = crate::checksum::hash_file(&p, &cancel, |_| {}) {
-                    f.sha256 = Some(d.sha256);
-                    f.md5 = Some(d.md5);
-                }
+            if let Ok(Some(d)) = crate::checksum::hash_small_file(&p, PROPS_HASH_LIMIT) {
+                f.sha256 = Some(d.sha256);
+                f.md5 = Some(d.md5);
             }
         }
         _ => {}

@@ -322,13 +322,40 @@ pub fn hash_reader<R: Read>(
 }
 
 /// Compute SHA-256 and MD5 of a local regular file with cooperative cancellation.
-/// Opens with `platform::open_source` (`O_NOFOLLOW | O_NONBLOCK` on Unix) and verifies
-/// `is_file()` on the opened handle so FIFOs, sockets, device nodes, and symlinks never hang.
 pub fn hash_file(
     path: &Path,
     cancel: &AtomicBool,
     on_progress: impl FnMut(u64),
 ) -> io::Result<Option<Digests>> {
+    hash_reader(open_regular(path)?, cancel, on_progress)
+}
+
+/// Digests of a local regular file of at most `limit` bytes; `Ok(None)`
+/// when it is larger. The limit is on what is read, so a file that grows
+/// after it was looked at is not read on and on.
+pub fn hash_small_file(path: &Path, limit: u64) -> io::Result<Option<Digests>> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > limit {
+        return Ok(None);
+    }
+    hash_up_to(file, limit)
+}
+
+/// Digests of all of `reader`, or `Ok(None)` once it gives more than
+/// `limit` bytes (one more than that is read at most).
+fn hash_up_to(reader: impl Read, limit: u64) -> io::Result<Option<Digests>> {
+    let mut read = 0;
+    let digests = hash_reader(
+        reader.take(limit.saturating_add(1)),
+        &AtomicBool::new(false),
+        |n| read = n,
+    )?;
+    Ok(digests.filter(|_| read <= limit))
+}
+
+/// Opens with `platform::open_source` (`O_NOFOLLOW | O_NONBLOCK` on Unix) and verifies
+/// `is_file()` on the opened handle so FIFOs, sockets, device nodes, and symlinks never hang.
+fn open_regular(path: &Path) -> io::Result<std::fs::File> {
     let Some(file) = crate::platform::open_source(path)? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -347,7 +374,7 @@ pub fn hash_file(
             ),
         ));
     }
-    hash_reader(file, cancel, on_progress)
+    Ok(file)
 }
 
 /// Lines for a single-file checksum dialog.
@@ -468,6 +495,107 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, None);
+    }
+
+    /// Gives one byte at a time, each after an `Interrupted`.
+    struct Dribble<'a> {
+        data: &'a [u8],
+        interrupted: bool,
+    }
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupted = !self.interrupted;
+            if self.interrupted {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = self.data.len().min(1);
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn hash_reader_takes_short_reads_and_interruptions() {
+        let d = hash_reader(
+            Dribble {
+                data: b"abc",
+                interrupted: false,
+            },
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            d.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(d.md5, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    /// The published digests of a million `a`: many chunks through the
+    /// reader, not only the hashers.
+    #[test]
+    fn hash_reader_matches_the_published_vector_over_many_chunks() {
+        let d = hash_reader(
+            io::repeat(b'a').take(1_000_000),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            d.sha256,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(d.md5, "7707d6ae4e027c70eea2a935c2296f21");
+    }
+
+    #[test]
+    fn hash_reader_reports_a_read_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("bad sector"))
+            }
+        }
+        assert!(hash_reader(Broken, &AtomicBool::new(false), |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_limit_holds_for_what_is_read_not_for_a_size_seen_before() {
+        // a source without end stands for a file that keeps growing
+        assert_eq!(hash_up_to(io::repeat(b'a'), 100_000).unwrap(), None);
+        let at = hash_up_to(io::repeat(b'a').take(1000), 1000).unwrap();
+        assert_eq!(at.unwrap().sha256, sha256(&[b'a'; 1000]));
+        assert_eq!(hash_up_to(io::repeat(b'a').take(1001), 1000).unwrap(), None);
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        std::fs::write(&p, b"abc").unwrap();
+        assert!(hash_small_file(&p, 3).unwrap().is_some());
+        assert_eq!(hash_small_file(&p, 2).unwrap(), None);
+    }
+
+    /// Device names have no `O_NONBLOCK` here: they must be refused, not
+    /// read (`CON` would wait for a key).
+    #[cfg(windows)]
+    #[test]
+    fn hash_file_refuses_devices_without_blocking() {
+        for name in ["NUL", "CON", r"\\.\NUL", r"\\.\CON", r"\\.\CONIN$"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r = hash_file(Path::new(name), &AtomicBool::new(false), |_| {});
+                let _ = tx.send(r.is_err());
+            });
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(20)),
+                Ok(true),
+                "{name}"
+            );
+        }
     }
 
     #[test]
