@@ -553,6 +553,16 @@ pub fn remote_stamp(s: &RemoteSession, path: &Path) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// Whether the server says this person may not edit `path` (HDIR-253): the
+/// file cannot be read and written, or a file that is not there has a folder
+/// that cannot be written. An answer that is not clear is `false`: the edit
+/// goes on and fails with its own message.
+pub fn edit_denied(s: &RemoteSession, path: &Path) -> Result<bool, String> {
+    let cmd = crate::sudoedit::remote_probe_cmd(&remote_bytes(path.as_os_str()));
+    let out = s.exec(&cmd).map_err(|e| e.message())?;
+    Ok(out.code == Some(0) && crate::sudoedit::probe_denied(&out.stdout))
+}
+
 /// Download `remote` into a fresh private temp dir (same file name, so
 /// extensions keep working) and fingerprint it. `for_edit`: the remote file
 /// is stamped first (so a change during the download also counts as a
@@ -874,6 +884,22 @@ mod tests {
         let err = chmod(&s, 0o644, false, &paths).unwrap_err();
         assert!(err.contains("denied"), "{err}");
         assert!(f.remote_cmds().len() > 1, "the other runs ran");
+    }
+
+    #[test]
+    fn edit_denied_asks_the_server_and_trusts_only_a_clear_no() {
+        let answer = |out: crate::session::CmdOutput| {
+            let f = FakeCmd::new(move |_| out.clone());
+            let s = session(Arc::clone(&f));
+            (edit_denied(&s, &p("/srv/한글 'q\"/a b")), f.remote_cmds())
+        };
+        let (r, cmds) = answer(ok("HDIR_ACCESS=N\n"));
+        assert_eq!(r, Ok(true));
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].contains("/srv/한글 '\\''q\"/a b"), "{cmds:?}");
+        assert_eq!(answer(ok("HDIR_ACCESS=W\n")).0, Ok(false));
+        assert_eq!(answer(ok("")).0, Ok(false));
+        assert_eq!(answer(code(1)).0, Ok(false), "a failed probe goes on");
     }
 
     #[test]

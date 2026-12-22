@@ -268,6 +268,7 @@ impl App {
                     cwd,
                     done: Some(crate::tr!("셸 종료: {clean}", "Shell closed: {clean}")),
                     label: clean,
+                    ..Default::default()
                 });
             }
             Err(e) => {

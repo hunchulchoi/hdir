@@ -250,6 +250,7 @@ impl App {
                         "sudo systemctl {word} finished: {clean}"
                     )),
                     label: clean,
+                    ..Default::default()
                 });
             }
             Err(why) => self.status = Some(why),
