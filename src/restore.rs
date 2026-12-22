@@ -13,6 +13,7 @@
 //!   checks it and its parents ([`Pending`]); a dead drive only costs the wait.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -378,25 +379,43 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// The text of a small regular file (a link to one too). Anything else is not
-/// opened: opening a FIFO waits for a writer.
-fn read_small(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+/// The bytes of a small regular file (a link to one too). On unix the open
+/// does not wait (a FIFO would wait for a writer), and what was opened is
+/// what is checked.
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    String::from_utf8(std::fs::read(path).ok()?).ok()
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
 }
 
 /// Read `<dir>/last-place.toml`; a missing, damaged, huge or newer file, or
 /// something that is not a file, is no place.
 pub fn load(dir: &Path) -> Option<Saved> {
-    decode(&read_small(&file(dir))?)
+    decode(&String::from_utf8(read_small(&file(dir))?).ok()?)
 }
 
 /// A temporary file of ours older than this belongs to no save still running:
 /// the end of a run waits for its uploads at most 120 s after the save.
 pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// `.hdir-tmp-<pid>-<n>-last-place.toml`, the name `write_atomic` gives the
+/// saved place's temporary file ([`crate::fs_ops::temp_sibling`]).
+fn is_temp_name(name: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(".hdir-tmp-")
+        .and_then(|rest| rest.strip_suffix(FILE))
+        .and_then(|rest| rest.strip_suffix('-'))
+        .and_then(|numbers| numbers.split_once('-'))
+        .is_some_and(|(pid, n)| number(pid) && number(n))
+}
 
 /// Remove the temporary files that saves of the place left behind: a save
 /// given up on ([`save_within`]) ends with the process before its rename.
@@ -405,11 +424,8 @@ pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let ours = format!("-{FILE}");
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(".hdir-tmp-") || !name.ends_with(&ours) {
+        if !is_temp_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
         // the entry itself, not what a link points at
@@ -424,12 +440,27 @@ pub fn sweep_stale(dir: &Path, now: std::time::SystemTime) {
     }
 }
 
-/// [`save_within`] that keeps the failure for the next start.
+/// [`save_within`] that keeps the failure for the next start. The save and
+/// the note together take at most `max`.
 pub fn save_reported(
     report: Option<&Path>,
     max: Duration,
     job: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
+    // the end of `max` is kept for the note: a save given up on needs it
+    let save = if report.is_some() { max - max / 8 } else { max };
+    save_noted(report, save, max, job)
+}
+
+/// [`save_reported`]: the save is given up on after `max`, the note at
+/// `total` from the start.
+fn save_noted(
+    report: Option<&Path>,
+    max: Duration,
+    total: Duration,
+    job: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let began = Instant::now();
     let Some(report) = report.map(Path::to_path_buf) else {
         return save_within(max, job);
     };
@@ -450,7 +481,7 @@ pub fn save_reported(
         // bounded too: the note's disk may be as stuck as the config folder's.
         // A plain write: a note cut short still says something, and leaves no
         // temporary file behind.
-        let _ = save_within(max, move || {
+        let _ = save_within(total.saturating_sub(began.elapsed()), move || {
             let saved = saved.lock().unwrap_or_else(|e| e.into_inner());
             if *saved {
                 return Ok(());
@@ -466,9 +497,15 @@ pub fn save_reported(
 
 /// The failure kept by [`save_reported`], once.
 pub fn take_report(report: &Path) -> Option<String> {
-    let text = read_small(report)?;
+    let bytes = read_small(report)?;
     let _ = std::fs::remove_file(report);
-    Some(text.chars().filter(|c| !c.is_control()).collect())
+    // a note cut short, maybe inside a letter, is still shown
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect(),
+    )
 }
 
 /// Write the file atomically (a temporary file, then a rename: two windows
@@ -967,7 +1004,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let note = t.path().join("note");
         let (release, hold) = std::sync::mpsc::channel::<()>();
-        let r = save_reported(Some(&note), Duration::from_millis(200), move || {
+        // the note is written well within its limit on a loaded machine too
+        let (save, total) = (Duration::from_millis(200), Duration::from_secs(20));
+        let r = save_noted(Some(&note), save, total, move || {
             let _ = hold.recv();
             Ok(())
         });
@@ -978,6 +1017,65 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!note.exists(), "it was saved after all");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_save_and_a_stuck_note_share_one_wait() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let note = t.path().join("note");
+        let c = std::ffi::CString::new(note.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let max = Duration::from_secs(2);
+        let began = Instant::now();
+        let r = save_reported(Some(&note), max, move || {
+            let _ = hold.recv();
+            Err("late".into())
+        });
+        let took = began.elapsed();
+        // lets the stuck writer go (read and write: this open does not wait)
+        let _fifo = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&note)
+            .unwrap();
+        drop(release);
+        assert!(r.is_err());
+        assert!(took < max + Duration::from_secs(1), "waited {took:?}");
+    }
+
+    #[test]
+    fn a_note_cut_inside_a_letter_is_still_shown_once() {
+        let t = tempfile::tempdir().unwrap();
+        let note = t.path().join("note");
+        let text = "저장 실패".as_bytes();
+        std::fs::write(&note, &text[..text.len() - 1]).unwrap();
+        let shown = take_report(&note);
+        assert!(shown.is_some_and(|s| s.starts_with("저장 실")));
+        assert!(!note.exists());
+    }
+
+    #[test]
+    fn a_file_of_the_users_with_a_similar_name_is_not_swept() {
+        let t = tempfile::tempdir().unwrap();
+        let kept = [
+            ".hdir-tmp-my-last-place.toml",
+            ".hdir-tmp-12-last-place.toml",
+            ".hdir-tmp-1-2-old-last-place.toml",
+            ".hdir-tmp--2-last-place.toml",
+            ".hdir-tmp-1--last-place.toml",
+        ]
+        .map(|n| t.path().join(n));
+        for p in &kept {
+            aged(p, STALE_AFTER * 2);
+        }
+        sweep_stale(t.path(), std::time::SystemTime::now());
+        for p in &kept {
+            assert!(p.exists(), "{p:?}");
+        }
     }
 
     #[test]

@@ -25,11 +25,31 @@ pub enum Prepared {
     Exit(u8),
 }
 
+/// The user's own folders that start-up reads and writes in. The caller gives
+/// them, so a test never reaches the real ones: the default is none.
+#[derive(Debug, Clone, Default)]
+pub struct UserDirs {
+    /// Holds the note of a failed save of the last place.
+    pub cache: Option<PathBuf>,
+    /// Holds `.ssh/config`.
+    pub home: Option<PathBuf>,
+}
+
+impl UserDirs {
+    /// The real ones, for the programs.
+    pub fn system() -> Self {
+        UserDirs {
+            cache: dirs::cache_dir(),
+            home: dirs::home_dir(),
+        }
+    }
+}
+
 /// Parse `args` (after the program name), set the language and build the app
 /// on the start directory. `need_terminal`: refuse to start without a tty
 /// (the TUI does; the GUI has its own window).
 pub fn prepare(args: impl IntoIterator<Item = OsString>, need_terminal: bool) -> Prepared {
-    prepare_with(args, need_terminal, None)
+    prepare_with(args, need_terminal, None, UserDirs::default())
 }
 
 /// [`prepare`] for a program that goes back to the last place (the
@@ -39,6 +59,7 @@ pub fn prepare_with(
     args: impl IntoIterator<Item = OsString>,
     need_terminal: bool,
     restore: Option<Program>,
+    user: UserDirs,
 ) -> Prepared {
     let lang = i18n::detect(|k| std::env::var(k).ok(), i18n::os_lang());
     i18n::set_lang(lang);
@@ -76,14 +97,14 @@ pub fn prepare_with(
     let mut app = App::new(start.clone(), start);
     if let Some(program) = restore {
         app.want_restore(program, opts.start_dir.is_some());
-        app.restore.report = report_path(program, dirs::cache_dir());
+        app.restore.report = report_path(program, user.cache);
     }
     app.base_lang = lang;
     // keys already on their way must not answer a question that opens by itself
     app.ask_guard = Duration::from_millis(400);
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
-    app.ssh_config_path = dirs::home_dir().map(|h| h.join(".ssh").join("config"));
+    app.ssh_config_path = user.home.map(|h| h.join(".ssh").join("config"));
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
     Prepared::Run(Box::new(Launch {
@@ -637,6 +658,18 @@ mod tests {
         }
     }
 
+    /// The window's or terminal's start with the user's folders inside `d`.
+    fn prepared(d: &Dirs, args: Vec<OsString>, program: Program) -> Box<Launch> {
+        let user = UserDirs {
+            cache: Some(d._t.path().join("cache")),
+            home: Some(d._t.path().join("home")),
+        };
+        let Prepared::Run(l) = prepare_with(args, false, Some(program), user) else {
+            panic!("expected Run");
+        };
+        l
+    }
+
     /// `arg`: the start folder is given on the command line; else the
     /// program starts in the current folder (only read, never written).
     fn run_with(d: &Dirs, program: Program, arg: bool) -> Box<Launch> {
@@ -645,9 +678,7 @@ mod tests {
         } else {
             Vec::new()
         };
-        let Prepared::Run(mut l) = prepare_with(a, false, Some(program)) else {
-            panic!("expected Run");
-        };
+        let mut l = prepared(d, a, program);
         l.app.configure(Some(d.cfg.clone()), Some("truecolor"));
         l
     }
@@ -662,6 +693,19 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn a_test_run_of_the_window_reaches_no_user_file() {
+        let d = dirs();
+        let l = prepared(&d, Vec::new(), Program::Gui);
+        assert!(l.app.restore.report.is_some(), "the window notes");
+        for path in [&l.app.restore.report, &l.app.ssh_config_path] {
+            assert!(
+                path.as_deref().is_none_or(|p| p.starts_with(d._t.path())),
+                "{path:?}"
+            );
         }
     }
 
@@ -735,13 +779,7 @@ mod tests {
         // a config folder that cannot be made: reported, exit stays 0
         let blocker = d.start.join("a file");
         std::fs::write(&blocker, "x").unwrap();
-        let Prepared::Run(mut l) = prepare_with(
-            vec![d.start.clone().into_os_string()],
-            false,
-            Some(Program::Gui),
-        ) else {
-            panic!("expected Run");
-        };
+        let mut l = prepared(&d, vec![d.start.clone().into_os_string()], Program::Gui);
         l.app
             .configure(Some(blocker.join("inside")), Some("truecolor"));
         assert_eq!(finish(&mut l.app, None, Ok(())), 0);
