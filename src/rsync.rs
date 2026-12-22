@@ -427,6 +427,8 @@ pub struct Progress {
 pub enum RsyncEvent {
     Item(String),
     Progress(Progress),
+    /// Any other line: a header, a summary, a name that is not UTF-8.
+    Other,
 }
 
 /// Parse one line/segment of `rsync --progress` output such as
@@ -679,8 +681,8 @@ pub fn run_program_polling(
         let mut buf = [0u8; 4096];
         let mut cur = Vec::new();
         let emit = |buf: &[u8], tx: &std::sync::mpsc::Sender<RsyncEvent>| {
-            if let Some(ev) = classify_line(buf) {
-                let _ = tx.send(ev);
+            if !buf.is_empty() {
+                let _ = tx.send(classify_line(buf).unwrap_or(RsyncEvent::Other));
             }
         };
         while let Ok(n) = out.read(&mut buf) {

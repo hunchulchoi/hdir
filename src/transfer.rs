@@ -3737,7 +3737,7 @@ fn try_rsync_with_bin(
         .cloned()
         .unwrap_or_else(|| spec.dest_dir.clone());
     let mut seen = Seen::new(&spec.names);
-    // whatever rsync said: a name that is not UTF-8 is not among the items
+    // whatever rsync said, also what is not understood
     let mut began = false;
     let outcome = rsync::run_program_polling(local_bin, &argv, |ev| {
         began |= ev.is_some();
@@ -3755,7 +3755,7 @@ fn try_rsync_with_bin(
                     ctl.on_progress(delta, &current);
                 }
             }
-            None => {}
+            Some(RsyncEvent::Other) | None => {}
         }
         ctl.is_cancelled()
     });
@@ -3775,7 +3775,11 @@ fn try_rsync_with_bin(
         if ctl.is_cancelled() {
             return Some(report(OpOutcome::Cancelled));
         }
-        if !picks && checked.still_holds(spec) {
+        let untouched = || {
+            let mut names = spec.names.iter().map(|n| spec.dest_dir.join(n));
+            names.all(|dest| kind(&spec.dst, &dest) == Ok(Kind::Missing))
+        };
+        if !picks && checked.still_holds(spec) && untouched() {
             LAST_RUN_USED_RSYNC.with(|f| f.set(false));
             return None;
         }
@@ -3857,11 +3861,13 @@ fn try_rsync_with_bin(
             changed: 0,
         }),
         // (--partial leaves a file that was cut off under its final name)
-        RunOutcome::Failed { message, .. } if began => Some(OpReport::failed(crate::tr!(
-            "{} (대상에 일부 부분 파일이 남을 수 있음)",
-            "{} (partial files may remain at the destination)",
-            message
-        ))),
+        RunOutcome::Failed { message, .. } if began && spec.rsync.partial => {
+            Some(OpReport::failed(crate::tr!(
+                "{} (대상에 일부 부분 파일이 남을 수 있음)",
+                "{} (partial files may remain at the destination)",
+                message
+            )))
+        }
         RunOutcome::Failed { message, .. } => Some(OpReport::failed(message)),
     }
 }
@@ -10694,6 +10700,12 @@ mod rsync_transfer_tests {
             panic!("a failure");
         };
         assert!(why.contains("부분 파일"), "{why}");
+        // nor does it take a line of progress
+        assert!(run("printf 'caf\\351\\n'; exit 255").is_some());
+        assert!(run("echo 'receiving incremental file list'; exit 255").is_some());
+        // something is there although nothing was said
+        assert!(run("touch \"$d/a.txt\"; exit 255").is_some());
+        fs::remove_file(dst.join("a.txt")).unwrap();
         // another end is not about the connection
         assert!(run("exit 1").is_some());
     }
@@ -10771,6 +10783,19 @@ mod rsync_transfer_tests {
         }
         // nothing was begun: nothing is left
         assert!(!failed("echo 'bad option' >&2; exit 1").contains(note));
+        // without --partial rsync removes what was cut off
+        let config = RsyncConfig {
+            enabled: true,
+            partial: false,
+            ..RsyncConfig::default()
+        };
+        let ctl = &mut TestCtl::new();
+        let script = "echo a.txt; exit 12";
+        let rep = download_with(tmp.path(), &dst, &["a.txt"], script, config, ctl, |_| {
+            said(0, "1:2")
+        });
+        let why = format!("{:?}", rep.unwrap().outcome);
+        assert!(!why.contains(note), "{why}");
     }
 
     /// What the server's listing says of `files`: name, size, time.
