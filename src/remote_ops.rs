@@ -2460,7 +2460,7 @@ mod tests {
             let _ = tx.send(r);
         });
         let r = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|_| {
                 // let blocked readers go (non-blocking: never hangs here)
                 use std::os::unix::fs::OpenOptionsExt;

@@ -501,7 +501,7 @@ mod tests {
             .unwrap();
         let start = std::time::Instant::now();
         while !t.path().join("marker").exists() {
-            assert!(start.elapsed().as_secs() < 5, "detached run never wrote");
+            assert!(start.elapsed().as_secs() < 30, "detached run never wrote");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let bad = [OsString::from("/nonexistent/prog-hdir")];

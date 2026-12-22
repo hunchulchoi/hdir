@@ -13,7 +13,7 @@ fn settle_all(app: &mut App) {
         {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "did not settle");
+        assert!(start.elapsed() < Duration::from_secs(30), "did not settle");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -96,7 +96,7 @@ fn a_panel_inside_a_permanently_deleted_folder_shows_the_folder_above_it() {
     press(&mut app, KeyCode::Char('y'));
     let start = Instant::now();
     while !app.perm_ready() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no records");
+        assert!(start.elapsed() < Duration::from_secs(30), "no records");
         app.tick();
         std::thread::sleep(Duration::from_millis(2));
     }

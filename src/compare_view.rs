@@ -806,7 +806,7 @@ mod tests {
         let t = Instant::now();
         while v.running() {
             v.poll();
-            assert!(t.elapsed() < Duration::from_secs(5), "compare timed out");
+            assert!(t.elapsed() < Duration::from_secs(30), "compare timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
     }

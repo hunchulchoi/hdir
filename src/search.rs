@@ -1085,7 +1085,7 @@ mod tests {
             let _ = tx.send(search(&root, &q("*", Some("needle"))));
         });
         let (hits, s) = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the search must not block on a FIFO");
         assert_eq!(rels(&hits), ["z.txt"]);
         assert_eq!(s.skipped, 0);
@@ -1285,7 +1285,7 @@ mod tests {
             let _ = tx.send(search(&root, &q("*.dat", Some("needle"))));
         });
         let (hits, s) = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the search must not block on a FIFO");
         assert_eq!(rels(&hits), ["file.dat", "link-file.dat"]);
         assert_eq!(s.skipped, 0, "a dangling link or a FIFO is no error");

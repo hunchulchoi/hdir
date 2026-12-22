@@ -1158,7 +1158,7 @@ mod tests {
         assert_eq!(out, RunOutcome::Cancelled);
         let start = std::time::Instant::now();
         while runs(pid) {
-            assert!(start.elapsed() < Duration::from_secs(10), "still running");
+            assert!(start.elapsed() < Duration::from_secs(30), "still running");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

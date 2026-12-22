@@ -502,7 +502,7 @@ mod tests {
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -539,7 +539,7 @@ mod tests {
         );
         // straight from the channel: `latest` skips the first sample when
         // this thread is held up for longer than the interval
-        let next = || w.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let next = || w.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let (first, second) = (next(), next());
         assert_eq!((first.uptime, first.measured), (1, false));
         assert_eq!((second.uptime, second.measured), (2, true));

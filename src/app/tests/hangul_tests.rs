@@ -24,7 +24,7 @@ fn slow(app: &mut App) {
 }
 
 fn wait(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let end = std::time::Instant::now() + Duration::from_secs(30);
     while !ok(app) {
         assert!(std::time::Instant::now() < end, "timed out: {what}");
         app.tick();

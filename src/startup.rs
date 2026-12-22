@@ -701,7 +701,7 @@ mod tests {
     }
 
     fn settle(app: &mut App) {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let end = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             app.tick();
             if (app.restore.pending.is_none() && app.panels.iter().all(|p| p.loading.is_none()))

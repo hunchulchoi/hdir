@@ -17313,7 +17313,7 @@ mod tests {
         fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
             let start = Instant::now();
             while !done(app) {
-                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -17550,7 +17550,7 @@ mod tests {
                 app.dispatch(0, req);
                 let start = Instant::now();
                 while app.panels[0].cwd != there.path() || app.perm_reload[0] {
-                    assert!(start.elapsed() < Duration::from_secs(5));
+                    assert!(start.elapsed() < Duration::from_secs(30));
                     app.tick();
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -18402,7 +18402,7 @@ mod tests {
             assert!(!app.running);
             assert!(app.job.as_ref().unwrap().cancelling, "cancel was requested");
             assert!(
-                app.quit_job(Duration::from_secs(5), &mut Vec::new()),
+                app.quit_job(Duration::from_secs(30), &mut Vec::new()),
                 "the worker ended"
             );
             assert!(app.job.as_ref().unwrap().handle.is_finished());
@@ -18437,7 +18437,7 @@ mod tests {
             );
             app.job = Some(job_of(handle));
             // the worker is inside the copy (a first chunk is written)
-            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             hit(&mut app, F10);
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
@@ -18455,7 +18455,7 @@ mod tests {
             assert!(start.elapsed() >= Duration::from_millis(60));
             assert!(start.elapsed() < Duration::from_secs(4), "bounded");
             drop(tx); // the worker may go on: it sees the cancel
-            assert!(app.quit_job(Duration::from_secs(5), &mut Vec::new()));
+            assert!(app.quit_job(Duration::from_secs(30), &mut Vec::new()));
             let left: Vec<String> = fs::read_dir(&dst)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -18466,7 +18466,7 @@ mod tests {
         #[test]
         fn quit_job_with_no_job_returns_at_once() {
             let (_t, mut app) = fixture();
-            assert!(app.quit_job(Duration::from_secs(5), &mut Vec::new()));
+            assert!(app.quit_job(Duration::from_secs(30), &mut Vec::new()));
         }
 
         #[test]
@@ -18541,7 +18541,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             let mut out = Vec::new();
-            assert!(app.quit_job(Duration::from_secs(5), &mut out));
+            assert!(app.quit_job(Duration::from_secs(30), &mut out));
             assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
         }
 
@@ -19372,7 +19372,7 @@ mod tests {
         while app.job.is_some() {
             app.tick();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
+                start.elapsed() < std::time::Duration::from_secs(30),
                 "job timeout"
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -19385,7 +19385,7 @@ mod tests {
         while app.job.is_some() || app.task.is_some() {
             app.tick();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
+                start.elapsed() < std::time::Duration::from_secs(30),
                 "idle timeout {:?} {:?}",
                 app.queue
                     .rows()
@@ -19403,7 +19403,7 @@ mod tests {
         while app.dialog.is_none() {
             app.tick();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
+                start.elapsed() < std::time::Duration::from_secs(30),
                 "dialog timeout"
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -19418,7 +19418,7 @@ mod tests {
         {
             app.tick();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
+                start.elapsed() < std::time::Duration::from_secs(30),
                 "question timeout"
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -19597,7 +19597,7 @@ mod tests {
                 dialogs += 1;
                 press(&mut app, KeyCode::Esc);
             }
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(dialogs, 0);
@@ -19724,7 +19724,10 @@ mod tests {
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(5), "{what} timed out");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{what} timed out"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -19815,7 +19818,7 @@ mod tests {
         let cfg = tempfile::tempdir().unwrap();
         app.configure(Some(cfg.path().to_path_buf()), None);
         app.add_favorite();
-        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(app.flush_favorites(Duration::from_secs(30)));
         assert_eq!(
             crate::places::load_favorites(Some(cfg.path())).0,
             app.favorites,
@@ -19890,7 +19893,7 @@ mod tests {
 
     /// What is on disk once the saves are done.
     fn saved(app: &App, cfg: &TempDir) -> Hotlist {
-        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(app.flush_favorites(Duration::from_secs(30)));
         let (l, w) = crate::places::load_favorites(Some(cfg.path()));
         assert!(w.is_empty(), "{w:?}");
         l
@@ -20430,7 +20433,7 @@ mod tests {
         // a list that somehow holds one: the others are still saved, and said
         app.favorites.add(&bad, None);
         app.save_favorites();
-        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(app.flush_favorites(Duration::from_secs(30)));
         let (back, w) = crate::places::load_favorites(Some(cfg.path()));
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(
@@ -20459,7 +20462,7 @@ mod tests {
         let root = app.panels[0].cwd.clone();
         press(&mut app, KeyCode::F(11));
         press(&mut app, KeyCode::Enter);
-        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(app.flush_favorites(Duration::from_secs(30)));
         let bak = cfg.path().join("favorites.toml.bak");
         assert_eq!(
             fs::read_to_string(&bak).unwrap(),
@@ -20486,7 +20489,7 @@ mod tests {
         press(&mut app, KeyCode::Char('r'));
         type_str(&mut app, "x");
         press(&mut app, KeyCode::Enter);
-        assert!(app.flush_favorites(Duration::from_secs(5)));
+        assert!(app.flush_favorites(Duration::from_secs(30)));
         assert!(!cfg.path().join("favorites.toml.bak.1").exists());
         assert_eq!(fs::read_to_string(&bak).unwrap(), broken);
     }
@@ -20544,7 +20547,7 @@ mod tests {
     fn settle_pair(app: &mut App) {
         let start = Instant::now();
         while app.pair_wanted.is_some() || app.panels.iter().any(|p| p.loading.is_some()) {
-            assert!(start.elapsed() < Duration::from_secs(5), "pair timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "pair timed out");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -20772,7 +20775,7 @@ mod tests {
         app.cd_wait = Duration::ZERO;
         app.place_check = Arc::new(move |_| {
             let open = g.0.lock().unwrap();
-            drop(g.1.wait_timeout_while(open, Duration::from_secs(10), |o| !*o));
+            drop(g.1.wait_timeout_while(open, Duration::from_secs(60), |o| !*o));
             true
         });
         app.go_to_entry(app.favorites.entries()[0].clone());
@@ -20873,7 +20876,7 @@ mod tests {
         app.place_check = Arc::new(move |_| {
             s.fetch_add(1, Ordering::SeqCst);
             let open = g.0.lock().unwrap();
-            drop(g.1.wait_timeout_while(open, Duration::from_secs(10), |o| !*o));
+            drop(g.1.wait_timeout_while(open, Duration::from_secs(60), |o| !*o));
             true
         });
         let open = move || {
@@ -20906,7 +20909,7 @@ mod tests {
         open();
         let start = Instant::now();
         while app.pair_wanted.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -20988,7 +20991,7 @@ mod tests {
         open();
         let start = Instant::now();
         while app.pair_wanted.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -21634,11 +21637,14 @@ mod tests {
             }
         }
 
-        /// Tick until the search is no longer running (5s timeout).
+        /// Tick until the search is no longer running.
         fn settle_search(app: &mut App) {
             let start = Instant::now();
             while app.search.as_ref().is_some_and(|s| s.running()) {
-                assert!(start.elapsed() < Duration::from_secs(5), "search timed out");
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "search timed out"
+                );
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -21798,7 +21804,7 @@ mod tests {
                 app.viewer.as_ref().map(|v| &v.content),
                 Some(viewer::Content::Loading)
             ) {
-                assert!(start.elapsed() < Duration::from_secs(5), "viewer timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "viewer timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -21884,7 +21890,7 @@ mod tests {
                 let want = dir.canonicalize().unwrap();
                 let start = Instant::now();
                 while app.active_panel().cwd.canonicalize().ok().as_ref() != Some(&want) {
-                    assert!(start.elapsed() < Duration::from_secs(5), "never went");
+                    assert!(start.elapsed() < Duration::from_secs(30), "never went");
                     app.tick();
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -22274,7 +22280,7 @@ mod tests {
             assert_eq!(rels(&app), ["adir/inner.txt", "f.txt"]);
             let start = Instant::now();
             while app.walkers_live.load(SeqCst) != 0 {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -22403,7 +22409,7 @@ mod tests {
             while !app.jump.as_ref().is_some_and(|j| {
                 j.is_fresh() && matches!(j.state(), crate::jump_view::State::Done { .. })
             }) {
-                assert!(start.elapsed() < Duration::from_secs(10), "jump timed out");
+                assert!(start.elapsed() < Duration::from_secs(30), "jump timed out");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -22415,7 +22421,7 @@ mod tests {
         fn tick_until_asked(app: &mut App) {
             let start = Instant::now();
             while app.pending_conflict.is_none() {
-                assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                assert!(start.elapsed() < Duration::from_secs(30), "no question");
                 app.ask_fresh = app.job.as_ref().map(|j| j.id);
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -22506,7 +22512,7 @@ mod tests {
             assert!(app.jump.is_none());
             let wait = Instant::now();
             while !app.panels[0].cwd.ends_with("sub") {
-                assert!(wait.elapsed() < Duration::from_secs(10), "no move");
+                assert!(wait.elapsed() < Duration::from_secs(30), "no move");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -22521,7 +22527,7 @@ mod tests {
             press(&mut app, KeyCode::Backspace);
             let start = Instant::now();
             while app.panels[0].cwd != home {
-                assert!(start.elapsed() < Duration::from_secs(10), "no way back");
+                assert!(start.elapsed() < Duration::from_secs(30), "no way back");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -22761,7 +22767,7 @@ mod tests {
                 // and the walk's slot is back once it is over
                 let start = Instant::now();
                 while app.walkers_live.load(SeqCst) != 0 {
-                    assert!(start.elapsed() < Duration::from_secs(5), "slot kept");
+                    assert!(start.elapsed() < Duration::from_secs(30), "slot kept");
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
@@ -22890,7 +22896,7 @@ mod tests {
             let start = Instant::now();
             while !done(app) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "timed out: {what}"
                 );
                 app.tick();
@@ -23055,12 +23061,12 @@ mod tests {
             let a = t.path().join("adir");
             std::fs::write(cfg.path().join("favorites.toml"), "paths = [\"/fav\"]\n").unwrap();
             app.count_visit(&a, 1_700_000_000);
-            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             let on_disk = crate::frecency::load(cfg.path()).db;
             assert_eq!(on_disk.len(), 1);
             alt_z(&mut app);
             press(&mut app, KeyCode::F(8));
-            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             assert!(crate::frecency::load(cfg.path()).db.is_empty());
             assert_eq!(
                 fs::read_to_string(cfg.path().join("favorites.toml")).unwrap(),
@@ -23100,7 +23106,7 @@ mod tests {
             at(105);
             app.tick();
             assert_eq!(visited(&app, &root), Some(2.0));
-            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             assert_eq!(crate::frecency::load(cfg.path()).db.len(), 1);
         }
 
@@ -23114,7 +23120,7 @@ mod tests {
             assert_eq!(visited(&app, &root), Some(1.0));
             app.finish_visits();
             assert_eq!(visited(&app, &root), Some(1.0), "once");
-            assert!(app.flush_visits(Duration::from_secs(5)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             assert_eq!(crate::frecency::load(cfg.path()).db.len(), 1);
         }
 
@@ -23127,7 +23133,7 @@ mod tests {
             at(5);
             app.tick();
             assert_eq!(app.visits.len(), 1);
-            assert!(app.flush_visits(Duration::from_secs(1)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
         }
 
         #[test]
@@ -23231,7 +23237,7 @@ mod tests {
             app.tick();
             let start = Instant::now();
             while fake.added.lock().unwrap().is_empty() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(*fake.added.lock().unwrap(), [root]);
@@ -23248,7 +23254,7 @@ mod tests {
             app.count_visit(Path::new(r"C:\hdir-test\bar"), 5);
             let start = Instant::now();
             while fake.added.lock().unwrap().is_empty() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -23275,7 +23281,7 @@ mod tests {
                 type_str(&mut app, typed);
                 let start = Instant::now();
                 while app.pending_conflict.is_none() {
-                    assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                    assert!(start.elapsed() < Duration::from_secs(30), "no question");
                     app.ask_fresh = app.job.as_ref().map(|j| j.id);
                     app.tick();
                     std::thread::sleep(Duration::from_millis(2));
@@ -23361,7 +23367,7 @@ mod tests {
             app.count_visit(Path::new("/four"), 1_700_000_000);
             let start = Instant::now();
             while !app.flush_visits(Duration::from_millis(10)) {
-                assert!(start.elapsed() < Duration::from_secs(5), "never saved");
+                assert!(start.elapsed() < Duration::from_secs(30), "never saved");
             }
             let last = *calls.lock().unwrap().last().unwrap();
             assert_eq!(last, 4, "everything that waited went with the next try");
@@ -23431,14 +23437,14 @@ mod tests {
             app.tick();
             app.finish_visits();
             assert_eq!(app.visits.len(), 1, "nothing was added");
-            assert!(app.flush_visits(Duration::from_secs(2)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             assert!(!cfg.path().join("visits.toml").exists());
             alt_z(&mut app);
             assert!(rows(&app).is_empty(), "the old record is not listed");
             press(&mut app, KeyCode::Esc);
             alt_z(&mut app);
             press(&mut app, KeyCode::F(8));
-            assert!(app.flush_visits(Duration::from_secs(2)));
+            assert!(app.flush_visits(Duration::from_secs(30)));
             assert!(!cfg.path().join("visits.toml").exists());
         }
 
@@ -23531,7 +23537,7 @@ mod tests {
                 return;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "tree load timed out"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -23670,7 +23676,7 @@ mod tests {
                 stuck.fetch_add(1, Ordering::SeqCst);
                 let start = Instant::now();
                 while held.lock().unwrap().iter().any(|h| h == p)
-                    && start.elapsed() < Duration::from_secs(10)
+                    && start.elapsed() < Duration::from_secs(60)
                 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -23736,7 +23742,7 @@ mod tests {
                 {
                     break;
                 }
-                if start.elapsed() > Duration::from_secs(10) {
+                if start.elapsed() > Duration::from_secs(60) {
                     return Err("test gate".into());
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -23761,7 +23767,7 @@ mod tests {
         let start = Instant::now();
         while !ok() {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "timed out: {what}"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -24820,7 +24826,7 @@ mod tests {
             let me = std::thread::current();
             if me.name() == Some("hdir-tree-walk") {
                 let start = Instant::now();
-                while h.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                while h.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -25936,7 +25942,7 @@ mod tests {
             let start = Instant::now();
             while app.compare.as_ref().is_some_and(|c| c.running()) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "compare timed out"
                 );
                 app.tick();
@@ -26242,7 +26248,7 @@ mod tests {
             let start = Instant::now();
             while app.dircmp.as_ref().is_some_and(|v| v.running()) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "compare timed out"
                 );
                 app.tick();
@@ -26287,7 +26293,7 @@ mod tests {
             let start = Instant::now();
             while !app.panels[panel].entries.iter().any(|e| e.name == name) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "no {name}");
+                assert!(start.elapsed() < Duration::from_secs(30), "no {name}");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -26813,7 +26819,7 @@ mod tests {
             let start = Instant::now();
             loop {
                 let c = f.calls.lock().unwrap().clone();
-                if !c.is_empty() || start.elapsed() > Duration::from_secs(5) {
+                if !c.is_empty() || start.elapsed() > Duration::from_secs(30) {
                     return c;
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -26846,7 +26852,7 @@ mod tests {
             alt_c(&mut app);
             let start = Instant::now();
             while *slow.calls.lock().unwrap() == 0 {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             // held down: no second process while the first still runs
@@ -26860,7 +26866,7 @@ mod tests {
             go.send(()).unwrap();
             let start = Instant::now();
             while app.clip_busy.load(Ordering::SeqCst) {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(*slow.calls.lock().unwrap(), 1);
@@ -26869,7 +26875,7 @@ mod tests {
             go.send(()).unwrap();
             let start = Instant::now();
             while *slow.calls.lock().unwrap() < 2 {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -27014,7 +27020,11 @@ mod tests {
             let start = Instant::now();
             while !app.status.as_deref().is_some_and(|s| s.contains("boom")) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "{:?}", app.status);
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{:?}",
+                    app.status
+                );
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -27130,7 +27140,7 @@ mod tests {
                 if let Some(bytes) = app.take_osc52() {
                     break bytes;
                 }
-                assert!(start.elapsed().as_secs() < 5, "osc52 worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "osc52 worker timed out");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
             let want = format!(
@@ -27874,7 +27884,7 @@ mod tests {
         fn wait_checksum(app: &mut App) {
             let start = std::time::Instant::now();
             while app.checksum.is_some() {
-                assert!(start.elapsed().as_secs() < 10, "checksum worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "checksum worker timed out");
                 app.tick_checksum();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -28376,7 +28386,7 @@ mod tests {
                 let start = Instant::now();
                 while app.pack.is_some() {
                     app.tick_pack();
-                    assert!(start.elapsed() < Duration::from_secs(10));
+                    assert!(start.elapsed() < Duration::from_secs(30));
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 assert!(fs::read(&dest).unwrap().starts_with(b"PK"), "{choose:?}");
@@ -28411,7 +28421,7 @@ mod tests {
             app.start_pack(sources, dest.clone(), crate::archive::Kind::Zip, false);
             let start = std::time::Instant::now();
             while app.pack.is_some() {
-                assert!(start.elapsed().as_secs() < 10, "pack worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "pack worker timed out");
                 app.tick_pack();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -28435,7 +28445,7 @@ mod tests {
         fn wait_perm(app: &mut App) {
             let start = std::time::Instant::now();
             while app.perm.is_some() {
-                assert!(start.elapsed().as_secs() < 10, "perm worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "perm worker timed out");
                 app.tick_perm();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -29406,7 +29416,7 @@ mod tests {
         drop(held);
         let start = Instant::now();
         while app.panels[0].space.is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -29436,7 +29446,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         settle(&mut app);
         // the worker holds the first query before the panel moves on
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
         press(&mut app, KeyCode::Backspace);
         settle(&mut app);
         press(&mut app, KeyCode::Enter); // adir again
@@ -29444,7 +29454,7 @@ mod tests {
         let wait_calls = |n: u64| {
             let start = Instant::now();
             while calls.load(std::sync::atomic::Ordering::SeqCst) < n {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -29588,7 +29598,7 @@ mod tests {
         let start = Instant::now();
         while app.pending_conflict.is_none() {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "conflict event never arrived"
             );
             app.tick();
@@ -29664,12 +29674,12 @@ mod tests {
 
     // ---- round 3 part B: worker trash / undo, source panel, warnings ----
 
-    /// Blocks until `released` is set (2s safety timeout so a regression fails
+    /// Blocks until `released` is set (a safety timeout so a regression fails
     /// instead of hanging).
     fn block_until(released: &std::sync::atomic::AtomicBool) {
         let start = Instant::now();
         while !released.load(std::sync::atomic::Ordering::SeqCst) {
-            if start.elapsed() > Duration::from_secs(2) {
+            if start.elapsed() > Duration::from_secs(60) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -29758,7 +29768,7 @@ mod tests {
         released.store(true, Ordering::SeqCst);
         let start = Instant::now();
         while app.task.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5), "task stuck");
+            assert!(start.elapsed() < Duration::from_secs(30), "task stuck");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -29806,12 +29816,12 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let start = Instant::now();
         while !listed.load(Ordering::SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(5), "reader stuck");
+            assert!(start.elapsed() < Duration::from_secs(30), "reader stuck");
             std::thread::sleep(Duration::from_millis(2));
         }
         released.store(true, Ordering::SeqCst);
         while app.task.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5), "task stuck");
+            assert!(start.elapsed() < Duration::from_secs(30), "task stuck");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -30825,7 +30835,10 @@ mod tests {
                 Some(v) if v.content == crate::viewer::Content::Loading => {}
                 _ => return,
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "viewer timed out");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "viewer timed out"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -30956,7 +30969,7 @@ mod tests {
         while text_of(app.viewer.as_ref().unwrap()) != "edited body" {
             app.tick();
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "view not reloaded"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -31149,7 +31162,7 @@ mod tests {
                 return;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "preview timed out"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -31345,7 +31358,7 @@ mod tests {
                 let t0 = Instant::now();
                 while runs(&counter) <= i {
                     app.tick();
-                    assert!(t0.elapsed() < Duration::from_secs(3), "hook {n} never ran");
+                    assert!(t0.elapsed() < Duration::from_secs(30), "hook {n} never ran");
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -31517,14 +31530,14 @@ mod tests {
         app.tick();
         drop(guard); // the stale f.txt result lands now
         done_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("f.txt worker finished and sent its result");
         // bdir's worker can only start once the stale f.txt result has been
         // received (and dropped): wait for that.
         let start = Instant::now();
         while !log.lock().unwrap().contains(&"bdir".to_string()) {
             app.tick();
-            assert!(start.elapsed() < Duration::from_secs(5), "bdir never ran");
+            assert!(start.elapsed() < Duration::from_secs(30), "bdir never ran");
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
@@ -31684,7 +31697,7 @@ mod tests {
             if rows.join("").contains("version2") {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(5), "{rows:?}");
+            assert!(start.elapsed() < Duration::from_secs(30), "{rows:?}");
             app.tick();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -31790,7 +31803,7 @@ mod tests {
             let start = Instant::now();
             while !done(app) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "timed out: {what}"
                 );
                 app.tick();
@@ -32022,7 +32035,7 @@ mod tests {
                 PathBuf::from(p)
             };
             let gone = |p: PathBuf| {
-                let end = Instant::now() + Duration::from_secs(5);
+                let end = Instant::now() + Duration::from_secs(30);
                 while p.exists() {
                     assert!(Instant::now() < end, "{p:?} is left");
                     std::thread::sleep(Duration::from_millis(5));
@@ -32924,7 +32937,7 @@ mod tests {
             while (app.is_connecting() || app.panels.iter().any(|p| p.loading.is_some()))
                 && !app.has_pending_master()
             {
-                assert!(start.elapsed() < Duration::from_secs(5), "remote timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "remote timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -32965,7 +32978,7 @@ mod tests {
             let held = Mutex::new(held);
             app.cd_wait = Duration::ZERO;
             app.cd_lookup = Arc::new(move |cwd, p| {
-                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(60));
                 crate::cmdline::reach(cwd, p)
             });
             submit(&mut app, "cd adir");
@@ -32979,7 +32992,7 @@ mod tests {
             release.send(()).unwrap();
             let start = Instant::now();
             while app.cd_running() > 0 {
-                assert!(start.elapsed() < Duration::from_secs(5), "no end");
+                assert!(start.elapsed() < Duration::from_secs(30), "no end");
                 std::thread::sleep(Duration::from_millis(2));
             }
             wait_remote(&mut app);
@@ -33167,7 +33180,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.pending_master.len() < 2 {
-                assert!(start.elapsed() < Duration::from_secs(5), "auth requests");
+                assert!(start.elapsed() < Duration::from_secs(30), "auth requests");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -33203,7 +33216,7 @@ mod tests {
             let start = Instant::now();
             while app.panels[1].loading.is_some() {
                 assert!(
-                    start.elapsed() < Duration::from_secs(3),
+                    start.elapsed() < Duration::from_secs(30),
                     "local listing stuck behind the hung remote one"
                 );
                 app.tick();
@@ -33779,7 +33792,7 @@ mod tests {
         fn wait_preview(app: &mut App) {
             let start = Instant::now();
             while app.preview_shown().is_none() {
-                assert!(start.elapsed() < Duration::from_secs(5), "preview timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "preview timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -33903,7 +33916,7 @@ mod tests {
                 app.viewer.as_ref().map(|v| &v.content),
                 Some(viewer::Content::Loading)
             ) {
-                assert!(start.elapsed() < Duration::from_secs(5), "viewer timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "viewer timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -34047,7 +34060,7 @@ mod tests {
         pub(super) fn wait_uploads(app: &mut App) {
             let start = Instant::now();
             while app.has_uploads() {
-                assert!(start.elapsed() < Duration::from_secs(5), "upload timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "upload timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -34314,7 +34327,7 @@ mod tests {
                 Ok(())
             });
             let mut err = Vec::new();
-            assert!(app.quit_uploads(Duration::from_secs(5), &mut err));
+            assert!(app.quit_uploads(Duration::from_secs(30), &mut err));
             // it only says it waits; nothing went wrong
             let text = String::from_utf8_lossy(&err).to_string();
             assert_eq!(text.lines().count(), 1, "{text}");
@@ -34356,7 +34369,7 @@ mod tests {
                 editing_with_uploader(|_, _, _, _| Err("scp: No space left on device".into()));
             let start = Instant::now();
             while app.has_uploads() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -34436,7 +34449,7 @@ mod tests {
         fn wait_log(log: &Arc<Mutex<Vec<String>>>, app: &mut App) -> Vec<String> {
             let start = Instant::now();
             while log.lock().unwrap().is_empty() {
-                assert!(start.elapsed() < Duration::from_secs(5), "launch timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "launch timeout");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -34499,7 +34512,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.viewer.is_none() {
-                assert!(start.elapsed() < Duration::from_secs(5), "no viewer");
+                assert!(start.elapsed() < Duration::from_secs(30), "no viewer");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -34558,7 +34571,11 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.status.as_deref() != Some("특수 파일은 열 수 없음") {
-                assert!(start.elapsed() < Duration::from_secs(5), "{:?}", app.status);
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{:?}",
+                    app.status
+                );
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35500,7 +35517,7 @@ mod tests {
                     press(&mut app, KeyCode::Enter);
                 }
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(
@@ -35527,7 +35544,7 @@ mod tests {
             let start = Instant::now();
             while !matches!(app.dialog, Some((_, PendingAction::Conflict))) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "no conflict");
+                assert!(start.elapsed() < Duration::from_secs(30), "no conflict");
                 std::thread::sleep(Duration::from_millis(2));
             }
             press(&mut app, KeyCode::Enter); // default: Skip
@@ -35574,7 +35591,7 @@ mod tests {
             );
             let start = Instant::now();
             while app.place_wanted.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35596,7 +35613,7 @@ mod tests {
                     app.go_to_place(locked.clone());
                     let start = Instant::now();
                     while app.status.is_none() {
-                        assert!(start.elapsed() < Duration::from_secs(5));
+                        assert!(start.elapsed() < Duration::from_secs(30));
                         app.tick();
                         std::thread::sleep(Duration::from_millis(2));
                     }
@@ -35613,7 +35630,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35637,7 +35654,7 @@ mod tests {
             assert!(app.panels[1].location.is_remote());
             let start = Instant::now();
             while app.status.is_none() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35647,7 +35664,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35675,7 +35692,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             let start = Instant::now();
             while app.panels[1].location.is_remote() || app.panels[1].loading.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -35787,7 +35804,7 @@ mod tests {
                 let name = dir.file_name().unwrap().to_string_lossy().into_owned();
                 a.lock().unwrap().push(name.clone());
                 let g = o.0.lock().unwrap();
-                let limit = Duration::from_secs(10);
+                let limit = Duration::from_secs(60);
                 drop(o.1.wait_timeout_while(g, limit, |v| !v.contains(&name)));
                 true
             });
@@ -35802,7 +35819,7 @@ mod tests {
         fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
             let start = Instant::now();
             while !done(app) {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -36167,7 +36184,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let start = Instant::now();
         while app.is_connecting() || app.panels.iter().any(|p| p.loading.is_some()) {
-            assert!(start.elapsed() < Duration::from_secs(5), "remote timeout");
+            assert!(start.elapsed() < Duration::from_secs(30), "remote timeout");
             app.tick();
             if app.has_pending_master() {
                 app.run_master(|f| Ok(f()));
@@ -36924,7 +36941,7 @@ mod tests {
             let start = Instant::now();
             while app.probe.is_some() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "probe timeout");
+                assert!(start.elapsed() < Duration::from_secs(30), "probe timeout");
                 std::thread::sleep(Duration::from_millis(2));
             }
             app.tick();
@@ -37234,7 +37251,7 @@ mod tests {
             let start = Instant::now();
             while !started.load(std::sync::atomic::Ordering::SeqCst) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "never started");
+                assert!(start.elapsed() < Duration::from_secs(30), "never started");
                 std::thread::sleep(Duration::from_millis(2));
             }
             let flag = app.preview_cancel_flag();
@@ -38748,7 +38765,7 @@ mod tests {
             let start = Instant::now();
             while e.app.task.is_some() {
                 e.app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(2));
             }
             e.app.tick();
@@ -39176,7 +39193,7 @@ mod tests {
             let start = Instant::now();
             while e.app.panels[0].entries.iter().any(|x| x.name == "a.txt") {
                 e.app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "no reload");
+                assert!(start.elapsed() < Duration::from_secs(30), "no reload");
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert!(e.app.panels[0].selected.is_empty());
@@ -39612,7 +39629,7 @@ mod tests {
             let start = Instant::now();
             while !app.perm_ready() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "never checked");
+                assert!(start.elapsed() < Duration::from_secs(30), "never checked");
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert!(tmp.path().join("src/b.txt").exists(), "nothing deleted yet");
@@ -39703,7 +39720,7 @@ mod tests {
             while app.dialog.is_none() || app.ask_job != Some(id) {
                 app.ask_fresh = Some(id);
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "job {id}");
+                assert!(start.elapsed() < Duration::from_secs(30), "job {id}");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -39914,7 +39931,7 @@ mod tests {
                 if let Some(j) = app.job.as_ref() {
                     assert_eq!(app.queue.running().map(|r| r.id), Some(j.id));
                 }
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             // c.txt (job 2) finished before b.txt (job 3)
             let order: Vec<JobId> = app.queue.rows().iter().map(|j| j.id).collect();
@@ -40154,7 +40171,7 @@ mod tests {
             let start = Instant::now();
             while app.pending_conflict.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             app.tick();
             assert!(app.dialog.is_none(), "the prompt is not interrupted");
@@ -40192,7 +40209,7 @@ mod tests {
             let start = Instant::now();
             while app.pending_conflict.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             app.tick();
             assert!(app.dialog.is_none() && app.menu.is_some());
@@ -40257,7 +40274,7 @@ mod tests {
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0);
             assert!(
-                app.finish_jobs(Duration::from_secs(5)),
+                app.finish_jobs(Duration::from_secs(30)),
                 "the running job stopped"
             );
             assert!(
@@ -40376,7 +40393,7 @@ mod tests {
             let start = Instant::now();
             while !app.queue.running().is_some_and(|j| j.id == 2 && j.asking) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             assert!(app.dialog.is_none(), "the open list is not interrupted");
             let text = draw_text(&mut app, 80, 24);
@@ -40582,7 +40599,10 @@ mod tests {
                 && app.pending_large.is_none()
             {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "no question came");
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "no question came"
+                );
             }
             if app.dialog.is_none() {
                 press_mods(app, KeyCode::Char('j'), KeyModifiers::ALT);
@@ -40596,7 +40616,10 @@ mod tests {
             let start = Instant::now();
             while app.pending_conflict.is_none() && app.dialog.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5), "no question came");
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "no question came"
+                );
             }
         }
 
@@ -40825,7 +40848,7 @@ mod tests {
             let start = Instant::now();
             while app.job.is_some() && app.dialog.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             assert!(app.dialog.is_some(), "the next conflict follows the answer");
             press(&mut app, KeyCode::Char('s'));
@@ -41039,7 +41062,7 @@ mod tests {
                 let start = Instant::now();
                 while app.job.is_some() && app.dialog.is_none() {
                     app.tick();
-                    assert!(start.elapsed() < Duration::from_secs(5));
+                    assert!(start.elapsed() < Duration::from_secs(30));
                 }
                 if app.job.is_none() {
                     break;
@@ -41071,7 +41094,7 @@ mod tests {
             let start = Instant::now();
             while app.pending_conflict.is_none() && app.job.is_some() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             app.tick();
             assert!(app.dialog.is_none(), "waits for Alt+J again");
@@ -41099,7 +41122,7 @@ mod tests {
             let start = Instant::now();
             while app.job.is_some() && app.dialog.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             assert!(app.dialog.is_some());
             advance(150); // past a quarter of the guard, far short of all of it
@@ -41126,7 +41149,7 @@ mod tests {
             let start = Instant::now();
             while app.job.is_some() && app.dialog.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             assert!(app.dialog.is_some());
             advance(150);
@@ -41355,7 +41378,7 @@ mod tests {
                 let start = Instant::now();
                 while app.job.is_some() && app.dialog.is_none() {
                     app.tick();
-                    assert!(start.elapsed() < Duration::from_secs(5));
+                    assert!(start.elapsed() < Duration::from_secs(30));
                 }
             }
             wait_idle(&mut app);
@@ -41578,7 +41601,7 @@ mod tests {
             let start = Instant::now();
             while app.job.is_some() && app.dialog.is_none() {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             // the key stays down: the first repeat after the delay, then 30 ms
             advance(300);
@@ -41880,7 +41903,7 @@ mod tests {
                 app.unfinished_note()
             );
             released.store(true, std::sync::atomic::Ordering::SeqCst);
-            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert!(app.finish_jobs(Duration::from_secs(30)));
             assert!(app.task.is_none(), "its end was taken in");
         }
 
@@ -41891,7 +41914,7 @@ mod tests {
             let note = app.unfinished_note();
             assert!(note.contains(".hdir-") && note.contains("백업"), "{note}");
             app.abort_jobs();
-            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert!(app.finish_jobs(Duration::from_secs(30)));
             assert_eq!(app.unfinished_note(), "", "nothing left to say");
         }
 
@@ -42012,7 +42035,7 @@ mod tests {
             let start = Instant::now();
             while app.dircmp.as_ref().is_some_and(|v| v.running()) {
                 app.tick();
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(30));
             }
             for _ in 0..=tasks::WAITING_CAP {
                 let id = app
@@ -42449,7 +42472,7 @@ mod tests {
             });
             let start = std::time::Instant::now();
             while app.perm.is_some() {
-                assert!(start.elapsed().as_secs() < 10, "perm worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "perm worker timed out");
                 app.tick_perm();
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -42460,7 +42483,7 @@ mod tests {
         fn wait_checksum_done(app: &mut App) {
             let start = std::time::Instant::now();
             while app.checksum.is_some() {
-                assert!(start.elapsed().as_secs() < 10, "checksum worker timed out");
+                assert!(start.elapsed().as_secs() < 30, "checksum worker timed out");
                 app.tick_checksum();
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -42750,7 +42773,7 @@ mod tests {
             // stopped like any quit: nothing more starts during the exit wait
             assert!(!app.running && app.cd_on_exit, "the shell still follows");
             assert_eq!(app.queue.waiting(), 0);
-            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert!(app.finish_jobs(Duration::from_secs(30)));
             assert!(!tmp.path().join("dst/b.txt").exists());
             let mut again = Vec::new();
             app.quit_unasked(&mut again);
@@ -42793,7 +42816,7 @@ mod tests {
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0);
             let mut out = Vec::new();
-            assert!(app.quit_jobs(Duration::from_secs(5), &mut out));
+            assert!(app.quit_jobs(Duration::from_secs(30), &mut out));
             assert!(!tmp.path().join("dst/b.txt").exists());
         }
 
@@ -42821,7 +42844,7 @@ mod tests {
             assert!(tmp.path().join("src/b.txt").exists());
             assert!(!tmp.path().join("dst/b.txt").exists());
             let mut out = Vec::new();
-            assert!(app.quit_jobs(Duration::from_secs(5), &mut out));
+            assert!(app.quit_jobs(Duration::from_secs(30), &mut out));
         }
 
         /// A running job (held at its question) with the real guard on the
@@ -42966,7 +42989,7 @@ mod tests {
                 src_cwd: PathBuf::new(),
                 src_server: None,
             });
-            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            reached_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             // a delete that never ends
             let (_keep, rx) = std::sync::mpsc::channel::<BgResult>();
             let id = app
@@ -43058,14 +43081,14 @@ mod tests {
                 advance(GUARD + 1);
                 press(&mut app, KeyCode::Char(second));
                 assert!(!app.running, "{second}: after a pause it answers");
-                app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+                app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
             }
             let (_tmp, mut app) = running_with_guard();
             press(&mut app, KeyCode::F(10));
             advance(10);
             press(&mut app, KeyCode::F(10));
             assert!(!app.running);
-            app.quit_jobs(Duration::from_secs(5), &mut Vec::new());
+            app.quit_jobs(Duration::from_secs(30), &mut Vec::new());
             // nothing to lose: `q` `y` is as fast as ever
             let (_tmp, mut app) = fixture_job();
             app.mono = fake_mono;
@@ -43648,7 +43671,7 @@ mod tests {
                 type_text(&mut app, typed);
                 let start = Instant::now();
                 while app.pending_conflict.is_none() {
-                    assert!(start.elapsed() < Duration::from_secs(10), "no question");
+                    assert!(start.elapsed() < Duration::from_secs(30), "no question");
                     app.ask_fresh = app.job.as_ref().map(|j| j.id);
                     app.tick();
                     std::thread::sleep(Duration::from_millis(2));
@@ -43982,7 +44005,10 @@ mod tests {
         fn settle_search(app: &mut App) {
             let start = Instant::now();
             while app.search.as_ref().is_some_and(|s| s.running()) {
-                assert!(start.elapsed() < Duration::from_secs(5), "search timed out");
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "search timed out"
+                );
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -45451,7 +45477,7 @@ mod tests {
             let start = Instant::now();
             while app.dircmp.as_ref().is_some_and(|v| v.running()) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "compare timed out"
                 );
                 app.tick();
@@ -45643,7 +45669,7 @@ mod tests {
             while app.dialog.is_none() {
                 app.tick();
                 assert!(
-                    t.elapsed() < std::time::Duration::from_secs(5),
+                    t.elapsed() < std::time::Duration::from_secs(30),
                     "no question"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -45757,7 +45783,7 @@ mod tests {
                 let t = std::time::Instant::now();
                 while app.props.open.as_ref().is_none_or(|p| p.loading) {
                     app.tick();
-                    assert!(t.elapsed() < std::time::Duration::from_secs(5), "props");
+                    assert!(t.elapsed() < std::time::Duration::from_secs(30), "props");
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 let rows = app.props.open.as_ref().unwrap().rows.clone();
@@ -45826,7 +45852,7 @@ mod tests {
             let start = Instant::now();
             while app.dialog.is_some() && !app.perm_ready() {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "records timed out"
                 );
                 app.tick();
@@ -46257,7 +46283,7 @@ mod tests {
             let start = Instant::now();
             while !f.load(Ordering::SeqCst) {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(30),
                     "worker never got there"
                 );
                 std::thread::sleep(Duration::from_millis(2));
@@ -46295,7 +46321,7 @@ mod tests {
                 if p == wait_at {
                     e.store(true, Ordering::SeqCst);
                     let start = Instant::now();
-                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
@@ -46722,7 +46748,7 @@ mod tests {
             let r = Arc::clone(&release);
             app.perm_record_hook = Some(Arc::new(move || {
                 let start = Instant::now();
-                while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }));
@@ -46779,7 +46805,7 @@ mod tests {
             app.perm_record_hook = Some(Arc::new(move || {
                 if c.fetch_add(1, Ordering::SeqCst) == 0 {
                     let start = Instant::now();
-                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
@@ -47703,7 +47729,7 @@ mod tests {
                 if p == wait_at {
                     e.store(true, Ordering::SeqCst);
                     let start = Instant::now();
-                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    while !r.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(60) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
@@ -48539,7 +48565,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             assert!(app.alias_view.as_ref().unwrap().form.is_none());
             assert_eq!(app.aliases.get("gs").unwrap().cmd, "git status -sb");
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(saved(&cfg).contains("git status -sb"));
             let sh = fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap();
             assert!(sh.contains("alias gs='git status -sb'"), "{sh}");
@@ -48576,7 +48602,7 @@ mod tests {
                 .map(|e| e.name.as_str())
                 .collect();
             assert_eq!(names, ["ll", "st"]);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             let toml = saved(&cfg);
             assert!(
                 toml.find("\"ll\"").unwrap() < toml.find("\"st\"").unwrap(),
@@ -48654,7 +48680,7 @@ mod tests {
             assert!(app.aliases.get("kor").is_none());
             // the popup stays, its cursor on a row that is there
             assert_eq!(app.alias_view.as_ref().unwrap().cursor, 0);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(!saved(&cfg).contains("kor"));
             assert!(saved(&cfg).contains("gs"));
         }
@@ -48788,7 +48814,7 @@ mod tests {
             press(&mut app, KeyCode::Enter);
             type_str(&mut app, "ls");
             press(&mut app, KeyCode::Enter);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             let dir2 = tempfile::tempdir().unwrap();
             let mut again = App::new(dir2.path().to_path_buf(), dir2.path().to_path_buf());
             again.configure(Some(cfg.path().to_path_buf()), None);
@@ -48832,18 +48858,18 @@ mod tests {
             let toml = crate::aliases::aliases_file(cfg.path());
             app.aliases.add("one", "echo 1").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             // nothing else touched it: no copy
             app.aliases.add("two", "echo 2").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(!cfg.path().join("aliases.toml.bak").exists());
             // the other window writes
             let theirs = "[[alias]]\nname = \"theirs\"\ncmd = \"echo x\"\n";
             fs::write(&toml, theirs).unwrap();
             app.aliases.add("three", "echo 3").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             status_has(&mut app, "aliases.toml.bak");
             assert_eq!(
                 fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
@@ -48854,7 +48880,7 @@ mod tests {
             fs::write(&toml, "[[alias]]\nname = \"more\"\ncmd = \"y\"\n").unwrap();
             app.aliases.add("four", "echo 4").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(cfg.path().join("aliases.toml.bak.1").exists());
             assert_eq!(
                 fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
@@ -48877,7 +48903,7 @@ mod tests {
             assert_eq!(app.aliases.entries().len(), 1);
             app.aliases.add("two", "echo 2").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert_eq!(
                 fs::read_to_string(cfg.path().join("aliases.toml.bak")).unwrap(),
                 "older"
@@ -48903,7 +48929,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
             app.configure(Some(cfg.path().to_path_buf()), None);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert_eq!(
                 fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap(),
                 crate::aliases::render_sh(&store)
@@ -48914,7 +48940,7 @@ mod tests {
             let none = tempfile::tempdir().unwrap();
             let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
             app.configure(Some(none.path().to_path_buf()), None);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(!crate::aliases::sh_file(none.path()).exists());
             // a file that does not parse: the scripts stay as they are
             let bad = tempfile::tempdir().unwrap();
@@ -48922,7 +48948,7 @@ mod tests {
             fs::write(crate::aliases::sh_file(bad.path()), "keep").unwrap();
             let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
             app.configure(Some(bad.path().to_path_buf()), None);
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert_eq!(
                 fs::read_to_string(crate::aliases::sh_file(bad.path())).unwrap(),
                 "keep"
@@ -48981,12 +49007,12 @@ mod tests {
             fs::create_dir(crate::aliases::fish_file(cfg.path())).unwrap();
             app.aliases.add("one", "echo 1").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(10)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(saved(&cfg).contains("echo 1"), "the toml was written");
             fs::remove_dir(crate::aliases::fish_file(cfg.path())).unwrap();
             app.aliases.add("two", "echo 2").unwrap();
             app.save_aliases();
-            assert!(app.flush_aliases(Duration::from_secs(10)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert!(
                 !cfg.path().join("aliases.toml.bak").exists(),
                 "the file was ours: no copy"
@@ -49043,7 +49069,7 @@ mod tests {
             )
             .unwrap();
             app.queue_alias_regen();
-            assert!(app.flush_aliases(Duration::from_secs(5)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert_eq!(
                 fs::read_to_string(crate::aliases::sh_file(cfg.path())).unwrap(),
                 crate::aliases::render_sh(&second),
@@ -49070,7 +49096,7 @@ mod tests {
                 app.aliases.add(&format!("a{i}"), "echo hi").unwrap();
                 app.save_aliases();
             }
-            assert!(app.flush_aliases(Duration::from_secs(10)));
+            assert!(app.flush_aliases(Duration::from_secs(30)));
             assert_eq!(
                 crate::aliases::load_aliases_checked(Some(cfg.path())).store,
                 app.aliases

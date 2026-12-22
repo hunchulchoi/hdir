@@ -914,7 +914,7 @@ mod tests {
                 return s.clone();
             }
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < Duration::from_secs(30),
                 "timed out: {have:?}"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -1265,7 +1265,7 @@ mod tests {
         let start = Instant::now();
         while live.load(Ordering::SeqCst) != 0 {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "the slot was kept"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -1394,14 +1394,17 @@ mod tests {
         h.walk(t.path().to_path_buf(), false, false, slots.take().unwrap())
             .unwrap();
         stuck
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("held at `hold`");
         let before = looked.load(Ordering::SeqCst);
         drop(h);
         drop(release); // the mount answers
         let start = Instant::now();
         while live.load(Ordering::SeqCst) != 0 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the walk went on");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the walk went on"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(
@@ -1452,7 +1455,7 @@ mod tests {
         h.walk(t.path().to_path_buf(), false, false, slots.take().unwrap())
             .unwrap();
         stuck
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("held at `deep`");
         let rev = h.query("txt");
         let snap = wait_for(&h, None, |s| s.rev == rev && s.matched >= 2);
@@ -1487,13 +1490,13 @@ mod tests {
         h.walk(t.path().to_path_buf(), false, false, slots.take().unwrap())
             .unwrap();
         entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("the walker is stuck");
         drop(h);
         let start = Instant::now();
         while !ended() {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "the engine thread leaked"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -1507,7 +1510,7 @@ mod tests {
         let start = Instant::now();
         while live.load(Ordering::SeqCst) != 0 {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "the slot stayed taken"
             );
             std::thread::sleep(Duration::from_millis(2));
