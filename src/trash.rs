@@ -830,13 +830,17 @@ impl TrashView {
     /// Replace the listing, keeping the cursor on the same entry when it
     /// still exists and pruning vanished selections.
     pub fn set_entries(&mut self, entries: Vec<TrashEntry>) {
-        let keep = self.current().map(|e| e.id().to_os_string());
+        let ids = |list: &[TrashEntry]| -> Vec<OsString> {
+            list.iter().map(|e| e.id().to_os_string()).collect()
+        };
+        let (old, at) = (ids(&self.entries), self.cursor);
         self.entries = entries;
         // the backend already lists newest first
         if self.sort != TrashSort::Newest {
             self.sort.apply(&mut self.entries);
         }
-        self.cursor_to(keep);
+        self.cursor = crate::keep::cursor(&old, at, &ids(&self.entries), 0);
+        self.scroll = crate::keep::scroll(at, self.scroll, self.cursor);
         let ids: HashSet<&OsStr> = self.entries.iter().map(|e| e.id()).collect();
         self.selected.retain(|id| ids.contains(id.as_os_str()));
         self.loading = false;
@@ -907,6 +911,7 @@ impl TrashView {
         } else if self.cursor >= self.scroll + height {
             self.scroll = self.cursor + 1 - height;
         }
+        self.scroll = crate::keep::end_scroll(self.scroll, self.entries.len(), height);
     }
 
     /// Selected entries in list order, else the current entry.
@@ -1588,6 +1593,28 @@ mod tests {
         ]);
         assert_eq!(v.current().unwrap().id(), "id2");
         assert_eq!(v.selected, HashSet::from([OsString::from("id2")]));
+    }
+
+    #[test]
+    fn view_set_entries_goes_to_the_next_entry_when_the_cursors_is_gone() {
+        let mut v = view_with(10);
+        v.cursor = 4;
+        v.scroll = 2;
+        let left =
+            [0, 3, 5, 6, 7, 8, 9].map(|i| entry(&format!("id{i}"), "/p", &format!("n{i}"), i + 1));
+        v.set_entries(left.to_vec());
+        assert_eq!(v.current().unwrap().id(), "id5");
+        assert_eq!((v.cursor, v.scroll), (2, 0), "the same screen row");
+    }
+
+    #[test]
+    fn view_shows_no_empty_rows_at_the_end() {
+        let mut v = view_with(10);
+        v.cursor = 9;
+        v.scroll = 7;
+        v.set_entries(v.entries[..8].to_vec());
+        v.ensure_visible(3);
+        assert_eq!((v.cursor, v.scroll), (7, 5));
     }
 
     #[test]

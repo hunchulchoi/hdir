@@ -79,6 +79,7 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
   git push
   ssh choi@amd5500u-book '$env:CARGO_INCREMENTAL=0; $env:CARGO_PROFILE_DEV_DEBUG=0; Set-Location C:\Users\choi\workspace\project\hdir; git fetch -q origin; git checkout -q -f --detach origin/<branch>; cargo fmt --check; if ($LASTEXITCODE -eq 0) { cargo clippy --all-targets --features gui -- -D warnings }; if ($LASTEXITCODE -eq 0) { cargo test --features gui }'
   ```
+- Windows PC에서 실제 서버에 접속하는 테스트(`--ignored` ssh)는 `ssh -tt <PC> '...'`로 돌린다. 콘솔이 없으면 Windows의 `ssh.exe`가 첫 줄 뒤의 출력을 넘기지 않아 따라가기 테스트가 항상 실패한다(HDIR-276).
 - 결과를 PR 본문과 Plane 코멘트에 `[windows]`(CI) / `[windows-pc]`(실기기) 태그로 기록. 실기기에서 커밋·push 금지, 리포 밖 파일 수정 금지.
 - 플랫폼 전용 코드는 `#[cfg(unix)]` / `#[cfg(windows)]`로 분리하고, 공통 로직은 플랫폼 독립 순수 함수로 둔다.
 - **Windows 지원 범위**: 휴지통 보기, PowerShell 셸 통합, 확장자 연결, 드라이브 이동, SSH 원격 패널까지 지원한다(HDIR-66~72 완료). 무리하지 않는다: 지원하지 못하는 기능(서버 간 직접 복사 등)은 안내 메시지로 막고 README에 적는다. 남은 이슈는 Plane M10 Backlog.
