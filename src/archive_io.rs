@@ -489,7 +489,16 @@ pub fn read_index_limits(
     cap: usize,
     stream_cap: Option<u64>,
 ) -> Result<Index, String> {
-    let mut idx = Index::with_cap(windows, cap);
+    read_into(path, kind, Index::with_cap(windows, cap), stream_cap)
+}
+
+/// [`read_index_limits`] into `idx`, which has the limits.
+fn read_into(
+    path: &Path,
+    kind: Kind,
+    mut idx: Index,
+    stream_cap: Option<u64>,
+) -> Result<Index, String> {
     match kind {
         Kind::Zip => {
             let mut file = open_regular(path)?;
@@ -550,7 +559,8 @@ impl<R: Read> Read for StopRead<'_, R> {
 const MAX_QUICK_DIRECTORY: u64 = 16 << 20;
 
 /// [`read_index`] for a look that must stay short: an error once `stop` says
-/// so, and for a zip with more than `cap` entries without parsing them.
+/// so, and for a zip with more than `cap` entries without parsing them. The
+/// tree too holds at most `cap` items, and is cut while read.
 pub fn read_index_until(
     path: &Path,
     kind: Kind,
@@ -562,10 +572,12 @@ pub fn read_index_until(
     if stop() {
         return Err(gave_up());
     }
+    let mut idx = Index::with_caps(windows, cap, cap);
     let idx = match kind {
         Kind::Zip => {
             let mut file = open_regular(path)?;
-            if let Some((entries, bytes)) = zip_eocd_info(&mut file)
+            let said = zip_eocd_info(&mut file);
+            if let Some((entries, bytes)) = said
                 && (entries > cap as u64 || bytes > MAX_QUICK_DIRECTORY)
             {
                 return Err(read_err(
@@ -573,11 +585,13 @@ pub fn read_index_until(
                     crate::i18n::t("항목이 너무 많음", "Too many entries"),
                 ));
             }
-            read_index(path, kind, windows, cap)?
+            let mut idx = read_into(path, kind, idx, None)?;
+            // the zip reader keeps one of the entries of a name
+            idx.lost |= !idx.truncated && said.is_none_or(|(n, _)| n != idx.seen as u64);
+            idx
         }
         Kind::Tar | Kind::TarGz => {
             let (inner, _) = open_tar(path, kind == Kind::TarGz)?;
-            let mut idx = Index::with_cap(windows, cap);
             tar_index(path, StopRead { inner, stop }, &mut idx)?;
             idx
         }

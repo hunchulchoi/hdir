@@ -157,7 +157,8 @@ pub struct Report {
     /// Only groups with something in them, in [`Kind`] order.
     pub groups: Vec<Group>,
     /// Files left out of the duplicates because they could not be read or
-    /// changed while being read.
+    /// changed while being read, and archives not checked against their
+    /// folder (past the scan's limits, or their parser failed).
     pub skipped: usize,
     /// Files left out of the duplicates because reading them would download
     /// them.
@@ -247,6 +248,11 @@ struct Access<'a> {
     open: &'a dyn Fn(&Path) -> io::Result<Option<fs::File>>,
     /// [`list_archive`].
     index: &'a Lister<'a>,
+    /// [`file_id`], `None` when it cannot be asked.
+    id: &'a dyn Fn(&Path) -> Option<FileId>,
+    /// [`TOTAL_LIST_TIME`] and [`TOTAL_LISTED`].
+    time: Duration,
+    entries: usize,
 }
 
 impl Access<'static> {
@@ -255,6 +261,9 @@ impl Access<'static> {
             cloud: &|_, md| is_cloud_only(md),
             open: &crate::platform::open_source,
             index: &list_archive,
+            id: &|p| file_id(p, false).ok(),
+            time: TOTAL_LIST_TIME,
+            entries: TOTAL_LISTED,
         }
     }
 }
@@ -263,6 +272,9 @@ impl Access<'static> {
 /// list it.
 const MAX_LISTED: usize = 10_000;
 const LIST_TIME: Duration = Duration::from_secs(2);
+/// The same for all the archives of one scan together.
+const TOTAL_LIST_TIME: Duration = Duration::from_secs(20);
+const TOTAL_LISTED: usize = 200_000;
 
 fn list_archive(
     path: &Path,
@@ -433,7 +445,7 @@ fn list(root: &Path, cancel: &AtomicBool, access: &Access) -> io::Result<Vec<Ent
             md.modified().ok()
         };
         out.push(Entry {
-            id: file_id(&e.path(), false).ok(),
+            id: (access.id)(&e.path()),
             linked: has_other_names(&md),
             cloud,
             path: e.path(),
@@ -469,33 +481,88 @@ fn folder_beside(path: &Path) -> Option<(archive::Kind, PathBuf)> {
         .then_some((kind, folder))
 }
 
+/// What is left of a scan's limits for listing archives.
+struct Budget {
+    time: Duration,
+    entries: usize,
+    /// Archives not checked: past the limits, or their parser panicked.
+    skipped: usize,
+}
+
+impl Budget {
+    fn of(access: &Access) -> Self {
+        Budget {
+            time: access.time,
+            entries: access.entries,
+            skipped: 0,
+        }
+    }
+}
+
 /// Whether every regular file the archive lists is in the folder beside it,
 /// with its size. Contents are not compared.
-fn unpacked_beside(path: &Path, cancel: &AtomicBool, access: &Access) -> Option<PathBuf> {
+fn unpacked_beside(
+    path: &Path,
+    cancel: &AtomicBool,
+    access: &Access,
+    budget: &mut Budget,
+) -> Option<PathBuf> {
     let (kind, folder) = folder_beside(path)?;
     // a cloud-only archive is not opened: asked right before
     if (access.cloud)(path, &fs::symlink_metadata(path).ok()?) {
         return None;
     }
-    let started = Instant::now();
-    let stop = || cancel.load(Ordering::Relaxed) || started.elapsed() > LIST_TIME;
-    let index = (access.index)(path, kind, &stop).ok()?;
-    if index.truncated || index.unsafe_skipped > 0 {
+    if budget.time.is_zero() || budget.entries == 0 {
+        budget.skipped += 1;
         return None;
     }
-    if tree_in(&index, Vec::new(), &folder, &stop) {
-        return Some(folder);
+    let allowed = LIST_TIME.min(budget.time);
+    let started = Instant::now();
+    let stop = || cancel.load(Ordering::Relaxed) || started.elapsed() > allowed;
+    // a parser that panics on one archive costs that archive only
+    let looked = catch_unwind(AssertUnwindSafe(|| {
+        let index = (access.index)(path, kind, &stop).ok();
+        let seen = index.as_ref().map_or(0, |i| i.seen);
+        let holds = index.is_some_and(|i| holds(&i, &folder, &stop));
+        (seen, holds)
+    }));
+    let spent = started.elapsed();
+    let Ok((seen, holds)) = looked else {
+        budget.time = budget.time.saturating_sub(spent);
+        budget.skipped += 1;
+        return None;
+    };
+    // the one that goes past what is left is not offered either
+    let past = seen > budget.entries || spent > budget.time;
+    budget.time = budget.time.saturating_sub(spent);
+    budget.entries = budget.entries.saturating_sub(seen);
+    if past {
+        budget.skipped += 1;
+        return None;
+    }
+    holds.then_some(folder)
+}
+
+/// Whether the listing tells all of the archive and `folder` has its files.
+fn holds(index: &Index, folder: &Path, stop: &dyn Fn() -> bool) -> bool {
+    if index.truncated || index.lost || index.unsafe_skipped > 0 {
+        return false;
+    }
+    if tree_in(index, Vec::new(), folder, stop) {
+        return true;
     }
     // one top folder of the same name, unpacked as the folder itself
-    let mut top = index.children(&[])?.iter().filter(|(n, _)| *n != MAC_EXTRA);
-    let (name, node) = top.next()?;
-    let same = |a: &str, b: &str| a.nfc().eq(b.nfc());
-    let stem = folder.file_name()?.to_string_lossy();
-    (top.next().is_none()
-        && node.kind == NodeKind::Dir
-        && same(name, &stem)
-        && tree_in(&index, vec![name.clone()], &folder, &stop))
-    .then_some(folder)
+    let Some(children) = index.children(&[]) else {
+        return false;
+    };
+    let mut top = children.iter().filter(|(n, _)| *n != MAC_EXTRA);
+    let (Some((name, node)), None, Some(stem)) = (top.next(), top.next(), folder.file_name())
+    else {
+        return false;
+    };
+    node.kind == NodeKind::Dir
+        && name.nfc().eq(stem.to_string_lossy().nfc())
+        && tree_in(index, vec![name.clone()], folder, stop)
 }
 
 /// Resource forks macOS puts in a zip; its unpacker makes no files of them.
@@ -548,6 +615,7 @@ fn classify(
     options: &Options,
     cancel: &AtomicBool,
     access: &Access,
+    budget: &mut Budget,
 ) -> Option<Reason> {
     let name = e.name.as_encoded_bytes();
     let age = age(now, e.modified);
@@ -562,7 +630,7 @@ fn classify(
         return None;
     }
     if !e.cloud
-        && let Some(folder) = unpacked_beside(&e.path, cancel, access)
+        && let Some(folder) = unpacked_beside(&e.path, cancel, access, budget)
     {
         return Some(Reason::Extracted { folder });
     }
@@ -731,18 +799,54 @@ struct Duplicates {
 }
 
 impl Duplicates {
+    /// A file that is no longer what was listed is not offered, and holds
+    /// back the files of its size then and of its size now.
+    fn hold_changed(&mut self, files: &[&Entry], sizes: &BTreeMap<u64, Vec<&Entry>>) {
+        for &e in files {
+            let now = fs::symlink_metadata(&e.path).ok();
+            if now.as_ref().is_some_and(|md| {
+                md.is_file() && md.len() == e.len && md.modified().ok() == e.modified
+            }) {
+                continue;
+            }
+            self.held.insert(e.path.clone());
+            let new_size = now.map(|md| md.len()).filter(|&len| len != e.len);
+            for size in [Some(e.len), new_size].into_iter().flatten() {
+                if let Some(same_size) = sizes.get(&size) {
+                    self.hold(same_size, &[e]);
+                }
+            }
+        }
+    }
+
     fn hold(&mut self, same_size: &[&Entry], unknown: &[&Entry]) {
         for e in same_size {
-            // an unfinished download is offered as that, a copy or not
-            if !is_partial(e)
-                && unknown
-                    .iter()
-                    .any(|u| u.path != e.path && (u.id.is_none() || u.id != e.id))
+            if unknown
+                .iter()
+                .any(|u| u.path != e.path && (u.id.is_none() || u.id != e.id))
             {
                 self.held.insert(e.path.clone());
             }
         }
     }
+}
+
+/// Which of the same files to keep, the least first: a finished one with the
+/// plainest name, then the oldest. Of unfinished ones only, the newest: a
+/// browser may leave the whole of it under such a name.
+fn keep_order(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    let unfinished = is_partial(a);
+    unfinished
+        .cmp(&is_partial(b))
+        .then_with(|| {
+            if unfinished {
+                b.modified.cmp(&a.modified)
+            } else {
+                let of = |e: &Entry| (copy_marked(&e.name), e.modified.is_none(), e.modified);
+                of(a).cmp(&of(b))
+            }
+        })
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 /// The exact duplicates among `files` (all the folder's regular files that
@@ -759,14 +863,11 @@ fn duplicates(
     for &e in files {
         sizes.entry(e.len).or_default().push(e);
     }
-    for (size, same_size) in sizes {
+    for (&size, same_size) in &sizes {
         if same_size.len() < 2 {
             continue;
         }
-        out.left.skipped += same_size
-            .iter()
-            .filter(|e| e.id.is_none() && !is_partial(e))
-            .count();
+        out.left.skipped += same_size.iter().filter(|e| e.id.is_none()).count();
         let unknown: Vec<&Entry> = same_size
             .iter()
             .copied()
@@ -774,13 +875,13 @@ fn duplicates(
             .collect();
         // nothing here could be offered as a copy: no need to read
         if !unknown.is_empty() {
-            out.hold(&same_size, &unknown);
+            out.hold(same_size, &unknown);
             continue;
         }
         // one name of each file: hard links are one file
         let mut names: HashMap<(u64, u64), Vec<&Entry>> = HashMap::new();
         let mut ones: Vec<&Entry> = Vec::new();
-        for &e in &same_size {
+        for &e in same_size {
             let Some(FileId(dev, ino)) = e.id else {
                 continue;
             };
@@ -808,7 +909,7 @@ fn duplicates(
             .filter(|e| out.left.failed.contains(&e.path))
             .collect();
         if !failed.is_empty() {
-            out.hold(&same_size, &failed);
+            out.hold(same_size, &failed);
             continue;
         }
         for (hash, set) in sets {
@@ -817,18 +918,14 @@ fn duplicates(
                 .filter_map(|e| e.id)
                 .flat_map(|FileId(dev, ino)| names[&(dev, ino)].iter().copied())
                 .collect();
-            let Some(&keep) = all.iter().min_by_key(|e| {
-                (
-                    copy_marked(&e.name),
-                    e.modified.is_none(),
-                    e.modified,
-                    &e.name,
-                )
-            }) else {
+            let Some(&keep) = all.iter().min_by(|a, b| keep_order(a, b)) else {
                 continue;
             };
-            // deleting one of several names frees nothing
-            let extra = all.iter().filter(|e| e.id != keep.id && !e.linked);
+            // deleting one of several names frees nothing; an unfinished
+            // one is offered as that
+            let extra = all
+                .iter()
+                .filter(|e| e.id != keep.id && !e.linked && !is_partial(e));
             for e in extra {
                 out.extra
                     .insert(e.path.clone(), (keep.path.clone(), keep.stamp(), hash));
@@ -840,6 +937,7 @@ fn duplicates(
             );
         }
     }
+    out.hold_changed(files, &sizes);
     Some(out)
 }
 
@@ -955,7 +1053,7 @@ fn recheck_steps(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<
             if fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
                 return Err(Stale::CloudOnly);
             }
-            match unpacked_beside(&c.path, cancel, access) {
+            match unpacked_beside(&c.path, cancel, access, &mut Budget::of(access)) {
                 Some(now) if now == *folder => Ok(()),
                 _ => Err(Stale::FolderGone),
             }
@@ -995,19 +1093,16 @@ fn scan_with(
     let files: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir && e.len > 0).collect();
     // what may be read, to be offered as a copy or kept as the original
     let comparable = |e: &Entry| {
-        !e.cloud
-            && e.id.is_some()
-            && !is_partial(e)
-            && !busy.contains(&e.name)
-            && age(now, e.modified) >= RUNNING
+        !e.cloud && e.id.is_some() && !busy.contains(&e.name) && age(now, e.modified) >= RUNNING
     };
     let away = files
         .iter()
-        .filter(|e| e.cloud && !is_partial(e) && !busy.contains(&e.name))
+        .filter(|e| e.cloud && !busy.contains(&e.name))
         .count();
     let Some(dups) = duplicates(&files, &comparable, cancel, progress, access) else {
         return Ok(None);
     };
+    let mut budget = Budget::of(access);
     let found = offered
         .into_iter()
         // deleting one of several names frees nothing
@@ -1018,7 +1113,10 @@ fn scan_with(
                     Reason::Duplicate { kept: path.clone() },
                     Some((*seen, *hash)),
                 ),
-                None => (classify(e, now, options, cancel, access)?, None),
+                None => (
+                    classify(e, now, options, cancel, access, &mut budget)?,
+                    None,
+                ),
             };
             Some(Candidate {
                 path: e.path.clone(),
@@ -1036,7 +1134,7 @@ fn scan_with(
     }
     Ok(Some(Report {
         groups: group(found),
-        skipped: dups.left.skipped,
+        skipped: dups.left.skipped + budget.skipped,
         cloud_only: away + dups.left.cloud.len(),
     }))
 }
@@ -1212,7 +1310,12 @@ mod tests {
         .iter()
         .enumerate()
         {
-            file(t.path(), &format!("a{i}.{ext}"), b"x", 25 * HOUR);
+            file(
+                t.path(),
+                &format!("a{i}.{ext}"),
+                &vec![b'x'; i + 10],
+                25 * HOUR,
+            );
         }
         file(t.path(), "new.part", b"x", 23 * HOUR);
         file(t.path(), "new.dmg.crdownload", b"x", HOUR);
@@ -1255,7 +1358,7 @@ mod tests {
         for (i, ext) in exts.iter().enumerate() {
             file(t.path(), &format!("i{i}.{ext}"), &vec![1; i + 1], SETTLED);
         }
-        file(t.path(), "old 한글 'q\" name.txt", b"hello", 90 * DAY);
+        file(t.path(), "old 한글 'q' name.txt", b"hello", 90 * DAY);
         file(t.path(), "young.txt", b"hello!!", 90 * DAY - 1);
         file(t.path(), "future.txt", b"a unique size here!!", 0);
         set_time(
@@ -1266,13 +1369,23 @@ mod tests {
         folder(t.path(), "folder.dmg", 400 * DAY);
         let r = run(t.path());
         assert_eq!(names(&r, Kind::Installer).len(), 8);
-        assert_eq!(names(&r, Kind::Old), ["old 한글 'q\" name.txt"]);
+        assert_eq!(names(&r, Kind::Old), ["old 한글 'q' name.txt"]);
         let kinds: Vec<Kind> = r.groups.iter().map(|g| g.kind).collect();
         assert_eq!(kinds, [Kind::Installer, Kind::Old]);
         assert_eq!(r.groups[0].total_size, 36);
         assert_eq!(r.groups[1].items[0].size, Some(5));
         assert_eq!(r.groups[1].items[0].modified, Some(ago(90 * DAY)));
         assert_eq!(r.groups[1].items[0].reason, Reason::Old { days: 90 });
+    }
+
+    /// Names Windows cannot make.
+    #[cfg(unix)]
+    #[test]
+    fn names_with_quotes_and_newlines() {
+        let t = tempfile::tempdir().unwrap();
+        let name = "old \"q\" *?<>|:\\ \n.txt";
+        file(t.path(), name, b"hello", 90 * DAY);
+        assert_eq!(names(&run(t.path()), Kind::Old), [name]);
     }
 
     #[test]
@@ -1435,16 +1548,29 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_files_are_not_part_of_duplicates() {
+    fn unfinished_files_are_compared_like_any_other() {
         let t = tempfile::tempdir().unwrap();
         file(t.path(), "a.part", b"same", 100 * DAY);
-        file(t.path(), "a.txt", b"same", HOUR);
-        file(t.path(), "b.part", b"same", HOUR);
+        file(t.path(), "a.txt", b"same", 100 * DAY);
+        // the finished one is kept, the other is offered as unfinished
         let r = run(t.path());
         assert_eq!(all_names(&r), ["a.part"]);
         assert_eq!(names(&r, Kind::Unfinished), ["a.part"]);
+        // one that may still be running holds both back
+        file(t.path(), "b.part", b"same", HOUR);
+        assert!(all_names(&run(t.path())).is_empty());
     }
 
+    #[test]
+    fn of_identical_unfinished_files_the_newest_stays() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.part", b"bytes", 100 * DAY);
+        file(t.path(), "b.crdownload", b"bytes", 3 * DAY);
+        file(t.path(), "c.part", b"bytes", 50 * DAY);
+        // same size, other bytes: offered
+        file(t.path(), "d.part", b"other", 100 * DAY);
+        assert_eq!(all_names(&run(t.path())), ["a.part", "c.part", "d.part"]);
+    }
     #[cfg(unix)]
     #[test]
     fn hard_links_are_not_duplicates() {
@@ -1769,6 +1895,7 @@ mod tests {
                 opened.borrow_mut().push(name(p));
                 list_archive(p, kind, stop)
             },
+            ..Access::real()
         };
         let cancel = AtomicBool::new(false);
         let o = Options::default();
@@ -1818,8 +1945,7 @@ mod tests {
         let (r, opened) = run_cloud(t.path(), &all, 0);
         assert!(opened.is_empty());
         assert_eq!(marked(&r), all.map(|n| (n.to_string(), true)));
-        // the unfinished one is not looked at for duplicates anyway
-        assert_eq!(r.cloud_only, 2);
+        assert_eq!(r.cloud_only, 3);
         for c in r.groups.iter().flat_map(|g| &g.items) {
             assert_eq!(check(c), Ok(()));
         }
@@ -1877,10 +2003,11 @@ mod tests {
         file(t.path(), "a.dmg", b"same", 100 * DAY);
         file(t.path(), "a.dmg.part", b"same", 100 * DAY);
         file(t.path(), "b.dmg.part", b"same", 100 * DAY);
-        // unfinished downloads themselves are no copies
         assert_eq!(all_names(&run(t.path())), ["a.dmg.part", "b.dmg.part"]);
+        // a running one: neither the installer nor the unfinished ones
+        file(t.path(), "c.part", b"diff", HOUR);
+        assert!(all_names(&run(t.path())).is_empty());
     }
-
     #[test]
     fn more_unfinished_suffixes() {
         let t = tempfile::tempdir().unwrap();
@@ -1926,6 +2053,141 @@ mod tests {
         assert!(matches!(got, Msg::Failed(e) if e.contains("boom")));
     }
 
+    fn scan_access(root: &Path, access: &Access, progress: &mut dyn FnMut(Progress)) -> Report {
+        let cancel = AtomicBool::new(false);
+        let o = Options::default();
+        scan_with(root, now(), &o, &cancel, progress, access)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn size_changed_after_the_listing_holds_back_both_sizes() {
+        let t = tempfile::tempdir().unwrap();
+        let x = file(t.path(), "x.dmg", b"sixsix", 100 * DAY);
+        file(t.path(), "y.dmg", b"four", 100 * DAY);
+        file(t.path(), "z.dmg", b"SIXSIX", 100 * DAY);
+        file(t.path(), "w.dmg", b"unrelated", 100 * DAY);
+        // x becomes a copy of y, its old time kept
+        let r = scan_access(t.path(), &Access::real(), &mut |p| {
+            if matches!(p, Progress::Listed { .. }) {
+                fs::write(&x, b"four").unwrap();
+                set_time(&x, ago(100 * DAY));
+            }
+        });
+        assert_eq!(all_names(&r), ["w.dmg"]);
+    }
+
+    #[test]
+    fn archive_that_loses_entries_in_the_index_is_not_extracted() {
+        // a file and a folder of one name, in both orders, and twice a name
+        for inside in [
+            &[("a", &b"1"[..]), ("a/x", b"22")][..],
+            &[("a/x", b"22"), ("a", b"1")],
+            &[("d/", b""), ("d", b"1"), ("k", b"22")],
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            pack(t.path(), "n.tar", inside, SETTLED);
+            unpacked(t.path(), "n", &[("a/x", b"22"), ("k", b"22")]);
+            let r = run(t.path());
+            assert!(names(&r, Kind::Extracted).is_empty(), "{inside:?}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        pack(t.path(), "n.tar", &[("k", b"1"), ("k", b"22")], SETTLED);
+        unpacked(t.path(), "n", &[("k", b"22")]);
+        assert!(all_names(&run(t.path())).is_empty());
+    }
+
+    /// The zip reader itself keeps one of two entries of a name.
+    #[test]
+    fn zip_with_a_name_twice_is_not_extracted() {
+        let t = tempfile::tempdir().unwrap();
+        let zip = pack(t.path(), "n.zip", &[("k1", b"1"), ("k2", b"22")], SETTLED);
+        let mut bytes = fs::read(&zip).unwrap();
+        for at in 0..bytes.len() - 1 {
+            if &bytes[at..at + 2] == b"k2" {
+                bytes[at + 1] = b'1';
+            }
+        }
+        fs::write(&zip, bytes).unwrap();
+        set_time(&zip, ago(SETTLED));
+        unpacked(t.path(), "n", &[("k1", b"22")]);
+        assert!(all_names(&run(t.path())).is_empty());
+    }
+
+    #[test]
+    fn tree_of_a_listing_is_bounded_while_read() {
+        let t = tempfile::tempdir().unwrap();
+        // two entries, seven items in the tree
+        let deep: Files = &[("a/b/c/d/e/f", b"1"), ("g", b"2")];
+        for n in ["x.zip", "y.tar", "z.tgz"] {
+            let p = pack(t.path(), n, deep, SETTLED);
+            let kind = archive::kind_of(n).unwrap();
+            let list = |cap| archive_io::read_index_until(&p, kind, false, cap, &|| false).unwrap();
+            assert!(!list(7).truncated, "{n}");
+            assert!(list(6).truncated, "{n}");
+            assert!(list(6).node_count() <= 6, "{n}");
+        }
+    }
+
+    /// Three archives of two entries each with their folders, and how often
+    /// they were listed under these limits.
+    fn under_limits(time: Duration, entries: usize) -> (Report, usize) {
+        let t = tempfile::tempdir().unwrap();
+        for (i, n) in ["a", "b", "c"].iter().enumerate() {
+            let data = vec![b'x'; i + 1];
+            let inside: Files = &[("f", &data), ("g", &data)];
+            pack(t.path(), &format!("{n}.tar.gz"), inside, SETTLED);
+            unpacked(t.path(), n, inside);
+        }
+        let listed = std::cell::Cell::new(0);
+        let access = Access {
+            index: &|p, kind, stop| {
+                listed.set(listed.get() + 1);
+                list_archive(p, kind, stop)
+            },
+            time,
+            entries,
+            ..Access::real()
+        };
+        let r = scan_access(t.path(), &access, &mut |_| {});
+        (r, listed.get())
+    }
+
+    #[test]
+    fn all_archives_of_a_scan_share_one_limit() {
+        let extracted = |r: &Report| names(r, Kind::Extracted).len();
+        let (r, listed) = under_limits(TOTAL_LIST_TIME, TOTAL_LISTED);
+        // each listed once
+        assert_eq!((extracted(&r), r.skipped, listed), (3, 0, 3));
+        let (r, listed) = under_limits(TOTAL_LIST_TIME, 3);
+        assert_eq!((extracted(&r), r.skipped, listed), (1, 2, 2));
+        let (r, listed) = under_limits(TOTAL_LIST_TIME, 4);
+        assert_eq!((extracted(&r), r.skipped, listed), (2, 1, 2));
+        let (r, listed) = under_limits(Duration::ZERO, TOTAL_LISTED);
+        assert_eq!((extracted(&r), r.skipped, listed), (0, 3, 0));
+    }
+
+    #[test]
+    fn a_panic_while_listing_an_archive_skips_that_archive() {
+        let t = tempfile::tempdir().unwrap();
+        for (n, data) in [("a", "1"), ("b", "22")] {
+            let inside: Files = &[("f", data.as_bytes())];
+            pack(t.path(), &format!("{n}.zip"), inside, SETTLED);
+            unpacked(t.path(), n, inside);
+        }
+        let access = Access {
+            index: &|p, kind, stop| {
+                assert!(!p.ends_with("a.zip"), "bad archive");
+                list_archive(p, kind, stop)
+            },
+            ..Access::real()
+        };
+        let r = scan_access(t.path(), &access, &mut |_| {});
+        assert_eq!(names(&r, Kind::Extracted), ["b.zip"]);
+        assert_eq!(r.skipped, 1);
+    }
+
     /// A small deterministic generator (xorshift).
     struct Random(u64);
 
@@ -1940,67 +2202,94 @@ mod tests {
 
     #[test]
     fn at_least_one_copy_of_every_content_is_never_offered() {
-        // same sizes, so that telling them apart takes reading
-        let contents: [&[u8]; 4] = [b"aaaa", b"bbbb", b"cccccc", b"dddddd"];
+        // the same sizes, so that telling them apart takes reading; the big
+        // two differ only past the first 64 KiB
+        let mut big = vec![1u8; 70_000];
+        let big_one = big.clone();
+        big[69_999] = 2;
+        let pool: [&[u8]; 6] = [b"aaaa", b"bbbb", b"cccccc", b"dddddd", &big_one, &big];
         let endings = [".txt", ".dmg", ".zip", " (1).exe", " copy.pdf", ".part", ""];
-        #[cfg(unix)]
-        // SAFETY: geteuid has no preconditions.
-        let may_lock = unsafe { libc::geteuid() } != 0;
-        for seed in 1..=300u64 {
+        let unfinished = [".part", ".crdownload"];
+        for seed in 1..=600u64 {
             let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let t = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
-            let mut made: Vec<(String, usize)> = Vec::new();
-            let mut cloud: Vec<String> = Vec::new();
-            let mut told = Vec::new();
+            // sometimes nothing but unfinished files
+            let all_unfinished = random.below(5) == 0;
+            let mut told: Vec<(String, usize, usize)> = Vec::new();
+            // by name: what happens to it
+            let mut fate = std::collections::HashMap::new();
+            let kinds = if random.below(2) == 0 { 2 } else { pool.len() };
             for i in 0..2 + random.below(5) {
-                let name = format!("f{i}{}", endings[random.below(endings.len())]);
+                let ending = if all_unfinished {
+                    unfinished[random.below(unfinished.len())]
+                } else {
+                    endings[random.below(endings.len())]
+                };
+                let name = format!("f{i}{ending}");
                 let path = t.path().join(&name);
-                let mut content = random.below(contents.len());
-                let trait_ = random.below(8);
-                match trait_ {
+                let content = random.below(kinds);
+                let what = random.below(14);
+                match what {
                     // a second name of an earlier file
-                    0 if !made.is_empty() => {
-                        let (other, c) = made[random.below(made.len())].clone();
+                    0 if !told.is_empty() => {
+                        let other = &told[random.below(told.len())].0;
                         fs::hard_link(t.path().join(other), &path).unwrap();
-                        content = c;
                     }
                     _ => {
-                        fs::write(&path, contents[content]).unwrap();
-                        let age = [100 * DAY, SETTLED, 100 * DAY][random.below(3)];
-                        set_time(&path, ago(if trait_ == 1 { HOUR } else { age }));
+                        fs::write(&path, pool[content]).unwrap();
+                        let age = [100 * DAY, SETTLED, 3 * DAY][random.below(3)];
+                        set_time(&path, ago(if what == 1 { HOUR } else { age }));
                     }
                 }
-                if trait_ == 2 {
-                    cloud.push(name.clone());
-                }
-                #[cfg(unix)]
-                if trait_ == 3 && may_lock {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
-                }
-                if trait_ == 4 {
+                if what == 2 {
                     fs::hard_link(&path, outside.path().join(&name)).unwrap();
                 }
-                told.push((name.clone(), content, trait_));
-                made.push((name, content));
+                fate.insert(name.clone(), (what, random.below(kinds)));
+                told.push((name, content, what));
             }
-            let cloud: Vec<&str> = cloud.iter().map(String::as_str).collect();
-            let (r, _) = run_cloud(t.path(), &cloud, 0);
+            let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+            let what = |p: &Path| fate.get(&name(p)).copied().unwrap_or((99, 0));
+            let access = Access {
+                cloud: &|p, _| what(p).0 == 3,
+                // no permissions: the failures happen as root and on Windows
+                open: &|p| match what(p) {
+                    (4, _) => Err(io::ErrorKind::PermissionDenied.into()),
+                    (kind @ (5 | 6), into) => {
+                        let opened = crate::platform::open_source(p);
+                        // while being read: only the time, or the content
+                        if kind == 6 {
+                            fs::write(p, pool[into]).unwrap();
+                        }
+                        set_time(p, ago(4 * DAY));
+                        opened
+                    }
+                    _ => crate::platform::open_source(p),
+                },
+                id: &|p| match what(p).0 {
+                    7 => None,
+                    _ => file_id(p, false).ok(),
+                },
+                ..Access::real()
+            };
+            let r = scan_access(t.path(), &access, &mut |_| {});
             let offered = all_names(&r);
-            for (c, _) in contents.iter().enumerate() {
-                let copies: Vec<&String> = made.iter().filter(|m| m.1 == c).map(|m| &m.0).collect();
-                if copies.len() < 2 || copies.iter().all(|n| n.ends_with(".part")) {
-                    continue;
-                }
+            // what is on the disk now
+            let mut copies: BTreeMap<Vec<u8>, Vec<&String>> = BTreeMap::new();
+            for (n, ..) in &told {
+                copies
+                    .entry(fs::read(t.path().join(n)).unwrap())
+                    .or_default()
+                    .push(n);
+            }
+            for names in copies.values().filter(|n| n.len() > 1) {
                 assert!(
-                    copies.iter().any(|n| !offered.contains(n)),
-                    "seed {seed}: every copy of {c} is offered: {told:?}"
+                    names.iter().any(|n| !offered.contains(n)),
+                    "seed {seed}: every copy is offered: {names:?} of {told:?}"
                 );
             }
         }
     }
-
     type Files<'a> = &'a [(&'a str, &'a [u8])];
 
     /// An archive of the format the name says; a name ending in `/` is a
@@ -2219,7 +2508,7 @@ mod tests {
                     assert!(!p.ends_with(gone), "read from the cloud");
                     crate::platform::open_source(p)
                 },
-                index: &list_archive,
+                ..Access::real()
             };
             let got = recheck_with(&c, &AtomicBool::new(false), &access);
             assert_eq!(got, Err(Stale::CloudOnly), "{gone}");
