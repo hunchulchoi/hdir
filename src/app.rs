@@ -42205,6 +42205,33 @@ mod tests {
             assert_eq!(ids(&app, real.join("a.txt")), Some(vec![2, 1]));
         }
 
+        /// HDIR-293: what was blocked is also known by where it really is: a
+        /// sibling of the blocker's file inside a blocked folder, spelled by
+        /// its real path, meets the blocker through that alone.
+        #[cfg(unix)]
+        #[test]
+        fn a_blocker_is_listed_for_the_real_place_of_what_it_blocked() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let inner = tmp.path().join("src/d/inner.txt");
+            fake.fail_paths
+                .lock()
+                .unwrap()
+                .insert(inner.clone(), "denied".into());
+            app.queue_trash(vec![inner], &[]); // job 1 fails
+            wait_idle(&mut app);
+            fake.fail_paths.lock().unwrap().clear();
+            let link = tmp.path().join("lnk");
+            std::os::unix::fs::symlink(tmp.path().join("src"), &link).unwrap();
+            app.queue_trash(vec![link.join("d")], &[]); // job 2: blocked
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 2), State::Failed);
+            let sibling = fs::canonicalize(tmp.path().join("src/d"))
+                .unwrap()
+                .join("형제 'b'.txt");
+            let asked = app.earlier_problem(&[sibling], None).map(|q| q.0);
+            assert_eq!(asked, Some(vec![2, 1]));
+        }
+
         // Lows
 
         #[test]
