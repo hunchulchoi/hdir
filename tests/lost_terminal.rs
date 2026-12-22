@@ -643,13 +643,18 @@ fn job_leader_mode() {
     wait_file(&home, "take");
     foreground(own);
     put_file(&home, "taken", "");
-    wait_file(&home, "orphan");
-    put_file(&home, "leave", "");
-    middle.wait().unwrap();
-    put_file(&home, "orphaned", "");
-    wait_file(&home, "give");
+    if wait_either(&home, "orphan", "give") == "orphan" {
+        // the program that has the terminal now has settings of its own
+        other_programs_settings(0);
+        put_file(&home, "leave", "");
+        middle.wait().unwrap();
+        put_file(&home, "orphaned", "");
+        wait_file(&home, "give");
+    }
     foreground(hdir);
     put_file(&home, "given", "");
+    // without an orphaning it leaves when the test is done with it
+    middle.wait().unwrap();
     std::thread::sleep(Duration::from_secs(120));
 }
 
@@ -667,11 +672,16 @@ fn job_middle_mode() {
         .env_remove("HDIR_TEST_MIDDLE")
         .process_group(0);
     // in front before it reads: a read from the background would stop it
+    let default_ttou = home.join("default-ttou").exists();
     // SAFETY: only async-signal-safe calls; SIGTTOU is ignored (inherited)
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::tcsetpgrp(0, libc::getpgrp()) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // as under a real shell
+            if default_ttou {
+                libc::signal(libc::SIGTTOU, libc::SIG_DFL);
             }
             Ok(())
         });
@@ -699,6 +709,37 @@ fn wait_file(home: &Path, name: &str) -> String {
         assert!(Instant::now() < end, "no {name}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_either(home: &Path, a: &'static str, b: &'static str) -> &'static str {
+    let end = Instant::now() + LONG + LONG;
+    loop {
+        for name in [a, b] {
+            if home.join(name).exists() {
+                return name;
+            }
+        }
+        assert!(Instant::now() < end, "no {a} or {b}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn settings(fd: libc::c_int) -> libc::termios {
+    // SAFETY: an out parameter of the right type
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: only reads the settings
+    assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
+    t
+}
+
+/// Neither what hdir set (no echo) nor what it found (lines): echo, key by
+/// key.
+fn other_programs_settings(fd: libc::c_int) {
+    let mut t = settings(fd);
+    t.c_lflag |= libc::ECHO;
+    t.c_lflag &= !libc::ICANON;
+    // SAFETY: settings just read
+    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) }, 0);
 }
 
 /// hdir under a leader that does job control, drawn and in the foreground.
@@ -757,36 +798,127 @@ fn hdir_in_the_background_of_a_living_terminal_is_left_alone() {
     let (mut p, hdir) = start_job(&home);
     ask(&mut p, &home, "take", "taken");
     assert!(!job_of(&hdir).1, "still in the foreground");
-    p.drain(Duration::from_secs(1));
+    p.drain(Duration::from_secs(4));
     assert!(hdir.running(), "ended in the background");
     signal_stray(&hdir, libc::SIGSTOP);
     p.drain(Duration::from_millis(500));
     signal_stray(&hdir, libc::SIGCONT);
-    p.drain(Duration::from_secs(1));
+    p.drain(Duration::from_secs(4));
     assert!(hdir.running(), "ended after a stop in the background");
-    // the leader's steps come in one order: orphan it, then give back
-    put_file(home.0.path(), "orphan", "");
     ask(&mut p, &home, "give", "given");
     p.drain(Duration::from_millis(300));
     p.send(b"q");
+    // the process that started hdir stayed until now; it leaves, so that the
+    // ended hdir is reaped
+    put_file(home.0.path(), "leave", "");
     wait_gone(&mut p, &hdir);
     assert!(home.path("cwd").exists(), "the end was cut short");
 }
 
-/// Its group orphaned (the process that started it is gone) and in the
-/// background, where reads and settings give EIO: still a living terminal.
-#[test]
-fn an_orphaned_hdir_on_a_living_terminal_is_not_taken_for_a_dead_one() {
-    let home = Home::new();
-    let (mut p, hdir) = start_job(&home);
-    ask(&mut p, &home, "take", "taken");
+/// Orphan the hdir of [`start_job`] in the background (HDIR-270), and see
+/// that it ends by itself without touching the terminal, which another
+/// program has by then.
+fn orphaned_hdir_ends(home: &Home, type_a_key: bool) {
+    let (mut p, hdir) = start_job(home);
+    ask(&mut p, home, "take", "taken");
     let parent = job_of(&hdir).0;
-    ask(&mut p, &home, "orphan", "orphaned");
+    ask(&mut p, home, "orphan", "orphaned");
     let (now, foreground) = job_of(&hdir);
     assert!(now != parent && !foreground, "not an orphan in the back");
-    p.drain(Duration::from_secs(2));
-    assert!(hdir.running(), "an orphan on a living terminal was ended");
-    signal_stray(&hdir, libc::SIGTERM);
+    let master = p.master.as_ref().unwrap().as_raw_fd();
+    let before = settings(master);
+    p.drain(Duration::from_millis(50));
+    let seen = p.seen.len();
+    if type_a_key {
+        // crossterm spins on the EIO this gives
+        p.send(b"x");
+    }
     wait_gone(&mut p, &hdir);
     assert!(home.path("cwd").exists(), "the end was cut short");
+    p.drain(Duration::from_millis(200));
+    let after = settings(master);
+    assert_eq!(
+        (after.c_iflag, after.c_oflag, after.c_lflag),
+        (before.c_iflag, before.c_oflag, before.c_lflag),
+        "the terminal's settings were changed"
+    );
+    let written = String::from_utf8_lossy(&p.seen[seen..]);
+    for (what, sequence) in [("left the screen", "\x1b[?1049l"), ("cursor", "\x1b[?25h")] {
+        assert!(!written.contains(sequence), "{what}: {written:?}");
+    }
+}
+
+/// Its group orphaned (the process that started it is gone) and in the
+/// background, where reads give EIO: there is no way back.
+#[test]
+fn an_orphaned_hdir_in_the_background_ends_when_a_key_is_typed() {
+    orphaned_hdir_ends(&Home::new(), true);
+}
+
+#[test]
+fn an_orphaned_hdir_in_the_background_ends_without_input() {
+    orphaned_hdir_ends(&Home::new(), false);
+}
+
+/// With SIGTTOU as a shell leaves it.
+#[test]
+fn an_orphaned_hdir_from_a_shell_ends() {
+    let home = Home::new();
+    put_file(home.0.path(), "default-ttou", "");
+    orphaned_hdir_ends(&home, true);
+}
+
+/// The editor of the next test: not a test when run by hand. It takes the
+/// terminal for a group of its own, as a shell or a job control editor does.
+#[test]
+fn foreground_editor_mode() {
+    let Some(home) = std::env::var_os("HDIR_TEST_FG_EDITOR") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    // SAFETY: job control calls on this process and its own terminal
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        let before = libc::tcgetpgrp(0);
+        assert_eq!(libc::setpgid(0, 0), 0);
+        assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(libc::tcsetpgrp(0, before), 0);
+    }
+    put_file(&home, "edited", "");
+}
+
+/// `ssh -t host 'cd x; hdir'`: hdir's group is orphaned from the start, and
+/// in the background while what it started has the terminal.
+#[test]
+fn an_orphaned_group_whose_program_has_the_terminal_is_left_alone() {
+    let home = Home::new();
+    let editor = home.script(
+        "editor.sh",
+        &format!(
+            "exec '{}' --exact foreground_editor_mode --nocapture",
+            std::env::current_exe().unwrap().display()
+        ),
+    );
+    let mut cmd = Command::new("/bin/sh");
+    home.env(&mut cmd);
+    cmd.env("EDITOR", editor)
+        .env("HDIR_TEST_FG_EDITOR", home.0.path())
+        // two commands, so that the shell stays in the group
+        .args(["-c", "\"$0\" --cwd-file \"$1\" \"$2\"; exit $?"])
+        .arg(env!("CARGO_BIN_EXE_hdir"))
+        .arg(home.path("cwd"))
+        .arg(home.path("work"));
+    let mut p = spawn(cmd, false).drawn();
+    p.send(b"\x1b[B");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\x1bOS");
+    p.wait_for("end of the editor", |_| home.path("edited").exists());
+    p.drain(Duration::from_secs(1));
+    assert!(
+        p.running(),
+        "ended while or after its editor had the terminal"
+    );
+    p.send(b"q");
+    p.ended_cleanly(&home);
 }

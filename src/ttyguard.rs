@@ -14,6 +14,10 @@
 //! ordinary way, as for a termination signal. The watchdog only ever touches the terminal
 //! descriptors: no job, no file, no answer.
 //!
+//! A terminal that lives on but will never be hdir's again (HDIR-270, see
+//! `orphan`) is treated the same way, except that nothing more is written to
+//! it or set on it: another program has it.
+//!
 //! The swap is made by the reading thread itself because macOS holds a
 //! `dup2` over a descriptor back for as long as another thread reads it.
 
@@ -89,6 +93,7 @@ mod imp {
 
     static GUARD: OnceLock<Guard> = OnceLock::new();
     static LOST: AtomicBool = AtomicBool::new(false);
+    static ABANDONED: AtomicBool = AtomicBool::new(false);
     /// Which descriptor crossterm reads and what can stand in for it. All
     /// atomics: the handler of [`KICK`] uses it.
     pub(super) struct Swap {
@@ -264,6 +269,11 @@ mod imp {
         LOST.load(Ordering::SeqCst)
     }
 
+    /// Is the terminal another program's for good?
+    pub fn abandoned() -> bool {
+        ABANDONED.load(Ordering::SeqCst)
+    }
+
     /// Is the terminal gone? Once it was, it stays so.
     pub fn gone() -> bool {
         if lost() {
@@ -288,12 +298,28 @@ mod imp {
     fn silence(g: &Guard) {
         for fd in 1..3 {
             if g.tty[fd] && probe(fd as RawFd) {
-                // SAFETY: replaces a standard descriptor with /dev/null
-                unsafe {
-                    libc::dup2(g.null.as_raw_fd(), fd as RawFd);
-                }
+                discard(g, fd as RawFd);
             }
         }
+    }
+
+    fn discard(g: &Guard, fd: RawFd) {
+        // SAFETY: replaces a standard descriptor with /dev/null
+        unsafe {
+            libc::dup2(g.null.as_raw_fd(), fd);
+        }
+    }
+
+    /// Give the terminal up: in this order, so that whoever sees it lost
+    /// writes and sets nothing.
+    fn abandon(g: &Guard) {
+        ABANDONED.store(true, Ordering::SeqCst);
+        for fd in 1..3 {
+            if g.tty[fd] {
+                discard(g, fd as RawFd);
+            }
+        }
+        LOST.store(true, Ordering::SeqCst);
     }
 
     fn rescue(g: &Guard) {
@@ -307,11 +333,16 @@ mod imp {
     }
 
     fn watch() {
+        let mut orphan = crate::orphan::Confirm::default();
         loop {
             std::thread::sleep(TICK);
             let Some(g) = GUARD.get() else { return };
-            let gone = gone();
-            if gone {
+            let mut gone = gone();
+            if !gone && orphan.sample(crate::orphan::abandoned_now(g.stdin.as_raw_fd())) {
+                abandon(g);
+                gone = true;
+            }
+            if gone && !abandoned() {
                 silence(g);
             }
             let inside = SWAP
@@ -352,6 +383,9 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     pub fn install() {}
+    pub fn abandoned() -> bool {
+        false
+    }
     pub fn lost() -> bool {
         false
     }
@@ -364,7 +398,7 @@ mod imp {
     pub fn close() {}
 }
 
-pub use imp::{close, gone, inside, install, lost};
+pub use imp::{abandoned, close, gone, inside, install, lost};
 
 /// `event::poll` of crossterm (in `f`), which a terminal that is gone never
 /// enters: then there is nothing to read, and no error either.

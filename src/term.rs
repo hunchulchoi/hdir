@@ -293,6 +293,9 @@ trait TermOps {
     /// A Ctrl+C that came while a child had the terminal was meant for the
     /// child: forget it (a terminate or hangup stays).
     fn forget_interrupt(&mut self) -> io::Result<()>;
+    /// Another program has the terminal for good (HDIR-270): nothing is to
+    /// be written to it or set on it.
+    fn handed_over(&self) -> bool;
 }
 
 /// The real terminal on stdout.
@@ -300,6 +303,9 @@ struct CrosstermOps;
 
 impl TermOps for CrosstermOps {
     fn enable_raw(&mut self) -> io::Result<()> {
+        if self.handed_over() {
+            return Err(io::Error::other("the terminal is another program's"));
+        }
         enable_raw_mode()
     }
     fn disable_raw(&mut self) -> io::Result<()> {
@@ -342,9 +348,15 @@ impl TermOps for CrosstermOps {
         forget_interrupt();
         Ok(())
     }
+    fn handed_over(&self) -> bool {
+        crate::ttyguard::abandoned()
+    }
 }
 
 fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
+    if ops.handed_over() {
+        return Ok(());
+    }
     // before leaving the alternate screen: each screen has its own key mode
     let _ = ops.pop_keys();
     let _ = ops.disable_raw();
@@ -742,6 +754,16 @@ mod tests {
         fn forget_interrupt(&mut self) -> io::Result<()> {
             self.step("forget_interrupt")
         }
+        fn handed_over(&self) -> bool {
+            self.fail_at == Some("handed_over")
+        }
+    }
+
+    #[test]
+    fn a_terminal_handed_over_is_not_touched_at_the_end() {
+        let (mut ops, log) = Fake::new(Some("handed_over"));
+        restore_with(&mut ops).unwrap();
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
     }
 
     #[test]
@@ -1333,6 +1355,9 @@ mod tests {
                 self.0.push("release");
                 remove_signal_handlers();
                 Ok(())
+            }
+            fn handed_over(&self) -> bool {
+                false
             }
             fn forget_interrupt(&mut self) -> io::Result<()> {
                 forget_interrupt();

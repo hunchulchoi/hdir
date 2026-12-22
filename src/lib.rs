@@ -64,6 +64,8 @@ pub mod monitor_remote;
 pub mod monitor_view;
 pub mod ndjson;
 pub mod nerdfont;
+#[cfg(unix)]
+mod orphan;
 pub mod palette;
 pub mod panel;
 pub mod pattern;
