@@ -6,11 +6,14 @@
 //!
 //! # Safety rules
 //! - A link (symlink, Windows junction) is removed as a link; what it points
-//!   to is never touched or entered. Folders are removed with
-//!   [`std::fs::remove_dir_all`], which (per its docs) does not follow links
-//!   and, on most platforms including Unix and Windows (not Redox), is
-//!   protected against links swapped in while it runs; this module adds no
-//!   folder walk of its own that deletes.
+//!   to is never touched or entered. On Unix the item is removed through
+//!   the folder it is in, opened once ([`remove_at`]): its identity is
+//!   checked again on what was opened, and a folder is emptied through
+//!   `openat(O_NOFOLLOW)` / `unlinkat`, so a folder swapped for a link
+//!   after the checks cannot send the delete elsewhere. On Windows folders
+//!   are removed with [`std::fs::remove_dir_all`], which (per its docs) does
+//!   not follow links and is protected against links swapped in while it
+//!   runs.
 //! - Before each top-level item is deleted it is looked at again
 //!   (`symlink_metadata`): if it is no longer the kind the user confirmed
 //!   (a file replaced by a folder, a folder by a link, ...) it is left alone.
@@ -835,16 +838,22 @@ fn delete_one(
         // the scan is a mount of the folder about to be emptied
         check_mounts(&at, probe).map_err(Stop::Failed)?;
     }
-    remove_item(t.kind, &at).map_err(|e| {
+    // removed through the folder it is in, opened once, and only if what is
+    // there is still this item (nothing is looked up by path again)
+    let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+        return failed(Refusal::Root.message());
+    };
+    remove_at(parent, name, t.kind, me).map_err(|e| match e {
+        RemoveAt::Changed => Stop::Failed(crate::tr!(
+            "삭제 거부: 확인한 뒤 다른 항목으로 바뀜",
+            "Refused: it is not the item that was confirmed"
+        )),
         // a file or a link goes in one step; a folder goes piece by piece
-        if t.kind == Kind::Dir {
-            Stop::FailedPartly(crate::tr!(
-                "{e} · 일부는 이미 지워졌을 수 있음",
-                "{e} · part of it may already be deleted"
-            ))
-        } else {
-            io_failed(e)
-        }
+        RemoveAt::Io(e) if t.kind == Kind::Dir => Stop::FailedPartly(crate::tr!(
+            "{e} · 일부는 이미 지워졌을 수 있음",
+            "{e} · part of it may already be deleted"
+        )),
+        RemoveAt::Io(e) => io_failed(e),
     })
 }
 
@@ -900,8 +909,259 @@ fn no_mounts(
     }
 }
 
+/// Why [`remove_at`] did not remove an item.
+#[derive(Debug)]
+pub enum RemoveAt {
+    /// What is there now is not the item that was checked (the folder it is
+    /// in, or the item, was swapped since).
+    Changed,
+    /// The removal itself failed (for a folder: part of it may be gone).
+    Io(io::Error),
+}
+
+#[cfg(unix)]
+mod by_fd {
+    //! Deleting through open folders (`openat` / `unlinkat`), never through a
+    //! path looked up again: a folder swapped for a link after the checks
+    //! cannot send the delete anywhere else.
+    use super::{FileId, Kind, RemoveAt};
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn cstr(b: &[u8]) -> io::Result<CString> {
+        CString::new(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn check(r: libc::c_int) -> io::Result<libc::c_int> {
+        if r < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(r)
+        }
+    }
+
+    /// `path` opened as a folder.
+    fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+        let p = cstr(path.as_os_str().as_bytes())?;
+        // SAFETY: a valid C string; the fd is owned from here on
+        let fd = check(unsafe {
+            libc::open(
+                p.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: a fresh fd that nothing else owns
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The folder `name` in `dir`, refused when it is a link.
+    fn open_child(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: a live fd and a valid C string
+        let fd = check(unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: a fresh fd that nothing else owns
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// What `name` in `dir` is itself (a link is not followed).
+    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+        // SAFETY: plain data filled in by the call
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a live fd, a valid C string, a writable stat
+        check(unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        Ok(st)
+    }
+
+    fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+        // SAFETY: plain data filled in by the call
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a live fd and a writable stat
+        check(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
+        Ok(st)
+    }
+
+    fn id(st: &libc::stat) -> FileId {
+        #[allow(clippy::unnecessary_cast)] // the types differ between systems
+        FileId(st.st_dev as u64, st.st_ino as u64)
+    }
+
+    fn is_dir(st: &libc::stat) -> bool {
+        st.st_mode & libc::S_IFMT == libc::S_IFDIR
+    }
+
+    fn unlink_at(dir: &OwnedFd, name: &CStr, folder: bool) -> io::Result<()> {
+        let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: a live fd and a valid C string
+        check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+    }
+
+    /// The names in `dir` (not `.` and `..`).
+    fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        // fdopendir takes the fd over: give it its own copy
+        // SAFETY: a live fd
+        let copy = check(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+        // SAFETY: a fresh fd, owned by the stream from here on
+        let d = unsafe { libc::fdopendir(copy) };
+        if d.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: the copy was not taken over
+            unsafe { libc::close(copy) };
+            return Err(e);
+        }
+        // the copy shares its position with `dir`: start from the top
+        // SAFETY: a live stream
+        unsafe { libc::rewinddir(d) };
+        let mut out = Vec::new();
+        let result = loop {
+            // readdir tells an error from the end only through errno
+            errno_clear();
+            // SAFETY: a live stream
+            let e = unsafe { libc::readdir(d) };
+            if e.is_null() {
+                let err = io::Error::last_os_error();
+                break if err.raw_os_error().unwrap_or(0) != 0 {
+                    Err(err)
+                } else {
+                    Ok(())
+                };
+            }
+            // SAFETY: readdir gives a NUL-terminated name in a live entry
+            let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                out.push(name.to_owned());
+            }
+        };
+        // SAFETY: a live stream, closed once (it closes the copy)
+        unsafe { libc::closedir(d) };
+        result.map(|()| out)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn errno_clear() {
+        // SAFETY: the thread's own errno
+        unsafe { *libc::__errno_location() = 0 };
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    fn errno_clear() {
+        // SAFETY: the thread's own errno
+        unsafe { *libc::__error() = 0 };
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    fn errno_clear() {}
+
+    /// Something already gone is not a failure.
+    fn gone_ok(r: io::Result<()>) -> io::Result<()> {
+        match r {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Empty the folder `dir`: links and files are unlinked, folders are
+    /// entered through their fd (never a link) and removed after.
+    fn empty(dir: &OwnedFd) -> io::Result<()> {
+        for name in names(dir)? {
+            let st = match stat_at(dir, &name) {
+                Ok(st) => st,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if is_dir(&st) {
+                let sub = open_child(dir, &name)?;
+                // what was opened is what was looked at
+                if id(&stat_fd(&sub)?) != id(&st) {
+                    return Err(io::Error::other("a folder changed while it was deleted"));
+                }
+                empty(&sub)?;
+                gone_ok(unlink_at(dir, &name, true))?;
+            } else {
+                gone_ok(unlink_at(dir, &name, false))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_at(
+        parent: &Path,
+        name: &OsStr,
+        kind: Kind,
+        expect: FileId,
+    ) -> Result<(), RemoveAt> {
+        let name = cstr(name.as_bytes()).map_err(RemoveAt::Io)?;
+        let dir = open_dir(parent).map_err(RemoveAt::Io)?;
+        let st = stat_at(&dir, &name).map_err(RemoveAt::Io)?;
+        if id(&st) != expect || is_dir(&st) != (kind == Kind::Dir) {
+            return Err(RemoveAt::Changed);
+        }
+        if kind != Kind::Dir {
+            return unlink_at(&dir, &name, false).map_err(RemoveAt::Io);
+        }
+        let me = match open_child(&dir, &name) {
+            Ok(fd) => fd,
+            // a link put in its place since the look
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(RemoveAt::Changed),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return Err(RemoveAt::Changed),
+            Err(e) => return Err(RemoveAt::Io(e)),
+        };
+        if id(&stat_fd(&me).map_err(RemoveAt::Io)?) != expect {
+            return Err(RemoveAt::Changed);
+        }
+        empty(&me).map_err(RemoveAt::Io)?;
+        unlink_at(&dir, &name, true).map_err(RemoveAt::Io)
+    }
+}
+
+/// Remove `name` in the folder `parent` as `kind`, only if it is still the
+/// item `expect`. On Unix this goes through the open folder (see
+/// [`by_fd`]): the identity is checked on what is opened, and nothing is
+/// looked up by path again. Elsewhere it is [`remove_item`] on the path,
+/// after the same identity check.
+pub fn remove_at(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    kind: Kind,
+    expect: FileId,
+) -> Result<(), RemoveAt> {
+    #[cfg(unix)]
+    {
+        by_fd::remove_at(parent, name, kind, expect)
+    }
+    #[cfg(not(unix))]
+    {
+        let path = parent.join(name);
+        if file_id(&path, false).map_err(RemoveAt::Io)? != expect {
+            return Err(RemoveAt::Changed);
+        }
+        remove_item(kind, &path).map_err(RemoveAt::Io)
+    }
+}
+
 /// Remove `path` as what it is: a link as a link, a folder with everything
 /// in it (`remove_dir_all` does not follow links), anything else as a file.
+#[cfg(not(unix))]
 fn remove_item(kind: Kind, path: &Path) -> io::Result<()> {
     remove_clearing_readonly(path, &|p| match kind {
         Kind::File => fs::remove_file(p),
@@ -3544,5 +3804,135 @@ mod tests {
         assert!(tries.get() < 30);
         // "no such user" is an answer, not a retry
         assert_eq!(grow_buffer(34, |_| Ok::<Option<u8>, i32>(None)), None);
+    }
+
+    // ---- removing through the open folder (HDIR-219) ----
+
+    #[cfg(unix)]
+    mod remove_at_unix {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        /// `a/x` is checked, then `a` is swapped for a link to `b`, which
+        /// also holds an `x`: nothing in `b` may go.
+        #[test]
+        fn a_parent_swapped_for_a_link_after_the_check_sends_nothing_elsewhere() {
+            for kind in [Kind::Dir, Kind::File] {
+                let t = tempdir().unwrap();
+                let a = t.path().join("a");
+                let b = t.path().join("b");
+                fs::create_dir_all(&a).unwrap();
+                fs::create_dir_all(&b).unwrap();
+                let make = |p: &Path| {
+                    if kind == Kind::Dir {
+                        fs::create_dir(p).unwrap();
+                        fs::write(p.join("keep.txt"), "k").unwrap();
+                    } else {
+                        fs::write(p, "k").unwrap();
+                    }
+                };
+                make(&a.join("x"));
+                make(&b.join("x"));
+                let checked = file_id(&a.join("x"), false).unwrap();
+                fs::rename(&a, t.path().join("old")).unwrap();
+                symlink(&b, &a).unwrap();
+                let r = remove_at(&a, OsStr::new("x"), kind, checked);
+                assert!(matches!(r, Err(RemoveAt::Changed)), "{kind:?}: {r:?}");
+                assert!(b.join("x").exists(), "{kind:?}");
+                assert!(t.path().join("old").join("x").exists(), "{kind:?}");
+            }
+        }
+
+        #[test]
+        fn the_item_swapped_for_a_link_to_a_folder_is_refused() {
+            let t = tempdir().unwrap();
+            let x = t.path().join("x");
+            let other = t.path().join("other");
+            fs::create_dir(&x).unwrap();
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("keep.txt"), "k").unwrap();
+            let checked = file_id(&x, false).unwrap();
+            fs::rename(&x, t.path().join("x.old")).unwrap();
+            symlink(&other, &x).unwrap();
+            let r = remove_at(t.path(), OsStr::new("x"), Kind::Dir, checked);
+            assert!(matches!(r, Err(RemoveAt::Changed)), "{r:?}");
+            assert!(other.join("keep.txt").exists());
+        }
+
+        #[test]
+        fn a_kind_other_than_the_one_confirmed_is_refused() {
+            let t = tempdir().unwrap();
+            let x = t.path().join("x");
+            fs::create_dir(&x).unwrap();
+            let checked = file_id(&x, false).unwrap();
+            let r = remove_at(t.path(), OsStr::new("x"), Kind::File, checked);
+            assert!(matches!(r, Err(RemoveAt::Changed)), "{r:?}");
+            assert!(x.exists());
+        }
+
+        #[test]
+        fn a_tree_goes_whole_and_links_inside_are_removed_as_links() {
+            let t = tempdir().unwrap();
+            let outside = t.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("keep.txt"), "k").unwrap();
+            let d = t.path().join("d");
+            fs::create_dir_all(d.join("sub").join("deeper")).unwrap();
+            fs::create_dir(d.join("empty")).unwrap();
+            fs::write(d.join("sub").join("f.txt"), "f").unwrap();
+            fs::write(d.join("sub").join("deeper").join("名 \n'.txt"), "g").unwrap();
+            symlink(&outside, d.join("to_dir")).unwrap();
+            symlink(outside.join("keep.txt"), d.join("sub").join("to_file")).unwrap();
+            symlink(t.path().join("nowhere"), d.join("dangling")).unwrap();
+            let checked = file_id(&d, false).unwrap();
+            remove_at(t.path(), OsStr::new("d"), Kind::Dir, checked).unwrap();
+            assert!(fs::symlink_metadata(&d).is_err());
+            assert!(outside.join("keep.txt").exists());
+            // a file and a link go as they are
+            let f = t.path().join("f");
+            fs::write(&f, "x").unwrap();
+            remove_at(
+                t.path(),
+                OsStr::new("f"),
+                Kind::File,
+                file_id(&f, false).unwrap(),
+            )
+            .unwrap();
+            assert!(!f.exists());
+            let l = t.path().join("l");
+            symlink(&outside, &l).unwrap();
+            remove_at(
+                t.path(),
+                OsStr::new("l"),
+                Kind::Link,
+                file_id(&l, false).unwrap(),
+            )
+            .unwrap();
+            assert!(fs::symlink_metadata(&l).is_err());
+            assert!(outside.join("keep.txt").exists());
+        }
+
+        #[test]
+        fn a_folder_that_cannot_be_emptied_says_so_and_keeps_the_rest() {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } == 0 {
+                return; // root may delete anyway
+            }
+            let t = tempdir().unwrap();
+            let d = t.path().join("d");
+            let locked = d.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("f"), "f").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let r = remove_at(
+                t.path(),
+                OsStr::new("d"),
+                Kind::Dir,
+                file_id(&d, false).unwrap(),
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(r, Err(RemoveAt::Io(_))), "{r:?}");
+            assert!(locked.join("f").exists());
+        }
     }
 }
