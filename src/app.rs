@@ -1168,6 +1168,9 @@ enum BgKind {
     RemoteAccess {
         panel: usize,
         session: Arc<RemoteSession>,
+        /// The panel's folder when F4 was pressed: the answer is dropped
+        /// when it, the server or the cursor's file is not the same by then.
+        cwd: PathBuf,
         remote: PathBuf,
     },
     /// Look a typed path up on the disk (Ctrl+G).
@@ -4495,7 +4498,7 @@ impl App {
                 // the viewer does not read a regex)
                 let query = view.text.clone().filter(|_| !view.flags.regex);
                 if action == Action::Edit {
-                    self.queue_edit_at(&path, line);
+                    self.edit_or_sudoedit_at(path, line);
                 } else {
                     match line {
                         Some(n) => self.view_path_at(path, n, query, expect),
@@ -12152,10 +12155,11 @@ impl App {
                 BgKind::RemoteAccess {
                     panel,
                     session,
+                    cwd,
                     remote,
                 },
                 Some(BgResult::RemoteAccess(res)),
-            ) => self.finish_remote_access(panel, session, remote, res),
+            ) => self.finish_remote_access(panel, session, cwd, remote, res),
             (BgKind::LocalGoto { panel, spot }, Some(BgResult::LocalGoto(res))) => {
                 self.finish_local_goto(panel, &spot, res)
             }
@@ -20382,6 +20386,27 @@ mod tests {
             arrive(&mut app, &t.path().join("adir"));
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn f4_on_a_hit_in_a_file_that_is_not_writable_asks_about_sudoedit() {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root");
+                return;
+            }
+            let (t, mut app) = find_app();
+            let f = t.path().join("adir/inner.txt");
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+            find(&mut app, "inner.txt", "");
+            press(&mut app, KeyCode::F(4));
+            assert!(app.pending_edit.is_none());
+            assert!(matches!(
+                app.dialog,
+                Some((Dialog::Choice { .. }, PendingAction::SudoEdit { .. }))
+            ));
+        }
+
         #[test]
         fn f4_on_a_content_hit_gives_the_editor_its_line() {
             let (_t, mut app) = find_app();
@@ -25843,18 +25868,35 @@ mod tests {
 
         #[cfg(windows)]
         #[test]
-        fn windows_only_says_it_cannot_elevate() {
+        fn windows_opens_the_editor_for_a_read_only_file_with_a_hint() {
             let (t, mut app) = fixture();
+            app.editor_vars = (None, Some("notepad".into()));
             let f = t.path().join("f.txt");
             let mut perm = fs::metadata(&f).unwrap().permissions();
             perm.set_readonly(true);
             fs::set_permissions(&f, perm.clone()).unwrap();
             at(&mut app, "f.txt");
             press(&mut app, KeyCode::F(4));
-            assert!(app.dialog.is_none() && app.pending_edit.is_none());
-            assert!(app.status.as_deref().unwrap().contains("Windows"));
+            assert!(app.dialog.is_none());
+            assert!(app.pending_edit.is_some(), "opens as before");
+            assert!(app.status.as_deref().unwrap().contains("읽기 전용"));
             perm.set_readonly(false);
             fs::set_permissions(&f, perm).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_denied_symlink_opens_the_editor_with_a_hint() {
+            let Some((t, mut app, _f, p)) = locked() else {
+                return;
+            };
+            let l = t.path().join("link.txt");
+            std::os::unix::fs::symlink(&p, &l).unwrap();
+            at(&mut app, "link.txt");
+            press(&mut app, KeyCode::F(4));
+            assert!(app.dialog.is_none(), "sudo refuses a link");
+            assert!(app.pending_edit.is_some());
+            assert!(app.status.as_deref().unwrap().contains("링크"));
         }
 
         #[cfg(unix)]
@@ -31894,7 +31936,7 @@ mod tests {
 
         fn f4_and_download(app: &mut App) {
             press(app, KeyCode::F(4));
-            assert_eq!(app.status.as_deref(), Some("내려받는 중…"));
+            assert_eq!(app.status.as_deref(), Some("접근 권한 확인 중…"));
             wait_idle(app);
         }
 
@@ -33741,14 +33783,14 @@ mod tests {
         fn probe_answers(f: &FakeSsh, answer: &'static str) {
             script(f, move |a| {
                 let c = crate::testutil::remote_cmd(a)?;
-                (c.starts_with("f=") && c.contains("echo N")).then(|| out(0, answer))
+                (c.starts_with("f=") && c.contains("echo HDIR_ACCESS=N")).then(|| out(0, answer))
             });
         }
 
         #[test]
         fn remote_f4_on_a_file_the_server_denies_asks_and_runs_sudoedit_on_ssh_t() {
             let (_t, mut app, f) = edit_env();
-            probe_answers(&f, "N\n");
+            probe_answers(&f, "HDIR_ACCESS=N\n");
             let term = Arc::new(TermLog(Mutex::new(Vec::new())));
             app.launcher = term.clone();
             press(&mut app, KeyCode::F(4));
@@ -33768,7 +33810,7 @@ mod tests {
                 panic!("{:?} {:?}", app.status, app.dialog.as_ref().map(|d| &d.1));
             };
             assert_eq!(*selected, 1, "Cancel");
-            assert!(message.join(" ").contains("a.txt"));
+            assert!(message.join(" ").contains("/srv/data/a.txt"), "full path");
             assert_eq!(path, &PathBuf::from("/srv/data/a.txt"));
             assert!(session.is_some());
             press(&mut app, KeyCode::Char('y'));
@@ -33791,11 +33833,53 @@ mod tests {
         }
 
         #[test]
+        fn a_banner_around_the_probe_answer_does_not_hide_it() {
+            let (_t, mut app, f) = edit_env();
+            probe_answers(&f, "Last login: today\nHDIR_ACCESS=N\nmotd\n");
+            press(&mut app, KeyCode::F(4));
+            wait_idle(&mut app);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::SudoEdit { .. }))
+            ));
+        }
+
+        /// The answer comes while the cursor is on another file: nothing
+        /// is asked and nothing is downloaded.
+        #[test]
+        fn a_probe_answer_for_a_file_the_cursor_left_is_dropped() {
+            let (_t, mut app, f) = edit_env();
+            probe_answers(&f, "HDIR_ACCESS=N\n");
+            press(&mut app, KeyCode::F(4));
+            press(&mut app, KeyCode::Down);
+            wait_idle(&mut app);
+            assert!(app.dialog.is_none() && app.pending_edit.is_none());
+        }
+
+        /// A question already open stays; the answer is told on the status line.
+        #[test]
+        fn a_probe_answer_does_not_replace_an_open_dialog() {
+            let (_t, mut app, f) = edit_env();
+            probe_answers(&f, "HDIR_ACCESS=N\n");
+            press(&mut app, KeyCode::F(4));
+            app.dialog = Some((
+                Dialog::confirm("other", vec!["keep me".into()]),
+                PendingAction::Notice,
+            ));
+            wait_idle(&mut app);
+            let Some((Dialog::Confirm { title, .. }, PendingAction::Notice)) = &app.dialog else {
+                panic!("replaced");
+            };
+            assert_eq!(title, "other");
+            assert!(app.status.is_some());
+        }
+
+        #[test]
         fn remote_f4_on_a_writable_file_still_downloads() {
             let (_t, mut app, f) = edit_env();
             scp_hook(&f, "orig", out(0, ""));
             press(&mut app, KeyCode::F(4));
-            assert_eq!(app.status.as_deref(), Some("내려받는 중…"));
+            assert_eq!(app.status.as_deref(), Some("접근 권한 확인 중…"));
             wait_idle(&mut app);
             assert!(app.dialog.is_none());
             assert!(f.calls.lock().unwrap().iter().any(|a| a[0] == "scp"));
@@ -33803,7 +33887,7 @@ mod tests {
             assert!(
                 all_cmds(&f)
                     .iter()
-                    .any(|c| c.starts_with("f=") && c.contains("echo N")),
+                    .any(|c| c.starts_with("f=") && c.contains("echo HDIR_ACCESS=N")),
                 "the server was asked"
             );
         }

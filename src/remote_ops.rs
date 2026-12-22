@@ -893,11 +893,11 @@ mod tests {
             let s = session(Arc::clone(&f));
             (edit_denied(&s, &p("/srv/한글 'q\"/a b")), f.remote_cmds())
         };
-        let (r, cmds) = answer(ok("N\n"));
+        let (r, cmds) = answer(ok("HDIR_ACCESS=N\n"));
         assert_eq!(r, Ok(true));
         assert_eq!(cmds.len(), 1);
         assert!(cmds[0].contains("/srv/한글 '\\''q\"/a b"), "{cmds:?}");
-        assert_eq!(answer(ok("W\n")).0, Ok(false));
+        assert_eq!(answer(ok("HDIR_ACCESS=W\n")).0, Ok(false));
         assert_eq!(answer(ok("")).0, Ok(false));
         assert_eq!(answer(code(1)).0, Ok(false), "a failed probe goes on");
     }

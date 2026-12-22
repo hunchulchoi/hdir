@@ -5,14 +5,33 @@
 
 use super::*;
 use crate::i18n::t;
-use crate::sudoedit::{self, Gate};
+use crate::sudoedit::{self, Gate, Note};
 
 impl App {
     /// F4 on a file of this computer: edit as usual, ask for `sudo -e`, or
-    /// (Windows) say there is no sudo.
+    /// edit as usual with a hint about why not.
     pub(super) fn edit_or_sudoedit(&mut self, path: PathBuf) {
-        let denied = sudoedit::local_denied(&path);
-        self.apply_gate(sudoedit::gate(denied, cfg!(windows)), path, None);
+        self.edit_or_sudoedit_at(path, None);
+    }
+
+    /// [`edit_or_sudoedit`](Self::edit_or_sudoedit) with the editor told the
+    /// line (F4 on a hit of a search; `sudo -e` is not told one).
+    ///
+    /// The check (`lstat`, `access`) runs here on the UI thread, on purpose:
+    /// F4 suspends the screen to start the editor right after, so a worker
+    /// would add a round trip and nothing else.
+    pub(super) fn edit_or_sudoedit_at(&mut self, path: PathBuf, line: Option<usize>) {
+        let access = sudoedit::local_access(&path);
+        match sudoedit::gate(access, cfg!(windows)) {
+            Gate::Ask => self.ask_sudoedit(path, None),
+            Gate::Edit => self.queue_edit_at(&path, line),
+            Gate::EditNote(note) => {
+                self.queue_edit_at(&path, line);
+                if self.pending_edit.is_some() {
+                    self.status = Some(note_text(note).into());
+                }
+            }
+        }
     }
 
     /// F4 on a server's file: a worker asks the server first.
@@ -26,53 +45,57 @@ impl App {
             BgKind::RemoteAccess {
                 panel: self.active,
                 session,
+                cwd: self.active_panel().cwd.clone(),
                 remote,
             },
             move || BgResult::RemoteAccess(remote_ops::edit_denied(&sess, &r)),
         ));
-        // the next step, unless the server says no
-        self.status = Some(t("내려받는 중…", "Downloading…").into());
+        self.status = Some(t("접근 권한 확인 중…", "Checking access…").into());
     }
 
-    /// The server answered: ask about `sudoedit`, or go on with the download.
-    /// A failed probe goes on too: the download says what is wrong.
+    /// The server answered: ask about `sudoedit`, or go on with the
+    /// download. A failed probe goes on too: the download says what is wrong.
+    /// An answer for a place the person has left (another server, folder or
+    /// file under the cursor) is dropped, and so is a question that would
+    /// replace one that is open.
     pub(super) fn finish_remote_access(
         &mut self,
-        _panel: usize,
+        panel: usize,
         session: Arc<RemoteSession>,
+        cwd: PathBuf,
         remote: PathBuf,
         res: Result<bool, String>,
     ) {
-        if res == Ok(true) {
-            self.apply_gate(Gate::Ask, remote, Some(session));
-        } else {
-            self.start_remote_fetch(session, remote, FetchPurpose::Edit);
+        let p = &self.panels[panel];
+        let same = p
+            .location
+            .session()
+            .is_some_and(|s| Arc::ptr_eq(s, &session))
+            && p.cwd == cwd
+            && p.current().is_some_and(|e| p.entry_path(e) == remote);
+        if !same {
+            self.status = None;
+            return;
         }
-    }
-
-    fn apply_gate(&mut self, gate: Gate, path: PathBuf, session: Option<Arc<RemoteSession>>) {
-        match gate {
-            Gate::Edit => self.queue_edit(&path),
-            Gate::Notice => {
-                self.status = Some(
-                    t(
-                        "권한이 없음: Windows에서는 권한을 올릴 수 없음",
-                        "Permission denied; hdir can't elevate on Windows",
-                    )
-                    .into(),
+        if res != Ok(true) {
+            self.start_remote_fetch(session, remote, FetchPurpose::Edit);
+        } else if self.dialog.is_some() {
+            self.status = Some(
+                t(
+                    "다른 질문이 열려 있어 sudoedit 확인을 건너뜀: F4를 다시 누르세요",
+                    "Another question is open, sudoedit not offered: press F4 again",
                 )
-            }
-            Gate::Ask => self.ask_sudoedit(path, session),
+                .into(),
+            );
+        } else {
+            self.ask_sudoedit(remote, Some(session));
         }
     }
 
     /// The question; the target is the path as of now. Cancel is the default
     /// and a typed `y` only moves to Yes.
     fn ask_sudoedit(&mut self, path: PathBuf, session: Option<Arc<RemoteSession>>) {
-        let name = path
-            .file_name()
-            .map(|n| crate::compare_view::sanitize(&n.to_string_lossy()))
-            .unwrap_or_default();
+        let name = crate::compare_view::sanitize(&path.to_string_lossy());
         let host = session
             .as_ref()
             .map(|s| format!(" ({})", crate::compare_view::sanitize(&s.name)))
@@ -137,5 +160,20 @@ impl App {
                 }
             }
         });
+    }
+}
+
+/// The status line for a file that is not edited with sudo.
+fn note_text(note: Note) -> &'static str {
+    match note {
+        Note::WindowsReadOnly => t("읽기 전용 파일", "read-only file"),
+        Note::Symlink => t(
+            "심볼릭 링크라 sudoedit을 쓸 수 없음: 편집기로 엶",
+            "sudoedit can't edit through a symlink: opening in the editor",
+        ),
+        Note::ReadOnlyFs => t(
+            "읽기 전용 파일 시스템이라 sudoedit을 쓸 수 없음: 편집기로 엶",
+            "Read-only file system, sudoedit can't help: opening in the editor",
+        ),
     }
 }

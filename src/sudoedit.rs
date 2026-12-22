@@ -12,16 +12,49 @@ pub enum Gate {
     Edit,
     /// Ask whether to use `sudoedit`.
     Ask,
-    /// Windows has no sudo: only say so.
-    Notice,
+    /// Edit as usual, with a hint on the status line about why not sudo.
+    EditNote(Note),
 }
 
-/// Decide from "the file is not reachable for editing" and the platform.
-pub fn gate(denied: bool, windows: bool) -> Gate {
-    match (denied, windows) {
-        (false, _) => Gate::Edit,
-        (true, false) => Gate::Ask,
-        (true, true) => Gate::Notice,
+/// Why `sudoedit` is not offered although the file is not writable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    /// Windows has no sudo; the editor opens as before.
+    WindowsReadOnly,
+    /// sudo refuses to edit through a symbolic link.
+    Symlink,
+    /// The file system is read only: root could not write it either.
+    ReadOnlyFs,
+}
+
+/// What a local check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Writable,
+    Denied,
+    Symlink,
+    ReadOnlyFs,
+}
+
+/// Decide from what the check found and the platform.
+pub fn gate(access: Access, windows: bool) -> Gate {
+    match (access, windows) {
+        (Access::Writable, _) => Gate::Edit,
+        (Access::Denied, false) => Gate::Ask,
+        (Access::Denied, true) => Gate::EditNote(Note::WindowsReadOnly),
+        (Access::Symlink, _) => Gate::EditNote(Note::Symlink),
+        (Access::ReadOnlyFs, _) => Gate::EditNote(Note::ReadOnlyFs),
+    }
+}
+
+/// Sort the result of `access` (`Err` holds the errno) into an [`Access`].
+pub fn classify(is_symlink: bool, accessible: Result<(), i32>) -> Access {
+    match accessible {
+        Ok(()) => Access::Writable,
+        #[cfg(unix)]
+        Err(e) if e == libc::EROFS => Access::ReadOnlyFs,
+        Err(_) if is_symlink => Access::Symlink,
+        Err(_) => Access::Denied,
     }
 }
 
@@ -62,7 +95,7 @@ pub fn remote_probe_cmd(path: &[u8]) -> Vec<u8> {
     c.extend(crate::remote::sh_quote(path));
     c.extend_from_slice(
         b"; if [ -e \"$f\" ]; then [ -r \"$f\" ] && [ -w \"$f\" ]; \
-else d=${f%/*}; [ -w \"${d:-/}\" ]; fi && echo W || echo N",
+else d=${f%/*}; [ -w \"${d:-/}\" ]; fi && echo HDIR_ACCESS=W || echo HDIR_ACCESS=N",
     );
     c
 }
@@ -70,37 +103,55 @@ else d=${f%/*}; [ -w \"${d:-/}\" ]; fi && echo W || echo N",
 /// The answer of [`remote_probe_cmd`]: only a clear `N` means no permission
 /// (anything else goes on with the normal edit and its own errors).
 pub fn probe_denied(stdout: &[u8]) -> bool {
-    stdout.trim_ascii() == b"N"
+    stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|l| l.trim_ascii().strip_prefix(b"HDIR_ACCESS="))
+        .next_back()
+        .is_some_and(|v| v == b"N")
 }
 
-/// This computer: may the person not edit `path`? Never opens the file.
-pub fn local_denied(path: &Path) -> bool {
-    denied_here(path)
+/// This computer: may the person edit `path`? Never opens the file.
+///
+/// `lstat` and `access` run on the UI thread, on purpose: F4 suspends the
+/// screen to start the editor anyway, and a worker would only add a round
+/// trip. Not a place for a worker.
+pub fn local_access(path: &Path) -> Access {
+    access_here(path)
 }
 
 #[cfg(unix)]
-fn denied_here(path: &Path) -> bool {
+fn access_here(path: &Path) -> Access {
     use std::os::unix::ffi::OsStrExt;
-    let ok = |p: &Path, mode: libc::c_int| -> Option<bool> {
-        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let check = |p: &Path, mode: libc::c_int| -> Result<(), i32> {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
         // SAFETY: `c` is a valid NUL-terminated string; access only reads it.
-        Some(unsafe { libc::access(c.as_ptr(), mode) } == 0)
+        if unsafe { libc::access(c.as_ptr(), mode) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EACCES))
+        }
     };
     match std::fs::symlink_metadata(path) {
-        Ok(_) => ok(path, libc::R_OK | libc::W_OK) == Some(false),
+        Ok(m) => classify(m.is_symlink(), check(path, libc::R_OK | libc::W_OK)),
         Err(_) => {
             let dir = match path.parent() {
                 Some(d) if !d.as_os_str().is_empty() => d,
                 _ => Path::new("."),
             };
-            ok(dir, libc::W_OK) == Some(false)
+            classify(false, check(dir, libc::W_OK))
         }
     }
 }
 
 #[cfg(not(unix))]
-fn denied_here(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
+fn access_here(path: &Path) -> Access {
+    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        Access::Denied
+    } else {
+        Access::Writable
+    }
 }
 
 #[cfg(test)]
@@ -110,10 +161,35 @@ mod tests {
 
     #[test]
     fn gate_asks_only_when_denied_and_not_windows() {
-        assert_eq!(gate(false, false), Gate::Edit);
-        assert_eq!(gate(false, true), Gate::Edit);
-        assert_eq!(gate(true, false), Gate::Ask);
-        assert_eq!(gate(true, true), Gate::Notice);
+        for win in [false, true] {
+            assert_eq!(gate(Access::Writable, win), Gate::Edit);
+        }
+        assert_eq!(gate(Access::Denied, false), Gate::Ask);
+        assert_eq!(
+            gate(Access::Denied, true),
+            Gate::EditNote(Note::WindowsReadOnly),
+            "Windows opens the editor as before"
+        );
+    }
+
+    #[test]
+    fn a_link_or_a_read_only_file_system_is_not_offered_sudo() {
+        assert_eq!(gate(Access::Symlink, false), Gate::EditNote(Note::Symlink));
+        assert_eq!(
+            gate(Access::ReadOnlyFs, false),
+            Gate::EditNote(Note::ReadOnlyFs)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_sorts_access_errors() {
+        assert_eq!(classify(false, Ok(())), Access::Writable);
+        assert_eq!(classify(true, Ok(())), Access::Writable, "a writable link");
+        assert_eq!(classify(false, Err(libc::EACCES)), Access::Denied);
+        assert_eq!(classify(true, Err(libc::EACCES)), Access::Symlink);
+        assert_eq!(classify(false, Err(libc::EROFS)), Access::ReadOnlyFs);
+        assert_eq!(classify(true, Err(libc::EROFS)), Access::ReadOnlyFs);
     }
 
     #[test]
@@ -159,18 +235,26 @@ mod tests {
         let c = String::from_utf8(remote_probe_cmd("/a b/it's\n한글".as_bytes())).unwrap();
         assert!(c.starts_with("f='/a b/it'\\''s\n한글'"), "{c}");
         assert!(
-            c.contains("-w") && c.contains("-r") && c.contains("echo N"),
+            c.contains("-w") && c.contains("-r") && c.contains("echo HDIR_ACCESS=N"),
             "{c}"
         );
         assert_eq!(c.matches("/a b/").count(), 1, "{c}");
     }
 
     #[test]
-    fn probe_answer_denies_only_on_n() {
-        assert!(probe_denied(b"N\n"));
-        assert!(!probe_denied(b"W\n"));
+    fn probe_answer_denies_only_on_the_last_marker_n() {
+        assert!(probe_denied(b"HDIR_ACCESS=N\n"));
+        assert!(!probe_denied(b"HDIR_ACCESS=W\n"));
         assert!(!probe_denied(b""));
+        assert!(!probe_denied(b"N\n"), "a bare N is not the marker");
         assert!(!probe_denied(b"garbage"));
+        // a login banner around the answer
+        assert!(probe_denied(b"Welcome\nHDIR_ACCESS=N\nbye\r\n"));
+        assert!(
+            !probe_denied(b"HDIR_ACCESS=N\nHDIR_ACCESS=W\n"),
+            "the last wins"
+        );
+        assert!(!probe_denied(b"N\nHDIR_ACCESS=W\n"));
     }
 
     #[cfg(unix)]
@@ -179,41 +263,76 @@ mod tests {
         unsafe { libc::geteuid() == 0 }
     }
 
+    /// Gives a folder its mode back when the test ends, even by a panic.
+    #[cfg(unix)]
+    struct Restore(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn local_denied_sees_modes_without_opening() {
+    fn local_access_sees_modes_without_opening() {
         use std::os::unix::fs::PermissionsExt;
         if root() {
             eprintln!("skipped: root");
             return;
         }
         let t = tempfile::tempdir().unwrap();
+        let _restore = Restore(t.path().to_path_buf());
         let f = t.path().join("한글 f.txt");
         std::fs::write(&f, "x").unwrap();
-        assert!(!local_denied(&f));
+        assert_eq!(local_access(&f), Access::Writable);
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(local_denied(&f), "read only");
+        assert_eq!(local_access(&f), Access::Denied, "read only");
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o200)).unwrap();
-        assert!(local_denied(&f), "not readable");
+        assert_eq!(local_access(&f), Access::Denied, "not readable");
         // a file that is not there: its folder decides
         let gone = t.path().join("new.txt");
-        assert!(!local_denied(&gone));
+        assert_eq!(local_access(&gone), Access::Writable);
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        assert!(local_denied(&gone), "folder not writable");
-        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(local_access(&gone), Access::Denied, "folder not writable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_access_calls_a_denied_link_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        if root() {
+            eprintln!("skipped: root");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("real.txt");
+        std::fs::write(&f, "x").unwrap();
+        let l = t.path().join("link.txt");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert_eq!(
+            local_access(&l),
+            Access::Writable,
+            "a writable link is fine"
+        );
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(local_access(&l), Access::Symlink);
+        assert_eq!(local_access(&f), Access::Denied);
     }
 
     #[cfg(windows)]
     #[test]
-    fn local_denied_sees_the_read_only_attribute() {
+    fn local_access_sees_the_read_only_attribute() {
         let t = tempfile::tempdir().unwrap();
         let f = t.path().join("a.txt");
         std::fs::write(&f, "x").unwrap();
-        assert!(!local_denied(&f));
+        assert_eq!(local_access(&f), Access::Writable);
         let mut p = std::fs::metadata(&f).unwrap().permissions();
         p.set_readonly(true);
         std::fs::set_permissions(&f, p.clone()).unwrap();
-        assert!(local_denied(&f));
+        assert_eq!(local_access(&f), Access::Denied);
         p.set_readonly(false);
         std::fs::set_permissions(&f, p).unwrap();
     }
