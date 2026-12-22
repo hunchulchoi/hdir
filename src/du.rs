@@ -1146,17 +1146,19 @@ mod tests {
         write(&r.join("target/payload"), 50_000);
         fs::create_dir_all(r.join("sub/deep")).unwrap();
         write(&r.join("sub/deep/own"), 10);
+        // mklink wants the plain path, not the `\\?\` one `canonicalize` gives
+        let plain = t.path();
         let mklink = |link: PathBuf| {
             let status = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(link)
-                .arg(r.join("target"))
+                .arg(plain.join("target"))
                 .output()
                 .unwrap();
             assert!(status.status.success(), "mklink: {status:?}");
         };
-        mklink(r.join("link"));
-        mklink(r.join("sub/deep/link2"));
+        mklink(plain.join("link"));
+        mklink(plain.join("sub/deep/link2"));
         let (rows, end) = count(&r, 2);
         assert!(matches!(end, Msg::End { error: None, .. }));
         assert_eq!(by_name(&rows, "target").size, 50_000);

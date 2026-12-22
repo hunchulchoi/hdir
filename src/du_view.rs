@@ -27,6 +27,9 @@ use crate::ui::{fit_width, human_size, tail_width};
 /// that does not answer: no new one starts while that many are.
 const MAX_STUCK: usize = 2;
 
+/// A cancelled scan may run this long before it counts as stuck.
+const STUCK_AFTER: Duration = Duration::from_secs(2);
+
 /// One `tick` works about this long, so the screen keeps answering keys.
 const TICK_BUDGET: Duration = Duration::from_millis(15);
 
@@ -96,7 +99,12 @@ pub struct DuPane {
     rescroll: Option<(usize, usize)>,
     /// Scans that were dropped, whose threads may still run (stuck on a
     /// mount that does not answer).
-    lingering: Vec<std::sync::Weak<()>>,
+    lingering: Vec<(std::sync::Weak<()>, Instant)>,
+    /// A new scan was refused: an earlier one is stuck.
+    stuck: bool,
+    /// Added to the clock (tests).
+    #[cfg(test)]
+    skew: Duration,
     /// New runs come from here (tests feed them).
     #[cfg(test)]
     make_scan: Option<Box<dyn FnMut(PathBuf) -> Scan>>,
@@ -155,6 +163,9 @@ impl DuPane {
             before: None,
             rescroll: None,
             lingering: Vec::new(),
+            stuck: false,
+            #[cfg(test)]
+            skew: Duration::ZERO,
             #[cfg(test)]
             make_scan: None,
             scan: Some(scan),
@@ -239,6 +250,18 @@ impl DuPane {
         let old: Vec<&std::ffi::OsStr> = before.names.iter().map(OsString::as_os_str).collect();
         let new: Vec<&std::ffi::OsStr> = list.iter().map(|r| r.name.as_os_str()).collect();
         if new.is_empty() {
+            return;
+        }
+        if self.cursor != before.cursor {
+            // the user chose another row meanwhile: that choice stays (by
+            // name; if that entry is gone too, the rows' own order decides)
+            let chosen = self.selected().map(|r| r.name.clone());
+            self.keep = chosen.filter(|n| new.contains(&n.as_os_str()));
+            if self.keep.is_some() {
+                return;
+            }
+            let at = crate::keep::cursor(&old, self.cursor, &new, 0);
+            self.keep = Some(new[at].to_os_string());
             return;
         }
         let at = crate::keep::cursor(&old, before.cursor, &new, 0);
@@ -356,30 +379,27 @@ impl DuPane {
         self.root_errors = 0;
     }
 
-    /// Scans whose threads still run: the dropped ones and the current one
-    /// (it is dropped when a new one starts).
+    /// Dropped scans whose threads still run after [`STUCK_AFTER`] (a
+    /// scan just cancelled needs a moment to wind down: that is no sign of
+    /// a folder that does not answer).
     fn stuck_scans(&self) -> usize {
-        let current = self.scan.as_ref().is_some_and(Scan::thread_runs);
+        #[cfg(test)]
+        let now = Instant::now() + self.skew;
+        #[cfg(not(test))]
+        let now = Instant::now();
         self.lingering
             .iter()
-            .filter(|w| w.strong_count() > 0)
+            .filter(|(w, since)| {
+                w.strong_count() > 0 && now.saturating_duration_since(*since) >= STUCK_AFTER
+            })
             .count()
-            + usize::from(current)
     }
 
-    /// A new scan may start; else say why not (what is shown stays).
+    /// A new scan may start; else say why not (what is shown stays, and
+    /// the title says it until a scan starts).
     fn may_start(&mut self) -> bool {
-        if self.stuck_scans() < MAX_STUCK {
-            return true;
-        }
-        self.error = Some(
-            t(
-                "이전 계산이 멈춰 있음 (응답 없는 폴더?)",
-                "an earlier count is stuck (a folder that does not answer?)",
-            )
-            .into(),
-        );
-        false
+        self.stuck = self.stuck_scans() >= MAX_STUCK;
+        !self.stuck
     }
 
     /// `new` is the pane's scan; the old one is cancelled, and remembered
@@ -388,9 +408,9 @@ impl DuPane {
         if let Some(old) = self.scan.replace(new)
             && old.thread_runs()
         {
-            self.lingering.push(old.live());
+            self.lingering.push((old.live(), Instant::now()));
         }
-        self.lingering.retain(|w| w.strong_count() > 0);
+        self.lingering.retain(|(w, _)| w.strong_count() > 0);
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -557,13 +577,24 @@ pub fn row_text(row: &Row, total: u64, max: u64, width: usize) -> String {
     fit_width(&format!("{marker}{}{tail}", fit_width(&label, room)), width)
 }
 
+/// The title's words when new counts are refused.
+fn stuck_text() -> String {
+    t(
+        "이전 계산이 멈춰 있음 (응답 없는 폴더?)",
+        "an earlier count is stuck (a folder that does not answer?)",
+    )
+    .into()
+}
+
 fn title_text(p: &DuPane, width: usize) -> String {
     let kind = if du::ALLOCATED {
         t("할당 크기", "allocated")
     } else {
         t("실제 크기", "apparent")
     };
-    let progress = if p.running {
+    let progress = if p.stuck {
+        stuck_text()
+    } else if p.running {
         let dirs = p
             .rows
             .iter()
@@ -1355,13 +1386,12 @@ mod tests {
         assert_eq!(p.top, 20, "the same screen row");
     }
 
-    #[test]
-    fn no_third_scan_starts_while_two_stuck_ones_still_run() {
-        let (mut p, tx, _runs) = refreshable("/x");
-        tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
-        p.tick();
-        // scans that never end: their threads are held by these
-        let held: std::rc::Rc<std::cell::RefCell<Vec<Arc<()>>>> = Default::default();
+    /// Scans that never end by themselves (their threads are held by the
+    /// returned tokens); `starts` counts how many were made.
+    type Held = std::rc::Rc<std::cell::RefCell<Vec<Arc<()>>>>;
+
+    fn hanging(p: &mut DuPane) -> (Held, std::rc::Rc<std::cell::Cell<usize>>) {
+        let held = Held::default();
         let sink = held.clone();
         let starts = std::rc::Rc::new(std::cell::Cell::new(0));
         let n = starts.clone();
@@ -1373,16 +1403,90 @@ mod tests {
             sink.borrow_mut().push(token);
             scan
         }));
-        // the pane's first scan is the detached one of `fed` (not stuck)
+        (held, starts)
+    }
+
+    #[test]
+    fn quick_refreshes_are_not_refused_while_cancelled_scans_wind_down() {
+        let (mut p, tx, _runs) = refreshable("/x");
+        tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
+        p.tick();
+        let (_held, starts) = hanging(&mut p);
         for _ in 0..6 {
             p.refresh();
         }
-        assert_eq!(starts.get(), 2, "two that never end, and no third");
-        assert!(p.error.as_deref().is_some_and(|e| !e.is_empty()));
-        // one of them ends: a new scan may start
-        held.borrow_mut().pop();
+        assert_eq!(starts.get(), 6, "none was cancelled for long");
+        assert!(!p.stuck);
+    }
+
+    #[test]
+    fn no_third_scan_starts_while_two_stuck_ones_still_run_past_the_grace_period() {
+        let (mut p, tx, _runs) = refreshable("/x");
+        tx.send(files(&[("a", 40), ("b", 30)])).unwrap();
+        p.tick();
+        let (held, starts) = hanging(&mut p);
+        p.refresh();
+        p.refresh();
         p.refresh();
         assert_eq!(starts.get(), 3);
+        // the first two were cancelled long ago and still run
+        p.skew = STUCK_AFTER + Duration::from_secs(1);
+        p.refresh();
+        assert_eq!(starts.get(), 3, "refused");
+        assert!(p.stuck, "and it says so");
+        // an end of the current scan does not wipe the message
+        // one of the stuck ones ends: a new scan may start, the message goes
+        held.borrow_mut().remove(0);
+        p.refresh();
+        assert_eq!(starts.get(), 4);
+        assert!(!p.stuck);
+    }
+
+    #[test]
+    fn a_refused_navigation_says_so_and_the_message_survives_an_end() {
+        let (mut p, tx, _runs) = refreshable("/x");
+        tx.send(Msg::Listed(vec![row("d", Kind::Dir, 5, true)]))
+            .unwrap();
+        p.tick();
+        let (_held, starts) = hanging(&mut p);
+        p.refresh();
+        p.refresh();
+        p.refresh();
+        p.skew = STUCK_AFTER + Duration::from_secs(1);
+        let before = starts.get();
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(starts.get(), before, "no scan");
+        assert_eq!(p.root, PathBuf::from("/x"), "it did not go in");
+        assert!(p.stuck);
+        assert!(title_text(&p, 120).contains(&stuck_text()));
+    }
+
+    #[test]
+    fn a_cursor_moved_after_a_refresh_stays_where_the_user_put_it() {
+        let (mut p, tx, runs) = refreshable("/x");
+        tx.send(files(&[("a", 40), ("b", 30), ("c", 20), ("d", 10)]))
+            .unwrap();
+        p.tick();
+        press(&mut p, KeyCode::Down); // b
+        p.refresh();
+        press(&mut p, KeyCode::Down); // c, before the listing
+        press(&mut p, KeyCode::Down); // d
+        runs.borrow()[0]
+            .send(files(&[("a", 40), ("c", 20), ("d", 10)]))
+            .unwrap();
+        p.tick();
+        assert_eq!(here(&p), "d");
+        // the chosen entry is the one that was deleted: the rule applies
+        let (mut p, tx, runs) = refreshable("/x");
+        tx.send(files(&[("a", 40), ("b", 30), ("c", 20)])).unwrap();
+        p.tick();
+        p.refresh();
+        press(&mut p, KeyCode::Down); // b
+        runs.borrow()[0]
+            .send(files(&[("a", 40), ("c", 20)]))
+            .unwrap();
+        p.tick();
+        assert_eq!(here(&p), "c");
     }
     mod remote {
         use super::*;
