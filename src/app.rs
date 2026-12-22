@@ -11282,13 +11282,31 @@ impl App {
         )
     }
 
-    /// The second question for a server, where the delete is for good: the
-    /// red one. One line, so it wraps whole (the later lines of a red
-    /// question are cut in the middle).
-    fn ask_again_remote_dialog(msg: Vec<String>) -> Dialog {
+    /// The red question before `names` go for good on `server`. `earlier` is
+    /// what [`App::earlier_problem`] said, for the second question; it joins
+    /// the first line, the only one that wraps instead of being cut.
+    fn remote_delete_dialog(server: &str, names: &[OsString], earlier: &[String]) -> Dialog {
+        let mut msg = vec![permanent_head(names.len())];
+        for line in earlier {
+            msg[0].push(' ');
+            msg[0].push_str(line);
+        }
+        msg.extend(
+            names
+                .iter()
+                .take(5)
+                .map(|n| n.to_string_lossy().into_owned()),
+        );
+        if names.len() > 5 {
+            msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
+        }
         Dialog::danger_choice(
-            crate::i18n::t("앞 작업이 끝나지 않음", "An earlier job did not finish"),
-            vec![msg.join(" ")],
+            &crate::tr!(
+                "영구 삭제 (원격: {})",
+                "Permanent delete (remote: {})",
+                server
+            ),
+            msg,
             crate::i18n::t("삭제", "Delete"),
             crate::i18n::t("취소", "Cancel"),
         )
@@ -12927,19 +12945,6 @@ impl App {
         cwd: PathBuf,
         names: Vec<OsString>,
     ) {
-        let mut msg: Vec<String> = names
-            .iter()
-            .take(5)
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect();
-        if names.len() > 5 {
-            msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
-        }
-        let title = crate::tr!(
-            "영구 삭제 (원격: {})",
-            "Permanent delete (remote: {})",
-            session.name
-        );
         self.status = None;
         // the du pane can ask while the keys are on the other panel: the
         // delete belongs to the panel showing that server
@@ -12953,15 +12958,8 @@ impl App {
             .into_iter()
             .find(|&i| on_server(i))
             .unwrap_or(self.active);
-        msg.insert(0, permanent_head(names.len()));
-        let dialog = Dialog::danger_choice(
-            &title,
-            msg,
-            crate::i18n::t("삭제", "Delete"),
-            crate::i18n::t("취소", "Cancel"),
-        );
         self.dialog = Some((
-            dialog,
+            Self::remote_delete_dialog(&session.name, &names, &[]),
             PendingAction::RemoteDelete {
                 panel,
                 session,
@@ -14121,7 +14119,7 @@ impl App {
                 let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
                 if let Some(msg) = self.earlier_problem(&paths, Some(&session.name)) {
                     self.dialog = Some((
-                        Self::ask_again_remote_dialog(msg),
+                        Self::remote_delete_dialog(&session.name, &names, &msg),
                         PendingAction::RemoteDeleteAfterProblem {
                             panel,
                             session,
@@ -33629,8 +33627,16 @@ mod tests {
             answer_delete(&mut app);
             let (selected, message) = red_question(&app);
             assert_eq!(selected, 1, "Cancel is highlighted");
-            // one line: it wraps whole, no part of it is cut or dropped
-            assert_eq!(message.len(), 1, "{message:?}");
+            // the first line wraps whole, no part of it is cut or dropped
+            assert!(
+                message[0].starts_with(&permanent_head(1)) && message[0].contains("#1"),
+                "{message:?}"
+            );
+            assert_eq!(message[1..], ["a.txt"], "still says what goes");
+            match &app.dialog.as_ref().unwrap().0 {
+                Dialog::Choice { title, .. } => assert!(title.contains("prod"), "{title}"),
+                d => panic!("{d:?}"),
+            }
             assert!(
                 message[0].contains("download failed") && message[0].contains("그래도"),
                 "{message:?}"
