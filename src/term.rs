@@ -654,6 +654,40 @@ fn suspend_with<O: TermOps, T, R>(
     Ok((result, fresh))
 }
 
+/// Throw away what has been typed and not read yet: a program about to ask
+/// for a password must not get what was meant for hdir.
+pub fn discard_typed() {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // the terminal ssh reads, whatever stdin is
+        if let Ok(tty) = std::fs::File::open("/dev/tty") {
+            flush_input(tty.as_raw_fd());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
+        let console = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONIN$");
+        if let Ok(console) = console {
+            // SAFETY: a console input handle that stays open for the call.
+            unsafe { FlushConsoleInputBuffer(console.as_raw_handle()) };
+        }
+    }
+}
+
+/// [`discard_typed`] for the terminal open on `fd`.
+#[cfg(unix)]
+fn flush_input(fd: std::os::fd::RawFd) {
+    // SAFETY: only drops the input queued on a descriptor; a bad one is an
+    // error that changes nothing.
+    unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+}
+
 /// Temporarily leave the TUI, run `f` (e.g. `$EDITOR`), then re-enter and clear.
 pub fn suspend<T>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -694,6 +728,42 @@ mod tests {
     use ratatui::layout::{Position, Size};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[cfg(unix)]
+    #[test]
+    fn what_was_typed_ahead_is_discarded() {
+        let (mut main, mut side) = (-1, -1);
+        // SAFETY: two out parameters; the others may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut main,
+                &mut side,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "no pty");
+        let waiting = |ms| {
+            let mut p = libc::pollfd {
+                fd: side,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut p, 1, ms) == 1 }
+        };
+        // SAFETY: writing a few bytes to the descriptor just opened.
+        assert_eq!(unsafe { libc::write(main, b"yes\n".as_ptr().cast(), 4) }, 4);
+        assert!(waiting(5000), "it is there");
+        flush_input(side);
+        assert!(!waiting(0), "and gone");
+        // SAFETY: both were opened above and are closed once.
+        unsafe {
+            libc::close(main);
+            libc::close(side);
+        }
+    }
 
     type Log = Rc<RefCell<Vec<&'static str>>>;
 
