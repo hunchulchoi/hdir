@@ -1439,26 +1439,55 @@ mod tests {
         assert_eq!(crate::ndjson::parse_count(), after_first);
     }
 
-    #[test]
-    fn follow_view_json_cached_and_fresh_frames_match() {
+    /// Frames as text and as "lit" cells, with the cache used or bypassed.
+    fn frames(p: &mut FollowPane, bypass: bool) -> (Vec<String>, Vec<bool>) {
+        p.core.no_json_cache = bypass;
+        let a = draw(p, 80, 12);
+        let (_, lit) = cell_bgs(p, 80, 12);
+        (a, lit)
+    }
+
+    fn mixed_pane() -> FollowPane {
         let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
         feed(&mut p, &json_lines(6));
         feed(&mut p, "plain text row 3\n");
+        p
+    }
+
+    #[test]
+    fn follow_view_json_cached_and_fresh_frames_match() {
+        let mut p = mixed_pane();
         p.core.set_filter("level=info").unwrap();
         settle(&mut p);
         p.core.search("row 3");
-        let first = draw(&mut p, 80, 12);
-        let cached = draw(&mut p, 80, 12);
-        assert_eq!(first, cached);
-        let (_, lit_a) = cell_bgs(&mut p, 80, 12);
-        let mut q = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
-        feed(&mut q, &json_lines(6));
-        feed(&mut q, "plain text row 3\n");
-        q.core.set_filter("level=info").unwrap();
-        settle(&mut q);
-        q.core.search("row 3");
-        let (_, lit_b) = cell_bgs(&mut q, 80, 12);
-        assert_eq!(lit_a, lit_b);
+        let cached = frames(&mut p, false);
+        let again = frames(&mut p, false);
+        assert_eq!(cached, again);
+        // the reference parses every line itself, past the cache
+        let reference = frames(&mut p, true);
+        assert_eq!(cached, reference);
+        assert!(cached.0.join("\n").contains("row 3"));
+    }
+
+    #[test]
+    fn follow_view_json_cached_frames_match_when_shown_lines_are_not_adjacent() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        let text: String = (0..40)
+            .map(|i| {
+                let lvl = if i % 3 == 0 { "error" } else { "info" };
+                format!("{{\"level\":\"{lvl}\",\"msg\":\"row {i}\"}}\nplain {i}\n")
+            })
+            .collect();
+        feed(&mut p, &text);
+        p.core.set_filter("level=error").unwrap();
+        settle(&mut p);
+        for _ in 0..4 {
+            p.core.scroll_down(1);
+            let cached = frames(&mut p, false);
+            let reference = frames(&mut p, true);
+            assert_eq!(cached, reference);
+        }
+        assert!(p.core.shown_len() > 12);
     }
 
     #[test]
@@ -1479,5 +1508,8 @@ mod tests {
         let rows = draw(&mut p, 80, 12).join("\n");
         assert!(rows.contains("half done"), "{rows}");
         assert!(p.core.json_cache_len() <= n + 1);
+        feed(&mut p, "{\"msg\":\"open");
+        draw(&mut p, 80, 12);
+        assert!(!p.core.json_cached_seq(p.core.next_line_seq() - 1));
     }
 }

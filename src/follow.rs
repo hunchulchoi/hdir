@@ -102,6 +102,9 @@ pub struct Follow {
     filter: Option<(String, LineFilter)>,
     /// Parsed visible lines by number (see `prime_json`).
     json_cache: std::collections::HashMap<u64, Option<crate::ndjson::JsonLine>>,
+    /// Tests: leave the cache empty, so the view parses every line itself.
+    #[cfg(test)]
+    pub no_json_cache: bool,
     /// Render JSON object lines as colored one-line summaries (auto for `.jsonl`/`.ndjson`,
     /// toggled with `ToggleJson`).
     pub json_mode: bool,
@@ -189,6 +192,8 @@ impl Follow {
             cur_w: 0,
             filter: None,
             json_cache: std::collections::HashMap::new(),
+            #[cfg(test)]
+            no_json_cache: false,
             json_mode: false,
             scan_low: None,
             query: None,
@@ -527,6 +532,11 @@ impl Follow {
     /// reused), a line still being written is left out, so an entry is
     /// valid until the line is evicted, and a follower is replaced as a whole.
     pub fn prime_json(&mut self, top: usize, count: usize) {
+        #[cfg(test)]
+        if self.no_json_cache {
+            self.json_cache.clear();
+            return;
+        }
         let end = top.saturating_add(count).min(self.shown.len());
         let seqs: Vec<u64> = (top.min(end)..end).map(|i| self.shown[i]).collect();
         self.json_cache.retain(|k, _| seqs.binary_search(k).is_ok());
@@ -553,6 +563,18 @@ impl Follow {
     /// not looked at, `Some(None)` if it is not a JSON object.
     pub fn json_entry(&self, i: usize) -> Option<Option<&crate::ndjson::JsonLine>> {
         self.json_cache.get(self.shown.get(i)?).map(Option::as_ref)
+    }
+
+    /// Whether the line with this number is in the parse cache.
+    #[cfg(test)]
+    pub fn json_cached_seq(&self, seq: u64) -> bool {
+        self.json_cache.contains_key(&seq)
+    }
+
+    /// The number the next line will get (tests).
+    #[cfg(test)]
+    pub fn next_line_seq(&self) -> u64 {
+        self.next_seq()
     }
 
     /// Lines in the parse cache.
