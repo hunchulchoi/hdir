@@ -7,6 +7,7 @@ use hdir::config;
 use hdir::key_hints;
 use hdir::startup::{self, Prepared};
 use hdir::term;
+use hdir::ttyguard;
 use ratatui::crossterm::event::{self, Event};
 use std::cell::RefCell;
 
@@ -28,6 +29,8 @@ fn main() -> ExitCode {
 
 fn run_app(app: &mut App) -> anyhow::Result<()> {
     term::install_panic_hook();
+    // before the first read of the terminal
+    ttyguard::install();
     // before the screen: the terminal is asked for key release events (the
     // key list of a held Alt/Ctrl) as it is set up
     term::set_keyboard_enhancement(
@@ -41,6 +44,7 @@ fn run_app(app: &mut App) -> anyhow::Result<()> {
     app.enable_auto_refresh();
 
     let result = run(&mut terminal, app);
+    ttyguard::close();
     // the quit key and a termination signal both end up here (`run` returns
     // on either); hook commands have their own process groups, so the
     // terminal's signals would not reach them
@@ -57,7 +61,8 @@ fn run(
     let mut dirty = true;
     // key releases and modifiers alone are set aside (see `burst::Filter`)
     let filter = RefCell::new(Filter::<Event>::default());
-    let raw_poll = || event::poll(Duration::ZERO);
+    // every wait in crossterm goes through `ttyguard`
+    let raw_poll = || ttyguard::poll(|| event::poll(Duration::ZERO));
     let is_noise = |e: &Event| key_hints::is_noise(e);
     let mut poll = || {
         filter
@@ -77,11 +82,18 @@ fn run(
         // not answers to it (a paste, a key held down)
         let queued_before_draw = dirty && poll()?;
         if dirty {
-            terminal.draw(|f| app.draw(f))?;
+            if let Err(e) = terminal.draw(|f| app.draw(f)) {
+                // a terminal that is gone is no error: end as for a signal
+                if ttyguard::gone() {
+                    continue;
+                }
+                return Err(e.into());
+            }
             dirty = false;
         }
         // a key found by the poll above waits in the filter: no wait for it
-        let waiting = poll()? || (event::poll(Duration::from_millis(50))? && poll()?);
+        let waiting =
+            poll()? || (ttyguard::poll(|| event::poll(Duration::from_millis(50)))? && poll()?);
         // what was set aside goes to the app first: it keeps the order
         for ev in filter.borrow_mut().take_noise() {
             dirty |= app.handle_event(ev);
@@ -96,6 +108,14 @@ fn run(
                 &mut poll,
                 &mut || filter.borrow_mut().read(&mut event::read),
                 &mut |ev, burst| {
+                    // once hdir is ending nothing is handled: no key of a
+                    // burst cut short may answer a question
+                    if term::termination_requested() {
+                        return Step {
+                            dirty: false,
+                            stop: true,
+                        };
+                    }
                     for noise in filter.borrow_mut().take_noise() {
                         app.handle_event(noise);
                     }
@@ -117,6 +137,10 @@ fn run(
                 dirty |= app.handle_event(ev);
             }
             dirty |= r?;
+        }
+        // nothing gets the terminal once hdir is ending
+        if term::termination_requested() {
+            continue;
         }
         let suspended = app.has_pending_edit()
             || app.has_pending_shell()
