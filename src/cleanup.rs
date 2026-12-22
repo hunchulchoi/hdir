@@ -117,7 +117,7 @@ impl Reason {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub path: PathBuf,
     /// `None`: not known (a folder).
@@ -129,8 +129,17 @@ pub struct Candidate {
     pub cloud_only: bool,
     /// What [`recheck`] compares against.
     seen: Stamp,
-    /// For a duplicate: the kept file's, and the SHA-256 both had.
-    kept: Option<(Stamp, Hash)>,
+    /// For a duplicate, or an unfinished download with an identical copy
+    /// that stays: that copy, what it was, and the SHA-256 both had.
+    kept: Option<Kept>,
+}
+
+/// The copy of a candidate that is not offered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    path: PathBuf,
+    seen: Stamp,
+    hash: Hash,
 }
 
 /// Which file a path was, and in what state.
@@ -167,8 +176,16 @@ pub struct Report {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
-    Listed { entries: usize },
-    Hashing { path: PathBuf, read: u64, size: u64 },
+    /// The folder [`Scan::spawn_in`] found; `None`: there is none.
+    Folder(Option<PathBuf>),
+    Listed {
+        entries: usize,
+    },
+    Hashing {
+        path: PathBuf,
+        read: u64,
+        size: u64,
+    },
 }
 
 const PARTIAL: &[&str] = &[
@@ -521,10 +538,12 @@ fn unpacked_beside(
     let stop = || cancel.load(Ordering::Relaxed) || started.elapsed() > allowed;
     // a parser that panics on one archive costs that archive only
     let looked = catch_unwind(AssertUnwindSafe(|| {
-        let index = (access.index)(path, kind, &stop).ok();
-        let seen = index.as_ref().map_or(0, |i| i.seen);
-        let holds = index.is_some_and(|i| holds(&i, &folder, &stop));
-        (seen, holds)
+        crate::term::quiet_panic(|| {
+            let index = (access.index)(path, kind, &stop).ok();
+            let seen = index.as_ref().map_or(0, |i| i.seen);
+            let holds = index.is_some_and(|i| holds(&i, &folder, &stop));
+            (seen, holds)
+        })
     }));
     let spent = started.elapsed();
     let Ok((seen, holds)) = looked else {
@@ -789,7 +808,9 @@ fn by_hash<'a>(
 #[derive(Default)]
 struct Duplicates {
     /// The extra copies, with the file kept for each.
-    extra: HashMap<PathBuf, (PathBuf, Stamp, Hash)>,
+    extra: HashMap<PathBuf, Kept>,
+    /// The same for unfinished copies, which are offered as that.
+    partial: HashMap<PathBuf, Kept>,
     /// Every name of a kept file.
     kept: HashSet<PathBuf>,
     /// Files a same-size file could not be compared with: any of them may be
@@ -923,12 +944,19 @@ fn duplicates(
             };
             // deleting one of several names frees nothing; an unfinished
             // one is offered as that
-            let extra = all
-                .iter()
-                .filter(|e| e.id != keep.id && !e.linked && !is_partial(e));
+            let extra = all.iter().filter(|e| e.id != keep.id && !e.linked);
             for e in extra {
-                out.extra
-                    .insert(e.path.clone(), (keep.path.clone(), keep.stamp(), hash));
+                let kept = Kept {
+                    path: keep.path.clone(),
+                    seen: keep.stamp(),
+                    hash,
+                };
+                let map = if is_partial(e) {
+                    &mut out.partial
+                } else {
+                    &mut out.extra
+                };
+                map.insert(e.path.clone(), kept);
             }
             out.kept.extend(
                 all.iter()
@@ -1004,8 +1032,9 @@ fn unchanged(path: &Path, seen: &Stamp, gone: Stale, changed: Stale) -> Result<(
 }
 
 /// Ask again, just before deleting `c`, whether it is still what was listed:
-/// the same file of the same size and time. A duplicate and its kept file are
-/// read again and must both still have the hash of the scan; an extracted
+/// the same file of the same size and time. A duplicate (or an unfinished
+/// download with an identical copy) and its kept file are read again and must
+/// both still have the hash of the scan; an extracted
 /// archive is compared with its folder again. It reads files, so call it off
 /// the UI thread.
 pub fn recheck(c: &Candidate, cancel: &AtomicBool) -> Result<(), Stale> {
@@ -1026,29 +1055,12 @@ fn recheck_steps(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<
         return Err(Stale::Cancelled);
     }
     unchanged(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
+    if let Some(kept) = &c.kept {
+        return same_copy(c, kept, cancel, access);
+    }
     match &c.reason {
-        Reason::Duplicate { kept } => {
-            let Some((seen, hash)) = &c.kept else {
-                return Err(Stale::KeptChanged);
-            };
-            unchanged(kept, seen, Stale::KeptGone, Stale::KeptChanged)?;
-            let read = |path: &Path, seen: &Stamp, gone, changed| match digest(
-                path,
-                seen,
-                seen.len,
-                cancel,
-                &mut |_| {},
-                access,
-            ) {
-                Ok(Digest::Done(now)) if now == *hash => Ok(()),
-                Ok(Digest::Cloud) => Err(Stale::CloudOnly),
-                Ok(Digest::Cancelled) => Err(Stale::Cancelled),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
-                _ => Err(changed),
-            };
-            read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
-            read(kept, seen, Stale::KeptGone, Stale::KeptChanged)
-        }
+        // never without the copy to compare with
+        Reason::Duplicate { .. } => Err(Stale::KeptChanged),
         Reason::Extracted { folder } => {
             if fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
                 return Err(Stale::CloudOnly);
@@ -1060,6 +1072,32 @@ fn recheck_steps(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<
         }
         _ => Ok(()),
     }
+}
+
+/// Read `c` and its kept copy again: both must still have the hash.
+fn same_copy(
+    c: &Candidate,
+    kept: &Kept,
+    cancel: &AtomicBool,
+    access: &Access,
+) -> Result<(), Stale> {
+    unchanged(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)?;
+    let read = |path: &Path, seen: &Stamp, gone, changed| match digest(
+        path,
+        seen,
+        seen.len,
+        cancel,
+        &mut |_| {},
+        access,
+    ) {
+        Ok(Digest::Done(now)) if now == kept.hash => Ok(()),
+        Ok(Digest::Cloud) => Err(Stale::CloudOnly),
+        Ok(Digest::Cancelled) => Err(Stale::Cancelled),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
+        _ => Err(changed),
+    };
+    read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
+    read(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)
 }
 
 /// Look at `root`. `Ok(None)`: cancelled.
@@ -1109,13 +1147,15 @@ fn scan_with(
         .filter(|e| !e.linked && !dups.kept.contains(&e.path) && !dups.held.contains(&e.path))
         .filter_map(|e| {
             let (reason, kept) = match dups.extra.get(&e.path) {
-                Some((path, seen, hash)) => (
-                    Reason::Duplicate { kept: path.clone() },
-                    Some((*seen, *hash)),
+                Some(k) => (
+                    Reason::Duplicate {
+                        kept: k.path.clone(),
+                    },
+                    Some(k.clone()),
                 ),
                 None => (
                     classify(e, now, options, cancel, access, &mut budget)?,
-                    None,
+                    dups.partial.get(&e.path).cloned(),
                 ),
             };
             Some(Candidate {
@@ -1175,6 +1215,24 @@ impl Scan {
         Self::spawn_running(move |cancel, progress| scan(&root, now, &options, cancel, progress))
     }
 
+    /// [`Scan::spawn`] of the folder `find` answers with, asked on the worker
+    /// (the UI thread never waits for it). `Progress::Folder` tells it first;
+    /// with no folder the scan ends at once as cancelled.
+    pub fn spawn_in(
+        find: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+        now: SystemTime,
+        options: Options,
+    ) -> Self {
+        Self::spawn_running(move |cancel, progress| {
+            let root = find();
+            progress(Progress::Folder(root.clone()));
+            match root {
+                Some(root) => scan(&root, now, &options, cancel, progress),
+                None => Ok(None),
+            }
+        })
+    }
+
     /// [`Scan::spawn`] of any scan; a panic in it arrives as `Failed`.
     fn spawn_running(
         run: impl FnOnce(&AtomicBool, &mut dyn FnMut(Progress)) -> io::Result<Option<Report>>
@@ -1224,6 +1282,24 @@ impl Scan {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// A scan fed by hand, and a look at whether it was cancelled.
+    #[cfg(test)]
+    pub(crate) fn detached(rx: Receiver<Msg>) -> (Self, Probe) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probe = Probe(Arc::clone(&cancel));
+        (Self { rx, cancel }, probe)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct Probe(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl Probe {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -2567,5 +2643,57 @@ mod tests {
         assert!(texts[2].contains("크기") || texts[2].contains("sizes"));
         assert!(texts[4].contains("123"));
         assert!(texts.iter().all(|t| !t.is_empty() && !t.contains('\n')));
+    }
+    #[test]
+    fn recheck_of_an_unfinished_copy_needs_the_copy_that_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let whole = file(t.path(), "영상 'a'.zip", b"same content", SETTLED);
+        file(t.path(), "영상 'a'.zip.part", b"same content", SETTLED);
+        let r = run(t.path());
+        assert_eq!(names(&r, Kind::Unfinished), ["영상 'a'.zip.part"]);
+        let c = only(&r);
+        assert_eq!(check(&c), Ok(()));
+        // the same size and time, other bytes
+        rewrite(&whole, b"other content");
+        assert_eq!(check(&c), Err(Stale::KeptChanged));
+        rewrite(&whole, b"same content");
+        assert_eq!(check(&c), Ok(()));
+        fs::remove_file(&whole).unwrap();
+        assert_eq!(check(&c), Err(Stale::KeptGone));
+    }
+
+    #[test]
+    fn recheck_of_identical_unfinished_files_needs_the_newest() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.part", b"same content", 9 * DAY);
+        let newest = file(t.path(), "b.part", b"same content", SETTLED);
+        let r = run(t.path());
+        let c = r.groups[0]
+            .items
+            .iter()
+            .find(|c| c.path.ends_with("a.part"))
+            .cloned()
+            .unwrap();
+        assert_eq!(check(&c), Ok(()));
+        fs::remove_file(&newest).unwrap();
+        assert_eq!(check(&c), Err(Stale::KeptGone));
+    }
+
+    #[test]
+    fn an_archive_parser_is_run_with_its_panic_expected() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "bad.zip", b"zip", 200 * DAY);
+        folder(t.path(), "bad", HOUR);
+        let mut access = Access::real();
+        let seen = std::cell::Cell::new(false);
+        let index = |_: &Path, _: archive::Kind, _: &dyn Fn() -> bool| -> Result<Index, String> {
+            seen.set(crate::term::panic_is_expected());
+            panic!("parser");
+        };
+        access.index = &index;
+        let r = scan_access(t.path(), &access, &mut |_| {});
+        assert!(seen.get());
+        assert_eq!(r.skipped, 1);
+        assert!(!crate::term::panic_is_expected(), "reset after the panic");
     }
 }

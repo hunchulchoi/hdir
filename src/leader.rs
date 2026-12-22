@@ -316,6 +316,8 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::ToggleHidden => ("숨김 파일", "Hidden files"),
         A::ToggleMode => ("모드 전환", "Mode"),
         A::DiskUsage => ("디스크 사용량", "Disk usage"),
+        A::CleanDownloads => ("다운로드 정리", "Clean Downloads"),
+        A::CleanFolder => ("이 폴더 정리", "Clean this folder"),
         A::FollowLog => ("로그 따라가기", "Follow log"),
         A::CompareFiles => ("파일 비교", "Compare files"),
         A::CompareDirs => ("폴더 비교", "Compare folders"),
@@ -454,6 +456,12 @@ fn panel_menu() -> Group {
             vec![
                 act('m', A::Monitor),
                 act('d', A::DiskUsage),
+                named(
+                    'j',
+                    A::CleanDownloads,
+                    "다운로드 정리",
+                    "Clean up Downloads",
+                ),
                 act('b', A::SystemMonitor),
                 act('k', A::Docker),
                 act('u', A::Services),

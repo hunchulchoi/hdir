@@ -12,6 +12,7 @@ pub mod burst;
 pub mod checksum;
 pub mod classic;
 pub mod cleanup;
+pub mod cleanup_view;
 pub mod cli;
 pub mod clipboard;
 pub mod clock;

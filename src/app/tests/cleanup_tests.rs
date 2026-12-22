@@ -1,0 +1,849 @@
+//! HDIR-255: the Downloads cleanup view. Every folder here is a temporary one
+//! and every trash a fake one.
+
+use super::*;
+use crate::cleanup::{Group, Kind, Msg, Probe, Report, Scan};
+use crate::cleanup_view::CleanupView;
+use crate::i18n::{Lang, with_lang};
+use crate::trash::RestoreResult;
+use ::trash::TrashItem;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+const DAY: u64 = 24 * 60 * 60;
+const OLD: &str = "오래된 '문서'.txt";
+const DMG: &str = "set up.dmg";
+const PART: &str = "영상.mp4.part";
+const KEPT: &str = "report.pdf";
+const COPY: &str = "report (1).pdf";
+
+fn put(dir: &Path, name: &str, data: &str, days: u64) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, data).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(days * DAY))
+        .unwrap();
+    p
+}
+
+/// A Downloads folder with one item of each kind but "extracted".
+fn downloads() -> TempDir {
+    let d = tempfile::tempdir().unwrap();
+    put(d.path(), PART, "half", 3);
+    put(d.path(), KEPT, "same pdf", 9);
+    put(d.path(), COPY, "same pdf", 3);
+    put(d.path(), DMG, "installer", 3);
+    put(d.path(), OLD, "old", 200);
+    d
+}
+
+fn inject(app: &mut App, dir: &Path) {
+    let dir = dir.to_path_buf();
+    app.downloads_dir = Arc::new(move || Some(dir.clone()));
+}
+
+fn settle_scan(app: &mut App) {
+    let start = Instant::now();
+    while app.cleanup.as_ref().is_some_and(CleanupView::scanning) {
+        assert!(start.elapsed() < Duration::from_secs(20), "scan timed out");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Until the delete is over, its result is told and the folder read again.
+fn settle_delete(app: &mut App) {
+    let start = Instant::now();
+    while app.cleanup_deleting() || app.task.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "delete timed out"
+        );
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.tick();
+    settle_scan(app);
+}
+
+fn opened() -> (TempDir, TempDir, App, Fake) {
+    let (t, mut app, fake) = fixture_trash();
+    let d = downloads();
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    (t, d, app, fake)
+}
+
+fn view(app: &App) -> &CleanupView {
+    app.cleanup.as_ref().expect("the view is open")
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+fn listed(app: &App) -> Vec<String> {
+    view(app)
+        .candidates()
+        .iter()
+        .map(|c| name_of(&c.path))
+        .collect()
+}
+
+fn selected(app: &App) -> Vec<String> {
+    view(app).selected().iter().map(|p| name_of(p)).collect()
+}
+
+/// Put the cursor on the row of `name`.
+fn go_to(app: &mut App, name: &str) {
+    press(app, KeyCode::Home);
+    for _ in 0..40 {
+        if view(app).current_path().is_some_and(|p| name_of(p) == name) {
+            return;
+        }
+        press(app, KeyCode::Down);
+    }
+    panic!("no row {name}: {:?}", listed(app));
+}
+
+fn mark(app: &mut App, name: &str) {
+    go_to(app, name);
+    press(app, KeyCode::Char(' '));
+}
+
+fn screen_at(app: &mut App, w: u16, h: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..h {
+        let mut skip = false;
+        for x in 0..w {
+            if std::mem::take(&mut skip) {
+                continue;
+            }
+            let s = buf[(x, y)].symbol();
+            out.push_str(s);
+            skip = unicode_width::UnicodeWidthStr::width(s) > 1;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn confirm_text(app: &App) -> String {
+    match &app.dialog {
+        Some((Dialog::Confirm { message, .. }, PendingAction::CleanupTrash { .. })) => {
+            message.join("\n")
+        }
+        other => panic!("no cleanup question: {other:?}"),
+    }
+}
+
+#[test]
+fn downloads_opens_grouped_with_nothing_preselected() {
+    let (_t, d, app, fake) = opened();
+    let mut names = listed(&app);
+    names.sort();
+    let mut want = vec![PART, COPY, DMG, OLD];
+    want.sort();
+    assert_eq!(names, want);
+    assert!(selected(&app).is_empty());
+    assert_eq!(fake.count(), 0);
+    assert!(d.path().join(DMG).exists());
+}
+
+#[test]
+fn the_leader_menu_and_the_palette_open_it() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let d = downloads();
+    inject(&mut app, d.path());
+    for c in ['\\', 'x', 'j'] {
+        press(&mut app, KeyCode::Char(c));
+    }
+    settle_scan(&mut app);
+    assert_eq!(listed(&app).len(), 4);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.cleanup.is_none());
+    for lang in [Lang::Ko, Lang::En] {
+        with_lang(lang, || {
+            let p = crate::palette::Palette::open(&app.settings.keymap, false, &[]);
+            let all: Vec<Action> = p.rows_shown().iter().map(|e| e.action).collect();
+            assert!(all.contains(&Action::CleanDownloads));
+            assert!(all.contains(&Action::CleanFolder));
+        });
+    }
+}
+
+#[test]
+fn this_folder_is_the_active_panels_own() {
+    let d = downloads();
+    let mut app = App::with_trash(
+        d.path().to_path_buf(),
+        d.path().to_path_buf(),
+        Arc::new(FakeTrash::new()),
+    );
+    app.panel_action(Action::CleanFolder);
+    settle_scan(&mut app);
+    assert_eq!(listed(&app).len(), 4);
+}
+
+#[test]
+fn a_remote_or_archive_panel_is_refused_for_this_folder() {
+    let (t, mut app, _fake) = fixture_trash();
+    let session =
+        crate::testutil::session(crate::testutil::FakeCmd::new(|_| crate::testutil::ok("")));
+    app.panels[0].set_location(Location::Remote(session), "/srv".into());
+    app.panel_action(Action::CleanFolder);
+    assert!(app.cleanup.is_none());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("로컬 폴더에서만"), "{status}");
+    let zip = t.path().join("a.zip");
+    let session = Arc::new(crate::archive_io::ArchiveSession::new(
+        zip,
+        crate::archive::Kind::Zip,
+    ));
+    app.panels[0].set_location(Location::Archive(session), PathBuf::from("/"));
+    with_lang(Lang::En, || {
+        app.panel_action(Action::CleanFolder);
+        let status = app.status.clone().unwrap();
+        assert!(status.contains("only works for local folders"), "{status}");
+    });
+    assert!(app.cleanup.is_none());
+}
+
+#[test]
+fn without_a_downloads_folder_it_says_so() {
+    let (_t, mut app, _fake) = fixture_trash();
+    app.downloads_dir = Arc::new(|| None);
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("다운로드 폴더가 없음"), "{screen}");
+}
+
+#[test]
+fn space_toggles_an_item_and_a_the_group_under_the_cursor() {
+    let (_t, d, mut app, _fake) = opened();
+    put(d.path(), "b.dmg", "more", 3);
+    press(&mut app, KeyCode::Esc);
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    mark(&mut app, DMG);
+    assert_eq!(selected(&app), [DMG]);
+    mark(&mut app, DMG);
+    assert!(selected(&app).is_empty());
+    go_to(&mut app, DMG);
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(selected(&app), ["b.dmg", DMG]);
+    let screen = screen_at(&mut app, 100, 30);
+    assert!(screen.contains("2개 선택 · 13B"), "{screen}");
+    press(&mut app, KeyCode::Char('a'));
+    assert!(selected(&app).is_empty());
+    // one of them selected: the key takes the rest
+    mark(&mut app, DMG);
+    go_to(&mut app, "b.dmg");
+    press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert_eq!(selected(&app), ["b.dmg", DMG]);
+}
+
+#[test]
+fn the_kept_file_is_shown_and_cannot_be_selected() {
+    let (_t, _d, mut app, _fake) = opened();
+    let screen = screen_at(&mut app, 100, 30);
+    assert!(screen.contains("남김"), "{screen}");
+    mark(&mut app, KEPT);
+    assert!(selected(&app).is_empty());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("남길 파일"), "{status}");
+    go_to(&mut app, KEPT);
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(selected(&app), [COPY], "the group, not the kept file");
+}
+
+#[test]
+fn enter_goes_to_the_item_in_the_panel_and_leaves_the_view() {
+    let (_t, d, mut app, _fake) = opened();
+    go_to(&mut app, OLD);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.cleanup.is_none());
+    settle(&mut app);
+    assert_eq!(app.panels[0].cwd, d.path());
+    assert_eq!(name_at(&app, 0), OLD);
+}
+
+#[test]
+fn delete_with_nothing_selected_asks_nothing() {
+    let (_t, _d, mut app, fake) = opened();
+    go_to(&mut app, DMG);
+    for code in [KeyCode::F(8), KeyCode::Delete] {
+        press(&mut app, code);
+        assert!(app.dialog.is_none());
+        assert!(app.status.clone().unwrap().contains("선택"));
+    }
+    assert_eq!(fake.count(), 0);
+}
+
+#[test]
+fn delete_asks_then_trashes_and_undo_brings_them_back() {
+    let (_t, d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    press(&mut app, KeyCode::Delete);
+    let text = confirm_text(&app);
+    assert!(text.contains("2개 · 12B"), "{text}");
+    assert!(text.contains("휴지통"), "{text}");
+    assert!(!text.contains("클라우드"), "{text}");
+    assert_eq!(fake.count(), 0, "not before the answer");
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 2);
+    let mut left = listed(&app);
+    left.sort();
+    let mut want = vec![PART, COPY];
+    want.sort();
+    assert_eq!(left, want);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("2개 이동"), "{status}");
+    assert!(selected(&app).is_empty());
+    press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 0);
+    assert!(d.path().join(DMG).exists() && d.path().join(OLD).exists());
+    assert_eq!(listed(&app).len(), 4, "read again after the undo");
+}
+
+#[test]
+fn saying_no_leaves_everything() {
+    let (_t, _d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none() && app.task.is_none());
+    assert_eq!(fake.count(), 0);
+    assert_eq!(selected(&app), [DMG]);
+}
+
+#[test]
+fn what_changed_between_the_scan_and_the_delete_stays() {
+    let (_t, d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    mark(&mut app, COPY);
+    press(&mut app, KeyCode::F(8));
+    fs::write(d.path().join(OLD), "written since the scan").unwrap();
+    // the copy's original leaves: the copy is now the only one
+    fs::remove_file(d.path().join(KEPT)).unwrap();
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(fake.names(), [DMG]);
+    assert!(d.path().join(OLD).exists() && d.path().join(COPY).exists());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("1개 이동"), "{status}");
+    assert!(status.contains("2개 남김"), "{status}");
+    assert!(status.contains("그 뒤에 바뀜 1"), "{status}");
+    assert!(status.contains("남길 파일이 없음 1"), "{status}");
+}
+
+/// A trash that waits inside `delete` until the test says so.
+struct Gated {
+    inner: Fake,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    panic: bool,
+}
+
+impl TrashBackend for Gated {
+    fn delete(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Result<(), String>)> {
+        assert!(!self.panic, "trash worker dies");
+        let _ = self.entered.send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        self.inner.delete(paths)
+    }
+    fn list(&self) -> Result<Vec<TrashEntry>, String> {
+        self.inner.list()
+    }
+    fn list_items(&self) -> Result<Vec<TrashItem>, String> {
+        self.inner.list_items()
+    }
+    fn restore(&self, items: &[TrashEntry]) -> RestoreResult {
+        self.inner.restore(items)
+    }
+    fn purge(&self, items: &[TrashEntry]) -> Result<(), String> {
+        self.inner.purge(items)
+    }
+    fn open_os_trash(&self) -> Result<(), String> {
+        self.inner.open_os_trash()
+    }
+    fn supports_view(&self) -> bool {
+        true
+    }
+}
+
+fn gated(panic: bool) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let d = downloads();
+    let fake: Fake = Arc::new(FakeTrash::new());
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let trash = Arc::new(Gated {
+        inner: fake.clone(),
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+        panic,
+    });
+    let mut app = App::with_trash(d.path().to_path_buf(), d.path().to_path_buf(), trash);
+    app.panel_action(Action::CleanFolder);
+    settle_scan(&mut app);
+    (d, app, fake, entered, release)
+}
+
+fn start_delete_of_two(app: &mut App) {
+    mark(app, DMG);
+    mark(app, OLD);
+    press(app, KeyCode::F(8));
+    press(app, KeyCode::Enter);
+    assert!(app.cleanup_deleting());
+}
+
+fn wait_entered(app: &mut App, entered: &mpsc::Receiver<()>) {
+    let start = Instant::now();
+    while entered.try_recv().is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never started");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn esc_while_deleting_leaves_what_is_not_yet_moved() {
+    let (d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.cleanup.is_some(), "Esc stops the delete, not the view");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 1);
+    assert_eq!(
+        [DMG, OLD]
+            .iter()
+            .filter(|n| d.path().join(n).exists())
+            .count(),
+        1
+    );
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("취소"), "{status}");
+}
+
+#[test]
+fn a_delete_goes_on_and_is_told_when_the_view_is_closed() {
+    let (_d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.cleanup.is_none() && app.running);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 2);
+    assert!(app.status.clone().unwrap().contains("2개 이동"));
+}
+
+#[test]
+fn a_delete_worker_that_dies_is_a_failure() {
+    let (_d, mut app, fake, _entered, _release) = gated(true);
+    start_delete_of_two(&mut app);
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 0);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("정리 작업이 중단됨"), "{status}");
+}
+
+#[test]
+fn a_trash_that_fails_deletes_nothing_for_good() {
+    let (_t, d, mut app, fake) = opened();
+    for name in [DMG, OLD] {
+        fake.fail_paths
+            .lock()
+            .unwrap()
+            .insert(d.path().join(name), "no trash on this disk".into());
+    }
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert!(d.path().join(DMG).exists() && d.path().join(OLD).exists());
+    assert!(app.job.is_none() && app.dialog.is_none());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("no trash on this disk"), "{status}");
+    assert!(status.contains("0개 이동"), "{status}");
+}
+
+#[test]
+fn shift_f8_never_deletes_for_good_here() {
+    let (_t, d, mut app, _fake) = opened();
+    mark(&mut app, DMG);
+    press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+    assert!(app.dialog.is_none() && app.job.is_none());
+    assert!(d.path().join(DMG).exists());
+}
+
+fn detached(app: &mut App) -> (mpsc::Sender<Msg>, Probe) {
+    let (tx, rx) = mpsc::channel();
+    let (scan, probe) = Scan::detached(rx);
+    app.cleanup = Some(CleanupView::new(scan));
+    (tx, probe)
+}
+
+#[test]
+fn esc_while_scanning_cancels_the_worker_and_closes() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let (tx, probe) = detached(&mut app);
+    tx.send(Msg::Progress(crate::cleanup::Progress::Listed {
+        entries: 7,
+    }))
+    .unwrap();
+    assert!(app.tick());
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("항목 7개"), "{screen}");
+    tx.send(Msg::Progress(crate::cleanup::Progress::Hashing {
+        path: "/x/큰 파일.iso".into(),
+        read: 1024,
+        size: 2048,
+    }))
+    .unwrap();
+    app.tick();
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("큰 파일.iso"), "{screen}");
+    assert!(!probe.cancelled());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.cleanup.is_none());
+    assert!(probe.cancelled());
+}
+
+#[test]
+fn a_scan_worker_that_leaves_without_a_word_is_a_failure() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let (tx, _probe) = detached(&mut app);
+    drop(tx);
+    assert!(app.tick());
+    assert!(!view(&app).scanning());
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("검사 실패"), "{screen}");
+}
+
+/// A report as the engine makes it, with these changes.
+fn report_of(app: &App, change: impl Fn(&mut crate::cleanup::Candidate)) -> Report {
+    let mut items = view(app).candidates();
+    items.iter_mut().for_each(change);
+    let mut groups: Vec<Group> = Vec::new();
+    for c in items {
+        let kind = c.reason.kind();
+        if groups.last().is_none_or(|g| g.kind != kind) {
+            groups.push(Group {
+                kind,
+                items: Vec::new(),
+                total_size: 0,
+                unknown_sizes: 0,
+            });
+        }
+        let g = groups.last_mut().unwrap();
+        g.total_size += c.size.unwrap_or(0);
+        g.unknown_sizes += usize::from(c.size.is_none());
+        g.items.push(c);
+    }
+    Report {
+        groups,
+        skipped: 3,
+        cloud_only: 2,
+    }
+}
+
+fn show(app: &mut App, report: Report) {
+    let (tx, _probe) = detached(app);
+    tx.send(Msg::Done(report)).unwrap();
+    app.tick();
+}
+
+#[test]
+fn cloud_only_items_are_marked_and_the_question_counts_them() {
+    let (_t, _d, mut app, _fake) = opened();
+    let report = report_of(&app, |c| c.cloud_only = c.reason.kind() == Kind::Installer);
+    show(&mut app, report);
+    let screen = screen_at(&mut app, 100, 30);
+    assert!(screen.contains("[클라우드]"), "{screen}");
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    press(&mut app, KeyCode::F(8));
+    let text = confirm_text(&app);
+    assert!(text.contains("1개는 클라우드에만"), "{text}");
+    assert!(text.contains("클라우드 사본도 삭제"), "{text}");
+    assert!(text.contains("공간은 거의 늘지 않음"), "{text}");
+}
+
+#[test]
+fn what_the_scan_left_out_is_said_in_both_languages() {
+    let (_t, _d, mut app, _fake) = opened();
+    let screen = screen_at(&mut app, 100, 30);
+    assert!(!screen.contains("검사하지 못한"), "{screen}");
+    let report = report_of(&app, |_| {});
+    show(&mut app, report);
+    for (lang, skipped, cloud) in [
+        (
+            Lang::Ko,
+            "검사하지 못한 파일 3개",
+            "클라우드에만 있어 중복 비교를 안 한 파일 2개",
+        ),
+        (
+            Lang::En,
+            "3 files could not be checked",
+            "2 files are only in the cloud",
+        ),
+    ] {
+        with_lang(lang, || {
+            for w in [100, 60] {
+                let screen = screen_at(&mut app, w, 30);
+                let flat = screen.replace('\n', " ");
+                for part in [skipped, cloud] {
+                    for word in part.split(' ') {
+                        assert!(flat.contains(word), "{w}: {word}\n{screen}");
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn zip_of(path: &Path, name: &str, data: &[u8], days: u64) {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    z.start_file(name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    z.write_all(data).unwrap();
+    let f = z.finish().unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(days * DAY))
+        .unwrap();
+}
+
+#[test]
+fn every_reason_is_readable_at_100_and_60_columns_in_both_languages() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let d = downloads();
+    zip_of(&d.path().join("자료 모음.zip"), "a.txt", b"abc", 3);
+    fs::create_dir(d.path().join("자료 모음")).unwrap();
+    fs::write(d.path().join("자료 모음/a.txt"), "abc").unwrap();
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    for (lang, words) in [
+        (
+            Lang::Ko,
+            [
+                "끝나지 않은 다운로드",
+                "중복",
+                "내용은 비교 안 함",
+                "설치 파일",
+                "200일",
+                "0개 선택",
+                "남김",
+            ],
+        ),
+        (
+            Lang::En,
+            [
+                "Unfinished download",
+                "Duplicates",
+                "not the content",
+                "Installer",
+                "200 days",
+                "0 selected",
+                "keep",
+            ],
+        ),
+    ] {
+        with_lang(lang, || {
+            for w in [100u16, 60] {
+                let screen = screen_at(&mut app, w, 40);
+                // a wrapped reason reads on: join the lines' words
+                let flat: String = screen.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                for word in words {
+                    assert!(flat.contains(word), "{w}: {word}\n{screen}");
+                }
+                for name in [PART, COPY, DMG, KEPT] {
+                    assert!(screen.contains(name), "{w}: {name}\n{screen}");
+                }
+                println!("--- {w} columns\n{screen}");
+            }
+        });
+    }
+}
+
+#[test]
+fn names_are_cleaned_and_a_small_terminal_does_not_break() {
+    let (_t, _d, mut app, _fake) = opened();
+    let report = report_of(&app, |c| {
+        let name = format!("아주 긴 한글 이름 \u{202e}txt.exe\n{}", "가".repeat(60));
+        c.path = c.path.with_file_name(name);
+    });
+    show(&mut app, report);
+    for w in [100u16, 60, 24, 8, 1] {
+        for h in [30u16, 6, 2, 1] {
+            let screen = screen_at(&mut app, w, h);
+            assert!(!screen.contains('\u{202e}'), "{screen}");
+        }
+    }
+}
+
+#[test]
+fn a_long_list_scrolls_with_the_cursor() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..60 {
+        put(d.path(), &format!("f{i:02}.dmg"), &"x".repeat(i + 1), 3);
+    }
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    screen_at(&mut app, 80, 20);
+    press(&mut app, KeyCode::End);
+    let screen = screen_at(&mut app, 80, 20);
+    assert!(screen.contains("f59.dmg"), "{screen}");
+    assert!(!screen.contains("f00.dmg"), "{screen}");
+    press(&mut app, KeyCode::PageUp);
+    press(&mut app, KeyCode::Home);
+    let screen = screen_at(&mut app, 80, 20);
+    assert!(screen.contains("f00.dmg"), "{screen}");
+}
+
+#[test]
+fn quitting_stops_a_cleanup_delete() {
+    let (_d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    app.terminate();
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    assert!(app.finish_jobs(Duration::from_secs(20)));
+    assert_eq!(fake.count(), 1);
+}
+
+#[test]
+fn a_running_job_refuses_the_delete() {
+    let (_t, _d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    let (_tx, rx) = mpsc::channel();
+    app.task = Some(BgTask {
+        rx,
+        kind: BgKind::Trash,
+    });
+    press(&mut app, KeyCode::F(8));
+    assert!(app.dialog.is_none());
+    assert!(app.status.clone().unwrap().contains("작업 진행 중"));
+    assert_eq!(fake.count(), 0);
+}
+
+#[test]
+fn the_help_tells_the_keys_in_both_languages() {
+    with_lang(Lang::Ko, || {
+        let text = crate::screen::cleanup_help_lines().join("\n");
+        assert!(
+            text.contains("다운로드 정리") && text.contains("F8"),
+            "{text}"
+        );
+    });
+    with_lang(Lang::En, || {
+        let text = crate::screen::cleanup_help_lines().join("\n");
+        assert!(text.contains("Clean up Downloads"), "{text}");
+    });
+    let km = crate::keymap::Keymap::preset("mdir").unwrap();
+    let all = crate::screen::help_lines(&km).join("\n");
+    assert!(all.contains("다운로드 정리"));
+    let _ = Ordering::Relaxed;
+}
+
+#[test]
+fn after_a_delete_that_failed_it_asks_again_as_f8_does() {
+    let (_t, d, mut app, fake) = opened();
+    fake.fail_paths
+        .lock()
+        .unwrap()
+        .insert(d.path().join(DMG), "busy".into());
+    mark(&mut app, DMG);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    fake.fail_paths.lock().unwrap().clear();
+    mark(&mut app, DMG);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        &app.dialog,
+        Some((
+            Dialog::Choice { selected: 0, .. },
+            PendingAction::CleanupTrashAfterProblem { .. }
+        ))
+    ));
+    // a second Enter cancels
+    press(&mut app, KeyCode::Enter);
+    assert!(app.task.is_none() && !app.cleanup_deleting());
+    assert_eq!(fake.count(), 0);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(fake.names(), [DMG]);
+}
+
+#[test]
+fn help_opens_over_the_view_and_returns_to_it() {
+    let (_t, _d, mut app, _fake) = opened();
+    press(&mut app, KeyCode::F(1));
+    assert!(app.screen.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.screen.is_none() && app.cleanup.is_some());
+}
+
+#[test]
+fn esc_in_the_panel_stops_a_delete_whose_view_was_closed() {
+    let (_d, mut app, fake, entered, release) = gated(false);
+    start_delete_of_two(&mut app);
+    wait_entered(&mut app, &entered);
+    press(&mut app, KeyCode::Char('q'));
+    press(&mut app, KeyCode::Esc);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    settle_delete(&mut app);
+    assert_eq!(fake.count(), 1);
+}
+
+/// macOS: Ctrl+Z only opens the Finder trash, so the result must not
+/// promise more.
+#[test]
+fn where_undo_only_opens_finder_the_result_says_so() {
+    let d = downloads();
+    let fake: Fake = Arc::new(FakeTrash::mac());
+    let dir = d.path().to_path_buf();
+    let mut app = App::with_trash(dir.clone(), dir, fake.clone());
+    app.panel_action(Action::CleanFolder);
+    settle_scan(&mut app);
+    mark(&mut app, DMG);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert!(!d.path().join(DMG).exists());
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("Finder 휴지통"), "{status}");
+    assert!(!status.contains("Ctrl+Z 되돌리기"), "{status}");
+}

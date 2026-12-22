@@ -128,6 +128,13 @@ pub enum Action {
     /// it showed only the listening ports.
     #[serde(alias = "ports")]
     Monitor,
+    /// Look for what could be cleaned up in the Downloads folder (HDIR-255):
+    /// the cleanup view. No default key: the leader menu `\ x j` or the
+    /// palette.
+    CleanDownloads,
+    /// The cleanup view for the active panel's own (local) folder. No
+    /// default key: the palette.
+    CleanFolder,
     /// Suspend hdir and run btop (htop, top) on the terminal; on a server
     /// panel it runs there over `ssh -t`. No default key: the leader menu
     /// `\ x b` or the palette.
