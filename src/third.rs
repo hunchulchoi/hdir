@@ -142,7 +142,8 @@ pub fn context_commands(
         rows.push((key, label));
     }
     if let (Some(lead), Some(menu)) = (leader.keys.first(), leader.menu_for(s.ctx)) {
-        // the F-key digits repeat the rows above
+        // the F-key digits are left to the popup: the rows above show what
+        // the F keys do here, and ten more would push the letters out
         let own = menu.items.iter().filter(|i| !i.fkey);
         for item in own.filter(|i| offered(&i.node, refused)) {
             rows.push((format!("{lead} {}", item.key), item.text()));

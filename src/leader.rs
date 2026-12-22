@@ -3,7 +3,7 @@
 //! the Ctrl and Alt chords first. This module is pure: the menu tree, the
 //! default menus, the config merge and the navigation state machine. The app
 //! glue is `app/leader_glue.rs`; the popup is drawn by
-//! [`crate::key_hints::render_box`].
+//! [`crate::key_hints::render_box_with_head`].
 
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};

@@ -52,12 +52,12 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                // some terminals report Shift+d as `d` and the modifier
-                NavKey::Char(if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
-                })
+                // some terminals report Shift+d as `d` and the modifier: the
+                // capital entry, where there is one
+                let capital = c.to_ascii_uppercase();
+                let shifted = key.modifiers.contains(KeyModifiers::SHIFT)
+                    && nav.group(root).get(capital).is_some();
+                NavKey::Char(if shifted { capital } else { c })
             }
             _ => NavKey::Other,
         };
@@ -69,7 +69,7 @@ impl App {
                     // the question opened just now: keys pasted or typed
                     // ahead behind the menu keys must not answer it (the
                     // palette's guard), and the repeat of a held menu key is
-                    // not typed into it
+                    // not typed into it, where the terminal reports repeats
                     self.palette_ran_at = Some(Instant::now());
                     self.held_no = Some(key.code);
                 }
