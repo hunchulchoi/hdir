@@ -32,6 +32,9 @@ pub struct LoadResult {
     pub result: Listing,
     /// The order the listing was put in (on the worker, not the UI thread).
     pub sorted: crate::panel::Sort,
+    /// The read failed although the folder is there, or may be (no
+    /// permission, a drive that does not answer). Local folders only.
+    pub still_there: bool,
 }
 
 /// The disk space of a local folder that was listed (load `id` of panel
@@ -290,6 +293,10 @@ fn pump(inner: &Arc<Inner>) {
                 Err(crate::i18n::t("디렉터리 읽기 실패", "Failed to read directory").to_string())
             });
             let local_ok = req.source == 0 && result.is_ok();
+            let still_there = req.source == 0
+                && result.is_err()
+                && !std::fs::metadata(crate::platform::exact(&req.dir))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             if let Ok(mut st) = inner.state.lock() {
                 let current = st.slots.get(&key).is_some_and(|s| s.epoch == epoch);
                 if !current {
@@ -305,6 +312,7 @@ fn pump(inner: &Arc<Inner>) {
                     dir: req.dir,
                     result,
                     sorted: req.sort,
+                    still_there,
                 });
                 if local_ok {
                     let _ = inner.space_tx.send((key, req.id, dir));
