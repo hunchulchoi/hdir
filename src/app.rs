@@ -6288,8 +6288,8 @@ impl App {
             danger = true;
             lines.push(
                 crate::i18n::t(
-                    "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
-                    "Permissions or owners are being changed, or a link is being made. Quitting cancels it and waits up to 5 seconds; what it has already changed is not undone, and work on a server may go on there.",
+                    "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 멈추도록 요청하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
+                    "Permissions or owners are being changed, or a link is being made. Quitting asks it to stop and waits up to 5 seconds; what it has already changed is not undone, and work on a server may go on there.",
                 )
                 .into(),
             );
