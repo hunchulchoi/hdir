@@ -168,6 +168,8 @@ impl App {
         if let Some(v) = &self.viewer {
             return v.input.is_none();
         }
+        // the results list types no text: `handle_search_key` only looks
+        // keys up (`typing_text` lists it too, for AltGr characters)
         if self.search.is_some() {
             return true;
         }

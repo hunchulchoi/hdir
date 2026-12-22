@@ -329,6 +329,71 @@ fn the_box_in_both_languages_at_80x24_and_60x18() {
 }
 
 #[test]
+fn the_box_is_centred_whole_and_framed_at_80x24_and_60x18() {
+    for (w, h) in [(80u16, 24u16), (60, 18)] {
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                let (_t, mut app) = fixture();
+                press(&mut app, KeyCode::Char('ㅇ'));
+                let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                t.draw(|f| app.draw(f)).unwrap();
+                let buf = t.backend().buffer().clone();
+                let at = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+                let shown = drawn(&mut app, w, h);
+                // the box's corners: no other corner is on these rows
+                let corner = |y: u16, set: &[&str]| -> Vec<u16> {
+                    (0..w)
+                        .filter(|&x| set.contains(&at(x, y).as_str()))
+                        .collect()
+                };
+                let top = (0..h)
+                    .find(|&y| {
+                        corner(y, &["┌", "╭"]).len() == 1 && corner(y, &["┐", "╮"]).len() == 1
+                    })
+                    .expect(&shown);
+                let (l, r) = (corner(top, &["┌", "╭"])[0], corner(top, &["┐", "╮"])[0]);
+                let bottom = (top + 1..h)
+                    .find(|&y| ["└", "╰"].contains(&at(l, y).as_str()))
+                    .expect(&shown);
+                assert!(
+                    ["┘", "╯"].contains(&at(r, bottom).as_str()),
+                    "{w}x{h}\n{shown}"
+                );
+                for y in top + 1..bottom {
+                    assert_eq!(
+                        (at(l, y), at(r, y)),
+                        ("│".into(), "│".into()),
+                        "{w}x{h} row {y}\n{shown}"
+                    );
+                }
+                // the title on the top edge, the hint on the bottom one, three
+                // lines inside (the \\ menu works on the panel)
+                // (a wide character's second cell is not a character: read the
+                // rows as drawn)
+                let row = |y: u16| {
+                    shown
+                        .lines()
+                        .nth(y as usize)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let title = crate::i18n::t("한글 입력 상태", "Korean input is on");
+                let hint = crate::i18n::t("Esc/Enter: 닫기", "Esc/Enter: close");
+                assert!(row(top).contains(title), "{w}x{h}\n{shown}");
+                assert!(row(bottom).contains(hint), "{w}x{h}\n{shown}");
+                assert_eq!(bottom - top, 4, "{w}x{h}\n{shown}");
+                // centred, give or take one
+                assert!(l.abs_diff(w - 1 - r) <= 1, "{w}x{h}: {l} .. {r}");
+                assert!(
+                    top.abs_diff(h - 1 - bottom) <= 1,
+                    "{w}x{h}: {top} .. {bottom}"
+                );
+            });
+        }
+    }
+}
+
+#[test]
 fn the_box_says_nothing_of_digits_without_a_menu_and_no_latin_for_a_syllable() {
     with_lang(Lang::Ko, || {
         let (_t, mut app) = quit_asked();
@@ -416,4 +481,91 @@ fn the_palette_and_the_help_search_keep_jamo() {
     app.panel_action(Action::Help);
     hit(&mut app, "ㅇㅂ");
     assert_eq!(app.screen.as_ref().unwrap().query, "ㅇㅂ");
+}
+
+#[test]
+fn rename_and_the_jumps_keep_jamo() {
+    for action in [Action::Rename, Action::FileJump, Action::DirJump] {
+        let (_t, mut app) = fixture();
+        select_down(&mut app);
+        app.panel_action(action);
+        hit(&mut app, "ㅇ");
+        assert_eq!(notice(&app), None, "{action:?}");
+    }
+}
+
+#[test]
+fn the_tree_search_keeps_jamo_and_the_tree_itself_shows_the_box() {
+    let (_t, mut app) = fixture();
+    slow(&mut app);
+    app.panel_action(Action::Tree);
+    assert!(app.tree.is_some());
+    hit(&mut app, "ㅇ");
+    assert_eq!(notice(&app), Some('ㅇ'));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(notice(&app), None);
+    app.tree.as_mut().unwrap().search_open();
+    hit(&mut app, "ㅇ");
+    assert_eq!(notice(&app), None);
+}
+
+// ---- a job while the box is open
+
+/// A copy of `a.txt` onto one that is there: the job asks.
+fn copy_that_asks() -> (TempDir, App) {
+    let (tmp, mut app) = fixture_job();
+    fs::write(tmp.path().join("dst/a.txt"), "OLD").unwrap();
+    app.panels[1].reload();
+    select_down(&mut app);
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    (tmp, app)
+}
+
+#[test]
+fn a_job_question_that_comes_under_the_box_is_not_answered_by_closing_it() {
+    let (tmp, mut app) = copy_that_asks();
+    slow(&mut app);
+    // as the program sets it (startup)
+    app.ask_guard = Duration::from_millis(400);
+    hit(&mut app, "ㅇ");
+    assert_eq!(notice(&app), Some('ㅇ'));
+    wait(&mut app, "the question", |a| {
+        matches!(a.dialog, Some((_, PendingAction::Conflict)))
+    });
+    assert_eq!(notice(&app), Some('ㅇ'), "the box stays over it");
+    // the Enter that closes the box does not answer the question
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(notice(&app), None);
+    assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+    // nor does a key that would, right after
+    press(&mut app, KeyCode::Char('o'));
+    assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+        "OLD"
+    );
+}
+
+#[test]
+fn a_job_that_ends_under_the_box_leaves_it_open_and_esc_only_closes_it() {
+    let (tmp, mut app) = fixture_job();
+    slow(&mut app);
+    select_down(&mut app);
+    press(&mut app, KeyCode::F(5));
+    press(&mut app, KeyCode::Enter);
+    hit(&mut app, "ㅇ");
+    assert_eq!(notice(&app), Some('ㅇ'));
+    wait_job(&mut app);
+    assert_eq!(
+        notice(&app),
+        Some('ㅇ'),
+        "the end of a job does not close it"
+    );
+    assert!(tmp.path().join("dst/a.txt").exists());
+    let cursor = app.panels[0].cursor;
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(notice(&app), None);
+    assert!(app.dialog.is_none() && app.running);
+    assert_eq!(app.panels[0].cursor, cursor);
 }
