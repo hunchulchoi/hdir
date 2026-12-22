@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Operating system used to pick a default terminal command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,18 +378,27 @@ impl Launcher for SystemLauncher {
 fn wait_for_key(prompt: &str) {
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
     use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-    print!("{prompt}");
-    let _ = std::io::stdout().flush();
+    // `writeln!`, not `println!`: the terminal can be gone
+    let mut out = std::io::stdout();
+    let _ = write!(out, "{prompt}");
+    let _ = out.flush();
     if enable_raw_mode().is_err() {
         return;
     }
-    while let Ok(ev) = event::read() {
-        if matches!(&ev, Event::Key(k) if k.kind != KeyEventKind::Release) {
-            break;
+    // waits in steps: a signal or a terminal that is gone ends it too
+    while !crate::term::stop_requested() {
+        match crate::ttyguard::poll(|| event::poll(Duration::from_millis(100))) {
+            Ok(false) => {}
+            Ok(true) => match event::read() {
+                Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => break,
+                Ok(_) => {}
+                Err(_) => break,
+            },
+            Err(_) => break,
         }
     }
     let _ = disable_raw_mode();
-    println!();
+    let _ = writeln!(out);
 }
 
 #[cfg(all(test, unix))]

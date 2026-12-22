@@ -14025,13 +14025,17 @@ impl App {
                 }
                 if dest.exists() {
                     self.dialog = Some((
-                        Dialog::confirm(
+                        // starts on Cancel: the Enter that accepted the name
+                        // must not go on to replace a file for good
+                        Dialog::danger_choice(
                             crate::i18n::t("덮어쓰기 확인", "Overwrite archive?"),
                             vec![crate::tr!(
-                                "이미 존재하는 파일을 덮어쓸까요? {}",
-                                "Overwrite existing file? {}",
+                                "이미 있는 파일을 덮어씁니다 · 되돌릴 수 없습니다: {}",
+                                "An existing file will be replaced · cannot be undone: {}",
                                 dest.display()
                             )],
+                            crate::i18n::t("덮어쓰기", "Overwrite"),
+                            crate::i18n::t("취소", "Cancel"),
                         ),
                         PendingAction::PackOverwrite {
                             sources,
@@ -14049,7 +14053,7 @@ impl App {
                     dest,
                     kind,
                 },
-                DialogResult::Confirmed,
+                DialogResult::Chosen(0),
             ) => {
                 self.start_pack(sources, dest, kind, true);
             }
@@ -27133,6 +27137,81 @@ mod tests {
 
     mod pack_archive {
         use super::*;
+
+        /// Alt+F5 on f.txt with the name of an archive that exists, accepted.
+        fn over_an_existing_archive() -> (TempDir, App, PathBuf) {
+            let (t, mut app) = fixture();
+            let dest = t.path().join("old.zip");
+            fs::write(&dest, "OLD").unwrap();
+            app.dialog = Some((
+                Dialog::input("pack", "to", &dest.to_string_lossy()),
+                PendingAction::Pack {
+                    sources: vec![t.path().join("f.txt")],
+                    dest_dir: t.path().to_path_buf(),
+                },
+            ));
+            perm_delete::use_fake_time(&mut app);
+            press(&mut app, KeyCode::Enter);
+            (t, app, dest)
+        }
+
+        fn highlighted(app: &App) -> usize {
+            match &app.dialog {
+                Some((
+                    Dialog::Choice {
+                        danger: true,
+                        selected,
+                        options,
+                        message,
+                        ..
+                    },
+                    PendingAction::PackOverwrite { .. },
+                )) => {
+                    assert_eq!(options, &["덮어쓰기", "취소"]);
+                    assert!(message[0].contains("old.zip"), "{message:?}");
+                    *selected
+                }
+                d => panic!("expected the red overwrite question: {d:?}"),
+            }
+        }
+
+        #[test]
+        fn enter_alone_never_overwrites_an_archive() {
+            for keys in [
+                vec![KeyCode::Enter],
+                vec![KeyCode::Esc],
+                vec![KeyCode::Char('n')],
+                // too quick: a paste, not a decision
+                vec![KeyCode::Char('y'), KeyCode::Enter, KeyCode::Esc],
+            ] {
+                let (_t, mut app, dest) = over_an_existing_archive();
+                assert_eq!(highlighted(&app), 1, "Cancel");
+                for k in &keys {
+                    press(&mut app, *k);
+                }
+                assert!(app.dialog.is_none() && app.pack.is_none(), "{keys:?}");
+                assert_eq!(fs::read_to_string(&dest).unwrap(), "OLD", "{keys:?}");
+            }
+        }
+
+        #[test]
+        fn choosing_overwrite_replaces_the_archive() {
+            for choose in [KeyCode::Char('y'), KeyCode::Left] {
+                let (_t, mut app, dest) = over_an_existing_archive();
+                press(&mut app, choose);
+                assert_eq!(highlighted(&app), 0, "{choose:?} only moves there");
+                assert!(app.pack.is_none());
+                perm_delete::later(crate::dialog::SETTLE_MS);
+                press(&mut app, KeyCode::Enter);
+                let start = Instant::now();
+                while app.pack.is_some() {
+                    app.tick_pack();
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(fs::read(&dest).unwrap().starts_with(b"PK"), "{choose:?}");
+            }
+        }
 
         #[test]
         fn pack_creates_zip_in_other_panel_and_refuses_remote() {
