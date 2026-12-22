@@ -11,6 +11,7 @@ pub mod assoc;
 pub mod burst;
 pub mod checksum;
 pub mod classic;
+pub mod cleanup;
 pub mod cli;
 pub mod clipboard;
 pub mod clock;
