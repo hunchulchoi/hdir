@@ -4974,6 +4974,7 @@ impl App {
             .map(|query| crate::tree::FuzzySpec {
                 query,
                 root: tree.root.clone(),
+                gather: crate::tree::GATHER_PERIOD,
             });
         let folded = tree.search_folded().map(str::to_string).unwrap_or_default();
         if self.walkers_live.load(SeqCst) >= TREE_WALKERS {

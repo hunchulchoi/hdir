@@ -1805,13 +1805,10 @@ struct Top {
     pending: HashMap<PathBuf, u32>,
 }
 
-/// How long a fuzzy search gathers hits before it hands them over (ms), and
-/// how many it holds at most before it does so at once.
-static GATHER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(50);
-
-fn gather_period() -> std::time::Duration {
-    std::time::Duration::from_millis(GATHER_MS.load(std::sync::atomic::Ordering::Relaxed))
-}
+/// How long a fuzzy search gathers hits before it hands them over
+/// ([`FuzzySpec::gather`]), and how many it holds at most before it does so
+/// at once.
+pub const GATHER_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
 const GATHER_HITS: usize = 256;
 
 /// What the last try to hand over hits came to.
@@ -1990,7 +1987,7 @@ struct Gatherer {
 }
 
 impl Gatherer {
-    fn start(shared: Arc<FuzzyShared>) -> Gatherer {
+    fn start(shared: Arc<FuzzyShared>, period: std::time::Duration) -> Gatherer {
         use std::sync::atomic::Ordering::Relaxed;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&done);
@@ -1998,7 +1995,7 @@ impl Gatherer {
             .name("hdir-tree-gather".into())
             .spawn(move || {
                 while !flag.load(Relaxed) {
-                    std::thread::park_timeout(gather_period());
+                    std::thread::park_timeout(period);
                     if flag.load(Relaxed) {
                         break;
                     }
@@ -2159,6 +2156,8 @@ pub struct FuzzySpec {
     pub query: crate::fuzzy::Query,
     /// The folder the candidates' paths are below (the tree's root).
     pub root: PathBuf,
+    /// How long hits are gathered before they go out ([`GATHER_PERIOD`]).
+    pub gather: std::time::Duration,
 }
 
 /// [`find`] for a fuzzy query (`env.folded` is not used): each folder is
@@ -2187,6 +2186,7 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
         found: Default::default(),
         stopped: Default::default(),
     });
+    let period = fuzzy.as_ref().map_or(GATHER_PERIOD, |(s, _)| s.gather);
     let fz = fuzzy.map(|(spec, send)| {
         Arc::new(FuzzyShared::new(
             Arc::clone(&shared),
@@ -2196,7 +2196,7 @@ fn run_find(env: &FindEnv, send: FindSend, fuzzy: Option<(&FuzzySpec, FuzzySend)
         ))
     });
     // the gatherer hands over a fuzzy search's hits while it walks
-    let mut gatherer = fz.as_ref().map(|f| Gatherer::start(Arc::clone(f)));
+    let mut gatherer = fz.as_ref().map(|f| Gatherer::start(Arc::clone(f), period));
     let flush = || match &fz {
         Some(f) => !matches!(f.try_flush(), Handed::Closed),
         None => shared.flush_now(),
@@ -5788,6 +5788,7 @@ mod tests {
         let spec = FuzzySpec {
             query: crate::fuzzy::Query::parse(text),
             root: root.to_path_buf(),
+            gather: GATHER_PERIOD,
         };
         let sum = find_fuzzy(
             &env,
@@ -5925,6 +5926,7 @@ mod tests {
         let spec = FuzzySpec {
             query: crate::fuzzy::Query::parse("zq"),
             root: root.to_path_buf(),
+            gather: GATHER_PERIOD,
         };
         let sum = find_fuzzy(&env, &spec, Arc::new(|_: FindBatch| Delivery::Sent));
         assert!(sum.cancelled && !sum.capped, "{sum:?}");
@@ -5995,6 +5997,7 @@ mod tests {
         FuzzySpec {
             query: crate::fuzzy::Query::parse(text),
             root: root.to_path_buf(),
+            gather: GATHER_PERIOD,
         }
     }
 
@@ -6014,13 +6017,24 @@ mod tests {
     fn fuzzy_find_gathers_its_hits_instead_of_a_batch_per_folder() {
         let t = many_matches(300);
         let root = t.path();
-        let (env, _) = fuzzy_env(root, &root.join("h"), 1000);
+        let (mut env, _) = fuzzy_env(root, &root.join("h"), 1000);
+        // a slow disk: how long the walk takes must not decide the count
+        let inner = Arc::clone(&env.device);
+        env.device = Arc::new(move |p: &Path| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            inner(p)
+        });
         let rx = Receiver::new(true);
-        let sum = find_fuzzy(&env, &fuzzy_spec(root, "zqm"), rx.send());
+        let mut spec = fuzzy_spec(root, "zqm");
+        // no period ends in this search: only the number gathered (and the
+        // end) hands hits over
+        spec.gather = std::time::Duration::from_secs(3600);
+        let sum = find_fuzzy(&env, &spec, rx.send());
         assert_eq!(sum.found, 300);
         assert_eq!(rx.hits.lock().unwrap().len(), 300);
         let batches = rx.batches.load(Ordering::SeqCst);
-        assert!(batches * 10 <= 300, "{batches} batches for 300 hits");
+        // one at GATHER_HITS, and one with the rest at the end
+        assert_eq!(batches, 2, "batches for 300 hits");
     }
 
     #[test]
@@ -6056,7 +6070,9 @@ mod tests {
         let root = t.path();
         let (env, counts) = fuzzy_env(root, &root.join("h"), 5);
         let rx = Receiver::new(false);
-        let (spec, send) = (fuzzy_spec(root, "zqm"), rx.send());
+        let (mut spec, send) = (fuzzy_spec(root, "zqm"), rx.send());
+        // only the end hands over: never between a match and its eviction
+        spec.gather = std::time::Duration::from_secs(3600);
         let worker = std::thread::spawn(move || find_fuzzy(&env, &spec, send));
         until("walked", || {
             counts.matched.load(Ordering::SeqCst) >= 60
@@ -6199,7 +6215,6 @@ mod tests {
     #[test]
     fn fuzzy_find_delivers_every_hit_before_it_returns_even_when_the_gatherer_is_mid_send() {
         for full in [false, true] {
-            GATHER_MS.store(1, Ordering::SeqCst);
             let t = many_matches(100);
             let root = t.path();
             let (mut env, _) = fuzzy_env(root, &root.join("h"), 1000);
@@ -6233,7 +6248,8 @@ mod tests {
                 ev.lock().unwrap().push(format!("batch {}", b.hits.len()));
                 Delivery::Sent
             });
-            let spec = fuzzy_spec(root, "zqm");
+            let mut spec = fuzzy_spec(root, "zqm");
+            spec.gather = std::time::Duration::from_millis(1);
             let ev = Arc::clone(&events);
             let sum = std::thread::spawn(move || {
                 let sum = find_fuzzy(&env, &spec, send);
@@ -6242,7 +6258,6 @@ mod tests {
             })
             .join()
             .unwrap();
-            GATHER_MS.store(50, Ordering::SeqCst);
             assert_eq!(sum.found, 100);
             let events = events.lock().unwrap().clone();
             assert_eq!(
