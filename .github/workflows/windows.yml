@@ -23,7 +23,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      # skips the one test that differs on the hosted Server image (HDIR-237)
+      # for tests that can only differ on the hosted Server image (none now)
       HDIR_HOSTED_WINDOWS_RUNNER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

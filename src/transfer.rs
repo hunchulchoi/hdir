@@ -9457,6 +9457,26 @@ mod windows_place_tests {
         assert!(o.status.success(), "{o:?}");
     }
 
+    /// `grant` for this user is the only rule of the folder `d`.
+    ///
+    /// `/inheritance:r` alone does not do that everywhere: in a folder whose
+    /// rules are not marked as inherited automatically (the temporary folder
+    /// of GitHub's runners) it keeps what `d` got from there as rules of its
+    /// own, and `d` hands down all that is needed (HDIR-237).
+    fn only_mine(d: &Path, grant: &str) {
+        let me = std::env::var("USERNAME").unwrap();
+        let d = d.as_os_str();
+        icacls(&[d, "/inheritance:r".as_ref()]);
+        // SYSTEM, Administrators
+        for who in ["*S-1-5-18", "*S-1-5-32-544", &me] {
+            icacls(&[d, "/remove".as_ref(), who.as_ref()]);
+        }
+        // (the owner may still set rules)
+        icacls(&[d, "/grant".as_ref(), format!("{me}:{grant}").as_ref()]);
+        let sddl = crate::platform::test_sddl(Path::new(d));
+        assert_eq!(sddl.matches("(A;").count(), 1, "{sddl}");
+    }
+
     use crate::platform::test_lets_everyone_in as everyone;
 
     fn shared(t: &Path) -> PathBuf {
@@ -9628,14 +9648,7 @@ mod windows_place_tests {
     /// keeps rules too (HDIR-129, HDIR-137).
     #[test]
     fn a_folder_that_hands_down_too_little_makes_received_items_yours() {
-        if std::env::var_os("HDIR_HOSTED_WINDOWS_RUNNER").is_some() {
-            // the hosted Windows Server runner gives no warning for (CI)-only
-            // folders; win11 runs it in full (HDIR-237)
-            eprintln!("SKIPPED: GitHub-hosted Windows runner (HDIR-237)");
-            return;
-        }
         let t = tempfile::tempdir().unwrap();
-        let me = format!("{}:(F)", std::env::var("USERNAME").unwrap());
         for (name, everyone_gets) in [
             ("dirs", "*S-1-1-0:(CI)(F)"),
             ("files", "*S-1-1-0:(OI)(F)"),
@@ -9643,14 +9656,8 @@ mod windows_place_tests {
         ] {
             let d = t.path().join(name);
             fs::create_dir(&d).unwrap();
-            icacls(&[
-                d.as_os_str(),
-                "/inheritance:r".as_ref(),
-                "/grant".as_ref(),
-                me.as_ref(),
-                "/grant".as_ref(),
-                everyone_gets.as_ref(),
-            ]);
+            only_mine(&d, "(F)");
+            icacls(&[d.as_os_str(), "/grant".as_ref(), everyone_gets.as_ref()]);
             let st = local_stage(&d).unwrap();
             let item = st.path().join("item");
             fs::create_dir(&item).unwrap();
@@ -9708,17 +9715,11 @@ mod windows_place_tests {
     /// nothing down: what is received there is still this user's to use.
     #[test]
     fn items_in_a_folder_that_hands_no_rules_down_stay_usable() {
-        for grant in ["F", "(CI)(F)"] {
+        for grant in ["(F)", "(CI)(F)"] {
             let t = tempfile::tempdir().unwrap();
             let d = t.path().join("own");
             fs::create_dir(&d).unwrap();
-            let user = format!("{}:{grant}", std::env::var("USERNAME").unwrap());
-            icacls(&[
-                d.as_os_str(),
-                "/inheritance:r".as_ref(),
-                "/grant:r".as_ref(),
-                user.as_ref(),
-            ]);
+            only_mine(&d, grant);
             for name in ["file", "dir"] {
                 let st = local_stage(&d).unwrap();
                 if name == "dir" {
