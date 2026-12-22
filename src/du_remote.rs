@@ -1286,15 +1286,12 @@ mod tests {
             // the script takes its last branch and starts it on the folder)
             let secs = 100_000 + std::process::id() % 50_000;
             let shim = t.path().join("du");
-            std::fs::write(
+            crate::testutil::write_script(
                 &shim,
-                format!("#!/bin/sh\ncase \"$*\" in */dev/null) exit 1;; esac\nexec sleep {secs}\n"),
-            )
-            .unwrap();
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in */dev/null) exit 1;; esac\nexec sleep {secs}\n"
+                ),
+            );
             let work = tempfile::tempdir().unwrap();
             let cmd = du_cmd(work.path().as_os_str().as_encoded_bytes());
             let path = format!(

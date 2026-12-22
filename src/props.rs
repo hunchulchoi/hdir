@@ -650,12 +650,9 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
                     Err(why) => f.archive_note = Some(why),
                 }
             }
-            if meta.len() <= PROPS_HASH_LIMIT {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                if let Ok(Some(d)) = crate::checksum::hash_file(&p, &cancel, |_| {}) {
-                    f.sha256 = Some(d.sha256);
-                    f.md5 = Some(d.md5);
-                }
+            if let Ok(Some(d)) = crate::checksum::hash_small_file(&p, PROPS_HASH_LIMIT) {
+                f.sha256 = Some(d.sha256);
+                f.md5 = Some(d.md5);
             }
         }
         _ => {}
@@ -1550,6 +1547,18 @@ mod tests {
             let f = collect(&p).unwrap();
             assert_eq!(f.content.as_deref(), Some("Text"));
         });
+    }
+
+    #[test]
+    fn collect_hashes_files_up_to_the_limit_only() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        for (len, hashed) in [(PROPS_HASH_LIMIT, true), (PROPS_HASH_LIMIT + 1, false)] {
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            let f = collect(&p).unwrap();
+            assert_eq!(f.sha256.is_some(), hashed, "{len}");
+            assert_eq!(f.md5.is_some(), hashed, "{len}");
+        }
     }
 
     #[test]

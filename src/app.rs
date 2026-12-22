@@ -69,6 +69,14 @@ struct PermJob {
     rx: Receiver<Result<String, String>>,
 }
 
+/// The status line while a finished checksum waits for its turn.
+fn checksum_waits_msg() -> &'static str {
+    crate::i18n::t(
+        "체크섬 계산 완료: 열린 창이나 입력을 마치면 결과가 나옵니다",
+        "Checksum done: finish the open window or input to see it",
+    )
+}
+
 /// Background SHA-256 / MD5 calculation state.
 struct ChecksumJob {
     cancel: Arc<AtomicBool>,
@@ -233,6 +241,10 @@ pub enum PendingAction {
     TrashPurge {
         panel: usize,
         entries: Vec<TrashEntry>,
+    },
+    /// Trash view: the number of days for "select older than".
+    TrashSelectOlder {
+        panel: usize,
     },
     /// Favorites list: the label of the folder or pair `target` (empty
     /// clears it).
@@ -1758,7 +1770,8 @@ pub struct App {
     pack: Option<PackJob>,
     perm: Option<PermJob>,
     checksum: Option<ChecksumJob>,
-    pending_checksum: Option<(Dialog, PendingAction, Option<String>)>,
+    /// Finished checksums waiting for the panels to be free, oldest first.
+    pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
     /// Runs ssh; tests inject a fake.
     pub cmd: Arc<dyn Cmd>,
     /// ssh ControlPath template (`cm-%C` inside a private directory).
@@ -2196,7 +2209,7 @@ impl App {
             pack: None,
             perm: None,
             checksum: None,
-            pending_checksum: None,
+            pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
             // Windows OpenSSH has no ControlMaster: an empty path means
             // one connection per command (see remote::uses_master)
@@ -7744,6 +7757,15 @@ impl App {
                     .into(),
                 );
             }
+            Action::SelectOlder => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통 보기(Alt+F8)에서 쓸 수 있음",
+                        "Available in the trash view (Alt+F8)",
+                    )
+                    .into(),
+                );
+            }
             Action::Delete => self.open_trash(false),
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(true),
@@ -8897,29 +8919,40 @@ impl App {
                 return;
             }
         };
+        let status = crate::tr!(
+            "체크섬 계산 중: {name}… (Esc 취소)",
+            "Calculating checksum: {name}… (Esc to cancel)"
+        );
+        self.spawn_checksum(status, move |cancel| ChecksumResult::Single {
+            name,
+            result: crate::checksum::hash_file(&path, cancel, |_| {}).map_err(|e| e.to_string()),
+        });
+    }
+
+    /// Run `work` on a thread in place of the checksum running now.
+    fn spawn_checksum(
+        &mut self,
+        status: String,
+        work: impl FnOnce(&AtomicBool) -> ChecksumResult + Send + 'static,
+    ) {
         if let Some(prev) = self.checksum.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        let name_bg = name.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("hdir-checksum".into())
             .spawn(move || {
-                let res = crate::checksum::hash_file(&path, &cancel_bg, |_| {})
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(ChecksumResult::Single {
-                    name: name_bg,
-                    result: res,
-                });
-            })
-            .ok();
-        self.checksum = Some(ChecksumJob { cancel, rx });
-        self.status = Some(crate::tr!(
-            "체크섬 계산 중: {name}… (Esc 취소)",
-            "Calculating checksum: {name}… (Esc to cancel)"
-        ));
+                let _ = tx.send(work(&cancel_bg));
+            });
+        self.status = Some(match spawned {
+            Ok(_) => {
+                self.checksum = Some(ChecksumJob { cancel, rx });
+                status
+            }
+            Err(e) => crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"),
+        });
     }
 
     fn start_checksum_compare(&mut self) {
@@ -8937,56 +8970,47 @@ impl App {
                 return;
             }
         };
-        if let Some(prev) = self.checksum.take() {
-            prev.cancel.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("hdir-checksum".into())
-            .spawn(move || {
-                let both = (|| -> Result<Option<_>, String> {
-                    let Some(l) = crate::checksum::hash_file(&left_path, &cancel_bg, |_| {})
-                        .map_err(|e| e.to_string())?
-                    else {
-                        return Ok(None);
-                    };
-                    let Some(r) = crate::checksum::hash_file(&right_path, &cancel_bg, |_| {})
-                        .map_err(|e| e.to_string())?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((l, r)))
-                })();
-                let _ = tx.send(ChecksumResult::Compare {
-                    left_name,
-                    right_name,
-                    result: both,
-                });
-            })
-            .ok();
-        self.checksum = Some(ChecksumJob { cancel, rx });
-        self.status = Some(
-            crate::i18n::t(
-                "양쪽 파일 체크섬 비교 중… (Esc 취소)",
-                "Comparing file checksums… (Esc to cancel)",
-            )
-            .into(),
+        let status = crate::i18n::t(
+            "양쪽 파일 체크섬 비교 중… (Esc 취소)",
+            "Comparing file checksums… (Esc to cancel)",
         );
+        self.spawn_checksum(status.into(), move |cancel| {
+            let hash = |path: &Path| {
+                crate::checksum::hash_file(path, cancel, |_| {}).map_err(|e| e.to_string())
+            };
+            let both = || -> Result<Option<_>, String> {
+                let Some(l) = hash(&left_path)? else {
+                    return Ok(None);
+                };
+                Ok(hash(&right_path)?.map(|r| (l, r)))
+            };
+            ChecksumResult::Compare {
+                result: both(),
+                left_name,
+                right_name,
+            }
+        });
+    }
+
+    /// Show the oldest finished checksum, once nothing else is open: it
+    /// must not take the keys meant for another window.
+    fn show_checksum(&mut self) -> bool {
+        if !self.calm() || self.leader.is_some() {
+            return false;
+        }
+        let Some((dlg, pending, status)) = self.pending_checksum.pop_front() else {
+            return false;
+        };
+        self.dialog = Some((dlg, pending));
+        // another message (what the window that closed said) stays
+        if status.is_some() || self.status.as_deref() == Some(checksum_waits_msg()) {
+            self.status = status;
+        }
+        true
     }
 
     fn tick_checksum(&mut self) -> bool {
-        let mut changed = false;
-        if self.dialog.is_none()
-            && let Some((dlg, pending, status)) = self.pending_checksum.take()
-        {
-            self.dialog = Some((dlg, pending));
-            if status.is_some() {
-                self.status = status;
-            }
-            changed = true;
-        }
+        let changed = self.show_checksum();
         let Some(job) = self.checksum.as_ref() else {
             return changed;
         };
@@ -8995,17 +9019,22 @@ impl App {
             Err(TryRecvError::Empty) => return changed,
             Err(TryRecvError::Disconnected) => {
                 self.checksum = None;
-                self.status = None;
+                self.status = Some(
+                    crate::i18n::t(
+                        "체크섬 계산 실패: 작업이 결과 없이 끝남",
+                        "Checksum failed: the worker ended without a result",
+                    )
+                    .into(),
+                );
                 return true;
             }
         };
         self.checksum = None;
         let show = |app: &mut App, dlg: Dialog, pending: PendingAction, status: Option<String>| {
-            if app.dialog.is_none() {
-                app.dialog = Some((dlg, pending));
-                app.status = status;
-            } else {
-                app.pending_checksum = Some((dlg, pending, status));
+            app.pending_checksum.push_back((dlg, pending, status));
+            app.status = None;
+            if !app.show_checksum() {
+                app.status = Some(checksum_waits_msg().into());
             }
         };
         match msg {
@@ -12602,6 +12631,7 @@ impl App {
             && !self.docker_full()
             && !self.services_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
+            && !self.pane_typing()
             && self.search.is_none()
             && self.jump.is_none()
             && self.palette.is_none()
@@ -12613,6 +12643,13 @@ impl App {
             && self.job_list.is_none()
             && self.alias_view.is_none()
             && self.props.open.is_none()
+    }
+
+    /// A filter is being typed in a pane beside the panel.
+    fn pane_typing(&self) -> bool {
+        (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
+            || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
+            || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then
@@ -13052,9 +13089,13 @@ impl App {
             Action::SelectAll => {
                 if let Some(v) = self.trash_views[idx].as_mut() {
                     let n = v.select_all();
-                    self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
+                    self.status = v
+                        .selection_summary()
+                        .or_else(|| Some(crate::tr!("{n}개 선택", "{n} selected")));
                 }
             }
+            Action::SelectOlder => self.open_trash_select_older(),
+            Action::Sort => self.toggle_trash_sort(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -13071,6 +13112,100 @@ impl App {
                     );
                 }
             }
+        }
+    }
+
+    /// The trash view of the active panel once its listing has been read and
+    /// holds something; else says why not.
+    fn listed_trash(&mut self) -> Option<&TrashView> {
+        let view = self.trash_views[self.active].as_ref()?;
+        let why: String = if view.loading {
+            crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into()
+        } else if let Some(err) = &view.error {
+            err.clone()
+        } else if view.entries.is_empty() {
+            crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into()
+        } else {
+            return Some(view);
+        };
+        self.status = Some(why);
+        None
+    }
+
+    /// `+` in the trash view: ask for the age, 30 days filled in.
+    fn open_trash_select_older(&mut self) {
+        if self.listed_trash().is_none() {
+            return;
+        }
+        self.status = None;
+        self.show_trash_select_older("30");
+    }
+
+    fn show_trash_select_older(&mut self, initial: &str) {
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("오래된 항목 선택", "Select old items"),
+                crate::i18n::t(
+                    "며칠 이상 지난 항목 (1-36500):",
+                    "Deleted at least this many days ago (1-36500):",
+                ),
+                initial,
+            ),
+            PendingAction::TrashSelectOlder { panel: self.active },
+        ));
+    }
+
+    /// Only selects: deleting stays F8 with its own question.
+    fn select_trash_older(&mut self, panel: usize, text: &str) {
+        let Some(days) = trash::parse_days(text) else {
+            // back to the input with the text, to fix it
+            self.show_trash_select_older(text);
+            self.status = Some(
+                crate::i18n::t(
+                    "1부터 36500까지의 정수를 입력하세요",
+                    "Type a whole number from 1 to 36500",
+                )
+                .into(),
+            );
+            return;
+        };
+        let now = crate::clock::unix_secs((self.clock)());
+        let Some(view) = self.trash_views[panel].as_mut() else {
+            return;
+        };
+        let found = view.select_older_than(days, now);
+        let summary = view.selection_summary();
+        self.status = if found > 0 {
+            summary
+        } else {
+            let mut s = crate::tr!(
+                "{days}일 이상 지난 항목이 없음",
+                "No item was deleted {days} or more days ago"
+            );
+            // F8 still acts on what was selected before
+            if let Some(kept) = summary {
+                s.push_str(&crate::tr!(
+                    " · 기존 선택 유지: {kept}",
+                    " · selection kept: {kept}"
+                ));
+            }
+            Some(s)
+        };
+    }
+
+    /// Ctrl+S in the trash view: newest first / largest first.
+    fn toggle_trash_sort(&mut self) {
+        let Some(view) = self.trash_views[self.active].as_mut() else {
+            return;
+        };
+        view.set_sort(view.sort.other());
+        // a running task keeps its own message
+        if self.task.is_none() {
+            let mut s = crate::tr!("정렬: {}", "Order: {}", view.sort.label());
+            if let Some(summary) = view.selection_summary() {
+                s = format!("{s} · {summary}");
+            }
+            self.status = Some(s);
         }
     }
 
@@ -13092,6 +13227,10 @@ impl App {
         if entries.is_empty() {
             return;
         }
+        // Of items with the same original path the newest comes back,
+        // whatever order the view shows.
+        let mut entries = entries;
+        trash::sort_newest_first(&mut entries);
         // Items without a known original location cannot be restored.
         let (known, unknown): (Vec<TrashEntry>, Vec<TrashEntry>) = entries
             .into_iter()
@@ -13550,6 +13689,9 @@ impl App {
                 self.status = Some(panels_changed_msg().into());
             }
             (PendingAction::GoToPath, DialogResult::Submitted(text)) => self.run_go_to_path(&text),
+            (PendingAction::TrashSelectOlder { panel }, DialogResult::Submitted(text)) => {
+                self.select_trash_older(panel, &text);
+            }
             (PendingAction::FindName, DialogResult::Submitted(pattern)) => {
                 let pattern = if pattern.trim().is_empty() {
                     "*".to_string()
@@ -26335,6 +26477,170 @@ mod tests {
             }
         }
 
+        /// An app with the cursor of both panels on `name` (content `abc`).
+        fn on_file(name: &str) -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            fs::write(t.path().join(name), b"abc").unwrap();
+            point_at(&mut app, name);
+            (t, app)
+        }
+
+        fn point_at(app: &mut App, name: &str) {
+            for p in &mut app.panels {
+                p.reload();
+                p.cursor = p.entries.iter().position(|e| e.name == name).unwrap();
+            }
+        }
+
+        fn title(app: &App) -> Option<&str> {
+            match &app.dialog {
+                Some((Dialog::Choice { title, .. }, PendingAction::Checksum { .. })) => Some(title),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn a_result_waits_under_any_window_and_shows_once_it_closes() {
+            for open in [
+                Action::Help,
+                Action::CommandPalette,
+                Action::Menu,
+                Action::Properties,
+                Action::JobList,
+            ] {
+                let (_t, mut app) = on_file("x.bin");
+                app.panel_action(Action::Checksum);
+                app.panel_action(open);
+                assert!(!app.calm(), "{open:?} opened nothing");
+                wait_checksum(&mut app);
+                for _ in 0..3 {
+                    app.tick_checksum();
+                }
+                assert!(app.dialog.is_none(), "over {open:?}");
+                assert!(
+                    app.status.as_deref().is_some_and(|s| s.contains("완료")),
+                    "{open:?}: {:?}",
+                    app.status
+                );
+                press(&mut app, KeyCode::Esc);
+                assert!(app.calm(), "{open:?} did not close");
+                assert!(app.tick_checksum());
+                assert!(title(&app).is_some(), "after {open:?}");
+            }
+        }
+
+        #[test]
+        fn results_that_wait_are_all_shown_in_their_order() {
+            let (_t, mut app) = on_file("x.bin");
+            app.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            app.dialog = None;
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 (SHA-256 / MD5)"));
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 (SHA-256 / MD5)"), "one at a time");
+            app.dialog = None;
+            app.tick_checksum();
+            assert_eq!(title(&app), Some("체크섬 비교"));
+            assert_eq!(app.status.as_deref(), Some("체크섬 일치"));
+            app.dialog = None;
+            assert!(!app.tick_checksum());
+        }
+
+        #[test]
+        fn a_result_that_waited_leaves_a_newer_status_line_alone() {
+            let (_t, mut app) = on_file("x.bin");
+            app.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            // closing the prompt said something
+            app.dialog = None;
+            app.status = Some("mkdir: cancelled".into());
+            assert!(app.tick_checksum());
+            assert!(title(&app).is_some());
+            assert_eq!(app.status.as_deref(), Some("mkdir: cancelled"));
+            // its own "done, waiting" does go
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("완료")));
+            app.dialog = None;
+            assert!(app.tick_checksum());
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn a_result_waits_for_the_leader_menu() {
+            let (_t, mut app) = on_file("x.bin");
+            app.panel_action(Action::Checksum);
+            press(&mut app, KeyCode::Char('\\'));
+            assert!(app.leader.is_some());
+            wait_checksum(&mut app);
+            assert!(app.dialog.is_none());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.leader.is_none());
+            assert!(app.tick_checksum());
+            assert!(title(&app).is_some());
+        }
+
+        #[test]
+        fn a_worker_that_ends_without_an_answer_is_reported() {
+            let (_t, mut app) = fixture();
+            let (tx, rx) = mpsc::channel();
+            app.checksum = Some(ChecksumJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+            });
+            drop(tx);
+            assert!(app.tick_checksum());
+            assert!(app.checksum.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("실패")));
+        }
+
+        #[test]
+        fn esc_on_the_panel_cancels_the_running_checksum() {
+            let (_t, mut app) = fixture();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.checksum = Some(ChecksumJob {
+                cancel: Arc::clone(&cancel),
+                rx,
+            });
+            press(&mut app, KeyCode::Esc);
+            assert!(cancel.load(Ordering::Relaxed));
+            tx.send(ChecksumResult::Single {
+                name: "x".into(),
+                result: Ok(None),
+            })
+            .unwrap();
+            assert!(app.tick_checksum());
+            assert!(app.dialog.is_none());
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("취소됨")));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_fifo_and_a_symlink_are_refused_without_hanging() {
+            let (t, mut app) = on_file("x.bin");
+            let fifo = t.path().join("pipe");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            std::os::unix::fs::symlink(t.path().join("x.bin"), t.path().join("ln")).unwrap();
+            for action in [Action::Checksum, Action::CompareChecksum] {
+                point_at(&mut app, "pipe");
+                app.panel_action(action);
+                wait_checksum(&mut app);
+                assert!(app.dialog.is_none());
+                assert!(app.status.as_deref().is_some_and(|s| s.contains("실패")));
+                point_at(&mut app, "ln");
+                app.panel_action(action);
+                assert!(app.checksum.is_none());
+                assert!(app.status.as_deref().is_some_and(|s| s.contains("링크")));
+            }
+        }
+
         #[test]
         fn checksum_single_and_compare_work_and_refuse_remote() {
             let (t, mut app) = fixture();
@@ -26411,7 +26717,7 @@ mod tests {
                 app2.dialog,
                 Some((Dialog::Input { .. }, PendingAction::Notice))
             ));
-            assert!(app2.pending_checksum.is_some());
+            assert_eq!(app2.pending_checksum.len(), 1);
             app2.dialog = None;
             assert!(app2.tick_checksum());
             assert!(matches!(
@@ -26443,7 +26749,6 @@ mod tests {
             drop(tx);
             assert!(app2.tick_checksum());
             assert!(app2.checksum.is_none());
-            assert!(app2.status.is_none());
         }
     }
 
@@ -34143,7 +34448,7 @@ mod tests {
             wait_idle(&mut app);
             assert_eq!(stable_text(&mut app, 80, 24), [
                     "0        │0        │0        │0Restore │0        │0Empty   │0Purge   │EscBack",
-                    " Path Trash · Esc ← w                    Path /w",
+                    " Path Trash · newest first · Esc ← w     Path /w",
                     "────────────────────────────────────────────────────────────────────────────────",
                     " f.txt         0000-00-00 00:00      0B▲..            [ UpDir ]                ▲",
                     "                                        adir         [ SubDir ]",
@@ -44654,6 +44959,8 @@ mod tests {
     mod leader_menu;
     #[path = "third_tests.rs"]
     mod third_column;
+    #[path = "trash_select_tests.rs"]
+    mod trash_select;
     #[path = "fetch_tests.rs"]
     mod viewport_fetch;
 

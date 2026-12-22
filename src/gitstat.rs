@@ -133,6 +133,13 @@ pub fn config_is_inert(out: &[u8]) -> bool {
         .all(|l| match l.split_once('\t') {
             Some(("system" | "global", _)) => true,
             Some(("local" | "worktree", key)) => key_is_inert(key),
+            // Apple's git says this of the settings file it comes with
+            // (`credential.helper`, `init.defaultBranch`). As the origin is
+            // not told, only keys `status` has no use for: it never asks
+            // for credentials
+            Some(("unknown", key)) => {
+                key_is_inert(key) || key.eq_ignore_ascii_case("credential.helper")
+            }
             _ => false,
         })
 }
@@ -1538,6 +1545,31 @@ mod tests {
         assert!(!config_is_inert(b"command\tcore.fsmonitor\n"));
         assert!(!config_is_inert(b"somethingnew\tcore.bare\n"));
         assert!(!config_is_inert(b"core.bare\n"), "no scope: not trusted");
+    }
+
+    /// Apple's git gives the settings file it comes with the scope
+    /// `unknown` (seen with 2.54.0, Apple Git-157).
+    #[test]
+    fn the_settings_apples_git_comes_with_do_not_refuse_every_repository() {
+        assert!(config_is_inert(
+            b"unknown\tcredential.helper\nunknown\tinit.defaultbranch\n\
+global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
+        ));
+        // where it comes from is not known: only what `status` never uses
+        for key in [
+            "filter.x.clean",
+            "core.fsmonitor",
+            "core.sshcommand",
+            "remote.o.promisor",
+            "include.path",
+            "credential.https://x.helper",
+            "credential.usehttppath",
+        ] {
+            let out = format!("unknown\t{key}\nlocal\tcore.bare\n");
+            assert!(!config_is_inert(out.as_bytes()), "{key}");
+        }
+        // and a repository does not get to name a credential helper
+        assert!(!config_is_inert(b"local\tcredential.helper\n"));
     }
 
     #[test]

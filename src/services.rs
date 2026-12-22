@@ -747,12 +747,10 @@ ok.service loaded active running e\n";
     #[cfg(unix)]
     mod shell {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         fn fake(dir: &std::path::Path, name: &str, body: &str) {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         }
 
         fn run(script: &str, bin: &std::path::Path) -> std::process::Output {

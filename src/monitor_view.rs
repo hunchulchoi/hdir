@@ -259,7 +259,8 @@ impl MonitorPane {
             .min(self.order.len().saturating_sub(1));
     }
 
-    fn typing_now(&self) -> bool {
+    /// A filter is being typed on the tab that shows.
+    pub fn typing_now(&self) -> bool {
         match self.tab {
             Tab::Overview => false,
             Tab::Processes => self.typing,

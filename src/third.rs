@@ -61,6 +61,8 @@ fn picks(s: &Situation) -> Vec<Pick> {
             named(A::Delete, "영구 삭제", "Purge"),
             plain(A::EmptyTrash),
             plain(A::SelectAll),
+            named(A::SelectOlder, "오래된 항목 선택", "Select old items"),
+            named(A::Sort, "최신순/크기순", "Newest / largest"),
         ];
     }
     if s.on_parent {

@@ -5,6 +5,22 @@
 //! (never following symlinks: folders are walked through open fds, items
 //! changed by name in them with `AT_SYMLINK_NOFOLLOW`). Remote command construction lives in
 //! [`crate::remote`] and execution in [`crate::remote_ops`].
+//!
+//! A recursive change opens each folder, checks that it is the one it
+//! looked at and changes it through that fd. What is left open:
+//! - Anything that is not opened (a file, a link, the items of
+//!   [`local_toggle_exec`]) is changed by name in the opened folder, so
+//!   someone with write access to that folder can put another of its items
+//!   under the name in between. A link is still never followed.
+//! - A folder a non-root user may not read can't be opened for reading
+//!   before it is changed. Linux changes it through an `O_PATH` fd after
+//!   checking it, and macOS through an `O_SEARCH` fd when its owner may
+//!   search it. It is changed by name on macOS when it has no owner `x`,
+//!   on Linux without `/proc` (a mode), and on other Unixes: another
+//!   folder put under the name in the same parent can then get the change.
+//!   For a chosen (top-level) item that parent is the folder it is in,
+//!   outside the chosen tree. The folder is checked again only when the
+//!   new mode lets it be opened, and the change has been made by then.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -156,6 +172,18 @@ fn parse_rwx(s: &str) -> Option<u32> {
     Some(mode)
 }
 
+/// setuid, setgid and sticky are not set on a whole tree.
+fn refuse_recursive_special_bits(mode: u32, recursive: bool) -> Result<(), String> {
+    if recursive && (mode & 0o7000) != 0 {
+        return Err(crate::i18n::t(
+            "재귀(-R) chmod에서는 특수 비트(setuid/setgid/sticky)를 설정할 수 없음",
+            "Special bits (setuid/setgid/sticky) are refused with recursive (-R) chmod",
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 /// Parse user input for `chmod`:
 /// - 3- or 4-digit octal (`755`, `0644`, `4755`)
 /// - 9-char `rwx` string (`rwxr-xr-x`)
@@ -195,13 +223,7 @@ pub fn parse_chmod_input(input: &str) -> Result<ChmodSpec, String> {
     }
     if (3..=4).contains(&tok.len()) && tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         let mode = u32::from_str_radix(tok, 8).map_err(|e| e.to_string())?;
-        if recursive && (mode & 0o7000) != 0 {
-            return Err(crate::i18n::t(
-                "재귀(-R) chmod에서는 특수 비트(setuid/setgid/sticky)를 설정할 수 없음",
-                "Special bits (setuid/setgid/sticky) are refused with recursive (-R) chmod",
-            )
-            .to_string());
-        }
+        refuse_recursive_special_bits(mode, recursive)?;
         return Ok(ChmodSpec { mode, recursive });
     }
     Err(crate::tr!(
@@ -423,9 +445,82 @@ mod by_fd {
         if is_link(&stat_fd(&fd)?) {
             return Err(refused());
         }
+        chmod_proc_fd(&fd, mode)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chmod_proc_fd(fd: &OwnedFd, mode: u32) -> io::Result<()> {
         let p = cstr(format!("/proc/self/fd/{}", fd.as_raw_fd()).as_bytes())?;
         // SAFETY: a valid C string
         check(unsafe { libc::chmod(p.as_ptr(), mode as libc::mode_t) }).map(drop)
+    }
+
+    /// Change the folder `st` that can not be opened for reading. An
+    /// `O_PATH` fd needs no permission on it, so what is changed is checked.
+    #[cfg(target_os = "linux")]
+    fn change_unopened(
+        dir: &OwnedFd,
+        name: &CStr,
+        st: &libc::stat,
+        change: Change,
+    ) -> io::Result<()> {
+        let fd = open_at(dir, name, libc::O_PATH)?;
+        if id(&stat_fd(&fd)?) != id(st) {
+            return Err(swapped());
+        }
+        match change {
+            Change::Mode(m) => match chmod_proc_fd(&fd, m) {
+                // no /proc here
+                Err(e) if e.kind() == io::ErrorKind::NotFound => change_at(dir, name, change),
+                r => r,
+            },
+            // SAFETY: a live fd and a valid C string
+            Change::Owner(u, g) => check(unsafe {
+                libc::fchownat(fd.as_raw_fd(), c"".as_ptr(), u, g, libc::AT_EMPTY_PATH)
+            })
+            .map(drop),
+        }
+    }
+
+    /// Change the folder that can not be opened for reading. macOS opens
+    /// one that may be searched and checks it; else it is changed by name,
+    /// never through a link.
+    #[cfg(not(target_os = "linux"))]
+    fn change_unopened(
+        dir: &OwnedFd,
+        name: &CStr,
+        st: &libc::stat,
+        change: Change,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        match open_at(dir, name, libc::O_SEARCH | libc::O_DIRECTORY) {
+            Ok(fd) if id(&stat_fd(&fd)?) != id(st) => return Err(swapped()),
+            Ok(fd) => return change_fd(&fd, change),
+            // without owner x there is no opening it at all
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && st.st_mode & libc::S_IXUSR == 0 => {}
+            Err(e) => return Err(e),
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = st;
+        change_at(dir, name, change)
+    }
+
+    fn swapped() -> io::Error {
+        io::Error::other(crate::i18n::t(
+            "다루는 중에 폴더가 바뀜",
+            "the folder changed while it was handled",
+        ))
+    }
+
+    /// The folder `name` in `dir`, refused when it is not the one `st` is.
+    fn open_checked(dir: &OwnedFd, name: &CStr, st: &libc::stat) -> io::Result<OwnedFd> {
+        let fd = open_child(dir, name)?;
+        if id(&stat_fd(&fd)?) != id(st) {
+            return Err(swapped());
+        }
+        Ok(fd)
     }
 
     /// Opened for reading, for files and folders only: opening a device or
@@ -509,6 +604,23 @@ mod by_fd {
         .map(drop)
     }
 
+    fn contents_left(e: io::Error) -> String {
+        crate::tr!(
+            "폴더는 바뀌었지만 안의 내용은 바뀌지 않음: {e}",
+            "the folder was changed but its contents were not changed: {e}"
+        )
+    }
+
+    /// What a folder counts as, from its own change and the listing of it.
+    pub fn outcome(own: io::Result<()>, listed: io::Result<()>) -> Result<(), String> {
+        match (own, listed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(e)) => Err(contents_left(e)),
+            (Err(e), Ok(())) => Err(e.to_string()),
+            (Err(e), Err(listing)) => Err(format!("{e}; {listing}")),
+        }
+    }
+
     /// One walk: its settings, what it reports, and a hook a test uses to
     /// change the tree just before an item is handled.
     pub struct Walk<'a> {
@@ -518,6 +630,8 @@ mod by_fd {
         pub report: &'a mut BatchReport,
         pub max_depth: usize,
         pub before: &'a dyn Fn(&Path),
+        /// A test's hook between the look at a folder and its opening.
+        pub looked: &'a dyn Fn(&Path),
     }
 
     impl Walk<'_> {
@@ -566,76 +680,121 @@ mod by_fd {
             if !(self.recursive && is_dir(&st)) {
                 return self.apply(dir, name, path);
             }
-            // the owner first (as chown -R), and a mode that lets the owner
-            // in (u+rx), so that a shut folder opens; any other mode last,
-            // so that taking away x does not lock the walk out
-            let first = match self.change {
+            self.folder(dir, name, path, depth, &st);
+        }
+
+        /// The owner (as `chown -R`) and a mode that lets the owner in
+        /// (`u+rx`) are set before the contents are read; any other mode
+        /// after them, so that taking away `x` does not lock the walk out.
+        fn changes_first(&self) -> bool {
+            match self.change {
                 Change::Owner(..) => true,
                 Change::Mode(m) => m & 0o500 == 0o500,
-            };
-            if first {
-                self.apply(dir, name, path);
             }
-            let sub = match open_child(dir, name) {
-                Ok(fd) => match stat_fd(&fd) {
-                    Ok(now) if id(&now) == id(&st) => Some(fd),
-                    Ok(_) => {
-                        self.fail(
-                            path,
-                            crate::i18n::t(
-                                "다루는 중에 폴더가 바뀜",
-                                "the folder changed while it was handled",
-                            ),
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        self.fail(path, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    self.fail(path, e);
-                    None
+        }
+
+        /// A folder of a recursive change. It is counted once: as changed,
+        /// or as failed when it or its contents could not be reached.
+        fn folder(
+            &mut self,
+            dir: &OwnedFd,
+            name: &CStr,
+            path: &Path,
+            depth: usize,
+            st: &libc::stat,
+        ) {
+            // too deep: reported and left as it is
+            if depth == 0 {
+                return self.fail(
+                    path,
+                    crate::tr!(
+                        "폴더가 너무 깊음 ({} 단계 넘음)",
+                        "the folders go too deep (more than {} levels)",
+                        MAX_DEPTH
+                    ),
+                );
+            }
+            (self.looked)(path);
+            match open_checked(dir, name, st) {
+                Ok(sub) => {
+                    let done = self.changes_first().then(|| change_fd(&sub, self.change));
+                    self.contents(&sub, path, depth, done);
                 }
+                // SAFETY: no arguments, cannot fail
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        && unsafe { libc::geteuid() } != 0 =>
+                {
+                    self.shut_folder(dir, name, path, depth, st, e);
+                }
+                Err(e) => self.fail(path, e),
+            }
+        }
+
+        /// A folder that may not be read: changed without being opened,
+        /// then opened if that change lets the walk in.
+        fn shut_folder(
+            &mut self,
+            dir: &OwnedFd,
+            name: &CStr,
+            path: &Path,
+            depth: usize,
+            st: &libc::stat,
+            shut: io::Error,
+        ) {
+            if let Err(e) = change_unopened(dir, name, st, self.change) {
+                return self.fail(path, e);
+            }
+            let opened = if self.changes_first() {
+                open_checked(dir, name, st)
+            } else {
+                Err(shut)
             };
-            if let Some(sub) = &sub {
-                if depth == 0 {
-                    self.fail(
+            match opened {
+                Ok(sub) => self.contents(&sub, path, depth, Some(Ok(()))),
+                Err(e) => self.fail_contents(path, e),
+            }
+        }
+
+        /// Walk the opened folder `sub`. `done` is the result of its own
+        /// change when that was made first; else it is made here, after.
+        fn contents(
+            &mut self,
+            sub: &OwnedFd,
+            path: &Path,
+            depth: usize,
+            done: Option<io::Result<()>>,
+        ) {
+            let listed = names(sub).map(|list| {
+                for n in list {
+                    if self.stopped() {
+                        break;
+                    }
+                    let p = path.join(std::ffi::OsStr::from_bytes(n.to_bytes()));
+                    self.item(sub, &n, &p, depth - 1);
+                }
+            });
+            // cancelled during the last item is still cancelled
+            let stopped = self.stopped();
+            let own = match done {
+                Some(r) => r,
+                None if stopped => {
+                    return self.fail(
                         path,
-                        crate::tr!(
-                            "폴더가 너무 깊음 ({} 단계 넘음)",
-                            "the folders go too deep (more than {} levels)",
-                            MAX_DEPTH
-                        ),
+                        crate::i18n::t("취소되어 바뀌지 않음", "not changed because of the cancel"),
                     );
-                } else {
-                    match names(sub) {
-                        Ok(list) => {
-                            for n in list {
-                                if self.stopped() {
-                                    return;
-                                }
-                                let p = path.join(std::ffi::OsStr::from_bytes(n.to_bytes()));
-                                self.item(sub, &n, &p, depth - 1);
-                            }
-                        }
-                        Err(e) => self.fail(path, e),
-                    }
                 }
+                None => change_fd(sub, self.change),
+            };
+            match outcome(own, listed) {
+                Ok(()) => self.report.changed += 1,
+                Err(e) => self.fail(path, e),
             }
-            if self.stopped() {
-                return;
-            }
-            if !first {
-                match &sub {
-                    Some(fd) => match change_fd(fd, self.change) {
-                        Ok(()) => self.report.changed += 1,
-                        Err(e) => self.fail(path, e),
-                    },
-                    None => self.apply(dir, name, path),
-                }
-            }
+        }
+
+        /// The folder itself was changed, what is in it was not.
+        fn fail_contents(&mut self, path: &Path, e: io::Error) {
+            self.fail(path, contents_left(e));
         }
 
         fn apply(&mut self, dir: &OwnedFd, name: &CStr, path: &Path) {
@@ -658,6 +817,7 @@ pub fn local_chmod(
 ) -> Result<BatchReport, String> {
     #[cfg(unix)]
     {
+        refuse_recursive_special_bits(mode, recursive)?;
         let mut report = BatchReport::default();
         let mut walk = by_fd::Walk {
             change: by_fd::Change::Mode(mode),
@@ -666,6 +826,7 @@ pub fn local_chmod(
             report: &mut report,
             max_depth: by_fd::MAX_DEPTH,
             before: &|_| {},
+            looked: &|_| {},
         };
         for p in paths {
             if cancel.load(Ordering::Relaxed) {
@@ -848,6 +1009,7 @@ pub fn local_chown(
             report: &mut report,
             max_depth: by_fd::MAX_DEPTH,
             before: &|_| {},
+            looked: &|_| {},
         };
         for p in paths {
             if cancel.load(Ordering::Relaxed) {
@@ -1103,6 +1265,16 @@ mod tests {
             max_depth: usize,
             before: &dyn Fn(&Path),
         ) -> BatchReport {
+            walk_hooked(top, change, max_depth, before, &|_| {})
+        }
+
+        fn walk_hooked(
+            top: &Path,
+            change: Change,
+            max_depth: usize,
+            before: &dyn Fn(&Path),
+            looked: &dyn Fn(&Path),
+        ) -> BatchReport {
             let cancel = AtomicBool::new(false);
             let mut report = BatchReport::default();
             Walk {
@@ -1112,6 +1284,7 @@ mod tests {
                 report: &mut report,
                 max_depth,
                 before,
+                looked,
             }
             .top(top);
             report
@@ -1237,7 +1410,8 @@ mod tests {
             set(&d, 0o755);
             assert!(r.failed.is_empty(), "{:?}", r.failed);
             assert!(x.failed.is_empty(), "{:?}", x.failed);
-            assert_eq!(mode(&f), super::super::toggle_exec_mode(0o640));
+            assert_eq!((r.changed, x.changed), (1, 1));
+            assert_eq!(mode(&f), 0o751);
         }
 
         #[test]
@@ -1272,14 +1446,368 @@ mod tests {
         }
 
         #[test]
-        fn a_tree_deeper_than_the_limit_says_so() {
+        fn a_tree_deeper_than_the_limit_says_so_and_leaves_that_folder() {
             crate::i18n::set_lang(crate::i18n::Lang::En);
             let t = tempfile::tempdir().unwrap();
             let d = t.path().join("d");
             std::fs::create_dir_all(d.join("1").join("2")).unwrap();
+            set(&d.join("1"), 0o700);
             let r = walk(&d, Change::Mode(0o755), 1, &|_| {});
             assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
             assert!(r.failed[0].1.contains("too deep"), "{:?}", r.failed);
+            assert_eq!(r.changed, 1, "only d");
+            assert_eq!(mode(&d.join("1")), 0o700, "left as it was");
+        }
+
+        /// `d/공백 'q'` is looked at, then another folder of the same parent
+        /// takes its name before it is opened.
+        fn replaced_before_opening(change: Change) {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("공백 'q'");
+            let other = t.path().join("other");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            set(&other, 0o700);
+            let swap = |p: &Path| {
+                if p == sub {
+                    std::fs::rename(&sub, t.path().join("was")).unwrap();
+                    std::fs::rename(&other, &sub).unwrap();
+                }
+            };
+            let r = walk_hooked(&d, change, MAX_DEPTH, &|_| {}, &swap);
+            assert_eq!(mode(&sub), 0o700, "not the folder that was looked at");
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            assert_eq!(r.changed, 1, "only d");
+        }
+
+        #[test]
+        fn a_folder_replaced_before_it_is_opened_is_not_changed() {
+            replaced_before_opening(Change::Mode(0o755));
+        }
+
+        /// A group other than `gid` that a folder of ours can be given.
+        fn other_group(gid: u32) -> Option<u32> {
+            if unsafe { libc::geteuid() } == 0 {
+                return Some(gid + 1);
+            }
+            let mut groups = vec![0 as libc::gid_t; 256];
+            // SAFETY: a buffer of the length given
+            let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+            groups.truncate(usize::try_from(n).unwrap_or(0));
+            groups.into_iter().find(|&g| g != gid)
+        }
+
+        /// The group of the folder that takes the name shows a change by
+        /// name. With no second group only Linux can tell, by the ctime
+        /// (every chown there sets it).
+        #[test]
+        fn a_folder_replaced_before_it_is_opened_keeps_its_owner_and_counts_once() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            let other = t.path().join("other");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let m = std::fs::metadata(&other).unwrap();
+            let gid = other_group(m.gid()).unwrap_or_else(|| {
+                eprintln!("one group only: the group can not show the change");
+                m.gid()
+            });
+            let ctime = |p: &Path| {
+                let m = std::fs::metadata(p).unwrap();
+                (m.ctime(), m.ctime_nsec())
+            };
+            let swapped_at = std::cell::Cell::new((0, 0));
+            let swap = |p: &Path| {
+                if p == sub {
+                    std::fs::rename(&sub, t.path().join("was")).unwrap();
+                    std::fs::rename(&other, &sub).unwrap();
+                    swapped_at.set(ctime(&sub));
+                    // past the granularity of the file times
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            };
+            let change = Change::Owner(m.uid(), gid);
+            let r = walk_hooked(&d, change, MAX_DEPTH, &|_| {}, &swap);
+            assert_eq!(std::fs::metadata(&sub).unwrap().gid(), m.gid());
+            if cfg!(target_os = "linux") {
+                assert_eq!(ctime(&sub), swapped_at.get(), "not touched");
+            }
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            assert_eq!(r.changed, 1, "only d");
+        }
+
+        /// `d/sub`, shut with `shut`, is replaced by another such folder
+        /// before it is opened: the other one is left alone.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn shut_folder_replaced(shut: u32) {
+            if root() {
+                return;
+            }
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            let other = d.join("other");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            set(&sub, shut);
+            set(&other, shut);
+            let swap = |p: &Path| {
+                if p == sub {
+                    std::fs::rename(&sub, d.join("was")).unwrap();
+                    std::fs::rename(&other, &sub).unwrap();
+                }
+            };
+            let r = walk_hooked(&sub, Change::Mode(0o755), MAX_DEPTH, &|_| {}, &swap);
+            let got = mode(&sub);
+            set(&sub, 0o755);
+            set(&d.join("was"), 0o755);
+            assert_eq!(got, shut);
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            assert_eq!(r.changed, 0);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn a_searchable_shut_folder_replaced_before_it_is_opened_is_not_changed() {
+            shut_folder_replaced(0o300);
+            shut_folder_replaced(0o100);
+        }
+
+        /// Without owner `x` only Linux can check what it changes.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_shut_folder_replaced_before_it_is_opened_is_not_changed() {
+            shut_folder_replaced(0o000);
+        }
+
+        /// macOS changes it by name: the folder that took the name gets the
+        /// change, and the report does not say that nothing was changed.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_folder_without_owner_x_replaced_on_macos_is_reported() {
+            if root() {
+                return;
+            }
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            let other = d.join("other");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            set(&sub, 0o000);
+            set(&other, 0o000);
+            let swap = |p: &Path| {
+                if p == sub {
+                    std::fs::rename(&sub, d.join("was")).unwrap();
+                    std::fs::rename(&other, &sub).unwrap();
+                }
+            };
+            let r = walk_hooked(&sub, Change::Mode(0o755), MAX_DEPTH, &|_| {}, &swap);
+            let got = mode(&sub);
+            set(&d.join("was"), 0o755);
+            assert_eq!(got, 0o755);
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            let said = &r.failed[0].1;
+            assert!(said.contains("the folder was changed"), "{said}");
+            assert!(said.contains("changed while it was handled"), "{said}");
+        }
+
+        #[test]
+        fn searchable_shut_folders_are_changed() {
+            if root() {
+                return;
+            }
+            for shut in [0o300, 0o100] {
+                let t = tempfile::tempdir().unwrap();
+                let d = t.path().join("d");
+                std::fs::create_dir(&d).unwrap();
+                set(&d, shut);
+                let r = walk(&d, Change::Mode(0o755), MAX_DEPTH, &|_| {});
+                let got = mode(&d);
+                set(&d, 0o755);
+                assert!(r.failed.is_empty(), "{shut:o}: {:?}", r.failed);
+                assert_eq!((r.changed, got), (1, 0o755), "{shut:o}");
+            }
+        }
+
+        /// Its own group is changed; what is in it can not be reached.
+        fn chown_shut_folder(shut: u32) {
+            if root() {
+                return;
+            }
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            let m = std::fs::metadata(&d).unwrap();
+            let gid = other_group(m.gid()).unwrap_or(m.gid());
+            set(&d, shut);
+            let r = walk(&d, Change::Owner(m.uid(), gid), MAX_DEPTH, &|_| {});
+            let got = std::fs::metadata(&d).unwrap().gid();
+            set(&d, 0o755);
+            assert_eq!(got, gid);
+            assert_eq!(r.changed, 0);
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            let said = &r.failed[0].1;
+            assert!(said.contains("contents were not changed"), "{said}");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_owner_change_of_a_shut_folder_on_linux() {
+            chown_shut_folder(0o000);
+        }
+
+        #[test]
+        fn an_owner_change_of_a_searchable_shut_folder() {
+            chown_shut_folder(0o300);
+        }
+
+        /// A mode without `u+rx` is set on a folder after its contents: a
+        /// cancel in between leaves it, and every folder above, as it was.
+        #[test]
+        fn a_cancelled_walk_reports_each_folder_it_left_unchanged() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("f"), "f").unwrap();
+            set(&sub, 0o700);
+            set(&d, 0o700);
+            let cancel = AtomicBool::new(false);
+            let mut report = BatchReport::default();
+            Walk {
+                change: Change::Mode(0o644),
+                recursive: true,
+                cancel: &cancel,
+                report: &mut report,
+                max_depth: MAX_DEPTH,
+                before: &|p| {
+                    if p == sub.join("f") {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                looked: &|_| {},
+            }
+            .top(&d);
+            assert!(report.cancelled);
+            assert_eq!(report.changed, 1, "f was already being handled");
+            assert_eq!((mode(&d), mode(&sub)), (0o700, 0o700));
+            let left: Vec<_> = report.failed.iter().map(|(p, _)| p.clone()).collect();
+            assert_eq!(left, [sub.clone(), d.clone()]);
+            assert!(
+                report.failed.iter().all(|(_, m)| m.contains("cancel")),
+                "{:?}",
+                report.failed
+            );
+        }
+
+        #[test]
+        fn a_folder_that_could_be_neither_changed_nor_listed_says_both() {
+            use super::super::by_fd::outcome;
+            let e = |m: &str| Err(std::io::Error::other(m.to_string()));
+            assert_eq!(outcome(Ok(()), Ok(())), Ok(()));
+            assert_eq!(outcome(e("own"), Ok(())), Err("own".to_string()));
+            let both = outcome(e("own"), e("listing")).unwrap_err();
+            assert!(both.contains("own") && both.contains("listing"), "{both}");
+        }
+
+        #[test]
+        fn a_shut_folder_that_stays_shut_is_changed_but_reported_as_failed_only() {
+            if root() {
+                return;
+            }
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("f"), "f").unwrap();
+            set(&sub.join("f"), 0o600);
+            set(&sub, 0o000);
+            // no u+rx in it: the folder stays unreadable
+            let r = walk(&sub, Change::Mode(0o200), MAX_DEPTH, &|_| {});
+            let got = mode(&sub);
+            set(&sub, 0o755);
+            assert_eq!(got, 0o200);
+            assert_eq!(mode(&sub.join("f")), 0o600);
+            assert_eq!(r.changed, 0);
+            assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+            assert!(
+                r.failed[0].1.contains("contents were not changed"),
+                "{:?}",
+                r.failed
+            );
+        }
+
+        /// It opens without `x`, but nothing in it can be looked at until
+        /// it has it.
+        #[test]
+        fn a_folder_without_x_gets_it_before_its_contents_are_read() {
+            if root() {
+                return;
+            }
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("f"), "f").unwrap();
+            set(&d.join("f"), 0o600);
+            set(&d, 0o600);
+            let r = walk(&d, Change::Mode(0o755), MAX_DEPTH, &|_| {});
+            set(&d, 0o755);
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            assert_eq!(r.changed, 2);
+            assert_eq!(mode(&d.join("f")), 0o755);
+        }
+
+        #[test]
+        fn a_cancelled_walk_counts_a_folder_already_changed() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("f"), "f").unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut report = BatchReport::default();
+            Walk {
+                change: Change::Mode(0o755),
+                recursive: true,
+                cancel: &cancel,
+                report: &mut report,
+                max_depth: MAX_DEPTH,
+                before: &|p| {
+                    if p != d {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                looked: &|_| {},
+            }
+            .top(&d);
+            assert!(report.cancelled);
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            // `d` was changed; `f` was already being handled
+            assert_eq!(report.changed, 2);
+        }
+
+        #[test]
+        fn a_recursive_chmod_refuses_special_bits() {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            set(&d, 0o700);
+            let cancel = AtomicBool::new(false);
+            let paths = std::slice::from_ref(&d);
+            for bits in [0o4000, 0o2000, 0o1000] {
+                let r = super::super::local_chmod(paths, bits | 0o755, true, &cancel);
+                assert!(r.is_err(), "{bits:o}: {r:?}");
+            }
+            assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o7777, 0o700);
+            // one item by itself may have them
+            let r = super::super::local_chmod(paths, 0o1755, false, &cancel).unwrap();
+            assert_eq!(r.changed, 1);
         }
     }
 }
