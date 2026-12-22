@@ -31,6 +31,13 @@ impl Session {
         self.app.as_mut()
     }
 
+    /// The window was closed and there is no picture to ask on.
+    pub fn close_unasked(&mut self, err: &mut dyn std::io::Write) {
+        if let Some(app) = self.app.as_mut() {
+            app.quit_unasked(err);
+        }
+    }
+
     /// Run the quit steps unless they already ran: end the hook commands,
     /// [`startup::finish`], drop the app (its downloaded copies go with it).
     /// Returns the exit code.
@@ -287,6 +294,20 @@ mod tests {
             };
             assert_eq!(ask(QuitFrom::MenuQuit), ask(QuitFrom::CloseButton));
         }
+    }
+
+    #[test]
+    fn a_close_with_no_picture_stops_the_app_before_the_quit_steps() {
+        let (e, mut s) = env();
+        s.close_unasked(&mut Vec::new());
+        let app = s.app().unwrap();
+        assert!(!app.running && app.cd_on_exit, "like closing the window");
+        assert_eq!(s.end(Ok(()), || {}), 0);
+        assert!(take_written(&e));
+        // after the end there is nothing left to stop or say
+        let mut out = Vec::new();
+        s.close_unasked(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
