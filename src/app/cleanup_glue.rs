@@ -71,12 +71,11 @@ impl CleanupJob {
     pub(super) fn run(
         self,
         trash: &dyn TrashBackend,
-        blockers: &[(JobId, Vec<PathBuf>)],
+        blockers: &tasks::Blockers,
     ) -> trash::TrackedDelete {
         let paths: Vec<PathBuf> = self.items.iter().map(|c| c.path.clone()).collect();
         // links and `..` are resolved here, off the UI thread
-        let stopped: HashMap<PathBuf, String> =
-            tasks::blocked_by(&paths, blockers).into_iter().collect();
+        let stopped: HashMap<PathBuf, String> = blockers.stops(&paths).into_iter().collect();
         let mut left = Vec::new();
         let mut checker = Rechecker::default();
         let done = trash::delete_tracked_by(trash, || {
@@ -300,18 +299,18 @@ impl App {
     pub(super) fn confirm_cleanup_delete(&mut self, items: Vec<Candidate>) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         match self.earlier_problem(&paths, None) {
-            Some(msg) => {
+            Some((asked, msg)) => {
                 self.dialog = Some((
                     Self::ask_again_dialog(msg),
-                    PendingAction::CleanupTrashAfterProblem { items },
+                    PendingAction::CleanupTrashAfterProblem { items, asked },
                 ));
             }
-            None => self.queue_cleanup_delete(items, false),
+            None => self.queue_cleanup_delete(items, None),
         }
     }
 
-    /// `asked`: the user said yes to deleting despite an earlier problem.
-    pub(super) fn queue_cleanup_delete(&mut self, items: Vec<Candidate>, asked: bool) {
+    /// `asked`: the job the user said yes to deleting despite.
+    pub(super) fn queue_cleanup_delete(&mut self, items: Vec<Candidate>, asked: Option<JobId>) {
         if self.busy() || self.cleanup_delete.is_some() {
             self.status = Some(t("작업 진행 중", "Operation in progress").into());
             return;
@@ -320,7 +319,7 @@ impl App {
     }
 
     /// The job itself, once nothing else is in the way.
-    pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: bool) {
+    pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: Option<JobId>) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -336,11 +335,7 @@ impl App {
         let to = t("휴지통", "Trash").to_string();
         let what = What::Cleanup {
             job,
-            blockers: if asked {
-                Vec::new()
-            } else {
-                self.queue.problem_reals()
-            },
+            blockers: self.queue.blockers(asked),
         };
         let plan = Plan::new(tasks::Kind::Trash, from, to, paths, what, JobKind::Copy)
             .without_source_folder();

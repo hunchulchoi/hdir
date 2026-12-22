@@ -263,6 +263,11 @@ impl PathSet {
         self.all.contains(q) || q.ancestors().any(|a| self.exact.contains(a))
     }
 
+    /// `p` is one of the paths or inside one (holding one does not count).
+    fn covers(&self, p: &Path) -> bool {
+        lexical(p).ancestors().any(|a| self.exact.contains(a))
+    }
+
     /// Any path of `other` overlaps any path here.
     pub(crate) fn overlaps_set(&self, other: &PathSet) -> bool {
         other.norm.iter().any(|q| self.hit(q))
@@ -327,6 +332,23 @@ pub fn resolve(paths: &[PathBuf]) -> Real {
         Real::Unknown
     } else {
         Real::Partly(out)
+    }
+}
+
+/// What a delete's worker must not remove (see [`Queue::blockers`]).
+#[derive(Debug, Clone, Default)]
+pub struct Blockers {
+    jobs: Vec<(JobId, Vec<PathBuf>)>,
+    /// What the user was asked about: a path that really is in here is not
+    /// held against `jobs`.
+    confirmed: PathSet,
+}
+
+impl Blockers {
+    /// [`blocked_by`], letting through what the user was asked about. IO:
+    /// call it on a worker.
+    pub fn stops(&self, paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+        stopped(paths, &self.jobs, &self.confirmed)
     }
 }
 
@@ -829,6 +851,31 @@ impl<P> Queue<P> {
             .collect()
     }
 
+    /// What the worker of a delete must leave alone. `asked` is the job the
+    /// second question named and the user said yes to: that job no longer
+    /// stops anything, and what really is one of its sources (or inside one)
+    /// is not held against the others either, or a second failed try would
+    /// keep the same file for good. Everything else still is.
+    pub fn blockers(&self, asked: Option<JobId>) -> Blockers {
+        let mut jobs = self.problem_reals();
+        jobs.retain(|(id, _)| Some(*id) != asked);
+        let confirmed = match asked.and_then(|id| self.get(id)) {
+            Some(j) => {
+                // resolved where it could be, else as spelled
+                let theirs: Vec<PathBuf> = match &j.meta.real {
+                    Real::Known(v) => v.clone(),
+                    Real::Partly(v) => (v.iter().zip(&j.meta.paths))
+                        .map(|(real, spelled)| real.as_ref().unwrap_or(spelled).clone())
+                        .collect(),
+                    _ => j.meta.paths.clone(),
+                };
+                PathSet::new(&theirs)
+            }
+            None => PathSet::default(),
+        };
+        Blockers { jobs, confirmed }
+    }
+
     pub fn has_finished(&self) -> bool {
         !self.past.is_empty()
     }
@@ -1065,6 +1112,14 @@ pub fn list_menu<P>(q: &Queue<P>, beside: &[Beside], cursor: usize) -> crate::me
 /// A path that cannot be resolved is let through (a spelled overlap was
 /// asked about when the delete was confirmed).
 pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<(PathBuf, String)> {
+    stopped(paths, blockers, &PathSet::default())
+}
+
+fn stopped(
+    paths: &[PathBuf],
+    blockers: &[(JobId, Vec<PathBuf>)],
+    confirmed: &PathSet,
+) -> Vec<(PathBuf, String)> {
     if blockers.is_empty() {
         return Vec::new();
     }
@@ -1083,6 +1138,9 @@ pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<
                 .or_insert_with(|| std::fs::canonicalize(parent).ok())
                 .as_ref()?;
             let real = [dir.join(name)];
+            if confirmed.covers(&real[0]) {
+                return None;
+            }
             let (id, _) = sets.iter().find(|(_, set)| set.overlaps_any(&real))?;
             let why = crate::tr!(
                 "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",

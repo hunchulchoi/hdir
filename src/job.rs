@@ -31,9 +31,9 @@ pub struct DeleteSpec {
     /// The system's folders ([`crate::permdel::system_folders`]), never deleted.
     pub system: Vec<PathBuf>,
     /// What earlier jobs that did not finish worked on (see
-    /// [`crate::tasks::blocked_by`]): a target there is left alone. Empty
-    /// when the user was asked about it.
-    pub blockers: Vec<(crate::tasks::JobId, Vec<PathBuf>)>,
+    /// [`crate::tasks::Queue::blockers`]): a target there is left alone,
+    /// unless it was the job the user was asked about and said yes to.
+    pub blockers: crate::tasks::Blockers,
 }
 
 #[derive(Debug, Clone)]
@@ -341,7 +341,7 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     let stop = move || cancel.load(Ordering::Relaxed);
     // links and `..` are resolved here, off the UI thread
     let paths: Vec<PathBuf> = spec.targets.iter().map(|t| t.path.clone()).collect();
-    let held = crate::tasks::blocked_by(&paths, &spec.blockers);
+    let held = spec.blockers.stops(&paths);
     let done = crate::permdel::delete_all_held(
         &spec.targets,
         spec.home.as_deref(),
@@ -1735,7 +1735,7 @@ mod tests {
             targets,
             home: Some(home.to_path_buf()),
             system: Vec::new(),
-            blockers: Vec::new(),
+            blockers: Default::default(),
         }
     }
 
