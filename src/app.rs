@@ -22981,6 +22981,40 @@ mod tests {
         }
 
         #[test]
+        fn a_choice_that_did_not_open_is_forgotten() {
+            let (t, _c, mut app) = dj_app("", None);
+            let late = t.path().join("late");
+            app.visits.visit(&late, 1_700_000_000);
+            alt_z(&mut app);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.visit_now.is_some());
+            settle_panel(&mut app);
+            app.tick();
+            assert!(app.visit_now.is_none());
+            // it is there now, and only passed through: not a chosen folder
+            fs::create_dir(&late).unwrap();
+            app.go_to_place(late.clone());
+            settle_panel(&mut app);
+            app.tick();
+            assert_eq!(app.panels[0].cwd, late);
+            assert_eq!(visited(&app, &late), Some(1.0));
+        }
+
+        #[test]
+        fn the_folder_of_a_found_files_list_is_offered() {
+            let (_t, _c, mut app) = dj_app("", None);
+            let root = app.panels[0].cwd.clone();
+            app.visits.visit(&root, 1_700_000_000);
+            alt_z(&mut app);
+            assert!(rows(&app).is_empty(), "the panel is in it");
+            press(&mut app, KeyCode::Esc);
+            let session = crate::feed::ListSession::new(root.clone(), "*.txt".into(), false, None);
+            app.panels[0].feed_list(Arc::new(session), Vec::new());
+            alt_z(&mut app);
+            assert_eq!(rows(&app), [root.display().to_string()]);
+        }
+
+        #[test]
         fn visits_are_saved_in_their_own_file_and_forgetting_is_saved_too() {
             let (t, cfg, mut app) = dj_app("", None);
             let a = t.path().join("adir");

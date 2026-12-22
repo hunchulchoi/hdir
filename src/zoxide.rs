@@ -353,6 +353,17 @@ mod tests {
         assert_eq!(out.code, None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn zoxide_the_real_runner_stops_a_program_at_the_time_limit() {
+        let start = std::time::Instant::now();
+        let out = run_real(&os(&["sleep", "30"]));
+        let took = start.elapsed();
+        assert_eq!(out.code, None);
+        assert!(took >= TIME_LIMIT, "{took:?}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
     #[test]
     fn zoxide_only_the_first_part_of_a_huge_answer_is_read() {
         let line = format!("   1.0 /{}\n", "d".repeat(1000));
