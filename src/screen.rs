@@ -507,6 +507,10 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",
         ),
+        Action::Services => (
+            "systemd 서비스 (목록·로그·시작·중지·재시작)",
+            "systemd services (list, journal, start, stop, restart)",
+        ),
         Action::FollowPause => ("따라가기 멈춤 / 재개", "Pause / resume following"),
         Action::FollowFilter => ("로그 필터 (정규식)", "Log filter (regex)"),
         Action::FollowFull => ("전체 화면 전환 (로그)", "Full screen on / off (log)"),

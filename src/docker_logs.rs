@@ -66,7 +66,7 @@ pub fn spawn(t: Arc<dyn Transport>, id: &str) -> Result<Follower, String> {
 
 /// Read one stream of the child to its end, a line at a time. `last` keeps
 /// the last line that was not empty (what docker says when it fails).
-fn pump(mut from: impl Read, tx: &SyncSender<Event>, last: Option<&Mutex<String>>) {
+pub(crate) fn pump(mut from: impl Read, tx: &SyncSender<Event>, last: Option<&Mutex<String>>) {
     let mut lines = Lines::default();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -100,10 +100,28 @@ fn remember(last: Option<&Mutex<String>>, part: &[u8]) {
 }
 
 fn run(t: &dyn Transport, args: &[String], tx: &SyncSender<Event>, kill: &Arc<Kill>) {
+    let stopped = crate::i18n::t(
+        "로그가 끝남 (컨테이너가 멈춤)",
+        "The log ended (the container stopped)",
+    );
+    drive(&|| t.stream(args), "docker", stopped, tx, kill);
+}
+
+/// Follow one child that `open` starts: its output goes to `tx` line by
+/// line, and how it ended is the last state sent. `who` names the program
+/// for the messages, `stopped` is what a clean end of the output says.
+/// Shared by every follower of a command's output (docker, journalctl).
+pub(crate) fn drive(
+    open: &dyn Fn() -> Result<Stream, String>,
+    who: &str,
+    stopped: &str,
+    tx: &SyncSender<Event>,
+    kill: &Arc<Kill>,
+) {
     if tx.send(Event::State(State::Connecting)).is_err() {
         return;
     }
-    let stream = match t.stream(args) {
+    let stream = match open() {
         Ok(s) => s,
         Err(why) => {
             let _ = tx.send(Event::State(State::Refused(why)));
@@ -131,7 +149,7 @@ fn run(t: &dyn Transport, args: &[String], tx: &SyncSender<Event>, kill: &Arc<Ki
         let (tx, last) = (tx.clone(), Arc::clone(&last));
         // if it cannot start, the sender is dropped: nothing to wait for
         let _ = std::thread::Builder::new()
-            .name("hdir-docker-err".into())
+            .name("hdir-logs-err".into())
             .spawn(move || {
                 pump(stderr, &tx, Some(&last));
                 drop(err_done);
@@ -152,22 +170,16 @@ fn run(t: &dyn Transport, args: &[String], tx: &SyncSender<Event>, kill: &Arc<Ki
         return; // our own kill shows nothing
     }
     let end = match code {
-        Some(0) => State::Lost(Some(
-            crate::i18n::t(
-                "로그가 끝남 (컨테이너가 멈춤)",
-                "The log ended (the container stopped)",
-            )
-            .into(),
-        )),
+        Some(0) => State::Lost(Some(stopped.to_string())),
         other => {
             let said = last.lock().map(|l| l.clone()).unwrap_or_default();
             State::Refused(if said.is_empty() {
                 match other {
                     Some(c) => crate::tr!(
-                        "docker가 종료 코드 {c}로 끝남",
-                        "docker ended with exit code {c}"
+                        "{who}가 종료 코드 {c}로 끝남",
+                        "{who} ended with exit code {c}"
                     ),
-                    None => crate::i18n::t("docker가 끝남", "docker ended").into(),
+                    None => crate::tr!("{who}가 끝남", "{who} ended"),
                 }
             } else {
                 said

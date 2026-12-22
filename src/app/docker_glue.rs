@@ -84,6 +84,7 @@ impl App {
         self.follow = None;
         self.du = None;
         self.monitor = None;
+        self.services = None;
         let mut pane = DockerPane::open(transport);
         pane.focused = true;
         self.docker = Some(pane);
@@ -257,7 +258,9 @@ impl App {
                 let cwd = if transport.host().is_some() {
                     PathBuf::from(".")
                 } else {
-                    self.active_panel().real_cwd()
+                    // not the active panel's folder: focus may be on a
+                    // server's panel by now
+                    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
                 };
                 let clean = crate::compare_view::sanitize(name);
                 self.pending_monitor = Some(MonitorJob {

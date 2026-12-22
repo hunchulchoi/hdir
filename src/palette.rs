@@ -47,8 +47,8 @@ pub fn offer(action: Action) -> Offer {
         | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect | SelectAll
         | SelectSameExt | UnselectSameExt | MultiRename | CompareFiles | CompareDirs
         | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker
-        | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1 | Hotlist2
-        | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
+        | Services | CycleColumns | CopyPath | Pack | Checksum | CompareChecksum | Hotlist1
+        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
         | Properties | JobList | ShowFolder | GoHome | GoToPath | OpenIde | OpenTerminal
         | CopyPathMenu | DeletePermanent => Offer::Yes,
         CancelJob => Offer::WhileJob,
@@ -143,6 +143,7 @@ pub const ORDER: &[Action] = &{
         Monitor,
         SystemMonitor,
         Docker,
+        Services,
         ToggleMode,
         // comparing
         CompareFiles,
@@ -547,6 +548,7 @@ mod tests {
             Monitor,
             SystemMonitor,
             Docker,
+            Services,
             FollowPause,
             FollowFilter,
             FollowFull,
