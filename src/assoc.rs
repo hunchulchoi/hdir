@@ -1169,6 +1169,35 @@ name = "build"
         check_names("powershell");
     }
 
+    /// Whatever the console's code page holds: the names go to the batch file
+    /// as they are, and it opens the file they mean (HDIR-277).
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_file_opens_names_outside_the_code_page() {
+        for ps in ["pwsh", "powershell"] {
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join("한글 폴더 é");
+            std::fs::create_dir(&dir).unwrap();
+            let (tool, got) = (dir.join("도구.cmd"), dir.join("got"));
+            std::fs::write(&tool, "@type \"%~1\" > \"%~dp0got\"\r\n").unwrap();
+            for name in ["한글 이름.txt", "한글.txt", "é ü.txt", "😀 漢字.txt"] {
+                let file = dir.join(name);
+                std::fs::write(&file, name).unwrap();
+                let cmd = format!("& '{}' {{}}", tool.display());
+                let (plan, _) = plan_run(&ext_rule(&["txt"], &cmd), &file, &dir, ps).unwrap();
+                let argv = plan.into_argv().unwrap();
+                let o = std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{ps} {name}: {o:?}");
+                assert_eq!(std::fs::read(&got).unwrap(), name.as_bytes(), "{ps} {name}");
+                std::fs::remove_file(&got).unwrap();
+            }
+        }
+    }
+
     #[cfg(windows)]
     fn check_names(ps: &str) {
         let t = tempfile::tempdir().unwrap();
@@ -1285,7 +1314,9 @@ name = "build"
             // a direct call quotes a name with spaces; ordinary names
             for name in ["ok.txt", "R & D.txt", "100%.txt", spaced] {
                 fine(name, &format!("& '{tool}' {{}}"));
-                let got = std::fs::read_to_string(&ran).unwrap();
+                // (the folder's name comes in the console's code page)
+                let got = std::fs::read(&ran).unwrap();
+                let got = String::from_utf8_lossy(&got);
                 assert!(got.contains(name), "{ps} {name}: {got}");
                 std::fs::remove_file(&ran).unwrap();
             }
