@@ -669,10 +669,16 @@ mod tests {
     fn the_local_run_and_stream_start_the_program_with_the_exact_arguments_and_a_plain_locale() {
         use std::io::Read;
         let t = LocalTransport::with_lookup(Arc::new(|_| true), true);
-        let argv = v(&["printenv", "LC_ALL", "SYSTEMD_COLORS"]);
+        // macOS printenv takes one name only: ask a shell
+        let argv = v(&["sh", "-c", "echo \"$LC_ALL $SYSTEMD_COLORS\""]);
         let out = t.run(&argv, LIST_TIMEOUT, &never());
-        assert_eq!(out.code, Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "C\n0\n");
+        assert_eq!(
+            out.code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "C 0\n");
         let mut s = t.stream(&v(&["echo", "a b", "--", "x'y"])).unwrap();
         let mut text = String::new();
         s.stdout.read_to_string(&mut text).unwrap();
