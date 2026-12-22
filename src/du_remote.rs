@@ -88,12 +88,13 @@ LC_ALL=C du -x -k -a -0 -d 1 -- "
 LC_ALL=C du -x -k -a -d 1 -- ",
         &q,
         // BSD: a UTF-8 locale the server has (`locale -a` lists them), else
-        // C; `-A` (apparent size) when `du` takes it, so that the files,
+        // C (a server with no `locale` command: en_US.UTF-8, as it was); `-A` (apparent size) when `du` takes it, so that the files,
         // whose sizes are the listing's lengths, and the folders are in one
         // unit
-        b" & else echo hdir-du:2; l=C; for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do \
-if locale -a 2>/dev/null | grep -qx \"$c\"; then l=$c; break; fi; done; \
-a=; if du -A -k -d 0 /dev/null >/dev/null 2>&1; then a=-A; fi; \
+        b" & else echo hdir-du:2; l=C; if L=$(locale -a 2>/dev/null); then \
+for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do \
+if printf '%s\\n' \"$L\" | grep -qx \"$c\" 2>/dev/null; then l=$c; break; fi; done; \
+else l=en_US.UTF-8; fi; a=; if du -A -k -d 0 /dev/null >/dev/null 2>&1; then a=-A; fi; \
 LC_ALL=$l du -x -k $a -d 1 -- ",
         &q,
         // `read` is a builtin: the watcher holds the pipe by itself, and
@@ -245,35 +246,95 @@ pub fn attribute_error(line: &str, dir: &[u8], names: &[String]) -> Option<usize
         .map(|(i, _)| i)
 }
 
-/// The text of a GNU `du` error line with its quoting undone: `\NNN` (octal
-/// bytes), `\\`, `\'`, `\"`, `\n`, `\t`.
-fn unescape_gnu(line: &str) -> String {
+/// The text of a GNU `du` error line with its shell quoting undone. GNU
+/// quotes a name in the shell's way, as adjacent words: `'...'` (literal,
+/// a backslash is a backslash), `$'...'` (C escapes: `\NNN` octal, `\n`,
+/// `\t`, `\\`, `\'`, ...; used for bytes that are not printable) and
+/// `"..."` (when the name holds a single quote). A quote that is never
+/// closed is left as it is.
+fn shell_unquote(line: &str) -> String {
     let b = line.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'\\' || i + 1 >= b.len() {
+        let (open, skip) = match b[i] {
+            b'$' if b.get(i + 1) == Some(&b'\'') => (b'\'', 2),
+            q @ (b'\'' | b'"') => (q, 1),
+            c => {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        };
+        let ansi = skip == 2;
+        let mut j = i + skip;
+        let mut word = Vec::new();
+        let mut closed = false;
+        while j < b.len() {
+            match b[j] {
+                c if c == open => {
+                    closed = true;
+                    break;
+                }
+                b'\\' if ansi => {
+                    j = unescape_c(b, j, &mut word);
+                    continue;
+                }
+                // in "..." a backslash only guards these
+                b'\\' if open == b'"' && b.get(j + 1).is_some_and(|c| b"\"\\$`".contains(c)) => {
+                    word.push(b[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                c => word.push(c),
+            }
+            j += 1;
+        }
+        if closed {
+            out.extend(word);
+            i = j + 1;
+        } else {
             out.push(b[i]);
             i += 1;
-            continue;
         }
-        let octal = b
-            .get(i + 1..i + 4)
-            .filter(|d| d[0] <= b'3' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
-        if let Some(d) = octal {
-            out.push(d.iter().fold(0u8, |n, c| (n << 3) | (c - b'0')));
-            i += 4;
-            continue;
-        }
-        match b[i + 1] {
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            c @ (b'\\' | b'\'' | b'"') => out.push(c),
-            c => out.extend([b'\\', c]),
-        }
-        i += 2;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One C escape of `$'...'` at `b[at]` (a backslash); the index after it.
+fn unescape_c(b: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
+    let Some(&c) = b.get(at + 1) else {
+        out.push(b'\\');
+        return at + 1;
+    };
+    if (b'0'..=b'7').contains(&c) {
+        let digits = b[at + 1..]
+            .iter()
+            .take(3)
+            .take_while(|d| (b'0'..=b'7').contains(d))
+            .count();
+        let n = b[at + 1..at + 1 + digits]
+            .iter()
+            .fold(0u32, |n, d| (n << 3) | u32::from(d - b'0'));
+        out.push(n as u8);
+        return at + 1 + digits;
+    }
+    out.push(match c {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'a' => 7,
+        b'b' => 8,
+        b'f' => 12,
+        b'v' => 11,
+        b'e' => 27,
+        b'\\' | b'\'' | b'"' => c,
+        _ => {
+            out.extend([b'\\', c]);
+            return at + 2;
+        }
+    });
+    at + 2
 }
 
 /// Whether a stderr line is something `du` said (and not a banner or the
@@ -421,7 +482,7 @@ impl Tally {
         self.kept.push(line.to_string());
         // GNU `du` under `LC_ALL=C` writes non-ASCII bytes as `\355\225\234`
         let found = attribute_error(line, &self.dir, &self.texts).or_else(|| {
-            let plain = unescape_gnu(line);
+            let plain = shell_unquote(line);
             (plain != line)
                 .then(|| attribute_error(&plain, &self.dir, &self.texts))
                 .flatten()
@@ -467,7 +528,8 @@ impl Tally {
         // `du` ends every record: one without its end was cut (the output
         // stopped in it). It may name another child by its first letters, so
         // it is not taken; it is told as something that could not be read
-        if self.records.finish().is_some() {
+        // (a `du` that was killed or failed ends as an error already)
+        if self.records.finish().is_some() && matches!(code, Some(0 | 1)) {
             self.root_errors += 1;
             msgs.push(Msg::Unreadable(self.root_errors));
         }
@@ -777,7 +839,9 @@ mod tests {
             "echo hdir-du:1; LC_ALL=C du -x -k -a -d 1 -- '/srv/x'/ &",
             // BSD and macOS: `-a` and `-d` do not go together; a UTF-8 locale
             // the server has, apparent sizes when `du` can (one unit in a pane)
-            "echo hdir-du:2; l=C; for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do",
+            "echo hdir-du:2; l=C; if L=$(locale -a 2>/dev/null); then",
+            "for c in en_US.UTF-8 en_US.utf8 C.UTF-8 C.utf8; do",
+            "else l=en_US.UTF-8; fi;",
             "du -A -k -d 0 /dev/null >/dev/null 2>&1",
             "LC_ALL=$l du -x -k $a -d 1 -- '/srv/x'/ &",
             "p=$!",
@@ -1118,26 +1182,39 @@ mod tests {
     }
 
     #[test]
-    fn gnu_error_lines_with_escaped_names_still_reach_their_rows() {
-        // GNU du under LC_ALL=C prints non-ASCII bytes as octal escapes
+    fn gnu_error_lines_in_shell_quoting_still_reach_their_rows() {
+        // as GNU coreutils 9.4 prints them under LC_ALL=C (names `한/x`,
+        // `a\b`, `it's`): adjacent shell words
+        let d = "/tmp/tmp.lxDpT5AIVP";
         let rows = [
             row("한", Kind::Dir),
             row("a\\b", Kind::Dir),
             row("it's", Kind::Dir),
             row("t\tab", Kind::Dir),
         ];
-        let mut t = tally("/d", &rows);
+        let mut t = tally(d, &rows);
         for (line, id) in [
             (
-                "du: cannot read directory '/d/\\355\\225\\234/x': Permission denied",
+                format!(
+                    "du: cannot read directory '{d}/'$'\\355\\225\\234''/x': Permission denied"
+                ),
                 0,
             ),
-            ("du: cannot access '/d/a\\\\b': Permission denied", 1),
-            ("du: cannot access '/d/it\\'s': Permission denied", 2),
-            ("du: cannot access '/d/t\\tab': Permission denied", 3),
+            (
+                format!("du: cannot read directory '{d}/a\\b': Permission denied"),
+                1,
+            ),
+            (
+                format!("du: cannot read directory \"{d}/it's\": Permission denied"),
+                2,
+            ),
+            (
+                format!("du: cannot access '{d}/'$'t\\tab': Permission denied"),
+                3,
+            ),
         ] {
             assert_eq!(
-                t.stderr_line(line),
+                t.stderr_line(&line),
                 [Msg::Size {
                     id,
                     size: 0,
@@ -1147,6 +1224,15 @@ mod tests {
                 "{line}"
             );
         }
+        // the quoting undone, and nothing else changed
+        assert_eq!(
+            shell_unquote("du: x '/d/'$'\\355\\225\\234''/x': y"),
+            "du: x /d/한/x: y"
+        );
+        assert_eq!(shell_unquote("'/d/a\\b'"), "/d/a\\b");
+        assert_eq!(shell_unquote("\"/d/it's\""), "/d/it's");
+        assert_eq!(shell_unquote("$'a\\\\b\\'c\\n'"), "a\\b'c\n");
+        assert_eq!(shell_unquote("cost $5 and 'open"), "cost $5 and 'open");
         // BSD and BusyBox print the name as it is, even a backslash in it
         let mut t = tally("/d", &[row("a\\b", Kind::Dir)]);
         assert_eq!(
@@ -1158,12 +1244,30 @@ mod tests {
                 done: false
             }]
         );
-        // an escaped name that is no row is the folder's problem
+        // a quoted name that is no row is the folder's problem
         let mut t = tally("/d", &rows);
         assert_eq!(
-            t.stderr_line("du: cannot access '/d/\\355': Permission denied"),
+            t.stderr_line("du: cannot access '/d/'$'\\355': Permission denied"),
             [Msg::Unreadable(1)]
         );
+    }
+
+    #[test]
+    fn a_cut_record_is_not_counted_again_when_the_exit_code_is_already_an_error() {
+        let rows = [row("a", Kind::File)];
+        for code in [Some(2), Some(137), Some(143), None] {
+            let mut t = tally("/d", &rows);
+            t.stdout(b"hdir-du:0\n1\t/d/a\x004\t/d/a");
+            let m = t.end(code, false);
+            assert!(
+                m.iter().all(|m| !matches!(m, Msg::Unreadable(_))),
+                "{code:?}: {m:?}"
+            );
+            assert!(
+                matches!(m.last(), Some(Msg::End { error: Some(_), .. })),
+                "{code:?}: {m:?}"
+            );
+        }
     }
 
     #[test]
@@ -1395,10 +1499,13 @@ mod tests {
                 "#!/bin/sh\ncase \"$*\" in\n*-A*/dev/null) [ -n \"$HAS_A\" ] && exit 0; exit 1;;\n\
 */dev/null) exit 1;; esac\necho \"LC=$LC_ALL ARGS=$*\"\n",
             );
-            crate::testutil::write_script(
-                &t.path().join("locale"),
-                &format!("#!/bin/sh\nprintf '%s\\n' {locales}\n"),
-            );
+            // "MISSING": a server with no `locale` (sh says 127)
+            let locale = if locales == "MISSING" {
+                "#!/bin/sh\nexit 127\n".to_string()
+            } else {
+                format!("#!/bin/sh\nprintf '%s\\n' {locales}\n")
+            };
+            crate::testutil::write_script(&t.path().join("locale"), &locale);
             let work = tempfile::tempdir().unwrap();
             let cmd = du_cmd(work.path().as_os_str().as_encoded_bytes());
             let path = format!(
@@ -1432,6 +1539,8 @@ mod tests {
                 ("en_US.utf8 C.UTF-8", "LC=en_US.utf8 "),
                 ("POSIX", "LC=C "),
                 ("''", "LC=C "),
+                // no `locale` at all: what it did before
+                ("MISSING", "LC=en_US.UTF-8 "),
             ] {
                 let out = run_shimmed(locales, false);
                 assert!(out.starts_with("hdir-du:2\n"), "{out}");
