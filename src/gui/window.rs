@@ -248,8 +248,12 @@ impl Gui<'_> {
                     w.focus_window();
                 }
             }
-            // no working picture: nobody can see a question
-            Close::Exit => event_loop.exit(),
+            // no working picture: nobody can see a question, so the console
+            // is told what is cut short
+            Close::Exit => {
+                self.session.close_unasked(&mut std::io::stderr());
+                event_loop.exit();
+            }
         }
     }
 

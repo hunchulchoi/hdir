@@ -129,6 +129,9 @@ struct Quit<'a> {
 
 type Step = (&'static str, fn(&mut Quit));
 
+/// How long the end waits for zoxide to hear of the last folders.
+const ZOXIDE_WAIT: Duration = Duration::from_millis(300);
+
 /// The quit steps in order. An unasked end writes the cwd file before it
 /// waits for anything that can take long: the system may not let it finish.
 fn steps(leave: Leave) -> Vec<Step> {
@@ -138,6 +141,7 @@ fn steps(leave: Leave) -> Vec<Step> {
         ("favorites", favorites),
         ("aliases", aliases),
         ("place", place),
+        ("zoxide", zoxide),
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
@@ -227,6 +231,12 @@ fn place(q: &mut Quit) {
     }
 }
 
+/// `update_zoxide`: the worker dies with the process, so it gets a moment.
+/// Only a hint for another program's database: a miss is not reported.
+fn zoxide(q: &mut Quit) {
+    q.app.flush_zoxide(ZOXIDE_WAIT);
+}
+
 /// One wait for everything the quit stopped: a cancelled copy removes its
 /// temporary files before it ends, a running delete is waited for within
 /// the same limit, and what could not finish is reported once. This
@@ -272,7 +282,8 @@ fn cwd(q: &mut Quit) {
     }
 }
 
-/// After the loop: wait for the folder history and favorites to be saved, stopped jobs to clean up and
+/// After the loop: wait for the folder history and favorites to be saved, zoxide (briefly) to be told,
+/// stopped jobs to clean up and
 /// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
 pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
     finish_as(Leave::Asked, app, cwd_file, result)
@@ -400,6 +411,91 @@ mod tests {
         assert_eq!(finish(&mut app, Some(&bad), Ok(())), 1);
     }
 
+    // ---- HDIR-217: what the end waits for ----
+
+    /// A zoxide whose `add` takes `delay`, or waits until `hold` is dropped.
+    struct SlowZoxide {
+        delay: Duration,
+        hold: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+        added: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl crate::zoxide::Runner for SlowZoxide {
+        fn list(&self) -> Result<Vec<crate::zoxide::Row>, crate::zoxide::Failure> {
+            Err(crate::zoxide::Failure::Missing)
+        }
+        fn add(&self, path: &Path) -> Result<(), crate::zoxide::Failure> {
+            if let Some(hold) = &self.hold {
+                let _ = hold.lock().unwrap().recv();
+            }
+            std::thread::sleep(self.delay);
+            self.added.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    /// An app that has just come to its folder, so only the end counts it.
+    fn just_arrived(t: &Path) -> App {
+        let mut app = App::new(t.to_path_buf(), t.to_path_buf());
+        app.tick();
+        app
+    }
+
+    fn arrived_with(t: &Path, zoxide: std::sync::Arc<SlowZoxide>) -> App {
+        let mut app = just_arrived(t);
+        app.settings.dir_jump.update_zoxide = true;
+        app.zoxide = zoxide;
+        app
+    }
+
+    #[test]
+    fn the_end_waits_for_zoxide_to_hear_of_the_last_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let zox = std::sync::Arc::new(SlowZoxide {
+            delay: Duration::from_millis(50),
+            hold: None,
+            added: Default::default(),
+        });
+        let mut app = arrived_with(t.path(), zox.clone());
+        let folder = crate::platform::shown_path(&app.panels[0].cwd);
+        assert_eq!(finish(&mut app, None, Ok(())), 0);
+        assert_eq!(*zox.added.lock().unwrap(), [folder]);
+    }
+
+    #[test]
+    fn a_zoxide_that_hangs_does_not_hang_the_end() {
+        let t = tempfile::tempdir().unwrap();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let zox = std::sync::Arc::new(SlowZoxide {
+            delay: Duration::ZERO,
+            hold: Some(std::sync::Mutex::new(hold)),
+            added: Default::default(),
+        });
+        let mut app = arrived_with(t.path(), zox.clone());
+        let start = Instant::now();
+        assert_eq!(finish(&mut app, None, Ok(())), 0, "only a hint was lost");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(zox.added.lock().unwrap().is_empty(), "still held");
+        drop(release);
+    }
+
+    #[test]
+    fn the_folder_of_the_end_is_written_before_finish_returns() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mut app = just_arrived(t.path());
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        let written = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let seen = written.clone();
+        app.visit_commit = std::sync::Arc::new(move |_, changes| {
+            std::thread::sleep(Duration::from_millis(100));
+            *seen.lock().unwrap() += changes.len();
+            Ok(())
+        });
+        assert_eq!(finish(&mut app, None, Ok(())), 0);
+        assert_eq!(*written.lock().unwrap(), 1, "finish_visits, then flush");
+    }
+
     // ---- HDIR-280: the quit steps ----
 
     fn names(leave: Leave) -> Vec<&'static str> {
@@ -416,6 +512,7 @@ mod tests {
                 "favorites",
                 "aliases",
                 "place",
+                "zoxide",
                 "jobs",
                 "notices",
                 "uploads",
@@ -436,6 +533,7 @@ mod tests {
                 "aliases",
                 "place",
                 "cwd",
+                "zoxide",
                 "jobs",
                 "notices",
                 "uploads",
