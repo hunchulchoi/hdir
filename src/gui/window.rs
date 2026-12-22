@@ -121,6 +121,7 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         cell: CellSize { w: 0, h: 0 },
         redraws: Redraws::new(),
         mods: ModifiersState::empty(),
+        ime: winit_keys::ImeGate::default(),
         dumped: false,
         #[cfg(target_os = "macos")]
         menu_quit: None,
@@ -178,12 +179,41 @@ fn rescaled(terminal: &mut Terminal<Raster>, scale: f64, size: (u32, u32)) -> Op
     grid::resize_event(size.0, size.1, cell)
 }
 
-/// The events after which a due tick runs, besides `about_to_wait`.
-fn runs_tick(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::RedrawRequested
-    )
+/// Where a due tick runs around an event, besides `about_to_wait`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickWhen {
+    Never,
+    Before,
+    After,
+}
+
+fn tick_when(event: &WindowEvent) -> TickWhen {
+    match event {
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => TickWhen::After,
+        // what the tick changes has to be in the picture about to be drawn
+        WindowEvent::RedrawRequested => TickWhen::Before,
+        _ => TickWhen::Never,
+    }
+}
+
+/// `handle` one event and `tick` on the side of it that `when` says.
+fn in_order<T>(
+    this: &mut T,
+    when: TickWhen,
+    handle: impl FnOnce(&mut T),
+    tick: impl FnOnce(&mut T),
+) {
+    match when {
+        TickWhen::Never => handle(this),
+        TickWhen::Before => {
+            tick(this);
+            handle(this);
+        }
+        TickWhen::After => {
+            handle(this);
+            tick(this);
+        }
+    }
 }
 
 struct Gui<'a> {
@@ -201,6 +231,7 @@ struct Gui<'a> {
     /// Every decision about when and how to draw; this file carries them out.
     redraws: Redraws,
     mods: ModifiersState,
+    ime: winit_keys::ImeGate,
     dumped: bool,
     /// Cmd+Q and the application menu's Quit.
     #[cfg(target_os = "macos")]
@@ -256,7 +287,7 @@ impl Gui<'_> {
     }
 
     /// `App::tick` when it is due. Besides `about_to_wait`, the events of
-    /// [`runs_tick`] ask: Windows runs its own loop while a window is dragged
+    /// [`tick_when`] ask: Windows runs its own loop while a window is dragged
     /// or resized, so `about_to_wait` waits for its end. (On macOS winit's run
     /// loop observer and timer are in the common modes, so it keeps running.)
     /// A window held still in that Windows loop sends nothing: no tick then.
@@ -269,6 +300,134 @@ impl Gui<'_> {
         };
         if self.ticker.due(now) && app.running && app.tick() {
             self.redraws.changed();
+        }
+    }
+
+    /// What the app asked for while handling events or ticking: actions this
+    /// window cannot do, and to quit. False once there is nothing left to do.
+    fn settle(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if term::termination_requested() || self.error.is_some() {
+            return false;
+        }
+        let Some(app) = self.session.app() else {
+            return false;
+        };
+        // edit / shell / master / run need a terminal to suspend into
+        if app.cancel_pending_actions(&crate::tr!(
+            "GUI에서는 아직 지원하지 않음 (HDIR-159)",
+            "Not supported in the GUI yet (HDIR-159)"
+        )) {
+            self.redraws.changed();
+        }
+        if !app.running {
+            event_loop.exit();
+            return false;
+        }
+        true
+    }
+
+    /// Option is Alt: macOS's input method stays out of its chords.
+    fn gate_ime(&mut self) {
+        // elsewhere the input method is never switched after the window is made
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        // asked only with a window, so what the gate remembers was applied
+        if let Some(w) = &self.window
+            && let Some(allowed) = self.ime.switch(self.mods.alt_key())
+        {
+            w.set_ime_allowed(allowed);
+        }
+    }
+
+    fn handle(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
+            WindowEvent::Occluded(false) => self.redraws.uncovered(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_changed(scale_factor);
+            }
+            WindowEvent::Resized(size) => {
+                let can_draw = grid::can_draw(size.width, size.height, self.cell);
+                self.redraws.resized(can_draw);
+                if !can_draw {
+                    return; // minimized: there is no grid to draw
+                }
+                if let Some(t) = self.terminal.as_mut() {
+                    t.backend_mut().resize(size.width, size.height);
+                    // between two draws the window can go A -> B -> A: the
+                    // renderer forgot A at B, so draw everything again
+                    let Ok(()) = t.clear();
+                }
+                let ev = grid::resize_event(size.width, size.height, self.cell);
+                self.feed(ev.into_iter().collect());
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let (old, new) = (
+                    winit_keys::gui_mods(self.mods),
+                    winit_keys::gui_mods(m.state()),
+                );
+                self.mods = m.state();
+                self.gate_ime();
+                // Alt or Ctrl held alone shows its key list; while input is
+                // held back only a release gets through (it can only close)
+                let accepts = self.redraws.accepts_input();
+                let events = input::modifier_events(old, new)
+                    .into_iter()
+                    .filter(|e| accepts || input::is_modifier_release(e))
+                    .collect();
+                self.feed(events);
+            }
+            // a modifier let go while another window had the focus is never
+            // reported: the list must not stay for it
+            WindowEvent::Focused(false) => {
+                let old = winit_keys::gui_mods(self.mods);
+                self.mods = ModifiersState::empty();
+                self.gate_ime();
+                self.feed(input::modifier_events(old, input::GuiMods::default()));
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                let mods = winit_keys::gui_mods(self.mods);
+                if !winit_keys::is_real_key(is_synthetic)
+                    || !self.redraws.accepts_input()
+                    || winit_keys::is_alt_code_digit(
+                        &event.logical_key,
+                        event.location,
+                        mods,
+                        cfg!(windows),
+                    )
+                {
+                    return;
+                }
+                let key = winit_keys::typed_key(
+                    &event.logical_key,
+                    &key_without_modifiers(&event),
+                    event.physical_key,
+                    self.mods.super_key(),
+                    mods,
+                    cfg!(target_os = "macos"),
+                );
+                let state = winit_keys::key_state(event.state, event.repeat);
+                self.feed(input::key_events(&key, mods, state));
+            }
+            // these come from inside winit's key handling. Switching there is
+            // safe: winit checks for marked text before it queues a commit,
+            // so turning the input method off does not lose it
+            WindowEvent::Ime(ime) => {
+                self.ime.heard(&ime);
+                self.gate_ime();
+                if let Ime::Commit(text) = ime
+                    && self.redraws.accepts_input()
+                {
+                    self.feed(input::ime_commit_events(&text));
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            _ => {}
         }
     }
 
@@ -522,90 +681,25 @@ impl ApplicationHandler for Gui<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if runs_tick(&event) {
-            let now = Instant::now();
-            self.tick(now);
-            // `about_to_wait` may not come to ask for the picture; a redraw
-            // request is drawing already
-            if !matches!(event, WindowEvent::RedrawRequested)
-                && self.redraws.should_request(now)
-                && let Some(w) = &self.window
-            {
-                w.request_redraw();
-            }
-        }
-        match event {
-            WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
-            WindowEvent::Occluded(false) => self.redraws.uncovered(),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale_changed(scale_factor);
-            }
-            WindowEvent::Resized(size) => {
-                let can_draw = grid::can_draw(size.width, size.height, self.cell);
-                self.redraws.resized(can_draw);
-                if !can_draw {
-                    return; // minimized: there is no grid to draw
-                }
-                if let Some(t) = self.terminal.as_mut() {
-                    t.backend_mut().resize(size.width, size.height);
-                    // between two draws the window can go A -> B -> A: the
-                    // renderer forgot A at B, so draw everything again
-                    let Ok(()) = t.clear();
-                }
-                let ev = grid::resize_event(size.width, size.height, self.cell);
-                self.feed(ev.into_iter().collect());
-            }
-            WindowEvent::ModifiersChanged(m) => {
-                let (old, new) = (
-                    winit_keys::gui_mods(self.mods),
-                    winit_keys::gui_mods(m.state()),
-                );
-                self.mods = m.state();
-                // Alt or Ctrl held alone shows its key list; while input is
-                // held back only a release gets through (it can only close)
-                let accepts = self.redraws.accepts_input();
-                let events = input::modifier_events(old, new)
-                    .into_iter()
-                    .filter(|e| accepts || input::is_modifier_release(e))
-                    .collect();
-                self.feed(events);
-            }
-            // a modifier let go while another window had the focus is never
-            // reported: the list must not stay for it
-            WindowEvent::Focused(false) => {
-                let old = winit_keys::gui_mods(self.mods);
-                self.mods = ModifiersState::empty();
-                self.feed(input::modifier_events(old, input::GuiMods::default()));
-            }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic,
-                ..
-            } => {
-                let mods = winit_keys::gui_mods(self.mods);
-                if !winit_keys::is_real_key(is_synthetic)
-                    || !self.redraws.accepts_input()
-                    || winit_keys::is_alt_code_digit(&event.logical_key, event.location, mods)
+        let when = tick_when(&event);
+        let drawing = matches!(event, WindowEvent::RedrawRequested);
+        in_order(
+            self,
+            when,
+            |gui| gui.handle(event_loop, event),
+            |gui| {
+                gui.tick(Instant::now());
+                // `about_to_wait` may not come to do this or to ask for the
+                // picture; a redraw request is drawing already
+                if !drawing
+                    && gui.settle(event_loop)
+                    && gui.redraws.should_request(Instant::now())
+                    && let Some(w) = &gui.window
                 {
-                    return;
+                    w.request_redraw();
                 }
-                let key = winit_keys::typed_key(
-                    &event.logical_key,
-                    &key_without_modifiers(&event),
-                    event.physical_key,
-                    self.mods.super_key(),
-                    mods,
-                    cfg!(target_os = "macos"),
-                );
-                let state = winit_keys::key_state(event.state, event.repeat);
-                self.feed(input::key_events(&key, mods, state));
-            }
-            WindowEvent::Ime(Ime::Commit(text)) if self.redraws.accepts_input() => {
-                self.feed(input::ime_commit_events(&text));
-            }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
-            _ => {}
-        }
+            },
+        );
     }
 
     /// The last call of the loop. On macOS the Dock's Quit and log-out end
@@ -657,20 +751,11 @@ impl ApplicationHandler for Gui<'_> {
         if self.error.is_some() {
             return;
         }
+        // in case a change was missed
+        self.gate_ime();
         let now = Instant::now();
         self.tick(now);
-        let Some(app) = self.session.app() else {
-            return;
-        };
-        // edit / shell / master / run need a terminal to suspend into
-        if app.cancel_pending_actions(&crate::tr!(
-            "GUI에서는 아직 지원하지 않음 (HDIR-159)",
-            "Not supported in the GUI yet (HDIR-159)"
-        )) {
-            self.redraws.changed();
-        }
-        if !app.running {
-            event_loop.exit();
+        if !self.settle(event_loop) {
             return;
         }
         if self.redraws.should_request(now)
@@ -761,16 +846,28 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_a_move_and_a_redraw_run_a_due_tick() {
+    fn a_resize_and_a_move_tick_after_they_are_handled_a_redraw_before() {
         let at = winit::dpi::PhysicalPosition::new(10, 20);
-        assert!(runs_tick(&WindowEvent::Resized(PhysicalSize::new(
-            800, 600
-        ))));
-        assert!(runs_tick(&WindowEvent::RedrawRequested));
+        let resized = WindowEvent::Resized(PhysicalSize::new(800, 600));
+        assert_eq!(tick_when(&resized), TickWhen::After);
         // Windows sends only this while the title bar is dragged
-        assert!(runs_tick(&WindowEvent::Moved(at)));
-        assert!(!runs_tick(&WindowEvent::Focused(true)));
-        assert!(!runs_tick(&WindowEvent::CloseRequested));
+        assert_eq!(tick_when(&WindowEvent::Moved(at)), TickWhen::After);
+        // what the tick changed has to be in the picture about to be drawn
+        assert_eq!(tick_when(&WindowEvent::RedrawRequested), TickWhen::Before);
+        assert_eq!(tick_when(&WindowEvent::Focused(true)), TickWhen::Never);
+        assert_eq!(tick_when(&WindowEvent::CloseRequested), TickWhen::Never);
+    }
+
+    #[test]
+    fn the_event_and_the_tick_run_in_the_order_asked() {
+        let run = |when| {
+            let mut seen = Vec::new();
+            in_order(&mut seen, when, |s| s.push("event"), |s| s.push("tick"));
+            seen
+        };
+        assert_eq!(run(TickWhen::Before), ["tick", "event"]);
+        assert_eq!(run(TickWhen::After), ["event", "tick"]);
+        assert_eq!(run(TickWhen::Never), ["event"]);
     }
 
     #[test]
