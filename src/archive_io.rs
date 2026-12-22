@@ -530,6 +530,64 @@ pub fn read_index_limits(
     Ok(idx)
 }
 
+/// A reader that fails once `stop` says so.
+struct StopRead<'a, R> {
+    inner: R,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for StopRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            // not `Interrupted`: copy loops would retry that
+            return Err(io::Error::other(cancelled_msg()));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Most bytes of a zip's central directory that [`read_index_until`] parses.
+const MAX_QUICK_DIRECTORY: u64 = 16 << 20;
+
+/// [`read_index`] for a look that must stay short: an error once `stop` says
+/// so, and for a zip with more than `cap` entries without parsing them.
+pub fn read_index_until(
+    path: &Path,
+    kind: Kind,
+    windows: bool,
+    cap: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Index, String> {
+    let gave_up = || cancelled_msg().to_string();
+    if stop() {
+        return Err(gave_up());
+    }
+    let idx = match kind {
+        Kind::Zip => {
+            let mut file = open_regular(path)?;
+            if let Some((entries, bytes)) = zip_eocd_info(&mut file)
+                && (entries > cap as u64 || bytes > MAX_QUICK_DIRECTORY)
+            {
+                return Err(read_err(
+                    path,
+                    crate::i18n::t("항목이 너무 많음", "Too many entries"),
+                ));
+            }
+            read_index(path, kind, windows, cap)?
+        }
+        Kind::Tar | Kind::TarGz => {
+            let (inner, _) = open_tar(path, kind == Kind::TarGz)?;
+            let mut idx = Index::with_cap(windows, cap);
+            tar_index(path, StopRead { inner, stop }, &mut idx)?;
+            idx
+        }
+    };
+    if stop() {
+        return Err(gave_up());
+    }
+    Ok(idx)
+}
+
 /// How many entries the end of a zip says it has (see [`zip_eocd_info`]).
 fn zip_entry_count(f: &mut File) -> Option<u64> {
     zip_eocd_info(f).map(|(entries, _)| entries)

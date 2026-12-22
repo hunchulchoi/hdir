@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::archive::{self, Index, NodeKind};
+use crate::archive_io;
 use crate::checksum::Sha256;
 use crate::i18n::t;
 use crate::permdel::{FileId, file_id};
@@ -59,7 +62,8 @@ pub enum Reason {
     Duplicate {
         kept: PathBuf,
     },
-    /// An archive with a folder of its name beside it.
+    /// An archive whose files are all in the folder of its name beside it,
+    /// by name and size.
     Extracted {
         folder: PathBuf,
     },
@@ -82,11 +86,9 @@ impl Reason {
 
     /// One line that says why, without control characters.
     pub fn text(&self) -> String {
-        let name = |p: &Path| -> String {
+        let name = |p: &Path| {
             let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-            name.chars()
-                .map(|c| if c.is_control() { '?' } else { c })
-                .collect()
+            crate::dialog::clean(&name)
         };
         match self {
             Reason::Unfinished => t(
@@ -99,9 +101,12 @@ impl Reason {
             }
             Reason::Extracted { folder } => format!(
                 "{} {} ({})",
-                t("압축을 푼 폴더가 있음:", "Has a folder:"),
+                t("압축 안의 파일이 모두 있음:", "All its files are in"),
                 name(folder),
-                t("전부 풀렸는지는 확인 안 됨", "extraction not verified"),
+                t(
+                    "이름·크기만 확인, 내용은 비교 안 함",
+                    "names and sizes checked, not the content"
+                ),
             ),
             Reason::Installer => t("설치 파일", "Installer").into(),
             Reason::Old { days } => format!(
@@ -124,8 +129,8 @@ pub struct Candidate {
     pub cloud_only: bool,
     /// What [`recheck`] compares against.
     seen: Stamp,
-    /// The same for the kept file of a duplicate.
-    kept: Option<Stamp>,
+    /// For a duplicate: the kept file's, and the SHA-256 both had.
+    kept: Option<(Stamp, Hash)>,
 }
 
 /// Which file a path was, and in what state.
@@ -172,6 +177,9 @@ const PARTIAL: &[&str] = &[
     ".download",
     ".opdownload",
     ".aria2",
+    ".!qb",
+    ".!ut",
+    ".bc!",
 ];
 /// A data file beside `<name><suffix>` belongs to that download.
 const COMPANIONS: &[&str] = &[".aria2", ".part"];
@@ -229,11 +237,16 @@ fn is_cloud_only(md: &fs::Metadata) -> bool {
     }
 }
 
+/// The signature of [`list_archive`].
+type Lister<'a> = dyn Fn(&Path, archive::Kind, &dyn Fn() -> bool) -> Result<Index, String> + 'a;
+
 /// How the scan asks about and opens a file, so a test can answer itself.
 struct Access<'a> {
     /// [`is_cloud_only`] of the metadata of a path.
     cloud: &'a dyn Fn(&Path, &fs::Metadata) -> bool,
     open: &'a dyn Fn(&Path) -> io::Result<Option<fs::File>>,
+    /// [`list_archive`].
+    index: &'a Lister<'a>,
 }
 
 impl Access<'static> {
@@ -241,7 +254,40 @@ impl Access<'static> {
         Access {
             cloud: &|_, md| is_cloud_only(md),
             open: &crate::platform::open_source,
+            index: &list_archive,
         }
+    }
+}
+
+/// Most entries of an archive compared with a folder, and most time taken to
+/// list it.
+const MAX_LISTED: usize = 10_000;
+const LIST_TIME: Duration = Duration::from_secs(2);
+
+fn list_archive(
+    path: &Path,
+    kind: archive::Kind,
+    stop: &dyn Fn() -> bool,
+) -> Result<Index, String> {
+    archive_io::read_index_until(path, kind, cfg!(windows), MAX_LISTED, stop)
+}
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: a junction, a link or another
+/// stand-in.
+#[cfg(any(windows, test))]
+fn reparse_attributes(attributes: u32) -> bool {
+    attributes & 0x400 != 0
+}
+
+fn is_link(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        reparse_attributes(md.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        md.is_symlink()
     }
 }
 
@@ -310,21 +356,42 @@ fn age(now: SystemTime, modified: Option<SystemTime>) -> Duration {
         .unwrap_or_default()
 }
 
-/// The newest modification time of a folder and all that is in it, links not
-/// followed. `None`: not all of it could be read, or cancelled.
+/// How deep, and through how many entries, a download folder is looked into.
+const MAX_DEPTH: usize = 32;
+const MAX_WALK: usize = 10_000;
+
+/// The newest modification time of a folder and all that is in it. `None`:
+/// not all of it could be looked at (unreadable, beyond the bounds, or
+/// cancelled).
 fn newest_within(dir: &Path, cancel: &AtomicBool) -> Option<SystemTime> {
+    newest_within_bounds(dir, cancel, MAX_DEPTH, MAX_WALK, &is_link)
+}
+
+/// [`newest_within`]; what `link` says is a link is counted and not entered.
+fn newest_within_bounds(
+    dir: &Path,
+    cancel: &AtomicBool,
+    depth: usize,
+    entries: usize,
+    link: &dyn Fn(&fs::Metadata) -> bool,
+) -> Option<SystemTime> {
     let mut newest = fs::symlink_metadata(dir).ok()?.modified().ok()?;
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
+    let mut todo = vec![(dir.to_path_buf(), 0)];
+    let mut seen = 0;
+    while let Some((d, at)) = todo.pop() {
         for e in fs::read_dir(d).ok()? {
-            if cancel.load(Ordering::Relaxed) {
+            seen += 1;
+            if seen > entries || cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let e = e.ok()?;
             let md = e.metadata().ok()?;
             newest = newest.max(md.modified().ok()?);
-            if md.is_dir() {
-                todo.push(e.path());
+            if md.is_dir() && !link(&md) {
+                if at >= depth {
+                    return None;
+                }
+                todo.push((e.path(), at + 1));
             }
         }
     }
@@ -377,35 +444,126 @@ fn list(root: &Path, cancel: &AtomicBool, access: &Access) -> io::Result<Vec<Ent
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    // where the system counts no names (Windows), those seen here
+    let mut names: HashMap<(u64, u64), usize> = HashMap::new();
+    for FileId(dev, ino) in out.iter().filter(|e| !e.is_dir).filter_map(|e| e.id) {
+        *names.entry((dev, ino)).or_default() += 1;
+    }
+    for e in &mut out {
+        e.linked |= !e.is_dir && e.id.is_some_and(|FileId(d, i)| names[&(d, i)] > 1);
+    }
     Ok(out)
 }
 
-/// The folder of the archive's stem beside it, if it holds anything.
-fn extracted_folder(e: &Entry) -> Option<PathBuf> {
-    let name = e.name.as_encoded_bytes();
-    let suffix = suffix_of(name, ARCHIVES)?;
-    let stem = crate::platform::os_bytes(&e.name);
+/// The folder of the archive's stem beside it, and its format, for the
+/// formats that can be listed without unpacking.
+fn folder_beside(path: &Path) -> Option<(archive::Kind, PathBuf)> {
+    let name = path.file_name()?;
+    let kind = archive::kind_of(&name.to_string_lossy())?;
+    let suffix = suffix_of(name.as_encoded_bytes(), ARCHIVES)?;
+    let stem = crate::platform::os_bytes(name);
     let stem = stem[..stem.len() - suffix.len()].to_vec();
-    let folder = e.path.with_file_name(crate::platform::os_from_bytes(stem));
-    filled_folder(&folder).then_some(folder)
+    let folder = path.with_file_name(crate::platform::os_from_bytes(stem));
+    fs::symlink_metadata(&folder)
+        .is_ok_and(|md| md.is_dir())
+        .then_some((kind, folder))
 }
 
-/// A real folder (not a link to one) with something in it.
-fn filled_folder(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
-        && fs::read_dir(path).is_ok_and(|mut d| d.next().is_some_and(|e| e.is_ok()))
+/// Whether every regular file the archive lists is in the folder beside it,
+/// with its size. Contents are not compared.
+fn unpacked_beside(path: &Path, cancel: &AtomicBool, access: &Access) -> Option<PathBuf> {
+    let (kind, folder) = folder_beside(path)?;
+    // a cloud-only archive is not opened: asked right before
+    if (access.cloud)(path, &fs::symlink_metadata(path).ok()?) {
+        return None;
+    }
+    let started = Instant::now();
+    let stop = || cancel.load(Ordering::Relaxed) || started.elapsed() > LIST_TIME;
+    let index = (access.index)(path, kind, &stop).ok()?;
+    if index.truncated || index.unsafe_skipped > 0 {
+        return None;
+    }
+    if tree_in(&index, Vec::new(), &folder, &stop) {
+        return Some(folder);
+    }
+    // one top folder of the same name, unpacked as the folder itself
+    let mut top = index.children(&[])?.iter().filter(|(n, _)| *n != MAC_EXTRA);
+    let (name, node) = top.next()?;
+    let same = |a: &str, b: &str| a.nfc().eq(b.nfc());
+    let stem = folder.file_name()?.to_string_lossy();
+    (top.next().is_none()
+        && node.kind == NodeKind::Dir
+        && same(name, &stem)
+        && tree_in(&index, vec![name.clone()], &folder, &stop))
+    .then_some(folder)
 }
 
-fn classify(e: &Entry, now: SystemTime, options: &Options) -> Option<Reason> {
+/// Resource forks macOS puts in a zip; its unpacker makes no files of them.
+const MAC_EXTRA: &str = "__MACOSX";
+
+/// Whether the files under `from` in the archive are all in `folder`, at
+/// least one of them. Links on disk are not followed.
+fn tree_in(index: &Index, from: Vec<String>, folder: &Path, stop: &dyn Fn() -> bool) -> bool {
+    let mut files = 0;
+    let mut todo = vec![(from, folder.to_path_buf(), true)];
+    while let Some((inner, dir, there)) = todo.pop() {
+        let Some(children) = index.children(&inner) else {
+            return false;
+        };
+        for (name, node) in children {
+            if stop() {
+                return false;
+            }
+            if name == ".DS_Store" || (inner.is_empty() && name == MAC_EXTRA) {
+                continue;
+            }
+            let path = dir.join(name);
+            let md = there.then(|| fs::symlink_metadata(&path).ok()).flatten();
+            match node.kind {
+                NodeKind::File => {
+                    if !md.is_some_and(|md| md.is_file() && md.len() == node.size) {
+                        return false;
+                    }
+                    files += 1;
+                }
+                NodeKind::Dir => {
+                    let mut below = inner.clone();
+                    below.push(name.clone());
+                    todo.push((below, path, md.is_some_and(|md| md.is_dir())));
+                }
+                NodeKind::Link => {}
+            }
+        }
+    }
+    files > 0
+}
+
+fn is_partial(e: &Entry) -> bool {
+    suffix_of(e.name.as_encoded_bytes(), PARTIAL).is_some()
+}
+
+fn classify(
+    e: &Entry,
+    now: SystemTime,
+    options: &Options,
+    cancel: &AtomicBool,
+    access: &Access,
+) -> Option<Reason> {
     let name = e.name.as_encoded_bytes();
     let age = age(now, e.modified);
-    if suffix_of(name, PARTIAL).is_some() {
-        return (age >= RUNNING).then_some(Reason::Unfinished);
+    // whatever the name: curl and wget write under the final one
+    if age < RUNNING {
+        return None;
+    }
+    if is_partial(e) {
+        return Some(Reason::Unfinished);
     }
     if e.is_dir {
         return None;
     }
-    if let Some(folder) = extracted_folder(e) {
+    if !e.cloud
+        && let Some(folder) = unpacked_beside(&e.path, cancel, access)
+    {
         return Some(Reason::Extracted { folder });
     }
     if suffix_of(name, INSTALLERS).is_some() {
@@ -458,7 +616,7 @@ fn copy_marked(name: &OsStr) -> bool {
 type Hash = [u8; 32];
 
 /// Whether the open file is still what was listed.
-fn as_listed(f: &fs::File, e: &Entry) -> io::Result<bool> {
+fn as_listed(f: &fs::File, e: &Stamp) -> io::Result<bool> {
     let md = f.metadata()?;
     Ok(md.is_file() && md.len() == e.len && md.modified().ok() == e.modified)
 }
@@ -474,7 +632,8 @@ enum Digest {
 /// SHA-256 of the first `limit` bytes. An error when the file cannot be read
 /// or is not the one listed, before or after.
 fn digest(
-    e: &Entry,
+    path: &Path,
+    seen: &Stamp,
     limit: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
@@ -482,15 +641,15 @@ fn digest(
 ) -> io::Result<Digest> {
     let changed = || io::Error::other("changed while being read");
     // asked again right before the open
-    if (access.cloud)(&e.path, &fs::symlink_metadata(&e.path)?) {
+    if (access.cloud)(path, &fs::symlink_metadata(path)?) {
         return Ok(Digest::Cloud);
     }
-    let mut f = (access.open)(&e.path)?.ok_or_else(changed)?;
+    let mut f = (access.open)(path)?.ok_or_else(changed)?;
     let (dev, ino) = crate::platform::handle_key(&f)?;
-    if e.id != Some(FileId(dev, ino)) || !as_listed(&f, e)? {
+    if seen.id != Some(FileId(dev, ino)) || !as_listed(&f, seen)? {
         return Err(changed());
     }
-    let size = e.len.min(limit);
+    let size = seen.len.min(limit);
     let mut sha = Sha256::new();
     let mut buf = vec![0u8; CHUNK];
     let mut read = 0u64;
@@ -508,12 +667,12 @@ fn digest(
         sha.update(&buf[..n]);
         read += n as u64;
         progress(Progress::Hashing {
-            path: e.path.clone(),
+            path: path.to_path_buf(),
             read,
             size,
         });
     }
-    if !as_listed(&f, e)? {
+    if !as_listed(&f, seen)? {
         return Err(changed());
     }
     Ok(Digest::Done(sha.finalize()))
@@ -526,6 +685,8 @@ struct LeftOut {
     skipped: usize,
     /// Gone to the cloud since the listing.
     cloud: HashSet<PathBuf>,
+    /// Every file of the two above.
+    failed: HashSet<PathBuf>,
 }
 
 /// Split `files` by the hash of their first `limit` bytes; what cannot be
@@ -538,34 +699,57 @@ fn by_hash<'a>(
     progress: &mut dyn FnMut(Progress),
     left: &mut LeftOut,
     access: &Access,
-) -> Option<Vec<Vec<&'a Entry>>> {
+) -> Option<Vec<(Hash, Vec<&'a Entry>)>> {
     let mut sets: BTreeMap<Hash, Vec<&Entry>> = BTreeMap::new();
     for &e in files {
-        match digest(e, limit, cancel, progress, access) {
+        match digest(&e.path, &e.stamp(), limit, cancel, progress, access) {
             Ok(Digest::Done(h)) => sets.entry(h).or_default().push(e),
             Ok(Digest::Cloud) => {
                 left.cloud.insert(e.path.clone());
+                left.failed.insert(e.path.clone());
             }
             Ok(Digest::Cancelled) => return None,
-            Err(_) => left.skipped += 1,
+            Err(_) => {
+                left.skipped += 1;
+                left.failed.insert(e.path.clone());
+            }
         }
     }
-    Some(sets.into_values().filter(|s| s.len() > 1).collect())
+    Some(sets.into_iter().filter(|(_, s)| s.len() > 1).collect())
 }
 
 #[derive(Default)]
 struct Duplicates {
     /// The extra copies, with the file kept for each.
-    extra: HashMap<PathBuf, (PathBuf, Stamp)>,
+    extra: HashMap<PathBuf, (PathBuf, Stamp, Hash)>,
     /// Every name of a kept file.
     kept: HashSet<PathBuf>,
+    /// Files a same-size file could not be compared with: any of them may be
+    /// its copy, so none is offered in any group.
+    held: HashSet<PathBuf>,
     left: LeftOut,
 }
 
-/// The exact duplicates among `files` (regular, not empty). `None`:
-/// cancelled.
+impl Duplicates {
+    fn hold(&mut self, same_size: &[&Entry], unknown: &[&Entry]) {
+        for e in same_size {
+            // an unfinished download is offered as that, a copy or not
+            if !is_partial(e)
+                && unknown
+                    .iter()
+                    .any(|u| u.path != e.path && (u.id.is_none() || u.id != e.id))
+            {
+                self.held.insert(e.path.clone());
+            }
+        }
+    }
+}
+
+/// The exact duplicates among `files` (all the folder's regular files that
+/// are not empty); only the `comparable` ones are read. `None`: cancelled.
 fn duplicates(
     files: &[&Entry],
+    comparable: &dyn Fn(&Entry) -> bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
     access: &Access,
@@ -579,12 +763,25 @@ fn duplicates(
         if same_size.len() < 2 {
             continue;
         }
+        out.left.skipped += same_size
+            .iter()
+            .filter(|e| e.id.is_none() && !is_partial(e))
+            .count();
+        let unknown: Vec<&Entry> = same_size
+            .iter()
+            .copied()
+            .filter(|e| !comparable(e))
+            .collect();
+        // nothing here could be offered as a copy: no need to read
+        if !unknown.is_empty() {
+            out.hold(&same_size, &unknown);
+            continue;
+        }
         // one name of each file: hard links are one file
         let mut names: HashMap<(u64, u64), Vec<&Entry>> = HashMap::new();
         let mut ones: Vec<&Entry> = Vec::new();
-        for e in same_size {
+        for &e in &same_size {
             let Some(FileId(dev, ino)) = e.id else {
-                out.left.skipped += 1;
                 continue;
             };
             let of_file = names.entry((dev, ino)).or_default();
@@ -600,12 +797,21 @@ fn duplicates(
         let mut sets = by_hash(&ones, PREFIX, cancel, progress, left, access)?;
         if size > PREFIX {
             let mut whole = Vec::new();
-            for set in sets {
+            for (_, set) in sets {
                 whole.extend(by_hash(&set, size, cancel, progress, left, access)?);
             }
             sets = whole;
         }
-        for set in sets {
+        let failed: Vec<&Entry> = same_size
+            .iter()
+            .copied()
+            .filter(|e| out.left.failed.contains(&e.path))
+            .collect();
+        if !failed.is_empty() {
+            out.hold(&same_size, &failed);
+            continue;
+        }
+        for (hash, set) in sets {
             let all: Vec<&Entry> = set
                 .iter()
                 .filter_map(|e| e.id)
@@ -622,17 +828,10 @@ fn duplicates(
                 continue;
             };
             // deleting one of several names frees nothing
-            let extra: Vec<&&Entry> = all
-                .iter()
-                .filter(|e| {
-                    e.id != keep.id
-                        && !e.linked
-                        && e.id.is_some_and(|FileId(d, i)| names[&(d, i)].len() == 1)
-                })
-                .collect();
+            let extra = all.iter().filter(|e| e.id != keep.id && !e.linked);
             for e in extra {
                 out.extra
-                    .insert(e.path.clone(), (keep.path.clone(), keep.stamp()));
+                    .insert(e.path.clone(), (keep.path.clone(), keep.stamp(), hash));
             }
             out.kept.extend(
                 all.iter()
@@ -653,7 +852,10 @@ fn group(found: Vec<Candidate>) -> Vec<Group> {
         .into_iter()
         .map(|(kind, items)| Group {
             kind,
-            total_size: items.iter().filter_map(|c| c.size).sum(),
+            total_size: items
+                .iter()
+                .filter_map(|c| c.size)
+                .fold(0, u64::saturating_add),
             unknown_sizes: items.iter().filter(|c| c.size.is_none()).count(),
             items,
         })
@@ -668,8 +870,11 @@ pub enum Stale {
     Changed,
     KeptGone,
     KeptChanged,
-    /// The folder that suggested an archive was extracted is gone or empty.
+    /// The folder no longer holds everything the archive lists.
     FolderGone,
+    /// Reading it now would download it.
+    CloudOnly,
+    Cancelled,
 }
 
 /// The state of `path` now. `newest`: the time of a folder is that of the
@@ -701,19 +906,60 @@ fn unchanged(path: &Path, seen: &Stamp, gone: Stale, changed: Stale) -> Result<(
 }
 
 /// Ask again, just before deleting `c`, whether it is still what was listed:
-/// the same file of the same size and time, and for a duplicate the kept file
-/// too. A rewrite that keeps size and time is not seen. A folder is walked,
-/// so call it off the UI thread.
-pub fn recheck(c: &Candidate) -> Result<(), Stale> {
+/// the same file of the same size and time. A duplicate and its kept file are
+/// read again and must both still have the hash of the scan; an extracted
+/// archive is compared with its folder again. It reads files, so call it off
+/// the UI thread.
+pub fn recheck(c: &Candidate, cancel: &AtomicBool) -> Result<(), Stale> {
+    recheck_with(c, cancel, &Access::real())
+}
+
+fn recheck_with(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(), Stale> {
+    let result = recheck_steps(c, cancel, access);
+    // whatever a step made of being cut short
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stale::Cancelled);
+    }
+    result
+}
+
+fn recheck_steps(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(), Stale> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stale::Cancelled);
+    }
     unchanged(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
     match &c.reason {
         Reason::Duplicate { kept } => {
-            let Some(seen) = &c.kept else {
+            let Some((seen, hash)) = &c.kept else {
                 return Err(Stale::KeptChanged);
             };
-            unchanged(kept, seen, Stale::KeptGone, Stale::KeptChanged)
+            unchanged(kept, seen, Stale::KeptGone, Stale::KeptChanged)?;
+            let read = |path: &Path, seen: &Stamp, gone, changed| match digest(
+                path,
+                seen,
+                seen.len,
+                cancel,
+                &mut |_| {},
+                access,
+            ) {
+                Ok(Digest::Done(now)) if now == *hash => Ok(()),
+                Ok(Digest::Cloud) => Err(Stale::CloudOnly),
+                Ok(Digest::Cancelled) => Err(Stale::Cancelled),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
+                _ => Err(changed),
+            };
+            read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
+            read(kept, seen, Stale::KeptGone, Stale::KeptChanged)
         }
-        Reason::Extracted { folder } if !filled_folder(folder) => Err(Stale::FolderGone),
+        Reason::Extracted { folder } => {
+            if fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
+                return Err(Stale::CloudOnly);
+            }
+            match unpacked_beside(&c.path, cancel, access) {
+                Some(now) if now == *folder => Ok(()),
+                _ => Err(Stale::FolderGone),
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -746,24 +992,33 @@ fn scan_with(
     });
     let busy = busy_names(&entries, now);
     let offered: Vec<&Entry> = entries.iter().filter(|e| !busy.contains(&e.name)).collect();
-    let files: Vec<&Entry> = offered
+    let files: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir && e.len > 0).collect();
+    // what may be read, to be offered as a copy or kept as the original
+    let comparable = |e: &Entry| {
+        !e.cloud
+            && e.id.is_some()
+            && !is_partial(e)
+            && !busy.contains(&e.name)
+            && age(now, e.modified) >= RUNNING
+    };
+    let away = files
         .iter()
-        .copied()
-        .filter(|e| !e.is_dir && e.len > 0)
-        .filter(|e| suffix_of(e.name.as_encoded_bytes(), PARTIAL).is_none())
-        .collect();
-    // neither offered as a copy nor kept: comparing would download them
-    let (away, files): (Vec<&Entry>, Vec<&Entry>) = files.into_iter().partition(|e| e.cloud);
-    let Some(dups) = duplicates(&files, cancel, progress, access) else {
+        .filter(|e| e.cloud && !is_partial(e) && !busy.contains(&e.name))
+        .count();
+    let Some(dups) = duplicates(&files, &comparable, cancel, progress, access) else {
         return Ok(None);
     };
     let found = offered
         .into_iter()
-        .filter(|e| !dups.kept.contains(&e.path))
+        // deleting one of several names frees nothing
+        .filter(|e| !e.linked && !dups.kept.contains(&e.path) && !dups.held.contains(&e.path))
         .filter_map(|e| {
             let (reason, kept) = match dups.extra.get(&e.path) {
-                Some((path, seen)) => (Reason::Duplicate { kept: path.clone() }, Some(*seen)),
-                None => (classify(e, now, options)?, None),
+                Some((path, seen, hash)) => (
+                    Reason::Duplicate { kept: path.clone() },
+                    Some((*seen, *hash)),
+                ),
+                None => (classify(e, now, options, cancel, access)?, None),
             };
             Some(Candidate {
                 path: e.path.clone(),
@@ -782,7 +1037,7 @@ fn scan_with(
     Ok(Some(Report {
         groups: group(found),
         skipped: dups.left.skipped,
-        cloud_only: away.len() + dups.left.cloud.len(),
+        cloud_only: away + dups.left.cloud.len(),
     }))
 }
 
@@ -819,6 +1074,15 @@ pub struct Scan {
 
 impl Scan {
     pub fn spawn(root: PathBuf, now: SystemTime, options: Options) -> Self {
+        Self::spawn_running(move |cancel, progress| scan(&root, now, &options, cancel, progress))
+    }
+
+    /// [`Scan::spawn`] of any scan; a panic in it arrives as `Failed`.
+    fn spawn_running(
+        run: impl FnOnce(&AtomicBool, &mut dyn FnMut(Progress)) -> io::Result<Option<Report>>
+        + Send
+        + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
@@ -840,10 +1104,17 @@ impl Scan {
                         flag.store(true, Ordering::Relaxed);
                     }
                 };
-                let end = match scan(&root, now, &options, &flag, &mut progress) {
-                    Ok(Some(report)) => Msg::Done(report),
-                    Ok(None) => Msg::Cancelled,
-                    Err(e) => Msg::Failed(e.to_string()),
+                let end = match catch_unwind(AssertUnwindSafe(|| run(&flag, &mut progress))) {
+                    Ok(Ok(Some(report))) => Msg::Done(report),
+                    Ok(Ok(None)) => Msg::Cancelled,
+                    Ok(Err(e)) => Msg::Failed(e.to_string()),
+                    Err(panic) => Msg::Failed(
+                        panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "panic".into()),
+                    ),
                 };
                 let _ = tx.send(end);
             });
@@ -869,6 +1140,8 @@ mod tests {
     use super::*;
 
     const HOUR: u64 = 60 * 60;
+    /// Long enough without a change to be offered at all.
+    const SETTLED: u64 = 2 * DAY;
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
@@ -980,11 +1253,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let exts = ["dmg", "PKG", "msi", "exe", "deb", "rpm", "AppImage", "msix"];
         for (i, ext) in exts.iter().enumerate() {
-            file(t.path(), &format!("i{i}.{ext}"), &vec![1; i + 1], HOUR);
+            file(t.path(), &format!("i{i}.{ext}"), &vec![1; i + 1], SETTLED);
         }
         file(t.path(), "old 한글 'q\" name.txt", b"hello", 90 * DAY);
         file(t.path(), "young.txt", b"hello!!", 90 * DAY - 1);
-        file(t.path(), "future.txt", b"f", 0);
+        file(t.path(), "future.txt", b"a unique size here!!", 0);
         set_time(
             &t.path().join("future.txt"),
             now() + Duration::from_secs(DAY),
@@ -1102,17 +1375,21 @@ mod tests {
             } else {
                 "a.pdf"
             };
-            assert_eq!(keeper(&[(plain, HOUR), (copy, 9 * HOUR)]), plain, "{copy}");
+            assert_eq!(
+                keeper(&[(plain, SETTLED), (copy, 9 * DAY)]),
+                plain,
+                "{copy}"
+            );
         }
     }
 
     #[test]
     fn then_the_oldest_then_the_name() {
-        assert_eq!(keeper(&[("a.pdf", HOUR), ("z.pdf", 9 * HOUR)]), "z.pdf");
-        assert_eq!(keeper(&[("c.pdf", HOUR), ("b.pdf", HOUR)]), "b.pdf");
+        assert_eq!(keeper(&[("a.pdf", SETTLED), ("z.pdf", 9 * DAY)]), "z.pdf");
+        assert_eq!(keeper(&[("c.pdf", SETTLED), ("b.pdf", SETTLED)]), "b.pdf");
         // a year is not a copy number
         assert_eq!(
-            keeper(&[("r 2024.pdf", 9 * HOUR), ("z.pdf", HOUR)]),
+            keeper(&[("r 2024.pdf", 9 * DAY), ("z.pdf", SETTLED)]),
             "r 2024.pdf"
         );
     }
@@ -1121,15 +1398,15 @@ mod tests {
     fn duplicates_need_the_same_content_and_a_size() {
         let t = tempfile::tempdir().unwrap();
         let mut a = vec![7u8; 200_000];
-        file(t.path(), "a.bin", &a, HOUR);
+        file(t.path(), "a.bin", &a, SETTLED);
         // same size, same first 64 KiB, different at the end
         *a.last_mut().unwrap() = 8;
-        file(t.path(), "b.bin", &a, HOUR);
-        file(t.path(), "c.bin", &a, 2 * HOUR);
-        file(t.path(), "d.bin", b"abc", HOUR);
-        file(t.path(), "e.bin", b"abd", HOUR);
-        file(t.path(), "z1", b"", HOUR);
-        file(t.path(), "z2", b"", HOUR);
+        file(t.path(), "b.bin", &a, SETTLED);
+        file(t.path(), "c.bin", &a, 4 * DAY);
+        file(t.path(), "d.bin", b"abc", SETTLED);
+        file(t.path(), "e.bin", b"abd", SETTLED);
+        file(t.path(), "z1", b"", SETTLED);
+        file(t.path(), "z2", b"", SETTLED);
         let r = run(t.path());
         assert_eq!(all_names(&r), ["b.bin"]);
         assert_eq!(kept_of(&r.groups[0].items[0]), "c.bin");
@@ -1175,9 +1452,8 @@ mod tests {
         let a = file(t.path(), "a.txt", b"one", 100 * DAY);
         fs::hard_link(&a, t.path().join("b.txt")).unwrap();
         let r = run(t.path());
-        assert!(names(&r, Kind::Duplicate).is_empty());
-        // no file is kept here: both may be old
-        assert_eq!(names(&r, Kind::Old), ["a.txt", "b.txt"]);
+        // deleting either frees nothing
+        assert!(all_names(&r).is_empty());
     }
 
     #[cfg(unix)]
@@ -1188,10 +1464,10 @@ mod tests {
         // the kept file has a second name in the folder
         let a = file(t.path(), "a.txt", b"one", 100 * DAY);
         fs::hard_link(&a, t.path().join("a (1).txt")).unwrap();
-        file(t.path(), "copy.txt", b"one", HOUR);
+        file(t.path(), "copy.txt", b"one", SETTLED);
         // a copy with another name outside the folder
         file(t.path(), "k.txt", b"two!", 100 * DAY);
-        let l = file(t.path(), "k (1).txt", b"two!", HOUR);
+        let l = file(t.path(), "k (1).txt", b"two!", SETTLED);
         fs::hard_link(&l, out.path().join("elsewhere")).unwrap();
         let r = run(t.path());
         assert_eq!(names(&r, Kind::Duplicate), ["copy.txt"]);
@@ -1208,12 +1484,12 @@ mod tests {
             return;
         }
         let t = tempfile::tempdir().unwrap();
-        file(t.path(), "a", b"same", HOUR);
-        file(t.path(), "b", b"same", HOUR);
-        let c = file(t.path(), "c", b"same", 9 * HOUR);
+        file(t.path(), "a", b"same", SETTLED);
+        file(t.path(), "b", b"same", SETTLED);
+        let c = file(t.path(), "c", b"same", 9 * DAY);
         fs::set_permissions(&c, fs::Permissions::from_mode(0o0)).unwrap();
         let r = run(t.path());
-        assert_eq!(names(&r, Kind::Duplicate), ["b"]);
+        assert!(all_names(&r).is_empty());
         assert_eq!(r.skipped, 1);
     }
 
@@ -1221,18 +1497,18 @@ mod tests {
     fn file_changed_while_read_is_left_out_and_counted() {
         let t = tempfile::tempdir().unwrap();
         let data = vec![1u8; 300_000];
-        file(t.path(), "a", &data, HOUR);
-        file(t.path(), "b", &data, HOUR);
-        let c = file(t.path(), "c", &data, 9 * HOUR);
+        file(t.path(), "a", &data, SETTLED);
+        file(t.path(), "b", &data, SETTLED);
+        let c = file(t.path(), "c", &data, 9 * DAY);
         let cancel = AtomicBool::new(false);
         let r = scan(t.path(), now(), &Options::default(), &cancel, &mut |p| {
             if matches!(&p, Progress::Hashing { path, .. } if path.ends_with("c")) {
-                set_time(&c, ago(2 * HOUR));
+                set_time(&c, ago(4 * DAY));
             }
         })
         .unwrap()
         .unwrap();
-        assert_eq!(names(&r, Kind::Duplicate), ["b"]);
+        assert!(all_names(&r).is_empty());
         assert_eq!(r.skipped, 1);
     }
 
@@ -1240,8 +1516,8 @@ mod tests {
     fn cancel_during_hashing() {
         let t = tempfile::tempdir().unwrap();
         let data = vec![1u8; 300_000];
-        file(t.path(), "a", &data, HOUR);
-        file(t.path(), "b", &data, HOUR);
+        file(t.path(), "a", &data, SETTLED);
+        file(t.path(), "b", &data, SETTLED);
         let cancel = AtomicBool::new(false);
         let mut events = 0;
         let r = scan(t.path(), now(), &Options::default(), &cancel, &mut |p| {
@@ -1262,8 +1538,8 @@ mod tests {
         let (a, b) = ("새 \"파일\" 'x'\n.txt", "새 \"파일\" 'x'\n (1).txt");
         #[cfg(windows)]
         let (a, b) = ("새 '파일'.txt", "새 '파일' (1).txt");
-        file(t.path(), a, b"q", HOUR);
-        file(t.path(), b, b"q", HOUR);
+        file(t.path(), a, b"q", SETTLED);
+        file(t.path(), b, b"q", SETTLED);
         let r = run(t.path());
         assert_eq!(names(&r, Kind::Duplicate), [b]);
     }
@@ -1277,92 +1553,38 @@ mod tests {
         let b = t.path().join(OsStr::from_bytes(b"\xfe.dmg"));
         fs::write(&a, b"q").unwrap();
         fs::write(&b, b"q").unwrap();
-        set_time(&a, ago(HOUR));
-        set_time(&b, ago(9 * HOUR));
+        set_time(&a, ago(SETTLED));
+        set_time(&b, ago(9 * DAY));
         let r = run(t.path());
         assert_eq!(r.groups[0].items[0].path, a);
         assert_eq!(r.groups[0].items[0].reason, Reason::Duplicate { kept: b });
     }
 
     fn filled(dir: &Path, name: &str) -> PathBuf {
-        let p = folder(dir, name, HOUR);
+        let p = folder(dir, name, SETTLED);
         fs::write(p.join("x"), b"x").unwrap();
         p
     }
 
     #[test]
-    fn archives_with_a_filled_folder_of_the_same_stem() {
-        let t = tempfile::tempdir().unwrap();
-        let archives = [
-            "a.ZIP",
-            "b.tar",
-            "c.tar.gz",
-            "d.tgz",
-            "e.tar.bz2",
-            "f.tar.xz",
-            "g.7z",
-            "h.rar",
-            "한글 v1.2.zip",
-        ];
-        for (i, a) in archives.iter().enumerate() {
-            file(t.path(), a, &vec![1; i + 1], HOUR);
-        }
-        for d in ["a", "b", "c", "d", "e", "f", "g", "h", "한글 v1.2"] {
-            filled(t.path(), d);
-        }
-        // no folder, an empty one, a file of that name
-        file(t.path(), "n.zip", b"n", HOUR);
-        file(t.path(), "o.zip", b"oo", HOUR);
-        folder(t.path(), "o", HOUR);
-        file(t.path(), "p.zip", b"ppp", HOUR);
-        file(t.path(), "p", b"pppp", HOUR);
-        let r = run(t.path());
-        assert_eq!(names(&r, Kind::Extracted), archives);
-        assert_eq!(all_names(&r).len(), archives.len());
-        assert_eq!(
-            r.groups[0].items[0].reason,
-            Reason::Extracted {
-                folder: t.path().join("a")
-            }
-        );
-    }
-
-    #[test]
     fn duplicate_before_extracted_before_old() {
         let t = tempfile::tempdir().unwrap();
-        file(t.path(), "a.zip", b"zip", 100 * DAY);
-        file(t.path(), "a (1).zip", b"zip", 100 * DAY);
-        filled(t.path(), "a");
-        filled(t.path(), "a (1)");
-        file(t.path(), "b.zip", b"bbbb", 100 * DAY);
-        filled(t.path(), "b");
+        let inside: Files = &[("f", b"1")];
+        pack(t.path(), "a.zip", inside, 100 * DAY);
+        pack(t.path(), "a (1).zip", inside, 100 * DAY);
+        unpacked(t.path(), "a", inside);
+        unpacked(t.path(), "a (1)", inside);
+        let other: Files = &[("g", b"22")];
+        pack(t.path(), "b.zip", other, 100 * DAY);
+        unpacked(t.path(), "b", other);
         let r = run(t.path());
         assert_eq!(names(&r, Kind::Duplicate), ["a (1).zip"]);
         assert_eq!(names(&r, Kind::Extracted), ["b.zip"]);
         assert_eq!(all_names(&r).len(), 2);
     }
 
-    #[test]
-    fn reason_texts() {
-        let texts = [
-            Reason::Unfinished.text(),
-            Reason::Duplicate {
-                kept: "/x/a\nb.pdf".into(),
-            }
-            .text(),
-            Reason::Extracted {
-                folder: "/x/폴더".into(),
-            }
-            .text(),
-            Reason::Installer.text(),
-            Reason::Old { days: 123 }.text(),
-        ];
-        assert!(texts[1].contains("a?b.pdf"), "{}", texts[1]);
-        assert!(texts[2].contains("폴더"));
-        // the folder is only a hint
-        assert!(texts[2].contains("확인 안 됨") || texts[2].contains("not verified"));
-        assert!(texts[4].contains("123"));
-        assert!(texts.iter().all(|t| !t.is_empty() && !t.contains('\n')));
+    fn check(c: &Candidate) -> Result<(), Stale> {
+        recheck(c, &AtomicBool::new(false))
     }
 
     fn only(r: &Report) -> Candidate {
@@ -1377,16 +1599,16 @@ mod tests {
         let d = folder(t.path(), "s.download", 100 * DAY);
         file(&d, "in", b"i", 100 * DAY);
         set_time(&d, ago(100 * DAY));
-        file(t.path(), "k.txt", b"dup", HOUR);
-        file(t.path(), "k 2.txt", b"dup", HOUR);
-        file(t.path(), "a.zip", b"zipped", HOUR);
-        filled(t.path(), "a");
-        file(t.path(), "i.dmg", b"inst", HOUR);
+        file(t.path(), "k.txt", b"dup", SETTLED);
+        file(t.path(), "k 2.txt", b"dup", SETTLED);
+        pack(t.path(), "a.zip", &[("x", b"zipped")], SETTLED);
+        unpacked(t.path(), "a", &[("x", b"zipped")]);
+        file(t.path(), "i.dmg", b"inst", SETTLED);
         file(t.path(), "o.txt", b"ooooooo", 100 * DAY);
         let r = run(t.path());
         assert_eq!(all_names(&r).len(), 6);
         for c in r.groups.iter().flat_map(|g| &g.items) {
-            assert_eq!(recheck(c), Ok(()), "{:?}", c.path);
+            assert_eq!(check(c), Ok(()), "{:?}", c.path);
         }
     }
 
@@ -1396,19 +1618,19 @@ mod tests {
         let p = file(t.path(), "o.txt", b"old", 100 * DAY);
         let c = only(&run(t.path()));
         // same size, written since
-        set_time(&p, ago(HOUR));
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        set_time(&p, ago(3 * DAY));
+        assert_eq!(check(&c), Err(Stale::Changed));
         // same time, another size
         file(t.path(), "o.txt", b"older", 100 * DAY);
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        assert_eq!(check(&c), Err(Stale::Changed));
         // same size and time, another file (kept alive so the id is not reused)
         fs::rename(&p, t.path().join("was")).unwrap();
         file(t.path(), "o.txt", b"old", 100 * DAY);
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        assert_eq!(check(&c), Err(Stale::Changed));
         fs::remove_file(&p).unwrap();
-        assert_eq!(recheck(&c), Err(Stale::Gone));
+        assert_eq!(check(&c), Err(Stale::Gone));
         fs::create_dir(&p).unwrap();
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        assert_eq!(check(&c), Err(Stale::Changed));
     }
 
     #[cfg(unix)]
@@ -1419,7 +1641,7 @@ mod tests {
         let c = only(&run(t.path()));
         fs::rename(&p, t.path().join("was")).unwrap();
         std::os::unix::fs::symlink(t.path().join("was"), &p).unwrap();
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        assert_eq!(check(&c), Err(Stale::Changed));
     }
 
     #[test]
@@ -1430,35 +1652,25 @@ mod tests {
         set_time(&d, ago(100 * DAY));
         let c = only(&run(t.path()));
         set_time(&inner, ago(HOUR));
-        assert_eq!(recheck(&c), Err(Stale::Changed));
+        assert_eq!(check(&c), Err(Stale::Changed));
     }
 
     #[test]
     fn recheck_needs_the_kept_file_unchanged() {
         let t = tempfile::tempdir().unwrap();
-        let k = file(t.path(), "k.txt", b"dup", HOUR);
-        file(t.path(), "k 2.txt", b"dup", HOUR);
+        let k = file(t.path(), "k.txt", b"dup", SETTLED);
+        file(t.path(), "k 2.txt", b"dup", SETTLED);
         let c = only(&run(t.path()));
-        set_time(&k, ago(2 * HOUR));
-        assert_eq!(recheck(&c), Err(Stale::KeptChanged));
+        set_time(&k, ago(5 * DAY));
+        assert_eq!(check(&c), Err(Stale::KeptChanged));
         fs::remove_file(&k).unwrap();
-        assert_eq!(recheck(&c), Err(Stale::KeptGone));
+        assert_eq!(check(&c), Err(Stale::KeptGone));
         // the candidate itself became the kept name's file
         #[cfg(unix)]
         {
             fs::hard_link(&c.path, &k).unwrap();
-            assert_eq!(recheck(&c), Err(Stale::KeptChanged));
+            assert_eq!(check(&c), Err(Stale::KeptChanged));
         }
-    }
-
-    #[test]
-    fn recheck_needs_the_extracted_folder() {
-        let t = tempfile::tempdir().unwrap();
-        file(t.path(), "a.zip", b"zipped", HOUR);
-        let d = filled(t.path(), "a");
-        let c = only(&run(t.path()));
-        fs::remove_file(d.join("x")).unwrap();
-        assert_eq!(recheck(&c), Err(Stale::FolderGone));
     }
 
     #[test]
@@ -1492,7 +1704,7 @@ mod tests {
     #[test]
     fn worker_sends_progress_and_the_report() {
         let t = tempfile::tempdir().unwrap();
-        file(t.path(), "a.dmg", b"x", HOUR);
+        file(t.path(), "a.dmg", b"x", SETTLED);
         let scan = Scan::spawn(t.path().into(), now(), Options::default());
         let first = scan.rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(
@@ -1553,6 +1765,10 @@ mod tests {
                 opened.borrow_mut().push(name(p));
                 crate::platform::open_source(p)
             },
+            index: &|p, kind, stop| {
+                opened.borrow_mut().push(name(p));
+                list_archive(p, kind, stop)
+            },
         };
         let cancel = AtomicBool::new(false);
         let o = Options::default();
@@ -1578,38 +1794,34 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         // the one that would be kept: plainest and oldest
         file(t.path(), "a.txt", b"same", 100 * DAY);
-        file(t.path(), "b (1).txt", b"same", HOUR);
-        file(t.path(), "b (2).txt", b"same", 2 * HOUR);
-        file(t.path(), "c (1).txt", b"same", HOUR);
-        let (r, opened) = run_cloud(t.path(), &["a.txt", "c (1).txt"], 0);
-        assert!(!opened.iter().any(|n| n == "a.txt" || n == "c (1).txt"));
-        assert_eq!(opened.len(), 2, "{opened:?}");
-        assert_eq!(names(&r, Kind::Duplicate), ["b (1).txt"]);
-        assert_eq!(kept_of(&r.groups[0].items[0]), "b (2).txt");
-        assert_eq!((r.cloud_only, r.skipped), (2, 0));
-        // old by its time: no reading needed, but marked
-        assert_eq!(
-            marked(&r),
-            [("b (1).txt".into(), false), ("a.txt".into(), true)]
-        );
+        file(t.path(), "b (1).txt", b"same", SETTLED);
+        file(t.path(), "b (2).txt", b"same", 4 * DAY);
+        let (r, opened) = run_cloud(t.path(), &["a.txt"], 0);
+        assert!(opened.is_empty(), "{opened:?}");
+        // the local ones are not known to be its copies, so they stay
+        assert_eq!(marked(&r), [("a.txt".into(), true)]);
+        assert_eq!((r.cloud_only, r.skipped), (1, 0));
+        // two that cannot be compared with each other: neither
+        file(t.path(), "c.txt", b"same", 100 * DAY);
+        let (r, _) = run_cloud(t.path(), &["a.txt", "c.txt"], 0);
+        assert!(all_names(&r).is_empty());
+        assert_eq!(r.cloud_only, 2);
     }
 
     #[test]
     fn cloud_only_is_marked_on_the_other_groups() {
         let t = tempfile::tempdir().unwrap();
         file(t.path(), "u.part", b"u", 100 * DAY);
-        file(t.path(), "a.zip", b"zipped", HOUR);
-        filled(t.path(), "a");
-        file(t.path(), "i.dmg", b"inst", HOUR);
+        file(t.path(), "i.dmg", b"inst", SETTLED);
         file(t.path(), "o.txt", b"old", 100 * DAY);
-        let all = ["u.part", "a.zip", "i.dmg", "o.txt"];
+        let all = ["u.part", "i.dmg", "o.txt"];
         let (r, opened) = run_cloud(t.path(), &all, 0);
         assert!(opened.is_empty());
         assert_eq!(marked(&r), all.map(|n| (n.to_string(), true)));
         // the unfinished one is not looked at for duplicates anyway
-        assert_eq!(r.cloud_only, 3);
+        assert_eq!(r.cloud_only, 2);
         for c in r.groups.iter().flat_map(|g| &g.items) {
-            assert_eq!(recheck(c), Ok(()));
+            assert_eq!(check(c), Ok(()));
         }
     }
 
@@ -1617,12 +1829,454 @@ mod tests {
     fn file_evicted_after_the_listing_is_not_opened() {
         let t = tempfile::tempdir().unwrap();
         file(t.path(), "a.txt", b"same", 100 * DAY);
-        file(t.path(), "b.txt", b"same", HOUR);
-        file(t.path(), "c.txt", b"same", HOUR);
+        file(t.path(), "b.txt", b"same", SETTLED);
+        file(t.path(), "c.txt", b"same", SETTLED);
         let (r, opened) = run_cloud(t.path(), &["a.txt"], 1);
         assert_eq!(opened, ["b.txt", "c.txt"]);
-        assert_eq!(names(&r, Kind::Duplicate), ["c.txt"]);
+        assert_eq!(marked(&r), [("a.txt".into(), true)]);
         assert_eq!((r.cloud_only, r.skipped), (1, 0));
-        assert!(marked(&r).contains(&("a.txt".into(), true)));
+    }
+
+    #[test]
+    fn nothing_changed_within_a_day_is_offered_in_any_group() {
+        let t = tempfile::tempdir().unwrap();
+        // curl and wget write under the final name
+        file(t.path(), "app.dmg", b"half", HOUR);
+        file(t.path(), "x.zip", b"half!", 23 * HOUR);
+        filled(t.path(), "x");
+        file(t.path(), "new.txt", b"written", HOUR);
+        let cancel = AtomicBool::new(false);
+        let r = scan(
+            t.path(),
+            now(),
+            &Options { old_days: 0 },
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(all_names(&r).is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn a_fresh_copy_holds_back_the_whole_set() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.exe", b"same", HOUR);
+        file(t.path(), "a (1).exe", b"same", 100 * DAY);
+        file(t.path(), "a (2).exe", b"same", 100 * DAY);
+        assert!(all_names(&run(t.path())).is_empty());
+        // and a fresh copy that would not be the kept one, too
+        set_time(&t.path().join("a.exe"), ago(100 * DAY));
+        set_time(&t.path().join("a (2).exe"), ago(HOUR));
+        assert!(all_names(&run(t.path())).is_empty());
+    }
+
+    #[test]
+    fn a_partial_or_busy_file_of_the_same_size_holds_back_its_peers() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.dmg", b"same", 100 * DAY);
+        file(t.path(), "a.dmg.part", b"same", 100 * DAY);
+        file(t.path(), "b.dmg.part", b"same", 100 * DAY);
+        // unfinished downloads themselves are no copies
+        assert_eq!(all_names(&run(t.path())), ["a.dmg.part", "b.dmg.part"]);
+    }
+
+    #[test]
+    fn more_unfinished_suffixes() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["a.!qB", "b.!ut", "c.bc!"] {
+            file(t.path(), n, b"x", SETTLED);
+        }
+        file(t.path(), "d.tmp", b"x", SETTLED);
+        assert_eq!(names(&run(t.path()), Kind::Unfinished).len(), 3);
+    }
+
+    #[test]
+    fn reason_text_hides_nothing_in_a_name() {
+        let text = Reason::Duplicate {
+            kept: "/x/a\u{202e}b\u{200b}c\u{2066}d".into(),
+        }
+        .text();
+        assert!(text.ends_with("a?b?c?d"), "{text}");
+    }
+
+    #[test]
+    fn totals_do_not_overflow() {
+        let c = |size| Candidate {
+            path: "a".into(),
+            size: Some(size),
+            modified: None,
+            reason: Reason::Installer,
+            cloud_only: false,
+            seen: Stamp {
+                id: None,
+                is_dir: false,
+                len: size,
+                modified: None,
+            },
+            kept: None,
+        };
+        assert_eq!(group(vec![c(u64::MAX), c(2)])[0].total_size, u64::MAX);
+    }
+
+    #[test]
+    fn a_panic_on_the_worker_arrives_as_failed() {
+        let scan = Scan::spawn_running(|_, _| panic!("boom in the scan"));
+        let got = scan.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(got, Msg::Failed(e) if e.contains("boom")));
+    }
+
+    /// A small deterministic generator (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn at_least_one_copy_of_every_content_is_never_offered() {
+        // same sizes, so that telling them apart takes reading
+        let contents: [&[u8]; 4] = [b"aaaa", b"bbbb", b"cccccc", b"dddddd"];
+        let endings = [".txt", ".dmg", ".zip", " (1).exe", " copy.pdf", ".part", ""];
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions.
+        let may_lock = unsafe { libc::geteuid() } != 0;
+        for seed in 1..=300u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let t = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let mut made: Vec<(String, usize)> = Vec::new();
+            let mut cloud: Vec<String> = Vec::new();
+            let mut told = Vec::new();
+            for i in 0..2 + random.below(5) {
+                let name = format!("f{i}{}", endings[random.below(endings.len())]);
+                let path = t.path().join(&name);
+                let mut content = random.below(contents.len());
+                let trait_ = random.below(8);
+                match trait_ {
+                    // a second name of an earlier file
+                    0 if !made.is_empty() => {
+                        let (other, c) = made[random.below(made.len())].clone();
+                        fs::hard_link(t.path().join(other), &path).unwrap();
+                        content = c;
+                    }
+                    _ => {
+                        fs::write(&path, contents[content]).unwrap();
+                        let age = [100 * DAY, SETTLED, 100 * DAY][random.below(3)];
+                        set_time(&path, ago(if trait_ == 1 { HOUR } else { age }));
+                    }
+                }
+                if trait_ == 2 {
+                    cloud.push(name.clone());
+                }
+                #[cfg(unix)]
+                if trait_ == 3 && may_lock {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
+                }
+                if trait_ == 4 {
+                    fs::hard_link(&path, outside.path().join(&name)).unwrap();
+                }
+                told.push((name.clone(), content, trait_));
+                made.push((name, content));
+            }
+            let cloud: Vec<&str> = cloud.iter().map(String::as_str).collect();
+            let (r, _) = run_cloud(t.path(), &cloud, 0);
+            let offered = all_names(&r);
+            for (c, _) in contents.iter().enumerate() {
+                let copies: Vec<&String> = made.iter().filter(|m| m.1 == c).map(|m| &m.0).collect();
+                if copies.len() < 2 || copies.iter().all(|n| n.ends_with(".part")) {
+                    continue;
+                }
+                assert!(
+                    copies.iter().any(|n| !offered.contains(n)),
+                    "seed {seed}: every copy of {c} is offered: {told:?}"
+                );
+            }
+        }
+    }
+
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+
+    /// An archive of the format the name says; a name ending in `/` is a
+    /// folder.
+    fn pack(dir: &Path, name: &str, files: Files, age: u64) -> PathBuf {
+        use std::io::Write;
+        let path = dir.join(name);
+        let out = fs::File::create(&path).unwrap();
+        if name.to_lowercase().ends_with(".zip") {
+            let mut z = zip::ZipWriter::new(out);
+            let options = zip::write::SimpleFileOptions::default();
+            for (n, data) in files {
+                if let Some(folder) = n.strip_suffix('/') {
+                    z.add_directory(folder, options).unwrap();
+                } else {
+                    z.start_file(*n, options).unwrap();
+                    z.write_all(data).unwrap();
+                }
+            }
+            z.finish().unwrap();
+        } else {
+            let plain = name.ends_with(".tar");
+            let mut bytes = Vec::new();
+            let mut tar = tar::Builder::new(&mut bytes);
+            for (n, data) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                tar.append_data(&mut h, n, *data).unwrap();
+            }
+            tar.finish().unwrap();
+            drop(tar);
+            let mut out = out;
+            if plain {
+                out.write_all(&bytes).unwrap();
+            } else {
+                let level = flate2::Compression::default();
+                let mut gz = flate2::write::GzEncoder::new(out, level);
+                gz.write_all(&bytes).unwrap();
+                gz.finish().unwrap();
+            }
+        }
+        set_time(&path, ago(age));
+        path
+    }
+
+    fn unpacked(dir: &Path, folder: &str, files: Files) -> PathBuf {
+        let root = dir.join(folder);
+        fs::create_dir_all(&root).unwrap();
+        for (n, data) in files {
+            let p = root.join(n);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, data).unwrap();
+        }
+        root
+    }
+
+    /// Whether `a.zip` with `inside` counts as extracted into `a/` holding
+    /// `there`.
+    fn extracted(inside: Files, there: Files) -> bool {
+        let t = tempfile::tempdir().unwrap();
+        pack(t.path(), "a.zip", inside, SETTLED);
+        unpacked(t.path(), "a", there);
+        names(&run(t.path()), Kind::Extracted) == ["a.zip"]
+    }
+
+    #[test]
+    fn extracted_means_every_file_is_there_with_its_size() {
+        let inside: Files = &[("x", b"11"), ("d/y 한글", b"222"), ("empty/", b"")];
+        let all: Files = &[("x", b"ab"), ("d/y 한글", b"cde"), ("empty/e", b"")];
+        assert!(extracted(inside, all));
+        // only names and sizes: more in the folder is fine
+        assert!(extracted(&[("x", b"11")], all));
+        assert!(!extracted(inside, &[("x", b"11")]));
+        assert!(!extracted(inside, &[("x", b"1"), ("d/y 한글", b"222")]));
+        assert!(!extracted(inside, &[("unrelated", b"11")]));
+        // nothing to check proves nothing
+        assert!(!extracted(&[], all));
+        assert!(!extracted(&[("empty/", b"")], all));
+    }
+
+    #[test]
+    fn extracted_with_one_top_folder_of_the_same_name() {
+        let inside: Files = &[("a/x", b"11"), ("__MACOSX/a/._x", b"meta")];
+        // as macOS unpacks it, and as `unzip -d a` does
+        assert!(extracted(inside, &[("x", b"11")]));
+        assert!(extracted(inside, &[("a/x", b"11")]));
+        assert!(!extracted(inside, &[("b/x", b"11")]));
+        // another top folder is not left out
+        assert!(!extracted(&[("z/x", b"11")], &[("x", b"11")]));
+    }
+
+    #[test]
+    fn archive_formats_that_can_be_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let inside: Files = &[("f", b"data")];
+        // different contents: the same bytes would make them duplicates
+        for (n, d) in [
+            ("a.ZIP", "a"),
+            ("b.tar", "b"),
+            ("c.tar.gz", "c"),
+            ("d.tgz", "d"),
+        ] {
+            let own: Files = &[("f", b"data"), (d, b"own")];
+            pack(t.path(), n, own, SETTLED);
+            unpacked(t.path(), d, own);
+        }
+        for n in ["e.tar.bz2", "f.tar.xz", "g.7z", "h.rar", "broken.zip"] {
+            file(t.path(), n, n.as_bytes(), SETTLED);
+        }
+        for d in ["e", "f", "g", "h", "broken"] {
+            unpacked(t.path(), d, inside);
+        }
+        let r = run(t.path());
+        assert_eq!(
+            names(&r, Kind::Extracted),
+            ["a.ZIP", "b.tar", "c.tar.gz", "d.tgz"]
+        );
+        assert_eq!(all_names(&r).len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_does_not_look_through_links() {
+        let t = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        pack(t.path(), "a.zip", &[("d/x", b"11")], SETTLED);
+        unpacked(out.path(), "d", &[("x", b"11")]);
+        fs::create_dir(t.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(out.path().join("d"), t.path().join("a/d")).unwrap();
+        assert!(all_names(&run(t.path())).is_empty());
+    }
+
+    #[test]
+    fn extracted_has_bounds() {
+        let t = tempfile::tempdir().unwrap();
+        let many: Vec<String> = (0..=MAX_LISTED).map(|i| format!("f{i}")).collect();
+        let many: Vec<(&str, &[u8])> = many.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let zip = pack(t.path(), "a.zip", &many, SETTLED);
+        assert!(list_archive(&zip, archive::Kind::Zip, &|| false).is_err());
+        let small: Files = &[("f", b"data")];
+        for n in ["b.zip", "c.tar", "d.tgz"] {
+            let p = pack(t.path(), n, small, SETTLED);
+            let kind = archive::kind_of(n).unwrap();
+            assert!(list_archive(&p, kind, &|| false).is_ok());
+            // out of time, or cancelled
+            assert!(list_archive(&p, kind, &|| true).is_err(), "{n}");
+            let asked = std::cell::Cell::new(0);
+            let later = || asked.replace(asked.get() + 1) > 0;
+            assert!(list_archive(&p, kind, &later).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn cloud_only_archive_is_never_opened() {
+        let t = tempfile::tempdir().unwrap();
+        pack(t.path(), "a.zip", &[("x", b"11")], 100 * DAY);
+        unpacked(t.path(), "a", &[("x", b"11")]);
+        let (r, opened) = run_cloud(t.path(), &["a.zip"], 0);
+        assert!(opened.is_empty());
+        assert!(names(&r, Kind::Extracted).is_empty());
+        assert_eq!(marked(&r), [("a.zip".into(), true)]);
+    }
+
+    #[test]
+    fn recheck_compares_the_archive_with_its_folder_again() {
+        let t = tempfile::tempdir().unwrap();
+        pack(t.path(), "a.zip", &[("x", b"11")], SETTLED);
+        let d = unpacked(t.path(), "a", &[("x", b"11")]);
+        let c = only(&run(t.path()));
+        assert_eq!(check(&c), Ok(()));
+        fs::write(d.join("x"), b"1").unwrap();
+        assert_eq!(check(&c), Err(Stale::FolderGone));
+        fs::remove_file(d.join("x")).unwrap();
+        assert_eq!(check(&c), Err(Stale::FolderGone));
+    }
+
+    /// Other bytes, the same file, size and time.
+    fn rewrite(path: &Path, data: &[u8]) {
+        let t = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, data).unwrap();
+        set_time(path, t);
+    }
+
+    #[test]
+    fn recheck_reads_a_duplicate_and_its_kept_file_again() {
+        for size in [3usize, 200_000] {
+            let t = tempfile::tempdir().unwrap();
+            let data = vec![7u8; size];
+            let mut other = data.clone();
+            other[size - 1] = 8;
+            let k = file(t.path(), "k.txt", &data, SETTLED);
+            let d = file(t.path(), "k 2.txt", &data, SETTLED);
+            let c = only(&run(t.path()));
+            assert_eq!(check(&c), Ok(()));
+            rewrite(&d, &other);
+            assert_eq!(check(&c), Err(Stale::Changed));
+            rewrite(&d, &data);
+            rewrite(&k, &other);
+            assert_eq!(check(&c), Err(Stale::KeptChanged));
+        }
+    }
+
+    #[test]
+    fn recheck_can_be_cancelled_and_does_not_read_the_cloud() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "k.txt", b"dup", SETTLED);
+        file(t.path(), "k 2.txt", b"dup", SETTLED);
+        let c = only(&run(t.path()));
+        let cancel = AtomicBool::new(true);
+        assert_eq!(recheck(&c, &cancel), Err(Stale::Cancelled));
+        for gone in ["k.txt", "k 2.txt"] {
+            let access = Access {
+                cloud: &|p, _| p.ends_with(gone),
+                open: &|p| {
+                    assert!(!p.ends_with(gone), "read from the cloud");
+                    crate::platform::open_source(p)
+                },
+                index: &list_archive,
+            };
+            let got = recheck_with(&c, &AtomicBool::new(false), &access);
+            assert_eq!(got, Err(Stale::CloudOnly), "{gone}");
+        }
+    }
+
+    #[test]
+    fn walking_a_download_folder_is_bounded_and_enters_no_link() {
+        let t = tempfile::tempdir().unwrap();
+        let root = folder(t.path(), "s.download", 100 * DAY);
+        let deep = root.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f"), b"x").unwrap();
+        set_time(&deep.join("f"), ago(0));
+        for p in [&deep, &root.join("a"), &root] {
+            set_time(p, ago(100 * DAY));
+        }
+        let cancel = AtomicBool::new(false);
+        let walk = |depth, entries, link: &dyn Fn(&fs::Metadata) -> bool| {
+            newest_within_bounds(&root, &cancel, depth, entries, link)
+        };
+        assert_eq!(walk(2, 3, &|_| false), Some(ago(0)));
+        // too deep, too many: cannot tell, so it counts as new
+        assert_eq!(walk(1, 3, &|_| false), None);
+        assert_eq!(walk(2, 2, &|_| false), None);
+        // a junction is counted and not entered
+        assert_eq!(walk(2, 3, &|md| md.is_dir()), Some(ago(100 * DAY)));
+    }
+
+    #[test]
+    fn every_reparse_point_is_a_link() {
+        assert!(reparse_attributes(0x400));
+        assert!(reparse_attributes(0x410));
+        assert!(!reparse_attributes(0x10 | 0x20));
+    }
+
+    #[test]
+    fn reason_texts() {
+        let texts = [
+            Reason::Unfinished.text(),
+            Reason::Duplicate {
+                kept: "/x/a\nb.pdf".into(),
+            }
+            .text(),
+            Reason::Extracted {
+                folder: "/x/폴더".into(),
+            }
+            .text(),
+            Reason::Installer.text(),
+            Reason::Old { days: 123 }.text(),
+        ];
+        assert!(texts[1].contains("a?b.pdf"), "{}", texts[1]);
+        assert!(texts[2].contains("폴더"));
+        // only names and sizes were compared
+        assert!(texts[2].contains("내용") || texts[2].contains("content"));
+        assert!(texts[2].contains("크기") || texts[2].contains("sizes"));
+        assert!(texts[4].contains("123"));
+        assert!(texts.iter().all(|t| !t.is_empty() && !t.contains('\n')));
     }
 }

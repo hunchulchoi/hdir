@@ -535,7 +535,7 @@ fn cell_unsafe(c: char) -> bool {
 }
 
 /// `s` with controls and bidi overrides / isolates turned into `?`.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if cell_unsafe(c) { '?' } else { c })
         .collect()
