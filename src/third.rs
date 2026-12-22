@@ -142,7 +142,10 @@ pub fn context_commands(
         rows.push((key, label));
     }
     if let (Some(lead), Some(menu)) = (leader.keys.first(), leader.menu_for(s.ctx)) {
-        for item in menu.items.iter().filter(|i| offered(&i.node, refused)) {
+        // the F-key digits are left to the popup: the rows above show what
+        // the F keys do here, and ten more would push the letters out
+        let own = menu.items.iter().filter(|i| !i.fkey);
+        for item in own.filter(|i| offered(&i.node, refused)) {
             rows.push((format!("{lead} {}", item.key), item.text()));
         }
     }
@@ -349,5 +352,13 @@ mod tests {
             context_commands(&st.keymap, &st.leader, &s, &|_| false)
         });
         assert!(!labels(own(&off)).contains("Extract"), "{off:?}");
+    }
+    #[test]
+    fn the_f_key_digits_of_the_menu_are_not_repeated_in_the_column() {
+        let r = rows(&sit(0, Place::Plain));
+        for d in '0'..='9' {
+            let k = format!("\\ {d}");
+            assert!(!r.iter().any(|(key, _)| *key == k), "{k}: {r:?}");
+        }
     }
 }

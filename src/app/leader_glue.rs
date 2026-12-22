@@ -52,13 +52,25 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
+                // Shift+d is `D` here whatever the terminal sends: see
+                // `key_hints::shifted`
                 NavKey::Char(c)
             }
             _ => NavKey::Other,
         };
         match nav.press(root, &self.settings.leader.keys, nk) {
             Step::Stay => self.leader = Some((ctx, nav)),
-            Step::Run(cmd) => self.run_leader(ctx, cmd),
+            Step::Run(cmd) => {
+                self.run_leader(ctx, cmd);
+                if self.dialog.is_some() {
+                    // the question opened just now: keys pasted or typed
+                    // ahead behind the menu keys must not answer it (the
+                    // palette's guard), and the repeat of a held menu key is
+                    // not typed into it, where the terminal reports repeats
+                    self.palette_ran_at = Some(Instant::now());
+                    self.held_no = Some(key.code);
+                }
+            }
             Step::Close => {}
             Step::Unknown => {
                 self.status = Some(crate::i18n::t("없는 키", "No such key").into());

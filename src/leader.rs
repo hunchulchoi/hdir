@@ -3,7 +3,7 @@
 //! the Ctrl and Alt chords first. This module is pure: the menu tree, the
 //! default menus, the config merge and the navigation state machine. The app
 //! glue is `app/leader_glue.rs`; the popup is drawn by
-//! [`crate::key_hints::render_box`].
+//! [`crate::key_hints::render_box_with_head`].
 
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap, KeysConfig};
@@ -42,6 +42,9 @@ pub struct Item {
     pub key: char,
     pub label: Label,
     pub node: Node,
+    /// A default digit that stands for an F key: the popup sets these out in
+    /// a block of their own. An entry from the config never is one.
+    pub fkey: bool,
 }
 
 /// A list of entries: the menu itself or a submenu.
@@ -264,6 +267,7 @@ fn cmd(key: char, c: Cmd) -> Item {
         key,
         label: Label::Auto,
         node: Node::Cmd(c),
+        fkey: false,
     }
 }
 
@@ -304,6 +308,14 @@ fn short_name(a: Action) -> Option<(&'static str, &'static str)> {
         A::Services => ("서비스", "Services"),
         A::Aliases => ("별칭", "Aliases"),
         A::Help => ("도움말", "Help"),
+        A::ToggleMarkdown => ("마크다운 원문", "Markdown source"),
+        A::ToggleJson => ("JSON 서식", "JSON view"),
+        A::JobList => ("작업 목록", "Jobs"),
+        A::DeletePermanent => ("영구 삭제", "Delete for good"),
+        A::QuitNoCd => ("이동 없이 종료", "Quit, stay here"),
+        A::ShowFolder => ("항목의 폴더", "Go to its folder"),
+        A::Chmod => ("권한 (chmod)", "chmod"),
+        A::Chown => ("소유자 (chown)", "chown"),
         A::SelectAll => ("전체 선택", "Select all"),
         A::SelectPattern => ("패턴 선택", "Select by pattern"),
         A::UnselectPattern => ("패턴 해제", "Unselect by pattern"),
@@ -356,6 +368,14 @@ fn named(key: char, a: Action, ko: &'static str, en: &'static str) -> Item {
     }
 }
 
+/// The digit that stands for the F key with that number (0 = F10).
+fn f(key: char, a: Action, ko: &'static str, en: &'static str) -> Item {
+    Item {
+        fkey: true,
+        ..named(key, a, ko, en)
+    }
+}
+
 fn group(key: char, ko: &'static str, en: &'static str, items: Vec<Item>) -> Item {
     Item {
         key,
@@ -364,6 +384,7 @@ fn group(key: char, ko: &'static str, en: &'static str, items: Vec<Item>) -> Ite
             title: Label::Text(ko, en),
             items,
         }),
+        fkey: false,
     }
 }
 
@@ -395,8 +416,19 @@ fn panel_menu() -> Group {
         act('t', A::Tree),
         act('z', A::DirJump),
     ];
+    go.push(act('o', A::ShowFolder));
     go.extend(hotlist.iter().zip('1'..='9').map(|(a, k)| act(k, *a)));
     root(vec![
+        f('1', A::Help, "도움말", "Help"),
+        f('2', A::Rename, "이름 변경", "Rename"),
+        f('3', A::View, "보기", "View"),
+        f('4', A::Edit, "편집", "Edit"),
+        f('5', A::Copy, "복사", "Copy"),
+        f('6', A::Move, "이동", "Move"),
+        f('7', A::Mkdir, "새 폴더", "Mkdir"),
+        f('8', A::Delete, "삭제", "Delete"),
+        f('9', A::Menu, "메뉴", "Menu"),
+        f('0', A::Quit, "종료", "Quit"),
         act('/', A::FindFiles),
         act('f', A::Filter),
         act('j', A::FileJump),
@@ -411,6 +443,10 @@ fn panel_menu() -> Group {
         act('m', A::Monitor),
         act('a', A::Aliases),
         act('?', A::Help),
+        act('w', A::JobList),
+        act('D', A::DeletePermanent),
+        // not `q`: that is how one tries to leave a menu
+        act('Q', A::QuitNoCd),
         group(
             's',
             "정렬",
@@ -476,6 +512,9 @@ fn panel_menu() -> Group {
                 act('x', A::ToggleExec),
                 act('y', A::MakeSymlink),
                 act('n', A::NewFile),
+                act('f', A::CleanFolder),
+                act('o', A::Chmod),
+                act('w', A::Chown),
             ],
         ),
         group(
@@ -487,13 +526,13 @@ fn panel_menu() -> Group {
                     'l',
                     A::ConnectLeft,
                     "왼쪽 패널에 연결",
-                    "Connect the left panel",
+                    "Connect left panel",
                 ),
                 named(
                     'r',
                     A::ConnectRight,
                     "오른쪽 패널에 연결",
-                    "Connect the right panel",
+                    "Connect right panel",
                 ),
             ],
         ),
@@ -503,6 +542,10 @@ fn panel_menu() -> Group {
 fn trash_menu() -> Group {
     use Action as A;
     root(vec![
+        f('5', A::Copy, "복원", "Restore"),
+        f('7', A::EmptyTrash, "비우기", "Empty"),
+        f('8', A::Delete, "영구 삭제", "Purge"),
+        f('0', A::Quit, "종료", "Quit"),
         named('r', A::Copy, "복원", "Restore"),
         named('d', A::Delete, "영구 삭제", "Purge"),
         named('e', A::EmptyTrash, "휴지통 비우기", "Empty the trash"),
@@ -513,12 +556,17 @@ fn trash_menu() -> Group {
         act('q', A::QuickView),
         act('j', A::JobList),
         named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
+        act('Q', A::QuitNoCd),
     ])
 }
 
 fn viewer_menu() -> Group {
     use Action as A;
     root(vec![
+        f('1', A::Help, "도움말", "Help"),
+        f('3', A::Quit, "닫기", "Close"),
+        f('4', A::Edit, "편집", "Edit"),
+        f('0', A::Quit, "닫기", "Close"),
         act('/', A::Search),
         act('n', A::SearchNext),
         act('f', A::FollowFilter),
@@ -729,6 +777,7 @@ fn apply(
                         key,
                         label,
                         node: Node::Group(g),
+                        fkey: false,
                     });
                 }
             }
@@ -838,11 +887,18 @@ pub fn render(
     } else {
         t("Backspace 뒤로 · Esc 닫기", "Backspace back · Esc closes")
     };
-    crate::key_hints::render_box(
+    let group = nav.group(root);
+    let (fkeys, others): (Vec<&Item>, Vec<&Item>) = group.items.iter().partition(|i| i.fkey);
+    let row = |i: &&Item| (i.key.to_string(), i.text());
+    crate::key_hints::render_box_with_head(
         frame,
         &nav.title(root, leader),
         hint,
-        &nav.group(root).rows(),
+        (
+            t("F키", "F keys"),
+            &fkeys.iter().map(row).collect::<Vec<_>>(),
+        ),
+        &others.iter().map(row).collect::<Vec<_>>(),
         t("항목 없음", "No entries"),
         theme,
     );
@@ -871,6 +927,15 @@ pub fn help_lines_for(l: &Leader, ctx: Context) -> Vec<String> {
             )
         ),
     ];
+    if menu.items.iter().any(|i| i.fkey) {
+        out.push(format!(
+            "  {}",
+            t(
+                "맨 위 메뉴의 숫자 = F1~F10 (0은 F10): F키가 안 듣는 터미널용",
+                "Digits at the top level = F1~F10 (0 is F10), where F keys do not work",
+            )
+        ));
+    }
     fn rows(g: &Group, prefix: &str, out: &mut Vec<String>) {
         for it in &g.items {
             let keys = format!("{prefix} {}", it.key);
@@ -1541,5 +1606,232 @@ mod tests {
     #[test]
     fn a_tiny_screen_draws_nothing_and_does_not_panic() {
         let _ = draw(10, 3, &Nav::default(), &panel());
+    }
+    // ---- F keys and Alt functions in the menu ----
+
+    #[test]
+    fn panel_digits_mirror_the_f_keys_and_the_new_letters_are_there() {
+        use Action as A;
+        let l = Leader::default();
+        for (path, a) in [
+            ("1", A::Help),
+            ("2", A::Rename),
+            ("3", A::View),
+            ("4", A::Edit),
+            ("5", A::Copy),
+            ("6", A::Move),
+            ("7", A::Mkdir),
+            ("8", A::Delete),
+            ("9", A::Menu),
+            ("0", A::Quit),
+            ("w", A::JobList),
+            ("D", A::DeletePermanent),
+            ("Q", A::QuitNoCd),
+            ("go", A::ShowFolder),
+            ("xf", A::CleanFolder),
+            ("xo", A::Chmod),
+            ("xw", A::Chown),
+        ] {
+            assert_eq!(
+                cmd_at(&l, Context::Panel, path),
+                Some(Cmd::Action(a)),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn trash_and_viewer_digits_mirror_their_f_keys() {
+        use Action as A;
+        let l = Leader::default();
+        for (ctx, path, a) in [
+            (Context::Trash, "5", A::Copy),
+            (Context::Trash, "7", A::EmptyTrash),
+            (Context::Trash, "8", A::Delete),
+            (Context::Trash, "0", A::Quit),
+            (Context::Trash, "Q", A::QuitNoCd),
+            (Context::Viewer, "1", A::Help),
+            (Context::Viewer, "3", A::Quit),
+            (Context::Viewer, "4", A::Edit),
+            (Context::Viewer, "0", A::Quit),
+        ] {
+            assert_eq!(
+                cmd_at(&l, ctx, path),
+                Some(Cmd::Action(a)),
+                "{ctx:?} {path}"
+            );
+        }
+    }
+
+    /// A key a macOS terminal (media keys, Option typing characters) or a
+    /// multiplexer may not deliver.
+    fn hard(k: &crate::keymap::KeySpec) -> bool {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        matches!(k.code, KeyCode::F(_) | KeyCode::Insert | KeyCode::Delete)
+            || k.mods.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+    }
+
+    /// Actions left out of the default menu, and why.
+    fn exceptions(ctx: Context) -> &'static [(Action, &'static str)] {
+        use Action as A;
+        match ctx {
+            Context::Panel => &[
+                (A::Sort, "the `s` group sorts by each key directly"),
+                (
+                    A::CopyPath,
+                    "`y` opens the copy menu; its first row is this copy",
+                ),
+            ],
+            Context::Trash => &[
+                (A::TrashView, "already in the trash view"),
+                (A::DeletePermanent, "the same as Delete there (8, d)"),
+                (
+                    A::FollowLog,
+                    "nothing to follow there: it only closes a pane",
+                ),
+                (A::CommandPalette, "the trash view refuses the palette"),
+            ],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn every_action_behind_f_alt_or_ctrl_keys_only_is_in_the_menu() {
+        for preset in ["mdir", "vim"] {
+            let km = Keymap::preset(preset).unwrap();
+            for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+                let mut reach = HashSet::new();
+                walk(&Leader::default_menu(ctx).unwrap(), &mut |_, it| {
+                    if let Node::Cmd(Cmd::Action(a)) = &it.node {
+                        reach.insert(*a);
+                    }
+                });
+                let mut missing = Vec::new();
+                for (_, a) in km.bindings(ctx) {
+                    let skip = reach.contains(a)
+                        || exceptions(ctx).iter().any(|(e, _)| e == a)
+                        || !km.keys_for(ctx, *a).iter().all(hard);
+                    if !skip && !missing.contains(a) {
+                        missing.push(*a);
+                    }
+                }
+                assert!(missing.is_empty(), "{preset} {ctx:?}: {missing:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_configured_digit_or_new_letter_wins_over_the_default() {
+        let c = cfg(
+            "[keys.leader]\n5 = \"undo\"\n8 = \"none\"\nw = \"checksum\"\nD = \"pack\"\n\
+             [keys.leader.q]\na = \"undo\"\n",
+        );
+        let (l, w) = build(&c);
+        assert!(w.is_empty(), "{w:?}");
+        for (path, a) in [
+            ("5", Action::Undo),
+            ("w", Action::Checksum),
+            ("D", Action::Pack),
+            ("qa", Action::Undo),
+        ] {
+            assert_eq!(
+                cmd_at(&l, Context::Panel, path),
+                Some(Cmd::Action(a)),
+                "{path}"
+            );
+        }
+        assert_eq!(l.panel.get('8'), None);
+    }
+
+    /// The menu drawn on a screen of this size.
+    fn screen(l: &Leader, ctx: Context, path: &str, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        let nav = Nav {
+            path: path.chars().collect(),
+        };
+        let theme = crate::theme::builtin("mdir").unwrap();
+        term.draw(|f| render(f, &nav, l.menu_for(ctx).unwrap(), '\\', &theme))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..h {
+            let mut skip = 0;
+            for x in 0..w {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let s = buf[(x, y)].symbol();
+                skip = unicode_width::UnicodeWidthStr::width(s).saturating_sub(1);
+                out.push_str(s);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn every_entry_is_on_screen_at_80x24_and_60x18() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                for (w, h) in [(80, 24), (60, 18)] {
+                    for ctx in [Context::Panel, Context::Trash, Context::Viewer] {
+                        let root = l.menu_for(ctx).unwrap();
+                        let mut paths = vec![String::new()];
+                        paths.extend(
+                            root.items
+                                .iter()
+                                .filter(|i| matches!(i.node, Node::Group(_)))
+                                .map(|i| i.key.to_string()),
+                        );
+                        for path in paths {
+                            let text = screen(&l, ctx, &path, w, h);
+                            let chars: Vec<char> = path.chars().collect();
+                            for it in &root.at(&chars).unwrap().items {
+                                let want = format!("{} {}", it.key, it.text());
+                                assert!(
+                                    text.contains(&want),
+                                    "{lang:?} {w}x{h} {ctx:?} '{path}': {want}\n{text}"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn the_digits_are_a_block_labelled_as_the_f_keys() {
+        use crate::i18n::{Lang, with_lang};
+        let l = Leader::default();
+        for (lang, tag) in [(Lang::Ko, "F키"), (Lang::En, "F keys")] {
+            with_lang(lang, || {
+                let text = screen(&l, Context::Panel, "", 80, 24);
+                let first = text.lines().find(|s| s.contains(tag)).unwrap();
+                assert!(first.contains("1 ") && first.contains("2 "), "{text}");
+                // in a group the digits are not F keys
+                assert!(!screen(&l, Context::Panel, "g", 80, 24).contains(tag));
+            });
+        }
+    }
+
+    #[test]
+    fn the_help_says_the_digits_are_the_f_keys_within_78_columns() {
+        use crate::i18n::{Lang, with_lang};
+        for lang in [Lang::Ko, Lang::En] {
+            with_lang(lang, || {
+                let lines = help_lines(&Leader::default());
+                assert!(lines.iter().any(|s| s.contains("F1~F10")), "{lines:?}");
+                for s in &lines {
+                    assert!(
+                        unicode_width::UnicodeWidthStr::width(s.as_str()) <= 78,
+                        "{s}"
+                    );
+                }
+            });
+        }
     }
 }
