@@ -3396,7 +3396,7 @@ mod tests {
         );
         let status = trow(&buf, 22);
         assert!(
-            status.contains("3개 선택 · 1.5K (크기 모름 1개)"),
+            status.contains("3개 선택 · 1.5K 이상 (크기 모름 1개)"),
             "{status}"
         );
     }

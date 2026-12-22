@@ -13149,13 +13149,23 @@ impl App {
         let Some(view) = self.trash_views[panel].as_mut() else {
             return;
         };
-        self.status = if view.select_older_than(days, now) == 0 {
-            Some(crate::tr!(
+        let found = view.select_older_than(days, now);
+        let summary = view.selection_summary();
+        self.status = if found > 0 {
+            summary
+        } else {
+            let mut s = crate::tr!(
                 "{days}일 이상 지난 항목이 없음",
                 "No item was deleted {days} or more days ago"
-            ))
-        } else {
-            view.selection_summary()
+            );
+            // F8 still acts on what was selected before
+            if let Some(kept) = summary {
+                s.push_str(&crate::tr!(
+                    " · 기존 선택 유지: {kept}",
+                    " · selection kept: {kept}"
+                ));
+            }
+            Some(s)
         };
     }
 

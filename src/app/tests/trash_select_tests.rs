@@ -73,10 +73,8 @@ fn nothing_deleted(app: &App, fake: &Fake) {
 #[test]
 fn plus_asks_for_days_with_30_filled_in_and_enter_selects_the_older_items() {
     let (_t, mut app, fake) = aged_trash();
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' ')); // the new one, to be replaced
-    assert_eq!(selected_names(&app).len(), 1);
+    assert_eq!(selected_names(&app), [NEW]);
     press(&mut app, KeyCode::Char('+'));
     assert_eq!(prompt_value(&app), "30");
     press(&mut app, KeyCode::Enter);
@@ -137,13 +135,27 @@ fn no_item_that_old_is_said_and_the_selection_stays() {
     let before = selected_names(&app);
     answer(&mut app, "365");
     assert!(app.dialog.is_none());
-    let status = app.status.clone().unwrap_or_default();
-    assert!(
-        status.contains("365일") && status.contains("없"),
-        "{status}"
+    // F8 would still act on the old selection, so it is named too
+    assert_eq!(
+        app.status.as_deref(),
+        Some("365일 이상 지난 항목이 없음 · 기존 선택 유지: 1개 선택 · 1B")
     );
     assert_eq!(selected_names(&app), before);
+    with_lang(Lang::En, || {
+        answer(&mut app, "365");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("No item was deleted 365 or more days ago · selection kept: 1 selected · 1B")
+        );
+    });
     nothing_deleted(&app, &fake);
+}
+
+#[test]
+fn no_item_that_old_and_no_selection_says_only_that() {
+    let (_t, mut app, _fake) = aged_trash();
+    answer(&mut app, "365");
+    assert_eq!(app.status.as_deref(), Some("365일 이상 지난 항목이 없음"));
 }
 
 #[test]
@@ -175,25 +187,30 @@ fn ctrl_s_switches_the_order_keeps_the_cursor_and_survives_a_reload() {
 
 #[test]
 fn restoring_two_of_the_same_path_takes_the_newest_in_either_order() {
-    let (_t, mut app, fake) = fixture_trash();
-    let path = app.panels[0].cwd.join("같은 이름.txt");
-    for body in ["older", "newer"] {
-        fs::write(&path, body).unwrap();
-        trash_files(&fake, std::slice::from_ref(&path));
+    for order in [TrashSort::Newest, TrashSort::Largest] {
+        let (_t, mut app, fake) = fixture_trash();
+        let path = app.panels[0].cwd.join("같은 이름.txt");
+        for body in ["older", "newer"] {
+            fs::write(&path, body).unwrap();
+            trash_files(&fake, std::slice::from_ref(&path));
+        }
+        enter_trash(&mut app);
+        let older = view(&app).entries[1].id().to_os_string();
+        let mut entries = view(&app).entries.clone();
+        for e in &mut entries {
+            e.size = Some(if e.id() == older { 100 } else { 1 });
+        }
+        app.trash_views[0].as_mut().unwrap().set_entries(entries);
+        if order == TrashSort::Largest {
+            press_mods(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert_eq!(view(&app).entries[0].id(), older);
+        }
+        assert_eq!(view(&app).sort, order);
+        press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::F(5));
+        wait_idle(&mut app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer", "{order:?}");
     }
-    enter_trash(&mut app);
-    let older = view(&app).entries[1].id().to_os_string();
-    let mut entries = view(&app).entries.clone();
-    for e in &mut entries {
-        e.size = Some(if e.id() == older { 100 } else { 1 });
-    }
-    app.trash_views[0].as_mut().unwrap().set_entries(entries);
-    press_mods(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
-    assert_eq!(view(&app).entries[0].id(), older);
-    press_mods(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::F(5));
-    wait_idle(&mut app);
-    assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
 }
 
 #[test]

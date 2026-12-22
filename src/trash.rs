@@ -785,7 +785,7 @@ impl TrashView {
         n
     }
 
-    /// `3개 선택 · 1.5K (크기 모름 1개)`; `None` when nothing is selected.
+    /// `3개 선택 · 1.5K 이상 (크기 모름 1개)`; `None` when nothing is selected.
     pub fn selection_summary(&self) -> Option<String> {
         if self.selected.is_empty() {
             return None;
@@ -802,7 +802,12 @@ impl TrashView {
         }
         let mut s = crate::tr!("{count}개 선택", "{count} selected");
         if unknown < count {
-            s.push_str(&format!(" · {}", crate::ui::human_size(total)));
+            let total = crate::ui::human_size(total);
+            // with sizes missing the sum is only what is at least there
+            s.push_str(&match unknown {
+                0 => format!(" · {total}"),
+                _ => crate::tr!(" · {total} 이상", " · at least {total}"),
+            });
         }
         if unknown > 0 {
             s.push_str(&crate::tr!(
@@ -2013,13 +2018,13 @@ mod tests {
         with_lang(Lang::Ko, || {
             assert_eq!(
                 v.selection_summary().as_deref(),
-                Some("3개 선택 · 1.5K (크기 모름 1개)")
+                Some("3개 선택 · 1.5K 이상 (크기 모름 1개)")
             );
         });
         with_lang(Lang::En, || {
             assert_eq!(
                 v.selection_summary().as_deref(),
-                Some("3 selected · 1.5K (1 of unknown size)")
+                Some("3 selected · at least 1.5K (1 of unknown size)")
             );
         });
         v.selected = HashSet::from([OsString::from("c")]);
@@ -2030,5 +2035,21 @@ mod tests {
                 "no made-up 0B"
             );
         });
+    }
+
+    #[test]
+    fn a_deletion_time_in_the_future_is_not_old() {
+        let now = 1_000 * DAY;
+        let mut v = view_of(vec![sized("later", now + 90 * DAY, Some(1))]);
+        assert_eq!(v.select_older_than(1, now), 0);
+        assert!(v.selected.is_empty());
+    }
+
+    #[test]
+    fn a_huge_total_does_not_overflow() {
+        let mut v = view_of(vec![sized("a", 2, Some(u64::MAX)), sized("b", 1, Some(1))]);
+        v.select_all();
+        let total = crate::ui::human_size(u64::MAX);
+        assert!(v.selection_summary().unwrap().ends_with(&total));
     }
 }
