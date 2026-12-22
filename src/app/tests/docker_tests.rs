@@ -694,3 +694,29 @@ fn the_list_is_not_asked_while_the_logs_hide_the_pane_and_is_again_after() {
     wait_for(&mut app, "asks again", |_| fake.ps_calls() > n);
     drop(child);
 }
+
+/// A window that opens by itself must not take what is typed into the
+/// filter of a pane beside the panel (its Enter would answer it).
+#[test]
+fn a_finished_checksum_waits_while_the_filter_is_typed() {
+    let (_fake, _t, mut app) = env();
+    screen(&mut app, 160, 24);
+    assert!(app.docker_takes_keys() && !app.docker_full());
+    press(&mut app, KeyCode::Char('/'));
+    assert!(app.docker.as_ref().unwrap().typing());
+    app.pending_checksum.push_back((
+        Dialog::choice("checksum", vec![], vec!["copy".into()]),
+        PendingAction::Checksum {
+            sha256: String::new(),
+            md5: String::new(),
+        },
+        None,
+    ));
+    app.tick_checksum();
+    assert!(app.dialog.is_none());
+    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.docker.as_ref().unwrap().typing());
+    app.tick_checksum();
+    assert!(app.dialog.is_some());
+}
