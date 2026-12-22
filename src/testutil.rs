@@ -303,9 +303,11 @@ pub fn write_script(path: &std::path::Path, text: &str) {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(text.as_bytes()).unwrap();
+    let written = stdin.write_all(text.as_bytes());
     drop(stdin);
-    assert!(child.wait().unwrap().success());
+    let status = child.wait().unwrap();
+    assert!(status.success(), "writing {}: {status}", path.display());
+    written.unwrap();
 }
 
 /// Runs `ssh ... -- host CMD` as `sh -c CMD` on this machine (with `HOME`

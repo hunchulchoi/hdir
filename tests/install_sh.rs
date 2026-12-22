@@ -4,8 +4,9 @@
 //! test-only `HDIR_INSTALL_TEST_NO_SYSTEM`.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -347,12 +348,10 @@ fn the_build_step_runs_cargo_install_on_the_repo_root_locked() {
     fs::create_dir(&bin).unwrap();
     let log = e.base.join("cargo.log");
     let cargo = bin.join("cargo");
-    fs::write(
+    common::write_script(
         &cargo,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CARGO_LOG\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (ok, out) = e.run(
         &["--yes", "--no-font", "--no-shell"],
         &[
@@ -513,8 +512,7 @@ fn under_the_test_switch_the_build_step_needs_skip_build_or_a_test_cargo() {
     fs::create_dir(&bin).unwrap();
     let log = e.base.join("cargo.log");
     let cargo = bin.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\necho ran > \"$CARGO_LOG\"\n").unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&cargo, "#!/bin/sh\necho ran > \"$CARGO_LOG\"\n");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let (ok, out) = e.run(
         &["--yes", "--no-font", "--no-shell"],

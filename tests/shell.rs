@@ -2,8 +2,9 @@
 //! chosen directory into the `--cwd-file`.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,8 +34,7 @@ fn env() -> Env {
         fs::create_dir(d).unwrap();
     }
     let fake = bin.join("hdir");
-    fs::write(&fake, FAKE_HDIR).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&fake, FAKE_HDIR);
     Env {
         args: base.join("args"),
         _root: root,
@@ -211,8 +211,7 @@ fn h_loads_and_live_reloads_managed_aliases() {
             hdir_cfg.join("aliases.fish").display(),
         );
         let fake_path = e.bin.join("hdir");
-        fs::write(&fake_path, fake).unwrap();
-        fs::set_permissions(&fake_path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(&fake_path, &fake);
 
         let src = script(sh);
         let code = match sh {
