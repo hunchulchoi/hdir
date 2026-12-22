@@ -220,7 +220,7 @@ impl App {
         true
     }
 
-    /// The box, over everything.
+    /// The box, over everything; at the top while a question is open.
     pub(super) fn draw_hangul_notice(&self, frame: &mut Frame) {
         let Some(&HangulNotice { ch, .. }) = self.hangul_notice.as_ref() else {
             return;
@@ -267,7 +267,11 @@ impl App {
         let area = frame.area();
         let width = u16::try_from(inner + 2).unwrap_or(u16::MAX);
         let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-        let rect = crate::dialog::centered(area, width, height);
+        let mut rect = crate::dialog::centered(area, width, height);
+        if self.dialog.is_some() {
+            // a question sits in the middle: it stays readable
+            rect.y = area.y;
+        }
         let base = Style::default()
             .fg(self.theme.dialog_fg)
             .bg(self.theme.dialog_bg);

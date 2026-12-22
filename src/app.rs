@@ -5911,10 +5911,11 @@ impl App {
                 crate::splash::KeyUse::Pass => self.splash = None,
             }
         }
+        // also a key the box below takes is one between two closes
+        self.close_again_quits = None;
         if self.hangul_notice_key(&key) {
             return;
         }
-        self.close_again_quits = None;
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);

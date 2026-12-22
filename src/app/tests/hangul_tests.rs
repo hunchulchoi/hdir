@@ -105,7 +105,8 @@ fn the_viewer_shows_the_box_and_its_search_box_takes_the_hangul() {
     press(&mut app, KeyCode::Char('/'));
     hit(&mut app, "ㅂ가");
     assert!(notice(&app).is_none(), "text");
-    assert!(app.viewer.as_ref().unwrap().input.is_some());
+    let input = &app.viewer.as_ref().unwrap().input;
+    assert_eq!(input.as_deref(), Some("ㅂ가"));
 }
 
 #[test]
@@ -185,7 +186,9 @@ fn esc_enter_and_space_only_close() {
 fn the_keys_that_came_with_the_hangul_one_do_nothing() {
     let (_t, mut app) = fixture();
     app.settings.confirm_quit = false;
-    // the Enter or the digit that made the input method commit
+    // the Enter or the digit that made the input method commit; a slow
+    // machine must not look like a person's pause
+    app.palette_paste_gap = Duration::from_secs(3600);
     press(&mut app, KeyCode::Char('ㅇ'));
     press(&mut app, KeyCode::Enter);
     assert!(notice(&app).is_some());
@@ -239,6 +242,7 @@ fn wait_secs(n: u64) {
 fn the_settle_time_of_a_question_starts_again() {
     let (t, mut app) = fixture();
     app.mono = later_clock;
+    app.palette_settle = Duration::from_secs(3600);
     app.panels[0].cursor = 3;
     app.panel_action(Action::DeletePermanent);
     press(&mut app, KeyCode::Left);
@@ -491,6 +495,12 @@ fn rename_and_the_jumps_keep_jamo() {
         app.panel_action(action);
         hit(&mut app, "ㅇ");
         assert_eq!(notice(&app), None, "{action:?}");
+        let typed = match action {
+            Action::FileJump => app.jump.as_ref().unwrap().query.clone(),
+            Action::DirJump => app.dir_jump.as_ref().unwrap().query.clone(),
+            _ => input_value(&app),
+        };
+        assert!(typed.contains('ㅇ'), "{action:?}: {typed}");
     }
 }
 
@@ -507,6 +517,7 @@ fn the_tree_search_keeps_jamo_and_the_tree_itself_shows_the_box() {
     app.tree.as_mut().unwrap().search_open();
     hit(&mut app, "ㅇ");
     assert_eq!(notice(&app), None);
+    assert_eq!(app.tree.as_ref().unwrap().search_query(), "ㅇ");
 }
 
 // ---- a job while the box is open
@@ -533,7 +544,18 @@ fn a_job_question_that_comes_under_the_box_is_not_answered_by_closing_it() {
     wait(&mut app, "the question", |a| {
         matches!(a.dialog, Some((_, PendingAction::Conflict)))
     });
-    assert_eq!(notice(&app), Some('ㅇ'), "the box stays over it");
+    assert_eq!(notice(&app), Some('ㅇ'), "the box stays");
+    // and does not hide it
+    let (question, both) = {
+        let kept = app.hangul_notice.take();
+        let q = drawn(&mut app, 80, 24);
+        app.hangul_notice = kept;
+        (q, drawn(&mut app, 80, 24))
+    };
+    let rows = |s: &str| -> Vec<String> { s.lines().map(str::to_string).collect() };
+    let (question, both) = (rows(&question), rows(&both));
+    assert!(both[..5].iter().any(|l| l.contains('ㅇ')), "{both:#?}");
+    assert_eq!(question[5..], both[5..]);
     // the Enter that closes the box does not answer the question
     press(&mut app, KeyCode::Enter);
     assert_eq!(notice(&app), None);
@@ -568,4 +590,20 @@ fn a_job_that_ends_under_the_box_leaves_it_open_and_esc_only_closes_it() {
     assert_eq!(notice(&app), None);
     assert!(app.dialog.is_none() && app.running);
     assert_eq!(app.panels[0].cursor, cursor);
+}
+
+#[test]
+fn a_key_the_box_takes_is_a_key_between_two_closes() {
+    let (_t, mut app) = fixture();
+    slow(&mut app);
+    app.panels[0].cursor = 3;
+    app.panel_action(Action::DeletePermanent);
+    app.request_quit();
+    assert!(app.running, "a question is open");
+    press(&mut app, KeyCode::Char('ㅇ'));
+    press(&mut app, KeyCode::Esc);
+    app.request_quit();
+    assert!(app.running, "not the second close in a row");
+    app.request_quit();
+    assert!(!app.running);
 }
