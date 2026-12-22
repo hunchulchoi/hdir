@@ -10566,7 +10566,7 @@ mod rsync_transfer_tests {
         let rs23 = write_script(
             tmp.path(),
             "rsync23",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nfor d; do :; done; touch -d @1000 \"$d/a.txt\"\nprintf 'a.txt\\n'\necho 'permission denied: b.txt' >&2\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nfor d; do :; done; TZ=UTC0 touch -t 197001010016.40 \"$d/a.txt\"\nprintf 'a.txt\\n'\necho 'permission denied: b.txt' >&2\nexit 23\n",
         );
         let spec23 = mk_spec();
         let r23 = route(&spec23).unwrap();
