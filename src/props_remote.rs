@@ -484,16 +484,13 @@ mod tests {
             .expect("a stat");
         // a `stat` whose names hold the separator
         let shim = t.path().join("stat");
-        std::fs::write(
+        crate::testutil::write_script(
             &shim,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in %U|%Su|%G|%Sg) \
 printf 'a\\037b'; exit 0;; esac; done\nexec {real} \"$@\"\n"
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let f = t.path().join("plain.txt");
         std::fs::write(&f, "hello").unwrap();
         let os = if cfg!(target_os = "macos") {

@@ -537,19 +537,12 @@ mod tests {
             Duration::from_millis(5),
             true,
         );
-        let mut first = None;
-        let mut later = None;
-        wait_for("two samples", || {
-            if let Some(s) = w.latest() {
-                if s.uptime == 1 {
-                    first = Some(s.measured);
-                } else if s.uptime >= 2 {
-                    later = Some(s.measured);
-                }
-            }
-            first.is_some() && later.is_some()
-        });
-        assert_eq!((first, later), (Some(false), Some(true)));
+        // straight from the channel: `latest` skips the first sample when
+        // this thread is held up for longer than the interval
+        let next = || w.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (first, second) = (next(), next());
+        assert_eq!((first.uptime, first.measured), (1, false));
+        assert_eq!((second.uptime, second.measured), (2, true));
     }
 
     #[test]

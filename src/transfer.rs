@@ -10133,7 +10133,6 @@ mod rsync_transfer_tests {
     use crate::session::{Cmd, CmdOutput, RemoteSession};
     use crate::testutil::FakeCmd;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
 
     struct TestCtl {
@@ -10193,8 +10192,7 @@ mod rsync_transfer_tests {
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        fs::write(&p, body).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_script(&p, body);
         p
     }
 

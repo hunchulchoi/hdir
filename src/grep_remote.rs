@@ -1105,14 +1105,7 @@ mod tests {
             // an `rg` that would run for a minute
             let bin = tempfile::tempdir().unwrap();
             let rg = bin.path().join("rg");
-            // written under another name and renamed: no fd open for
-            // writing on the file run (a fork elsewhere would hold it:
-            // "text file busy")
-            let tmp = bin.path().join("rg.tmp");
-            std::fs::write(&tmp, "#!/bin/sh\nexec sleep 60\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::rename(&tmp, &rg).unwrap();
+            crate::testutil::write_script(&rg, "#!/bin/sh\nexec sleep 60\n");
             let dir = tree();
             let path = format!(
                 "{}:{}",
