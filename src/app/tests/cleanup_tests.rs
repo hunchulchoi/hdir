@@ -299,6 +299,7 @@ fn delete_asks_then_trashes_and_undo_brings_them_back() {
     assert!(text.contains("2개 · 12B"), "{text}");
     assert!(text.contains("휴지통"), "{text}");
     assert!(!text.contains("클라우드"), "{text}");
+    assert!(!text.contains("이름·크기만"), "{text}");
     assert_eq!(fake.count(), 0, "not before the answer");
     press(&mut app, KeyCode::Enter);
     settle_delete(&mut app);
@@ -356,6 +357,8 @@ struct Gated {
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
     panic: bool,
+    /// The trash stops listing the item of this name, so it has no undo record.
+    forget: Mutex<Option<String>>,
 }
 
 impl TrashBackend for Gated {
@@ -373,7 +376,11 @@ impl TrashBackend for Gated {
         self.inner.list()
     }
     fn list_items(&self) -> Result<Vec<TrashItem>, String> {
-        self.inner.list_items()
+        let mut items = self.inner.list_items()?;
+        if let Some(name) = &*self.forget.lock().unwrap() {
+            items.retain(|i| i.name != name.as_str());
+        }
+        Ok(items)
     }
     fn restore(&self, items: &[TrashEntry]) -> RestoreResult {
         self.inner.restore(items)
@@ -389,7 +396,10 @@ impl TrashBackend for Gated {
     }
 }
 
-fn gated(panic: bool) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<()>) {
+fn gated_as(
+    panic: bool,
+    forget: Option<&str>,
+) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let d = downloads();
     let fake: Fake = Arc::new(FakeTrash::new());
     let (entered_tx, entered) = mpsc::channel();
@@ -399,11 +409,16 @@ fn gated(panic: bool) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<(
         entered: entered_tx,
         release: Mutex::new(release_rx),
         panic,
+        forget: Mutex::new(forget.map(str::to_string)),
     });
     let mut app = App::with_trash(d.path().to_path_buf(), d.path().to_path_buf(), trash);
     app.panel_action(Action::CleanFolder);
     settle_scan(&mut app);
     (d, app, fake, entered, release)
+}
+
+fn gated(panic: bool) -> (TempDir, App, Fake, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    gated_as(panic, None)
 }
 
 fn start_delete_of_two(app: &mut App) {
@@ -846,4 +861,169 @@ fn where_undo_only_opens_finder_the_result_says_so() {
     let status = app.status.clone().unwrap();
     assert!(status.contains("Finder 휴지통"), "{status}");
     assert!(!status.contains("Ctrl+Z 되돌리기"), "{status}");
+}
+
+#[test]
+fn the_question_names_five_and_counts_the_rest_at_100_and_60_columns() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let d = tempfile::tempdir().unwrap();
+    let long = format!("a {}.dmg", "아주 긴 설치 파일 이름 ".repeat(6));
+    // of different sizes: none is a copy of another
+    put(d.path(), &long, "1", 3);
+    for (i, n) in ["b", "c", "d", "e", "f", "g"].iter().enumerate() {
+        put(d.path(), &format!("{n}.dmg"), &"x".repeat(i + 2), 3);
+    }
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::F(8));
+    for (lang, more) in [(Lang::Ko, "외 2개"), (Lang::En, "and 2 more")] {
+        with_lang(lang, || {
+            // the text is made when the question opens
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::F(8));
+            let text = confirm_text(&app);
+            for name in ["b.dmg", "c.dmg", "d.dmg", "e.dmg", more] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
+            assert!(!text.contains("f.dmg") && !text.contains("g.dmg"), "{text}");
+            for w in [100u16, 60] {
+                let screen = screen_at(&mut app, w, 24);
+                println!("--- {w} columns\n{screen}");
+                for part in ["b.dmg", "e.dmg", more, "Enter: Yes"] {
+                    assert!(screen.contains(part), "{w}: {part}\n{screen}");
+                }
+                // one line each, the long one cut in the middle
+                let long: Vec<&str> = screen.lines().filter(|l| l.contains("│ a 아주")).collect();
+                assert_eq!(long.len(), 1, "{w}:\n{screen}");
+                assert!(
+                    long[0].contains('…') && long[0].contains(".dmg"),
+                    "{screen}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn the_question_says_that_archives_were_compared_by_name_and_size_only() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let d = tempfile::tempdir().unwrap();
+    for (n, inside, data) in [("a", "f.txt", "abc"), ("b", "g.txt", "defg")] {
+        zip_of(
+            &d.path().join(format!("{n}.zip")),
+            inside,
+            data.as_bytes(),
+            3,
+        );
+        fs::create_dir(d.path().join(n)).unwrap();
+        fs::write(d.path().join(n).join(inside), data).unwrap();
+    }
+    put(d.path(), DMG, "installer", 3);
+    inject(&mut app, d.path());
+    app.panel_action(Action::CleanDownloads);
+    settle_scan(&mut app);
+    mark(&mut app, "a.zip");
+    mark(&mut app, "b.zip");
+    mark(&mut app, DMG);
+    for (lang, part) in [
+        (
+            Lang::Ko,
+            "압축 2개는 폴더와 이름·크기만 비교함 (내용은 비교 안 함)",
+        ),
+        (
+            Lang::En,
+            "2 archive(s): only names and sizes were compared with the folder, not the content",
+        ),
+    ] {
+        with_lang(lang, || {
+            press(&mut app, KeyCode::F(8));
+            assert!(confirm_text(&app).contains(part), "{}", confirm_text(&app));
+            for w in [100u16, 60] {
+                println!("--- {w} columns\n{}", screen_at(&mut app, w, 24));
+            }
+            press(&mut app, KeyCode::Esc);
+        });
+    }
+}
+
+#[test]
+fn without_any_undo_record_it_says_so_and_promises_no_undo() {
+    let (_t, _d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    press(&mut app, KeyCode::F(8));
+    *fake.fail_list.lock().unwrap() = Some("cannot list".into());
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("1개 이동"), "{status}");
+    assert!(status.contains("되돌리기 정보 없음"), "{status}");
+    assert!(!status.contains("Ctrl+Z"), "{status}");
+}
+
+#[test]
+fn with_a_short_undo_record_it_says_how_much_undo_brings_back() {
+    let (_d, mut app, _fake, _entered, release) = gated_as(false, Some(DMG));
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    start_delete_of_two(&mut app);
+    settle_delete(&mut app);
+    let status = app.status.clone().unwrap();
+    assert!(status.contains("2개 이동"), "{status}");
+    assert!(status.contains("Ctrl+Z로는 1개만"), "{status}");
+    assert!(status.contains("1개는 되돌리기 정보 없음"), "{status}");
+}
+
+#[test]
+fn a_rescan_keeps_a_selection_only_for_the_same_reason() {
+    let (_t, _d, mut app, _fake) = opened();
+    mark(&mut app, DMG);
+    mark(&mut app, COPY);
+    mark(&mut app, OLD);
+    let report = report_of(&app, |c| match &mut c.reason {
+        // another file is kept now
+        crate::cleanup::Reason::Duplicate { kept } => *kept = kept.with_file_name("other.pdf"),
+        // the same, a day later
+        crate::cleanup::Reason::Old { days } => *days += 1,
+        _ => {}
+    });
+    let (tx, rx) = mpsc::channel();
+    let (scan, _probe) = Scan::detached(rx);
+    app.cleanup.as_mut().unwrap().rescan(scan);
+    tx.send(Msg::Done(report)).unwrap();
+    app.tick();
+    let mut got = selected(&app);
+    got.sort();
+    let mut want = vec![DMG, OLD];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_full_job_line_moves_nothing_and_says_so() {
+    let (_t, d, mut app, fake) = opened();
+    mark(&mut app, DMG);
+    let items = view(&app)
+        .candidates()
+        .into_iter()
+        .filter(|c| name_of(&c.path) == DMG)
+        .collect();
+    let (_tx, rx) = mpsc::channel();
+    app.task = Some(BgTask {
+        rx,
+        kind: BgKind::Trash,
+    });
+    for _ in 0..crate::tasks::WAITING_CAP {
+        app.queue_trash(vec![d.path().join(OLD)], true);
+    }
+    app.put_cleanup_in_line(items, false);
+    assert!(!app.cleanup_deleting());
+    let status = app.status.clone().unwrap();
+    assert!(
+        status.contains("가득") && status.contains("옮긴 항목 없음"),
+        "{status}"
+    );
+    assert_eq!(fake.count(), 0);
+    app.queue.drop_waiting();
 }

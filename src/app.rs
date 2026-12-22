@@ -12922,14 +12922,7 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let mut msg: Vec<String> = names
-            .iter()
-            .take(5)
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect();
-        if names.len() > 5 {
-            msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
-        }
+        let msg = dialog::name_list(names);
         self.status = None;
         self.dialog = Some((
             Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg),

@@ -258,6 +258,9 @@ fn is_cloud_only(md: &fs::Metadata) -> bool {
 /// The signature of [`list_archive`].
 type Lister<'a> = dyn Fn(&Path, archive::Kind, &dyn Fn() -> bool) -> Result<Index, String> + 'a;
 
+/// The signature of [`holds`].
+type Comparer<'a> = dyn Fn(&Index, &Path, &dyn Fn() -> bool) -> bool + 'a;
+
 /// How the scan asks about and opens a file, so a test can answer itself.
 struct Access<'a> {
     /// [`is_cloud_only`] of the metadata of a path.
@@ -267,6 +270,8 @@ struct Access<'a> {
     index: &'a Lister<'a>,
     /// [`file_id`], `None` when it cannot be asked.
     id: &'a dyn Fn(&Path) -> Option<FileId>,
+    /// [`holds`].
+    compare: &'a Comparer<'a>,
     /// [`TOTAL_LIST_TIME`] and [`TOTAL_LISTED`].
     time: Duration,
     entries: usize,
@@ -278,6 +283,7 @@ impl Access<'static> {
             cloud: &|_, md| is_cloud_only(md),
             open: &crate::platform::open_source,
             index: &list_archive,
+            compare: &holds,
             id: &|p| file_id(p, false).ok(),
             time: TOTAL_LIST_TIME,
             entries: TOTAL_LISTED,
@@ -538,12 +544,13 @@ fn unpacked_beside(
     let stop = || cancel.load(Ordering::Relaxed) || started.elapsed() > allowed;
     // a parser that panics on one archive costs that archive only
     let looked = catch_unwind(AssertUnwindSafe(|| {
-        crate::term::quiet_panic(|| {
-            let index = (access.index)(path, kind, &stop).ok();
-            let seen = index.as_ref().map_or(0, |i| i.seen);
-            let holds = index.is_some_and(|i| holds(&i, &folder, &stop));
-            (seen, holds)
-        })
+        // the parser's panic is its own; one in the comparison is a bug of
+        // ours and is noted like any other
+        let listed = crate::term::quiet_panic(|| (access.index)(path, kind, &stop));
+        let index = listed.ok();
+        let seen = index.as_ref().map_or(0, |i| i.seen);
+        let holds = index.is_some_and(|i| (access.compare)(&i, &folder, &stop));
+        (seen, holds)
     }));
     let spent = started.elapsed();
     let Ok((seen, holds)) = looked else {
@@ -1055,62 +1062,100 @@ pub fn recheck(c: &Candidate, cancel: &AtomicBool) -> Result<(), Stale> {
 }
 
 fn recheck_with(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(), Stale> {
-    let result = recheck_steps(c, cancel, access);
-    // whatever a step made of being cut short
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Stale::Cancelled);
-    }
-    result
+    Rechecker::default().recheck_with(c, cancel, access)
 }
 
-fn recheck_steps(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(), Stale> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Stale::Cancelled);
+/// [`recheck`] for the items of one delete run, one after another: a kept file
+/// is hashed once, and afterwards taken for the same while its file id, size
+/// and time are those right after that read. Not for a later run.
+#[derive(Default)]
+pub struct Rechecker {
+    kept: HashMap<PathBuf, (Stamp, Hash)>,
+}
+
+impl Rechecker {
+    pub fn recheck(&mut self, c: &Candidate, cancel: &AtomicBool) -> Result<(), Stale> {
+        self.recheck_with(c, cancel, &Access::real())
     }
-    unchanged(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
-    if let Some(kept) = &c.kept {
-        return same_copy(c, kept, cancel, access);
-    }
-    match &c.reason {
-        // never without the copy to compare with
-        Reason::Duplicate { .. } => Err(Stale::KeptChanged),
-        Reason::Extracted { folder } => {
-            if fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
-                return Err(Stale::CloudOnly);
-            }
-            match unpacked_beside(&c.path, cancel, access, &mut Budget::of(access)) {
-                Some(now) if now == *folder => Ok(()),
-                _ => Err(Stale::FolderGone),
-            }
+
+    fn recheck_with(
+        &mut self,
+        c: &Candidate,
+        cancel: &AtomicBool,
+        access: &Access,
+    ) -> Result<(), Stale> {
+        let result = self.steps(c, cancel, access);
+        // whatever a step made of being cut short
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stale::Cancelled);
         }
-        _ => Ok(()),
+        result
     }
-}
 
-/// Read `c` and its kept copy again: both must still have the hash.
-fn same_copy(
-    c: &Candidate,
-    kept: &Kept,
-    cancel: &AtomicBool,
-    access: &Access,
-) -> Result<(), Stale> {
-    unchanged(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)?;
-    let read = |path: &Path, seen: &Stamp, gone, changed| match digest(
-        path,
-        seen,
-        seen.len,
-        cancel,
-        &mut |_| {},
-        access,
-    ) {
-        Ok(Digest::Done(now)) if now == kept.hash => Ok(()),
-        Ok(Digest::Cloud) => Err(Stale::CloudOnly),
-        Ok(Digest::Cancelled) => Err(Stale::Cancelled),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
-        _ => Err(changed),
-    };
-    read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
-    read(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)
+    fn steps(&mut self, c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(), Stale> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stale::Cancelled);
+        }
+        unchanged(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
+        if let Some(kept) = &c.kept {
+            return self.same_copy(c, kept, cancel, access);
+        }
+        match &c.reason {
+            // never without the copy to compare with
+            Reason::Duplicate { .. } => Err(Stale::KeptChanged),
+            Reason::Extracted { folder } => {
+                if fs::symlink_metadata(&c.path).is_ok_and(|md| (access.cloud)(&c.path, &md)) {
+                    return Err(Stale::CloudOnly);
+                }
+                match unpacked_beside(&c.path, cancel, access, &mut Budget::of(access)) {
+                    Some(now) if now == *folder => Ok(()),
+                    _ => Err(Stale::FolderGone),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Read `c` and its kept copy again: both must still have the hash.
+    fn same_copy(
+        &mut self,
+        c: &Candidate,
+        kept: &Kept,
+        cancel: &AtomicBool,
+        access: &Access,
+    ) -> Result<(), Stale> {
+        unchanged(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)?;
+        let read = |path: &Path, seen: &Stamp, gone, changed| match digest(
+            path,
+            seen,
+            seen.len,
+            cancel,
+            &mut |_| {},
+            access,
+        ) {
+            Ok(Digest::Done(now)) if now == kept.hash => Ok(()),
+            Ok(Digest::Cloud) => Err(Stale::CloudOnly),
+            Ok(Digest::Cancelled) => Err(Stale::Cancelled),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone),
+            _ => Err(changed),
+        };
+        read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
+        let now = stamp_of(&kept.path, false).ok();
+        if let Some((stamp, hash)) = self.kept.get(&kept.path)
+            && Some(*stamp) == now
+            && *hash == kept.hash
+        {
+            return Ok(());
+        }
+        read(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)?;
+        // without a file id it cannot be told apart from another file
+        if (access.id)(&kept.path).is_some()
+            && let Ok(after) = stamp_of(&kept.path, false)
+        {
+            self.kept.insert(kept.path.clone(), (after, kept.hash));
+        }
+        Ok(())
+    }
 }
 
 /// Look at `root`. `Ok(None)`: cancelled.
@@ -2733,5 +2778,90 @@ mod tests {
         assert!(seen.get());
         assert_eq!(r.skipped, 1);
         assert!(!crate::term::panic_is_expected(), "reset after the panic");
+    }
+    /// Three copies of one file, their candidates, and how often each path is
+    /// opened while `body` rechecks with one [`Rechecker`].
+    fn opens_of_kept(
+        known_id: bool,
+        body: impl Fn(&Path, &mut dyn FnMut(usize) -> Result<(), Stale>),
+    ) -> usize {
+        let t = tempfile::tempdir().unwrap();
+        let kept = file(t.path(), "k.bin", &vec![7; 200_000], SETTLED);
+        for n in 2..5 {
+            file(t.path(), &format!("k {n}.bin"), &vec![7; 200_000], SETTLED);
+        }
+        let items = run(t.path()).groups[0].items.clone();
+        assert_eq!(items.len(), 3);
+        let opened = std::cell::Cell::new(0);
+        let open = |p: &Path| {
+            if p == kept {
+                opened.set(opened.get() + 1);
+            }
+            crate::platform::open_source(p)
+        };
+        let id = |p: &Path| file_id(p, false).ok().filter(|_| known_id);
+        let access = Access {
+            open: &open,
+            id: &id,
+            ..Access::real()
+        };
+        let mut checker = Rechecker::default();
+        let cancel = AtomicBool::new(false);
+        body(&kept, &mut |i| {
+            checker.recheck_with(&items[i], &cancel, &access)
+        });
+        opened.get()
+    }
+
+    #[test]
+    fn a_kept_file_is_hashed_once_for_all_its_copies_of_a_run() {
+        let reads = opens_of_kept(true, |_, check| {
+            for i in 0..3 {
+                assert_eq!(check(i), Ok(()));
+            }
+        });
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_kept_file_is_hashed_again_once_its_time_or_file_changed() {
+        let reads = opens_of_kept(true, |kept, check| {
+            assert_eq!(check(0), Ok(()));
+            // written since, so the scan's stamp no longer fits either
+            set_time(kept, ago(3 * DAY));
+            assert_eq!(check(1), Err(Stale::KeptChanged));
+            fs::remove_file(kept).unwrap();
+            assert_eq!(check(2), Err(Stale::KeptGone));
+        });
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn without_a_file_id_the_kept_file_is_hashed_every_time() {
+        let reads = opens_of_kept(false, |_, check| {
+            for i in 0..3 {
+                assert_eq!(check(i), Ok(()));
+            }
+        });
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn only_the_archive_parser_runs_with_its_panic_expected() {
+        let t = tempfile::tempdir().unwrap();
+        pack(t.path(), "a.zip", &[("f", b"1")], SETTLED);
+        unpacked(t.path(), "a", &[("f", b"1")]);
+        let expected = std::cell::Cell::new(None);
+        let compare = |_: &Index, _: &Path, _: &dyn Fn() -> bool| -> bool {
+            expected.set(Some(crate::term::panic_is_expected()));
+            panic!("our own comparison");
+        };
+        let access = Access {
+            compare: &compare,
+            ..Access::real()
+        };
+        let r = scan_access(t.path(), &access, &mut |_| {});
+        assert_eq!(expected.get(), Some(false), "recorded as any panic");
+        assert_eq!(r.skipped, 1, "the scan goes on");
     }
 }

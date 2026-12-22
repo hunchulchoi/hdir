@@ -3,7 +3,8 @@
 //! asks for comes back as an [`Outcome`] and `app/cleanup_glue.rs` does it.
 //! Nothing is ever selected by itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::SystemTime;
@@ -17,7 +18,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cleanup::{Candidate, Group, Kind, Msg, Progress, Reason, Report, Scan};
-use crate::dialog::clean;
+use crate::dialog::{clean, middle, name_list};
 use crate::i18n::t;
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::Theme;
@@ -74,6 +75,12 @@ fn kept_of(c: &Candidate) -> Option<&Path> {
         Reason::Duplicate { kept } => Some(kept),
         _ => None,
     }
+}
+
+/// The same kind, with the same kept file or folder. How many days old is
+/// not a different reason.
+fn same_reason(a: &Reason, b: &Reason) -> bool {
+    matches!((a, b), (Reason::Old { .. }, Reason::Old { .. })) || a == b
 }
 
 impl CleanupView {
@@ -159,10 +166,22 @@ impl CleanupView {
             // the copies of one file together, under it
             g.items.sort_by(|a, b| kept_of(a).cmp(&kept_of(b)));
         }
+        let chosen: HashMap<PathBuf, Reason> = self
+            .chosen()
+            .map(|c| (c.path.clone(), c.reason.clone()))
+            .collect();
         self.report = Some(report);
         self.failed = None;
-        let known: HashSet<PathBuf> = self.items().map(|c| c.path.clone()).collect();
-        self.selected.retain(|p| known.contains(p));
+        // only what is still offered for the same reason stays selected
+        self.selected = self
+            .items()
+            .filter(|c| {
+                chosen
+                    .get(&c.path)
+                    .is_some_and(|was| same_reason(was, &c.reason))
+            })
+            .map(|c| c.path.clone())
+            .collect();
         self.build_rows();
         if first {
             self.cursor = self
@@ -393,6 +412,16 @@ pub fn confirm_lines(items: &[Candidate]) -> Vec<String> {
         "{n}개 · {size}를 휴지통으로 옮깁니다",
         "Move {n} item(s) · {size} to the trash?"
     )];
+    let extracted = items
+        .iter()
+        .filter(|c| c.reason.kind() == Kind::Extracted)
+        .count();
+    if extracted > 0 {
+        lines.push(crate::tr!(
+            "압축 {extracted}개는 폴더와 이름·크기만 비교함 (내용은 비교 안 함)",
+            "{extracted} archive(s): only names and sizes were compared with the folder, not the content"
+        ));
+    }
     let cloud = items.iter().filter(|c| c.cloud_only).count();
     if cloud > 0 {
         lines.push(crate::tr!(
@@ -400,8 +429,17 @@ pub fn confirm_lines(items: &[Candidate]) -> Vec<String> {
             "{cloud} are only in the cloud: the cloud copy is deleted too and little space is freed here"
         ));
     }
+    // last, so that a short screen never cuts a warning for a name
+    let names: Vec<OsString> = items
+        .iter()
+        .map(|c| c.path.file_name().unwrap_or(c.path.as_os_str()).to_owned())
+        .collect();
+    lines.extend(name_list(&names).iter().map(|n| middle(n, NAME_W)));
     lines
 }
+
+/// A name in the question takes one line at 60 columns.
+const NAME_W: usize = 50;
 
 fn kind_label(kind: Kind) -> &'static str {
     match kind {

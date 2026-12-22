@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
-use crate::cleanup::{Candidate, Options, Scan, Stale};
+use crate::cleanup::{Candidate, Options, Rechecker, Scan, Stale};
 use crate::cleanup_view::{CleanupView, Deleting, Outcome};
 use crate::i18n::t;
 
@@ -53,6 +53,8 @@ struct Moved {
     moved: Vec<PathBuf>,
     left: Vec<Left>,
     failed: Vec<String>,
+    /// Of the moved ones, those without an undo record.
+    lost: usize,
 }
 
 /// A delete waiting to run or running. Dropped without running, its sender
@@ -76,6 +78,7 @@ impl CleanupJob {
         let stopped: HashMap<PathBuf, String> =
             tasks::blocked_by(&paths, blockers).into_iter().collect();
         let mut left = Vec::new();
+        let mut checker = Rechecker::default();
         let done = trash::delete_tracked_by(trash, || {
             let mut results = Vec::new();
             for c in &self.items {
@@ -86,9 +89,7 @@ impl CleanupJob {
                 // asked right before this one goes, not all up front
                 let why = match refused {
                     Some(why) => Some(Left::Refused(why)),
-                    None => crate::cleanup::recheck(c, &self.cancel)
-                        .err()
-                        .map(Left::Stale),
+                    None => checker.recheck(c, &self.cancel).err().map(Left::Stale),
                 };
                 match why {
                     Some(why) => left.push(why),
@@ -110,6 +111,7 @@ impl CleanupJob {
             moved,
             left,
             failed,
+            lost: done.lost,
         });
         done
     }
@@ -121,7 +123,7 @@ pub(super) struct CleanupDelete {
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
     total: usize,
-    id: Option<JobId>,
+    id: JobId,
     drawn: usize,
 }
 
@@ -161,15 +163,29 @@ fn summary(m: &Moved, undo: bool) -> String {
         parts.push(crate::tr!("실패 {n}개: {first}", "{n} failed: {first}"));
     }
     if n > 0 {
-        let how = if undo {
-            t("Ctrl+Z 되돌리기", "Ctrl+Z undoes")
-        } else {
+        let lost = m.lost;
+        let how = if !undo {
             t(
                 "복원은 Finder 휴지통의 '되돌려 놓기'",
                 "restore with 'Put Back' in the Finder trash",
             )
+            .to_string()
+        } else if lost == 0 {
+            t("Ctrl+Z 되돌리기", "Ctrl+Z undoes").to_string()
+        } else if lost >= n {
+            t(
+                "되돌리기 정보 없음: 휴지통 보기에서 복원",
+                "no undo info: restore from the trash view",
+            )
+            .to_string()
+        } else {
+            let back = n - lost;
+            crate::tr!(
+                "Ctrl+Z로는 {back}개만 되돌림, {lost}개는 되돌리기 정보 없음",
+                "Ctrl+Z brings back only {back}, no undo info for {lost}"
+            )
         };
-        parts.push(how.to_string());
+        parts.push(how);
     }
     parts.join(" · ")
 }
@@ -281,6 +297,11 @@ impl App {
             self.status = Some(t("작업 진행 중", "Operation in progress").into());
             return;
         }
+        self.put_cleanup_in_line(items, asked);
+    }
+
+    /// The job itself, once nothing else is in the way.
+    pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: bool) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -304,7 +325,11 @@ impl App {
         };
         let plan = Plan::new(tasks::Kind::Trash, from, to, paths, what, JobKind::Copy)
             .without_source_folder();
-        let id = self.enqueue(plan);
+        let Some(id) = self.enqueue(plan) else {
+            let moved = t("옮긴 항목 없음", "nothing was moved");
+            self.status = Some(format!("{} · {moved}", line_full()));
+            return;
+        };
         self.cleanup_delete = Some(CleanupDelete {
             rx,
             cancel,
@@ -321,9 +346,7 @@ impl App {
             let now = d.done.load(Ordering::Relaxed);
             changed |= std::mem::replace(&mut d.drawn, now) != now;
             // told once the job itself is over: its status line comes first
-            let over =
-                d.id.and_then(|id| self.queue.get(id))
-                    .is_none_or(|j| j.state.finished());
+            let over = self.queue.get(d.id).is_none_or(|j| j.state.finished());
             let result = if over {
                 match d.rx.try_recv() {
                     Ok(m) => Some(Some(m)),
