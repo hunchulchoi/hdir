@@ -1822,6 +1822,9 @@ pub struct App {
     spawn_rx: Receiver<String>,
     pack: Option<PackJob>,
     perm: Option<PermJob>,
+    /// Panels to read again after a permission change, once a folder that is
+    /// being opened there is in (reading at once would cancel that).
+    perm_reload: [bool; 2],
     checksum: Option<ChecksumJob>,
     /// Finished checksums waiting for the panels to be free, oldest first.
     pending_checksum: VecDeque<(Dialog, PendingAction, Option<String>)>,
@@ -2290,6 +2293,7 @@ impl App {
             spawn_rx,
             pack: None,
             perm: None,
+            perm_reload: [false; 2],
             checksum: None,
             pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
@@ -6124,14 +6128,16 @@ impl App {
         };
         pm.cancel.store(true, Ordering::Relaxed);
         let end = match pm.rx.try_recv() {
+            // the file job before it may have used all the time
+            Err(TryRecvError::Empty) if timeout.is_zero() => Err(mpsc::RecvTimeoutError::Timeout),
             Err(TryRecvError::Empty) => {
                 let secs = timeout.as_millis().div_ceil(1000);
                 let _ = writeln!(
                     err,
                     "hdir: {}",
                     crate::tr!(
-                        "권한·소유자 작업이 멈추기를 기다리는 중 (최대 {secs}초)…",
-                        "waiting up to {secs} s for the permission or owner change to stop…"
+                        "권한·소유자 변경이나 링크 만들기가 멈추기를 기다리는 중 (최대 {secs}초)…",
+                        "waiting up to {secs} s for the permission change or link to stop…"
                     )
                 );
                 pm.rx.recv_timeout(timeout)
@@ -6145,8 +6151,8 @@ impl App {
             Ok(Err(e)) => (e, false),
             Err(mpsc::RecvTimeoutError::Timeout) => (
                 crate::tr!(
-                    "권한·소유자 작업이 아직 끝나지 않음: 일부만 바뀌었을 수 있고, 서버에서 계속될 수 있음",
-                    "the permission or owner change is still running: only some items may be changed, and it may go on on the server"
+                    "권한·소유자 변경이나 링크 만들기가 아직 끝나지 않음: 일부만 되었을 수 있고, 서버에서 하던 작업은 서버에서 계속될 수 있음",
+                    "the permission change or link is still running: it may be only partly done, and work on a server may go on there"
                 ),
                 false,
             ),
@@ -8646,9 +8652,23 @@ impl App {
         let (Ok(PermEnd::Done(msg) | PermEnd::Cancelled(msg)) | Err(msg)) = res;
         self.status = Some(msg);
         // also after a failure: the other items may be changed
-        self.reload_panel_quiet(0);
-        self.reload_panel_quiet(1);
+        self.perm_reload = [true; 2];
+        self.tick_perm_reload();
         true
+    }
+
+    /// Read the panels again that a permission change left to do, as soon as
+    /// nothing is being loaded there.
+    fn tick_perm_reload(&mut self) -> bool {
+        let mut changed = false;
+        for idx in 0..2 {
+            if self.perm_reload[idx] && self.panels[idx].loading.is_none() {
+                self.perm_reload[idx] = false;
+                self.reload_panel_quiet(idx);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn selected_perm_targets(&self) -> (Vec<PathBuf>, Option<Arc<RemoteSession>>) {
@@ -12077,6 +12097,7 @@ impl App {
             | self.tick_pack()
             | self.tick_checksum()
             | self.tick_perm()
+            | self.tick_perm_reload()
             | self.props.tick()
             | self.tick_watch()
             | self.follow.as_mut().is_some_and(|f| {
@@ -16570,6 +16591,32 @@ mod tests {
                 text.contains("기다리는 중") && text.contains("서버"),
                 "{text}"
             );
+        }
+
+        #[test]
+        fn a_change_that_ends_does_not_cancel_a_folder_being_opened() {
+            for end in [Ok(PermEnd::Done("ok".into())), Err("no".into())] {
+                let (_t, mut app) = quiet();
+                let there = tempfile::tempdir().unwrap();
+                let (tx, _cancel) = running_perm(&mut app);
+                // on its way into a slow folder
+                let id = app.next_id();
+                let req =
+                    app.panels[0].begin_change_dir(id, there.path().into(), None, LoadKind::Enter);
+                tx.send(end).unwrap();
+                app.tick_perm();
+                assert!(app.perm.is_none());
+                assert_eq!(app.panels[0].loading.as_ref().map(|r| r.id), Some(id));
+                assert!(app.panels[1].loading.is_some(), "the other is read again");
+                // it opens, and is then read again: it may hold changed items
+                app.dispatch(0, req);
+                let start = Instant::now();
+                while app.panels[0].cwd != there.path() || app.perm_reload[0] {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    app.tick();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
 
         #[test]
