@@ -19,7 +19,7 @@
 //!
 //! Where the `grep` fallback differs more (`rg` and `find` match local):
 //! it walks into other filesystems and into hidden folders (their names
-//! are dropped here); `foo$` misses a CRLF line; a file whose NUL comes
+//! are dropped here); a file whose NUL comes
 //! late keeps the lines found before it (`rg` drops the file); without
 //! `--null` a name holding a newline is read as two. `rg`'s lines of a
 //! file are held until the next file starts (to drop a binary one whole),
@@ -130,6 +130,12 @@ fn cmd(dir: &[u8], text: Option<&str>, flags: Flags, hidden: bool, rg: bool) -> 
                 b" -- . &",
             ]
             .concat();
+            // grep has no --crlf: its end anchor also takes a `\r`
+            let pat = if flags.regex {
+                sh_quote(crlf_ere(text).as_bytes())
+            } else {
+                pat
+            };
             // a regex grep refuses: say so (and let grep say why) instead
             // of a search that finds nothing
             let check = [
@@ -192,6 +198,65 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r",
     ]
     .concat();
     [b"sh -c ".as_slice(), &sh_quote(&script)].concat()
+}
+
+/// `pat` (POSIX extended) with every end anchor `$` made `[\r]?$`, the `\r`
+/// a raw byte in a bracket (no grep reads `\r`; ugrep reads a bare one as
+/// a line break, two patterns): `foo$` finds the line `foo\r\n` as
+/// the local search and `rg --crlf` do (HDIR-251). A `$` escaped or in a
+/// bracket expression is a plain dollar sign and is kept; in a bracket a
+/// backslash is plain too, and a `]` first in it (after `^`) is a member.
+/// What the tool then matches is checked again on this side, without the
+/// `\r` ([`Builder::hit`]).
+fn crlf_ere(pat: &str) -> std::borrow::Cow<'_, str> {
+    if !pat.contains('$') {
+        return std::borrow::Cow::Borrowed(pat);
+    }
+    let mut out = String::with_capacity(pat.len() + 4);
+    let mut it = pat.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(n) = it.next() {
+                    out.push(n);
+                }
+            }
+            '[' => {
+                out.push(c);
+                if it.peek() == Some(&'^') {
+                    out.push(it.next().unwrap_or('^'));
+                }
+                if it.peek() == Some(&']') {
+                    out.push(it.next().unwrap_or(']'));
+                }
+                while let Some(b) = it.next() {
+                    out.push(b);
+                    match b {
+                        ']' => break,
+                        // [:class:], [=x=], [.x.]: their `]` does not close
+                        '[' if matches!(it.peek(), Some(':' | '=' | '.')) => {
+                            let kind = it.next().unwrap_or(':');
+                            out.push(kind);
+                            // not `kind`: in `[.].]` the `]` is the member
+                            let mut prev = '\0';
+                            for d in it.by_ref() {
+                                out.push(d);
+                                if prev == kind && d == ']' {
+                                    break;
+                                }
+                                prev = d;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            '$' => out.push_str("[\r]?$"),
+            _ => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// One thing the server found: a path below the folder (without `./`), and
@@ -776,6 +841,52 @@ mod tests {
     }
 
     #[test]
+    fn an_end_anchor_also_takes_a_carriage_return_for_grep() {
+        let e = |p: &str| crlf_ere(p).into_owned();
+        assert_eq!(e("foo$"), "foo[\r]?$");
+        assert_eq!(e("^$"), "^[\r]?$");
+        assert_eq!(e("a$|b$"), "a[\r]?$|b[\r]?$");
+        assert_eq!(e("(x$)"), "(x[\r]?$)");
+        // escaped, or in a bracket: a plain dollar sign
+        assert_eq!(e("a\\$b"), "a\\$b");
+        assert_eq!(e("[$]x"), "[$]x");
+        assert_eq!(e("[]$]$"), "[]$][\r]?$");
+        assert_eq!(e("[^]$]"), "[^]$]");
+        assert_eq!(e("[[:alpha:]$]$"), "[[:alpha:]$][\r]?$");
+        // a backslash is plain in a bracket (POSIX): `]` closes it
+        assert_eq!(e("[\\]$"), "[\\][\r]?$");
+        // an escaped backslash, then an anchor
+        assert_eq!(e("a\\\\$"), "a\\\\[\r]?$");
+        // a collating element or class of `]` itself does not close
+        assert_eq!(e("[[.].]$]x$"), "[[.].]$]x[\r]?$");
+        assert_eq!(e("[[=]=]$]$"), "[[=]=]$][\r]?$");
+        // unterminated or a lone backslash at the end: kept as it was
+        assert_eq!(e("[a$"), "[a$");
+        assert_eq!(e("[[:alpha$"), "[[:alpha$");
+        assert_eq!(e("a$\\"), "a[\r]?$\\");
+        assert_eq!(e("no anchor"), "no anchor");
+        assert!(matches!(crlf_ere("x"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn grep_gets_the_crlf_pattern_and_rg_and_plain_text_do_not() {
+        let re = Flags {
+            regex: true,
+            case: true,
+        };
+        let c = String::from_utf8(cmd(b"/d", Some("foo$"), re, false, true)).unwrap();
+        assert!(c.contains("rg --no-config"), "{c}");
+        assert!(c.contains("-e '\\''foo$'\\''"), "rg keeps it (--crlf): {c}");
+        assert!(c.contains("-e '\\''foo[\r]?$'\\''"), "grep: {c}");
+        let fixed = Flags {
+            regex: false,
+            case: true,
+        };
+        let c = String::from_utf8(cmd(b"/d", Some("foo$"), fixed, false, true)).unwrap();
+        assert!(!c.contains('\r'), "a plain text is kept: {c}");
+    }
+
+    #[test]
     fn many_short_records_in_one_piece_read_in_one_pass() {
         let mut out = b"hdir-grep:rg\n".to_vec();
         for i in 0..50_000 {
@@ -1060,6 +1171,27 @@ mod tests {
             got
         }
 
+        /// The first hit's snippet and marks.
+        fn first_hit(
+            dir: &std::path::Path,
+            text: &str,
+            flags: Flags,
+            rg: bool,
+        ) -> (String, Vec<(usize, usize)>) {
+            let (out, _) = run(&cmd(
+                dir.as_os_str().as_bytes(),
+                Some(text),
+                flags,
+                false,
+                rg,
+            ));
+            let (_, recs) = read(&out, 1000);
+            let nd = Needle::compile(text, flags.regex, flags.case).ok();
+            let mut b = Builder::new(Matcher::new("*"), false, nd);
+            let h = recs.into_iter().find_map(|r| b.hit(r)).expect("a hit");
+            (h.line.unwrap().1, h.spans)
+        }
+
         #[test]
         fn crlf_files_match_as_they_do_locally() {
             let dir = tempfile::tempdir().unwrap();
@@ -1071,12 +1203,24 @@ mod tests {
             for rg in each_tool() {
                 assert!(hits(dir.path(), "a.", re, rg).is_empty(), "rg {rg}");
                 assert_eq!(hits(dir.path(), "^b", re, rg), [("w.txt".to_string(), 3)]);
-            }
-            if each_tool().contains(&true) {
+                // the end anchor before a `\r`, as locally (HDIR-251)
+                let one = |l: usize| vec![("w.txt".to_string(), l)];
+                assert_eq!(hits(dir.path(), "foo$", re, rg), one(1), "rg {rg}");
+                assert_eq!(hits(dir.path(), "x?a$", re, rg), one(2), "rg {rg}");
                 assert_eq!(
-                    hits(dir.path(), "foo$", re, true),
-                    [("w.txt".to_string(), 1)]
+                    hits(dir.path(), "^(foo|b)$", re, rg),
+                    [one(1), one(3)].concat()
                 );
+                assert_eq!(hits(dir.path(), "o$|^z", re, rg), one(1), "rg {rg}");
+                let blind = Flags {
+                    regex: true,
+                    case: false,
+                };
+                assert_eq!(hits(dir.path(), "FOO$", blind, rg), one(1), "rg {rg}");
+                // the shown line has no `\r`, and the mark is on the text
+                let (snippet, spans) = first_hit(dir.path(), "oo$", re, rg);
+                assert_eq!(snippet, "foo", "rg {rg}");
+                assert_eq!(spans, [(1, 3)], "rg {rg}");
             }
         }
 
