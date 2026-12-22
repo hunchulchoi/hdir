@@ -70,11 +70,14 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 전체 계�
   - 러너는 Windows Server·관리자·`%TEMP%`가 8.3 짧은 경로(`RUNNER~1`)다. 경로 비교는 `==` 대신 `platform::same_dir`.
   - 러너에서만 다르게 도는 테스트는 `HDIR_HOSTED_WINDOWS_RUNNER`로 건너뛰고 이슈를 남긴다(예: HDIR-237).
 - **실기기 확인: Windows PC** (ssh). `cfg(windows)`·`cfg(unix)` 분기, 휴지통, symlink 권한, PowerShell 셸 통합, Windows Terminal 키 입력, 설치 스크립트처럼 실제 환경이 필요한 변경은 PR 전에 실기기에서도 돌린다.
-  - 현재: `ssh win11.dgst` (기본 셸 PowerShell 7, 1 vCPU라 느림), 경로 `C:\Users\Docker\workspace\project\hdir`. 새 PC가 들어오면 교체.
+  - 현재: `ssh choi@amd5500u-book` (Tailscale, 기본 셸 Windows PowerShell 5.1, 6코어), 경로 `C:\Users\choi\workspace\project\hdir`. 전체 테스트 약 5분.
+  - PowerShell 7은 MSI판이 있어야 한다. 스토어판은 ssh 세션에서 "액세스가 거부되었습니다"로 실행되지 않아 테스트 42개가 실패한다.
+  - 디스크가 작다. 빌드 전에 여유를 보고(5GB 이상), `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`으로 돌린다(target 약 1.2GB).
+  - 예비: `ssh win11.dgst` (기본 셸 PowerShell 7, 1 vCPU라 느림), 경로 `C:\Users\Docker\workspace\project\hdir`.
   - 절차 (PowerShell 문법):
   ```sh
   git push
-  ssh win11.dgst 'Set-Location C:\Users\Docker\workspace\project\hdir; git fetch -q origin; git checkout -q -f --detach origin/<branch>; cargo fmt --check; if ($LASTEXITCODE -eq 0) { cargo clippy --all-targets --features gui -- -D warnings }; if ($LASTEXITCODE -eq 0) { cargo test --features gui }'
+  ssh choi@amd5500u-book '$env:CARGO_INCREMENTAL=0; $env:CARGO_PROFILE_DEV_DEBUG=0; Set-Location C:\Users\choi\workspace\project\hdir; git fetch -q origin; git checkout -q -f --detach origin/<branch>; cargo fmt --check; if ($LASTEXITCODE -eq 0) { cargo clippy --all-targets --features gui -- -D warnings }; if ($LASTEXITCODE -eq 0) { cargo test --features gui }'
   ```
 - 결과를 PR 본문과 Plane 코멘트에 `[windows]`(CI) / `[windows-pc]`(실기기) 태그로 기록. 실기기에서 커밋·push 금지, 리포 밖 파일 수정 금지.
 - 플랫폼 전용 코드는 `#[cfg(unix)]` / `#[cfg(windows)]`로 분리하고, 공통 로직은 플랫폼 독립 순수 함수로 둔다.
