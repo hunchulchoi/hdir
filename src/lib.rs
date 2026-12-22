@@ -98,6 +98,7 @@ pub mod services_view;
 pub mod session;
 pub mod splash;
 pub mod startup;
+pub mod sudoedit;
 pub mod sysmon;
 pub mod tasks;
 pub mod term;

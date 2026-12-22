@@ -165,6 +165,13 @@ pub enum PendingAction {
     AliasDelete {
         name: String,
     },
+    /// F4 on a file the person may not write: edit it with `sudo -e`. The
+    /// path (and the server, when it is on one) is what was under the cursor
+    /// when the question opened.
+    SudoEdit {
+        path: PathBuf,
+        session: Option<Arc<RemoteSession>>,
+    },
     /// End a process listed by the monitor (a bare Enter cancels).
     KillProcess {
         pid: u32,
@@ -676,7 +683,12 @@ struct ShellJob {
 }
 
 /// A system monitor waiting for the main loop to suspend the TUI.
+#[derive(Default)]
 struct MonitorJob {
+    /// Added to the program's environment (`SUDO_EDITOR`).
+    env: Vec<(OsString, OsString)>,
+    /// The panels are read again when it ends (an edit changed files).
+    reload: bool,
     /// What runs: the monitor itself, or `ssh -t` to the server's.
     argv: Vec<OsString>,
     /// The local folder it starts in (a server's own folder is in `argv`).
@@ -1152,6 +1164,12 @@ enum BgKind {
         remote: PathBuf,
         purpose: FetchPurpose,
     },
+    /// Ask the server whether F4 may edit `remote` (HDIR-253).
+    RemoteAccess {
+        panel: usize,
+        session: Arc<RemoteSession>,
+        remote: PathBuf,
+    },
     /// Look a typed path up on the disk (Ctrl+G).
     LocalGoto {
         panel: usize,
@@ -1200,6 +1218,7 @@ impl BgKind {
             | BgKind::TrashRestore { .. }
             | BgKind::TrashPurge { .. } => true,
             BgKind::RemoteFetch { .. }
+            | BgKind::RemoteAccess { .. }
             | BgKind::RemoteCd { .. }
             | BgKind::LocalGoto { .. }
             | BgKind::OpenOsTrash
@@ -1231,6 +1250,8 @@ enum BgResult {
     RemoteRename(Result<PathBuf, String>),
     RemoteDelete(Result<(), String>),
     RemoteFetch(Result<EditCopy, String>),
+    /// Whether the server says the file may not be edited by this person.
+    RemoteAccess(Result<bool, String>),
     RemoteCd(Result<remote_ops::Goto, String>),
     LocalGoto(Result<crate::goto::Landing, String>),
 }
@@ -7545,6 +7566,7 @@ impl App {
                 cwd: PathBuf::from("."),
                 label: session.target.host.clone(),
                 done: None,
+                ..Default::default()
             });
             return;
         }
@@ -7556,6 +7578,7 @@ impl App {
                     argv: argv.into_iter().map(OsString::from).collect(),
                     cwd: self.active_panel().real_cwd(),
                     done: None,
+                    ..Default::default()
                 });
             }
             crate::sysmon::LocalPlan::BuiltinMonitor(name) => {
@@ -7595,7 +7618,7 @@ impl App {
         let mut result: Result<i32, String> =
             Err(crate::i18n::t("실행되지 않음", "Not run").into());
         let outcome = suspend(&mut || {
-            let r = launcher.run_shell(&job.argv, &job.cwd);
+            let r = launcher.run_shell_env(&job.argv, &job.cwd, &job.env);
             // what ssh or the program said on the terminal goes away with
             // the alternate screen: let it be read first
             match &r {
@@ -7607,6 +7630,9 @@ impl App {
             result = r;
             out
         });
+        if job.reload {
+            self.reload_both();
+        }
         self.status = Some(match (outcome, result) {
             (Err(e), _) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
             (Ok(_), Ok(0)) => job.done.clone().unwrap_or_else(|| {
@@ -7931,8 +7957,8 @@ impl App {
         }
         let path = panel.entry_path(e);
         match panel.location.session().cloned() {
-            Some(session) => self.start_remote_fetch(session, path, FetchPurpose::Edit),
-            None => self.queue_edit(&path),
+            Some(session) => self.start_remote_access(session, path),
+            None => self.edit_or_sudoedit(path),
         }
     }
 
@@ -12122,6 +12148,14 @@ impl App {
                 },
                 Some(BgResult::RemoteFetch(res)),
             ) => self.finish_fetch(panel, session, remote, purpose, res),
+            (
+                BgKind::RemoteAccess {
+                    panel,
+                    session,
+                    remote,
+                },
+                Some(BgResult::RemoteAccess(res)),
+            ) => self.finish_remote_access(panel, session, remote, res),
             (BgKind::LocalGoto { panel, spot }, Some(BgResult::LocalGoto(res))) => {
                 self.finish_local_goto(panel, &spot, res)
             }
@@ -13813,6 +13847,10 @@ impl App {
             (PendingAction::KillProcess { pid, name }, DialogResult::Chosen(0)) => {
                 self.run_kill(pid, &name)
             }
+            (PendingAction::SudoEdit { path, session }, DialogResult::Chosen(0)) => {
+                self.run_sudoedit(path, session)
+            }
+            (PendingAction::SudoEdit { .. }, _) => {}
             (PendingAction::ServiceOp { op, scope, unit }, DialogResult::Chosen(0)) => {
                 self.run_services_op(op, scope, &unit)
             }
@@ -14781,6 +14819,7 @@ mod hint_glue;
 mod leader_glue;
 mod monitor_glue;
 mod services_glue;
+mod sudoedit_glue;
 
 #[cfg(test)]
 mod tests {
@@ -25605,6 +25644,232 @@ mod tests {
         }
     }
 
+    /// HDIR-253: F4 on a file the person may not write offers `sudo -e`.
+    mod sudoedit_flow {
+        use super::*;
+        use crate::launcher::Launcher;
+        use std::sync::Mutex;
+
+        struct Fake {
+            log: Mutex<Vec<String>>,
+            result: Mutex<Result<i32, String>>,
+        }
+
+        impl Launcher for Fake {
+            fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("sudoedit uses run_shell_env")
+            }
+            fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("sudoedit owns the terminal")
+            }
+            fn wait_key(&self) {
+                self.log.lock().unwrap().push("wait_key".into());
+            }
+            fn run_shell_env(
+                &self,
+                argv: &[OsString],
+                _: &Path,
+                env: &[(OsString, OsString)],
+            ) -> Result<i32, String> {
+                let a: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
+                let e: Vec<_> = env
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+                    .collect();
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("run {} env {}", a.join("|"), e.join(",")));
+                self.result.lock().unwrap().clone()
+            }
+            fn wait_key_after(&self, _: i32) {
+                self.log.lock().unwrap().push("wait_key".into());
+            }
+        }
+
+        #[cfg(unix)]
+        fn root() -> bool {
+            // SAFETY: geteuid has no preconditions.
+            unsafe { libc::geteuid() == 0 }
+        }
+
+        fn at(app: &mut App, name: &str) {
+            app.panels[0].reload();
+            let i = app.panels[0]
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap();
+            app.panels[0].cursor = i;
+        }
+
+        /// The cursor on `한글 f.txt` (read only) with a fake terminal.
+        #[cfg(unix)]
+        fn locked() -> Option<(TempDir, App, Arc<Fake>, PathBuf)> {
+            use std::os::unix::fs::PermissionsExt;
+            if root() {
+                eprintln!("skipped: root");
+                return None;
+            }
+            let (t, mut app) = fixture();
+            let f = t.path().join("한글 f.txt");
+            fs::write(&f, "x").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+            // the panel holds the real path (a macOS temp folder is a link)
+            let f = f.canonicalize().unwrap();
+            app.editor_vars = (None, Some("vim -u NONE".into()));
+            let fake = Arc::new(Fake {
+                log: Mutex::new(Vec::new()),
+                result: Mutex::new(Ok(0)),
+            });
+            app.launcher = fake.clone();
+            at(&mut app, "한글 f.txt");
+            Some((t, app, fake, f))
+        }
+
+        /// `y` moves to Yes; Enter right after is not yet a decision.
+        fn yes(app: &mut App) {
+            press(app, KeyCode::Char('y'));
+            std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
+            press(app, KeyCode::Enter);
+        }
+
+        #[cfg(unix)]
+        fn run(app: &mut App) {
+            app.run_monitor(|go| Ok(go()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn f4_on_a_read_only_file_asks_with_cancel_as_the_default() {
+            let Some((_t, mut app, _f, p)) = locked() else {
+                return;
+            };
+            press(&mut app, KeyCode::F(4));
+            assert!(app.pending_edit.is_none(), "not opened read only");
+            let (
+                Dialog::Choice {
+                    message, selected, ..
+                },
+                PendingAction::SudoEdit { path, session },
+            ) = app.dialog.as_ref().expect("a question")
+            else {
+                panic!("{:?}", app.dialog.as_ref().map(|d| &d.1));
+            };
+            assert_eq!(*selected, 1, "Cancel");
+            assert!(message.join(" ").contains("한글 f.txt"), "{message:?}");
+            assert_eq!((path, session.is_none()), (&p, true));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn yes_queues_sudo_dash_e_on_the_terminal_with_the_users_editor() {
+            let Some((_t, mut app, fake, p)) = locked() else {
+                return;
+            };
+            press(&mut app, KeyCode::F(4));
+            yes(&mut app);
+            assert!(app.dialog.is_none());
+            assert!(app.pending_edit.is_none(), "$EDITOR never runs as root");
+            assert!(app.has_pending_monitor());
+            run(&mut app);
+            assert_eq!(
+                fake.log.lock().unwrap().clone(),
+                vec![format!(
+                    "run sudo|-e|--|{} env SUDO_EDITOR=vim -u NONE",
+                    p.display()
+                )]
+            );
+            let st = app.status.clone().unwrap();
+            assert!(
+                st.contains("한글 f.txt") && !st.contains("종료 코드"),
+                "{st}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_failed_sudo_is_reported_and_waits_for_a_key() {
+            let Some((_t, mut app, fake, _p)) = locked() else {
+                return;
+            };
+            *fake.result.lock().unwrap() = Ok(1);
+            press(&mut app, KeyCode::F(4));
+            yes(&mut app);
+            run(&mut app);
+            assert!(app.status.as_deref().unwrap().contains("종료 코드 1"));
+            assert_eq!(fake.log.lock().unwrap().last().unwrap(), "wait_key");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn no_and_esc_do_nothing() {
+            for cancel in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
+                let Some((_t, mut app, fake, _p)) = locked() else {
+                    return;
+                };
+                press(&mut app, KeyCode::F(4));
+                press(&mut app, cancel);
+                assert!(app.dialog.is_none());
+                assert!(app.pending_edit.is_none() && !app.has_pending_monitor());
+                assert!(fake.log.lock().unwrap().is_empty());
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_target_is_fixed_when_the_question_opens() {
+            let Some((_t, mut app, fake, p)) = locked() else {
+                return;
+            };
+            press(&mut app, KeyCode::F(4));
+            at(&mut app, "f.txt");
+            yes(&mut app);
+            run(&mut app);
+            let log = fake.log.lock().unwrap().clone();
+            assert!(log[0].contains(&p.display().to_string()), "{log:?}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn f4_on_a_writable_file_is_unchanged() {
+            let (_t, mut app) = fixture();
+            app.editor_vars = (None, Some("vim".into()));
+            at(&mut app, "f.txt");
+            press(&mut app, KeyCode::F(4));
+            assert!(app.dialog.is_none());
+            assert!(app.pending_edit.is_some() && !app.has_pending_monitor());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_only_says_it_cannot_elevate() {
+            let (t, mut app) = fixture();
+            let f = t.path().join("f.txt");
+            let mut perm = fs::metadata(&f).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(&f, perm.clone()).unwrap();
+            at(&mut app, "f.txt");
+            press(&mut app, KeyCode::F(4));
+            assert!(app.dialog.is_none() && app.pending_edit.is_none());
+            assert!(app.status.as_deref().unwrap().contains("Windows"));
+            perm.set_readonly(false);
+            fs::set_permissions(&f, perm).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_question_draws_with_the_name_and_both_answers() {
+            let Some((_t, mut app, _f, _p)) = locked() else {
+                return;
+            };
+            press(&mut app, KeyCode::F(4));
+            let text = draw_text(&mut app, 100, 30);
+            assert!(text.contains("sudoedit"), "{text}");
+            assert!(text.contains("한글 f.txt"), "{text}");
+        }
+    }
+
     mod system_monitor {
         use super::*;
         use crate::launcher::Launcher;
@@ -33449,6 +33714,98 @@ mod tests {
             submit(&mut app, "ssh web:/srv/data");
             wait_remote(&mut app);
             assert_eq!(app.panel_theme(0).name, app.theme.name);
+        }
+
+        /// Records what the terminal was asked to run.
+        struct TermLog(Mutex<Vec<(Vec<String>, usize)>>);
+
+        impl crate::launcher::Launcher for TermLog {
+            fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("sudoedit uses run_shell_env")
+            }
+            fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                unreachable!("sudoedit owns the terminal")
+            }
+            fn wait_key(&self) {}
+            fn run_shell_env(
+                &self,
+                argv: &[OsString],
+                _: &Path,
+                env: &[(OsString, OsString)],
+            ) -> Result<i32, String> {
+                self.0.lock().unwrap().push((strs(argv), env.len()));
+                Ok(0)
+            }
+        }
+
+        fn probe_answers(f: &FakeSsh, answer: &'static str) {
+            script(f, move |a| {
+                let c = crate::testutil::remote_cmd(a)?;
+                (c.starts_with("f=") && c.contains("echo N")).then(|| out(0, answer))
+            });
+        }
+
+        #[test]
+        fn remote_f4_on_a_file_the_server_denies_asks_and_runs_sudoedit_on_ssh_t() {
+            let (_t, mut app, f) = edit_env();
+            probe_answers(&f, "N\n");
+            let term = Arc::new(TermLog(Mutex::new(Vec::new())));
+            app.launcher = term.clone();
+            press(&mut app, KeyCode::F(4));
+            wait_idle(&mut app);
+            assert!(app.pending_edit.is_none());
+            assert!(
+                f.calls.lock().unwrap().iter().all(|a| a[0] != "scp"),
+                "nothing was downloaded"
+            );
+            let Some((
+                Dialog::Choice {
+                    selected, message, ..
+                },
+                PendingAction::SudoEdit { path, session },
+            )) = app.dialog.as_ref()
+            else {
+                panic!("{:?} {:?}", app.status, app.dialog.as_ref().map(|d| &d.1));
+            };
+            assert_eq!(*selected, 1, "Cancel");
+            assert!(message.join(" ").contains("a.txt"));
+            assert_eq!(path, &PathBuf::from("/srv/data/a.txt"));
+            assert!(session.is_some());
+            press(&mut app, KeyCode::Char('y'));
+            std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.has_pending_monitor());
+            app.run_monitor(|go| Ok(go()));
+            let log = term.0.lock().unwrap().clone();
+            assert_eq!(log.len(), 1);
+            let (argv, env) = &log[0];
+            assert_eq!(argv[0], "ssh");
+            assert!(argv.contains(&"-t".to_string()));
+            let cmd = argv.last().unwrap();
+            assert!(cmd.contains("sudoedit"), "{cmd}");
+            assert!(
+                !cmd.contains("SUDO_EDITOR") && !cmd.contains("vim"),
+                "{cmd}"
+            );
+            assert_eq!(*env, 0, "the server's own editor settings count");
+        }
+
+        #[test]
+        fn remote_f4_on_a_writable_file_still_downloads() {
+            let (_t, mut app, f) = edit_env();
+            scp_hook(&f, "orig", out(0, ""));
+            press(&mut app, KeyCode::F(4));
+            assert_eq!(app.status.as_deref(), Some("내려받는 중…"));
+            wait_idle(&mut app);
+            assert!(app.dialog.is_none());
+            assert!(f.calls.lock().unwrap().iter().any(|a| a[0] == "scp"));
+            assert!(app.has_pending_edit());
+            assert!(
+                all_cmds(&f)
+                    .iter()
+                    .any(|c| c.starts_with("f=") && c.contains("echo N")),
+                "the server was asked"
+            );
         }
 
         #[test]

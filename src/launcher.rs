@@ -271,6 +271,17 @@ pub trait Launcher: Send + Sync {
         }
     }
 
+    /// [`run_shell`](Self::run_shell) with `env` added to the program's
+    /// environment. A launcher that does not take it runs without.
+    fn run_shell_env(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        _env: &[(OsString, OsString)],
+    ) -> Result<i32, String> {
+        self.run_shell(argv, cwd)
+    }
+
     /// Show `[exit code N]` plus the key prompt and wait for a key.
     fn wait_key_after(&self, _code: i32) {
         self.wait_key();
@@ -341,6 +352,19 @@ impl Launcher for SystemLauncher {
         Ok(status.code().unwrap_or(-1))
     }
 
+    fn run_shell_env(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+    ) -> Result<i32, String> {
+        let status = command(argv, cwd)?
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(status.code().unwrap_or(-1))
+    }
+
     fn wait_key(&self) {
         wait_for_key(&format!("\r\n{}", press_any_key()));
     }
@@ -399,6 +423,32 @@ mod tests {
         assert_eq!(SystemLauncher.run_shell(&sh("exit 7"), t.path()), Ok(7));
         let bad = [OsString::from("/nonexistent/prog-hdir")];
         assert!(SystemLauncher.run_shell(&bad, t.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_env_hands_the_variables_to_the_program() {
+        let t = tempfile::tempdir().unwrap();
+        let env = [(OsString::from("HDIR_T"), OsString::from("한글 'x"))];
+        let ok = sh("test \"$HDIR_T\" = \"한글 'x\"");
+        assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &env), Ok(0));
+        assert_eq!(SystemLauncher.run_shell_env(&ok, t.path(), &[]), Ok(1));
+    }
+
+    #[test]
+    fn default_run_shell_env_is_run_shell() {
+        struct R;
+        impl Launcher for R {
+            fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                Err("종료 코드 4".into())
+            }
+            fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait_key(&self) {}
+        }
+        let env = [(OsString::from("A"), OsString::from("b"))];
+        assert_eq!(R.run_shell_env(&[], Path::new("/"), &env), Ok(4));
     }
 
     #[test]
