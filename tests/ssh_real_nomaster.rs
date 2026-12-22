@@ -2,6 +2,14 @@
 //! every command is its own login. Ignored by default; run with
 //! `HDIR_SSH_HOST=user@host cargo test --test ssh_real_nomaster -- --ignored`
 //! (key authentication must work without prompts).
+//!
+//! On Windows run it with a console: over ssh that is `ssh -tt <pc> ...`
+//! (HDIR-276). Win32-OpenSSH's ssh.exe started by a process that has no
+//! console (a plain `ssh <pc> 'cargo test ...'`) passes on only the first
+//! line of a stream through a stdout pipe, and nothing at all while its
+//! stdin is an open pipe that has had no data: the follow test then times
+//! out after "first". With a console every combination streams, as it does
+//! for `hdir` in a terminal and for `hdir-gui` (a console program too).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
