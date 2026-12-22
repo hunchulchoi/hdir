@@ -512,7 +512,9 @@ impl<P> Queue<P> {
         job.asking = false;
         job.undone = undone;
         job.spec = None;
-        if state == State::Partial {
+        // only a job that says item by item what it did is trusted to have
+        // done the rest (a transfer may list what it did not check)
+        if state == State::Partial && job.meta.itemized {
             job.meta.narrow_to(hold);
         }
         let held = self.hold_after(job.id, hold, &job.meta.real);
@@ -1564,7 +1566,9 @@ mod tests {
     fn a_skip_holds_only_what_was_left_of_a_resolved_job() {
         let mut q = q();
         let real = |p: &[&str]| Real::Known(p.iter().map(PathBuf::from).collect());
-        let c = q.enqueue(meta(Kind::Copy, &["/s/a", "/s/이 b's"]), "copy");
+        let mut m = meta(Kind::Copy, &["/s/a", "/s/이 b's"]);
+        m.itemized = true;
+        let c = q.enqueue(m, "copy");
         q.set_real(c.id, real(&["/r/a", "/r/이 b's"]));
         q.next_start();
         let done = q.enqueue(meta(Kind::Trash, &["/s/a"]), "delete a");
@@ -1579,6 +1583,21 @@ mod tests {
         assert!(q.finished_problem_on(&hold, None).is_some());
         let reals = q.problem_reals();
         assert!(reals.iter().all(|(_, v)| !v.contains(&"/r/a".into())));
+    }
+
+    #[test]
+    fn a_job_that_does_not_say_item_by_item_what_it_did_stays_whole() {
+        // a transfer (rsync) may list as done what it did not check: what it
+        // left is not narrowed, a later delete of any of its sources is asked
+        let mut q = q();
+        let real = |p: &[&str]| Real::Known(p.iter().map(PathBuf::from).collect());
+        let c = q.enqueue(meta(Kind::Copy, &["/s/a", "/s/b"]), "send");
+        q.set_real(c.id, real(&["/r/a", "/r/b"]));
+        q.next_start();
+        q.finish_holding(c.id, State::Partial, None, &[PathBuf::from("/s/b")], 1);
+        assert!(q.finished_problem_on(&["/s/a".into()], None).is_some());
+        let reals = q.problem_reals();
+        assert!(reals.iter().any(|(_, v)| v.contains(&"/r/a".into())));
     }
 
     #[test]
