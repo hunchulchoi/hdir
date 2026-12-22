@@ -66,7 +66,40 @@ struct PackJob {
 /// Background chmod / chown / toggle-exec / symlink job state.
 struct PermJob {
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<String, String>>,
+    rx: Receiver<PermResult>,
+}
+
+/// How a permission job ended when nothing failed; the text is for the
+/// status line.
+enum PermEnd {
+    Done(String),
+    /// Stopped on the way: some items are changed.
+    Cancelled(String),
+}
+
+/// `Err`: something failed (the rest may be changed).
+type PermResult = Result<PermEnd, String>;
+
+fn local_perm_end(r: crate::perms::BatchReport, ko: &str, en: &str) -> PermResult {
+    let text = r.summary(ko, en);
+    if !r.failed.is_empty() {
+        Err(text)
+    } else if r.cancelled {
+        Ok(PermEnd::Cancelled(text))
+    } else {
+        Ok(PermEnd::Done(text))
+    }
+}
+
+fn server_perm_end(r: Result<(), String>, ko: &str, en: &str, done: String) -> PermResult {
+    match r {
+        Ok(()) => Ok(PermEnd::Done(done)),
+        Err(e) if e == crate::session::cancelled_msg() => Ok(PermEnd::Cancelled(crate::tr!(
+            "{ko} 취소됨: 일부는 이미 바뀌었을 수 있고, 서버에서 계속될 수 있음",
+            "{en} cancelled: some items may be changed already, and it may go on on the server"
+        ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// The status line while a finished checksum waits for its turn.
@@ -6051,10 +6084,7 @@ impl App {
             let _ = pk.rx.recv_timeout(left);
         }
         let left = end.saturating_duration_since(Instant::now());
-        if let Some(pm) = self.perm.take() {
-            pm.cancel.store(true, Ordering::Relaxed);
-            let _ = pm.rx.recv_timeout(left);
-        }
+        let clean = self.quit_perm(left, err) && clean;
         let left = end.saturating_duration_since(Instant::now());
         let over = self.finish_jobs(left);
         let problems = std::mem::take(&mut self.quit_problems);
@@ -6083,6 +6113,57 @@ impl App {
             );
         }
         false
+    }
+
+    /// Stop a permission or owner change, wait up to `timeout` for it, and
+    /// say on `err` how it ended unless it was all done. `false` = it failed
+    /// or was still going.
+    fn quit_perm(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+        let Some(pm) = self.perm.take() else {
+            return true;
+        };
+        pm.cancel.store(true, Ordering::Relaxed);
+        let end = match pm.rx.try_recv() {
+            Err(TryRecvError::Empty) => {
+                let secs = timeout.as_millis().div_ceil(1000);
+                let _ = writeln!(
+                    err,
+                    "hdir: {}",
+                    crate::tr!(
+                        "권한·소유자 작업이 멈추기를 기다리는 중 (최대 {secs}초)…",
+                        "waiting up to {secs} s for the permission or owner change to stop…"
+                    )
+                );
+                pm.rx.recv_timeout(timeout)
+            }
+            Err(TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            Ok(r) => Ok(r),
+        };
+        let (text, clean) = match end {
+            Ok(Ok(PermEnd::Done(_))) => return true,
+            Ok(Ok(PermEnd::Cancelled(m))) => (m, true),
+            Ok(Err(e)) => (e, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => (
+                crate::tr!(
+                    "권한·소유자 작업이 아직 끝나지 않음: 일부만 바뀌었을 수 있고, 서버에서 계속될 수 있음",
+                    "the permission or owner change is still running: only some items may be changed, and it may go on on the server"
+                ),
+                false,
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => (
+                crate::tr!(
+                    "권한/소유자 작업이 비정상 종료됨",
+                    "Permission/owner worker stopped unexpectedly"
+                ),
+                false,
+            ),
+        };
+        let _ = writeln!(
+            err,
+            "hdir: {}",
+            crate::compare_view::sanitize(&text.replace('\n', " "))
+        );
+        clean
     }
 
     /// After the terminal is back: ask the job to stop (again) and wait up to
@@ -8508,7 +8589,7 @@ impl App {
 
     fn spawn_perm<F>(&mut self, busy_msg: String, work: F)
     where
-        F: FnOnce(Arc<AtomicBool>) -> Result<String, String> + Send + 'static,
+        F: FnOnce(Arc<AtomicBool>) -> PermResult + Send + 'static,
     {
         if self.perm.is_some() {
             self.status = Some(
@@ -8562,16 +8643,11 @@ impl App {
             }
         };
         self.perm = None;
-        match res {
-            Ok(msg) => {
-                self.status = Some(msg);
-                self.reload_panel_quiet(0);
-                self.reload_panel_quiet(1);
-            }
-            Err(e) => {
-                self.status = Some(e);
-            }
-        }
+        let (Ok(PermEnd::Done(msg) | PermEnd::Cancelled(msg)) | Err(msg)) = res;
+        self.status = Some(msg);
+        // also after a failure: the other items may be changed
+        self.reload_panel_quiet(0);
+        self.reload_panel_quiet(1);
         true
     }
 
@@ -8611,17 +8687,19 @@ impl App {
         let n = paths.len();
         self.spawn_perm(
             crate::i18n::t("실행 권한 변경 중…", "Toggling execute permission…").into(),
-            move |_cancel| match remote {
-                Some(sess) => {
-                    crate::remote_ops::toggle_exec(&sess, &paths)?;
-                    Ok(crate::tr!(
-                        "{n}개 항목 실행 권한 전환 완료",
-                        "Toggled execute permission on {n} item(s)"
-                    ))
-                }
-                None => {
-                    let report = crate::perms::local_toggle_exec(&paths)?;
-                    Ok(report.summary("실행 권한 전환", "Execute toggle"))
+            move |cancel| {
+                let (ko, en) = ("실행 권한 전환", "Execute toggle");
+                match remote {
+                    Some(sess) => server_perm_end(
+                        crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
+                        ko,
+                        en,
+                        crate::tr!(
+                            "{n}개 항목 실행 권한 전환 완료",
+                            "Toggled execute permission on {n} item(s)"
+                        ),
+                    ),
+                    None => local_perm_end(crate::perms::local_toggle_exec(&paths)?, ko, en),
                 }
             },
         );
@@ -14075,18 +14153,21 @@ impl App {
                         mode
                     ),
                     move |cancel| match remote {
-                        Some(sess) => {
-                            crate::remote_ops::chmod(&sess, mode, rec, &paths)?;
-                            Ok(crate::tr!(
+                        Some(sess) => server_perm_end(
+                            crate::remote_ops::chmod(&sess, mode, rec, &paths, &cancel),
+                            "권한 변경",
+                            "chmod",
+                            crate::tr!(
                                 "권한 변경 완료 ({:04o}, {n}개)",
                                 "Changed permissions ({:04o}, {n} item(s))",
                                 mode
-                            ))
-                        }
-                        None => {
-                            let report = crate::perms::local_chmod(&paths, mode, rec, &cancel)?;
-                            Ok(report.summary("권한 변경", "chmod"))
-                        }
+                            ),
+                        ),
+                        None => local_perm_end(
+                            crate::perms::local_chmod(&paths, mode, rec, &cancel)?,
+                            "권한 변경",
+                            "chmod",
+                        ),
                     },
                 );
             }
@@ -14104,17 +14185,20 @@ impl App {
                 self.spawn_perm(
                     crate::tr!("소유자 변경 중 ({arg})…", "Changing owner ({arg})…"),
                     move |cancel| match remote {
-                        Some(sess) => {
-                            crate::remote_ops::chown(&sess, &arg, rec, &paths)?;
-                            Ok(crate::tr!(
+                        Some(sess) => server_perm_end(
+                            crate::remote_ops::chown(&sess, &arg, rec, &paths, &cancel),
+                            "소유자 변경",
+                            "chown",
+                            crate::tr!(
                                 "소유자 변경 완료 ({arg}, {n}개)",
                                 "Changed owner ({arg}, {n} item(s))"
-                            ))
-                        }
-                        None => {
-                            let report = crate::perms::local_chown(&paths, &spec, &cancel)?;
-                            Ok(report.summary("소유자 변경", "chown"))
-                        }
+                            ),
+                        ),
+                        None => local_perm_end(
+                            crate::perms::local_chown(&paths, &spec, &cancel)?,
+                            "소유자 변경",
+                            "chown",
+                        ),
                     },
                 );
             }
@@ -14142,17 +14226,17 @@ impl App {
                     move |_cancel| match remote {
                         Some(sess) => {
                             crate::remote_ops::symlink(&sess, &target, &link_path)?;
-                            Ok(crate::tr!(
+                            Ok(PermEnd::Done(crate::tr!(
                                 "심볼릭 링크 생성 완료: {name_owned}",
                                 "Created symlink: {name_owned}"
-                            ))
+                            )))
                         }
                         None => {
                             crate::perms::local_symlink(&target, &link_path)?;
-                            Ok(crate::tr!(
+                            Ok(PermEnd::Done(crate::tr!(
                                 "심볼릭 링크 생성 완료: {name_owned}",
                                 "Created symlink: {name_owned}"
-                            ))
+                            )))
                         }
                     },
                 );
@@ -16416,7 +16500,7 @@ mod tests {
         }
 
         /// A recursive chmod that has not ended, and its cancel flag.
-        fn running_perm(app: &mut App) -> (mpsc::Sender<Result<String, String>>, Arc<AtomicBool>) {
+        fn running_perm(app: &mut App) -> (mpsc::Sender<PermResult>, Arc<AtomicBool>) {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             app.perm = Some(PermJob {
@@ -16439,7 +16523,7 @@ mod tests {
                 assert!(text.contains("권한·소유자"), "{text}");
                 assert!(!cancel.load(Ordering::Relaxed), "it goes on");
                 // it ends while the question shows: no longer named
-                tx.send(Ok("done".into())).unwrap();
+                tx.send(Ok(PermEnd::Done("done".into()))).unwrap();
                 app.tick();
                 let (_, danger, text) = asked(&app).expect("still asked");
                 assert!(!danger && !text.contains("권한·소유자"), "{text}");
@@ -16451,6 +16535,63 @@ mod tests {
             assert!(app.running && asked(&app).is_some());
             app.request_quit();
             assert!(!app.running && cancel.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn quitting_says_how_a_permission_change_ended() {
+            let end = |r: Option<PermResult>| {
+                let (_t, mut app) = quiet();
+                let (tx, cancel) = running_perm(&mut app);
+                if let Some(r) = r {
+                    tx.send(r).unwrap();
+                }
+                let mut out = Vec::new();
+                let clean = app.quit_jobs(Duration::from_millis(50), &mut out);
+                assert!(cancel.load(Ordering::Relaxed));
+                drop(tx);
+                (clean, String::from_utf8(out).unwrap())
+            };
+            // all done: nothing to say
+            assert_eq!(end(Some(Ok(PermEnd::Done("ok".into())))), (true, "".into()));
+            // stopped, as asked for: how far it got
+            let (clean, text) = end(Some(Ok(PermEnd::Cancelled("chmod: 3".into()))));
+            assert!(clean && text == "hdir: chmod: 3\n", "{text}");
+            // failed: safe for a terminal, on one line, and a non-zero exit
+            let (clean, text) = end(Some(Err("a\nb\u{1b}[31m".into())));
+            assert!(!clean, "{text}");
+            assert!(
+                text.starts_with("hdir: a b") && !text.contains('\u{1b}'),
+                "{text:?}"
+            );
+            // still going when the time is up
+            let (clean, text) = end(None);
+            assert!(!clean, "{text}");
+            assert!(
+                text.contains("기다리는 중") && text.contains("서버"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_partly_failed_or_cancelled_change_is_told_apart_from_a_whole_one() {
+            let report = |changed, failed: usize, cancelled| crate::perms::BatchReport {
+                changed,
+                failed: vec![(PathBuf::from("x"), "no".into()); failed],
+                cancelled,
+            };
+            let end = |r| local_perm_end(r, "권한 변경", "chmod");
+            assert!(matches!(end(report(2, 0, false)), Ok(PermEnd::Done(_))));
+            assert!(matches!(end(report(2, 0, true)), Ok(PermEnd::Cancelled(_))));
+            assert!(end(report(2, 1, false)).is_err_and(|e| e.contains("1개 실패")));
+            assert!(end(report(2, 1, true)).is_err_and(|e| e.contains("1개 실패")));
+            let server = |r| server_perm_end(r, "권한 변경", "chmod", "ok".into());
+            assert!(matches!(server(Ok(())), Ok(PermEnd::Done(_))));
+            let stopped = server(Err(crate::session::cancelled_msg().into()));
+            assert!(
+                matches!(&stopped, Ok(PermEnd::Cancelled(m)) if m.contains("서버")),
+                "it may go on there"
+            );
+            assert!(server(Err("denied".into())).is_err());
         }
 
         #[test]
