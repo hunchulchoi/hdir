@@ -165,13 +165,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          mkdir assets
-          cp debs/*.deb site/rpm/packages/*.rpm assets/
-          (cd assets && sha256sum -- *.deb *.rpm > SHA256SUMS)
+          # not in the checkout, which has an assets folder of its own
+          assets="$RUNNER_TEMP/assets"
+          mkdir "$assets"
+          cp debs/*.deb site/rpm/packages/*.rpm "$assets/"
+          (cd "$assets" && sha256sum -- *.deb *.rpm > SHA256SUMS)
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" "$assets"/* --clobber -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" assets/* --verify-tag --generate-notes -R "$GITHUB_REPOSITORY"
+            gh release create "$TAG" "$assets"/* --verify-tag --generate-notes -R "$GITHUB_REPOSITORY"
           fi
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

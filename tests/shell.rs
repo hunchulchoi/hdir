@@ -55,6 +55,15 @@ fn available(shell: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// `shell` without the startup files of whoever runs the tests: a `.zshenv`
+/// that puts a folder with a real `hdir` first in `PATH` would hide the fake.
+/// (fish is kept away from its own by `XDG_CONFIG_HOME`.)
+fn shell_command(shell: &str) -> Command {
+    let mut c = Command::new(shell);
+    c.env("ZDOTDIR", "/nonexistent").env_remove("BASH_ENV");
+    c
+}
+
 /// Source the wrapper, call `h` with `args`, then print `rc=<status>` and `pwd`.
 fn run(e: &Env, shell: &str, fake_dir: Option<&str>, rc: i32, args: &str) -> (String, String) {
     let src = script(shell);
@@ -73,7 +82,7 @@ fn run(e: &Env, shell: &str, fake_dir: Option<&str>, rc: i32, args: &str) -> (St
         e.bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut c = Command::new(shell);
+    let mut c = shell_command(shell);
     c.args(["-c", &code])
         .current_dir(&e.start)
         .env("PATH", path)
@@ -251,7 +260,7 @@ fn h_loads_and_live_reloads_managed_aliases() {
             e.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new(sh)
+        let out = shell_command(sh)
             .args(["-c", &code])
             .current_dir(&e.start)
             .env("PATH", path)
@@ -276,7 +285,7 @@ fn run_code(e: &Env, sh: &str, code: &str, xdg: &Path, rc: i32) -> (Option<i32>,
         e.bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = Command::new(sh)
+    let out = shell_command(sh)
         .args(["-c", code])
         .current_dir(&e.start)
         .env("PATH", path)
@@ -345,7 +354,7 @@ fn h_still_works_when_cat_rm_and_mktemp_are_aliased_and_without_home_under_set_u
             e.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut c = Command::new(sh);
+        let mut c = shell_command(sh);
         c.args(["-c", &code])
             .current_dir(&e.start)
             .env("PATH", path)
@@ -389,7 +398,7 @@ fn bash_and_zsh_load_the_aliases_from_appdata_when_the_usual_file_is_missing() {
         )
         .unwrap();
         let code = format!("source '{}'; alias zz", script(sh).display());
-        let out = Command::new(sh)
+        let out = shell_command(sh)
             .args(["-c", &code])
             .current_dir(&e.start)
             .env("XDG_CONFIG_HOME", base.join("no-xdg"))
