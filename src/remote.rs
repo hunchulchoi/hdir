@@ -1184,13 +1184,12 @@ impl RemoteEntry {
 }
 
 /// Build remote `chmod` skipping symlinks per item and continuing on per-item
-/// errors. Recursive: a mode that lets the owner in (`u+rx`) changes the
-/// folders first, each before `find` enters it, so a shut folder opens up;
-/// any other mode goes `find -depth`, contents before their folder, so it
-/// does not shut itself out. `chmod` gets full paths: a link swapped in by
-/// someone with write access to the tree while it runs is followed (GNU
-/// `chmod -R` works through open folders instead, but cannot do both
-/// orders). The paths are the panel's absolute ones (a name starting
+/// errors. Recursive: a mode that lets the owner in (`u+rx`) goes
+/// `chmod -R`, which changes a folder before entering it, so a shut folder
+/// opens up; any other mode goes `find -depth`, contents before their
+/// folder, so it does not shut itself out. There `chmod` gets full paths: a
+/// link swapped in by someone with write access to the tree while it runs
+/// is followed. The paths are the panel's absolute ones (a name starting
 /// with `-` would read as an option to `find`).
 pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
     let mut cmd = b"rc=0; for p in".to_vec();
@@ -1200,12 +1199,10 @@ pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
     }
     let mode = mode & 0o7777;
     let op = if recursive && mode & 0o500 == 0o500 {
-        // a mode that lets the owner in: folders first, one at a time
-        // before find enters them (a folder that was 000 opens up), then
-        // everything else in batches
+        // a mode that lets the owner in: chmod -R changes each folder
+        // before it reads it, so one that was 000 opens up
         format!(
-            "; do if [ -L \"$p\" ]; then :; else find \"$p\" -type d -exec chmod {mode:04o} {{}} \\; || rc=1; \
-find \"$p\" ! -type d ! -type l -exec chmod {mode:04o} {{}} + || rc=1; fi; done; exit $rc"
+            "; do if [ -L \"$p\" ]; then :; else chmod -R -- {mode:04o} \"$p\" || rc=1; fi; done; exit $rc"
         )
     } else if recursive {
         // contents before their folder (-depth): a mode without x (644)
@@ -3014,8 +3011,33 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
 
     #[cfg(unix)]
     #[test]
+    fn a_recursive_remote_chmod_goes_on_past_a_failure_and_reports_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let missing = t.path().join("missing");
+        for mode in [0o755, 0o644] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let paths = [&missing, &d].map(|p| p.as_os_str().as_encoded_bytes());
+            let cmd = String::from_utf8(chmod_cmd(mode, true, &paths)).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{cmd}");
+            assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, mode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_recursive_remote_chmod_without_x_reaches_the_contents_and_skips_links() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root goes in anyway");
+            return;
+        }
         let t = tempfile::tempdir().unwrap();
         let d = t.path().join("d 'x'");
         std::fs::create_dir_all(d.join("sub")).unwrap();
@@ -3081,14 +3103,7 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         );
         assert!(!cr.contains("chmod -R"), "{cr}");
         let up = String::from_utf8(chmod_cmd(0o755, true, &[p1])).unwrap();
-        assert!(
-            up.contains("find \"$p\" -type d -exec chmod 0755 {} \\;"),
-            "{up}"
-        );
-        assert!(
-            up.contains("! -type d ! -type l -exec chmod 0755 {} +"),
-            "{up}"
-        );
+        assert!(up.contains("chmod -R -- 0755 \"$p\" || rc=1"), "{up}");
 
         let te = String::from_utf8(toggle_exec_cmd(&[p1])).unwrap();
         assert!(te.contains("'/srv/a b/it'\\''s.sh'"), "{te}");

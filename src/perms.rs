@@ -340,16 +340,19 @@ pub fn validate_link_name(name: &str) -> Result<(), String> {
 mod by_fd {
     use super::BatchReport;
     use crate::permdel::by_fd::{
-        check, cstr, id, is_dir, names, open_child, open_dir, stat_at, stat_fd,
+        check, cstr, id, is_dir, names, open_child, open_parent, stat_at, stat_fd,
     };
     use std::ffi::CStr;
     use std::io;
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// How many folder levels a recursive change goes down.
+    /// How many folder levels a recursive change goes down. Each holds an
+    /// open folder, so a low limit of open files (macOS: 256) ends a deep
+    /// walk sooner; both are reported. Mount points are crossed, as
+    /// `chmod -R` does.
     pub const MAX_DEPTH: usize = 512;
 
     #[derive(Clone, Copy)]
@@ -365,37 +368,82 @@ mod by_fd {
 
     /// Change `name` in `dir` itself, never through a link.
     pub fn change_at(dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
-        match change_nofollow(dir, name, change) {
-            // glibc before 2.32, or no /proc for its emulation: no mode
-            // change that refuses links
-            // the same number on Linux, two on macOS
-            Err(e)
-                if e.raw_os_error() == Some(libc::ENOTSUP)
-                    || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
-            {
-                match change {
-                    Change::Mode(m) => chmod_checked(dir, name, m),
-                    Change::Owner(..) => Err(e),
-                }
+        let r = change_nofollow(dir, name, change);
+        let Change::Mode(mode) = change else {
+            return r;
+        };
+        match r.as_ref().map_err(io::Error::raw_os_error) {
+            // a C library that has no link-refusing chmod (glibc before
+            // 2.32), or that needs /proc for it
+            Err(Some(e)) if [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL].contains(&e) => {
+                chmod_fallback(dir, name, mode)
             }
-            r => r,
+            _ => r,
         }
     }
 
-    /// `chmod` by name for a system without a link-refusing one: looked at
-    /// right before and refused when it is a link. What is left: a link
-    /// put in its place between the two calls is followed (it needs write
-    /// access to that folder).
-    pub fn chmod_checked(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<()> {
-        if is_link(&stat_at(dir, name)?) {
-            return Err(io::Error::other(crate::i18n::t(
-                "링크로 바뀜",
-                "it is a link now",
-            )));
+    /// `chmod` of `name` where the C library has none that refuses links.
+    /// The item is opened (never through a link) and changed as what was
+    /// opened; one that can not be is refused.
+    pub fn chmod_fallback(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        match chmod_by_proc(dir, name, mode) {
+            // no /proc here
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            r => return r,
         }
+        chmod_opened(dir, name, mode)
+    }
+
+    fn open_at(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: a live fd and a valid C string
-        check(unsafe { libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), mode as libc::mode_t, 0) })
-            .map(drop)
+        let fd = check(unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: a fresh fd that nothing else owns
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn refused() -> io::Error {
+        io::Error::other(crate::i18n::t(
+            "이 시스템에서는 링크를 따라가지 않고 바꿀 수 없음",
+            "it cannot be changed here without the risk of following a link",
+        ))
+    }
+
+    /// Through `/proc/self/fd`: works for any kind of file, readable or not
+    /// (`O_PATH` opens nothing).
+    #[cfg(target_os = "linux")]
+    fn chmod_by_proc(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<()> {
+        let fd = open_at(dir, name, libc::O_PATH)?;
+        if is_link(&stat_fd(&fd)?) {
+            return Err(refused());
+        }
+        let p = cstr(format!("/proc/self/fd/{}", fd.as_raw_fd()).as_bytes())?;
+        // SAFETY: a valid C string
+        check(unsafe { libc::chmod(p.as_ptr(), mode as libc::mode_t) }).map(drop)
+    }
+
+    /// Opened for reading, for files and folders only: opening a device or
+    /// a FIFO can do something by itself.
+    pub fn chmod_opened(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<()> {
+        let plain = |st: &libc::stat| is_dir(st) || st.st_mode & libc::S_IFMT == libc::S_IFREG;
+        if !plain(&stat_at(dir, name)?) {
+            return Err(refused());
+        }
+        let fd = open_at(
+            dir,
+            name,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )?;
+        if !plain(&stat_fd(&fd)?) {
+            return Err(refused());
+        }
+        change_fd(&fd, Change::Mode(mode))
     }
 
     fn change_nofollow(dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
@@ -423,7 +471,7 @@ mod by_fd {
     /// Flip the execute bits of `path` (not a link: `Ok(false)`).
     pub fn toggle_exec(path: &Path) -> io::Result<bool> {
         let (parent, name) = split(path)?;
-        let dir = open_dir(parent)?;
+        let dir = open_parent(parent)?;
         let st = stat_at(&dir, &name)?;
         if is_link(&st) {
             return Ok(false);
@@ -493,7 +541,7 @@ mod by_fd {
                 Ok(v) => v,
                 Err(e) => return self.fail(path, e),
             };
-            match open_dir(parent) {
+            match open_parent(parent) {
                 Ok(dir) => self.item(&dir, &name, path, self.max_depth),
                 Err(e) => self.fail(path, e),
             }
@@ -518,9 +566,14 @@ mod by_fd {
             if !(self.recursive && is_dir(&st)) {
                 return self.apply(dir, name, path);
             }
-            // the owner first (as chown -R); the mode last, so that taking
-            // away a folder's x does not lock the walk out of it
-            if let Change::Owner(..) = self.change {
+            // the owner first (as chown -R), and a mode that lets the owner
+            // in (u+rx), so that a shut folder opens; any other mode last,
+            // so that taking away x does not lock the walk out
+            let first = match self.change {
+                Change::Owner(..) => true,
+                Change::Mode(m) => m & 0o500 == 0o500,
+            };
+            if first {
                 self.apply(dir, name, path);
             }
             let sub = match open_child(dir, name) {
@@ -574,7 +627,7 @@ mod by_fd {
             if self.stopped() {
                 return;
             }
-            if let Change::Mode(_) = self.change {
+            if !first {
                 match &sub {
                     Some(fd) => match change_fd(fd, self.change) {
                         Ok(()) => self.report.changed += 1,
@@ -595,7 +648,8 @@ mod by_fd {
 }
 
 /// Change permissions on local paths (Unix). Skips symlinks without following them,
-/// traverses directories post-order, and continues past per-item errors.
+/// changes a directory before its contents when the mode has `u+rx` and after them
+/// otherwise, and continues past per-item errors.
 pub fn local_chmod(
     paths: &[PathBuf],
     mode: u32,
@@ -1133,9 +1187,62 @@ mod tests {
             assert_eq!(r.changed, 4);
         }
 
+        fn root() -> bool {
+            let root = unsafe { libc::geteuid() } == 0;
+            if root {
+                eprintln!("skipped: root goes in anyway");
+            }
+            root
+        }
+
+        fn set(p: &Path, mode: u32) {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn a_mode_that_lets_the_owner_in_opens_a_shut_folder_first() {
+            if root() {
+                return;
+            }
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("d");
+            let sub = d.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("f"), "f").unwrap();
+            set(&sub.join("f"), 0o600);
+            set(&sub, 0o000);
+            set(&d, 0o000);
+            let r = walk(&d, Change::Mode(0o755), MAX_DEPTH, &|_| {});
+            set(&d, 0o755);
+            set(&sub, 0o755);
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            assert_eq!(r.changed, 3, "each once");
+            assert_eq!(mode(&sub.join("f")), 0o755);
+        }
+
+        #[test]
+        fn an_item_in_a_folder_that_can_be_entered_but_not_read_is_changed() {
+            if root() {
+                return;
+            }
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path().join("drop");
+            std::fs::create_dir(&d).unwrap();
+            let f = d.join("f");
+            std::fs::write(&f, "f").unwrap();
+            set(&f, 0o600);
+            set(&d, 0o311);
+            let r = walk(&f, Change::Mode(0o640), MAX_DEPTH, &|_| {});
+            let x = super::super::local_toggle_exec(std::slice::from_ref(&f)).unwrap();
+            set(&d, 0o755);
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            assert!(x.failed.is_empty(), "{:?}", x.failed);
+            assert_eq!(mode(&f), super::super::toggle_exec_mode(0o640));
+        }
+
         #[test]
         fn a_link_is_never_changed_through_by_name() {
-            use super::super::by_fd::{change_at, chmod_checked};
+            use super::super::by_fd::{change_at, chmod_fallback, chmod_opened};
             use crate::permdel::by_fd::{cstr, open_dir};
             let t = tempfile::tempdir().unwrap();
             let target = t.path().join("target");
@@ -1149,10 +1256,19 @@ mod tests {
             // the link-refusing call refuses (Linux: EOPNOTSUPP) or changes
             // the link itself (macOS), never the target
             let _ = change_at(&dir, &l, Change::Mode(0o755));
-            assert!(chmod_checked(&dir, &l, 0o755).is_err());
+            assert!(chmod_fallback(&dir, &l, 0o755).is_err());
+            assert!(chmod_opened(&dir, &l, 0o755).is_err());
             assert_eq!(mode(&target), 0o600);
-            chmod_checked(&dir, &f, 0o640).unwrap();
+            chmod_opened(&dir, &f, 0o640).unwrap();
             assert_eq!(mode(&t.path().join("f")), 0o640);
+            chmod_fallback(&dir, &f, 0o600).unwrap();
+            assert_eq!(mode(&t.path().join("f")), 0o600);
+            // a FIFO is not opened (that could wait for its other end)
+            let p = cstr(b"p").unwrap();
+            let full = cstr(t.path().join("p").as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(full.as_ptr(), 0o600) }, 0);
+            assert!(chmod_opened(&dir, &p, 0o640).is_err());
+            assert_eq!(mode(&t.path().join("p")), 0o600);
         }
 
         #[test]

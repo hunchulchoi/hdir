@@ -957,16 +957,32 @@ pub(crate) mod by_fd {
 
     /// `path` opened as a folder.
     pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+        open_with(path, libc::O_RDONLY)
+    }
+
+    fn open_with(path: &Path, access: libc::c_int) -> io::Result<OwnedFd> {
         let p = cstr(path.as_os_str().as_bytes())?;
         // SAFETY: a valid C string; the fd is owned from here on
-        let fd = check(unsafe {
-            libc::open(
-                p.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        })?;
+        let fd =
+            check(unsafe { libc::open(p.as_ptr(), access | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
         // SAFETY: a fresh fd that nothing else owns
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// `path` opened only to reach what is in it by name: being allowed to
+    /// enter it is enough, it need not be readable.
+    pub(crate) fn open_parent(path: &Path) -> io::Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        const SEARCH: libc::c_int = libc::O_PATH;
+        // O_SEARCH (O_EXEC | O_DIRECTORY)
+        #[cfg(target_os = "macos")]
+        const SEARCH: libc::c_int = 0x4000_0000;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const SEARCH: libc::c_int = libc::O_RDONLY;
+        match open_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => open_with(path, SEARCH),
+            r => r,
+        }
     }
 
     /// The folder `name` in `dir`, refused when it is a link.
@@ -1145,7 +1161,7 @@ pub(crate) mod by_fd {
         max_depth: usize,
     ) -> Result<(), RemoveAt> {
         let name = cstr(name.as_bytes()).map_err(RemoveAt::Unopened)?;
-        let dir = open_dir(parent).map_err(RemoveAt::Unopened)?;
+        let dir = open_parent(parent).map_err(RemoveAt::Unopened)?;
         let st = stat_at(&dir, &name).map_err(RemoveAt::Unopened)?;
         if id(&st) != expect || is_dir(&st) != (kind == Kind::Dir) {
             return Err(RemoveAt::Changed);
