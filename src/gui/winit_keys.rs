@@ -1,7 +1,7 @@
 //! winit key types to the window-independent ones in [`super::input`].
 
 use winit::event::ElementState;
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 use super::input::{GuiKey, GuiMods, KeyState};
 
@@ -42,6 +42,108 @@ pub fn gui_key(key: &Key) -> GuiKey {
     }
 }
 
+/// The key hdir gets for a key press. `base` is the key without any modifier,
+/// `cmd` whether Cmd (Super) is held, `mac` whether this is macOS. Elsewhere
+/// the typed character stands (AltGr is Ctrl+Alt on Windows and types with it).
+///
+/// On macOS a key with Cmd is never text (hdir has no Cmd shortcuts; the menu
+/// takes its own before the window sees them), and Option is Alt: the key on
+/// the keyboard counts, not the symbol Option would type.
+pub fn typed_key(
+    logical: &Key,
+    base: &Key,
+    physical: PhysicalKey,
+    cmd: bool,
+    mods: GuiMods,
+    mac: bool,
+) -> GuiKey {
+    let key = gui_key(logical);
+    if !mac {
+        return key;
+    }
+    if cmd && matches!(key, GuiKey::Text(_)) {
+        return GuiKey::Other;
+    }
+    match base {
+        Key::Character(base) if mods.alt => {
+            GuiKey::Text(alt_text(logical, base, physical, mods.shift))
+        }
+        _ => key,
+    }
+}
+
+/// The character of an Alt chord.
+fn alt_text(logical: &Key, base: &str, physical: PhysicalKey, shift: bool) -> String {
+    // a layout of another script: the Latin letter or digit printed on the
+    // key. Hangul jamo stay, the app reads them itself (and users bind them)
+    let latin = base
+        .chars()
+        .all(|c| c.is_ascii() || crate::hangul::is_hangul(c));
+    let mut text = match key_cap(physical) {
+        Some(cap) if !latin => cap.to_string(),
+        _ => base.to_string(),
+    };
+    if shift {
+        if text.chars().all(char::is_alphabetic) {
+            text = text.to_uppercase();
+        } else if let Key::Character(s) = logical
+            && s.chars().all(|c| c.is_ascii_graphic())
+        {
+            // Alt+Shift+= is Alt++, as in a terminal
+            text = s.to_string();
+        }
+    }
+    text
+}
+
+/// The letter or digit on a key of a US keyboard.
+fn key_cap(physical: PhysicalKey) -> Option<char> {
+    use winit::keyboard::KeyCode as K;
+    const KEYS: [K; 36] = [
+        K::KeyA,
+        K::KeyB,
+        K::KeyC,
+        K::KeyD,
+        K::KeyE,
+        K::KeyF,
+        K::KeyG,
+        K::KeyH,
+        K::KeyI,
+        K::KeyJ,
+        K::KeyK,
+        K::KeyL,
+        K::KeyM,
+        K::KeyN,
+        K::KeyO,
+        K::KeyP,
+        K::KeyQ,
+        K::KeyR,
+        K::KeyS,
+        K::KeyT,
+        K::KeyU,
+        K::KeyV,
+        K::KeyW,
+        K::KeyX,
+        K::KeyY,
+        K::KeyZ,
+        K::Digit0,
+        K::Digit1,
+        K::Digit2,
+        K::Digit3,
+        K::Digit4,
+        K::Digit5,
+        K::Digit6,
+        K::Digit7,
+        K::Digit8,
+        K::Digit9,
+    ];
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
+    let i = KEYS.iter().position(|&k| k == code)?;
+    "abcdefghijklmnopqrstuvwxyz0123456789".chars().nth(i)
+}
+
 /// winit sends press events for keys already held when the window gains
 /// focus, flagged synthetic. They are not the user pressing anything now
 /// (a held Enter must not confirm a dialog), so they are dropped.
@@ -76,7 +178,12 @@ pub fn key_state(state: ElementState, repeat: bool) -> KeyState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::input::key_events;
     use super::*;
+    use ratatui::crossterm::event::{
+        Event, KeyCode as CtCode, KeyEvent, KeyEventKind, KeyModifiers,
+    };
+    use winit::keyboard::KeyCode;
 
     #[test]
     fn characters_keep_korean_text() {
@@ -190,5 +297,148 @@ mod tests {
         assert_eq!(key_state(ElementState::Pressed, true), KeyState::Repeat);
         assert_eq!(key_state(ElementState::Released, false), KeyState::Released);
         assert_eq!(key_state(ElementState::Released, true), KeyState::Released);
+    }
+
+    fn ch(s: &str) -> Key {
+        Key::Character(s.into())
+    }
+
+    const ALT: GuiMods = GuiMods {
+        ctrl: false,
+        alt: true,
+        shift: false,
+    };
+
+    /// The events for a key on macOS.
+    fn mac(logical: Key, base: Key, code: KeyCode, cmd: bool, mods: GuiMods) -> Vec<Event> {
+        let key = typed_key(&logical, &base, PhysicalKey::Code(code), cmd, mods, true);
+        key_events(&key, mods, KeyState::Pressed)
+    }
+
+    fn pressed(c: char, m: KeyModifiers) -> Vec<Event> {
+        vec![Event::Key(KeyEvent::new_with_kind(
+            CtCode::Char(c),
+            m,
+            KeyEventKind::Press,
+        ))]
+    }
+
+    #[test]
+    fn option_with_a_letter_is_alt_with_that_letter() {
+        let alt = KeyModifiers::ALT;
+        assert_eq!(
+            mac(ch("∆"), ch("j"), KeyCode::KeyJ, false, ALT),
+            pressed('j', alt)
+        );
+        assert_eq!(
+            mac(ch("ƒ"), ch("f"), KeyCode::KeyF, false, ALT),
+            pressed('f', alt)
+        );
+        // Option+e starts an accent: a dead key
+        assert_eq!(
+            mac(Key::Dead(Some('´')), ch("e"), KeyCode::KeyE, false, ALT),
+            pressed('e', alt)
+        );
+        // symbols too (Alt+= selects the same extension)
+        assert_eq!(
+            mac(ch("≠"), ch("="), KeyCode::Equal, false, ALT),
+            pressed('=', alt)
+        );
+    }
+
+    #[test]
+    fn option_shift_keeps_shift() {
+        let mods = GuiMods { shift: true, ..ALT };
+        let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        assert_eq!(
+            mac(ch("Ï"), ch("f"), KeyCode::KeyF, false, mods),
+            pressed('F', both)
+        );
+        // winit's option-as-alt gives the shifted symbol
+        assert_eq!(
+            mac(ch("+"), ch("="), KeyCode::Equal, false, mods),
+            pressed('+', both)
+        );
+    }
+
+    #[test]
+    fn option_on_another_script_uses_the_key_on_the_keyboard() {
+        let alt = KeyModifiers::ALT;
+        assert_eq!(
+            mac(ch("ф"), ch("ф"), KeyCode::KeyA, false, ALT),
+            pressed('a', alt)
+        );
+        assert_eq!(
+            mac(ch("é"), ch("é"), KeyCode::Digit2, false, ALT),
+            pressed('2', alt)
+        );
+        // Korean jamo stay: the app reads them as the Latin chord, unless the
+        // user bound the jamo
+        assert_eq!(
+            mac(ch("ㅓ"), ch("ㅓ"), KeyCode::KeyJ, false, ALT),
+            pressed('ㅓ', alt)
+        );
+        // not a letter or digit key: what the layout says
+        assert_eq!(
+            mac(ch("ö"), ch("ö"), KeyCode::Semicolon, false, ALT),
+            pressed('ö', alt)
+        );
+    }
+
+    #[test]
+    fn command_keys_are_not_text() {
+        let none = GuiMods::default();
+        for (s, code) in [
+            ("c", KeyCode::KeyC),
+            ("q", KeyCode::KeyQ),
+            ("v", KeyCode::KeyV),
+        ] {
+            assert!(mac(ch(s), ch(s), code, true, none).is_empty(), "Cmd+{s}");
+            assert!(
+                mac(ch(s), ch(s), code, true, ALT).is_empty(),
+                "Cmd+Option+{s}"
+            );
+        }
+        let space = Key::Named(NamedKey::Space);
+        assert!(mac(space.clone(), space, KeyCode::Space, true, none).is_empty());
+    }
+
+    #[test]
+    fn plain_keys_and_named_keys_are_unchanged() {
+        let none = GuiMods::default();
+        let n = KeyModifiers::NONE;
+        assert_eq!(
+            mac(ch("f"), ch("f"), KeyCode::KeyF, false, none),
+            pressed('f', n)
+        );
+        assert_eq!(
+            mac(ch("한"), ch("ㅎ"), KeyCode::KeyG, false, none),
+            pressed('한', n)
+        );
+        let f7 = Key::Named(NamedKey::F7);
+        assert_eq!(
+            mac(f7.clone(), f7, KeyCode::F7, false, ALT),
+            vec![Event::Key(KeyEvent::new_with_kind(
+                CtCode::F(7),
+                KeyModifiers::ALT,
+                KeyEventKind::Press
+            ))]
+        );
+    }
+
+    #[test]
+    fn other_systems_keep_the_typed_character() {
+        // AltGr is Ctrl+Alt on Windows: AltGr+q types @ on a German keyboard
+        let altgr = GuiMods { ctrl: true, ..ALT };
+        let q = PhysicalKey::Code(KeyCode::KeyQ);
+        assert_eq!(
+            typed_key(&ch("@"), &ch("q"), q, false, altgr, false),
+            GuiKey::Text("@".into())
+        );
+        // the Super key is not Cmd there
+        assert_eq!(
+            typed_key(&ch("q"), &ch("q"), q, true, GuiMods::default(), false),
+            GuiKey::Text("q".into())
+        );
     }
 }

@@ -51,6 +51,12 @@ impl FakeFont {
 }
 
 impl GlyphSource for FakeFont {
+    fn rescale(&mut self, px: u32) -> Option<crate::gui::grid::CellSize> {
+        (self.cell_w, self.cell_h) = (px / 2, px);
+        self.baseline = (px * 4 / 5) as i32;
+        Some(crate::gui::grid::CellSize { w: px / 2, h: px })
+    }
+
     fn baseline(&self) -> i32 {
         self.baseline
     }

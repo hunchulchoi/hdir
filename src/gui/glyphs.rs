@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
 use super::boxdraw;
+use super::grid::CellSize;
 use super::mask::Mask;
 
 /// One rasterized glyph. The origin is at the left edge of the box on the
@@ -32,6 +33,11 @@ pub trait GlyphSource {
     /// Whether some font has `ch`, without rasterizing it.
     fn has(&self, ch: char) -> bool {
         self.glyph(ch, false, 1.0).is_some()
+    }
+    /// Make the glyphs for a font `px` pixels high and give the new cell, or
+    /// `None` (nothing changed) when there is no usable one.
+    fn rescale(&mut self, _px: u32) -> Option<CellSize> {
+        None
     }
 }
 
@@ -68,6 +74,16 @@ impl Glyphs {
             bytes: 0,
             limit,
         }
+    }
+
+    /// The font is now `px` pixels high: masks of the old size are dropped.
+    /// Gives the new cell, or `None` when nothing changed.
+    pub fn rescale(&mut self, px: u32) -> Option<CellSize> {
+        let cell = self.src.rescale(px)?;
+        (self.cell_w, self.cell_h) = (cell.w, cell.h);
+        self.map.clear();
+        self.bytes = 0;
+        Some(cell)
     }
 
     /// Call `f` with the mask of each part of `symbol` (the base character and

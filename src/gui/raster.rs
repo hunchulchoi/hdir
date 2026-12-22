@@ -143,6 +143,26 @@ impl Raster {
         self.all_dirty = true;
     }
 
+    /// The font is now `px` pixels high (the display scale changed). Gives
+    /// the new cell; the picture keeps its pixel size and is blank, so the
+    /// caller clears the terminal as after [`Raster::resize`]. `None` when the
+    /// font cannot be that size: nothing changed.
+    pub fn rescale(&mut self, px: u32) -> Option<CellSize> {
+        let cell = self.glyphs.rescale(px)?;
+        self.cell = cell;
+        self.resize(self.px_w, self.px_h);
+        Some(cell)
+    }
+
+    pub fn cell_size(&self) -> CellSize {
+        self.cell
+    }
+
+    /// Masks held by the glyph cache.
+    pub fn cache_len(&self) -> usize {
+        self.glyphs.cache_len()
+    }
+
     /// The picture, `px_size().0` pixels per row.
     pub fn pixels(&self) -> &[u32] {
         &self.pixels

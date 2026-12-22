@@ -27,6 +27,11 @@ fn draws(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && ch.width().is_some_and(|w| w > 0)
 }
 
+/// Pixels from the top of a cell `px` high to the baseline of `main`.
+fn baseline_px(main: &FontVec, px: u32) -> i32 {
+    (main.ascent_unscaled() * px as f32 / main.height_unscaled()).round() as i32
+}
+
 pub struct FontSet {
     /// Fallback order; the first one sets the baseline.
     regular: Vec<FontVec>,
@@ -52,7 +57,7 @@ impl FontSet {
         let main = regular
             .first()
             .ok_or_else(|| anyhow!("the main font cannot be parsed"))?;
-        let baseline = (main.ascent_unscaled() * px as f32 / main.height_unscaled()).round() as i32;
+        let baseline = baseline_px(main, px);
         Ok(Self {
             regular,
             bold,
@@ -150,6 +155,18 @@ impl FontSet {
 impl GlyphSource for FontSet {
     fn baseline(&self) -> i32 {
         self.baseline
+    }
+
+    fn rescale(&mut self, px: u32) -> Option<CellSize> {
+        let old = std::mem::replace(&mut self.px, px);
+        let cell = self.cell_size();
+        if cell.w == 0 {
+            self.px = old;
+            return None;
+        }
+        // `new` made sure there is a main font
+        self.baseline = baseline_px(&self.regular[0], px);
+        Some(cell)
     }
 
     fn has(&self, ch: char) -> bool {
@@ -537,5 +554,20 @@ mod tests {
                 "SKIPPED installed_fonts_give_sane_cells: no D2Coding Nerd Font or Consolas here"
             );
         }
+    }
+
+    #[test]
+    fn a_new_font_height_gives_new_cells_and_baseline() {
+        let mut s = set(20);
+        assert_eq!(s.rescale(40), Some(CellSize { w: 24, h: 40 }));
+        assert_eq!(s.cell_size(), CellSize { w: 24, h: 40 });
+        assert_eq!(s.baseline(), set(40).baseline());
+        assert_eq!(
+            s.glyph('m', false, 1.0).unwrap().advance,
+            set(40).glyph('m', false, 1.0).unwrap().advance
+        );
+        // no usable width: nothing changes
+        assert_eq!(s.rescale(0), None);
+        assert_eq!(s.cell_size(), CellSize { w: 24, h: 40 });
     }
 }
