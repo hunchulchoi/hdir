@@ -820,6 +820,107 @@ mod tests {
         );
     }
 
+    // None of these runs clip.exe: the clipboard of whoever runs the tests
+    // stays as it is.
+    #[cfg(windows)]
+    fn windows_cmd(program: &'static str, args: &'static [&'static str]) -> OsCommand {
+        OsCommand {
+            program,
+            args,
+            encoding: Encoding::Utf16Le,
+            env: &[],
+            unset: &[],
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_runner_on_windows_pipes_every_byte_and_sets_the_environment() {
+        let t = tempfile::tempdir().unwrap();
+        let leak = |name: &str| -> &'static str {
+            Box::leak(
+                t.path()
+                    .join(name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+                    .into_boxed_str(),
+            )
+        };
+        let (out, seen) = (leak("out"), leak("env"));
+        // the paths go by the environment: nothing to quote
+        let cmd = OsCommand {
+            env: Box::leak(Box::new([
+                ("HDIR_T_OUT", out),
+                ("HDIR_T_SEEN", seen),
+                ("HDIR_T_SET", "yes"),
+                ("HDIR_T_GONE", "x"),
+            ])),
+            unset: &["HDIR_T_GONE"],
+            ..windows_cmd(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; \
+                     $f = [IO.File]::Create($env:HDIR_T_OUT); \
+                     [Console]::OpenStandardInput().CopyTo($f); $f.Close(); \
+                     $e = $env:HDIR_T_SET + ':' + (Test-Path Env:HDIR_T_GONE) + ':' + (Test-Path Env:PATH); \
+                     [IO.File]::WriteAllText($env:HDIR_T_SEEN, $e)",
+                ],
+            )
+        };
+        // what clip.exe would get (with bytes a text tool would change), and
+        // more than a pipe holds at once
+        let text = "한글 a.txt\r\n😀\n\u{1a}".repeat(20_000);
+        let bytes = encode_stdin(Encoding::Utf16Le, &text);
+        // PowerShell starts slowly on a busy machine
+        let r = RealRunner {
+            timeout: Duration::from_secs(120),
+        };
+        r.run(&cmd, bytes.clone()).unwrap();
+        // (no assert_eq: it would print them all)
+        assert!(std::fs::read(out).unwrap() == bytes, "changed on the way");
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "yes:False:True");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_runner_on_windows_reports_a_failure_and_a_missing_program() {
+        let r = RealRunner {
+            timeout: Duration::from_secs(60),
+        };
+        r.run(&windows_cmd("cmd.exe", &["/d", "/c", "exit 0"]), Vec::new())
+            .unwrap();
+        let e = r
+            .run(&windows_cmd("cmd.exe", &["/d", "/c", "exit 3"]), Vec::new())
+            .unwrap_err();
+        assert!(e.starts_with("cmd.exe: ") && e.contains('3'), "{e}");
+        let e = r
+            .run(&windows_cmd("hdir-no-such-program", &[]), Vec::new())
+            .unwrap_err();
+        assert!(e.starts_with("hdir-no-such-program: "), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_runner_on_windows_stops_a_command_that_neither_reads_nor_ends() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(100),
+        };
+        let start = Instant::now();
+        // about 60 s, and more input than the pipe holds
+        let e = r
+            .run(
+                &windows_cmd("ping.exe", &["-n", "60", "127.0.0.1"]),
+                vec![b'x'; 1 << 20],
+            )
+            .unwrap_err();
+        assert!(e.contains("timeout"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(30), "stopped early");
+    }
+
     #[cfg(windows)]
     #[test]
     fn alias202_copied_paths_are_plain_unless_the_name_needs_the_exact_form() {
