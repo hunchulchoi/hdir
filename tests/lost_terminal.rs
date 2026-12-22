@@ -507,7 +507,7 @@ fn a_dead_session_leader_and_terminal_end_hdir() {
 
 fn read_pid(p: &Path) -> libc::pid_t {
     let s = std::fs::read(p).unwrap();
-    std::str::from_utf8(&s).unwrap().parse().unwrap()
+    std::str::from_utf8(&s).unwrap().trim().parse().unwrap()
 }
 
 /// The question whether the terminal can report keys is a wait inside
@@ -626,6 +626,8 @@ fn job_leader_mode() {
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
     }
+    let original = settings(0);
+    put_file(&home, "original", &flags(&original));
     let mut middle = Command::new(std::env::current_exe().unwrap());
     middle
         .args(["--exact", "job_middle_mode", "--nocapture"])
@@ -644,8 +646,28 @@ fn job_leader_mode() {
     foreground(own);
     put_file(&home, "taken", "");
     if wait_either(&home, "orphan", "give") == "orphan" {
-        // the program that has the terminal now has settings of its own
-        other_programs_settings(0);
+        // whoever has the terminal now has settings of its own
+        if home.join("other-in-front").exists() {
+            // another program of the shell's, in a group of its own
+            // not waited for: the test kills it
+            let other = std::mem::ManuallyDrop::new(
+                Command::new("sleep")
+                    .arg("120")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            put_file(&home, "other", &other.id().to_string());
+            foreground(other.id() as libc::pid_t);
+            other_programs_settings(0);
+        } else {
+            // the shell is back at its prompt
+            let mut t = original;
+            if home.join("tostop").exists() {
+                t.c_lflag |= libc::TOSTOP;
+            }
+            apply(0, &t);
+        }
         put_file(&home, "leave", "");
         middle.wait().unwrap();
         put_file(&home, "orphaned", "");
@@ -670,6 +692,7 @@ fn job_middle_mode() {
         .arg(home.join("cwd"))
         .arg(home.join("work"))
         .env_remove("HDIR_TEST_MIDDLE")
+        .env("TERM", "xterm-kitty")
         .process_group(0);
     // in front before it reads: a read from the background would stop it
     let default_ttou = home.join("default-ttou").exists();
@@ -732,19 +755,46 @@ fn settings(fd: libc::c_int) -> libc::termios {
     t
 }
 
+fn apply(fd: libc::c_int, t: &libc::termios) {
+    // SAFETY: settings read before
+    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, t) }, 0);
+}
+
+fn flags(t: &libc::termios) -> String {
+    // `tostop` is the leader's to set; macOS adds `PENDIN` by itself
+    format!(
+        "{:x} {:x} {:x}",
+        t.c_iflag,
+        t.c_oflag,
+        t.c_lflag & !(libc::TOSTOP | libc::PENDIN)
+    )
+}
+
 /// Neither what hdir set (no echo) nor what it found (lines): echo, key by
 /// key.
 fn other_programs_settings(fd: libc::c_int) {
     let mut t = settings(fd);
     t.c_lflag |= libc::ECHO;
     t.c_lflag &= !libc::ICANON;
-    // SAFETY: settings just read
-    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) }, 0);
+    apply(fd, &t);
 }
 
 /// hdir under a leader that does job control, drawn and in the foreground.
 fn start_job(home: &Home) -> (Pty, Stray) {
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut leader = std::env::current_exe().unwrap();
+    if home.path("as-login").exists() {
+        // the same program under the name of `login`; copied by `cp`, so that
+        // no descriptor of this process is writing to what it starts
+        let login = home.path("login");
+        let copied = Command::new("cp")
+            .arg(&leader)
+            .arg(&login)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        leader = login;
+    }
+    let mut cmd = Command::new(leader);
     home.env(&mut cmd);
     cmd.args(["--exact", "job_leader_mode", "--nocapture"])
         .env("HDIR_TEST_JOBS", home.0.path());
@@ -815,36 +865,61 @@ fn hdir_in_the_background_of_a_living_terminal_is_left_alone() {
     assert!(home.path("cwd").exists(), "the end was cut short");
 }
 
-/// Orphan the hdir of [`start_job`] in the background (HDIR-270), and see
-/// that it ends by itself without touching the terminal, which another
-/// program has by then.
+/// What a restore writes, in this order.
+const RESTORE: [&str; 4] = [
+    "\x1b[?1004l", // focus reports off
+    "\x1b[<1u",    // the key flags popped
+    "\x1b[?1049l", // the screen left
+    "\x1b[?25h",   // the cursor shown
+];
+
+/// Orphan the hdir of [`start_job`] in the background (HDIR-270) and see that
+/// it ends by itself. The terminal's settings are never its to change. The
+/// screen it gives back only to a shell (the session leader) in front.
 fn orphaned_hdir_ends(home: &Home, type_a_key: bool) {
+    let other_in_front = home.path("other-in-front").exists();
+    // under `login` a child of the leader is the shell itself
+    let shell_in_front = !other_in_front || home.path("as-login").exists();
     let (mut p, hdir) = start_job(home);
     ask(&mut p, home, "take", "taken");
     let parent = job_of(&hdir).0;
-    ask(&mut p, home, "orphan", "orphaned");
-    let (now, foreground) = job_of(&hdir);
-    assert!(now != parent && !foreground, "not an orphan in the back");
     let master = p.master.as_ref().unwrap().as_raw_fd();
-    let before = settings(master);
     p.drain(Duration::from_millis(50));
     let seen = p.seen.len();
+    ask(&mut p, home, "orphan", "orphaned");
+    let _other = other_in_front.then(|| Stray(read_pid(&home.path("other"))));
+    let (now, foreground) = job_of(&hdir);
+    assert!(now != parent && !foreground, "not an orphan in the back");
+    let before = flags(&settings(master));
     if type_a_key {
         // crossterm spins on the EIO this gives
-        p.send(b"x");
+        p.send(b"x\r");
     }
     wait_gone(&mut p, &hdir);
     assert!(home.path("cwd").exists(), "the end was cut short");
     p.drain(Duration::from_millis(200));
-    let after = settings(master);
-    assert_eq!(
-        (after.c_iflag, after.c_oflag, after.c_lflag),
-        (before.c_iflag, before.c_oflag, before.c_lflag),
-        "the terminal's settings were changed"
-    );
+    let original = std::fs::read_to_string(home.path("original")).unwrap();
+    let after = flags(&settings(master));
+    assert_eq!(after, before, "the terminal's settings were changed");
+    assert_eq!(after == original, !other_in_front, "{after} / {original}");
     let written = String::from_utf8_lossy(&p.seen[seen..]);
-    for (what, sequence) in [("left the screen", "\x1b[?1049l"), ("cursor", "\x1b[?25h")] {
-        assert!(!written.contains(sequence), "{what}: {written:?}");
+    if !shell_in_front {
+        for sequence in RESTORE {
+            assert!(!written.contains(sequence), "{sequence:?} in {written:?}");
+        }
+        return;
+    }
+    let mut rest = &written[..];
+    for sequence in RESTORE {
+        assert_eq!(
+            written.matches(sequence).count(),
+            1,
+            "{sequence:?}: {written:?}"
+        );
+        let at = rest
+            .find(sequence)
+            .unwrap_or_else(|| panic!("order: {written:?}"));
+        rest = &rest[at + sequence.len()..];
     }
 }
 
@@ -865,6 +940,32 @@ fn an_orphaned_hdir_in_the_background_ends_without_input() {
 fn an_orphaned_hdir_from_a_shell_ends() {
     let home = Home::new();
     put_file(home.0.path(), "default-ttou", "");
+    orphaned_hdir_ends(&home, true);
+}
+
+/// `stty tostop`: a write from the background is refused unless asked for.
+#[test]
+fn an_orphaned_hdir_gives_the_screen_back_under_tostop() {
+    let home = Home::new();
+    put_file(home.0.path(), "default-ttou", "");
+    put_file(home.0.path(), "tostop", "");
+    orphaned_hdir_ends(&home, true);
+}
+
+/// iTerm and Terminal.app: `login` leads the session, and the shell that gets
+/// the terminal back is its child, in a group of its own.
+#[test]
+fn an_orphaned_hdir_gives_the_screen_back_to_a_shell_under_login() {
+    let home = Home::new();
+    put_file(home.0.path(), "as-login", "");
+    put_file(home.0.path(), "other-in-front", "");
+    orphaned_hdir_ends(&home, true);
+}
+
+#[test]
+fn an_orphaned_hdir_writes_nothing_over_another_program() {
+    let home = Home::new();
+    put_file(home.0.path(), "other-in-front", "");
     orphaned_hdir_ends(&home, true);
 }
 
@@ -904,12 +1005,27 @@ fn an_orphaned_group_whose_program_has_the_terminal_is_left_alone() {
     home.env(&mut cmd);
     cmd.env("EDITOR", editor)
         .env("HDIR_TEST_FG_EDITOR", home.0.path())
-        // two commands, so that the shell stays in the group
-        .args(["-c", "\"$0\" --cwd-file \"$1\" \"$2\"; exit $?"])
+        // two commands, so that the shell stays in the group; the inner one
+        // says its pid and becomes hdir
+        .args([
+            "-c",
+            "/bin/sh -c 'echo $$ > \"$3.part\"; mv \"$3.part\" \"$3\"; \
+             exec \"$0\" --cwd-file \"$1\" \"$2\"' \"$0\" \"$1\" \"$2\" \"$3\"; exit $?",
+        ])
         .arg(env!("CARGO_BIN_EXE_hdir"))
         .arg(home.path("cwd"))
-        .arg(home.path("work"));
-    let mut p = spawn(cmd, false).drawn();
+        .arg(home.path("work"))
+        .arg(home.path("pid"));
+    let mut p = spawn(cmd, false);
+    let pid = home.path("pid");
+    p.wait_for("pid of hdir", |_| pid.exists());
+    let _hdir = Stray(read_pid(&pid));
+    let mut p = p.drawn();
+    // as the pty was before hdir set it up
+    let original = {
+        let fresh = spawn(Command::new("true"), false);
+        flags(&settings(fresh.master.as_ref().unwrap().as_raw_fd()))
+    };
     p.send(b"\x1b[B");
     p.drain(Duration::from_millis(600));
     p.send(b"\x1bOS");
@@ -919,6 +1035,8 @@ fn an_orphaned_group_whose_program_has_the_terminal_is_left_alone() {
         p.running(),
         "ended while or after its editor had the terminal"
     );
+    let master = p.master.as_ref().unwrap().as_raw_fd();
     p.send(b"q");
     p.ended_cleanly(&home);
+    assert_eq!(flags(&settings(master)), original);
 }

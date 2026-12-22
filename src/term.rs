@@ -135,6 +135,30 @@ fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
 /// The config's say on the key reporting (set once, before `init`): 0 auto,
 /// 1 on, 2 off.
 static KEYS_CONFIG: AtomicU8 = AtomicU8::new(0);
+/// The alternate screen is hdir's (not left for a child, or at the end).
+static SCREEN_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The escape sequences of a restore, for a terminal whose settings are not
+/// hdir's to change any more (see `ttyguard`).
+#[cfg(unix)]
+fn hand_back_bytes(pushed: bool) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_pop(&mut out, pushed)?;
+    write_ansi(&mut out, LeaveAlternateScreen)?;
+    write_ansi(&mut out, Show)?;
+    Ok(out)
+}
+
+/// What is still to be undone on the screen, once: `None` when hdir does not
+/// hold it.
+#[cfg(unix)]
+pub(crate) fn hand_back() -> Option<Vec<u8>> {
+    if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+}
+
 /// A push is on the terminal's stack: the pop is ours to do.
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal can report the keys; asked once.
@@ -312,9 +336,12 @@ impl TermOps for CrosstermOps {
         disable_raw_mode()
     }
     fn enter_screen(&mut self) -> io::Result<()> {
+        // before the write: a part of it may get through
+        SCREEN_HELD.store(true, Ordering::SeqCst);
         execute!(io::stdout(), EnterAlternateScreen, Hide)
     }
     fn leave_screen(&mut self) -> io::Result<()> {
+        SCREEN_HELD.store(false, Ordering::SeqCst);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
     }
     fn clear_all(&mut self) -> io::Result<()> {
