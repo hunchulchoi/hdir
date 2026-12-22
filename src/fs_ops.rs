@@ -1177,6 +1177,36 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     rename_noreplace_with(from, to, &rename_noreplace_os, &|a, b| fs::hard_link(a, b))
 }
 
+/// [`rename_noreplace`] for a rename that may only change letter case on a
+/// drive that ignores it, whatever the system (exFAT on Linux): the new name
+/// then "exists", as the file itself, and it goes through a temporary name.
+pub(crate) fn rename_noreplace_or_recase(from: &Path, to: &Path) -> io::Result<()> {
+    recase_with(from, to, &rename_noreplace, &same_file, &|| {
+        case_only_two_step(from, to, &mut || temp_sibling(from)).map(|_| ())
+    })
+}
+
+fn recase_with(
+    from: &Path,
+    to: &Path,
+    rename: RenameFn,
+    same: &dyn Fn(&Path, &Path) -> bool,
+    two_step: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    match rename(from, to) {
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && from != to
+                && lower(from) == lower(to)
+                && same(from, to) =>
+        {
+            two_step()
+        }
+        done => done,
+    }
+}
+
 /// [`rename_noreplace`] with injectable primitives: `os` is the atomic no-replace
 /// rename, `link` the hard-link used when `os` is unsupported.
 ///
@@ -1243,8 +1273,18 @@ fn case_only_two_step(
 ) -> io::Result<()> {
     let tmp = park_aside_with(path, next)?;
     if let Err(e) = rename_noreplace(&tmp, target) {
-        let _ = rename_noreplace(&tmp, path);
-        return Err(e);
+        return Err(match rename_noreplace(&tmp, path) {
+            Ok(()) => e,
+            // it has neither name: say where it is
+            Err(_) => io::Error::new(
+                e.kind(),
+                crate::tr!(
+                    "{e} · 지금 이름: {}",
+                    "{e} · its name now: {}",
+                    crate::platform::shown(&tmp)
+                ),
+            ),
+        });
     }
     Ok(())
 }
@@ -1280,6 +1320,47 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_change_of_case_goes_in_two_steps_only_for_the_same_file() {
+        let taken: RenameFn = &|_, _| Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        let denied: RenameFn = &|_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let run = |rename: RenameFn, to: &str, same: bool| {
+            let steps = std::cell::Cell::new(0);
+            let two = || {
+                steps.set(steps.get() + 1);
+                Ok(())
+            };
+            let r = recase_with(
+                Path::new("d/a é"),
+                Path::new(to),
+                rename,
+                &|_, _| same,
+                &two,
+            );
+            (r.is_ok(), steps.get())
+        };
+        assert_eq!(run(taken, "d/A É", true), (true, 1));
+        assert_eq!(run(taken, "d/A É", false), (false, 0), "another file");
+        assert_eq!(run(taken, "d/b", true), (false, 0), "a hard link");
+        assert_eq!(run(denied, "d/A É", true), (false, 0));
+        assert_eq!(run(&|_, _| Ok(()), "d/A É", true), (true, 0));
+    }
+
+    #[test]
+    fn a_change_of_case_never_replaces_a_file() {
+        let t = tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("A"));
+        fs::write(&a, "a").unwrap();
+        // one file on a drive that ignores case, two hard links on others
+        let two = fs::hard_link(&a, &b).is_ok();
+        assert_eq!(rename_noreplace_or_recase(&a, &b).is_ok(), !two);
+        assert_eq!(
+            fs::read_dir(t.path()).unwrap().count(),
+            1 + usize::from(two)
+        );
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a");
+    }
 
     struct Ctl {
         progress: u64,

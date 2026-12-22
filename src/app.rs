@@ -1526,7 +1526,7 @@ enum BgResult {
     Undo(UndoApplied, Vec<PathBuf>),
     Mkdir(std::io::Result<PathBuf>),
     Rename(std::io::Result<PathBuf>),
-    MultiRename(Result<(), crate::rename::BatchError>),
+    MultiRename(Result<crate::rename::Marks, crate::rename::BatchError>),
     RemoteMkdir(Result<PathBuf, String>),
     NewFile(Result<PathBuf, String>),
     RemoteRename(Result<PathBuf, String>),
@@ -1712,8 +1712,9 @@ fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
 /// completely: what is left under which name, and what to do.
 fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
     const SHOWN: usize = 10;
+    let clean = crate::search_view::clean;
     let mut lines = vec![
-        cause.to_string(),
+        clean(cause),
         String::new(),
         crate::i18n::t(
             "되돌리지 못한 파일 (지금 이름 → 원래 이름):",
@@ -1722,7 +1723,7 @@ fn stranded_lines(cause: &str, stranded: &[(String, String)]) -> Vec<String> {
         .into(),
     ];
     for (now, was) in stranded.iter().take(SHOWN) {
-        lines.push(format!("  {now} → {was}"));
+        lines.push(clean(&format!("  {now} → {was}")));
     }
     if stranded.len() > SHOWN {
         lines.push(crate::tr!(
@@ -4095,7 +4096,8 @@ impl App {
                         let run = |d: &std::path::Path, p: &[(String, String)]| {
                             crate::rename::apply(d, p, fold)
                         };
-                        BgResult::MultiRename(crate::rename::apply_groups(&r, &g, &run))
+                        let done = crate::rename::apply_groups(&r, &g, &run);
+                        BgResult::MultiRename(done.map(|()| crate::rename::Marks::take(&g)))
                     }));
                     return;
                 }
@@ -4111,7 +4113,12 @@ impl App {
                     },
                     move || {
                         let fold = crate::rename::Rules::default().fold_case;
-                        BgResult::MultiRename(crate::rename::apply(&d, &p, fold))
+                        let run = |d: &std::path::Path, p: &[(String, String)]| {
+                            crate::rename::apply(d, p, fold)
+                        };
+                        let g = [crate::rename::Group { dir: d, pairs: p }];
+                        let done = crate::rename::apply_groups(&g[0].dir, &g, &run);
+                        BgResult::MultiRename(done.map(|()| crate::rename::Marks::take(&g)))
                     },
                 ));
             }
@@ -13330,7 +13337,7 @@ impl App {
                 },
                 Some(BgResult::MultiRename(res)),
             ) => match res {
-                Ok(()) => {
+                Ok(marks) => {
                     // the selection follows the names
                     let p = &mut self.panels[panel];
                     if crate::platform::same_dir(&p.cwd, &dir) {
@@ -13351,6 +13358,7 @@ impl App {
                     self.undo.push(UndoOp::BatchRename {
                         dir: dir.clone(),
                         pairs,
+                        marks,
                     });
                     self.after_fs_op(
                         panel,
@@ -13369,7 +13377,7 @@ impl App {
                 },
                 Some(BgResult::MultiRename(res)),
             ) => match res {
-                Ok(()) => {
+                Ok(marks) => {
                     // the entries (and with them the cursor) take the new
                     // paths, or they would drop out of the list
                     let paths: Vec<_> = groups.iter().flat_map(|g| g.paths()).collect();
@@ -13383,7 +13391,11 @@ impl App {
                     // read again whatever it shows)
                     let dir = self.panels[1 - panel].cwd.clone();
                     let n = paths.len();
-                    self.undo.push(UndoOp::BatchRenameIn { root, groups });
+                    self.undo.push(UndoOp::BatchRenameIn {
+                        root,
+                        groups,
+                        marks,
+                    });
                     self.after_fs_op(
                         panel,
                         &dir,
@@ -13598,14 +13610,14 @@ impl App {
                     }
                 }
                 for p in &mut self.panels {
-                    p.list_moved(&done.put_back);
+                    p.list_moved(&done.moved);
                 }
                 let (host, _) = std::mem::take(&mut self.undone_gone);
                 self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
-                let msg = match done.message {
-                    Ok(m) | Err(m) => m,
-                };
+                // (names in it may hold a line break)
+                let (Ok(msg) | Err(msg)) = done.message;
+                let msg = crate::search_view::clean(&msg);
                 self.status = Some(msg.clone());
                 self.notice_stranded(&msg, &done.stranded);
             }
@@ -13647,8 +13659,12 @@ impl App {
 
     /// A batch rename stopped: say why, and what could not be put back.
     fn batch_rename_failed(&mut self, e: crate::rename::BatchError) {
+        for p in &mut self.panels {
+            p.list_moved(&e.moved);
+        }
         self.reload_both();
-        let mut msg = crate::tr!("오류: {}", "Error: {}", e.message);
+        let said = crate::search_view::clean(&e.message);
+        let mut msg = crate::tr!("오류: {said}", "Error: {said}");
         if e.rolled_back {
             msg.push_str(crate::i18n::t(
                 " · 모두 원래대로 되돌림",
@@ -13672,7 +13688,8 @@ impl App {
             // names go to the status line now and the notice waits its turn
             let left: Vec<String> = stranded.iter().map(|(n, o)| format!("{n} → {o}")).collect();
             let more = self.status.take().unwrap_or_default();
-            self.status = Some(format!("{more} · {}", left.join(", ")));
+            let left = crate::search_view::clean(&left.join(", "));
+            self.status = Some(format!("{more} · {left}"));
             self.stranded_waiting
                 .push((cause.to_string(), stranded.to_vec()));
             return;
@@ -26009,6 +26026,7 @@ mod tests {
                     (".hdir-rename-a 한글.1.tmp".into(), "a 한글".into()),
                     ("x".into(), "y".into()),
                 ],
+                moved: Vec::new(),
             };
             app.task = Some(BgTask {
                 rx: {
@@ -26047,6 +26065,7 @@ mod tests {
                 cause: "boom".into(),
                 rolled_back: false,
                 stranded: vec![("t".into(), "o".into())],
+                moved: Vec::new(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(BgResult::MultiRename(Err(e))).unwrap();
@@ -26085,11 +26104,12 @@ mod tests {
                 message: Err("Cannot undo: boom".into()),
                 retry: None,
                 stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
-                put_back: Vec::new(),
+                moved: Vec::new(),
             });
             app.undo.push(UndoOp::BatchRename {
                 dir: app.panels[0].cwd.clone(),
                 pairs: vec![("a".into(), "b".into())],
+                marks: Default::default(),
             });
             press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
             settle_task(&mut app);
@@ -26115,6 +26135,7 @@ mod tests {
                 cause: "boom".into(),
                 rolled_back: true,
                 stranded: Vec::new(),
+                moved: Vec::new(),
             };
             app.task = Some(BgTask {
                 rx: {
@@ -44892,6 +44913,77 @@ mod tests {
                 rel(&["two", "a.txt"]),
             ];
             assert_eq!(list_keys(&app), keys, "{:?}", app.status);
+        }
+
+        #[test]
+        fn undoing_the_renames_of_a_list_leaves_another_file_alone() {
+            let (t, mut app) = same_names();
+            rename_form(&mut app, "a", "b");
+            press(&mut app, KeyCode::Enter);
+            settle_task(&mut app);
+            settle(&mut app);
+            let new = t.path().join("one/b.txt");
+            fs::rename(&new, t.path().join("one/kept")).unwrap();
+            fs::write(&new, "another file").unwrap();
+            press_mods(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            settle_task(&mut app);
+            settle(&mut app);
+            assert_eq!(fs::read_to_string(&new).unwrap(), "another file");
+            let keys = [
+                rel(&["a.txt"]),
+                rel(&["one", "b.txt"]),
+                rel(&["two", "a.txt"]),
+            ];
+            assert_eq!(list_keys(&app), keys, "{:?}", app.status);
+            let name = rel(&["one", "b.txt"]).to_string_lossy().into_owned();
+            let said = app.status.as_deref().unwrap();
+            assert!(said.ends_with(&name), "{said}");
+        }
+
+        /// A rename that stopped half way, both kinds: the list shows the
+        /// file under the name it was left with.
+        #[test]
+        fn a_list_follows_a_file_that_a_failed_rename_left_behind() {
+            for many in [false, true] {
+                let (t, mut app) = same_names();
+                let dir = app.panels[0].cwd.join("one");
+                let (was, now) = (dir.join("a.txt"), dir.join("left\nover.tmp"));
+                // (Windows has no such name: only what is shown is looked at)
+                let _ = fs::rename(&was, &now);
+                let e = crate::rename::BatchError {
+                    message: "boom left\nover.tmp".into(),
+                    cause: "boom".into(),
+                    rolled_back: false,
+                    stranded: vec![("left\nover.tmp".into(), "a.txt".into())],
+                    moved: vec![(was, now)],
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(BgResult::MultiRename(Err(e))).unwrap();
+                let kind = match many {
+                    true => BgKind::MultiRenameIn {
+                        panel: 0,
+                        root: t.path().into(),
+                        groups: Vec::new(),
+                    },
+                    false => BgKind::MultiRename {
+                        panel: 1,
+                        dir,
+                        pairs: Vec::new(),
+                        focus: None,
+                    },
+                };
+                app.task = Some(BgTask { rx, kind });
+                settle_task(&mut app);
+                let keys = list_keys(&app);
+                let left = rel(&["one", "left\nover.tmp"]);
+                assert!(keys.contains(&left), "{keys:?}");
+                let (Dialog::Confirm { message, .. }, _) = app.dialog.as_ref().unwrap() else {
+                    panic!("no dialog");
+                };
+                let said = [message.concat(), app.status.clone().unwrap()].concat();
+                assert!(!said.contains(|c: char| c.is_control()), "{said:?}");
+                assert_eq!(said.matches("left?over.tmp").count(), 2, "{said}");
+            }
         }
 
         #[test]

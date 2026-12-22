@@ -33,12 +33,14 @@ pub enum UndoOp {
     BatchRename {
         dir: PathBuf,
         pairs: Vec<(String, String)>,
+        marks: crate::rename::Marks,
     },
     /// The same for the files of a list, in many folders below `root`. Undo is
     /// one step as well.
     BatchRenameIn {
         root: PathBuf,
         groups: Vec<crate::rename::Group>,
+        marks: crate::rename::Marks,
     },
     /// An empty file made with Shift+F7; undo removes it only while empty.
     NewFile {
@@ -83,7 +85,7 @@ impl UndoOp {
             UndoOp::Mkdir { path } | UndoOp::NewFile { path } => (None, vec![path.clone()]),
             UndoOp::Rename { to, .. } => (None, vec![to.clone()]),
             UndoOp::Move { pairs, .. } => (None, pairs.iter().map(|(_, to)| to.clone()).collect()),
-            UndoOp::BatchRename { dir, pairs } => {
+            UndoOp::BatchRename { dir, pairs, .. } => {
                 (None, pairs.iter().map(|(_, to)| dir.join(to)).collect())
             }
             UndoOp::BatchRenameIn { groups, .. } => {
@@ -173,9 +175,9 @@ pub struct UndoApplied {
     /// Files left under another name that could not be put back:
     /// `(name now, original name)`. The app shows them in a dialog.
     pub stranded: Vec<(String, String)>,
-    /// Files of a batch rename that are back: `(from, to)` paths. A list of
-    /// found files follows them.
-    pub put_back: Vec<(PathBuf, PathBuf)>,
+    /// Files of a batch rename that are back, or were left under a third
+    /// name: `(from, to)` paths. A list of found files follows them.
+    pub moved: Vec<(PathBuf, PathBuf)>,
 }
 
 fn apply_with(
@@ -185,7 +187,7 @@ fn apply_with(
 ) -> UndoApplied {
     let done = |message| UndoApplied {
         stranded: Vec::new(),
-        put_back: Vec::new(),
+        moved: Vec::new(),
         message,
         retry: None,
     };
@@ -223,10 +225,16 @@ fn apply_with(
                 path: path.clone(),
             })
         }
-        UndoOp::BatchRename { dir, pairs } => undo_batch_rename(dir, pairs),
-        UndoOp::BatchRenameIn { root, groups } => {
+        UndoOp::BatchRename { dir, pairs, marks } => undo_batch_rename(dir, pairs, &marks),
+        UndoOp::BatchRenameIn {
+            root,
+            groups,
+            marks,
+        } => {
             let fold = crate::rename::Rules::default().fold_case;
-            undo_groups_with(&root, groups, &|d, ps| crate::rename::apply(d, ps, fold))
+            undo_groups_with(&root, groups, &marks, &|d, ps| {
+                crate::rename::apply(d, ps, fold)
+            })
         }
         // Nothing to reverse. This press is spent on saying so; the next one
         // reaches whatever was done before.
@@ -326,7 +334,7 @@ fn apply_with(
                 });
             UndoApplied {
                 stranded: Vec::new(),
-                put_back: Vec::new(),
+                moved: Vec::new(),
                 message: Err(msg),
                 retry,
             }
@@ -349,33 +357,51 @@ fn apply_with(
 /// meanwhile) is reported by name and the entry is consumed, like a failed
 /// remote undo: a name that stays taken must never keep the older entries
 /// from being undone.
-fn undo_batch_rename(dir: PathBuf, pairs: Vec<(String, String)>) -> UndoApplied {
+fn undo_batch_rename(
+    dir: PathBuf,
+    pairs: Vec<(String, String)>,
+    marks: &crate::rename::Marks,
+) -> UndoApplied {
     let fold = crate::rename::Rules::default().fold_case;
-    undo_batch_rename_with(dir, pairs, &|d, ps| crate::rename::apply(d, ps, fold))
+    undo_batch_rename_with(dir, pairs, marks, &|d, ps| {
+        crate::rename::apply(d, ps, fold)
+    })
 }
 
-use crate::rename::ApplyFn;
+use crate::rename::{ApplyFn, Marks};
 
-fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: ApplyFn) -> UndoApplied {
-    batch_undone(put_batch_back(&dir, pairs, run))
+fn undo_batch_rename_with(
+    dir: PathBuf,
+    pairs: Vec<(String, String)>,
+    marks: &Marks,
+    run: ApplyFn,
+) -> UndoApplied {
+    batch_undone(put_batch_back(&dir, pairs, marks, run))
 }
 
 /// Every folder by itself: what cannot be put back in one does not keep the
 /// others from it.
-fn undo_groups_with(root: &Path, groups: Vec<crate::rename::Group>, run: ApplyFn) -> UndoApplied {
+fn undo_groups_with(
+    root: &Path,
+    groups: Vec<crate::rename::Group>,
+    marks: &Marks,
+    run: ApplyFn,
+) -> UndoApplied {
     let mut sum = BatchBack::default();
     for g in groups {
-        let b = put_batch_back(&g.dir, g.pairs, run);
+        let b = put_batch_back(&g.dir, g.pairs, marks, run);
         let shown = |n: &String| crate::rename::shown(root, &g.dir, n);
         sum.all += b.all;
         sum.skipped += b.skipped;
         sum.failed.extend(b.failed.iter().map(shown));
+        sum.other.extend(b.other.iter().map(shown));
         let told = |e: String| crate::rename::in_folder(root, &g.dir, &e);
         sum.first_err = sum.first_err.or(b.first_err.map(told));
         sum.stuck = sum.stuck.or(b.stuck.map(told));
         let left = b.stranded.iter().map(|(n, w)| (shown(n), shown(w)));
         sum.stranded.extend(left);
-        sum.put_back.extend(b.put_back);
+        sum.back += b.back;
+        sum.moved.extend(b.moved);
     }
     batch_undone(sum)
 }
@@ -386,17 +412,26 @@ struct BatchBack {
     /// The renamed files that were still there, and those that were not.
     all: usize,
     skipped: usize,
-    /// Names (from before) that could not be put back.
+    /// Names (from before) that could not be put back, or were not tried.
     failed: Vec<String>,
+    /// New names that another file has by now: it is left alone.
+    other: Vec<String>,
     first_err: Option<String>,
     /// Files were left under another name: why.
     stuck: Option<String>,
     stranded: Vec<(String, String)>,
-    /// `(from, to)` of the files that are back.
-    put_back: Vec<(PathBuf, PathBuf)>,
+    /// How many are back.
+    back: usize,
+    /// `(from, to)` of the files that are back, or under a third name.
+    moved: Vec<(PathBuf, PathBuf)>,
 }
 
-fn put_batch_back(dir: &Path, pairs: Vec<(String, String)>, run: ApplyFn) -> BatchBack {
+fn put_batch_back(
+    dir: &Path,
+    pairs: Vec<(String, String)>,
+    marks: &Marks,
+    run: ApplyFn,
+) -> BatchBack {
     let total = pairs.len();
     // (old, new) of the renamed files that are still there
     let here: Vec<(String, String)> = pairs
@@ -407,45 +442,74 @@ fn put_batch_back(dir: &Path, pairs: Vec<(String, String)>, run: ApplyFn) -> Bat
                 .is_ok()
         })
         .collect();
+    let skipped = total - here.len();
+    // the name is there, but is it the renamed file?
+    let (other, here): (Vec<_>, Vec<_>) = here
+        .into_iter()
+        .partition(|(_, new)| marks.other_at(dir, new));
     let mut out = BatchBack {
         all: here.len(),
-        skipped: total - here.len(),
+        skipped,
+        other: other.into_iter().map(|(_, new)| new).collect(),
         ..BatchBack::default()
     };
-    let back = |ps: &[(String, String)]| -> Vec<(String, String)> {
-        ps.iter().map(|(o, n)| (n.clone(), o.clone())).collect()
-    };
-    let paths = |(old, new): &(String, String)| (dir.join(new), dir.join(old));
-    if here.is_empty() {
+    // as (name now, name before)
+    let back: Vec<(String, String)> = here.into_iter().map(|(o, n)| (n, o)).collect();
+    if back.is_empty() {
         return out;
     }
-    let Err(e) = run(dir, &back(&here)) else {
-        out.put_back = here.iter().map(paths).collect();
+    let Err(e) = run(dir, &back) else {
+        out.are_back(dir, &back);
         return out;
     };
-    let mut stop = None;
     if !e.rolled_back {
-        stop = Some((e.cause, e.stranded));
-    } else {
-        out.first_err = Some(e.message);
-        // everything was put back: try them one by one
-        for pair in here {
-            match run(dir, &back(std::slice::from_ref(&pair))) {
-                Ok(()) => out.put_back.push(paths(&pair)),
-                Err(e) if e.rolled_back => out.failed.push(pair.0),
-                Err(e) => {
-                    stop = Some((e.cause, e.stranded));
-                    break;
-                }
+        out.stopped(dir, &back, e);
+        return out;
+    }
+    out.first_err = Some(e.message);
+    // everything was put back: try them one by one
+    for (n, pair) in back.iter().enumerate() {
+        let one = std::slice::from_ref(pair);
+        match run(dir, one) {
+            Ok(()) => out.are_back(dir, one),
+            Err(e) if e.rolled_back => out.failed.push(pair.1.clone()),
+            Err(e) => {
+                // nothing more is safe here: the rest is not tried
+                out.stopped(dir, one, e);
+                let rest = back[n + 1..].iter().map(|(_, old)| old.clone());
+                out.failed.extend(rest);
+                break;
             }
         }
     }
-    // files left under another name: nothing more is safe here, show them
-    if let Some((cause, stranded)) = stop {
-        out.stuck = Some(cause);
-        out.stranded = stranded;
-    }
     out
+}
+
+impl BatchBack {
+    /// `(name now, name before)` of files in `dir` that have their old name.
+    fn are_back(&mut self, dir: &Path, pairs: &[(String, String)]) {
+        self.back += pairs.len();
+        let paths = pairs.iter().map(|(n, o)| (dir.join(n), dir.join(o)));
+        self.moved.extend(paths);
+    }
+
+    /// Putting `pairs` back stopped half way, and what was done could not be
+    /// taken back: each file is where the steps that stayed left it.
+    fn stopped(&mut self, dir: &Path, pairs: &[(String, String)], e: crate::rename::BatchError) {
+        for pair in pairs {
+            let left = crate::rename::still_moved(vec![pair.clone()], &e.stranded);
+            match left.into_iter().next() {
+                None => self.are_back(dir, std::slice::from_ref(pair)),
+                Some(at) => {
+                    if at.0 != pair.0 {
+                        self.moved.push((dir.join(&pair.0), dir.join(&at.0)));
+                    }
+                    self.stranded.push(at);
+                }
+            }
+        }
+        self.stuck = Some(e.cause);
+    }
 }
 
 /// What to say about it.
@@ -457,9 +521,18 @@ fn batch_undone(b: BatchBack) -> UndoApplied {
             let names = b.failed.join(", ");
             msg.push_str(&crate::tr!(" · 안 됨: {names}", " · not undone: {names}"));
         }
-        if !b.put_back.is_empty() {
-            let n = b.put_back.len();
+        if b.back > 0 {
+            let n = b.back;
             msg.push_str(&crate::tr!(" · {n}개는 되돌림", " · {n} put back"));
+        }
+        Err(msg)
+    } else if all == 0 && !b.other.is_empty() {
+        let mut msg = crate::i18n::t("되돌릴 것이 없음", "Nothing to undo").to_string();
+        if skipped > 0 {
+            msg.push_str(&crate::tr!(
+                " (사라진 {skipped}개 건너뜀)",
+                " ({skipped} gone, skipped)"
+            ));
         }
         Err(msg)
     } else if all == 0 {
@@ -492,11 +565,24 @@ fn batch_undone(b: BatchBack) -> UndoApplied {
         }
         Err(msg)
     };
+    // never a plain success: a file the user renamed is not back
+    let message = match b.other.is_empty() {
+        true => message,
+        false => {
+            let (Ok(mut msg) | Err(mut msg)) = message;
+            let names = b.other.join(", ");
+            msg.push_str(&crate::tr!(
+                " · 다른 파일이 이름을 쓰고 있어 그대로 둠: {names}",
+                " · left alone, another file has the name: {names}"
+            ));
+            Err(msg)
+        }
+    };
     UndoApplied {
         message,
         retry: None,
         stranded: b.stranded,
-        put_back: b.put_back,
+        moved: b.moved,
     }
 }
 
@@ -518,13 +604,13 @@ fn remote_undo(
     match res {
         Ok(()) => UndoApplied {
             stranded: Vec::new(),
-            put_back: Vec::new(),
+            moved: Vec::new(),
             message: Ok(ok_msg),
             retry: None,
         },
         Err(e) => UndoApplied {
             stranded: Vec::new(),
-            put_back: Vec::new(),
+            moved: Vec::new(),
             retry: (e == disconnected_msg()).then(again),
             message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         },
@@ -539,7 +625,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     if !store.supports_view() {
         return UndoApplied {
             stranded: Vec::new(),
-            put_back: Vec::new(),
+            moved: Vec::new(),
             message: store.open_os_trash().map(|()| {
                 crate::i18n::t(
                     "Finder 휴지통에서 '되돌려 놓기'로 복원하세요",
@@ -555,7 +641,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
         Err(e) => {
             return UndoApplied {
                 stranded: Vec::new(),
-                put_back: Vec::new(),
+                moved: Vec::new(),
                 message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
                 retry: Some(UndoOp::Trash { items }),
             };
@@ -611,7 +697,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     let message = parts.join(" · ");
     UndoApplied {
         stranded: Vec::new(),
-        put_back: Vec::new(),
+        moved: Vec::new(),
         message: if problem { Err(message) } else { Ok(message) },
         retry: (!retry_items.is_empty()).then_some(UndoOp::Trash { items: retry_items }),
     }
@@ -690,7 +776,11 @@ mod tests {
         );
         let pairs = vec![("a".to_string(), "b".to_string())];
         assert_eq!(
-            of(UndoOp::BatchRename { dir: p("d"), pairs }),
+            of(UndoOp::BatchRename {
+                dir: p("d"),
+                pairs,
+                marks: Default::default()
+            }),
             [p("d").join("b")]
         );
         assert!(of(UndoOp::Trash { items: Vec::new() }).is_empty());
@@ -1010,6 +1100,7 @@ mod tests {
         u.push(UndoOp::BatchRename {
             dir: t.path().to_path_buf(),
             pairs: pairs(&[("a", "b c"), ("b c", "a")]),
+            marks: Default::default(),
         });
         assert_eq!(u.len(), 1);
         let msg = u.undo().unwrap();
@@ -1028,6 +1119,7 @@ mod tests {
         u.push(UndoOp::BatchRename {
             dir: t.path().to_path_buf(),
             pairs: pairs(&[("old1", "x"), ("old2", "y")]),
+            marks: Default::default(),
         });
         // something took the old name meanwhile
         fs::write(t.path().join("old2"), "other").unwrap();
@@ -1052,6 +1144,7 @@ mod tests {
         u.push(UndoOp::BatchRename {
             dir: t.path().to_path_buf(),
             pairs: pairs(&[("a", "x")]),
+            marks: Default::default(),
         });
         fs::write(t.path().join("a"), "new a").unwrap();
         let e = u.undo().unwrap_err();
@@ -1079,6 +1172,7 @@ mod tests {
         u.push(UndoOp::BatchRename {
             dir: t.path().to_path_buf(),
             pairs: pairs(&[("a", "n1"), ("b", "n2")]),
+            marks: Default::default(),
         });
         // one renamed file is deleted outside the program
         fs::remove_file(t.path().join("n2")).unwrap();
@@ -1100,6 +1194,7 @@ mod tests {
         u.push(UndoOp::BatchRename {
             dir: t.path().join("vanished"),
             pairs: pairs(&[("a", "n1")]),
+            marks: Default::default(),
         });
         // nothing was restored: a warning, not a success, and the entry goes
         let e = u.undo().unwrap_err();
@@ -1112,7 +1207,9 @@ mod tests {
             message: "m (t1 (a))".into(),
             cause: "m".into(),
             rolled_back: false,
-            stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
+            // the step `x -> tmp` stayed
+            stranded: vec![(".hdir-rename-x.1.tmp".into(), "x".into())],
+            moved: Vec::new(),
         }
     }
 
@@ -1120,10 +1217,15 @@ mod tests {
     fn a_batch_undo_that_cannot_roll_back_hands_over_the_stranded_names() {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("x"), "X").unwrap();
-        let r = undo_batch_rename_with(t.path().to_path_buf(), pairs(&[("a", "x")]), &|_, _| {
+        let ps = pairs(&[("a", "x")]);
+        let none = Marks::default();
+        let r = undo_batch_rename_with(t.path().to_path_buf(), ps, &none, &|_, _| {
             Err(stranded_err())
         });
-        assert_eq!(r.stranded, stranded_err().stranded);
+        // where it is and the name it is to get back
+        assert_eq!(r.stranded, pairs(&[(".hdir-rename-x.1.tmp", "a")]));
+        let at = |n: &str| t.path().join(n);
+        assert_eq!(r.moved, [(at("x"), at(".hdir-rename-x.1.tmp"))]);
         assert!(r.retry.is_none());
         let m = r.message.unwrap_err();
         assert!(m.contains('m') && !m.contains("t1 (a)"), "{m}");
@@ -1140,10 +1242,12 @@ mod tests {
             cause: "m".into(),
             rolled_back: true,
             stranded: Vec::new(),
+            moved: Vec::new(),
         };
         let r = undo_batch_rename_with(
             t.path().to_path_buf(),
             pairs(&[("a", "x"), ("b", "y")]),
+            &Marks::default(),
             &|_, _| {
                 calls.set(calls.get() + 1);
                 match calls.get() {
@@ -1154,7 +1258,125 @@ mod tests {
             },
         );
         assert_eq!(r.stranded.len(), 1);
-        assert!(r.retry.is_none() && r.message.is_err());
+        assert!(r.retry.is_none());
+        // `y` was not tried, and that is said
+        let said = r.message.unwrap_err();
+        assert!(said.ends_with("안 됨: b"), "{said}");
+    }
+
+    // ---- HDIR-294 ----
+
+    #[test]
+    fn a_batch_stuck_half_way_says_where_each_file_is() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["x", "y", "z"] {
+            fs::write(t.path().join(n), n).unwrap();
+        }
+        // y -> b was done and stayed; x -> a failed; z was not reached
+        let r = undo_batch_rename_with(
+            t.path().to_path_buf(),
+            pairs(&[("a", "x"), ("b", "y"), ("c", "z")]),
+            &Marks::default(),
+            &|_, _| {
+                Err(crate::rename::BatchError {
+                    stranded: pairs(&[("b", "y")]),
+                    ..stranded_err()
+                })
+            },
+        );
+        assert_eq!(r.stranded, pairs(&[("x", "a"), ("z", "c")]), "now, before");
+        assert_eq!(r.moved, [(t.path().join("y"), t.path().join("b"))]);
+        let said = r.message.unwrap_err();
+        assert!(said.contains("1개는 되돌림"), "{said}");
+    }
+
+    /// `a` and `c` were renamed to `b` and `d`, in one folder or as a list.
+    fn renamed_two(dir: &Path, as_list: bool) -> UndoOp {
+        let ps = pairs(&[("a", "b"), ("c", "d")]);
+        for (old, _) in &ps {
+            fs::write(dir.join(old), old).unwrap();
+        }
+        crate::rename::apply(dir, &ps, false).unwrap();
+        let group = crate::rename::Group {
+            dir: dir.to_path_buf(),
+            pairs: ps.clone(),
+        };
+        let groups = vec![group];
+        let marks = Marks::take(&groups);
+        match as_list {
+            true => UndoOp::BatchRenameIn {
+                root: dir.to_path_buf(),
+                groups,
+                marks,
+            },
+            false => UndoOp::BatchRename {
+                dir: dir.to_path_buf(),
+                pairs: ps,
+                marks,
+            },
+        }
+    }
+
+    #[test]
+    fn a_batch_undo_leaves_another_file_with_the_new_name_alone() {
+        for as_list in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let at = |n: &str| t.path().join(n);
+            let op = renamed_two(t.path(), as_list);
+            // outside, `b` goes elsewhere and a new `b` is made
+            fs::rename(at("b"), at("elsewhere")).unwrap();
+            fs::write(at("b"), "another file").unwrap();
+            let done = UndoStack::apply(op);
+            let said = done.message.unwrap_err();
+            assert!(said.contains("1개") && said.ends_with(": b"), "{said}");
+            assert_eq!(fs::read_to_string(at("b")).unwrap(), "another file");
+            assert!(!at("a").exists());
+            assert_eq!(fs::read_to_string(at("c")).unwrap(), "c");
+            assert_eq!(done.moved, [(at("d"), at("c"))]);
+        }
+    }
+
+    #[test]
+    fn a_batch_undo_takes_back_a_file_edited_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let op = renamed_two(t.path(), false);
+        fs::write(t.path().join("b"), "edited, and longer").unwrap();
+        assert!(UndoStack::apply(op).message.is_ok());
+        let a = fs::read_to_string(t.path().join("a")).unwrap();
+        assert_eq!(a, "edited, and longer");
+    }
+
+    #[test]
+    fn a_new_file_with_the_number_of_a_deleted_one_is_another() {
+        let t = tempfile::tempdir().unwrap();
+        let op = renamed_two(t.path(), false);
+        let b = t.path().join("b");
+        let made = |p: &Path| fs::metadata(p).and_then(|m| m.created()).ok();
+        let (then, id) = (made(&b), crate::permdel::file_id(&b, false).unwrap());
+        fs::remove_file(&b).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&b, "another file").unwrap();
+        if crate::permdel::file_id(&b, false).unwrap() == id && then.is_none() {
+            return; // a drive that cannot tell them apart
+        }
+        assert!(UndoStack::apply(op).message.is_err());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "another file");
+    }
+
+    #[test]
+    fn a_batch_undo_with_only_other_files_does_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let op = renamed_two(t.path(), false);
+        for n in ["b", "d"] {
+            let p = t.path().join(n);
+            fs::rename(&p, t.path().join(format!("{n}-old"))).unwrap();
+            fs::write(&p, "another file").unwrap();
+        }
+        let done = UndoStack::apply(op);
+        let said = done.message.unwrap_err();
+        assert!(said.contains("되돌릴 것이 없음"), "{said}");
+        assert!(said.ends_with(": b, d"), "{said}");
+        assert!(done.moved.is_empty());
     }
 
     #[test]
@@ -1510,14 +1732,14 @@ mod tests {
             seen.borrow_mut().extend_from_slice(ps);
             Ok(())
         };
-        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &run);
+        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &Marks::default(), &run);
         assert!(
             seen.borrow().is_empty(),
             "put back the look-alike: {seen:?}"
         );
         d.file("a.txt.", "A-dot");
         let pairs = vec![("old".to_string(), "a.txt.".to_string())];
-        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &run);
+        let _ = undo_batch_rename_with(d.root().to_path_buf(), pairs, &Marks::default(), &run);
         assert_eq!(*seen.borrow(), [("a.txt.".to_string(), "old".to_string())]);
     }
 
@@ -1618,6 +1840,7 @@ mod tests {
                 group("x", &[("a", "b"), ("b", "c")]),
                 group("z", &[("a", "b")]),
             ],
+            marks: Default::default(),
         };
         assert_eq!(
             op.takes_away().1,
@@ -1635,7 +1858,7 @@ mod tests {
             "not replaced"
         );
         let back = [(at("x/b"), at("x/a")), (at("x/c"), at("x/b"))];
-        assert_eq!(done.put_back, back);
+        assert_eq!(done.moved, back);
         assert!(done.retry.is_none() && done.stranded.is_empty());
     }
 
@@ -1657,11 +1880,12 @@ mod tests {
                 message: "boom".into(),
                 cause: "boom".into(),
                 rolled_back: false,
-                stranded: vec![("tmp".into(), "a".into())],
+                stranded: vec![("tmp".into(), "b".into())],
+                moved: Vec::new(),
             }),
             false => crate::rename::apply(dir, p, false),
         };
-        let done = undo_groups_with(t.path(), groups, &run);
+        let done = undo_groups_with(t.path(), groups, &Marks::default(), &run);
         let said = done.message.unwrap_err();
         let at = |d: &str, n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
         for part in [&at("x", ""), &at("z", "a"), "1개는 되돌림"] {
