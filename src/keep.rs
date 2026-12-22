@@ -12,6 +12,8 @@ use std::hash::Hash;
 /// The first `top` rows (`..`) are only taken when nothing else can be. When
 /// none of the old entries is left, the cursor keeps its row number.
 pub fn cursor<K: Eq + Hash>(old: &[K], cursor: usize, new: &[K], top: usize) -> usize {
+    #[cfg(test)]
+    SEARCHES.with(|n| n.set(n.get() + 1));
     let at: HashMap<&K, usize> = new.iter().enumerate().map(|(i, k)| (k, i)).collect();
     let found = |k: &K| at.get(k).copied();
     if let Some(i) = old.get(cursor).and_then(found) {
@@ -28,6 +30,17 @@ pub fn cursor<K: Eq + Hash>(old: &[K], cursor: usize, new: &[K], top: usize) -> 
         let first = if old.is_empty() { 0 } else { top.min(last) };
         cursor.clamp(first, last)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often [`cursor`] ran on this thread.
+#[cfg(test)]
+pub(crate) fn neighbour_searches() -> usize {
+    SEARCHES.with(std::cell::Cell::get)
 }
 
 /// The scroll offset that shows `new_cursor` on the screen row the cursor

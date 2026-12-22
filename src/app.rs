@@ -2037,11 +2037,9 @@ pub struct App {
     cleanup_folder: Option<cleanup_glue::Folder>,
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
     cleanup_rescan: bool,
-    /// Per panel: where to go if its folder cannot be read again because a
-    /// job of hdir's took it away (see [`App::follow_removed`]).
-    above_removed: [Option<PathBuf>; 2],
-    /// Per panel: the load that goes there.
-    leaving: [Option<u64>; 2],
+    /// Per panel: the load that goes up from a folder a job of hdir's took
+    /// away, and what vanished there (see [`App::follow_removed`]).
+    leaving: [Option<(u64, crate::panel::Vanished)>; 2],
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -2483,7 +2481,6 @@ impl App {
             cleanup_folder: None,
             cleanup_delete: None,
             cleanup_rescan: false,
-            above_removed: [None, None],
             leaving: [None, None],
             tree_gen: 0,
             tree_tx,
@@ -13042,10 +13039,9 @@ impl App {
     /// the reload that follows finds its folder gone (the loader looks, not
     /// the UI thread).
     fn follow_removed(&mut self, host: Option<&str>, gone: &[PathBuf]) {
-        for i in 0..2 {
-            let panel = &self.panels[i];
+        for panel in &mut self.panels {
             if panel.location.session().map(|s| s.name.as_str()) == host {
-                self.above_removed[i] = panel.folder_above(gone);
+                panel.watch_removed(gone);
             }
         }
     }
@@ -13053,19 +13049,15 @@ impl App {
     /// Panel `idx` finished the load `id`; `failed`: its folder could not be
     /// read.
     fn leave_removed(&mut self, idx: usize, id: u64, failed: bool) {
-        if self.leaving[idx].take() == Some(id) {
-            // came from inside: the cursor goes to an entry, not to `..`
-            let panel = &mut self.panels[idx];
-            if panel.cursor == 0 && panel.entries.len() > 1 {
-                panel.cursor = 1;
-            }
-        }
-        if let Some(dir) = self.above_removed[idx].take()
-            && failed
+        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id)
+            && !failed
         {
+            self.panels[idx].cursor_where(&gone);
+        }
+        if failed && let Some((dir, gone)) = self.panels[idx].take_folder_above() {
             let id = self.next_id();
             let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Parent);
-            self.leaving[idx] = Some(id);
+            self.leaving[idx] = Some((id, gone));
             self.dispatch(idx, req);
         }
     }

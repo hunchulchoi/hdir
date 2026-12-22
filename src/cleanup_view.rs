@@ -258,7 +258,8 @@ impl CleanupView {
             let (old_rows, old) = files(&was.rows);
             let (new_rows, new) = files(&now);
             let at = old_rows.iter().position(|&i| i == was.cursor)?;
-            let any_left = old.iter().any(|p| new.contains(p));
+            let listed: HashSet<&PathBuf> = new.iter().collect();
+            let any_left = old.iter().any(|p| listed.contains(p));
             any_left.then(|| new_rows[crate::keep::cursor(&old, at, &new, 0)])
         });
         self.cursor = on
