@@ -327,7 +327,8 @@ pub fn reach(cwd: &Path, p: &Path) -> Result<Reached, String> {
         return Err(err);
     };
     // read under another spelling, the name could be another item's
-    let entry = crate::platform::try_exact(&dir.join(name))?;
+    let entry =
+        crate::platform::try_exact(&dir.join(name)).map_err(|e| format!("{}: {e}", p.display()))?;
     match std::fs::symlink_metadata(&entry) {
         // a folder that could not be entered is the error `cd` gave
         Ok(_) if std::fs::metadata(&entry).is_ok_and(|m| m.is_dir()) => Err(err),

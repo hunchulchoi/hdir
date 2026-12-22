@@ -66,7 +66,12 @@ pub enum Landing {
 /// [`crate::cmdline::reach`], and for a file its name as the disk spells it
 /// and whether it is hidden. Reads the disk: run it off the UI thread.
 pub fn land(cwd: &Path, path: &Path) -> Result<Landing, String> {
-    Ok(match crate::cmdline::reach(cwd, path)? {
+    landing(crate::cmdline::reach(cwd, path)?)
+}
+
+/// What [`land`] makes of the answer of [`crate::cmdline::reach`].
+pub fn landing(reached: Reached) -> Result<Landing, String> {
+    Ok(match reached {
         Reached::Dir(d) => Landing::Dir(d),
         Reached::Entry { dir, name } => entry_landing(dir, &name)?,
         Reached::Missing { dir, name, err } => Landing::Missing { dir, name, err },

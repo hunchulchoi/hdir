@@ -8,18 +8,17 @@
 //! not there goes to its folder with the note "없음: name".
 
 use super::*;
-use crate::cmdline::Reached;
 use crate::goto::Landing;
 use std::sync::mpsc::RecvTimeoutError;
 
-/// The latest `cd`, its look-up not answered yet. An older one is forgotten
-/// (its receiver dropped); only its thread stays, see [`CD_LOOKUPS`].
+/// A `cd` whose look-up has not answered yet. It is forgotten (its receiver
+/// dropped) at the next input; only its thread stays, see [`CD_LOOKUPS`].
 pub(super) struct CdPending {
-    rx: Receiver<Result<Reached, String>>,
+    rx: Receiver<Result<Landing, String>>,
     panel: usize,
     spot: Spot,
-    /// Another place was asked for since: the answer is not wanted.
-    void: bool,
+    /// The folder load that was running when `cd` was typed: older than it.
+    older: Option<u64>,
 }
 
 /// Where a panel was when a lookup started: the answer is for that place.
@@ -45,11 +44,12 @@ impl App {
 
     /// The panel is not where the lookup began, or is on its way somewhere
     /// else: the answer would pull it back. Says so and returns true.
-    fn goto_is_stale(&mut self, idx: usize, spot: &Spot) -> bool {
+    /// `older` is a load that does not count.
+    fn goto_is_stale(&mut self, idx: usize, spot: &Spot, older: Option<u64>) -> bool {
         let leaving = self.panels[idx]
             .loading
             .as_ref()
-            .is_some_and(|r| r.kind != LoadKind::Reload);
+            .is_some_and(|r| r.kind != LoadKind::Reload && Some(r.id) != older);
         if self.spot(idx) == *spot && !leaving {
             return false;
         }
@@ -65,41 +65,59 @@ impl App {
     /// `cd path`: look it up on a worker and wait [`App::cd_wait`] for the
     /// answer, so that a key typed next finds the folder already chosen. A
     /// disk that takes longer is not waited for: the answer is applied by
-    /// [`App::tick_cd`]. Its own slot, not the task one: `cd` works while a
-    /// file task runs. A newer `cd` replaces one still waited for: whoever
-    /// typed a dead drive by mistake goes elsewhere at once.
+    /// [`App::tick_cd`], unless the user does anything first
+    /// ([`App::cancel_cd_on_input`]). Its own thread, not the task slot: `cd`
+    /// works while a file task runs.
     pub(super) fn cd_to_path(&mut self, cwd: PathBuf, path: PathBuf) {
         let idx = self.active;
         if self.cd_running.load(Ordering::SeqCst) >= CD_LOOKUPS {
-            self.void_cd(idx);
-            self.status = Some(busy_note().into());
+            self.status = Some(
+                crate::i18n::t(
+                    "앞서 연 곳들이 아직 응답하지 않음",
+                    "Earlier places have not answered yet",
+                )
+                .into(),
+            );
             return;
         }
-        self.cd_pending = None;
-        let spot = self.spot(idx);
         let (tx, rx) = mpsc::channel();
         let lookup = Arc::clone(&self.cd_lookup);
         self.cd_running.fetch_add(1, Ordering::SeqCst);
         let running = WalkerGuard(Arc::clone(&self.cd_running));
-        std::thread::spawn(move || {
+        let started = (self.cd_spawn)(Box::new(move || {
             // (dropped in the reverse order, also by a panic: the place is
             // free before the receiver can tell that the look-up ended)
             let tx = tx;
             let running = running;
-            let res = lookup(&cwd, &path);
+            let res = lookup(&cwd, &path).and_then(crate::goto::landing);
             drop(running);
             let _ = tx.send(res);
-        });
+        }));
+        if let Err(e) = started {
+            self.status = Some(format!("{}: {e}", lookup_died_note()));
+            return;
+        }
         match rx.recv_timeout(self.cd_wait) {
             Ok(res) => self.apply_cd(idx, res),
             Err(RecvTimeoutError::Timeout) => {
+                // what was asked for before must not arrive over it
+                self.cancel_pair();
+                self.goto_void = matches!(
+                    self.task.as_ref().map(|t| &t.kind),
+                    Some(BgKind::LocalGoto { panel, .. } | BgKind::RemoteCd { panel, .. })
+                        if *panel == idx
+                );
                 self.cd_pending = Some(CdPending {
                     rx,
                     panel: idx,
-                    spot,
-                    void: false,
+                    spot: self.spot(idx),
+                    older: self.panels[idx]
+                        .loading
+                        .as_ref()
+                        .filter(|r| r.kind != LoadKind::Reload)
+                        .map(|r| r.id),
                 });
-                self.status = Some(moving_note().into());
+                self.status = Some(cd_waiting_note().into());
             }
             Err(RecvTimeoutError::Disconnected) => self.status = Some(lookup_died_note().into()),
         }
@@ -118,44 +136,98 @@ impl App {
         let Some(pending) = self.cd_pending.take() else {
             return false;
         };
-        if self.goto_is_stale(pending.panel, &pending.spot) {
+        // (changes without input: a watcher, the end of a job)
+        if self.goto_is_stale(pending.panel, &pending.spot, pending.older) {
             return true;
         }
-        if self.status.as_deref() == Some(moving_note()) {
-            self.status = None;
-        }
+        self.clear_cd_note();
         match res {
-            _ if pending.void => {}
             Some(res) => self.apply_cd(pending.panel, res),
             None => self.status = Some(lookup_died_note().into()),
         }
         true
     }
 
-    /// Panel `idx` was asked to go somewhere else: a `cd` of its own that is
-    /// still looking is not applied.
-    pub(super) fn void_cd(&mut self, idx: usize) {
-        if let Some(pending) = self.cd_pending.as_mut().filter(|p| p.panel == idx) {
-            pending.void = true;
+    /// The user does something: a `cd` still waited for is given up, so that
+    /// its answer never moves the panel under their hands. One that has
+    /// answered is applied first. True when one was given up.
+    pub(super) fn cancel_cd_on_input(&mut self) -> bool {
+        self.tick_cd();
+        let cancelled = self.cd_pending.take().is_some();
+        if cancelled {
+            self.status = Some(cd_cancelled_note().into());
+        }
+        cancelled
+    }
+
+    /// [`App::cancel_cd_on_input`] for input that nothing else is done with;
+    /// true when the screen needs a redraw.
+    pub(super) fn cancel_cd_on_click(&mut self) -> bool {
+        let waited = self.cd_pending.is_some();
+        self.cancel_cd_on_input();
+        waited
+    }
+
+    /// After the input that gave a `cd` up: it is said, unless the input had
+    /// something of its own to say (clearing the line, as Esc does, is not).
+    pub(super) fn say_cd_cancelled(&mut self) {
+        if self.status.is_none() {
+            self.status = Some(cd_cancelled_note().into());
+        }
+    }
+
+    /// Panel `idx` changed its place with no key pressed (a server reached):
+    /// its `cd` is given up.
+    pub(super) fn drop_cd(&mut self, idx: usize) {
+        if self.cd_pending.as_ref().is_some_and(|p| p.panel == idx) {
+            self.cd_pending = None;
+            self.clear_cd_note();
+        }
+    }
+
+    /// The load `id` of panel `idx` is done: if it is older than the waiting
+    /// `cd`, where it led is where that `cd` now starts from.
+    pub(super) fn cd_load_ended(&mut self, idx: usize, id: u64) {
+        let spot = self.spot(idx);
+        if let Some(p) = self
+            .cd_pending
+            .as_mut()
+            .filter(|p| p.panel == idx && p.older == Some(id))
+        {
+            p.spot = spot;
+            p.older = None;
+        }
+    }
+
+    fn clear_cd_note(&mut self) {
+        if self.status.as_deref() == Some(cd_waiting_note()) {
+            self.status = None;
         }
     }
 
     /// What `cd` does with what its path leads to.
-    fn apply_cd(&mut self, idx: usize, res: Result<Reached, String>) {
+    fn apply_cd(&mut self, idx: usize, res: Result<Landing, String>) {
         match res {
-            Ok(Reached::Dir(dir)) => self.cd_enter(idx, dir),
-            // `cd file`: the file's folder, the cursor on the file (what the
-            // folder calls it is read on a worker)
-            Ok(Reached::Entry { dir, name }) => {
-                self.spawn_goto_for(idx, move || crate::goto::entry_landing(dir, &name))
-            }
-            Ok(Reached::Missing { err, .. }) | Err(err) => self.status = Some(err),
+            Ok(Landing::Dir(dir)) => self.cd_enter(idx, dir),
+            // `cd file`: the file's folder, the cursor on the file
+            Ok(Landing::Entry { dir, name, hidden }) => self.go_local_entry(idx, dir, name, hidden),
+            Ok(Landing::Missing { err, .. }) | Err(err) => self.status = Some(err),
         }
     }
 
     #[cfg(test)]
     pub(super) fn cd_running(&self) -> usize {
         self.cd_running.load(Ordering::SeqCst)
+    }
+
+    /// Block until the look-up has answered; the answer stays to be taken.
+    #[cfg(test)]
+    pub(super) fn cd_await_answer(&mut self) {
+        let pending = self.cd_pending.as_mut().expect("a cd waits");
+        let res = pending.rx.recv_timeout(Duration::from_secs(5));
+        let (tx, rx) = mpsc::channel();
+        tx.send(res.expect("an answer")).unwrap();
+        pending.rx = rx;
     }
 
     #[cfg(test)]
@@ -205,26 +277,17 @@ impl App {
         &mut self,
         lookup: impl FnOnce() -> Result<Landing, String> + Send + 'static,
     ) {
-        self.spawn_goto_for(self.active, lookup);
-    }
-
-    /// [`App::spawn_local_goto`] for panel `idx`.
-    fn spawn_goto_for(
-        &mut self,
-        idx: usize,
-        lookup: impl FnOnce() -> Result<Landing, String> + Send + 'static,
-    ) {
-        self.void_cd(idx);
         // Only the one task slot is checked, on purpose: a file job running
         // does not stop going to a path.
         if self.task.is_some() {
             self.status = Some(busy_note().into());
             return;
         }
+        self.goto_void = false;
         self.task = Some(BgTask::spawn(
             BgKind::LocalGoto {
-                panel: idx,
-                spot: self.spot(idx),
+                panel: self.active,
+                spot: self.spot(self.active),
             },
             move || BgResult::LocalGoto(lookup()),
         ));
@@ -238,8 +301,11 @@ impl App {
         spot: &Spot,
         res: Result<Landing, String>,
     ) {
+        if std::mem::take(&mut self.goto_void) {
+            return;
+        }
         self.status = None;
-        if self.goto_is_stale(idx, spot) {
+        if self.goto_is_stale(idx, spot, None) {
             return;
         }
         match res {
@@ -311,6 +377,7 @@ impl App {
             return;
         }
         let sess = Arc::clone(&session);
+        self.goto_void = false;
         self.task = Some(BgTask::spawn(
             BgKind::RemoteCd {
                 panel: self.active,
@@ -334,7 +401,7 @@ impl App {
         spot: &Spot,
         res: Result<remote_ops::Goto, String>,
     ) {
-        if self.goto_is_stale(panel, spot) {
+        if std::mem::take(&mut self.goto_void) || self.goto_is_stale(panel, spot, None) {
             return;
         }
         let same = self.panels[panel]
@@ -391,6 +458,17 @@ fn moving_note() -> &'static str {
 
 fn busy_note() -> &'static str {
     crate::i18n::t("작업 진행 중", "Operation in progress")
+}
+
+fn cd_waiting_note() -> &'static str {
+    crate::i18n::t(
+        "이동 중… (아무 키나 누르면 취소)",
+        "Moving… (any key cancels)",
+    )
+}
+
+fn cd_cancelled_note() -> &'static str {
+    crate::i18n::t("이동 취소", "Move cancelled")
 }
 
 fn lookup_died_note() -> &'static str {

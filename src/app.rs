@@ -9,7 +9,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 
 use crate::assoc::{self, AssocRule, DefaultAction, RunMode};
 use crate::cmdline::{self, CdTarget, CmdEvent, CmdLine, History, LocationCmd};
@@ -2106,8 +2108,14 @@ pub struct App {
     pub place_check: PlaceCheck,
     pub cd_lookup: CdLookup,
     pub cd_wait: Duration,
-    /// The latest `cd` still looking its path up, if any.
+    /// Starts the thread of a `cd` look-up.
+    pub cd_spawn: ZoxSpawn,
+    /// The `cd` still looking its path up, if any: until the user does
+    /// something else.
     cd_pending: Option<goto_glue::CdPending>,
+    /// The goto or remote `cd` in [`BgTask`] is older than a `cd` that
+    /// waits (or waited): its answer is not wanted.
+    goto_void: bool,
     /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
     cd_running: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about a hotlist pair: (request id, left listable, right
@@ -2534,7 +2542,9 @@ impl App {
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
             cd_pending: None,
+            goto_void: false,
             cd_running: Arc::default(),
+            cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
             cd_lookup: Arc::new(cmdline::reach),
             // (tests take the answer at once however slow the machine is; one
             // that is about the waiting sets its own)
@@ -5969,6 +5979,20 @@ impl App {
                 self.handle_key(key);
                 true
             }
+            // (nothing else is done with these, but they are the user's)
+            Event::Paste(_) => self.cancel_cd_on_click(),
+            Event::Mouse(m)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(_)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) =>
+            {
+                self.cancel_cd_on_click()
+            }
             // a key let go is activity too: a red question counts it
             Event::Key(_) => {
                 self.note_release();
@@ -5985,6 +6009,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // (a modifier alone does nothing yet)
+        let cancelled = key.kind != KeyEventKind::Release
+            && !matches!(key.code, KeyCode::Modifier(_))
+            && self.cancel_cd_on_input();
+        self.handle_user_key(key);
+        if cancelled {
+            self.say_cd_cancelled();
+        }
+    }
+
+    fn handle_user_key(&mut self, key: KeyEvent) {
         // the keyboard protocol reports some keys otherwise than the old way
         // did: bring them to the old form here, once
         // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
@@ -7890,6 +7925,7 @@ impl App {
     }
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
+        self.drop_cd(idx);
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
@@ -7947,6 +7983,7 @@ impl App {
     }
 
     fn switch_local(&mut self, idx: usize) {
+        self.drop_cd(idx);
         self.connecting[idx] = None;
         self.pending_master.retain(|j| j.idx != idx);
         if self.panels[idx].location.is_archive() {
@@ -12271,9 +12308,6 @@ impl App {
 
     /// Hand a panel's pending load request to the background loader.
     fn dispatch(&mut self, idx: usize, req: LoadRequest) {
-        if req.kind != LoadKind::Reload {
-            self.void_cd(idx);
-        }
         let hidden = self.panels[idx].show_hidden;
         // Local panels use the loader's default reader; remote ones list over
         // ssh, archives from their entry list. A request may read from
@@ -12334,6 +12368,7 @@ impl App {
             let before_real = self.panels[idx].real_cwd();
             if self.panels[idx].finish_load(res) {
                 changed = true;
+                self.cd_load_ended(idx, id);
                 // only a change of real folder counts: going into an archive,
                 // around in it and out again is not a trip somewhere else
                 if self.panels[idx].real_cwd() != before_real {
@@ -32362,6 +32397,36 @@ mod tests {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
+        }
+
+        #[test]
+        fn a_server_reached_and_left_again_drops_a_waiting_cd() {
+            let (t, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            app.cd_wait = Duration::ZERO;
+            app.cd_lookup = Arc::new(move |cwd, p| {
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                crate::cmdline::reach(cwd, p)
+            });
+            submit(&mut app, "cd adir");
+            assert!(app.cd_waiting());
+            // (no key from here on)
+            app.connect_by_name(0, "prod", None);
+            wait_remote(&mut app);
+            assert!(app.panels[0].location.is_remote());
+            assert!(!app.cd_waiting());
+            app.switch_local(0);
+            release.send(()).unwrap();
+            let start = Instant::now();
+            while app.cd_running() > 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "no end");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            wait_remote(&mut app);
+            assert_eq!(app.panels[0].cwd, root);
+            drop(t);
         }
 
         #[test]
