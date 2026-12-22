@@ -72,15 +72,19 @@ jobs:
     # the oldest C library the package is for
     container: rockylinux/rockylinux:9
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash # with pipefail
     steps:
       - name: tools
         run: dnf install -yq gcc git rpm-build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
+      # not dtolnay/rust-toolchain: the image sets no PATH, and what an action
+      # adds to it would be all there is
+      - name: rust
+        run: curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
       - name: version
         id: version
         env:
@@ -94,7 +98,9 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: build
-        run: cargo build --release --locked
+        run: |
+          . "${CARGO_HOME:-$HOME/.cargo}/env"
+          cargo build --release --locked
       - name: package
         env:
           VERSION: ${{ steps.version.outputs.version }}
