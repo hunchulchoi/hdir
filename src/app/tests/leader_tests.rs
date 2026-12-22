@@ -605,3 +605,66 @@ fn backslash_x_n_asks_for_a_new_file_name() {
         app.status
     );
 }
+
+// ---- F keys in the menu ----
+
+#[test]
+fn menu_digits_do_what_the_f_keys_do() {
+    let (_t, mut app) = fixture();
+    cursor_to(&mut app, "f.txt");
+    leader(&mut app);
+    keys(&mut app, "5");
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::Transfer { .. }))
+    ));
+    press(&mut app, KeyCode::Esc);
+    leader(&mut app);
+    keys(&mut app, "7");
+    assert!(matches!(app.dialog, Some((_, PendingAction::Mkdir { .. }))));
+}
+
+#[test]
+fn a_repeat_of_the_menu_key_does_not_type_into_the_box_it_opened() {
+    let (_t, mut app) = fixture();
+    leader(&mut app);
+    keys(&mut app, "7");
+    let before = draw_text(&mut app, 80, 24);
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Char('7'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(draw_text(&mut app, 80, 24), before);
+}
+
+#[test]
+fn shift_d_reported_as_a_small_letter_with_shift_is_the_capital_entry() {
+    let (_t, mut app) = fixture();
+    cursor_to(&mut app, "f.txt");
+    leader(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        app.dialog,
+        Some((_, PendingAction::DeletePermanent { .. }))
+    ));
+}
+
+#[test]
+fn delete_for_good_from_the_menu_is_refused_in_an_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    super::archive_app::make_zip(&src.join("a.zip"));
+    let mut app = App::new(src.clone(), src);
+    settle(&mut app);
+    cursor_to(&mut app, "a.zip");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    for k in ["D", "8", "xo"] {
+        app.status = None;
+        leader(&mut app);
+        keys(&mut app, k);
+        assert!(app.dialog.is_none() && app.status.is_some(), "{k}");
+    }
+}

@@ -509,14 +509,71 @@ pub fn render_box(
     empty_note: &str,
     theme: &Theme,
 ) {
+    render_box_with_head(frame, title, hint, ("", &[]), items, empty_note, theme);
+}
+
+/// `items` run one after another under the tag `tag`, wrapped to `width`:
+/// each line holds the `(key, label)` pairs that fit after the tag's column.
+fn flow<'a>(
+    tag: &str,
+    items: &'a [(String, String)],
+    width: usize,
+) -> Vec<Vec<&'a (String, String)>> {
+    let mut lines: Vec<Vec<&(String, String)>> = Vec::new();
+    let mut used = 0;
+    for item in items {
+        let w = item.0.width() + 1 + item.1.width();
+        match lines.last_mut() {
+            Some(line) if used + GAP + w <= width => {
+                line.push(item);
+                used += GAP + w;
+            }
+            _ => {
+                lines.push(vec![item]);
+                used = tag.width() + GAP + w;
+            }
+        }
+    }
+    lines
+}
+
+/// [`render_box`] with a compact block above the columns: `head` is its tag
+/// and its `(key, label)` pairs, set side by side.
+pub fn render_box_with_head(
+    frame: &mut Frame,
+    title: &str,
+    hint: &str,
+    head: (&str, &[(String, String)]),
+    items: &[(String, String)],
+    empty_note: &str,
+    theme: &Theme,
+) {
     let area = frame.area();
-    let max_rows = usize::from(area.height.saturating_sub(3)).min(MAX_ROWS);
     let inner_w = usize::from(area.width.saturating_sub(2));
+    let mut max_rows = usize::from(area.height.saturating_sub(3)).min(MAX_ROWS);
+    let (tag, head) = head;
+    let mut head_lines = flow(tag, head, inner_w);
+    head_lines.truncate(max_rows);
+    max_rows -= head_lines.len();
+    let head_w = head_lines
+        .iter()
+        .map(|l| {
+            tag.width()
+                + l.iter()
+                    .map(|(k, v)| GAP + k.width() + 1 + v.width())
+                    .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
     let arranged = arrange(items, inner_w, max_rows);
-    let (content_w, rows) = if items.is_empty() {
+    let empty = items.is_empty() && head.is_empty();
+    let (content_w, rows) = if empty {
         (empty_note.width(), 1)
     } else {
-        (arranged.width(), arranged.rows)
+        (
+            arranged.width().max(head_w),
+            arranged.rows + head_lines.len(),
+        )
     };
     let title = format!(" {title} ");
     let mut hint = hint.to_string();
@@ -542,7 +599,21 @@ pub fn render_box(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let lines: Vec<Line> = if items.is_empty() {
+    let mut lines: Vec<Line> = head_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let lead = if i == 0 { tag } else { "" };
+            let mut spans = vec![Span::styled(fit_width(lead, tag.width()), accent)];
+            for (k, v) in l {
+                spans.push(Span::styled(" ".repeat(GAP), base));
+                spans.push(Span::styled(k.clone(), accent));
+                spans.push(Span::styled(format!(" {v}"), base));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    let body: Vec<Line> = if empty {
         vec![Line::styled(
             fit_width(empty_note, inner.width.into()),
             base,
@@ -569,6 +640,7 @@ pub fn render_box(
             })
             .collect()
     };
+    lines.extend(body);
     frame.render_widget(Paragraph::new(lines).style(base), inner);
 }
 

@@ -45762,6 +45762,63 @@ mod tests {
         }
 
         #[test]
+        fn keys_typed_ahead_or_held_do_not_answer_the_delete_question_of_8() {
+            let (t, _h, mut app, _f) = env();
+            app.palette_settle = Duration::from_secs(3600);
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Char('\\'));
+            press(&mut app, KeyCode::Char('8'));
+            assert!(app.dialog.is_some(), "{:?}", app.status);
+            app.burst = true;
+            press(&mut app, KeyCode::Char('y'));
+            press(&mut app, KeyCode::Enter);
+            app.burst = false;
+            assert!(
+                app.dialog.is_some() && app.job.is_none(),
+                "pasted keys are dropped"
+            );
+            for _ in 0..3 {
+                press(&mut app, KeyCode::Char('8'));
+            }
+            app.handle_key(KeyEvent::new_with_kind(
+                KeyCode::Char('8'),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ));
+            assert!(app.dialog.is_some() && app.job.is_none(), "8 is no answer");
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[test]
+        fn keys_typed_ahead_or_held_do_not_answer_the_red_question_of_shift_d() {
+            let (t, _h, mut app, _f) = env();
+            app.palette_settle = Duration::ZERO;
+            app.palette_paste_gap = Duration::ZERO;
+            cursor_to(&mut app, "f.txt");
+            press(&mut app, KeyCode::Char('\\'));
+            press(&mut app, KeyCode::Char('D'));
+            let (_, _, danger) = confirm_parts(&app);
+            assert!(danger, "the red question");
+            for _ in 0..3 {
+                press(&mut app, KeyCode::Char('D'));
+            }
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.dialog.is_none() && app.job.is_none(),
+                "Cancel is the default"
+            );
+            press(&mut app, KeyCode::Char('\\'));
+            press(&mut app, KeyCode::Char('D'));
+            calm(&mut app);
+            app.burst = true;
+            press(&mut app, KeyCode::Char('y'));
+            press(&mut app, KeyCode::Enter);
+            app.burst = false;
+            assert!(app.dialog.is_some() && app.job.is_none());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[test]
         fn a_reload_under_the_open_question_does_not_change_what_is_deleted() {
             let (t, _h, mut app, _f) = env();
             let root = t.path().to_path_buf();
