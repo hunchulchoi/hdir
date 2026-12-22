@@ -1158,7 +1158,8 @@ mod tests {
             assert!(status.status.success(), "mklink: {status:?}");
         };
         mklink(plain.join("link"));
-        mklink(plain.join("sub/deep/link2"));
+        // cmd reads `/deep` as a switch: the path must use backslashes
+        mklink(plain.join("sub").join("deep").join("link2"));
         let (rows, end) = count(&r, 2);
         assert!(matches!(end, Msg::End { error: None, .. }));
         assert_eq!(by_name(&rows, "target").size, 50_000);
