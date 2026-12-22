@@ -27,6 +27,7 @@ use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::winit_keys;
 use crate::app::App;
+use crate::term;
 
 /// Initial size in cells.
 const COLS: u16 = 100;
@@ -100,6 +101,11 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
 /// The caller has already called [`App::configure`].
 pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
+    // Ctrl+C in the shell that started the window, a kill, a hangup: they
+    // close it like the terminal front end, rather than end the process with
+    // hook commands left running. Windows: none of this is caught, Ctrl+C in
+    // the console ends hdir-gui at once, and the hooks end with their jobs
+    let caught = term::SignalsCaught::new();
     let mut gui = Gui {
         app,
         fonts: Some(fonts),
@@ -114,8 +120,29 @@ pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
         next_tick: Instant::now(),
         error: None,
     };
-    event_loop.run_app(&mut gui)?;
+    let ran = event_loop.run_app(&mut gui);
+    // the wait for uploads after this can be cut short by a second signal
+    // (an unwind out of the loop drops it too)
+    drop(caught);
+    ran?;
     gui.error.map_or(Ok(()), Err)
+}
+
+/// Hands `events` to `handle` until `stop` says so: once hdir is ending, no
+/// key may answer a question. True when one of them changed something.
+fn handle_until<E>(
+    events: impl IntoIterator<Item = E>,
+    stop: impl Fn() -> bool,
+    mut handle: impl FnMut(E) -> bool,
+) -> bool {
+    let mut changed = false;
+    for e in events {
+        if stop() {
+            break;
+        }
+        changed |= handle(e);
+    }
+    changed
 }
 
 struct Gui<'a> {
@@ -183,10 +210,10 @@ impl Gui<'_> {
     }
 
     fn feed(&mut self, events: Vec<Event>) {
-        for e in events {
-            if self.app.handle_event(e) {
-                self.redraws.changed();
-            }
+        if handle_until(events, term::termination_requested, |e| {
+            self.app.handle_event(e)
+        }) {
+            self.redraws.changed();
         }
     }
 
@@ -439,7 +466,18 @@ impl ApplicationHandler for Gui<'_> {
         }
     }
 
+    /// The last call of the loop. On macOS the app menu's Quit ends the
+    /// process without `run_app` returning: this is all that still runs.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::preview_hook::kill_live();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if term::termination_requested() {
+            self.app.terminate();
+            event_loop.exit();
+            return;
+        }
         if self.error.is_some() {
             return;
         }
@@ -468,5 +506,29 @@ impl ApplicationHandler for Gui<'_> {
         }
         let wake = self.redraws.wake(now, self.next_tick);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn nothing_is_handled_once_the_end_was_asked_for() {
+        let seen = Cell::new(0);
+        // the end is asked for while the first of three is handled
+        let changed = handle_until(
+            [1, 2, 3],
+            || seen.get() > 0,
+            |_| {
+                seen.set(seen.get() + 1);
+                true
+            },
+        );
+        assert!(changed);
+        assert_eq!(seen.get(), 1);
+        assert!(!handle_until([1], || true, |_| panic!("not handled")));
+        assert!(!handle_until([1, 2], || false, |_| false));
     }
 }

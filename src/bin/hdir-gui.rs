@@ -37,5 +37,7 @@ fn run(app: &mut hdir::app::App) -> anyhow::Result<()> {
     // worker's panic prints to the console at once instead of after the run
     // a panic in the window code is an error like any other, so `startup::finish`
     // (favourites, uploads, the cwd file) still runs
-    hdir::gui::guard::guarded(|| window::run(app, fonts))
+    // hook commands do not end with the window by themselves (unix: their own
+    // process groups)
+    hdir::gui::guard::guarded_then(|| window::run(app, fonts), hdir::preview_hook::kill_live)
 }
