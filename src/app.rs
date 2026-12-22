@@ -2727,8 +2727,24 @@ impl App {
         if let Some(s) = config::warning_summary(&self.settings.warnings) {
             self.status = Some(s);
         }
+        let unsaved = self.restore.report.as_deref();
+        let unsaved = unsaved.and_then(crate::restore::take_report);
+        if let Some(e) = &unsaved {
+            let note = crate::tr!(
+                "마지막 위치를 저장하지 못했습니다: {e}",
+                "The last place was not saved: {e}"
+            );
+            self.status = Some(match self.status.take() {
+                Some(s) => format!("{note} · {s}"),
+                None => note,
+            });
+        }
         // a warning needs to be read: it wins over the start screen
-        if self.splash_wanted && self.settings.splash && self.settings.warnings.is_empty() {
+        if self.splash_wanted
+            && self.settings.splash
+            && self.settings.warnings.is_empty()
+            && unsaved.is_none()
+        {
             self.show_splash(crate::splash::SHOW_FOR);
         }
     }
@@ -3558,6 +3574,11 @@ impl App {
         if !self.settings.restore.applies(run.program) {
             return;
         }
+        let swept = dir.clone();
+        // nobody waits for it; a thread that cannot start leaves the files
+        let _ = std::thread::Builder::new()
+            .name("hdir-restore-sweep".into())
+            .spawn(move || crate::restore::sweep_stale(&swept, std::time::SystemTime::now()));
         let Some(saved) = crate::restore::load(&dir) else {
             return;
         };
