@@ -3848,3 +3848,69 @@ mod acl_tests {
         ));
     }
 }
+
+/// Raise this process's soft limit of open files towards its hard limit
+/// (HDIR-267). macOS gives 256 to a program started by launchd or over ssh,
+/// which the walkers, the folder watch and the preview workers can use up
+/// together: a file that cannot be opened is then skipped, so a search is
+/// cut short without saying why. Never lowers it. The new soft limit, or
+/// `None` when it was left as it was. Not on Windows (no such limit).
+#[cfg(unix)]
+pub fn raise_open_file_limit() -> Option<u64> {
+    // macOS refuses a soft limit above OPEN_MAX even when the hard one is
+    // "unlimited"; 10240 is also its usual kern.maxfilesperproc
+    const CAP: u64 = 10240;
+    let mut r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a plain call with a valid out pointer
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
+        return None;
+    }
+    // (rlim_t is u32 on some 32-bit systems)
+    #[allow(clippy::unnecessary_cast)]
+    let (soft, hard) = (r.rlim_cur as u64, r.rlim_max as u64);
+    let want = hard.min(CAP);
+    if soft >= want {
+        return None;
+    }
+    r.rlim_cur = want as libc::rlim_t;
+    // SAFETY: as above; a refused value leaves the limit as it was
+    (unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) } == 0).then_some(want)
+}
+
+#[cfg(not(unix))]
+pub fn raise_open_file_limit() -> Option<u64> {
+    None
+}
+
+/// The unit tests run hundreds of tests at once in one process, each with
+/// its own temporary folder and walker threads: they get the same raised
+/// limit before any of them starts (`cargo test` has no hook for this).
+#[cfg(all(test, unix))]
+mod raise_for_tests {
+    extern "C" fn raise() {
+        super::raise_open_file_limit();
+    }
+
+    #[used]
+    #[cfg_attr(
+        target_vendor = "apple",
+        unsafe(link_section = "__DATA,__mod_init_func")
+    )]
+    #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+    static RAISE: extern "C" fn() = raise;
+
+    #[test]
+    fn the_unit_tests_start_with_the_raised_limit() {
+        let mut r = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) }, 0);
+        #[allow(clippy::unnecessary_cast)]
+        let (soft, hard) = (r.rlim_cur as u64, r.rlim_max as u64);
+        assert!(soft >= hard.min(1024), "soft {soft}, hard {hard}");
+    }
+}
