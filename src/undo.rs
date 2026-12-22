@@ -34,6 +34,12 @@ pub enum UndoOp {
         dir: PathBuf,
         pairs: Vec<(String, String)>,
     },
+    /// The same for the files of a list, in many folders below `root`. Undo is
+    /// one step as well.
+    BatchRenameIn {
+        root: PathBuf,
+        groups: Vec<crate::rename::Group>,
+    },
     /// An empty file made with Shift+F7; undo removes it only while empty.
     NewFile {
         path: PathBuf,
@@ -79,6 +85,10 @@ impl UndoOp {
             UndoOp::Move { pairs, .. } => (None, pairs.iter().map(|(_, to)| to.clone()).collect()),
             UndoOp::BatchRename { dir, pairs } => {
                 (None, pairs.iter().map(|(_, to)| dir.join(to)).collect())
+            }
+            UndoOp::BatchRenameIn { groups, .. } => {
+                let new = groups.iter().flat_map(|g| g.paths().map(|(_, to)| to));
+                (None, new.collect())
             }
             UndoOp::RemoteNewFile { session, path } | UndoOp::RemoteMkdir { session, path } => {
                 (Some(&session.name), vec![path.clone()])
@@ -163,6 +173,9 @@ pub struct UndoApplied {
     /// Files left under another name that could not be put back:
     /// `(name now, original name)`. The app shows them in a dialog.
     pub stranded: Vec<(String, String)>,
+    /// Files of a batch rename that are back: `(from, to)` paths. A list of
+    /// found files follows them.
+    pub put_back: Vec<(PathBuf, PathBuf)>,
 }
 
 fn apply_with(
@@ -172,6 +185,7 @@ fn apply_with(
 ) -> UndoApplied {
     let done = |message| UndoApplied {
         stranded: Vec::new(),
+        put_back: Vec::new(),
         message,
         retry: None,
     };
@@ -210,6 +224,10 @@ fn apply_with(
             })
         }
         UndoOp::BatchRename { dir, pairs } => undo_batch_rename(dir, pairs),
+        UndoOp::BatchRenameIn { root, groups } => {
+            let fold = crate::rename::Rules::default().fold_case;
+            undo_groups_with(&root, groups, &|d, ps| crate::rename::apply(d, ps, fold))
+        }
         // Nothing to reverse. This press is spent on saying so; the next one
         // reaches whatever was done before.
         UndoOp::PermanentDelete { count, partial } if partial > 0 => done(Err(crate::tr!(
@@ -308,6 +326,7 @@ fn apply_with(
                 });
             UndoApplied {
                 stranded: Vec::new(),
+                put_back: Vec::new(),
                 message: Err(msg),
                 retry,
             }
@@ -335,61 +354,121 @@ fn undo_batch_rename(dir: PathBuf, pairs: Vec<(String, String)>) -> UndoApplied 
     undo_batch_rename_with(dir, pairs, &|d, ps| crate::rename::apply(d, ps, fold))
 }
 
-type BatchFn<'a> = &'a dyn Fn(&Path, &[(String, String)]) -> Result<(), crate::rename::BatchError>;
+use crate::rename::ApplyFn;
 
-fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: BatchFn) -> UndoApplied {
+fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: ApplyFn) -> UndoApplied {
+    batch_undone(put_batch_back(&dir, pairs, run))
+}
+
+/// Every folder by itself: what cannot be put back in one does not keep the
+/// others from it.
+fn undo_groups_with(root: &Path, groups: Vec<crate::rename::Group>, run: ApplyFn) -> UndoApplied {
+    let mut sum = BatchBack::default();
+    for g in groups {
+        let b = put_batch_back(&g.dir, g.pairs, run);
+        let shown = |n: &String| crate::rename::shown(root, &g.dir, n);
+        sum.all += b.all;
+        sum.skipped += b.skipped;
+        sum.failed.extend(b.failed.iter().map(shown));
+        let told = |e: String| crate::rename::in_folder(root, &g.dir, &e);
+        sum.first_err = sum.first_err.or(b.first_err.map(told));
+        sum.stuck = sum.stuck.or(b.stuck.map(told));
+        let left = b.stranded.iter().map(|(n, w)| (shown(n), shown(w)));
+        sum.stranded.extend(left);
+        sum.put_back.extend(b.put_back);
+    }
+    batch_undone(sum)
+}
+
+/// What came of putting a batch back.
+#[derive(Default)]
+struct BatchBack {
+    /// The renamed files that were still there, and those that were not.
+    all: usize,
+    skipped: usize,
+    /// Names (from before) that could not be put back.
+    failed: Vec<String>,
+    first_err: Option<String>,
+    /// Files were left under another name: why.
+    stuck: Option<String>,
+    stranded: Vec<(String, String)>,
+    /// `(from, to)` of the files that are back.
+    put_back: Vec<(PathBuf, PathBuf)>,
+}
+
+fn put_batch_back(dir: &Path, pairs: Vec<(String, String)>, run: ApplyFn) -> BatchBack {
     let total = pairs.len();
     // (old, new) of the renamed files that are still there
-    let (here, gone): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(_, new)| {
-        crate::platform::join_exact(&dir, std::ffi::OsStr::new(new))
-            .symlink_metadata()
-            .is_ok()
-    });
+    let here: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(_, new)| {
+            crate::platform::join_exact(dir, std::ffi::OsStr::new(new))
+                .symlink_metadata()
+                .is_ok()
+        })
+        .collect();
+    let mut out = BatchBack {
+        all: here.len(),
+        skipped: total - here.len(),
+        ..BatchBack::default()
+    };
     let back = |ps: &[(String, String)]| -> Vec<(String, String)> {
         ps.iter().map(|(o, n)| (n.clone(), o.clone())).collect()
     };
-    // files left under another name: nothing more is safe, show them
-    let stuck = |e: crate::rename::BatchError| UndoApplied {
-        message: Err(crate::tr!("되돌릴 수 없음: {}", "Cannot undo: {}", e.cause)),
-        retry: None,
-        stranded: e.stranded,
+    let paths = |(old, new): &(String, String)| (dir.join(new), dir.join(old));
+    if here.is_empty() {
+        return out;
+    }
+    let Err(e) = run(dir, &back(&here)) else {
+        out.put_back = here.iter().map(paths).collect();
+        return out;
     };
-    let mut failed: Vec<(String, String)> = Vec::new();
-    let mut first_err: Option<String> = None;
-    if !here.is_empty()
-        && let Err(e) = run(&dir, &back(&here))
-    {
-        if !e.rolled_back {
-            return stuck(e);
-        }
-        first_err = Some(e.message);
+    let mut stop = None;
+    if !e.rolled_back {
+        stop = Some((e.cause, e.stranded));
+    } else {
+        out.first_err = Some(e.message);
         // everything was put back: try them one by one
-        for (old, new) in here {
-            if let Err(e) = run(
-                &dir,
-                &back(std::slice::from_ref(&(old.clone(), new.clone()))),
-            ) {
-                if !e.rolled_back {
-                    return stuck(e);
+        for pair in here {
+            match run(dir, &back(std::slice::from_ref(&pair))) {
+                Ok(()) => out.put_back.push(paths(&pair)),
+                Err(e) if e.rolled_back => out.failed.push(pair.0),
+                Err(e) => {
+                    stop = Some((e.cause, e.stranded));
+                    break;
                 }
-                failed.push((old, new));
             }
         }
     }
-    let skipped = gone.len();
-    let all = total - skipped;
-    if all == 0 {
-        // nothing to put back: not a success
-        return UndoApplied {
-            message: Err(crate::tr!(
-                "되돌릴 것이 없음: 바뀐 파일 {skipped}개가 모두 사라짐",
-                "Nothing to undo: all {skipped} renamed files are gone"
-            )),
-            retry: None,
-            stranded: Vec::new(),
-        };
+    // files left under another name: nothing more is safe here, show them
+    if let Some((cause, stranded)) = stop {
+        out.stuck = Some(cause);
+        out.stranded = stranded;
     }
-    if failed.is_empty() {
+    out
+}
+
+/// What to say about it.
+fn batch_undone(b: BatchBack) -> UndoApplied {
+    let (all, skipped) = (b.all, b.skipped);
+    let message = if let Some(cause) = &b.stuck {
+        let mut msg = crate::tr!("되돌릴 수 없음: {cause}", "Cannot undo: {cause}");
+        if !b.failed.is_empty() {
+            let names = b.failed.join(", ");
+            msg.push_str(&crate::tr!(" · 안 됨: {names}", " · not undone: {names}"));
+        }
+        if !b.put_back.is_empty() {
+            let n = b.put_back.len();
+            msg.push_str(&crate::tr!(" · {n}개는 되돌림", " · {n} put back"));
+        }
+        Err(msg)
+    } else if all == 0 {
+        // nothing to put back: not a success
+        Err(crate::tr!(
+            "되돌릴 것이 없음: 바뀐 파일 {skipped}개가 모두 사라짐",
+            "Nothing to undo: all {skipped} renamed files are gone"
+        ))
+    } else if b.failed.is_empty() {
         let mut msg = crate::tr!(
             "되돌림: 이름 일괄 변경 {all}개",
             "Undone: batch rename of {all}"
@@ -400,26 +479,24 @@ fn undo_batch_rename_with(dir: PathBuf, pairs: Vec<(String, String)>, run: Batch
                 " ({skipped} gone, skipped)"
             ));
         }
-        return UndoApplied {
-            message: Ok(msg),
-            retry: None,
-            stranded: Vec::new(),
-        };
-    }
-    let ok = all - failed.len();
-    let names: Vec<&str> = failed.iter().map(|(old, _)| old.as_str()).collect();
-    let mut msg = crate::tr!(
-        "되돌림 일부 실패 ({ok}/{all}): {}",
-        "Undo partly failed ({ok}/{all}): {}",
-        names.join(", ")
-    );
-    if let Some(e) = first_err {
-        msg.push_str(&format!(" · {e}"));
-    }
+        Ok(msg)
+    } else {
+        let ok = all - b.failed.len();
+        let mut msg = crate::tr!(
+            "되돌림 일부 실패 ({ok}/{all}): {}",
+            "Undo partly failed ({ok}/{all}): {}",
+            b.failed.join(", ")
+        );
+        if let Some(e) = b.first_err {
+            msg.push_str(&format!(" · {e}"));
+        }
+        Err(msg)
+    };
     UndoApplied {
-        message: Err(msg),
+        message,
         retry: None,
-        stranded: Vec::new(),
+        stranded: b.stranded,
+        put_back: b.put_back,
     }
 }
 
@@ -441,11 +518,13 @@ fn remote_undo(
     match res {
         Ok(()) => UndoApplied {
             stranded: Vec::new(),
+            put_back: Vec::new(),
             message: Ok(ok_msg),
             retry: None,
         },
         Err(e) => UndoApplied {
             stranded: Vec::new(),
+            put_back: Vec::new(),
             retry: (e == disconnected_msg()).then(again),
             message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         },
@@ -460,6 +539,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     if !store.supports_view() {
         return UndoApplied {
             stranded: Vec::new(),
+            put_back: Vec::new(),
             message: store.open_os_trash().map(|()| {
                 crate::i18n::t(
                     "Finder 휴지통에서 '되돌려 놓기'로 복원하세요",
@@ -475,6 +555,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
         Err(e) => {
             return UndoApplied {
                 stranded: Vec::new(),
+                put_back: Vec::new(),
                 message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
                 retry: Some(UndoOp::Trash { items }),
             };
@@ -530,6 +611,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     let message = parts.join(" · ");
     UndoApplied {
         stranded: Vec::new(),
+        put_back: Vec::new(),
         message: if problem { Err(message) } else { Ok(message) },
         retry: (!retry_items.is_empty()).then_some(UndoOp::Trash { items: retry_items }),
     }
@@ -1510,5 +1592,82 @@ mod tests {
             en.contains("partly") && en.contains("cannot be undone"),
             "{en}"
         );
+    }
+
+    #[test]
+    fn a_batch_of_many_folders_goes_back_as_far_as_each_folder_can() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |f: &str| t.path().join(f);
+        for f in ["x/b", "x/c", "y/b", "y/a"] {
+            fs::create_dir_all(at(f).parent().unwrap()).unwrap();
+            fs::write(at(f), f).unwrap();
+        }
+        let group = |d: &str, p: &[(&str, &str)]| crate::rename::Group {
+            dir: at(d),
+            pairs: p
+                .iter()
+                .map(|(o, n)| (o.to_string(), n.to_string()))
+                .collect(),
+        };
+        // x: a -> b and b -> c; y: a -> b, and a new `a` came since;
+        // z is gone
+        let op = UndoOp::BatchRenameIn {
+            root: t.path().into(),
+            groups: vec![
+                group("y", &[("a", "b")]),
+                group("x", &[("a", "b"), ("b", "c")]),
+                group("z", &[("a", "b")]),
+            ],
+        };
+        assert_eq!(
+            op.takes_away().1,
+            [at("y/b"), at("x/b"), at("x/c"), at("z/b")]
+        );
+        let done = UndoStack::apply(op);
+        let said = done.message.unwrap_err();
+        let name = Path::new("y").join("a").to_string_lossy().into_owned();
+        assert!(said.contains("(2/3)") && said.contains(&name), "{said}");
+        assert_eq!(fs::read_to_string(at("x/a")).unwrap(), "x/b");
+        assert_eq!(fs::read_to_string(at("x/b")).unwrap(), "x/c");
+        assert_eq!(
+            fs::read_to_string(at("y/a")).unwrap(),
+            "y/a",
+            "not replaced"
+        );
+        let back = [(at("x/b"), at("x/a")), (at("x/c"), at("x/b"))];
+        assert_eq!(done.put_back, back);
+        assert!(done.retry.is_none() && done.stranded.is_empty());
+    }
+
+    #[test]
+    fn a_folder_that_is_stuck_does_not_hide_what_came_of_the_others() {
+        let t = tempfile::tempdir().unwrap();
+        let group = |d: &str| {
+            fs::create_dir(t.path().join(d)).unwrap();
+            fs::write(t.path().join(d).join("b"), d).unwrap();
+            crate::rename::Group {
+                dir: t.path().join(d),
+                pairs: vec![("a".into(), "b".into())],
+            }
+        };
+        let groups = vec![group("x"), group("y"), group("z")];
+        fs::write(t.path().join("z/a"), "taken").unwrap();
+        let run = |dir: &Path, p: &[(String, String)]| match dir.ends_with("x") {
+            true => Err(crate::rename::BatchError {
+                message: "boom".into(),
+                cause: "boom".into(),
+                rolled_back: false,
+                stranded: vec![("tmp".into(), "a".into())],
+            }),
+            false => crate::rename::apply(dir, p, false),
+        };
+        let done = undo_groups_with(t.path(), groups, &run);
+        let said = done.message.unwrap_err();
+        let at = |d: &str, n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
+        for part in [&at("x", ""), &at("z", "a"), "1개는 되돌림"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(done.stranded, [(at("x", "tmp"), at("x", "a"))]);
+        assert!(t.path().join("y/a").exists());
     }
 }

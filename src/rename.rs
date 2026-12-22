@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -72,6 +72,8 @@ pub enum Problem {
     Duplicate,
     /// An entry that is not being renamed has this name.
     Exists,
+    /// A folder it lies in gets a new name too (a list of found files).
+    Nested,
 }
 
 impl Problem {
@@ -85,6 +87,10 @@ impl Problem {
             Problem::NonUtf8 => crate::tr!("UTF-8이 아닌 이름", "name is not UTF-8"),
             Problem::Duplicate => crate::tr!("이름 중복", "duplicate name"),
             Problem::Exists => crate::tr!("이미 존재", "already exists"),
+            Problem::Nested => crate::tr!(
+                "들어 있는 폴더의 이름도 바뀜",
+                "a folder it is in is renamed too"
+            ),
         }
     }
 }
@@ -327,6 +333,26 @@ fn name_problem(new: &str, rules: &Rules) -> Option<Problem> {
 /// The new names (and what is wrong with them) for `items`, in order.
 /// `existing` is every name in the folder.
 pub fn plan(items: &[Item], rules: &Rules, existing: &[OsString]) -> Plan {
+    let names = name_set(existing, rules.fold_case);
+    plan_in(items, &vec![0; items.len()], rules, &[names])
+}
+
+/// The names in a folder as [`plan_in`] compares them. Made once per folder:
+/// a preview is worked out at every key.
+pub fn name_set(names: &[OsString], fold_case: bool) -> HashSet<String> {
+    let key = |n: &OsString| key(&n.to_string_lossy(), fold_case);
+    names.iter().map(key).collect()
+}
+
+/// [`plan`] for items of many folders: `folder[i]` is the folder of item `i`,
+/// `existing` the names in each folder ([`name_set`]). A name is only taken within its own
+/// folder; the counter goes on through all of them.
+pub fn plan_in(
+    items: &[Item],
+    folder: &[usize],
+    rules: &Rules,
+    existing: &[HashSet<String>],
+) -> Plan {
     let finder = match Finder::new(rules) {
         Ok(f) => f,
         Err(e) => {
@@ -367,24 +393,21 @@ pub fn plan(items: &[Item], rules: &Rules, existing: &[OsString]) -> Plan {
         .collect();
 
     let fold = rules.fold_case;
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for r in &rows {
-        *counts.entry(key(&r.new, fold)).or_default() += 1;
+    let mut counts: HashMap<(usize, String), usize> = HashMap::new();
+    let mut moving: HashSet<(usize, String)> = HashSet::new();
+    for (r, &at) in rows.iter().zip(folder) {
+        *counts.entry((at, key(&r.new, fold))).or_default() += 1;
+        moving.insert((at, key(&r.old, fold)));
     }
-    let moving: HashSet<String> = rows.iter().map(|r| key(&r.old, fold)).collect();
-    let taken: HashSet<String> = existing
-        .iter()
-        .map(|n| key(&n.to_string_lossy(), fold))
-        .filter(|k| !moving.contains(k))
-        .collect();
-    for r in rows
+    for (r, &at) in rows
         .iter_mut()
-        .filter(|r| r.changed() && r.problem.is_none())
+        .zip(folder)
+        .filter(|(r, _)| r.changed() && r.problem.is_none())
     {
-        let k = key(&r.new, fold);
+        let k = (at, key(&r.new, fold));
         if counts.get(&k).copied().unwrap_or(0) > 1 {
             r.problem = Some(Problem::Duplicate);
-        } else if taken.contains(&k) {
+        } else if existing[at].contains(&k.1) && !moving.contains(&k) {
             r.problem = Some(Problem::Exists);
         }
     }
@@ -592,6 +615,130 @@ pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<
         stranded: Vec::new(),
     })?;
     apply_steps(dir, &steps, &|f, t| crate::fs_ops::rename_noreplace(f, t))
+}
+
+/// The renames in one of many folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub dir: PathBuf,
+    /// `(old, new)` names.
+    pub pairs: Vec<(String, String)>,
+}
+
+impl Group {
+    /// The `(old, new)` paths.
+    pub fn paths(&self) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+        let path = |n: &String| self.dir.join(n);
+        self.pairs.iter().map(move |(o, n)| (path(o), path(n)))
+    }
+}
+
+/// `name` in `dir` as a message shows it: its path below `root`.
+pub fn shown(root: &Path, dir: &Path, name: &str) -> String {
+    let plain = crate::platform::shown_path;
+    let (root, dir) = (plain(root), plain(dir));
+    let dir = dir.strip_prefix(&root).unwrap_or(&dir);
+    dir.join(name).to_string_lossy().into_owned()
+}
+
+/// `text` about files in `dir`, with the folder named when it is not `root`.
+pub fn in_folder(root: &Path, dir: &Path, text: &str) -> String {
+    match shown(root, dir, "") {
+        d if d.is_empty() => text.to_string(),
+        d => format!("{d}: {text}"),
+    }
+}
+
+/// [`apply`] with the case rule given; tests put a failing one in its place.
+pub type ApplyFn<'a> = &'a dyn Fn(&Path, &[(String, String)]) -> Result<(), BatchError>;
+
+/// Rename in every folder of `groups`, or in none: when one fails, the folders
+/// done before it are put back. No group may lie inside an item that another
+/// one renames ([`Problem::Nested`]). Messages name files below `root`.
+pub fn apply_groups(root: &Path, groups: &[Group], run: ApplyFn) -> Result<(), BatchError> {
+    for (n, g) in groups.iter().enumerate() {
+        let Err(e) = run(&g.dir, &g.pairs) else {
+            continue;
+        };
+        let place = |dir: &Path, left: Vec<(String, String)>| -> Vec<(String, String)> {
+            left.iter()
+                .map(|(now, was)| (shown(root, dir, now), shown(root, dir, was)))
+                .collect()
+        };
+        let mut stranded = place(&g.dir, e.stranded);
+        for g in groups[..n].iter().rev() {
+            stranded.extend(place(&g.dir, put_back(g, run)));
+        }
+        let cause = in_folder(root, &g.dir, &e.cause);
+        let mut message = cause.clone();
+        if !stranded.is_empty() {
+            let left: Vec<String> = stranded.iter().map(|(n, w)| format!("{n} ({w})")).collect();
+            message.push_str(&crate::tr!(
+                " · 되돌리지 못함: {}",
+                " · could not put back: {}",
+                left.join(", ")
+            ));
+        }
+        return Err(BatchError {
+            cause,
+            message,
+            rolled_back: stranded.is_empty(),
+            stranded,
+        });
+    }
+    Ok(())
+}
+
+/// Take back what was done in `g`; what stays under another name is returned
+/// as `(name now, name before)`.
+fn put_back(g: &Group, run: ApplyFn) -> Vec<(String, String)> {
+    let swap = |(old, new): &(String, String)| (new.clone(), old.clone());
+    let mut left: Vec<(String, String)> = g.pairs.iter().map(swap).collect();
+    match run(&g.dir, &left) {
+        Ok(()) => return Vec::new(),
+        Err(e) if !e.rolled_back => return still_moved(left, &e.stranded),
+        Err(_) => {}
+    }
+    // not all at once: one by one, as long as one of them frees a name
+    let mut stuck = Vec::new();
+    loop {
+        let before = left.len();
+        left.retain(|p| match run(&g.dir, std::slice::from_ref(p)) {
+            Ok(()) => false,
+            Err(e) if e.rolled_back => true,
+            Err(e) => {
+                stuck.extend(still_moved(vec![p.clone()], &e.stranded));
+                false
+            }
+        });
+        if left.is_empty() || left.len() == before {
+            stuck.extend(left);
+            return stuck;
+        }
+    }
+}
+
+/// Where the files of `pairs` (`(name now, name before)`) are after a rename
+/// back that left some `stranded` on the way, as pairs of the same kind. A
+/// file that did get its old name is not one of them.
+fn still_moved(
+    pairs: Vec<(String, String)>,
+    stranded: &[(String, String)],
+) -> Vec<(String, String)> {
+    // the steps that stayed, in the order they were made (the list is from the
+    // last one back): a parked file has two, `new -> tmp -> old`
+    let place = |name: String| {
+        let steps = stranded.iter().rev();
+        steps.fold(name, |at, (now, was)| match *was == at {
+            true => now.clone(),
+            false => at,
+        })
+    };
+    pairs
+        .into_iter()
+        .map(|(now, before)| (place(now), before))
+        .filter(|(now, before)| now != before)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1415,5 +1562,123 @@ mod tests {
         assert_eq!(d.read("c.txt").as_deref(), Some("A-space"));
         assert_eq!(d.read("a.txt").as_deref(), Some("A"));
         assert!(!d.exists("a.txt.") && !d.exists("a.txt "));
+    }
+
+    #[test]
+    fn a_name_is_only_taken_within_its_own_folder() {
+        let items = [file("a.txt"), file("a.txt"), file("b.txt")];
+        let rules = Rules {
+            template: "n.[E]".into(),
+            ..rules()
+        };
+        let set = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        let folders = [set(&["a.txt", "n.txt"]), set(&["a.txt"])];
+        let p = plan_in(&items, &[0, 1, 1], &rules, &folders);
+        let problems: Vec<_> = p.rows.iter().map(|r| r.problem).collect();
+        let dup = Some(Problem::Duplicate);
+        assert_eq!(problems, [Some(Problem::Exists), dup, dup]);
+        let p = plan_in(&items[..2], &[1, 0], &rules, &folders);
+        assert_eq!(p.rows[0].problem, None);
+        assert_eq!(p.rows[1].problem, Some(Problem::Exists));
+    }
+
+    /// Folders `x` and `y`; `x` swaps two names, `y` renames `a` to `b`.
+    fn two_folders() -> (tempfile::TempDir, Vec<Group>) {
+        let t = tempdir().unwrap();
+        for f in ["x/a", "x/b", "y/a"] {
+            let f = t.path().join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, f.strip_prefix(t.path()).unwrap().to_str().unwrap()).unwrap();
+        }
+        let group = |d: &str, p: &[(&str, &str)]| Group {
+            dir: t.path().join(d),
+            pairs: pairs(p),
+        };
+        let groups = vec![
+            group("x", &[("a", "b"), ("b", "a")]),
+            group("y", &[("a", "b")]),
+        ];
+        (t, groups)
+    }
+
+    fn real(dir: &Path, p: &[(String, String)]) -> Result<(), BatchError> {
+        apply(dir, p, false)
+    }
+
+    #[test]
+    fn a_failure_in_a_later_folder_puts_the_earlier_ones_back() {
+        let (t, groups) = two_folders();
+        fs::write(t.path().join("y/b"), "taken").unwrap();
+        let e = apply_groups(t.path(), &groups, &real).unwrap_err();
+        assert!(e.rolled_back && e.stranded.is_empty(), "{e:?}");
+        assert!(e.message.contains('y'), "the folder is named: {e:?}");
+        let text = |f: &str| fs::read_to_string(t.path().join(f)).unwrap();
+        assert!(text("x/a").ends_with('a') && text("x/b").ends_with('b'));
+        assert_eq!(text("y/b"), "taken");
+        fs::remove_file(t.path().join("y/b")).unwrap();
+        apply_groups(t.path(), &groups, &real).unwrap();
+        assert!(text("x/a").ends_with('b') && text("y/b").ends_with('a'));
+    }
+
+    #[test]
+    fn what_cannot_be_put_back_in_an_earlier_folder_is_named_with_its_folder() {
+        let (t, mut groups) = two_folders();
+        groups[0].pairs = pairs(&[("a", "c"), ("b", "d")]);
+        fs::write(t.path().join("y/b"), "taken").unwrap();
+        let x = t.path().join("x");
+        let run = |dir: &Path, p: &[(String, String)]| {
+            // somebody takes the old name `a` as soon as it is free
+            let r = apply(dir, p, false);
+            if dir == x && r.is_ok() && x.join("c").exists() {
+                fs::write(x.join("a"), "new").unwrap();
+            }
+            r
+        };
+        let e = apply_groups(t.path(), &groups, &run).unwrap_err();
+        let at = |n: &str| Path::new("x").join(n).to_string_lossy().into_owned();
+        assert_eq!(e.stranded, [(at("c"), at("a"))]);
+        assert!(!e.rolled_back && e.message.contains(&at("c")), "{e:?}");
+        assert!(x.join("b").exists() && !x.join("d").exists());
+        assert_eq!(fs::read_to_string(x.join("a")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_way_back_that_breaks_off_names_each_file_where_it_is() {
+        // back: b -> tmp, a -> b, then `tmp -> a` failed or could not be undone
+        let back = || pairs(&[("b", "a"), ("a", "b"), ("d", "c")]);
+        // the parked file got to its old name and stayed: it is not named,
+        // nor is there anything at `tmp`
+        let left = still_moved(back(), &pairs(&[("a", "tmp"), ("tmp", "b")]));
+        assert_eq!(left, pairs(&[("a", "b"), ("d", "c")]));
+        // the parked file is still at `tmp`
+        let left = still_moved(back(), &pairs(&[("tmp", "b")]));
+        assert_eq!(left, pairs(&[("tmp", "a"), ("a", "b"), ("d", "c")]));
+        // a swap that is all the way back
+        let steps = pairs(&[("a", "tmp"), ("b", "a"), ("tmp", "b")]);
+        assert_eq!(still_moved(back(), &steps), pairs(&[("d", "c")]));
+    }
+
+    #[test]
+    fn a_folder_that_is_stuck_half_way_is_told_with_its_own_names() {
+        let (t, groups) = two_folders();
+        fs::write(t.path().join("y/b"), "taken").unwrap();
+        let calls = RefCell::new(0);
+        let run = |dir: &Path, p: &[(String, String)]| {
+            *calls.borrow_mut() += 1;
+            match *calls.borrow() {
+                // the way back in `x` (b -> a, a -> b) stops with b parked
+                3 => Err(BatchError {
+                    message: "no".into(),
+                    cause: "no".into(),
+                    rolled_back: false,
+                    stranded: pairs(&[("tmp", "b")]),
+                }),
+                _ => apply(dir, p, false),
+            }
+        };
+        let e = apply_groups(t.path(), &groups, &run).unwrap_err();
+        let at = |n: &str| Path::new("x").join(n).to_string_lossy().into_owned();
+        assert_eq!(e.stranded, [(at("tmp"), at("a")), (at("a"), at("b"))]);
+        assert!(!e.rolled_back);
     }
 }
