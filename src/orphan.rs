@@ -108,6 +108,10 @@ fn orphaned(job: Job, table: &impl Table) -> bool {
 fn own_program_may_be_in_front(job: Job, table: &impl Table) -> bool {
     /// Longer than any real chain of parents.
     const DEEPEST: usize = 64;
+    // the shell that was there before hdir, whatever else is in its group
+    if shell_in_front(job.session, job.foreground, table) {
+        return false;
+    }
     let Some(front) = table.members(job.foreground) else {
         return true;
     };
@@ -639,6 +643,18 @@ mod tests {
             }
         }
         assert_eq!(looked, [0, 5, 10, 15]);
+    }
+
+    /// A helper in the shell's own group whose parent has exited (a prompt
+    /// plugin) says nothing about hdir: the shell itself is in front.
+    #[test]
+    fn a_stray_helper_of_the_shell_in_front_is_not_ours() {
+        let f = Fake::left_behind().with(11, proc(1, 10, 10));
+        assert!(f.abandoned_as(|j| j.foreground = 10), "it leads");
+        let mut f = Fake::left_behind().with(201, proc(1, 200, 10));
+        assert!(!f.abandoned(), "a job");
+        f.names.insert(10, "login");
+        assert!(f.abandoned(), "under login");
     }
 
     #[test]
