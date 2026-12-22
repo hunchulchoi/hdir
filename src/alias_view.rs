@@ -356,8 +356,8 @@ pub fn render(
     use ratatui::layout::{Constraint, Rect};
     use ratatui::style::Style;
     use ratatui::widgets::{
-        Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-        ScrollbarState, Table,
+        Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Table,
     };
     use unicode_width::UnicodeWidthStr;
 
@@ -369,7 +369,7 @@ pub fn render(
         frame.area().width.min(MAX_WIDTH),
         frame.area().height.min(MAX_HEIGHT).min(want),
     );
-    frame.render_widget(Clear, area);
+    crate::dialog::clear(frame, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))
@@ -475,7 +475,7 @@ pub fn render(
 fn render_form(frame: &mut ratatui::Frame, form: &Form, theme: &crate::theme::Theme) {
     use ratatui::layout::Rect;
     use ratatui::style::{Modifier, Style};
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+    use ratatui::widgets::{Block, Borders, Paragraph};
     use unicode_width::UnicodeWidthStr;
 
     let base = Style::default().fg(theme.dialog_fg).bg(theme.dialog_bg);
@@ -484,7 +484,7 @@ fn render_form(frame: &mut ratatui::Frame, form: &Form, theme: &crate::theme::Th
         frame.area().width.min(FORM_WIDTH),
         frame.area().height.min(FORM_HEIGHT),
     );
-    frame.render_widget(Clear, area);
+    crate::dialog::clear(frame, area);
     let title = if form.row.is_some() {
         crate::i18n::t("별칭 편집", "Edit alias")
     } else {

@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -328,7 +328,7 @@ pub fn render_modal(frame: &mut Frame, screen: &mut TextScreen, theme: &Theme) {
         .title_bottom(format!(" {hint} "))
         .style(base);
     let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
+    crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
         return;

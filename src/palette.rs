@@ -360,7 +360,7 @@ pub fn render(
 ) {
     use ratatui::style::Style;
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+    use ratatui::widgets::{Block, Borders, Paragraph};
     use unicode_width::UnicodeWidthStr;
 
     let area = frame.area();
@@ -381,7 +381,7 @@ pub fn render(
         .title_bottom(format!(" {hint} "))
         .style(base);
     let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
+    crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
         return;

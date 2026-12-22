@@ -306,7 +306,7 @@ pub fn render(
     use ratatui::layout::Rect;
     use ratatui::style::Style;
     use ratatui::text::Line;
-    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+    use ratatui::widgets::{Block, Borders, Paragraph};
 
     let base = Style::default().fg(theme.fg).bg(theme.bg);
     let area = crate::dialog::centered(
@@ -314,7 +314,7 @@ pub fn render(
         frame.area().width.min(MAX_WIDTH as u16),
         frame.area().height.min(MAX_HEIGHT),
     );
-    frame.render_widget(Clear, area);
+    crate::dialog::clear(frame, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_active).bg(theme.bg))

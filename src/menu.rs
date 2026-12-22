@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::dialog::centered;
@@ -151,7 +151,7 @@ pub fn render(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         None => block,
     };
     let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
+    crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
     let rows = inner.height as usize;
     let offset = visible_offset(menu.cursor, 0, rows);

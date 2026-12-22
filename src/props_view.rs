@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::compare_view::{sanitize, sanitize_fit};
@@ -85,7 +85,7 @@ pub fn render(frame: &mut Frame, popup: &mut Popup, theme: &Theme) {
         .title_bottom(Span::styled(hint, accent))
         .style(base);
     let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
+    crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
 
     let visible = inner.height as usize;
