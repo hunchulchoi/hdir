@@ -135,6 +135,30 @@ fn write_pop(w: &mut impl io::Write, pushed: bool) -> io::Result<()> {
 /// The config's say on the key reporting (set once, before `init`): 0 auto,
 /// 1 on, 2 off.
 static KEYS_CONFIG: AtomicU8 = AtomicU8::new(0);
+/// The alternate screen is hdir's (not left for a child, or at the end).
+static SCREEN_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The escape sequences of a restore, for a terminal whose settings are not
+/// hdir's to change any more (see `ttyguard`).
+#[cfg(unix)]
+fn hand_back_bytes(pushed: bool) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_pop(&mut out, pushed)?;
+    write_ansi(&mut out, LeaveAlternateScreen)?;
+    write_ansi(&mut out, Show)?;
+    Ok(out)
+}
+
+/// What is still to be undone on the screen, once: `None` when hdir does not
+/// hold it.
+#[cfg(unix)]
+pub(crate) fn hand_back() -> Option<Vec<u8>> {
+    if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    hand_back_bytes(KEYS_PUSHED.swap(false, Ordering::SeqCst)).ok()
+}
+
 /// A push is on the terminal's stack: the pop is ours to do.
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal can report the keys; asked once.
@@ -312,6 +336,9 @@ trait TermOps {
     /// A Ctrl+C that came while a child had the terminal was meant for the
     /// child: forget it (a terminate or hangup stays).
     fn forget_interrupt(&mut self) -> io::Result<()>;
+    /// Another program has the terminal for good (HDIR-270): nothing is to
+    /// be written to it or set on it.
+    fn handed_over(&self) -> bool;
 }
 
 /// The real terminal on stdout.
@@ -319,15 +346,21 @@ struct CrosstermOps;
 
 impl TermOps for CrosstermOps {
     fn enable_raw(&mut self) -> io::Result<()> {
+        if self.handed_over() {
+            return Err(io::Error::other("the terminal is another program's"));
+        }
         enable_raw_mode()
     }
     fn disable_raw(&mut self) -> io::Result<()> {
         disable_raw_mode()
     }
     fn enter_screen(&mut self) -> io::Result<()> {
+        // before the write: a part of it may get through
+        SCREEN_HELD.store(true, Ordering::SeqCst);
         execute!(io::stdout(), EnterAlternateScreen, Hide)
     }
     fn leave_screen(&mut self) -> io::Result<()> {
+        SCREEN_HELD.store(false, Ordering::SeqCst);
         execute!(io::stdout(), LeaveAlternateScreen, Show)
     }
     fn clear_all(&mut self) -> io::Result<()> {
@@ -361,9 +394,15 @@ impl TermOps for CrosstermOps {
         forget_interrupt();
         Ok(())
     }
+    fn handed_over(&self) -> bool {
+        crate::ttyguard::abandoned()
+    }
 }
 
 fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
+    if ops.handed_over() {
+        return Ok(());
+    }
     // before leaving the alternate screen: each screen has its own key mode
     let _ = ops.pop_keys();
     let _ = ops.disable_raw();
@@ -761,6 +800,16 @@ mod tests {
         fn forget_interrupt(&mut self) -> io::Result<()> {
             self.step("forget_interrupt")
         }
+        fn handed_over(&self) -> bool {
+            self.fail_at == Some("handed_over")
+        }
+    }
+
+    #[test]
+    fn a_terminal_handed_over_is_not_touched_at_the_end() {
+        let (mut ops, log) = Fake::new(Some("handed_over"));
+        restore_with(&mut ops).unwrap();
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
     }
 
     #[test]
@@ -1364,6 +1413,9 @@ mod tests {
                 self.0.push("release");
                 remove_signal_handlers();
                 Ok(())
+            }
+            fn handed_over(&self) -> bool {
+                false
             }
             fn forget_interrupt(&mut self) -> io::Result<()> {
                 forget_interrupt();

@@ -378,6 +378,9 @@ impl Launcher for SystemLauncher {
 fn wait_for_key(prompt: &str) {
     use ratatui::crossterm::event::{self, Event, KeyEventKind};
     use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    if crate::ttyguard::abandoned() {
+        return;
+    }
     // `writeln!`, not `println!`: the terminal can be gone
     let mut out = std::io::stdout();
     let _ = write!(out, "{prompt}");
