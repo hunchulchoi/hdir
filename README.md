@@ -24,7 +24,38 @@ Windows는 이름이 점이나 공백으로 끝나는 항목(`foo.`, `a.txt.`, `
 
 ## 설치
 
-Rust 1.95 이상이 필요합니다 (`sysinfo` 0.40의 요구) ([rustup](https://rustup.rs)).
+Homebrew (macOS, Linux; 소스에서 빌드하므로 몇 분 걸립니다):
+
+```sh
+brew install hunchulchoi/tap/hdir
+```
+
+apt (Debian 12, Ubuntu 22.04 이상, amd64·arm64):
+
+```sh
+sudo apt install -y curl ca-certificates
+sudo curl -fsSL -o /usr/share/keyrings/hdir.gpg https://hunchulchoi.github.io/hdir/apt/hdir.gpg
+echo 'deb [signed-by=/usr/share/keyrings/hdir.gpg] https://hunchulchoi.github.io/hdir/apt stable main' | sudo tee /etc/apt/sources.list.d/hdir.list
+sudo apt update && sudo apt install hdir
+```
+
+dnf (Fedora, RHEL·Rocky·Alma 9 이상, x86_64·aarch64):
+
+```sh
+sudo curl -fsSL -o /etc/yum.repos.d/hdir.repo https://hunchulchoi.github.io/hdir/rpm/hdir.repo
+sudo dnf install hdir
+```
+
+apt와 dnf 저장소의 서명 키 지문은 `1202 91F1 C352 5712 5CE4  DA69 1499 E3B2 1683 F2F1`입니다. dnf는 처음 설치할 때 이 키를 받을지 묻습니다.
+
+모든 패키지는 터미널용 `hdir`만 설치합니다(창 버전 `hdir-gui`는 없음). 끝낼 때 보던 폴더로 이동하는 `h`를 쓰려면 셸 설정 파일에 한 줄을 넣으세요(zsh·fish는 끝을 `hdir.zsh`·`hdir.fish`로):
+
+```sh
+source /usr/share/hdir/shell/hdir.bash                       # apt, dnf
+source "$(brew --prefix)/share/hdir/shell/hdir.bash"         # Homebrew
+```
+
+소스에서 직접 설치하려면 Rust 1.95 이상이 필요합니다 (`sysinfo` 0.40의 요구) ([rustup](https://rustup.rs)):
 
 ```sh
 git clone https://github.com/hunchulchoi/hdir.git
@@ -36,7 +67,7 @@ cargo build --release         # target/release/hdir
 
 ### 설치 스크립트
 
-릴리스 바이너리는 없으므로 clone한 폴더에서 스크립트를 실행하면 아래 단계를 차례로 처리합니다. 단계마다 묻고, 기본값은 대부분 "예"입니다. 수동 설치(`cargo install --path .`)만으로도 충분하며, 스크립트는 편의입니다.
+소스에서 설치할 때 clone한 폴더에서 스크립트를 실행하면 아래 단계를 차례로 처리합니다. 단계마다 묻고, 기본값은 대부분 "예"입니다. 수동 설치(`cargo install --path .`)만으로도 충분하며, 스크립트는 편의입니다.
 
 ```sh
 pwsh -File scripts/install.ps1                                  # Windows, PowerShell 7
