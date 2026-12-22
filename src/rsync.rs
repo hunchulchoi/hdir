@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use crate::platform::{os_bytes, remote_bytes};
@@ -507,11 +508,9 @@ pub fn parse_item_line(line: &str) -> Option<String> {
 
 /// An item line already unescaped, or None for headers and summaries.
 fn item_text(line: &str) -> Option<String> {
-    if line.is_empty() || line.starts_with(char::is_whitespace) {
-        return None;
-    }
     let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() || parse_progress_line(trimmed).is_some() {
+    // (a name may start with a space; a blank line is no name)
+    if trimmed.trim().is_empty() || parse_progress_line(trimmed).is_some() {
         return None;
     }
     const IGNORED_PREFIXES: &[&str] = &[
@@ -568,6 +567,19 @@ pub fn run_program(
     })
 }
 
+/// Whether the child `pid` has ended; it is left to be waited for. An error
+/// counts as ended: there is nothing to wait for then.
+#[cfg(unix)]
+fn has_ended(pid: libc::pid_t) -> bool {
+    // SAFETY: `info` is a plain C struct that waitid fills in; all zero is a
+    // valid value, and what it holds when no child has ended.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) != 0 || info.si_pid() != 0
+    }
+}
+
 /// Terminate `child` (and its process group on Unix). When `graceful` is true,
 /// send `SIGTERM` first and wait briefly so rsync can clean up temporary files
 /// before falling back to `SIGKILL`.
@@ -583,13 +595,17 @@ fn terminate_child(child: &mut std::process::Child, graceful: bool) {
                     libc::kill(-pgid, libc::SIGTERM);
                 }
                 for _ in 0..32 {
-                    match child.try_wait() {
-                        Ok(Some(_)) => return,
-                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                        Err(_) => break,
+                    if has_ended(pgid) {
+                        break;
                     }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
+                // The receiving half of rsync tidies its temporary file up at
+                // the same time, and is not seen from here.
+                std::thread::sleep(Duration::from_millis(300));
             }
+            // Also when rsync itself has ended: a helper it started may not
+            // have. It is not reaped yet, so its id cannot be another's.
             // SAFETY: pgid is the child's own process group created via process_group(0).
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
@@ -601,6 +617,17 @@ fn terminate_child(child: &mut std::process::Child, graceful: bool) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Longest output line kept: a path of 4096 bytes takes five times that when
+/// every byte is escaped.
+const MAX_LINE: usize = 32 * 1024;
+/// How much of the error output is kept (its first line is shown).
+const MAX_ERR: usize = 64 * 1024;
+/// Once rsync has ended, its output is taken as complete after this long
+/// without more of it, and after [`DRAIN_MAX`] in any case. Something it
+/// started (ssh staying as a connection master) can hold the pipes for good.
+const DRAIN_QUIET: Duration = Duration::from_secs(2);
+const DRAIN_MAX: Duration = Duration::from_secs(10);
 
 /// Like [`run_program`], driven by a single callback `poll(Option<RsyncEvent>) -> bool`
 /// (returns `true` when cancelled) so callers holding a `&mut TransferCtl` need no
@@ -633,7 +660,7 @@ pub fn run_program_polling(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (tx, rx) = std::sync::mpsc::channel::<RsyncEvent>();
-    let out_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let Some(mut out) = stdout else { return };
         let mut buf = [0u8; 4096];
         let mut cur = Vec::new();
@@ -650,19 +677,30 @@ pub fn run_program_polling(
                 if b == b'\r' || b == b'\n' {
                     emit(&cur, &tx);
                     cur.clear();
-                } else if cur.len() < 4096 {
+                } else if cur.len() < MAX_LINE {
                     cur.push(b);
                 }
             }
         }
         emit(&cur, &tx);
     });
-    let err_handle = std::thread::spawn(move || {
-        let mut err_buf = Vec::new();
-        if let Some(mut e) = stderr {
-            let _ = e.read_to_end(&mut err_buf);
+    let err_text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let err_buf = std::sync::Arc::clone(&err_text);
+    // (nothing is sent: the channel closes when the reader ends)
+    let (err_tx, err_ended) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _err_tx = err_tx;
+        let Some(mut e) = stderr else { return };
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = e.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut all) = err_buf.lock() {
+                let room = MAX_ERR.saturating_sub(all.len());
+                all.extend_from_slice(&buf[..n.min(room)]);
+            }
         }
-        err_buf
     });
 
     let mut last_bytes = 0u64;
@@ -676,10 +714,6 @@ pub fn run_program_polling(
         }
         if cancelled || poll(None) {
             terminate_child(&mut child, true);
-            // Do not join stdout/stderr reader threads on cancel so a
-            // grandchild still holding an inherited fd can never block cancel.
-            drop(out_handle);
-            drop(err_handle);
             return RunOutcome::Cancelled;
         }
         match child.try_wait() {
@@ -687,20 +721,37 @@ pub fn run_program_polling(
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => {
                 terminate_child(&mut child, false);
-                drop(out_handle);
-                drop(err_handle);
                 return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
             }
         }
     };
-    let _ = out_handle.join();
-    while let Ok(ev) = rx.try_recv() {
-        if let RsyncEvent::Progress(ref p) = ev {
-            last_bytes = p.bytes;
+    // The readers are not joined: see [`DRAIN_QUIET`]. A cancel ends the wait.
+    let step = Duration::from_millis(50);
+    let end = std::time::Instant::now() + DRAIN_MAX;
+    let mut quiet = std::time::Instant::now() + DRAIN_QUIET;
+    let waiting = |quiet| std::time::Instant::now() < end.min(quiet);
+    let mut cancelled = false;
+    while !cancelled && waiting(quiet) {
+        match rx.recv_timeout(step) {
+            Ok(ev) => {
+                if let RsyncEvent::Progress(ref p) = ev {
+                    last_bytes = p.bytes;
+                }
+                cancelled = poll(Some(ev));
+                quiet = std::time::Instant::now() + DRAIN_QUIET;
+            }
+            Err(RecvTimeoutError::Timeout) => cancelled = poll(None),
+            Err(RecvTimeoutError::Disconnected) => break,
         }
-        let _ = poll(Some(ev));
     }
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let quiet = std::time::Instant::now() + DRAIN_QUIET;
+    while !cancelled && waiting(quiet) {
+        match err_ended.recv_timeout(step) {
+            Err(RecvTimeoutError::Timeout) => cancelled = poll(None),
+            _ => break,
+        }
+    }
+    let stderr_bytes = err_text.lock().map(|b| b.clone()).unwrap_or_default();
     match status {
         st if st.success() => RunOutcome::Done { last_bytes },
         st if st.code() == Some(24) => {
@@ -985,6 +1036,124 @@ mod tests {
             parse_item_line("  1,234,567  45%   12.34MB/s    0:00:05"),
             None
         );
+    }
+
+    #[test]
+    fn a_name_that_starts_with_a_space_is_an_item() {
+        assert_eq!(parse_item_line(" a b.txt").as_deref(), Some(" a b.txt"));
+        assert_eq!(parse_item_line("   "), None);
+        assert_eq!(
+            parse_item_line("          0   0%    0.00kB/s    0:00:00"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> (RunOutcome, Vec<String>, Duration) {
+        let start = std::time::Instant::now();
+        let mut items = Vec::new();
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let out = run_program_polling("/bin/sh", &args, |ev| {
+            if let Some(RsyncEvent::Item(i)) = ev {
+                items.push(i);
+            }
+            false
+        });
+        (out, items, start.elapsed())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_holding_the_pipes_does_not_hold_up_a_finished_run() {
+        let (out, items, took) = sh("sleep 40 & echo a.txt; echo 'no space' >&2; exit 23");
+        let RunOutcome::Partial { message, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(message, "no space");
+        assert_eq!(items, ["a.txt"]);
+        assert!(took < Duration::from_secs(30), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_very_long_escaped_name_is_kept_whole() {
+        // 700 Hangul syllables take 10,500 bytes when every byte is escaped
+        let (_, items, _) =
+            sh(r"i=0; while [ $i -lt 700 ]; do printf '\#355\#225\#234'; i=$((i+1)); done; echo");
+        assert_eq!(items, ["한".repeat(700)]);
+    }
+
+    /// `pid` is there and not a zombie (a container may have nobody to reap it).
+    #[cfg(unix)]
+    fn runs(pid: libc::pid_t) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let zombie = stat.rsplit(')').next().is_some_and(|s| s.starts_with(" Z"));
+        // SAFETY: kill(pid, 0) only checks whether the process exists.
+        !zombie && unsafe { libc::kill(pid, 0) } == 0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_leaves_the_receiving_half_time_to_tidy_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ready, tidy) = (tmp.path().join("ready"), tmp.path().join("tidy"));
+        // the leader ends at once, its other half needs a moment
+        let script = format!(
+            "(trap 'sleep 0.1; echo > {}; exit' TERM; echo > {}; while :; do sleep 0.01; done) & wait",
+            tidy.display(),
+            ready.display()
+        );
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let out = run_program_polling("/bin/sh", &args, |_| ready.exists());
+        assert_eq!(out, RunOutcome::Cancelled);
+        assert!(tidy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_ends_the_wait_for_output_held_open() {
+        let start = std::time::Instant::now();
+        let args = [
+            OsString::from("-c"),
+            OsString::from("sleep 40 & echo a.txt; exit 0"),
+        ];
+        let mut seen = None;
+        let out = run_program_polling("/bin/sh", &args, |ev| {
+            if ev.is_some() {
+                seen = Some(std::time::Instant::now());
+            }
+            // well after the shell has ended, well before the wait would
+            seen.is_some_and(|s| s.elapsed() > Duration::from_millis(500))
+        });
+        assert_eq!(out, RunOutcome::Done { last_bytes: 0 });
+        let took = seen.unwrap().elapsed();
+        assert!(took < DRAIN_QUIET, "{took:?} of {:?}", start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_kills_a_helper_that_ignores_the_polite_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pidfile = tmp.path().join("pid");
+        // the leader ends at SIGTERM, the helper does not
+        let script = format!(
+            "(trap '' TERM; echo ready > {0}.ready; exec sleep 40) & echo $! > {0}; wait",
+            pidfile.display()
+        );
+        let ready = tmp.path().join("pid.ready");
+        let args = [OsString::from("-c"), OsString::from(script)];
+        let mut pid: libc::pid_t = 0;
+        let out = run_program_polling("/bin/sh", &args, |_| {
+            let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+            pid = text.trim().parse().unwrap_or(0);
+            pid > 0 && text.ends_with('\n') && ready.exists()
+        });
+        assert_eq!(out, RunOutcome::Cancelled);
+        let start = std::time::Instant::now();
+        while runs(pid) {
+            assert!(start.elapsed() < Duration::from_secs(10), "still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]
