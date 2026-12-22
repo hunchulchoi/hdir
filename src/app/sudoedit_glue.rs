@@ -56,8 +56,8 @@ impl App {
     /// The server answered: ask about `sudoedit`, or go on with the
     /// download. A failed probe goes on too: the download says what is wrong.
     /// An answer for a place the person has left (another server, folder or
-    /// file under the cursor) is dropped, and so is a question that would
-    /// replace one that is open.
+    /// file under the cursor) is dropped. The question waits for the windows
+    /// to close: what is typed there must not answer it.
     pub(super) fn finish_remote_access(
         &mut self,
         panel: usize,
@@ -66,30 +66,46 @@ impl App {
         remote: PathBuf,
         res: Result<bool, String>,
     ) {
-        let p = &self.panels[panel];
-        let same = p
-            .location
-            .session()
-            .is_some_and(|s| Arc::ptr_eq(s, &session))
-            && p.cwd == cwd
-            && p.current().is_some_and(|e| p.entry_path(e) == remote);
-        if !same {
+        let ask = WaitingAsk {
+            ticket: 0,
+            panel,
+            session,
+            cwd,
+            remote,
+        };
+        if !self.still_on(&ask) {
             self.status = None;
-            return;
-        }
-        if res != Ok(true) {
-            self.start_remote_fetch(session, remote, FetchPurpose::Edit);
-        } else if self.dialog.is_some() {
-            self.status = Some(
-                t(
-                    "다른 질문이 열려 있어 sudoedit 확인을 건너뜀: F4를 다시 누르세요",
-                    "Another question is open, sudoedit not offered: press F4 again",
-                )
-                .into(),
-            );
+        } else if res != Ok(true) {
+            self.start_remote_fetch(ask.session, ask.remote, FetchPurpose::Edit);
         } else {
-            self.ask_sudoedit(remote, Some(session));
+            let ticket = self.next_id();
+            self.waiting_ask = Some(WaitingAsk { ticket, ..ask });
+            self.open_waiting_ask();
         }
+    }
+
+    /// The panel is still on the file the server was asked about.
+    fn still_on(&self, ask: &WaitingAsk) -> bool {
+        let p = &self.panels[ask.panel];
+        p.location
+            .session()
+            .is_some_and(|s| Arc::ptr_eq(s, &ask.session))
+            && p.cwd == ask.cwd
+            && p.current().is_some_and(|e| p.entry_path(e) == ask.remote)
+    }
+
+    /// Ask the question that waits, once no window is open.
+    pub(super) fn open_waiting_ask(&mut self) -> bool {
+        if !self.running || !self.calm() {
+            return false;
+        }
+        let Some(ask) = self.waiting_ask.take() else {
+            return false;
+        };
+        if self.still_on(&ask) {
+            self.ask_sudoedit(ask.remote, Some(ask.session));
+        }
+        true
     }
 
     /// The question; the target is the path as of now. Cancel is the default

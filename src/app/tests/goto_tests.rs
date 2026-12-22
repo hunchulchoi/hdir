@@ -1,5 +1,6 @@
 //! Ctrl+G: go to a typed path, on a local panel.
 
+use super::late_answers::{hold_lookups, run_held};
 use super::*;
 use crate::platform::same_dir;
 
@@ -302,11 +303,13 @@ fn cd_to_a_hidden_file_shows_hidden_files_with_a_note() {
 #[test]
 fn the_lookup_runs_on_a_worker_and_the_load_follows() {
     let (_t, mut app, root) = env();
+    hold_lookups(&mut app);
     press_mods(&mut app, KeyCode::Char('g'), CTRL);
     type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
     press(&mut app, KeyCode::Enter);
     assert!(app.task.is_some(), "the disk is read off the UI thread");
     assert!(at(&app, &root), "nothing moved yet");
+    run_held();
     settle(&mut app);
     assert!(at(&app, &root.join("adir")));
     assert_eq!(on(&app), "inner.txt");
@@ -395,12 +398,14 @@ fn hidden_files_are_not_left_on_when_the_folder_cannot_be_read() {
 #[test]
 fn an_answer_for_a_panel_that_moved_meanwhile_is_dropped() {
     let (_t, mut app, root) = env();
+    hold_lookups(&mut app);
     press_mods(&mut app, KeyCode::Char('g'), CTRL);
     type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
     press(&mut app, KeyCode::Enter);
     assert!(app.task.is_some());
     // the user went into bdir while the disk was read
     app.panels[0].cwd = root.join("bdir");
+    run_held();
     settle(&mut app);
     assert_eq!(app.panels[0].cwd, root.join("bdir"), "not pulled back");
     let note = app.status.clone().unwrap_or_default();
@@ -410,11 +415,13 @@ fn an_answer_for_a_panel_that_moved_meanwhile_is_dropped() {
 #[test]
 fn an_answer_is_dropped_while_the_user_is_on_the_way_to_another_folder() {
     let (_t, mut app, root) = env();
+    hold_lookups(&mut app);
     press_mods(&mut app, KeyCode::Char('g'), CTRL);
     type_str(&mut app, &root.join("adir/inner.txt").to_string_lossy());
     press(&mut app, KeyCode::Enter);
     assert!(app.task.is_some());
     app.go_local_dir(0, root.join("bdir"));
+    run_held();
     settle(&mut app);
     assert!(at(&app, &root.join("bdir")), "{:?}", app.panels[0].cwd);
 }
@@ -793,10 +800,12 @@ fn a_cd_newer_than_a_folder_load_wins_however_long_it_takes() {
 fn older_goto(app: &mut App) -> std::sync::mpsc::Sender<()> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let root = app.panels[0].cwd.clone();
+    let wait = std::mem::replace(&mut app.cd_wait, Duration::ZERO);
     app.spawn_local_goto(move || {
         let _ = rx.recv_timeout(Duration::from_secs(10));
         Ok(Landing::Dir(root.join("bdir")))
     });
+    app.cd_wait = wait;
     tx
 }
 
@@ -874,6 +883,17 @@ fn cd_dead(app: &mut App, name: &str) {
     app.cd_wait = Duration::from_secs(60);
 }
 
+/// All `n` look-ups asked for were made, and no more. A thread may begin
+/// later than the test goes on.
+fn looked_up(calls: &AtomicUsize, n: usize) {
+    let start = Instant::now();
+    while calls.load(Ordering::SeqCst) < n {
+        assert!(start.elapsed() < Duration::from_secs(5), "not begun");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), n);
+}
+
 /// Wait until only `left` look-ups are running, then take what came.
 fn ended(app: &mut App, left: usize) {
     let start = Instant::now();
@@ -894,7 +914,7 @@ fn a_second_cd_goes_through_while_the_first_hangs_and_the_late_answer_does_nothi
     assert!(!app.cd_waiting(), "the first is no longer waited for");
     settle_loads(&mut app);
     assert!(at(&app, &root.join("bdir")), "{:?}", app.status);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    looked_up(&calls, 2);
     gates["d1"].send(true).unwrap();
     ended(&mut app, 0);
     assert!(at(&app, &root.join("bdir")), "{:?}", app.panels[0].cwd);
@@ -933,7 +953,7 @@ fn a_fifth_look_up_is_refused_until_one_ends() {
     gates["d4"].send(true).unwrap();
     ended(&mut app, 3);
     assert!(at(&app, &root), "{:?}", app.panels[0].cwd);
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    looked_up(&calls, 4);
     // room again
     cd_no_wait(&mut app, "cd bdir");
     settle_loads(&mut app);
