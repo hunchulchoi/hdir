@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 /// Most events read in one burst.
 pub const MAX_EVENTS: usize = 64;
+/// Most events [`Filter::discard`] reads: a source that never runs dry must
+/// not hold up what is about to start.
+pub const MAX_DISCARD: usize = 4096;
 /// Longest a burst may take.
 pub const MAX_TIME: Duration = Duration::from_millis(50);
 
@@ -106,6 +109,34 @@ impl<E> Filter<E> {
             Some(ev) => Ok(ev),
             None => raw_read(),
         }
+    }
+
+    /// Drop what was typed and not handled yet, both what is kept here and
+    /// what the source still holds (it reads ahead of its caller): a program
+    /// that starts long after the key asked for it must not be followed by
+    /// input meant for hdir's windows. Other events are kept, as noise.
+    pub fn discard(
+        &mut self,
+        raw_poll: &mut dyn FnMut() -> io::Result<bool>,
+        raw_read: &mut dyn FnMut() -> io::Result<E>,
+        is_typed: &dyn Fn(&E) -> bool,
+    ) -> io::Result<()> {
+        self.noise.retain(|e| !is_typed(e));
+        if let Some(ev) = self.stash.take()
+            && !is_typed(&ev)
+        {
+            self.noise.push(ev);
+        }
+        for _ in 0..MAX_DISCARD {
+            if !raw_poll()? {
+                break;
+            }
+            let ev = raw_read()?;
+            if !is_typed(&ev) {
+                self.noise.push(ev);
+            }
+        }
+        Ok(())
     }
 
     /// The noise set aside so far, in the order it came.
@@ -335,5 +366,39 @@ mod tests {
         .unwrap();
         assert_eq!(seen, vec![(2, true), (4, true)]);
         assert_eq!(f.borrow_mut().take_noise(), vec![1, 1, 3]);
+    }
+
+    #[test]
+    fn discard_drops_the_typed_events_read_ahead_and_still_queued() {
+        // odd numbers stand for keys, even ones for resizes and the like
+        let queue = RefCell::new(VecDeque::from([2, 3, 4, 5]));
+        let mut filter = Filter::<u32>::default();
+        let mut poll = || Ok(!queue.borrow().is_empty());
+        let mut read = || Ok(queue.borrow_mut().pop_front().unwrap());
+        // one key is read ahead already, with a release set aside before it
+        assert!(filter.poll(&mut poll, &mut read, &|e| *e == 2).unwrap());
+        filter
+            .discard(&mut poll, &mut read, &|e| e % 2 == 1)
+            .unwrap();
+        assert!(queue.borrow().is_empty());
+        assert_eq!(filter.take_noise(), [2, 4], "what was not typed is kept");
+        assert!(!filter.poll(&mut poll, &mut read, &|_| false).unwrap());
+    }
+
+    #[test]
+    fn discard_gives_up_on_a_source_that_never_runs_dry() {
+        let mut filter = Filter::<u32>::default();
+        let mut reads = 0;
+        filter
+            .discard(
+                &mut || Ok(true),
+                &mut || {
+                    reads += 1;
+                    Ok(1)
+                },
+                &|_| true,
+            )
+            .unwrap();
+        assert_eq!(reads, MAX_DISCARD);
     }
 }

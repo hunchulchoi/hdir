@@ -72,6 +72,19 @@ fn run(
             .borrow_mut()
             .poll(&mut || raw_poll(), &mut event::read, &is_noise)
     };
+    // input read ahead of the handling, dropped when a prompt, editor or
+    // program starts long after its key (the terminal's own is flushed by
+    // `App::discard_input`)
+    let drop_queued = |late: bool| {
+        if late {
+            let is_typed =
+                |e: &Event| matches!(e, Event::Key(_) | Event::Paste(_) | Event::Mouse(_));
+            // a terminal that cannot be read gives the program nothing either
+            let _ = filter
+                .borrow_mut()
+                .discard(&mut || raw_poll(), &mut event::read, &is_typed);
+        }
+    };
     while app.running {
         if term::termination_requested() {
             app.terminate();
@@ -151,7 +164,13 @@ fn run(
             || app.has_pending_master()
             || app.has_pending_run();
         if app.has_pending_edit() {
-            app.run_edit(|f| term::suspend(terminal, f));
+            let late = app.edit_is_late();
+            app.run_edit(|f| {
+                term::suspend(terminal, || {
+                    drop_queued(late);
+                    f()
+                })
+            });
             dirty = true;
         }
         if app.has_pending_shell() {
@@ -163,11 +182,22 @@ fn run(
             dirty = true;
         }
         if app.has_pending_master() {
-            app.run_master(|f| term::suspend(terminal, f));
+            app.run_master(|f| {
+                term::suspend(terminal, || {
+                    drop_queued(true);
+                    f()
+                })
+            });
             dirty = true;
         }
         if app.has_pending_run() {
-            app.run_pending(|f| term::suspend(terminal, f));
+            let late = app.run_is_late();
+            app.run_pending(|f| {
+                term::suspend(terminal, || {
+                    drop_queued(late);
+                    f()
+                })
+            });
             dirty = true;
         }
         if suspended {
