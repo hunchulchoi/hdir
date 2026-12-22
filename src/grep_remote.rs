@@ -238,7 +238,8 @@ fn crlf_ere(pat: &str) -> std::borrow::Cow<'_, str> {
                         '[' if matches!(it.peek(), Some(':' | '=' | '.')) => {
                             let kind = it.next().unwrap_or(':');
                             out.push(kind);
-                            let mut prev = kind;
+                            // not `kind`: in `[.].]` the `]` is the member
+                            let mut prev = '\0';
                             for d in it.by_ref() {
                                 out.push(d);
                                 if prev == kind && d == ']' {
@@ -856,6 +857,13 @@ mod tests {
         assert_eq!(e("[\\]$"), "[\\][\r]?$");
         // an escaped backslash, then an anchor
         assert_eq!(e("a\\\\$"), "a\\\\[\r]?$");
+        // a collating element or class of `]` itself does not close
+        assert_eq!(e("[[.].]$]x$"), "[[.].]$]x[\r]?$");
+        assert_eq!(e("[[=]=]$]$"), "[[=]=]$][\r]?$");
+        // unterminated or a lone backslash at the end: kept as it was
+        assert_eq!(e("[a$"), "[a$");
+        assert_eq!(e("[[:alpha$"), "[[:alpha$");
+        assert_eq!(e("a$\\"), "a[\r]?$\\");
         assert_eq!(e("no anchor"), "no anchor");
         assert!(matches!(crlf_ere("x"), std::borrow::Cow::Borrowed(_)));
     }
@@ -1203,7 +1211,12 @@ mod tests {
                     hits(dir.path(), "^(foo|b)$", re, rg),
                     [one(1), one(3)].concat()
                 );
-                assert!(hits(dir.path(), "o$|^z", re, rg).len() == 1, "rg {rg}");
+                assert_eq!(hits(dir.path(), "o$|^z", re, rg), one(1), "rg {rg}");
+                let blind = Flags {
+                    regex: true,
+                    case: false,
+                };
+                assert_eq!(hits(dir.path(), "FOO$", blind, rg), one(1), "rg {rg}");
                 // the shown line has no `\r`, and the mark is on the text
                 let (snippet, spans) = first_hit(dir.path(), "oo$", re, rg);
                 assert_eq!(snippet, "foo", "rg {rg}");
