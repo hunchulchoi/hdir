@@ -31,9 +31,20 @@ pub enum Kind {
     /// Delete for good, skipping the trash (never waits in the line: it is
     /// refused while anything else runs or waits).
     Purge,
+    /// The kinds below run beside the queue: they neither wait in it nor
+    /// hold it up, and are only listed in it once over ([`Queue::record`]).
+    Archive,
+    /// A permission or owner change, or a link being made.
+    Perm,
+    Checksum,
 }
 
 impl Kind {
+    /// Runs beside the queue: no number, and no "from → to".
+    pub fn beside(self) -> bool {
+        matches!(self, Kind::Archive | Kind::Perm | Kind::Checksum)
+    }
+
     pub fn label(self) -> &'static str {
         use crate::i18n::t;
         match self {
@@ -43,6 +54,9 @@ impl Kind {
             Kind::Sync => t("비교 복사", "Sync"),
             Kind::Trash => t("삭제", "Delete"),
             Kind::Purge => t("영구 삭제", "Delete for good"),
+            Kind::Archive => t("압축", "Archive"),
+            Kind::Perm => t("권한·링크", "Perm/link"),
+            Kind::Checksum => t("체크섬", "Checksum"),
         }
     }
 }
@@ -528,14 +542,47 @@ impl<P> Queue<P> {
         held
     }
 
-    /// Put a finished job in the list; the list stays bounded.
+    /// List a job that ran beside the queue as finished. `id` is the
+    /// caller's and must not be one the queue hands out; `what` is what it
+    /// worked on, `note` how it ended.
+    pub fn record(
+        &mut self,
+        id: JobId,
+        kind: Kind,
+        what: String,
+        state: State,
+        note: String,
+        undone: usize,
+    ) {
+        self.remember(Job {
+            id,
+            meta: Meta {
+                kind,
+                from: what,
+                ..Meta::default()
+            },
+            state,
+            progress: Progress::default(),
+            note: Some(note),
+            waited: false,
+            asking: false,
+            undone,
+            seen: false,
+            spec: None,
+        });
+    }
+
+    /// Put a finished job in the list; the list stays bounded. What ran
+    /// beside the queue goes before a queue job with a problem, which may
+    /// still hold a delete back.
     fn remember(&mut self, job: Job<P>) {
         self.past.push_back(job);
         while self.past.len() > HISTORY_CAP {
-            let at = self
-                .past
+            let past = &self.past;
+            let at = past
                 .iter()
                 .position(|j| j.state == State::Done)
+                .or_else(|| past.iter().position(|j| j.meta.kind.beside()))
                 .unwrap_or(0);
             self.past.remove(at);
         }
@@ -842,6 +889,9 @@ pub fn row_text<P>(j: &Job<P>) -> String {
         }
         s => s.label().to_string(),
     };
+    if j.meta.kind.beside() {
+        return beside_line(&state, j.meta.kind, &j.meta.from);
+    }
     format!(
         "{} {} {} {} → {}",
         fit_width(&format!("#{}", j.id), 4),
@@ -857,25 +907,30 @@ pub fn row_text<P>(j: &Job<P>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beside {
     pub id: JobId,
-    pub kind: &'static str,
+    pub kind: Kind,
     pub what: String,
     pub cancelling: bool,
 }
 
-fn beside_text(b: &Beside) -> String {
+/// A row of a job that has no number and no "from → to".
+fn beside_line(state: &str, kind: Kind, what: &str) -> String {
     use crate::ui::fit_width;
+    format!(
+        "{} {} {} {}",
+        fit_width("-", 4),
+        fit_width(state, 14),
+        fit_width(kind.label(), 10),
+        crate::dialog::middle(what, 46)
+    )
+}
+
+fn beside_text(b: &Beside) -> String {
     let state = if b.cancelling {
         crate::i18n::t("취소 중", "cancelling")
     } else {
         State::Running.label()
     };
-    format!(
-        "{} {} {} {}",
-        fit_width("-", 4),
-        fit_width(state, 14),
-        fit_width(b.kind, 10),
-        crate::dialog::middle(&b.what, 46)
-    )
+    beside_line(state, b.kind, &b.what)
 }
 
 /// The rows of the list, each with whether it is over: the running and the
@@ -1083,6 +1138,46 @@ mod tests {
         assert_eq!(q.position(c.id), Some(1));
         assert_eq!(q.cancel(b.id), Cancel::NotLive, "already gone");
         assert_eq!(q.cancel(999), Cancel::NotLive);
+    }
+
+    #[test]
+    fn a_recorded_job_is_listed_as_over_and_is_not_live() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        q.next_start();
+        q.record(
+            900,
+            Kind::Archive,
+            "my file's 한글.zip".into(),
+            State::Failed,
+            "boom".into(),
+            0,
+        );
+        assert_eq!((q.active(), q.waiting()), (1, 0));
+        assert_eq!(q.running().unwrap().id, a.id);
+        assert_eq!(q.cancel(900), Cancel::NotLive);
+        assert_eq!(q.problems(), 1);
+        let j = q.get(900).unwrap();
+        assert_eq!(j.note.as_deref(), Some("boom"));
+        let line = row_text(j);
+        assert!(line.starts_with("-    "), "{line}");
+        assert!(line.ends_with("my file's 한글.zip"), "{line}");
+        // it names no paths: it holds no delete back
+        assert!(q.finished_problem_on(&["/a".into()], None).is_none());
+    }
+
+    #[test]
+    fn recorded_jobs_stay_within_the_limit_and_go_before_queued_problems() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Move, &["/a"]), "A");
+        q.next_start();
+        q.finish(a.id, State::Failed, None);
+        for i in 0..HISTORY_CAP * 2 {
+            let id = 900 + i as JobId;
+            q.record(id, Kind::Checksum, "x".into(), State::Failed, "e".into(), 0);
+        }
+        assert_eq!(q.rows().len(), HISTORY_CAP);
+        assert!(q.get(a.id).is_some(), "it may still hold a delete back");
     }
 
     #[test]
