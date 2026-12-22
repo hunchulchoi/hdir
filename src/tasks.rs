@@ -342,23 +342,36 @@ pub fn resolve(paths: &[PathBuf]) -> Real {
     }
 }
 
-/// The ids of the jobs that stopped a delete: written by its worker, read
-/// from the job it belongs to.
+/// What stopped a delete, path by path: written by its worker, read from the
+/// job it belongs to.
 #[derive(Debug, Clone, Default)]
-pub struct StoppedBy(Arc<Mutex<Vec<JobId>>>);
+pub struct StoppedBy(Arc<Mutex<Vec<Stop>>>);
+
+/// One path the job `by` kept a delete from, as the delete wrote it and
+/// resolved.
+#[derive(Debug, Clone)]
+struct Stop {
+    by: JobId,
+    written: PathBuf,
+    real: PathBuf,
+}
 
 impl StoppedBy {
-    fn ids(&self) -> Vec<JobId> {
-        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    /// The jobs that kept a delete from something `probe` touches, as
+    /// written or resolved.
+    fn ids_on(&self, probe: &PathSet) -> Vec<JobId> {
+        let Ok(v) = self.0.lock() else {
+            return Vec::new();
+        };
+        v.iter()
+            .filter(|s| probe.overlaps_any(&[s.written.clone(), s.real.clone()]))
+            .map(|s| s.by)
+            .collect()
     }
 
-    fn add(&self, ids: impl IntoIterator<Item = JobId>) {
+    fn add(&self, stops: impl IntoIterator<Item = Stop>) {
         if let Ok(mut v) = self.0.lock() {
-            for id in ids {
-                if !v.contains(&id) {
-                    v.push(id);
-                }
-            }
+            v.extend(stops);
         }
     }
 }
@@ -836,7 +849,8 @@ impl<P> Queue<P> {
     /// resolved, its paths are compared as spelled: it is over, and would
     /// otherwise be met by every delete for as long as it is listed. One
     /// that is still being resolved may be anywhere. After those that match
-    /// come the jobs that stopped one of them (and so on), while listed.
+    /// come the jobs that kept one of them from a path this delete touches
+    /// (and so on), while listed.
     pub fn finished_problems_where(
         &self,
         paths: &[PathBuf],
@@ -869,7 +883,7 @@ impl<P> Queue<P> {
         let mut seen: HashSet<JobId> = found.iter().map(|j| j.id).collect();
         let mut at = 0;
         while at < found.len() {
-            for id in found[at].meta.stopped_by.ids() {
+            for id in found[at].meta.stopped_by.ids_on(probe.spelled) {
                 if let Some(j) = self.past.iter().find(|j| j.id == id).filter(listed)
                     && seen.insert(id)
                 {
@@ -1173,7 +1187,11 @@ fn stopped(
                 .filter(|(_, set)| set.overlaps_any(&real))
                 .map(|(id, _)| *id);
             let id = hits.next()?;
-            by.add(std::iter::once(id).chain(hits));
+            by.add(std::iter::once(id).chain(hits).map(|by| Stop {
+                by,
+                written: p.clone(),
+                real: real[0].clone(),
+            }));
             let why = crate::tr!(
                 "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",
                 "Not deleted, job #{id} did not finish cleanly: {}",
