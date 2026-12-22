@@ -138,7 +138,7 @@ pub fn config_is_inert(out: &[u8]) -> bool {
             // not told, only keys `status` has no use for: it never asks
             // for credentials
             Some(("unknown", key)) => {
-                key_is_inert(key) || key.to_ascii_lowercase().starts_with("credential.")
+                key_is_inert(key) || key.eq_ignore_ascii_case("credential.helper")
             }
             _ => false,
         })
@@ -1562,6 +1562,8 @@ global\tcredential.https://github.com.helper\nlocal\tcore.bare\n"
             "core.sshcommand",
             "remote.o.promisor",
             "include.path",
+            "credential.https://x.helper",
+            "credential.usehttppath",
         ] {
             let out = format!("unknown\t{key}\nlocal\tcore.bare\n");
             assert!(!config_is_inert(out.as_bytes()), "{key}");
