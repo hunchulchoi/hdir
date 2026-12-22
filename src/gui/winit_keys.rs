@@ -1,6 +1,6 @@
 //! winit key types to the window-independent ones in [`super::input`].
 
-use winit::event::ElementState;
+use winit::event::{ElementState, Ime};
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 use super::input::{GuiKey, GuiMods, KeyState};
@@ -155,13 +155,38 @@ pub fn is_real_key(is_synthetic: bool) -> bool {
     !is_synthetic
 }
 
-/// Alt held with a numpad digit is a Windows Alt code (Alt+0233 types an
-/// accented e), not a command: crossterm ignores it too.
-pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods) -> bool {
+/// On Windows Alt held with a numpad digit is an Alt code (Alt+0233 types an
+/// accented e), not a command: crossterm ignores it too. Elsewhere it is an
+/// ordinary chord.
+pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods, windows: bool) -> bool {
     let only_alt = mods.alt && !mods.ctrl && !mods.shift;
-    only_alt
+    windows
+        && only_alt
         && location == KeyLocation::Numpad
         && matches!(key, Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+}
+
+/// Whether the input method may see the keys. On macOS winit hands it Option
+/// chords too, and what it keeps (Korean input might, as a preedit) never
+/// arrives as a key: it is off while Option is held. Not while a syllable is
+/// being composed, which turning it off would drop.
+#[derive(Debug, Default)]
+pub struct ImeGate {
+    composing: bool,
+}
+
+impl ImeGate {
+    pub fn heard(&mut self, ime: &Ime) {
+        match ime {
+            Ime::Preedit(text, _) => self.composing = !text.is_empty(),
+            Ime::Commit(_) | Ime::Disabled => self.composing = false,
+            Ime::Enabled => {}
+        }
+    }
+
+    pub fn allows(&self, alt: bool, mac: bool) -> bool {
+        !(mac && alt) || self.composing
+    }
 }
 
 pub fn gui_mods(m: ModifiersState) -> GuiMods {
@@ -239,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_with_a_numpad_digit_is_an_alt_code() {
+    fn on_windows_alt_with_a_numpad_digit_is_an_alt_code() {
         let alt = GuiMods {
             alt: true,
             ..GuiMods::default()
@@ -248,36 +273,90 @@ mod tests {
         for d in "0123456789".chars() {
             let d = d.to_string();
             assert!(
-                is_alt_code_digit(&digit(&d), KeyLocation::Numpad, alt),
+                is_alt_code_digit(&digit(&d), KeyLocation::Numpad, alt, true),
                 "{d}"
             );
             // the row above the letters is a real key
             assert!(
-                !is_alt_code_digit(&digit(&d), KeyLocation::Standard, alt),
+                !is_alt_code_digit(&digit(&d), KeyLocation::Standard, alt, true),
                 "{d}"
             );
         }
         let none = GuiMods::default();
-        assert!(!is_alt_code_digit(&digit("1"), KeyLocation::Numpad, none));
+        assert!(!is_alt_code_digit(
+            &digit("1"),
+            KeyLocation::Numpad,
+            none,
+            true
+        ));
         let alt_ctrl = GuiMods { ctrl: true, ..alt };
         assert!(!is_alt_code_digit(
             &digit("1"),
             KeyLocation::Numpad,
-            alt_ctrl
+            alt_ctrl,
+            true
         ));
         let alt_shift = GuiMods { shift: true, ..alt };
         assert!(!is_alt_code_digit(
             &digit("1"),
             KeyLocation::Numpad,
-            alt_shift
+            alt_shift,
+            true
         ));
         // other numpad keys are not digits
-        assert!(!is_alt_code_digit(&digit("+"), KeyLocation::Numpad, alt));
+        assert!(!is_alt_code_digit(
+            &digit("+"),
+            KeyLocation::Numpad,
+            alt,
+            true
+        ));
         assert!(!is_alt_code_digit(
             &Key::Named(NamedKey::Enter),
             KeyLocation::Numpad,
-            alt
+            alt,
+            true
         ));
+    }
+
+    #[test]
+    fn elsewhere_alt_with_a_numpad_digit_is_a_key() {
+        // macOS Option+keypad digit is Alt+digit, and Linux has no Alt codes
+        for d in "0123456789".chars() {
+            let key = ch(&d.to_string());
+            assert!(
+                !is_alt_code_digit(&key, KeyLocation::Numpad, ALT, false),
+                "{d}"
+            );
+        }
+    }
+
+    fn preedit(s: &str) -> Ime {
+        Ime::Preedit(s.into(), None)
+    }
+
+    #[test]
+    fn option_takes_the_input_method_out_of_the_way_on_macos() {
+        let mut gate = ImeGate::default();
+        assert!(gate.allows(false, true));
+        assert!(!gate.allows(true, true), "an Option chord");
+        // Alt elsewhere is left alone
+        assert!(gate.allows(true, false));
+        // a finished or cancelled composition does not keep it on
+        gate.heard(&preedit("ㅓ"));
+        gate.heard(&preedit(""));
+        gate.heard(&Ime::Commit("ㅓ".into()));
+        assert!(!gate.allows(true, true));
+    }
+
+    #[test]
+    fn a_syllable_being_composed_keeps_the_input_method_on() {
+        // turning it off would drop the syllable
+        let mut gate = ImeGate::default();
+        gate.heard(&preedit("하"));
+        assert!(gate.allows(true, true));
+        // the input source changed: nothing is being composed any more
+        gate.heard(&Ime::Disabled);
+        assert!(!gate.allows(true, true));
     }
 
     #[test]
@@ -327,8 +406,26 @@ mod tests {
         ))]
     }
 
+    /// What winit reports under `OptionAsAlt::Both`: the logical key has no
+    /// Option in it, only Shift.
     #[test]
-    fn option_with_a_letter_is_alt_with_that_letter() {
+    fn with_option_as_alt_the_base_key_arrives_and_is_alt() {
+        let alt = KeyModifiers::ALT;
+        assert_eq!(
+            mac(ch("j"), ch("j"), KeyCode::KeyJ, false, ALT),
+            pressed('j', alt)
+        );
+        let shift = GuiMods { shift: true, ..ALT };
+        assert_eq!(
+            mac(ch("F"), ch("f"), KeyCode::KeyF, false, shift),
+            pressed('F', alt | KeyModifiers::SHIFT)
+        );
+    }
+
+    /// Not what winit reports with option-as-alt (see above): the base key
+    /// decides even if a symbol or a dead key came through.
+    #[test]
+    fn an_option_symbol_still_gives_the_base_key() {
         let alt = KeyModifiers::ALT;
         assert_eq!(
             mac(ch("∆"), ch("j"), KeyCode::KeyJ, false, ALT),
@@ -351,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn option_shift_keeps_shift() {
+    fn option_shift_capitalizes_the_base_letter_and_keeps_a_shifted_symbol() {
         let mods = GuiMods { shift: true, ..ALT };
         let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
         assert_eq!(
