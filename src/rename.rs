@@ -6,11 +6,13 @@
 //! extension, `[C]` counter, `[N2-5]` characters 2 to 5 of the name), then
 //! one find / replace over the result.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::mark::Marks;
 use unicode_normalization::UnicodeNormalization;
 
 /// Longest counter padding; a typed `999999999` must not hang the preview.
@@ -612,6 +614,16 @@ fn temp_name(orig: &str) -> String {
 /// Rename the `(old, new)` pairs in `dir` on the real filesystem; never
 /// replaces anything.
 pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<(), BatchError> {
+    apply_marked(dir, pairs, fold_case, &RefCell::default())
+}
+
+/// [`apply`], and look at each file as soon as it has its new name.
+pub fn apply_marked(
+    dir: &Path,
+    pairs: &[(String, String)],
+    fold_case: bool,
+    marks: &RefCell<Marks>,
+) -> Result<(), BatchError> {
     let steps = order_steps(pairs, fold_case, &mut temp_name).map_err(|message| BatchError {
         cause: message.clone(),
         message,
@@ -619,7 +631,14 @@ pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<
         stranded: Vec::new(),
         moved: Vec::new(),
     })?;
-    apply_steps(dir, &steps, &crate::fs_ops::rename_noreplace_or_recase).map_err(|mut e| {
+    let rename = |from: &Path, to: &Path| {
+        crate::fs_ops::rename_noreplace_or_recase(from, to)?;
+        let mut marks = marks.borrow_mut();
+        marks.forget(from);
+        marks.note(to);
+        Ok(())
+    };
+    apply_steps(dir, &steps, &rename).map_err(|mut e| {
         let olds = pairs.iter().map(|(old, _)| (old.clone(), old.clone()));
         let left = still_moved(olds.collect(), &e.stranded);
         e.moved = moved_paths(dir, &left);
@@ -631,62 +650,6 @@ pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<
 fn moved_paths(dir: &Path, left: &[(String, String)]) -> Vec<(PathBuf, PathBuf)> {
     let paths = left.iter().map(|(n, b)| (dir.join(b), dir.join(n)));
     paths.collect()
-}
-
-/// What a file is, to tell later whether another one has its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mark {
-    id: crate::permdel::FileId,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    created: Option<std::time::SystemTime>,
-}
-
-impl Mark {
-    /// `None`: it cannot be looked at.
-    fn of(path: &Path) -> Option<Mark> {
-        let meta = path.symlink_metadata().ok()?;
-        Some(Mark {
-            id: crate::permdel::file_id(path, false).ok()?,
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            created: meta.created().ok(),
-        })
-    }
-
-    /// Is `now` surely another file? The number alone does not say so: FAT
-    /// and network drives may give a file a new one. There the size and the
-    /// time are the same still, as a rename changes neither. And a new file
-    /// may get the number of one just deleted: it was created later.
-    fn is_other(&self, now: &Mark) -> bool {
-        if self.id == now.id {
-            let both = self.created.zip(now.created);
-            return both.is_some_and(|(then, now)| then != now);
-        }
-        (self.len, self.modified) != (now.len, now.modified)
-    }
-}
-
-/// The renamed files by their new path (see [`Mark`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Marks(HashMap<PathBuf, Mark>);
-
-impl Marks {
-    /// Look at what has just been renamed. Blocking.
-    pub fn take(groups: &[Group]) -> Marks {
-        let new = groups
-            .iter()
-            .flat_map(|g| g.pairs.iter().map(|(_, new)| at(&g.dir, new)));
-        Marks(new.filter_map(|p| Mark::of(&p).map(|m| (p, m))).collect())
-    }
-
-    /// Does another file have the name now? Not when nothing is known.
-    /// Blocking.
-    pub fn other_at(&self, dir: &Path, name: &str) -> bool {
-        let path = at(dir, name);
-        let known = self.0.get(&path).zip(Mark::of(&path));
-        known.is_some_and(|(then, now)| then.is_other(&now))
-    }
 }
 
 /// The renames in one of many folders.
@@ -822,7 +785,6 @@ pub fn still_moved(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::fs;
     use tempfile::tempdir;
 
@@ -1790,29 +1752,20 @@ mod tests {
     }
 
     #[test]
-    fn another_file_is_known_by_more_than_its_number() {
-        let time = |s| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
-        let mark = |id, len, s| Mark {
-            id: crate::permdel::FileId(1, id),
-            len,
-            modified: time(s),
-            created: None,
-        };
-        let then = mark(7, 3, 100);
-        assert!(!then.is_other(&mark(7, 9, 200)), "edited in place");
-        assert!(
-            !then.is_other(&mark(8, 3, 100)),
-            "a drive with loose numbers"
-        );
-        assert!(then.is_other(&mark(8, 4, 100)));
-        assert!(then.is_other(&mark(8, 3, 101)));
-        // the number of a deleted file, given to a new one
-        let made = |s| Mark {
-            created: time(s),
-            ..mark(7, 3, 100)
-        };
-        assert!(made(50).is_other(&made(60)));
-        assert!(!made(50).is_other(&made(50)));
-        assert!(!made(50).is_other(&then), "not known now");
+    fn each_file_is_known_as_soon_as_it_has_its_new_name() {
+        let d = tempdir().unwrap();
+        for n in ["a", "b", "x"] {
+            fs::write(d.path().join(n), n).unwrap();
+        }
+        let marks = RefCell::default();
+        // a swap goes over a third name
+        let ps = pairs(&[("a", "b"), ("b", "a"), ("x", "y")]);
+        apply_marked(d.path(), &ps, false, &marks).unwrap();
+        let mut known = Marks::default();
+        for n in ["a", "b", "y"] {
+            known.note(&d.path().join(n));
+        }
+        assert_ne!(known, Marks::default());
+        assert_eq!(marks.into_inner(), known);
     }
 }

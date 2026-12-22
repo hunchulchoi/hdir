@@ -1,11 +1,12 @@
 //! Undo stack for reversible file operations (no terminal IO).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::mark::Marks;
 use crate::remote_ops;
 use crate::session::{RemoteSession, disconnected_msg};
 use crate::trash::{TrashBackend, TrashEntry, TrashedItem};
@@ -21,26 +22,28 @@ pub enum UndoOp {
     Rename {
         from: PathBuf,
         to: PathBuf,
+        marks: Marks,
     },
     /// `(original, new)` pairs.
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
         /// Emptied source directories that were removed by a merge.
         removed_dirs: Vec<PathBuf>,
+        marks: Marks,
     },
     /// A multi-rename (Ctrl+R) in one folder: `(old, new)` names. Undo is one
     /// step, so swaps and cycles come back too.
     BatchRename {
         dir: PathBuf,
         pairs: Vec<(String, String)>,
-        marks: crate::rename::Marks,
+        marks: Marks,
     },
     /// The same for the files of a list, in many folders below `root`. Undo is
     /// one step as well.
     BatchRenameIn {
         root: PathBuf,
         groups: Vec<crate::rename::Group>,
-        marks: crate::rename::Marks,
+        marks: Marks,
     },
     /// An empty file made with Shift+F7; undo removes it only while empty.
     NewFile {
@@ -132,6 +135,31 @@ impl UndoStack {
         self.ops.is_empty()
     }
 
+    /// hdir itself made what is at `paths` anew (or below them). The older
+    /// entries must not take that for another file: they know no more about it.
+    pub fn made_anew(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut paths: HashSet<PathBuf> = paths.iter().cloned().collect();
+        // An entry knows its files by the folder names of its time: going
+        // back, the paths get the names from before each entry.
+        for op in self.ops.iter_mut().rev() {
+            let (marks, pairs) = match op {
+                UndoOp::Rename { from, to, marks } => (marks, vec![(from.clone(), to.clone())]),
+                UndoOp::Move { pairs, marks, .. } => (marks, pairs.clone()),
+                UndoOp::BatchRename { dir, pairs, marks } => (marks, exact(dir, pairs)),
+                UndoOp::BatchRenameIn { groups, marks, .. } => {
+                    let all = groups.iter().flat_map(|g| exact(&g.dir, &g.pairs));
+                    (marks, all.collect())
+                }
+                _ => continue,
+            };
+            marks.forget_under(&paths);
+            paths = names_before(paths, &pairs);
+        }
+    }
+
     /// Remove and return the latest op without touching the filesystem.
     pub fn pop(&mut self) -> Option<UndoOp> {
         self.ops.pop()
@@ -144,7 +172,13 @@ impl UndoStack {
         let op = self
             .pop()
             .ok_or_else(|| crate::i18n::t("되돌릴 작업 없음", "Nothing to undo"))?;
-        let UndoApplied { message, retry, .. } = Self::apply(op);
+        let UndoApplied {
+            message,
+            retry,
+            anew,
+            ..
+        } = Self::apply(op);
+        self.made_anew(&anew);
         if let Some(r) = retry {
             self.push(r);
         }
@@ -166,6 +200,40 @@ impl UndoStack {
     }
 }
 
+/// The `(old, new)` names in `dir` as paths, spelled as the marks have them.
+fn exact(dir: &Path, pairs: &[(String, String)]) -> Vec<(PathBuf, PathBuf)> {
+    let path = |n: &String| crate::platform::join_exact(dir, OsStr::new(n));
+    let pairs = pairs.iter().map(|(old, new)| (path(old), path(new)));
+    pairs.collect()
+}
+
+/// Where `paths` (and all below them) are once the `(old, new)` `pairs` are
+/// undone.
+fn names_before(paths: HashSet<PathBuf>, pairs: &[(PathBuf, PathBuf)]) -> HashSet<PathBuf> {
+    // moved out of one of the paths by the undo: on its own from then on
+    let mut before: HashSet<PathBuf> = pairs
+        .iter()
+        .filter(|(_, new)| new.ancestors().any(|a| paths.contains(a)))
+        .map(|(old, _)| old.clone())
+        .collect();
+    let olds: HashMap<&Path, &Path> = pairs
+        .iter()
+        .map(|(old, new)| (new.as_path(), old.as_path()))
+        .collect();
+    for path in paths {
+        let moved = path.ancestors().find_map(|a| Some((a, olds.get(a)?)));
+        before.insert(match moved {
+            // (joining an empty rest would add a separator)
+            Some((new, old)) => match path.strip_prefix(new) {
+                Ok(rest) if !rest.as_os_str().is_empty() => old.join(rest),
+                _ => old.to_path_buf(),
+            },
+            None => path,
+        });
+    }
+    before
+}
+
 /// Outcome of [`UndoStack::apply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoApplied {
@@ -178,6 +246,9 @@ pub struct UndoApplied {
     /// Files of a batch rename that are back, or were left under a third
     /// name: `(from, to)` paths. A list of found files follows them.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// What is at these paths was made anew by the undo (a folder created
+    /// again, a copy from another drive), see [`UndoStack::made_anew`].
+    pub anew: Vec<PathBuf>,
 }
 
 fn apply_with(
@@ -187,6 +258,7 @@ fn apply_with(
 ) -> UndoApplied {
     let done = |message| UndoApplied {
         stranded: Vec::new(),
+        anew: Vec::new(),
         moved: Vec::new(),
         message,
         retry: None,
@@ -275,8 +347,14 @@ fn apply_with(
                 to: to.clone(),
             })
         }
-        UndoOp::Rename { from, to } => done(
-            restore(&to, &from)
+        UndoOp::Rename { to, marks, .. } if marks.other_at(&to) => done(Err(format!(
+            "{}{}",
+            nothing_to_undo(),
+            not_the_same(&[base(&to)])
+        ))),
+        UndoOp::Rename { from, to, .. } => {
+            let mut anew = Vec::new();
+            let message = restore(&to, &from, &mut anew)
                 .map(|()| {
                     crate::tr!(
                         "되돌림: 이름 변경 {} → {}",
@@ -285,25 +363,42 @@ fn apply_with(
                         base(&from)
                     )
                 })
-                .map_err(Restore::into_msg),
-        ),
+                .map_err(Restore::into_msg);
+            UndoApplied {
+                anew,
+                ..done(message)
+            }
+        }
         UndoOp::Move {
             pairs,
             removed_dirs,
+            marks,
         } => {
+            if !pairs.is_empty() && pairs.iter().all(|(_, new)| marks.other_at(new)) {
+                let names: Vec<String> = pairs.iter().map(|(_, new)| base(new)).collect();
+                return done(and_other(Err(nothing_to_undo().to_string()), &names));
+            }
+            let mut anew = Vec::new();
             let total = pairs.len() + removed_dirs.len();
             let mut errors = Vec::new();
             let mut failed_dirs = Vec::new();
             let mut failed_pairs = Vec::new();
+            // new names that another file has by now
+            let mut other = Vec::new();
             // Merged-away source directories first, so they exist again.
             for dir in removed_dirs {
+                anew.extend(first_missing(&dir));
                 if let Err(e) = create_dir(&dir) {
                     errors.push(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}"));
                     failed_dirs.push(dir);
                 }
             }
             for (orig, new) in pairs {
-                match restore(&new, &orig) {
+                if marks.other_at(&new) {
+                    other.push(base(&new));
+                    continue;
+                }
+                match restore(&new, &orig, &mut anew) {
                     Ok(()) => {}
                     Err(Restore::Failed(e)) => {
                         errors.push(e);
@@ -314,28 +409,32 @@ fn apply_with(
                     Err(Restore::Dirty(e)) => errors.push(e),
                 }
             }
-            if errors.is_empty() {
-                return done(Ok(crate::tr!(
+            let total = total - other.len();
+            let message = if !errors.is_empty() {
+                let ok = total.saturating_sub(errors.len());
+                Err(crate::tr!(
+                    "되돌림 일부 실패 ({ok}/{total}): {}",
+                    "Undo partly failed ({ok}/{total}): {}",
+                    errors[0]
+                ))
+            } else {
+                Ok(crate::tr!(
                     "되돌림: 이동 {total}개",
                     "Undone: move of {total}"
-                )));
-            }
-            let ok = total.saturating_sub(errors.len());
-            let msg = crate::tr!(
-                "되돌림 일부 실패 ({ok}/{total}): {}",
-                "Undo partly failed ({ok}/{total}): {}",
-                errors[0]
-            );
+                ))
+            };
             // Keep only what failed so the user can retry.
             let retry =
                 (!failed_pairs.is_empty() || !failed_dirs.is_empty()).then_some(UndoOp::Move {
                     pairs: failed_pairs,
                     removed_dirs: failed_dirs,
+                    marks,
                 });
             UndoApplied {
                 stranded: Vec::new(),
+                anew,
                 moved: Vec::new(),
-                message: Err(msg),
+                message: and_other(message, &other),
                 retry,
             }
         }
@@ -360,7 +459,7 @@ fn apply_with(
 fn undo_batch_rename(
     dir: PathBuf,
     pairs: Vec<(String, String)>,
-    marks: &crate::rename::Marks,
+    marks: &crate::mark::Marks,
 ) -> UndoApplied {
     let fold = crate::rename::Rules::default().fold_case;
     undo_batch_rename_with(dir, pairs, marks, &|d, ps| {
@@ -368,7 +467,7 @@ fn undo_batch_rename(
     })
 }
 
-use crate::rename::{ApplyFn, Marks};
+use crate::rename::ApplyFn;
 
 fn undo_batch_rename_with(
     dir: PathBuf,
@@ -446,7 +545,7 @@ fn put_batch_back(
     // the name is there, but is it the renamed file?
     let (other, here): (Vec<_>, Vec<_>) = here
         .into_iter()
-        .partition(|(_, new)| marks.other_at(dir, new));
+        .partition(|(_, new)| marks.other_at(&crate::platform::join_exact(dir, OsStr::new(new))));
     let mut out = BatchBack {
         all: here.len(),
         skipped,
@@ -512,6 +611,29 @@ impl BatchBack {
     }
 }
 
+fn nothing_to_undo() -> &'static str {
+    crate::i18n::t("되돌릴 것이 없음", "Nothing to undo")
+}
+
+/// Added to a message: `names` do not have the file that got them (as far as
+/// can be told, see [`crate::mark`]), so they are as they were.
+fn not_the_same(names: &[String]) -> String {
+    let names = names.join(", ");
+    crate::tr!(
+        " · 다른 파일이거나 바뀐 파일이라 그대로 둠: {names}",
+        " · left alone, another file or a changed one: {names}"
+    )
+}
+
+/// Never a plain success when files were left alone: they are not back.
+fn and_other(message: Result<String, String>, other: &[String]) -> Result<String, String> {
+    if other.is_empty() {
+        return message;
+    }
+    let (Ok(msg) | Err(msg)) = message;
+    Err(msg + &not_the_same(other))
+}
+
 /// What to say about it.
 fn batch_undone(b: BatchBack) -> UndoApplied {
     let (all, skipped) = (b.all, b.skipped);
@@ -527,7 +649,7 @@ fn batch_undone(b: BatchBack) -> UndoApplied {
         }
         Err(msg)
     } else if all == 0 && !b.other.is_empty() {
-        let mut msg = crate::i18n::t("되돌릴 것이 없음", "Nothing to undo").to_string();
+        let mut msg = nothing_to_undo().to_string();
         if skipped > 0 {
             msg.push_str(&crate::tr!(
                 " (사라진 {skipped}개 건너뜀)",
@@ -565,24 +687,13 @@ fn batch_undone(b: BatchBack) -> UndoApplied {
         }
         Err(msg)
     };
-    // never a plain success: a file the user renamed is not back
-    let message = match b.other.is_empty() {
-        true => message,
-        false => {
-            let (Ok(mut msg) | Err(mut msg)) = message;
-            let names = b.other.join(", ");
-            msg.push_str(&crate::tr!(
-                " · 다른 파일이 이름을 쓰고 있어 그대로 둠: {names}",
-                " · left alone, another file has the name: {names}"
-            ));
-            Err(msg)
-        }
-    };
+    let message = and_other(message, &b.other);
     UndoApplied {
         message,
         retry: None,
         stranded: b.stranded,
         moved: b.moved,
+        anew: Vec::new(),
     }
 }
 
@@ -604,12 +715,14 @@ fn remote_undo(
     match res {
         Ok(()) => UndoApplied {
             stranded: Vec::new(),
+            anew: Vec::new(),
             moved: Vec::new(),
             message: Ok(ok_msg),
             retry: None,
         },
         Err(e) => UndoApplied {
             stranded: Vec::new(),
+            anew: Vec::new(),
             moved: Vec::new(),
             retry: (e == disconnected_msg()).then(again),
             message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
@@ -625,6 +738,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     if !store.supports_view() {
         return UndoApplied {
             stranded: Vec::new(),
+            anew: Vec::new(),
             moved: Vec::new(),
             message: store.open_os_trash().map(|()| {
                 crate::i18n::t(
@@ -641,6 +755,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
         Err(e) => {
             return UndoApplied {
                 stranded: Vec::new(),
+                anew: Vec::new(),
                 moved: Vec::new(),
                 message: Err(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
                 retry: Some(UndoOp::Trash { items }),
@@ -660,10 +775,12 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     }
     let mut parts = Vec::new();
     let mut retry_items = Vec::new();
+    let mut anew = Vec::new();
     let mut problem = !missing.is_empty();
     if !found.is_empty() {
         let entries: Vec<TrashEntry> = found.iter().map(|(e, _)| e.clone()).collect();
         let res = store.restore(&entries);
+        anew.clone_from(&res.restored);
         if res.collisions.is_empty() && res.errors.is_empty() {
             parts.push(crate::tr!(
                 "되돌림: 휴지통 복원 {}개",
@@ -697,6 +814,7 @@ fn undo_trash(store: &dyn TrashBackend, items: Vec<TrashedItem>) -> UndoApplied 
     let message = parts.join(" · ");
     UndoApplied {
         stranded: Vec::new(),
+        anew,
         moved: Vec::new(),
         message: if problem { Err(message) } else { Ok(message) },
         retry: (!retry_items.is_empty()).then_some(UndoOp::Trash { items: retry_items }),
@@ -723,8 +841,18 @@ impl Restore {
     }
 }
 
-/// Move `current` back to `target`, refusing to overwrite.
-fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
+/// The outermost folder of `path` that is not there: the one that making
+/// `path` starts with.
+fn first_missing(path: &Path) -> Option<PathBuf> {
+    let missing = path
+        .ancestors()
+        .take_while(|p| p.symlink_metadata().is_err());
+    missing.last().map(PathBuf::from)
+}
+
+/// Move `current` back to `target`, refusing to overwrite. What had to be
+/// made for it goes to `anew`.
+fn restore(current: &Path, target: &Path, anew: &mut Vec<PathBuf>) -> Result<(), Restore> {
     let fail = |m: String| Restore::Failed(m);
     if target.symlink_metadata().is_ok() {
         return Err(fail(crate::tr!(
@@ -735,11 +863,14 @@ fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
     }
     // A merged-away source directory may be gone; recreate its parent chain.
     if let Some(parent) = target.parent().filter(|p| !p.exists()) {
+        anew.extend(first_missing(parent));
         fs::create_dir_all(parent)
             .map_err(|e| fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")))?;
     }
     // Falls back to copy + remove across devices; never overwrites.
-    crate::fs_ops::move_path_no_overwrite(current, target).map_err(|e| {
+    let id = |p| crate::permdel::file_id(p, false).ok();
+    let was = id(current);
+    let res = crate::fs_ops::move_path_no_overwrite(current, target).map_err(|e| {
         match e
             .get_ref()
             .and_then(|x| x.downcast_ref::<crate::fs_ops::CleanupFailed>())
@@ -751,7 +882,11 @@ fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
             )),
             None => fail(crate::tr!("되돌릴 수 없음: {e}", "Cannot undo: {e}")),
         }
-    })
+    });
+    if !matches!(res, Err(Restore::Failed(_))) && id(target) != was {
+        anew.push(target.to_path_buf());
+    }
+    res
 }
 
 #[cfg(test)]
@@ -764,13 +899,21 @@ mod tests {
         let of = |op: UndoOp| op.takes_away().1;
         assert_eq!(of(UndoOp::Mkdir { path: p("a") }), [p("a")]);
         let (from, to) = (p("old"), p("new"));
-        assert_eq!(of(UndoOp::Rename { from, to }), [p("new")]);
+        assert_eq!(
+            of(UndoOp::Rename {
+                from,
+                to,
+                marks: Marks::default()
+            }),
+            [p("new")]
+        );
         let pairs = vec![(p("a"), p("x/a")), (p("b"), p("x/b"))];
         let removed_dirs = vec![p("c")];
         assert_eq!(
             of(UndoOp::Move {
                 pairs,
-                removed_dirs
+                removed_dirs,
+                marks: Marks::default(),
             }),
             [p("x/a"), p("x/b")]
         );
@@ -900,6 +1043,7 @@ mod tests {
         let r = UndoStack::apply(UndoOp::Rename {
             from: a.clone(),
             to: b.clone(),
+            marks: Marks::default(),
         });
         assert_eq!(r.message.unwrap(), "되돌림: 이름 변경 b → a");
         assert!(r.retry.is_none() && a.exists());
@@ -920,13 +1064,15 @@ mod tests {
         let r = UndoStack::apply(UndoOp::Move {
             pairs: vec![(o.clone(), n.clone())],
             removed_dirs: vec![],
+            marks: Marks::default(),
         });
         assert!(r.message.is_err());
         assert_eq!(
             r.retry,
             Some(UndoOp::Move {
                 pairs: vec![(o, n)],
-                removed_dirs: vec![]
+                removed_dirs: vec![],
+                marks: Marks::default(),
             })
         );
     }
@@ -944,6 +1090,7 @@ mod tests {
             UndoOp::Move {
                 pairs: vec![(o, n)],
                 removed_dirs: vec![d1, d2],
+                marks: Marks::default(),
             },
             &deny,
             None,
@@ -967,6 +1114,7 @@ mod tests {
             UndoOp::Move {
                 pairs: vec![],
                 removed_dirs: vec![good.clone(), bad.clone()],
+                marks: Marks::default(),
             },
             &selective,
             None,
@@ -977,7 +1125,8 @@ mod tests {
             r.retry,
             Some(UndoOp::Move {
                 pairs: vec![],
-                removed_dirs: vec![bad]
+                removed_dirs: vec![bad],
+                marks: Marks::default(),
             })
         );
     }
@@ -1059,6 +1208,7 @@ mod tests {
         u.push(UndoOp::Rename {
             from: a.clone(),
             to: b.clone(),
+            marks: Marks::default(),
         });
         assert_eq!(u.undo().unwrap(), "되돌림: 이름 변경 b → a");
         assert!(a.exists() && !b.exists());
@@ -1074,6 +1224,7 @@ mod tests {
         u.push(UndoOp::Rename {
             from: a.clone(),
             to: b.clone(),
+            marks: Marks::default(),
         });
         let e = u.undo().unwrap_err();
         assert_eq!(e, format!("되돌릴 수 없음: {} 이미 존재", s(&a)));
@@ -1296,13 +1447,14 @@ mod tests {
         for (old, _) in &ps {
             fs::write(dir.join(old), old).unwrap();
         }
-        crate::rename::apply(dir, &ps, false).unwrap();
+        let marks = std::cell::RefCell::default();
+        crate::rename::apply_marked(dir, &ps, false, &marks).unwrap();
         let group = crate::rename::Group {
             dir: dir.to_path_buf(),
             pairs: ps.clone(),
         };
         let groups = vec![group];
-        let marks = Marks::take(&groups);
+        let marks = marks.into_inner();
         match as_list {
             true => UndoOp::BatchRenameIn {
                 root: dir.to_path_buf(),
@@ -1379,6 +1531,252 @@ mod tests {
         assert!(done.moved.is_empty());
     }
 
+    /// `o1` and `o2` were moved to `n1` and `n2`.
+    fn moved_two(dir: &Path) -> UndoOp {
+        let mut marks = Marks::default();
+        let mut pairs = Vec::new();
+        for n in ["1", "2"] {
+            let new = dir.join(format!("n{n}"));
+            fs::write(&new, n).unwrap();
+            marks.note(&new);
+            pairs.push((dir.join(format!("o{n}")), new));
+        }
+        UndoOp::Move {
+            pairs,
+            removed_dirs: vec![],
+            marks,
+        }
+    }
+
+    /// Something else puts its own file in the place of `p`.
+    fn replace(p: &Path) {
+        fs::rename(p, p.with_extension("old")).unwrap();
+        fs::write(p, "another file").unwrap();
+    }
+
+    #[test]
+    fn a_move_undo_leaves_another_file_alone_and_is_not_kept_for_it() {
+        let t = tempfile::tempdir().unwrap();
+        let op = moved_two(t.path());
+        let at = |n: &str| t.path().join(n);
+        replace(&at("n1"));
+        let done = UndoStack::apply(op);
+        let said = done.message.unwrap_err();
+        assert!(
+            said.contains("이동 1개") && said.ends_with(": n1"),
+            "{said}"
+        );
+        assert_eq!(fs::read_to_string(at("n1")).unwrap(), "another file");
+        assert!(!at("o1").exists() && at("o2").exists());
+        assert_eq!(done.retry, None);
+    }
+
+    #[test]
+    fn a_move_undo_with_only_other_files_does_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let op = moved_two(t.path());
+        for n in ["n1", "n2"] {
+            replace(&t.path().join(n));
+        }
+        let done = UndoStack::apply(op);
+        let said = done.message.unwrap_err();
+        assert!(
+            said.contains("되돌릴 것이 없음") && said.ends_with(": n1, n2"),
+            "{said}"
+        );
+        assert_eq!(done.retry, None);
+    }
+
+    #[test]
+    fn a_move_undo_tried_again_still_knows_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let op = moved_two(t.path());
+        let at = |n: &str| t.path().join(n);
+        fs::write(at("n1"), "edited in place").unwrap();
+        fs::write(at("o2"), "blocker").unwrap();
+        let done = UndoStack::apply(op);
+        assert!(done.message.unwrap_err().contains("(1/2)"));
+        assert_eq!(fs::read_to_string(at("o1")).unwrap(), "edited in place");
+        fs::remove_file(at("o2")).unwrap();
+        replace(&at("n2"));
+        assert!(UndoStack::apply(done.retry.unwrap()).message.is_err());
+        assert_eq!(fs::read_to_string(at("n2")).unwrap(), "another file");
+        assert!(!at("o2").exists());
+    }
+
+    /// The undo of a merge makes the folder again: the rename before it is
+    /// still undone.
+    #[test]
+    fn an_older_undo_takes_a_folder_that_the_newer_one_made_again() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        fs::create_dir_all(at("k/sub")).unwrap();
+        fs::write(at("k/in"), "in").unwrap();
+        let mut u = UndoStack::default();
+        // `k/x` was `k/y`, then `k` was `a`
+        let mut inner = Marks::default();
+        fs::write(at("k/x"), "x").unwrap();
+        inner.note(&at("k/x"));
+        u.push(UndoOp::Rename {
+            from: at("k/y"),
+            to: at("k/x"),
+            marks: inner,
+        });
+        let mut marks = Marks::default();
+        marks.note(&at("k"));
+        u.push(UndoOp::Rename {
+            from: at("a"),
+            to: at("k"),
+            marks,
+        });
+        // `k` goes into `d`, which has one: what is in it moves by itself
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut pairs = Vec::new();
+        fs::create_dir_all(at("d/k")).unwrap();
+        for n in ["in", "sub", "x"] {
+            fs::rename(at("k").join(n), at("d/k").join(n)).unwrap();
+            pairs.push((at("k").join(n), at("d/k").join(n)));
+        }
+        fs::remove_dir(at("k")).unwrap();
+        u.push(UndoOp::Move {
+            pairs,
+            removed_dirs: vec![at("k")],
+            marks: Marks::default(),
+        });
+        for left in [2, 1] {
+            u.undo().unwrap();
+            assert_eq!(u.len(), left);
+        }
+        assert!(at("a/in").exists() && !at("k").exists());
+        // (its folder has its first name again)
+        fs::rename(at("a"), at("k")).unwrap();
+        u.undo().unwrap();
+        assert!(at("k/y").exists());
+    }
+
+    /// An entry knows its files by the folder names of its time.
+    #[test]
+    fn what_is_made_anew_is_followed_through_the_older_renames() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        for d in ["was", "e"] {
+            fs::create_dir(at(d)).unwrap();
+        }
+        let mut u = UndoStack::default();
+        let mut go = |from: &str, to: &str| {
+            fs::rename(at(from), at(to)).unwrap();
+            let mut marks = Marks::default();
+            marks.note(&at(to));
+            u.push(UndoOp::Rename {
+                from: at(from),
+                to: at(to),
+                marks,
+            });
+        };
+        for f in ["was/y", "e/one", "other"] {
+            fs::write(at(f), f).unwrap();
+        }
+        go("e/one", "e/two");
+        go("other", "last");
+        go("was/y", "was/x");
+        go("e/two", "was/two"); // from another folder into this one
+        go("was", "now");
+        // all of `now` is copied: other files with the same names
+        for f in ["now/x", "now/two", "last"] {
+            replace(&at(f));
+        }
+        u.made_anew(&[at("now")]);
+        for _ in ["now", "was/two", "was/x"] {
+            u.undo().unwrap();
+        }
+        assert!(u.undo().unwrap_err().ends_with(": last"), "not in it");
+        u.undo().unwrap();
+        assert!(at("was/y").exists() && at("e/one").exists());
+    }
+
+    #[test]
+    fn what_is_made_anew_is_not_known_any_more_nor_is_what_is_in_it() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |n: &str| t.path().join(n);
+        fs::create_dir(at("k")).unwrap();
+        let mut u = UndoStack::default();
+        let mut one = |n: &str| {
+            fs::write(at(n), n).unwrap();
+            let mut marks = Marks::default();
+            marks.note(&at(n));
+            replace(&at(n));
+            u.push(UndoOp::Rename {
+                from: at("free"),
+                to: at(n),
+                marks,
+            });
+        };
+        one("kk");
+        one("k/in");
+        u.made_anew(&[at("k")]);
+        assert!(u.undo().is_ok());
+        assert!(u.undo().unwrap_err().ends_with(": kk"), "only below it");
+    }
+
+    #[test]
+    fn an_item_from_the_trash_is_made_anew() {
+        let store = FakeTrash::new();
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.txt");
+        fs::write(&a, "A").unwrap();
+        let op = trash_files(&store, &[&a]);
+        assert_eq!(UndoStack::apply_with_store(op, &store).anew, [a]);
+    }
+
+    #[test]
+    fn a_move_undo_leaves_another_folder_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir(&to).unwrap();
+        if fs::metadata(&to).unwrap().created().is_err() {
+            return; // a drive that cannot tell folders apart
+        }
+        let mut marks = Marks::default();
+        marks.note(&to);
+        fs::rename(&to, t.path().join("kept")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::create_dir(&to).unwrap();
+        let done = UndoStack::apply(UndoOp::Move {
+            pairs: vec![(from.clone(), to.clone())],
+            // a source folder is not made again for nothing
+            removed_dirs: vec![t.path().join("src")],
+            marks,
+        });
+        let said = done.message.unwrap_err();
+        assert!(said.contains("되돌릴 것이 없음"), "{said}");
+        assert!(to.exists() && !from.exists() && !t.path().join("src").exists());
+    }
+
+    #[test]
+    fn a_rename_undo_leaves_another_file_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("a"), t.path().join("b"));
+        fs::write(&to, "x").unwrap();
+        let mut marks = Marks::default();
+        marks.note(&to);
+        let op = UndoOp::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            marks,
+        };
+        let kept = op.clone();
+        replace(&to);
+        let done = UndoStack::apply(op);
+        let said = done.message.unwrap_err();
+        assert!(said.ends_with(": b"), "{said}");
+        assert_eq!((from.exists(), done.retry), (false, None));
+        // the file itself comes back, also when it was edited
+        fs::rename(to.with_extension("old"), &to).unwrap();
+        fs::write(&to, "edited in place").unwrap();
+        assert!(UndoStack::apply(kept).message.is_ok());
+        assert!(from.exists());
+    }
+
     #[test]
     fn move_undo_moves_back() {
         let t = tempfile::tempdir().unwrap();
@@ -1390,6 +1788,7 @@ mod tests {
         u.push(UndoOp::Move {
             pairs: vec![(o1.clone(), n1.clone()), (o2.clone(), n2.clone())],
             removed_dirs: vec![],
+            marks: Marks::default(),
         });
         assert_eq!(u.undo().unwrap(), "되돌림: 이동 2개");
         assert!(o1.exists() && o2.exists() && !n1.exists() && !n2.exists());
@@ -1407,6 +1806,7 @@ mod tests {
         u.push(UndoOp::Move {
             pairs: vec![(o1.clone(), n1.clone()), (o2.clone(), n2.clone())],
             removed_dirs: vec![],
+            marks: Marks::default(),
         });
         let e = u.undo().unwrap_err();
         assert!(e.contains("1/2"), "{e}");
@@ -1416,7 +1816,8 @@ mod tests {
             u.ops[0],
             UndoOp::Move {
                 pairs: vec![(o2.clone(), n2.clone())],
-                removed_dirs: vec![]
+                removed_dirs: vec![],
+                marks: Marks::default(),
             }
         );
         assert!(o1.exists());
@@ -1690,6 +2091,7 @@ mod tests {
         u.push(UndoOp::Move {
             pairs: vec![],
             removed_dirs: vec![gone.clone(), nested.clone()],
+            marks: Marks::default(),
         });
         assert!(u.undo().is_ok());
         assert!(gone.is_dir() && nested.is_dir());
@@ -1712,6 +2114,7 @@ mod tests {
             u.push(UndoOp::Rename {
                 from: a.clone(),
                 to: b.clone(),
+                marks: Marks::default(),
             });
             let e = u.undo().unwrap_err();
             assert!(

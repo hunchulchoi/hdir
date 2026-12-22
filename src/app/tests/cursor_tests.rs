@@ -343,6 +343,7 @@ fn an_undo_whose_worker_died_still_lets_the_panel_leave() {
     app.undo.push(UndoOp::Rename {
         from: root.join("old"),
         to: root.join("d"),
+        marks: Default::default(),
     });
     undo_with_panel_1_in(&mut app, &root.join("d/sub dir"));
     assert_eq!(app.panels[1].cwd, root);

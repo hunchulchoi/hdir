@@ -3809,6 +3809,7 @@ fn try_rsync_with_bin(
         RunOutcome::Done { .. } => Some(OpReport {
             outcome: OpOutcome::Done,
             moved: Vec::new(),
+            marks: Default::default(),
             overwritten: 0,
             skipped: 0,
             copied: done_sources.len(),
@@ -3821,6 +3822,7 @@ fn try_rsync_with_bin(
         RunOutcome::Vanished { message, .. } => Some(OpReport {
             outcome: OpOutcome::Done,
             moved: Vec::new(),
+            marks: Default::default(),
             overwritten: 0,
             skipped: 0,
             copied: done_sources.len(),
@@ -3833,6 +3835,7 @@ fn try_rsync_with_bin(
         RunOutcome::Partial { message, .. } => Some(OpReport {
             outcome: OpOutcome::Done,
             moved: Vec::new(),
+            marks: Default::default(),
             overwritten: 0,
             skipped: 0,
             copied: done_sources.len(),
@@ -3845,6 +3848,7 @@ fn try_rsync_with_bin(
         RunOutcome::Cancelled => Some(OpReport {
             outcome: OpOutcome::Cancelled,
             moved: Vec::new(),
+            marks: Default::default(),
             overwritten: 0,
             skipped: 0,
             copied: done_sources.len(),
