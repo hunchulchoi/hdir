@@ -85,7 +85,11 @@ fn alt_text(logical: &Key, base: &str, physical: PhysicalKey, shift: bool) -> St
     };
     if shift {
         if text.chars().all(char::is_alphabetic) {
-            text = text.to_uppercase();
+            // not when the capital is longer (ß is SS): that is two presses
+            let upper = text.to_uppercase();
+            if upper.chars().count() == text.chars().count() {
+                text = upper;
+            }
         } else if let Key::Character(s) = logical
             && s.chars().all(|c| c.is_ascii_graphic())
         {
@@ -358,6 +362,17 @@ mod tests {
         assert_eq!(
             mac(ch("+"), ch("="), KeyCode::Equal, false, mods),
             pressed('+', both)
+        );
+    }
+
+    #[test]
+    fn option_shift_on_a_letter_without_one_capital_stays_one_press() {
+        // German ß: its uppercase is the two letters SS
+        let mods = GuiMods { shift: true, ..ALT };
+        let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        assert_eq!(
+            mac(ch("¿"), ch("ß"), KeyCode::Minus, false, mods),
+            pressed('ß', both)
         );
     }
 

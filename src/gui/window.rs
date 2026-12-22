@@ -178,6 +178,14 @@ fn rescaled(terminal: &mut Terminal<Raster>, scale: f64, size: (u32, u32)) -> Op
     grid::resize_event(size.0, size.1, cell)
 }
 
+/// The events after which a due tick runs, besides `about_to_wait`.
+fn runs_tick(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::RedrawRequested
+    )
+}
+
 struct Gui<'a> {
     session: &'a mut Session,
     /// Signals are caught while the loop runs.
@@ -247,11 +255,11 @@ impl Gui<'_> {
         Ok((window, surface, Terminal::new(raster)?))
     }
 
-    /// `App::tick` when it is due. Besides `about_to_wait`, a resize and a
-    /// redraw ask: Windows runs its own loop while a window is dragged or
-    /// resized, so `about_to_wait` waits for its end. (On macOS winit's run
+    /// `App::tick` when it is due. Besides `about_to_wait`, the events of
+    /// [`runs_tick`] ask: Windows runs its own loop while a window is dragged
+    /// or resized, so `about_to_wait` waits for its end. (On macOS winit's run
     /// loop observer and timer are in the common modes, so it keeps running.)
-    /// Held still in that Windows loop, nothing reaches us and nothing ticks.
+    /// A window held still in that Windows loop sends nothing: no tick then.
     fn tick(&mut self, now: Instant) {
         if term::termination_requested() || self.error.is_some() {
             return;
@@ -514,6 +522,18 @@ impl ApplicationHandler for Gui<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if runs_tick(&event) {
+            let now = Instant::now();
+            self.tick(now);
+            // `about_to_wait` may not come to ask for the picture; a redraw
+            // request is drawing already
+            if !matches!(event, WindowEvent::RedrawRequested)
+                && self.redraws.should_request(now)
+                && let Some(w) = &self.window
+            {
+                w.request_redraw();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
             WindowEvent::Occluded(false) => self.redraws.uncovered(),
@@ -521,7 +541,6 @@ impl ApplicationHandler for Gui<'_> {
                 self.scale_changed(scale_factor);
             }
             WindowEvent::Resized(size) => {
-                self.tick(Instant::now());
                 let can_draw = grid::can_draw(size.width, size.height, self.cell);
                 self.redraws.resized(can_draw);
                 if !can_draw {
@@ -584,10 +603,7 @@ impl ApplicationHandler for Gui<'_> {
             WindowEvent::Ime(Ime::Commit(text)) if self.redraws.accepts_input() => {
                 self.feed(input::ime_commit_events(&text));
             }
-            WindowEvent::RedrawRequested => {
-                self.tick(Instant::now());
-                self.redraw(event_loop);
-            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
     }
@@ -742,6 +758,19 @@ mod tests {
         let mut fresh = fake_terminal(1.0, size);
         paint(&mut fresh);
         assert_eq!(t.backend().pixels(), fresh.backend().pixels());
+    }
+
+    #[test]
+    fn a_resize_a_move_and_a_redraw_run_a_due_tick() {
+        let at = winit::dpi::PhysicalPosition::new(10, 20);
+        assert!(runs_tick(&WindowEvent::Resized(PhysicalSize::new(
+            800, 600
+        ))));
+        assert!(runs_tick(&WindowEvent::RedrawRequested));
+        // Windows sends only this while the title bar is dragged
+        assert!(runs_tick(&WindowEvent::Moved(at)));
+        assert!(!runs_tick(&WindowEvent::Focused(true)));
+        assert!(!runs_tick(&WindowEvent::CloseRequested));
     }
 
     #[test]
