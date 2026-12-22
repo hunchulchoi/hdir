@@ -18,15 +18,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
+use super::ending::{QuitFrom, Session, quit_asked};
 use super::font::{self, FONT_ENV, FontChoice};
 use super::fontset::FontSet;
 use super::grid::{self, CellSize};
 use super::icon;
 use super::input;
+#[cfg(target_os = "macos")]
+use super::macos_menu::MenuQuit;
 use super::picture::{Action, Close, Plan, Redraws};
 use super::raster::{Damage, Raster, copy_rects, draw_frame};
 use super::winit_keys;
-use crate::app::App;
 use crate::term;
 
 /// Initial size in cells.
@@ -97,17 +99,20 @@ pub fn load_fonts() -> anyhow::Result<LoadedFonts> {
     Ok(loaded)
 }
 
-/// Open the window and run `app` until it quits or the window closes.
-/// The caller has already called [`App::configure`].
-pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
+/// Open the window and run the app until it quits or the window closes. The
+/// caller has already called [`crate::app::App::configure`]. Where the end of
+/// the loop is the end of the process (macOS Quit in the Dock, log-out) the
+/// quit steps run inside it; else they are the caller's ([`Session::end`]).
+pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     // Ctrl+C in the shell that started the window, a kill, a hangup: they
     // close it like the terminal front end, rather than end the process with
     // hook commands left running. Windows: none of this is caught, Ctrl+C in
     // the console ends hdir-gui at once, and the hooks end with their jobs
-    let caught = term::SignalsCaught::new();
+    let caught = Some(term::SignalsCaught::new());
     let mut gui = Gui {
-        app,
+        session,
+        caught,
         fonts: Some(fonts),
         window: None,
         surface: None,
@@ -117,13 +122,15 @@ pub fn run(app: &mut App, fonts: LoadedFonts) -> anyhow::Result<()> {
         redraws: Redraws::new(),
         mods: ModifiersState::empty(),
         dumped: false,
+        #[cfg(target_os = "macos")]
+        menu_quit: None,
         next_tick: Instant::now(),
         error: None,
     };
     let ran = event_loop.run_app(&mut gui);
     // the wait for uploads after this can be cut short by a second signal
     // (an unwind out of the loop drops it too)
-    drop(caught);
+    gui.caught = None;
     ran?;
     gui.error.map_or(Ok(()), Err)
 }
@@ -146,7 +153,9 @@ fn handle_until<E>(
 }
 
 struct Gui<'a> {
-    app: &'a mut App,
+    session: &'a mut Session,
+    /// Signals are caught while the loop runs.
+    caught: Option<term::SignalsCaught>,
     /// Until the window is made; then the renderer owns them.
     fonts: Option<LoadedFonts>,
     window: Option<Arc<Window>>,
@@ -159,6 +168,9 @@ struct Gui<'a> {
     redraws: Redraws,
     mods: ModifiersState,
     dumped: bool,
+    /// Cmd+Q and the application menu's Quit.
+    #[cfg(target_os = "macos")]
+    menu_quit: Option<MenuQuit>,
     next_tick: Instant,
     error: Option<anyhow::Error>,
 }
@@ -210,10 +222,34 @@ impl Gui<'_> {
     }
 
     fn feed(&mut self, events: Vec<Event>) {
-        if handle_until(events, term::termination_requested, |e| {
-            self.app.handle_event(e)
-        }) {
+        let Some(app) = self.session.app() else {
+            return;
+        };
+        if handle_until(events, term::termination_requested, |e| app.handle_event(e)) {
             self.redraws.changed();
+        }
+    }
+
+    /// The window's close button, or the application menu's Quit (macOS).
+    fn close_asked(&mut self, from: QuitFrom, event_loop: &ActiveEventLoop) {
+        let minimized = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.is_minimized() == Some(true));
+        match quit_asked(from, &mut self.redraws, minimized) {
+            // asks like F10; `about_to_wait` closes once it is answered
+            Close::Ask { restore } => {
+                if let Some(app) = self.session.app() {
+                    app.request_quit();
+                }
+                if restore && let Some(w) = &self.window {
+                    // a minimized window cannot show the question
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+            }
+            // no working picture: nobody can see a question
+            Close::Exit => event_loop.exit(),
         }
     }
 
@@ -243,7 +279,9 @@ impl Gui<'_> {
         } else if full {
             raster.invalidate();
         }
-        let app = &mut *self.app;
+        let Some(app) = self.session.app() else {
+            return;
+        };
         draw_frame(terminal, |f| app.draw(f));
         match present(surface, terminal.backend_mut(), &mut self.surface_size) {
             Ok(()) => {
@@ -377,6 +415,10 @@ impl ApplicationHandler for Gui<'_> {
         match self.create(event_loop) {
             Ok((window, surface, terminal)) => {
                 window.request_redraw();
+                #[cfg(target_os = "macos")]
+                {
+                    self.menu_quit = MenuQuit::install();
+                }
                 self.window = Some(window);
                 self.surface = Some(surface);
                 self.terminal = Some(terminal);
@@ -387,23 +429,7 @@ impl ApplicationHandler for Gui<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => match self.redraws.close(
-                self.window
-                    .as_ref()
-                    .is_some_and(|w| w.is_minimized() == Some(true)),
-            ) {
-                // asks like F10; `about_to_wait` closes once it is answered
-                Close::Ask { restore } => {
-                    self.app.request_quit();
-                    if restore && let Some(w) = &self.window {
-                        // a minimized window cannot show the question
-                        w.set_minimized(false);
-                        w.focus_window();
-                    }
-                }
-                // no working picture: nobody can see a question
-                Close::Exit => event_loop.exit(),
-            },
+            WindowEvent::CloseRequested => self.close_asked(QuitFrom::CloseButton, event_loop),
             WindowEvent::Occluded(false) => self.redraws.uncovered(),
             WindowEvent::Resized(size) => {
                 let can_draw = grid::can_draw(size.width, size.height, self.cell);
@@ -466,15 +492,49 @@ impl ApplicationHandler for Gui<'_> {
         }
     }
 
-    /// The last call of the loop. On macOS the app menu's Quit ends the
-    /// process without `run_app` returning: this is all that still runs.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        crate::preview_hook::kill_live();
+    /// The last call of the loop. On macOS the Dock's Quit and log-out end
+    /// the process without `run_app` returning: this is all that still runs.
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // false when AppKit ends the process: the Dock's Quit, log-out
+        let loop_asked = event_loop.exiting();
+        let process_ends_here = cfg!(target_os = "macos");
+        let signalled = term::termination_requested();
+        if process_ends_here {
+            // the steps may wait (jobs, uploads): no dead window meanwhile.
+            // The signal handlers go first, as when the loop returns: a
+            // signal during these steps ends the process at once
+            if let Some(w) = &self.window {
+                w.set_visible(false);
+            }
+            self.caught = None;
+        }
+        // where the loop returns, `run` hands the error to the caller
+        let result = match self.error.take() {
+            Some(e) if process_ends_here => Err(e),
+            kept => {
+                self.error = kept;
+                Ok(())
+            }
+        };
+        self.session.exiting(
+            result,
+            process_ends_here,
+            loop_asked,
+            signalled,
+            crate::preview_hook::kill_live,
+        );
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if self.menu_quit.as_ref().is_some_and(MenuQuit::take) {
+            self.close_asked(QuitFrom::MenuQuit, event_loop);
+        }
+        let Some(app) = self.session.app() else {
+            return;
+        };
         if term::termination_requested() {
-            self.app.terminate();
+            app.terminate();
             event_loop.exit();
             return;
         }
@@ -483,19 +543,19 @@ impl ApplicationHandler for Gui<'_> {
         }
         let now = Instant::now();
         if now >= self.next_tick {
-            if self.app.tick() {
+            if app.tick() {
                 self.redraws.changed();
             }
             self.next_tick = now + TICK;
         }
         // edit / shell / master / run need a terminal to suspend into
-        if self.app.cancel_pending_actions(&crate::tr!(
+        if app.cancel_pending_actions(&crate::tr!(
             "GUI에서는 아직 지원하지 않음 (HDIR-159)",
             "Not supported in the GUI yet (HDIR-159)"
         )) {
             self.redraws.changed();
         }
-        if !self.app.running {
+        if !app.running {
             event_loop.exit();
             return;
         }

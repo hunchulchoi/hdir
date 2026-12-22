@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{self, Theme};
@@ -404,6 +404,33 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         w,
         h,
     )
+}
+
+/// Clears `rect` for a popup drawn over the screen. Use this, not
+/// `ratatui::widgets::Clear` alone: a wide character that `rect` cuts in two
+/// is blanked as well. ratatui sends nothing for the cell behind a wide
+/// character, so the left border of the popup would not be drawn there.
+pub fn clear(frame: &mut Frame, rect: Rect) {
+    let buf = frame.buffer_mut();
+    let rect = rect.intersection(buf.area);
+    if rect.is_empty() {
+        return;
+    }
+    for y in rect.top()..rect.bottom() {
+        if rect.left() > buf.area.left() {
+            let before = &mut buf[(rect.left() - 1, y)];
+            if before.symbol().width() > 1 {
+                before.set_symbol(" ");
+            }
+        }
+        // the half left over on the right has no colours of its own
+        let last = &buf[(rect.right() - 1, y)];
+        if last.symbol().width() > 1 && rect.right() < buf.area.right() {
+            let style = last.style();
+            buf[(rect.right(), y)].set_style(style);
+        }
+    }
+    frame.render_widget(ratatui::widgets::Clear, rect);
 }
 
 fn cw(c: char) -> usize {
@@ -987,7 +1014,7 @@ pub fn render_themed(frame: &mut Frame, area: Rect, dialog: &Dialog, theme: &The
         ))
         .style(base);
     let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
+    crate::dialog::clear(frame, rect);
     frame.render_widget(block, rect);
     // One column of padding inside the border.
     let padded = Rect::new(
@@ -1248,6 +1275,64 @@ mod tests {
         assert_eq!(d.handle_key(ch('S')), DialogResult::Chosen(1));
         assert_eq!(d.handle_key(ch('c')), DialogResult::Chosen(4));
         assert_eq!(d.handle_key(ch('z')), DialogResult::Pending);
+    }
+
+    /// A popup over rows of wide characters, `at` columns from the left, as
+    /// the terminal gets it (ratatui sends no cell behind a wide character).
+    fn over_wide(at: u16, popup: impl Fn(&mut Frame, Rect)) -> ratatui::buffer::Buffer {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        let blue = Style::default().bg(Color::Blue);
+        for open in [false, true] {
+            t.draw(|f| {
+                for y in 0..5 {
+                    f.buffer_mut().set_string(0, y, "한".repeat(10), blue);
+                }
+                if open {
+                    popup(f, Rect::new(at, 1, 6, 3));
+                }
+            })
+            .unwrap();
+        }
+        t.backend().buffer().clone()
+    }
+
+    #[test]
+    fn a_popup_over_half_a_wide_character_keeps_its_left_border() {
+        for at in [3, 4] {
+            let b = over_wide(at, |f, rect| {
+                clear(f, rect);
+                f.render_widget(Block::bordered(), rect);
+            });
+            for (y, left, right) in [(1, "┌", "┐"), (2, "│", "│"), (3, "└", "┘")] {
+                assert_eq!(b[(at, y)].symbol(), left, "at {at}, row {y}");
+                assert_eq!(b[(at + 5, y)].symbol(), right, "at {at}, row {y}");
+            }
+            // what is left of a cut character is blank, in the colours it had
+            if at == 3 {
+                for (x, y) in [(2, 1), (2, 3), (9, 1), (9, 3)] {
+                    assert_eq!(b[(x, y)].symbol(), " ", "{x},{y}");
+                    assert_eq!(b[(x, y)].bg, Color::Blue, "{x},{y}");
+                }
+            }
+            // whole characters beside it stay, and so do the rows around it
+            assert_eq!(b[(0, 2)].symbol(), "한");
+            assert_eq!(b[(2, 0)].symbol(), "한");
+            assert_eq!(b[(2, 4)].symbol(), "한");
+            assert_eq!(b[(10, 2)].symbol(), "한");
+        }
+    }
+
+    #[test]
+    fn a_popup_at_the_edges_of_the_screen_clears_only_the_screen() {
+        for rect in [
+            Rect::new(0, 0, 20, 5),
+            Rect::new(15, 0, 5, 5),
+            Rect::new(0, 4, 3, 1),
+            Rect::new(4, 2, 0, 0),
+        ] {
+            over_wide(0, |f, _| clear(f, rect));
+        }
     }
 
     #[test]

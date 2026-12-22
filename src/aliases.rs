@@ -2731,6 +2731,15 @@ mod tests {
             "zip -T -qTT {file} a.zip b",
             "mpv --scripts-append={file}",
             "mpv -script {file}",
+            "mpv --input-commands={file}",
+            "mpv --input-conf {file}",
+            // zsh reads the name after -A/-H as an array name with a subscript
+            "stat -A {file}",
+            "stat -H {file}",
+            "zstat -A {file}",
+            "zstat -H {file}",
+            "stat -A{file}",
+            "stat -lA {file}",
             "cd {file} && make",
         ] {
             for q in all {
@@ -2760,6 +2769,9 @@ mod tests {
         for q in all {
             for tpl in [
                 "mpv --fs {file}",
+                "stat {file}",
+                "stat -c %s {file}",
+                "stat -f %z {file}",
                 "cat \"$HOME\"/x {file}",
                 "zip -qr x.zip {sel}",
             ] {

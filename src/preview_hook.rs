@@ -305,6 +305,12 @@ fn unregister_live(pid: u32) {
         .retain(|p| *p != pid);
 }
 
+/// The pids in `list`, which is left empty: each is signalled once.
+fn take_pids(list: &std::sync::Mutex<Vec<u32>>) -> Vec<u32> {
+    std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
 fn live_snapshot() -> Vec<u32> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -334,7 +340,7 @@ pub fn kill_pids(pids: &[u32]) {
 /// signal handler (it takes a lock): the main loop calls it after the
 /// signal was seen.
 pub fn kill_live() {
-    kill_pids(&live_snapshot());
+    kill_pids(&take_pids(&LIVE));
 }
 
 /// Takes the pid off the registry when the command is over, however.
@@ -817,6 +823,13 @@ cmd = "cat"
         assert!(t.len() == 1 && w.is_empty(), "{w:?}");
         let (t, w) = PreviewHooks::from_rules_on(rules("jq {file}"), true);
         assert!(t.len() == 1 && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn taking_the_pids_to_signal_empties_the_list() {
+        let list = std::sync::Mutex::new(vec![4_000_000_002, 4_000_000_003]);
+        assert_eq!(take_pids(&list), [4_000_000_002, 4_000_000_003]);
+        assert!(take_pids(&list).is_empty(), "nothing is signalled twice");
     }
 
     #[test]

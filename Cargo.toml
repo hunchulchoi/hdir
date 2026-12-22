@@ -43,12 +43,18 @@ notify = "8.2.2"
 
 [features]
 # Native window front end (`hdir-gui`). Off by default so the TUI build stays small.
-gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph"]
+gui = ["dep:winit", "dep:softbuffer", "dep:ab_glyph", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [[bin]]
 name = "hdir-gui"
 path = "src/bin/hdir-gui.rs"
 required-features = ["gui"]
+
+# the versions winit uses (see gui/macos_menu.rs)
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.5.2", optional = true }
+objc2-app-kit = { version = "0.2.2", optional = true, features = ["NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.2.2", optional = true, features = ["NSArray"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

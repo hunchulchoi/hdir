@@ -7,6 +7,7 @@
 
 pub mod boxdraw;
 pub mod color;
+pub mod ending;
 #[cfg(test)]
 mod fakefont;
 pub mod font;
@@ -15,6 +16,8 @@ pub mod grid;
 pub mod guard;
 pub mod icon;
 pub mod input;
+#[cfg(all(feature = "gui", target_os = "macos"))]
+mod macos_menu;
 pub mod mask;
 pub mod palette;
 pub mod picture;
