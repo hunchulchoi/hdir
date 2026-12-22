@@ -51,6 +51,8 @@ pub struct OpReport {
     /// Exactly what was relocated: `(src, dest)`. A directory merged into an
     /// existing one records its children, not the directory.
     pub moved: Vec<(PathBuf, PathBuf)>,
+    /// What each of `moved` was right after it arrived.
+    pub marks: crate::mark::Marks,
     /// Destination files that were replaced.
     pub overwritten: usize,
     /// Entries not processed (conflict skip, special files).
@@ -75,6 +77,7 @@ impl OpReport {
         Self {
             outcome: OpOutcome::Failed(msg.into()),
             moved: vec![],
+            marks: Default::default(),
             overwritten: 0,
             skipped: 0,
             copied: 0,
@@ -90,6 +93,7 @@ impl OpReport {
 #[derive(Default)]
 struct Acc {
     moved: Vec<(PathBuf, PathBuf)>,
+    marks: crate::mark::Marks,
     overwritten: usize,
     skipped: usize,
     copied: usize,
@@ -106,10 +110,18 @@ struct Acc {
 }
 
 impl Acc {
+    /// `src` is at `dest` now. What it is there is looked at right away: a
+    /// copy to another drive is a new file.
+    fn moved(&mut self, src: &Path, dest: &Path) {
+        self.marks.note(dest);
+        self.moved.push((src.to_path_buf(), dest.to_path_buf()));
+    }
+
     fn into_report(self, outcome: OpOutcome) -> OpReport {
         OpReport {
             outcome,
             moved: self.moved,
+            marks: self.marks,
             overwritten: self.overwritten,
             skipped: self.skipped,
             copied: self.copied,
@@ -1070,7 +1082,7 @@ fn relocate(
                         ));
                         return Ok(Step::SourceLeft);
                     }
-                    acc.moved.push((src.to_path_buf(), dest.to_path_buf()));
+                    acc.moved(src, dest);
                     return Ok(Step::Done);
                 }
             }
@@ -1080,7 +1092,7 @@ fn relocate(
     if replaced {
         acc.overwritten += 1;
     }
-    acc.moved.push((src.to_path_buf(), dest.to_path_buf()));
+    acc.moved(src, dest);
     Ok(Step::Done)
 }
 
@@ -4151,6 +4163,7 @@ mod tests {
                 let back = UndoStack::apply(UndoOp::Move {
                     pairs: r.moved,
                     removed_dirs: r.removed_dirs,
+                    marks: r.marks,
                 });
                 assert!(back.message.is_ok(), "{back:?}");
                 d.assert_nested("sub");
@@ -4175,5 +4188,100 @@ mod tests {
             assert_eq!(d.read("foo/in_foo").as_deref(), Some("in_foo"));
             assert_eq!(d.read("foo /in_space").as_deref(), Some("in_space"));
         }
+    }
+
+    // ---- HDIR-296: a move knows what it moved ----
+
+    /// `x` and the folder `k` go into `d`, which has a `k` to merge with.
+    fn moved_with_marks(root: &Path, by_copy: bool) -> OpReport {
+        let (s, d) = (root.join("s"), root.join("d"));
+        fs::create_dir_all(s.join("k/sub")).unwrap();
+        fs::create_dir_all(d.join("k")).unwrap();
+        for f in ["x", "k/in", "k/sub/deep"] {
+            fs::write(s.join(f), f).unwrap();
+        }
+        let mut c = Ctl::new(ConflictAction::Overwrite);
+        let items = [s.join("x"), s.join("k")];
+        let r = match by_copy {
+            true => move_items_with(&items, &d, &mut c, &|_, _| {
+                Err(crate::platform::test_exdev())
+            }),
+            false => move_items(&items, &d, &mut c),
+        };
+        assert_eq!(r.outcome, OpOutcome::Done, "{r:?}");
+        r
+    }
+
+    #[test]
+    fn a_move_notes_each_item_where_it_arrived() {
+        for by_copy in [false, true] {
+            let t = tempdir().unwrap();
+            let r = moved_with_marks(t.path(), by_copy);
+            let mut known = crate::mark::Marks::default();
+            for (_, to) in &r.moved {
+                known.note(to);
+            }
+            assert_eq!(r.moved.len(), 3);
+            assert_ne!(known, Default::default());
+            assert_eq!(r.marks, known, "by copy: {by_copy}");
+        }
+    }
+
+    #[test]
+    fn a_move_is_undone_also_when_it_was_a_copy_and_the_files_were_used() {
+        use crate::undo::{UndoOp, UndoStack};
+        for by_copy in [false, true] {
+            let t = tempdir().unwrap();
+            let r = moved_with_marks(t.path(), by_copy);
+            fs::write(t.path().join("d/x"), "edited in place").unwrap();
+            fs::write(t.path().join("d/k/sub/new"), "new").unwrap();
+            let back = UndoStack::apply(UndoOp::Move {
+                pairs: r.moved,
+                removed_dirs: r.removed_dirs,
+                marks: r.marks,
+            });
+            assert!(back.message.is_ok(), "{by_copy}: {back:?}");
+            let x = fs::read_to_string(t.path().join("s/x")).unwrap();
+            assert_eq!(x, "edited in place");
+            assert!(t.path().join("s/k/sub/new").exists());
+        }
+    }
+
+    /// Between two real drives: nothing made up about the copy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_move_to_another_drive_is_undone() {
+        use crate::undo::{UndoOp, UndoStack};
+        use std::os::unix::fs::MetadataExt;
+        let here = tempdir().unwrap();
+        let Ok(there) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let dev = |p: &Path| fs::metadata(p).unwrap().dev();
+        if dev(here.path()) == dev(there.path()) {
+            return;
+        }
+        let (s, d) = (here.path(), there.path());
+        fs::create_dir(s.join("k")).unwrap();
+        fs::write(s.join("k/in"), "in").unwrap();
+        fs::write(s.join("x"), "x").unwrap();
+        let mut c = Ctl::new(ConflictAction::Overwrite);
+        let r = move_items(&[s.join("x"), s.join("k")], d, &mut c);
+        assert_eq!((&r.outcome, r.moved.len()), (&OpOutcome::Done, 2), "{r:?}");
+        assert!(!r.marks.other_at(&d.join("x")) && !r.marks.other_at(&d.join("k")));
+        fs::write(d.join("k/new"), "new").unwrap();
+        // another file takes the place of the first
+        fs::rename(d.join("x"), d.join("kept")).unwrap();
+        fs::write(d.join("x"), "another file").unwrap();
+        let back = UndoStack::apply(UndoOp::Move {
+            pairs: r.moved,
+            removed_dirs: r.removed_dirs,
+            marks: r.marks,
+        });
+        assert!(back.message.unwrap_err().ends_with(": x"));
+        // (`k` is a copy again: an older undo must not take it for another)
+        assert_eq!(back.anew, [s.join("k")]);
+        assert!(s.join("k/in").exists() && s.join("k/new").exists());
+        assert!(!s.join("x").exists() && !d.join("k").exists());
     }
 }

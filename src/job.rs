@@ -498,6 +498,7 @@ fn run_batches(batches: &[CopyBatch], w: &mut Worker, before: Option<&ChunkHook>
             }
             let r = fs_ops::copy_items(std::slice::from_ref(src), &b.dest_dir, w);
             total.moved.extend(r.moved);
+            total.marks.extend(r.marks);
             total.overwritten += r.overwritten;
             total.skipped += r.skipped;
             total.copied += r.copied;

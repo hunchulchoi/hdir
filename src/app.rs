@@ -1525,8 +1525,9 @@ enum BgResult {
     /// With what it took away, as the panels spell it.
     Undo(UndoApplied, Vec<PathBuf>),
     Mkdir(std::io::Result<PathBuf>),
-    Rename(std::io::Result<PathBuf>),
-    MultiRename(Result<crate::rename::Marks, crate::rename::BatchError>),
+    /// Its new path, and what it was then.
+    Rename(std::io::Result<(PathBuf, crate::mark::Marks)>),
+    MultiRename(Result<crate::mark::Marks, crate::rename::BatchError>),
     RemoteMkdir(Result<PathBuf, String>),
     NewFile(Result<PathBuf, String>),
     RemoteRename(Result<PathBuf, String>),
@@ -4093,11 +4094,12 @@ impl App {
                     };
                     self.task = Some(BgTask::spawn(kind, move || {
                         let fold = crate::rename::Rules::default().fold_case;
+                        let marks = std::cell::RefCell::default();
                         let run = |d: &std::path::Path, p: &[(String, String)]| {
-                            crate::rename::apply(d, p, fold)
+                            crate::rename::apply_marked(d, p, fold, &marks)
                         };
                         let done = crate::rename::apply_groups(&r, &g, &run);
-                        BgResult::MultiRename(done.map(|()| crate::rename::Marks::take(&g)))
+                        BgResult::MultiRename(done.map(|()| marks.into_inner()))
                     }));
                     return;
                 }
@@ -4113,12 +4115,13 @@ impl App {
                     },
                     move || {
                         let fold = crate::rename::Rules::default().fold_case;
+                        let marks = std::cell::RefCell::default();
                         let run = |d: &std::path::Path, p: &[(String, String)]| {
-                            crate::rename::apply(d, p, fold)
+                            crate::rename::apply_marked(d, p, fold, &marks)
                         };
                         let g = [crate::rename::Group { dir: d, pairs: p }];
                         let done = crate::rename::apply_groups(&g[0].dir, &g, &run);
-                        BgResult::MultiRename(done.map(|()| crate::rename::Marks::take(&g)))
+                        BgResult::MultiRename(done.map(|()| marks.into_inner()))
                     },
                 ));
             }
@@ -13303,7 +13306,7 @@ impl App {
                 }
             },
             (BgKind::Rename { panel, from, name }, Some(BgResult::Rename(res))) => match res {
-                Ok(to) => {
+                Ok((to, marks)) => {
                     let parent = from.parent().map(PathBuf::from).unwrap_or_default();
                     // a list names its entries by path: the entry takes the
                     // new one (and the cursor follows it), or it would
@@ -13315,7 +13318,7 @@ impl App {
                     let moved = [(from, to)];
                     self.panels[1 - panel].list_moved(&moved);
                     let [(from, to)] = moved;
-                    self.undo.push(UndoOp::Rename { from, to });
+                    self.undo.push(UndoOp::Rename { from, to, marks });
                     self.after_fs_op(
                         panel,
                         &parent,
@@ -13599,6 +13602,7 @@ impl App {
             }
             (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.du_changed();
+                self.undo.made_anew(&done.anew);
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
                 }
@@ -13948,6 +13952,7 @@ impl App {
             self.undo.push(UndoOp::Move {
                 pairs: report.moved.clone(),
                 removed_dirs: report.removed_dirs.clone(),
+                marks: report.marks.clone(),
             });
         }
         // Nothing brings a permanent delete back. Undo says so on its next
@@ -15195,7 +15200,13 @@ impl App {
                         from,
                         name,
                     },
-                    move || BgResult::Rename(fs_ops::rename(&f, &n)),
+                    move || {
+                        BgResult::Rename(fs_ops::rename(&f, &n).map(|to| {
+                            let mut marks = crate::mark::Marks::default();
+                            marks.note(&to);
+                            (to, marks)
+                        }))
+                    },
                 ));
                 self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
             }
@@ -15573,7 +15584,7 @@ impl App {
             return;
         };
         self.undone_rename = match &op {
-            UndoOp::Rename { from, to } => Some((from.clone(), to.clone())),
+            UndoOp::Rename { from, to, .. } => Some((from.clone(), to.clone())),
             _ => None,
         };
         let (host, gone) = op.takes_away();
@@ -19611,6 +19622,38 @@ mod tests {
         for panel in &app.panels {
             assert!(panel.entries.iter().any(|e| e.name == "f.txt"));
             assert!(panel.entries.iter().all(|e| e.name != "h.txt"));
+        }
+    }
+
+    #[test]
+    fn ctrl_z_after_f2_or_f6_leaves_a_file_that_took_the_name_alone() {
+        for key in [KeyCode::F(2), KeyCode::F(6)] {
+            let (tmp, mut app, _f) = fixture_trash();
+            let new = if key == KeyCode::F(2) {
+                press(&mut app, KeyCode::End);
+                press(&mut app, KeyCode::Up); // f.txt
+                press(&mut app, key);
+                type_str(&mut app, "2");
+                tmp.path().join("f.txt2")
+            } else {
+                let dest = tmp.path().join("adir");
+                app.panels[1] = Panel::new(dest.clone());
+                press(&mut app, KeyCode::End);
+                press(&mut app, KeyCode::Up);
+                press(&mut app, key);
+                dest.join("f.txt")
+            };
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            fs::rename(&new, tmp.path().join("kept")).unwrap();
+            fs::write(&new, "another file").unwrap();
+            ctrl_z(&mut app);
+            wait_idle(&mut app);
+            assert_eq!(fs::read_to_string(&new).unwrap(), "another file");
+            let name = new.file_name().unwrap().to_string_lossy().into_owned();
+            let said = app.status.clone().unwrap();
+            assert!(said.ends_with(&format!(": {name}")), "{said}");
+            assert!(app.undo.is_empty(), "{key:?}: nothing to try again");
         }
     }
 
@@ -26101,6 +26144,7 @@ mod tests {
         fn a_stranded_undo_opens_the_same_dialog() {
             let (_t, mut app) = rename_app();
             app.undo_runner = Arc::new(|_| crate::undo::UndoApplied {
+                anew: Vec::new(),
                 message: Err("Cannot undo: boom".into()),
                 retry: None,
                 stranded: vec![(".hdir-rename-a.1.tmp".into(), "a".into())],
@@ -30258,6 +30302,7 @@ mod tests {
         app.undo.push(UndoOp::Move {
             pairs: vec![(o, n)],
             removed_dirs: vec![],
+            marks: Default::default(),
         });
         ctrl_z(&mut app);
         assert_eq!(app.undo.len(), 0);
