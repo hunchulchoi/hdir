@@ -2110,6 +2110,8 @@ pub struct App {
     zox_inflight: bool,
     /// The worker that tells zoxide about folders (when the option is on).
     zox_add_tx: Option<mpsc::SyncSender<PathBuf>>,
+    /// Folders sent to that worker that `add` has not finished with.
+    zox_add_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// The panel whose next load was asked to land on a found file: it says
     /// so when the file is not in the listing.
     report_missing: Option<usize>,
@@ -2589,6 +2591,7 @@ impl App {
             zox_rx,
             zox_inflight: false,
             zox_add_tx: None,
+            zox_add_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             report_missing: None,
             goto_hidden: [None; 2],
             compare: None,
@@ -4643,7 +4646,9 @@ impl App {
 
     /// Count a folder as visited when the user stayed in it: the same folder
     /// shown [`VISIT_DWELL_SECS`] seconds (checked on each tick), or one
-    /// picked in the folder jump once it is shown. A folder only passed
+    /// picked in the folder jump once it is shown (the folder hdir is left in
+    /// counts too, however short the stay: [`finish_visits`](Self::finish_visits)).
+    /// A folder only passed
     /// through (Enter, Backspace, a fast walk up a tree) is not counted, a
     /// reload of the same folder is not a new visit, and a folder counts once
     /// per stay. A folder the program went back to at start (`restore`) is not
@@ -4752,17 +4757,20 @@ impl App {
         }
     }
 
-    /// Tell zoxide about `path` on a worker; fire and forget, and a full line
-    /// drops the folder (it is only a hint for another program's database).
+    /// Tell zoxide about `path` on a worker; not waited for while running (the
+    /// end gives it a moment, [`flush_zoxide`](Self::flush_zoxide)), and a full
+    /// line drops the folder (it is only a hint for another program's database).
     fn zoxide_add(&mut self, path: &Path) {
         if self.zox_add_tx.is_none() {
             let (tx, rx) = mpsc::sync_channel::<PathBuf>(ZOXIDE_ADD_QUEUE);
             let runner = Arc::clone(&self.zoxide);
+            let pending = Arc::clone(&self.zox_add_pending);
             let started = std::thread::Builder::new()
                 .name("hdir-zoxide-add".into())
                 .spawn(move || {
                     while let Ok(p) = rx.recv() {
                         let _ = runner.add(&p);
+                        pending.fetch_sub(1, Ordering::SeqCst);
                     }
                 });
             if started.is_err() {
@@ -4771,8 +4779,25 @@ impl App {
             self.zox_add_tx = Some(tx);
         }
         if let Some(tx) = &self.zox_add_tx {
-            let _ = tx.try_send(path.to_path_buf());
+            // counted first: the worker may be done before `try_send` returns
+            self.zox_add_pending.fetch_add(1, Ordering::SeqCst);
+            if tx.try_send(path.to_path_buf()).is_err() {
+                self.zox_add_pending.fetch_sub(1, Ordering::SeqCst);
+            }
         }
+    }
+
+    /// Wait (at most `max`) until zoxide has been told of the folders sent;
+    /// false if not. The worker is never joined: `add` may take far longer.
+    pub fn flush_zoxide(&self, max: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        while self.zox_add_pending.load(Ordering::SeqCst) > 0 {
+            if start.elapsed() >= max {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
     }
 
     /// Write visits off the UI thread (one worker, in order, changes sent
@@ -6668,14 +6693,27 @@ impl App {
     /// kept; a task that changes something is not waited for. A listing or a
     /// reload loses nothing and is not mentioned.
     fn quit_dialog(&self, cd: bool, ctx: Context) -> (Dialog, PendingAction) {
+        let cut = self.cut_short_lines();
+        let danger = !cut.is_empty();
         let mut lines = vec![crate::i18n::t("hdir를 끝낼까요?", "Quit hdir?").to_string()];
-        let mut danger = false;
+        lines.extend(cut);
+        let title = crate::i18n::t("종료", "Quit");
+        let dialog = if danger {
+            Dialog::danger(title, lines)
+        } else {
+            Dialog::confirm(title, lines)
+        };
+        (dialog.wrapped(), PendingAction::Quit { cd, ctx })
+    }
+
+    /// What quitting now would cut short, one line each; empty when nothing.
+    fn cut_short_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
         let (running, waiting) = (
             self.queue.running().is_some() as usize,
             self.queue.waiting(),
         );
         if running + waiting > 0 {
-            danger = true;
             lines.push(crate::tr!(
                 "실행 중 {running}개, 대기 {waiting}개 작업이 있음",
                 "running {running}, waiting {waiting}"
@@ -6692,7 +6730,6 @@ impl App {
         }
         if self.task_job.is_some() && self.task.is_some() {
             // a delete has no way to stop part-way
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "실행 중인 삭제는 중간에 멈출 수 없어 일부만 끝날 수 있습니다.",
@@ -6705,7 +6742,6 @@ impl App {
             .as_ref()
             .is_some_and(|t| matches!(t.kind, BgKind::TrashPurge { .. }))
         {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "휴지통 비우기(영구 삭제)가 진행 중입니다. 끝내면 일부만 지워질 수 있고, 지운 항목은 되돌릴 수 없습니다.",
@@ -6718,7 +6754,6 @@ impl App {
             .as_ref()
             .is_some_and(|t| t.kind.changes_something())
         {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "백그라운드 작업이 진행 중입니다. 끝내면 끝까지 실행되지 않을 수 있습니다.",
@@ -6728,7 +6763,6 @@ impl App {
             );
         }
         if self.job.as_ref().is_some_and(|j| j.kind == JobKind::Delete) {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "영구 삭제가 진행 중입니다. 끝내면 취소하고 최대 5초 기다립니다. 이미 지운 항목은 되돌릴 수 없습니다.",
@@ -6737,7 +6771,6 @@ impl App {
                 .into(),
             );
         } else if self.job.is_some() {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "파일 작업이 진행 중입니다. 끝내면 작업을 취소하고 정리를 최대 5초 기다립니다. 이미 처리한 파일은 되돌아가지 않으며, 서버 안에서 옮기는 작업은 서버에서 계속될 수 있습니다.",
@@ -6747,7 +6780,6 @@ impl App {
             );
         }
         if self.pack.is_some() {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "압축 파일을 만드는 중입니다. 끝내면 취소하고 최대 5초 기다립니다.",
@@ -6757,7 +6789,6 @@ impl App {
             );
         }
         if self.perm.is_some() {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "권한·소유자를 바꾸거나 링크를 만드는 중입니다. 끝내면 멈추도록 요청하고 최대 5초 기다립니다. 이미 바꾼 항목은 되돌아가지 않으며, 서버에서 하는 작업은 서버에서 계속될 수 있습니다.",
@@ -6767,7 +6798,6 @@ impl App {
             );
         }
         if self.has_uploads() {
-            danger = true;
             lines.push(
                 crate::i18n::t(
                     "수정한 원격 파일을 올리는 중입니다. 끝내면 최대 2분 기다리고, 못 올린 파일은 수정한 복사본을 남깁니다.",
@@ -6776,13 +6806,28 @@ impl App {
                 .into(),
             );
         }
-        let title = crate::i18n::t("종료", "Quit");
-        let dialog = if danger {
-            Dialog::danger(title, lines)
-        } else {
-            Dialog::confirm(title, lines)
-        };
-        (dialog.wrapped(), PendingAction::Quit { cd, ctx })
+        lines
+    }
+
+    /// A close that no question can follow (the window cannot be drawn): say
+    /// on `err` what the question would have said, then stop like a quit. The
+    /// shell follows as chosen. Waiting jobs must not start unseen while the
+    /// exit waits for the running one.
+    pub fn quit_unasked(&mut self, err: &mut dyn std::io::Write) {
+        if !self.running {
+            return;
+        }
+        let cut = self.cut_short_lines();
+        if !cut.is_empty() {
+            let why = crate::tr!(
+                "창을 그릴 수 없어 묻지 않고 끝냄",
+                "quitting without asking: the window cannot be drawn"
+            );
+            for line in std::iter::once(why).chain(cut) {
+                let _ = writeln!(err, "hdir: {line}");
+            }
+        }
+        self.quit(self.cd_on_exit);
     }
 
     /// Stop everything now (the app is going down on an error).
@@ -42634,6 +42679,35 @@ mod tests {
             press(&mut app, KeyCode::F(10)); // the second quit key confirms
             assert!(!app.running);
             assert_eq!(app.queue.waiting(), 0, "the waiting job is dropped");
+        }
+
+        // HDIR-217: the window cannot be drawn, so nothing can be asked
+        #[test]
+        fn a_close_nobody_can_be_asked_about_says_what_it_cuts_short() {
+            let (tmp, mut app) = one_running_one_waiting();
+            let mut out = Vec::new();
+            app.quit_unasked(&mut out);
+            let said = String::from_utf8(out).unwrap();
+            assert!(said.contains("묻지 않고"), "{said:?}");
+            assert!(said.contains("실행 중 1개, 대기 1개"), "{said:?}");
+            assert!(said.contains("대기 중인 작업은"), "{said:?}");
+            assert!(said.lines().all(|l| l.starts_with("hdir: ")), "{said:?}");
+            // stopped like any quit: nothing more starts during the exit wait
+            assert!(!app.running && app.cd_on_exit, "the shell still follows");
+            assert_eq!(app.queue.waiting(), 0);
+            assert!(app.finish_jobs(Duration::from_secs(5)));
+            assert!(!tmp.path().join("dst/b.txt").exists());
+            let mut again = Vec::new();
+            app.quit_unasked(&mut again);
+            assert!(again.is_empty(), "said once");
+        }
+
+        #[test]
+        fn a_close_nobody_can_be_asked_about_is_quiet_when_nothing_runs() {
+            let (_tmp, mut app) = fixture_job();
+            let mut out = Vec::new();
+            app.quit_unasked(&mut out);
+            assert!(out.is_empty() && !app.running);
         }
 
         #[test]
