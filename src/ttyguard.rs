@@ -10,8 +10,8 @@
 //! go while crossterm is inside, so a watchdog thread looks too: for a call
 //! that does not come back it signals the reading thread, whose handler puts
 //! an empty non-blocking pipe in the place of stdin. The next read says
-//! "would block", crossterm returns, and hdir ends the ordinary way, as for a
-//! termination signal. The watchdog only ever touches the terminal
+//! "would block", crossterm returns, stdin is put back, and hdir ends the
+//! ordinary way, as for a termination signal. The watchdog only ever touches the terminal
 //! descriptors: no job, no file, no answer.
 //!
 //! The swap is made by the reading thread itself because macOS holds a
@@ -89,27 +89,116 @@ mod imp {
 
     static GUARD: OnceLock<Guard> = OnceLock::new();
     static LOST: AtomicBool = AtomicBool::new(false);
-    /// When the running crossterm call began, in ms since [`epoch`] plus
-    /// one; 0 = none.
-    static INSIDE: AtomicU64 = AtomicU64::new(0);
-    /// The stand-in's descriptor, for the handler.
-    static STAND_IN: AtomicI32 = AtomicI32::new(-1);
-    /// The watchdog asks for the swap; over once the reading is.
-    static SWAP_WANTED: AtomicBool = AtomicBool::new(false);
-    static SWAPPED: AtomicBool = AtomicBool::new(false);
-    /// The reading is over: nothing is asked for any more.
-    static CLOSED: AtomicBool = AtomicBool::new(false);
+    /// Which descriptor crossterm reads and what can stand in for it. All
+    /// atomics: the handler of [`KICK`] uses it.
+    pub(super) struct Swap {
+        /// The descriptor that is swapped (stdin).
+        target: RawFd,
+        stand_in: AtomicI32,
+        /// The real one, to be put back.
+        saved: AtomicI32,
+        /// When the running crossterm call began, in ms since [`epoch`]
+        /// plus one; 0 = none.
+        inside: AtomicU64,
+        /// The watchdog asks for the swap.
+        wanted: AtomicBool,
+        swapped: AtomicBool,
+        /// The reading is over: nothing is asked for any more.
+        closed: AtomicBool,
+    }
+
+    impl Swap {
+        pub(super) const fn new(target: RawFd) -> Swap {
+            Swap {
+                target,
+                stand_in: AtomicI32::new(-1),
+                saved: AtomicI32::new(-1),
+                inside: AtomicU64::new(0),
+                wanted: AtomicBool::new(false),
+                swapped: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        /// Both descriptors stay open for as long as the `Swap` is used.
+        pub(super) fn set(&self, stand_in: RawFd, saved: RawFd) {
+            self.stand_in.store(stand_in, Ordering::SeqCst);
+            self.saved.store(saved, Ordering::SeqCst);
+        }
+
+        /// A crossterm call begins.
+        pub(super) fn enter(&self, now_ms: u64) {
+            self.inside.store(now_ms, Ordering::SeqCst);
+        }
+
+        /// The call is back: the real descriptor too, before anything else
+        /// can be started with the stand-in. In this order a kick in between
+        /// still finds nothing to do.
+        pub(super) fn leave(&self) {
+            self.inside.store(0, Ordering::SeqCst);
+            self.wanted.store(false, Ordering::SeqCst);
+            self.put_back();
+        }
+
+        fn since(&self) -> Option<u64> {
+            Some(self.inside.load(Ordering::SeqCst)).filter(|&t| t != 0)
+        }
+
+        /// Ask for the swap; `false` once the reading is over.
+        pub(super) fn want(&self) -> bool {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.wanted.store(true, Ordering::SeqCst);
+            true
+        }
+
+        /// The handler's work: only atomics and `dup2`, async-signal-safe.
+        /// It runs on the reading thread, so what it sees of `inside` and
+        /// `closed` cannot change under it: a kick that comes late, after
+        /// the call or after [`close`](Self::close), does nothing.
+        pub(super) fn kick(&self) {
+            let fd = self.stand_in.load(Ordering::SeqCst);
+            let asked = self.wanted.load(Ordering::SeqCst)
+                && self.since().is_some()
+                && !self.closed.load(Ordering::SeqCst);
+            if asked && fd >= 0 {
+                // SAFETY: puts the stand-in where crossterm reads
+                unsafe {
+                    libc::dup2(fd, self.target);
+                }
+                self.swapped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn put_back(&self) {
+            if self.swapped.swap(false, Ordering::SeqCst) {
+                // SAFETY: puts back the descriptor `kick` replaced
+                unsafe {
+                    libc::dup2(self.saved.load(Ordering::SeqCst), self.target);
+                }
+            }
+        }
+
+        /// The reading is over.
+        pub(super) fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            self.wanted.store(false, Ordering::SeqCst);
+            self.put_back();
+        }
+
+        /// What a `rescue` that passed its check just before [`close`]
+        /// (Self::close) goes on to do.
+        #[cfg(test)]
+        pub(super) fn want_late(&self) {
+            self.wanted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    static SWAP: Swap = Swap::new(libc::STDIN_FILENO);
 
     extern "C" fn on_kick(_: libc::c_int) {
-        // only atomics and dup2: async-signal-safe
-        let fd = STAND_IN.load(Ordering::SeqCst);
-        if SWAP_WANTED.load(Ordering::SeqCst) && fd >= 0 {
-            // SAFETY: puts the stand-in where crossterm reads
-            unsafe {
-                libc::dup2(fd, libc::STDIN_FILENO);
-            }
-            SWAPPED.store(true, Ordering::SeqCst);
-        }
+        SWAP.kick();
     }
 
     /// A read that is blocked goes on (`SA_RESTART`), on the new descriptor.
@@ -156,7 +245,7 @@ mod imp {
             main: unsafe { libc::pthread_self() },
         };
         catch_kick()?;
-        STAND_IN.store(guard.empty.0.as_raw_fd(), Ordering::SeqCst);
+        SWAP.set(guard.empty.0.as_raw_fd(), guard.stdin.as_raw_fd());
         if GUARD.set(guard).is_ok() {
             std::thread::Builder::new()
                 .name("tty-watch".into())
@@ -208,10 +297,9 @@ mod imp {
     }
 
     fn rescue(g: &Guard) {
-        if CLOSED.load(Ordering::SeqCst) {
+        if !SWAP.want() {
             return;
         }
-        SWAP_WANTED.store(true, Ordering::SeqCst);
         // SAFETY: the reading thread lives as long as the process
         unsafe {
             libc::pthread_kill(g.main, KICK);
@@ -226,10 +314,9 @@ mod imp {
             if gone {
                 silence(g);
             }
-            let inside = match INSIDE.load(Ordering::SeqCst) {
-                0 => None,
-                since => Some(Duration::from_millis(now_ms().saturating_sub(since))),
-            };
+            let inside = SWAP
+                .since()
+                .map(|t| Duration::from_millis(now_ms().saturating_sub(t)));
             if must_rescue(gone, crate::term::terminate_signalled(), inside) {
                 rescue(g);
             }
@@ -242,10 +329,10 @@ mod imp {
         struct Left;
         impl Drop for Left {
             fn drop(&mut self) {
-                INSIDE.store(0, Ordering::SeqCst);
+                SWAP.leave();
             }
         }
-        INSIDE.store(now_ms(), Ordering::SeqCst);
+        SWAP.enter(now_ms());
         let _left = Left;
         f()
     }
@@ -253,19 +340,10 @@ mod imp {
     /// The reading is over: give stdin back and swap nothing more. Call it
     /// on the reading thread.
     pub fn close() {
-        CLOSED.store(true, Ordering::SeqCst);
-        SWAP_WANTED.store(false, Ordering::SeqCst);
-        let gone = gone();
-        let Some(g) = GUARD.get() else {
-            return;
-        };
-        if SWAPPED.swap(false, Ordering::SeqCst) {
-            // SAFETY: puts back the descriptor the handler replaced
-            unsafe {
-                libc::dup2(g.stdin.as_raw_fd(), libc::STDIN_FILENO);
-            }
-        }
-        if gone {
+        SWAP.close();
+        if gone()
+            && let Some(g) = GUARD.get()
+        {
             silence(g);
         }
     }
@@ -300,8 +378,99 @@ pub fn poll(f: impl FnOnce() -> std::io::Result<bool>) -> std::io::Result<bool> 
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::imp::{line_is_dead, must_rescue};
+    use super::imp::{Swap, line_is_dead, must_rescue};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::time::Duration;
+
+    /// A `Swap` over a descriptor of the test's own instead of stdin: the
+    /// "terminal" is a pipe with a byte in it, the stand-in an empty one.
+    struct Fake {
+        swap: Swap,
+        target: std::fs::File,
+        _real: (OwnedFd, io::PipeWriter),
+        _empty: (io::PipeReader, io::PipeWriter),
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let (real, mut typed) = io::pipe().unwrap();
+            let (empty, held) = io::pipe().unwrap();
+            typed.write_all(b"k").unwrap();
+            nonblocking(&real);
+            nonblocking(&empty);
+            let real: OwnedFd = real.into();
+            let target = std::fs::File::from(real.try_clone().unwrap());
+            let swap = Swap::new(target.as_raw_fd());
+            swap.set(empty.as_raw_fd(), real.as_raw_fd());
+            Fake {
+                swap,
+                target,
+                _real: (real, typed),
+                _empty: (empty, held),
+            }
+        }
+
+        /// Does the swapped descriptor still read the "terminal"? (Takes the
+        /// byte, so ask once.)
+        fn reads_the_terminal(&mut self) -> bool {
+            let mut b = [0u8; 1];
+            match self.target.read(&mut b) {
+                Ok(1) => true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn nonblocking(fd: &impl AsRawFd) {
+        // SAFETY: sets a flag on a descriptor the caller owns
+        unsafe {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+    }
+
+    #[test]
+    fn a_kick_inside_a_call_puts_the_stand_in_there() {
+        let mut f = Fake::new();
+        f.swap.enter(1);
+        assert!(f.swap.want());
+        f.swap.kick();
+        assert!(!f.reads_the_terminal());
+    }
+
+    /// What is started after the call (an editor, a shell) gets the real one.
+    #[test]
+    fn the_real_descriptor_is_back_when_the_call_is() {
+        let mut f = Fake::new();
+        f.swap.enter(1);
+        f.swap.want();
+        f.swap.kick();
+        f.swap.leave();
+        assert!(f.reads_the_terminal());
+    }
+
+    /// The signal can arrive after the call it was meant for has returned.
+    #[test]
+    fn a_kick_after_the_call_ended_changes_nothing() {
+        let mut f = Fake::new();
+        f.swap.enter(1);
+        f.swap.want();
+        f.swap.leave();
+        f.swap.kick();
+        assert!(f.reads_the_terminal());
+    }
+
+    #[test]
+    fn a_kick_after_close_changes_nothing() {
+        let mut f = Fake::new();
+        f.swap.close();
+        assert!(!f.swap.want());
+        f.swap.want_late();
+        f.swap.enter(1);
+        f.swap.kick();
+        assert!(f.reads_the_terminal());
+    }
 
     fn ms(n: u64) -> Option<Duration> {
         Some(Duration::from_millis(n))

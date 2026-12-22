@@ -142,7 +142,8 @@ fn spawn(mut cmd: Command, ignore_hup: bool) -> Pty {
     unsafe {
         cmd.pre_exec(move || {
             libc::setsid();
-            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
+            // 1, not 0: a test may have put something else on stdin
+            if libc::ioctl(1, libc::TIOCSCTTY as _, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let hup = if ignore_hup {
@@ -523,8 +524,7 @@ fn a_terminal_closed_during_the_keyboard_question_ends_hdir() {
     p.wait_text("\x1b[?u");
     p.drain(Duration::from_millis(100));
     p.close();
-    let st = p.exit();
-    assert!(st.code().is_some_and(|c| c != 101), "{st:?}");
+    p.ended_cleanly(&home);
 }
 
 /// Nobody reads stderr any more: the messages of the end are lost, not a
@@ -548,4 +548,232 @@ fn a_message_nobody_can_read_does_not_panic() {
     p.send(b"q");
     let st = p.exit();
     assert_eq!(st.code(), Some(1), "{st:?}");
+}
+
+/// hdir reads the terminal on stdin or does not start: crossterm would else
+/// open the terminal on a descriptor of its own, which the guard cannot swap.
+#[test]
+fn stdin_that_is_no_terminal_is_refused() {
+    let home = Home::new();
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let null = File::open("/dev/null").unwrap();
+    for (what, fd) in [
+        ("/dev/null", null.as_raw_fd()),
+        ("a pipe", reader.as_raw_fd()),
+    ] {
+        let mut cmd = home.hdir("cwd");
+        // SAFETY: dup2 is async-signal-safe; both live until after spawn
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::dup2(fd, 0);
+                Ok(())
+            });
+        }
+        // it still has the pty as its controlling terminal
+        let mut p = spawn(cmd, true);
+        let st = p.exit();
+        assert_eq!(st.code(), Some(2), "{what}: {st:?}");
+        p.wait_text("must be run in a terminal");
+    }
+}
+
+/// `hdir </dev/tty` passes the check. macOS cannot watch `/dev/tty`, so it
+/// ends at start there; elsewhere it runs, and the closed terminal ends it.
+#[test]
+fn stdin_from_dev_tty_does_not_outlive_the_terminal() {
+    let home = Home::new();
+    let mut cmd = home.hdir("cwd");
+    // SAFETY: only async-signal-safe calls, on a literal path
+    unsafe {
+        cmd.pre_exec(|| {
+            // runs before the terminal is made the controlling one: do
+            // that here first, as `/dev/tty` needs it
+            libc::setsid();
+            libc::ioctl(1, libc::TIOCSCTTY as _, 0);
+            let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR);
+            if tty < 0 || libc::dup2(tty, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut p = spawn(cmd, true);
+    p.wait_for("first frame or an end", |p| {
+        let seen = String::from_utf8_lossy(&p.seen);
+        seen.contains(DRAWN) || seen.contains("input reader")
+    });
+    p.drain(Duration::from_millis(300));
+    p.close();
+    let st = p.exit();
+    let expected = if cfg!(target_os = "macos") { 1 } else { 0 };
+    assert_eq!(st.code(), Some(expected), "{st:?}");
+}
+
+/// The session leader of the job control tests: not a test when run by hand.
+/// It keeps the terminal's job control: `hdir` in a group of its own, started
+/// by a `middle` process when it is to be orphaned, and moved between the
+/// foreground and the background when the test asks by making a file.
+#[test]
+fn job_leader_mode() {
+    let Some(home) = std::env::var_os("HDIR_TEST_JOBS") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    // SAFETY: needed to move the foreground group from the background
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+    }
+    let mut middle = Command::new(std::env::current_exe().unwrap());
+    middle
+        .args(["--exact", "job_middle_mode", "--nocapture"])
+        .env("HDIR_TEST_MIDDLE", &home)
+        .env_remove("HDIR_TEST_JOBS");
+    let mut middle = middle.spawn().unwrap();
+    let hdir: libc::pid_t = wait_file(&home, "pid").parse().unwrap();
+    // SAFETY: the group hdir leads, in this session
+    let foreground = |pgrp: libc::pid_t| unsafe {
+        assert_eq!(libc::tcsetpgrp(0, pgrp), 0);
+    };
+    foreground(hdir);
+    // SAFETY: asks for this process's group
+    let own = unsafe { libc::getpgrp() };
+    wait_file(&home, "take");
+    foreground(own);
+    put_file(&home, "taken", "");
+    wait_file(&home, "orphan");
+    put_file(&home, "leave", "");
+    middle.wait().unwrap();
+    put_file(&home, "orphaned", "");
+    wait_file(&home, "give");
+    foreground(hdir);
+    put_file(&home, "given", "");
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+/// Starts hdir in a group of its own and stays until told to leave.
+#[test]
+fn job_middle_mode() {
+    let Some(home) = std::env::var_os("HDIR_TEST_MIDDLE") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hdir"));
+    cmd.arg("--cwd-file")
+        .arg(home.join("cwd"))
+        .arg(home.join("work"))
+        .env_remove("HDIR_TEST_MIDDLE")
+        .process_group(0);
+    // not waited for: this process leaves it behind
+    let child = std::mem::ManuallyDrop::new(cmd.spawn().unwrap());
+    put_file(&home, "pid", &child.id().to_string());
+    wait_file(&home, "leave");
+    std::process::exit(0);
+}
+
+fn put_file(home: &Path, name: &str, text: &str) {
+    let part = home.join(format!("{name}.part"));
+    std::fs::write(&part, text).unwrap();
+    std::fs::rename(part, home.join(name)).unwrap();
+}
+
+/// For the helper processes: they give up by themselves.
+fn wait_file(home: &Path, name: &str) -> String {
+    let end = Instant::now() + LONG + LONG;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(home.join(name)) {
+            return s;
+        }
+        assert!(Instant::now() < end, "no {name}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// hdir under a leader that does job control, drawn and in the foreground.
+fn start_job(home: &Home) -> (Pty, Stray) {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    home.env(&mut cmd);
+    cmd.args(["--exact", "job_leader_mode", "--nocapture"])
+        .env("HDIR_TEST_JOBS", home.0.path());
+    let mut p = spawn(cmd, true);
+    let pid = home.path("pid");
+    p.wait_for("pid of hdir", |_| pid.exists());
+    let hdir = Stray(read_pid(&pid));
+    (p.drawn(), hdir)
+}
+
+/// Ask the leader for a step and wait until it is made.
+fn ask(p: &mut Pty, home: &Home, step: &str, done: &str) {
+    put_file(home.0.path(), step, "");
+    let done = home.path(done);
+    p.wait_for(step, |_| done.exists());
+}
+
+fn signal_stray(hdir: &Stray, sig: libc::c_int) {
+    // SAFETY: the hdir this test started, still running
+    unsafe {
+        libc::kill(hdir.0, sig);
+    }
+}
+
+/// `(parent, is in the foreground group of its terminal)`, so that the job
+/// control tests cannot pass with hdir still in front.
+fn job_of(hdir: &Stray) -> (libc::pid_t, bool) {
+    let out = Command::new("ps")
+        .args(["-o", "ppid=,pgid=,tpgid=", "-p", &hdir.0.to_string()])
+        .output()
+        .unwrap();
+    let n: Vec<libc::pid_t> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    (n[0], n[1] == n[2])
+}
+
+fn wait_gone(p: &mut Pty, hdir: &Stray) {
+    let end = Instant::now() + LONG;
+    while hdir.running() {
+        assert!(Instant::now() < end, "hdir is still running");
+        p.drain(Duration::from_millis(20));
+    }
+}
+
+/// In the background, stopped there and continued: the terminal is alive.
+#[test]
+fn hdir_in_the_background_of_a_living_terminal_is_left_alone() {
+    let home = Home::new();
+    let (mut p, hdir) = start_job(&home);
+    ask(&mut p, &home, "take", "taken");
+    assert!(!job_of(&hdir).1, "still in the foreground");
+    p.drain(Duration::from_secs(1));
+    assert!(hdir.running(), "ended in the background");
+    signal_stray(&hdir, libc::SIGSTOP);
+    p.drain(Duration::from_millis(500));
+    signal_stray(&hdir, libc::SIGCONT);
+    p.drain(Duration::from_secs(1));
+    assert!(hdir.running(), "ended after a stop in the background");
+    // the leader's steps come in one order: orphan it, then give back
+    put_file(home.0.path(), "orphan", "");
+    ask(&mut p, &home, "give", "given");
+    p.drain(Duration::from_millis(300));
+    p.send(b"q");
+    wait_gone(&mut p, &hdir);
+    assert!(home.path("cwd").exists(), "the end was cut short");
+}
+
+/// Its group orphaned (the process that started it is gone) and in the
+/// background, where reads and settings give EIO: still a living terminal.
+#[test]
+fn an_orphaned_hdir_on_a_living_terminal_is_not_taken_for_a_dead_one() {
+    let home = Home::new();
+    let (mut p, hdir) = start_job(&home);
+    ask(&mut p, &home, "take", "taken");
+    let parent = job_of(&hdir).0;
+    ask(&mut p, &home, "orphan", "orphaned");
+    let (now, foreground) = job_of(&hdir);
+    assert!(now != parent && !foreground, "not an orphan in the back");
+    p.drain(Duration::from_secs(2));
+    assert!(hdir.running(), "an orphan on a living terminal was ended");
+    signal_stray(&hdir, libc::SIGTERM);
+    wait_gone(&mut p, &hdir);
+    assert!(home.path("cwd").exists(), "the end was cut short");
 }
