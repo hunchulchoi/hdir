@@ -811,7 +811,7 @@ mod tests {
             fs::write(t.path().join(format!("{i:03}.txt")), &body).unwrap();
         }
         let (hits, s) = search(t.path(), &q("*", Some("hit")));
-        assert!(s.capped);
+        assert!(s.capped, "{s:?}, {} hits", hits.len());
         assert_eq!(hits.len(), MAX_RESULTS);
         // only files whose PER_FILE lines all got in are trimmed ones
         assert!(s.trimmed <= MAX_RESULTS / PER_FILE, "{}", s.trimmed);
@@ -1349,7 +1349,8 @@ mod tests {
     fn cancel_is_seen_in_a_wide_folder() {
         let t = tempfile::tempdir().unwrap();
         for i in 0..3000 {
-            fs::write(t.path().join(format!("f{i:04}")), "").unwrap();
+            let p = t.path().join(format!("f{i:04}"));
+            fs::write(&p, "").unwrap_or_else(|e| panic!("{}: {e:?}", p.display()));
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let n = Arc::new(AtomicUsize::new(0));
