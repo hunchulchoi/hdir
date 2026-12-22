@@ -69,6 +69,10 @@ pub enum Dialog {
         /// Left/Right/Tab go round from the last option to the first (and
         /// back); off, they stop at the ends.
         wrap: bool,
+        /// Not empty: long message lines are made to fit the box, the ones
+        /// listed here cut in the middle and the others wrapped (see
+        /// [`Dialog::cut_lines`]).
+        cut: Vec<usize>,
     },
 }
 
@@ -152,6 +156,7 @@ impl Dialog {
             danger: false,
             last_key_ms: None,
             wrap: true,
+            cut: Vec::new(),
         }
     }
 
@@ -166,7 +171,18 @@ impl Dialog {
             danger: true,
             last_key_ms: None,
             wrap: true,
+            cut: Vec::new(),
         }
+    }
+
+    /// The message lines at `lines` (names, paths) are cut in the middle when
+    /// they are too long for the box; the other long lines (digests) wrap, so
+    /// that nothing of them is lost.
+    pub fn cut_lines(mut self, lines: Vec<usize>) -> Self {
+        if let Dialog::Choice { cut, .. } = &mut self {
+            *cut = lines;
+        }
+        self
     }
 
     /// The choice stops at its first and last option instead of going round.
@@ -775,10 +791,17 @@ fn plain_plan(
             message,
             options,
             selected,
+            cut,
             ..
         } => message
             .iter()
-            .map(|m| Line::styled(m.clone(), base))
+            .enumerate()
+            .flat_map(|(i, m)| match cut.as_slice() {
+                [] => vec![m.clone()],
+                cut if cut.contains(&i) => vec![middle(m, inner_w)],
+                _ => wrap_line(m, inner_w),
+            })
+            .map(|m| Line::styled(m, base))
             .chain([Line::styled("", base)])
             .chain(buttons_lines(options, *selected, base, inner_w, colors))
             .collect(),

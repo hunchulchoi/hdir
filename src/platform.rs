@@ -147,6 +147,23 @@ pub fn open_follow(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new().read(true).share_mode(7).open(path)
 }
 
+/// Seconds and nanoseconds.
+pub type ChangeTime = (i64, i64);
+
+/// When the file or its attributes last changed. The system sets it on every
+/// write, and unlike the modified time no program can set it back.
+#[cfg(unix)]
+pub fn change_time(md: &fs::Metadata) -> Option<ChangeTime> {
+    use std::os::unix::fs::MetadataExt;
+    Some((md.ctime(), md.ctime_nsec()))
+}
+
+/// The standard library has none here.
+#[cfg(not(unix))]
+pub fn change_time(_md: &fs::Metadata) -> Option<ChangeTime> {
+    None
+}
+
 /// Which file an open handle is: volume and file number (Unix: device and
 /// inode), the same numbers `permdel::file_id` gives for a path.
 #[cfg(unix)]
