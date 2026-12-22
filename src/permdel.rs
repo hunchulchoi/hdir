@@ -853,7 +853,7 @@ fn delete_one(
             "{e} · 일부는 이미 지워졌을 수 있음",
             "{e} · part of it may already be deleted"
         )),
-        RemoveAt::Io(e) => io_failed(e),
+        RemoveAt::Io(e) | RemoveAt::Unopened(e) => io_failed(e),
     })
 }
 
@@ -915,6 +915,8 @@ pub enum RemoveAt {
     /// What is there now is not the item that was checked (the folder it is
     /// in, or the item, was swapped since).
     Changed,
+    /// It could not be looked at or opened: nothing was removed.
+    Unopened(io::Error),
     /// The removal itself failed (for a folder: part of it may be gone).
     Io(io::Error),
 }
@@ -1051,10 +1053,16 @@ mod by_fd {
         result.map(|()| out)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn errno_clear() {
         // SAFETY: the thread's own errno
         unsafe { *libc::__errno_location() = 0 };
+    }
+
+    #[cfg(target_os = "android")]
+    fn errno_clear() {
+        // SAFETY: the thread's own errno
+        unsafe { *libc::__errno() = 0 };
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
@@ -1081,8 +1089,10 @@ mod by_fd {
     }
 
     /// Empty the folder `dir`: links and files are unlinked, folders are
-    /// entered through their fd (never a link) and removed after.
-    fn empty(dir: &OwnedFd) -> io::Result<()> {
+    /// entered through their fd (never a link) and removed after. A folder
+    /// on another filesystem than `dev` (a mount made since the checks) is
+    /// not entered.
+    fn empty(dir: &OwnedFd, dev: u64) -> io::Result<()> {
         for name in names(dir)? {
             let st = match stat_at(dir, &name) {
                 Ok(st) => st,
@@ -1095,7 +1105,13 @@ mod by_fd {
                 if id(&stat_fd(&sub)?) != id(&st) {
                     return Err(io::Error::other("a folder changed while it was deleted"));
                 }
-                empty(&sub)?;
+                if id(&st).0 != dev {
+                    return Err(io::Error::other(crate::tr!(
+                        "안에 다른 파일 시스템(마운트)이 있음",
+                        "another filesystem (a mount) is inside"
+                    )));
+                }
+                empty(&sub, dev)?;
                 gone_ok(unlink_at(dir, &name, true))?;
             } else {
                 gone_ok(unlink_at(dir, &name, false))?;
@@ -1110,9 +1126,9 @@ mod by_fd {
         kind: Kind,
         expect: FileId,
     ) -> Result<(), RemoveAt> {
-        let name = cstr(name.as_bytes()).map_err(RemoveAt::Io)?;
-        let dir = open_dir(parent).map_err(RemoveAt::Io)?;
-        let st = stat_at(&dir, &name).map_err(RemoveAt::Io)?;
+        let name = cstr(name.as_bytes()).map_err(RemoveAt::Unopened)?;
+        let dir = open_dir(parent).map_err(RemoveAt::Unopened)?;
+        let st = stat_at(&dir, &name).map_err(RemoveAt::Unopened)?;
         if id(&st) != expect || is_dir(&st) != (kind == Kind::Dir) {
             return Err(RemoveAt::Changed);
         }
@@ -1121,15 +1137,21 @@ mod by_fd {
         }
         let me = match open_child(&dir, &name) {
             Ok(fd) => fd,
-            // a link put in its place since the look
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(RemoveAt::Changed),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return Err(RemoveAt::Changed),
-            Err(e) => return Err(RemoveAt::Io(e)),
+            // a link put in its place since the look (FreeBSD: EMLINK)
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK)
+                ) =>
+            {
+                return Err(RemoveAt::Changed);
+            }
+            Err(e) => return Err(RemoveAt::Unopened(e)),
         };
-        if id(&stat_fd(&me).map_err(RemoveAt::Io)?) != expect {
+        if id(&stat_fd(&me).map_err(RemoveAt::Unopened)?) != expect {
             return Err(RemoveAt::Changed);
         }
-        empty(&me).map_err(RemoveAt::Io)?;
+        empty(&me, expect.0).map_err(RemoveAt::Io)?;
         unlink_at(&dir, &name, true).map_err(RemoveAt::Io)
     }
 }
@@ -1152,7 +1174,7 @@ pub fn remove_at(
     #[cfg(not(unix))]
     {
         let path = parent.join(name);
-        if file_id(&path, false).map_err(RemoveAt::Io)? != expect {
+        if file_id(&path, false).map_err(RemoveAt::Unopened)? != expect {
             return Err(RemoveAt::Changed);
         }
         remove_item(kind, &path).map_err(RemoveAt::Io)
@@ -3857,6 +3879,19 @@ mod tests {
             let r = remove_at(t.path(), OsStr::new("x"), Kind::Dir, checked);
             assert!(matches!(r, Err(RemoveAt::Changed)), "{r:?}");
             assert!(other.join("keep.txt").exists());
+        }
+
+        #[test]
+        fn what_cannot_be_opened_is_reported_as_nothing_removed() {
+            let t = tempdir().unwrap();
+            let x = t.path().join("x");
+            fs::create_dir(&x).unwrap();
+            let checked = file_id(&x, false).unwrap();
+            let r = remove_at(&t.path().join("gone"), OsStr::new("x"), Kind::Dir, checked);
+            assert!(matches!(r, Err(RemoveAt::Unopened(_))), "{r:?}");
+            let r = remove_at(t.path(), OsStr::new("nope"), Kind::Dir, checked);
+            assert!(matches!(r, Err(RemoveAt::Unopened(_))), "{r:?}");
+            assert!(x.exists());
         }
 
         #[test]
