@@ -33,6 +33,10 @@ pub struct UserDirs {
     pub cache: Option<PathBuf>,
     /// Holds `.ssh/config`.
     pub home: Option<PathBuf>,
+    /// The sockets of shared ssh connections (`ControlPath`). None: every
+    /// command connects by itself, as always on Windows (its OpenSSH cannot
+    /// share, see `remote::uses_master`).
+    pub ssh_sockets: Option<PathBuf>,
 }
 
 impl UserDirs {
@@ -41,8 +45,24 @@ impl UserDirs {
         UserDirs {
             cache: dirs::cache_dir(),
             home: dirs::home_dir(),
+            ssh_sockets: ssh_sockets(),
         }
     }
+}
+
+#[cfg(unix)]
+fn ssh_sockets() -> Option<PathBuf> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    Some(crate::session::control_path(
+        dirs::cache_dir().as_deref(),
+        uid,
+    ))
+}
+
+#[cfg(not(unix))]
+fn ssh_sockets() -> Option<PathBuf> {
+    None
 }
 
 /// Parse `args` (after the program name), set the language and build the app
@@ -104,6 +124,7 @@ pub fn prepare_with(
     app.ask_guard = Duration::from_millis(400);
     // `configure` shows it unless the config turns it off or has warnings
     app.want_splash();
+    app.control_path = user.ssh_sockets.unwrap_or_default();
     app.ssh_config_path = user.home.map(|h| h.join(".ssh").join("config"));
     // the real zoxide (found on PATH when asked); tests keep the disabled one
     app.zoxide = std::sync::Arc::new(crate::zoxide::System);
@@ -359,6 +380,43 @@ mod tests {
         assert!(note.starts_with(cache.join(crate::APP_NAME)), "{note:?}");
         assert_eq!(report_path(Program::Terminal, Some(cache.into())), None);
         assert_eq!(report_path(Program::Gui, None), None);
+    }
+
+    #[test]
+    fn an_app_that_was_given_no_folder_has_none_for_the_ssh_sockets() {
+        let t = tempfile::tempdir().unwrap();
+        let app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        assert_eq!(app.control_path, PathBuf::new());
+        let Prepared::Run(l) = prepare(args(&[t.path().to_str().unwrap()]), false) else {
+            panic!("an app");
+        };
+        assert_eq!(l.app.control_path, PathBuf::new());
+    }
+
+    #[test]
+    fn the_programs_share_ssh_connections_where_ssh_can() {
+        let user = UserDirs::system();
+        #[cfg(unix)]
+        {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let cache = dirs::cache_dir();
+            let expected = crate::session::control_path(cache.as_deref(), uid);
+            assert_eq!(user.ssh_sockets, Some(expected));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(user.ssh_sockets, None);
+        let t = tempfile::tempdir().unwrap();
+        let sockets = t.path().join("cm-%C");
+        let user = UserDirs {
+            ssh_sockets: Some(sockets.clone()),
+            ..UserDirs::default()
+        };
+        let at = args(&[t.path().to_str().unwrap()]);
+        let Prepared::Run(l) = prepare_with(at, false, None, user) else {
+            panic!("an app");
+        };
+        assert_eq!(l.app.control_path, sockets);
     }
 
     #[test]
@@ -680,6 +738,7 @@ mod tests {
         let user = UserDirs {
             cache: Some(d._t.path().join("cache")),
             home: Some(d._t.path().join("home")),
+            ..UserDirs::default()
         };
         let Prepared::Run(l) = prepare_with(args, false, Some(program), user) else {
             panic!("expected Run");
