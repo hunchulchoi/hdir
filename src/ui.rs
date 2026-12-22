@@ -62,6 +62,8 @@ pub struct View<'a> {
     pub cmdline: Option<(&'a str, usize, Option<&'a str>)>,
     /// Now, for the Classic info bar's date and clock.
     pub now: Option<crate::clock::LocalTime>,
+    /// The mark of a newer version (`↑0.1.3`), where there is room.
+    pub update: Option<&'a str>,
     /// Show file-type icons before the names (`icons = "nerd"`).
     pub icons: bool,
     /// The Classic column set each panel shows.
@@ -950,9 +952,10 @@ pub fn draw(frame: &mut Frame, view: &View) {
     let areas = layout(view.mode, area);
 
     let header = format!(
-        " ■ {} {} · {} · {} · UTF-8",
+        " ■ {} {}{} · {} · {} · UTF-8",
         crate::APP_NAME,
         crate::VERSION,
+        view.update.map(|m| format!(" {m}")).unwrap_or_default(),
         view.shell,
         view.os
     );
@@ -1453,6 +1456,17 @@ fn hline(width: u16, theme: &Theme) -> Paragraph<'static> {
     Paragraph::new("─".repeat(width as usize)).style(Style::default().fg(theme.border).bg(theme.bg))
 }
 
+/// The status row with `mark` at its right end, where the text leaves room
+/// for it (the text is never cut for it).
+fn with_mark(status: &str, mark: &str, width: usize) -> String {
+    let text = format!(" {status}");
+    let end = mark.width() + 1;
+    if text.width() + 1 + end > width {
+        return fit_width(&text, width);
+    }
+    format!("{}{mark} ", fit_width(&text, width - end))
+}
+
 /// The Classic (Mdir) screen.
 fn draw_classic(frame: &mut Frame, view: &View) {
     let area = frame.area();
@@ -1569,9 +1583,12 @@ fn draw_classic(frame: &mut Frame, view: &View) {
         (None, Some(tv)) => trash_status(tv),
         (None, None) => classic_status(view.panels[active]),
     };
+    let row = match view.update {
+        Some(mark) if view.cmdline.is_none() => with_mark(&status, mark, w),
+        _ => fit_width(&format!(" {status}"), w),
+    };
     frame.render_widget(
-        Paragraph::new(fit_width(&format!(" {status}"), w))
-            .style(Style::default().fg(theme.status_fg).bg(theme.status_bg)),
+        Paragraph::new(row).style(Style::default().fg(theme.status_fg).bg(theme.status_bg)),
         a.status,
     );
     let current = match view.trash[active] {
@@ -1856,6 +1873,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -1891,6 +1909,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -1927,6 +1946,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: Some(input),
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -2708,6 +2728,7 @@ mod tests {
                     fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
                     cmdline: None,
                     now: None,
+                    update: None,
                     icons: true,
                 },
             )
@@ -2764,6 +2785,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -2827,6 +2849,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -3099,6 +3122,7 @@ mod tests {
             fkeys: &fkeys,
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -3253,6 +3277,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Trash),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -3464,6 +3489,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -3503,6 +3529,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -3756,6 +3783,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: Some(now()),
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -4046,6 +4074,7 @@ mod tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();
@@ -4420,6 +4449,7 @@ mod third_tests {
             fkeys: &fkey_bar(&Keymap::preset("mdir").unwrap(), Context::Panel),
             cmdline: None,
             now: None,
+            update: None,
             icons: false,
         };
         t.draw(|f| draw(f, &view)).unwrap();

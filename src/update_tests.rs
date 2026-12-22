@@ -1,0 +1,476 @@
+//! HDIR-268: the version check. Nothing here uses the network or a package
+//! manager, and every state file is in a temporary folder.
+
+use super::*;
+use std::time::Instant;
+
+/// Answers by program name and records what was asked.
+#[derive(Default)]
+pub struct Fake {
+    pub calls: Mutex<Vec<Vec<OsString>>>,
+    /// curl's answer; `None`: it fails.
+    pub body: Mutex<Option<Vec<u8>>>,
+    pub dpkg: Option<String>,
+    pub rpm: Option<String>,
+    /// What `<program> --version` prints; `None`: it cannot be run.
+    pub version: Mutex<Option<String>>,
+    pub stopped: std::sync::atomic::AtomicBool,
+    /// curl waits until `stop`, or this long.
+    pub hang: Option<Duration>,
+}
+
+impl Fake {
+    pub fn answering(body: &str) -> Arc<Fake> {
+        Arc::new(Fake {
+            body: Mutex::new(Some(body.as_bytes().to_vec())),
+            ..Fake::default()
+        })
+    }
+
+    pub fn curls(&self) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a[0] == "curl")
+            .count()
+    }
+}
+
+impl System for Fake {
+    fn output(&self, argv: &[OsString], _: usize) -> Option<Vec<u8>> {
+        self.calls.lock().unwrap().push(argv.to_vec());
+        if argv.get(1).is_some_and(|a| a == "--version") {
+            return self.version.lock().unwrap().clone().map(String::into_bytes);
+        }
+        match argv[0].to_str()? {
+            "curl" => {
+                if let Some(limit) = self.hang {
+                    let start = Instant::now();
+                    while start.elapsed() < limit
+                        && !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    return None;
+                }
+                self.body.lock().unwrap().clone()
+            }
+            "dpkg-query" => self.dpkg.clone().map(String::into_bytes),
+            "rpm" => self.rpm.clone().map(String::into_bytes),
+            other => panic!("unexpected program {other}"),
+        }
+    }
+
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// An installation at `exe` (not on disk), running 0.1.1.
+pub fn env(dir: &Path, fake: Arc<Fake>, exe: &str) -> Env {
+    Env {
+        system: fake,
+        exe: Some(PathBuf::from(exe)),
+        cargo_bin: Some(PathBuf::from("/home/me/.cargo/bin")),
+        state: Some(dir.join("상태 'x'").join("update-check")),
+        current: Version(0, 1, 1),
+        windows: false,
+        linux: true,
+        root: false,
+        terminal: true,
+        off: false,
+        home: dir.to_path_buf(),
+    }
+}
+
+fn v(s: &str) -> Version {
+    Version::parse(s).unwrap()
+}
+
+#[test]
+fn only_a_strict_three_number_version_is_accepted() {
+    assert_eq!(Version::parse("0.1.3"), Some(Version(0, 1, 3)));
+    assert_eq!(Version::parse("10.20.300"), Some(Version(10, 20, 300)));
+    for bad in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "v1.2.3",
+        " 1.2.3",
+        "1.2.3 ",
+        "1.2.3-rc1",
+        "+1.2.3",
+        "1..3",
+        "1.2.1234567",
+        "１.2.3",
+        "1.2.3\n",
+        "1.2.3; rm -rf /",
+    ] {
+        assert_eq!(Version::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn versions_compare_as_numbers() {
+    assert!(v("0.1.10") > v("0.1.9"));
+    assert!(v("0.10.0") > v("0.9.9"));
+    assert!(v("1.0.0") > v("0.99.99"));
+    assert_eq!(v("0.1.03").to_string(), "0.1.3");
+}
+
+#[test]
+fn the_site_answer_is_one_plain_line() {
+    for good in ["0.1.3", "0.1.3\n", "0.1.3\r\n"] {
+        assert_eq!(Source::Site.parse(good.as_bytes()), Some(v("0.1.3")));
+    }
+    for bad in [
+        "0.1.3\n\n",
+        "0.1.3\nx",
+        "<html>0.1.3</html>",
+        "\x1b[2J0.1.3",
+    ] {
+        assert_eq!(Source::Site.parse(bad.as_bytes()), None, "{bad:?}");
+    }
+    assert_eq!(Source::Site.parse(&[0xff, 0xfe]), None);
+}
+
+#[test]
+fn the_formula_version_is_the_tag_of_its_url() {
+    let formula = "class Hdir < Formula\n  homepage \"https://x/tags/v9.9.9.tar.gz\"\n  \
+        url \"https://github.com/hunchulchoi/hdir/archive/refs/tags/v0.1.2.tar.gz\"\n  \
+        sha256 \"abc\"\nend\n";
+    assert_eq!(Source::Formula.parse(formula.as_bytes()), Some(v("0.1.2")));
+    for bad in [
+        "url \"https://x/tags/v1.2.3$(id).tar.gz\"",
+        "url \"https://x/tags/main.tar.gz\"",
+        "# url none",
+    ] {
+        assert_eq!(Source::Formula.parse(bad.as_bytes()), None, "{bad}");
+    }
+}
+
+#[test]
+fn curl_asks_over_https_only_with_no_config_and_nothing_about_the_user() {
+    let a: Vec<String> = curl_argv(SITE_URL)
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(&a[..2], ["curl", "-q"]);
+    let has = |flag: &str, val: &str| a.windows(2).any(|w| w[0] == flag && w[1] == val);
+    assert!(has("--proto", "=https") && has("--proto-redir", "=https"));
+    assert!(has("--max-time", "10") && has("--max-filesize", "65536"));
+    assert!(has("--user-agent", "hdir"));
+    assert_eq!(&a[a.len() - 2..], ["--", SITE_URL]);
+    assert!(!a.iter().any(|s| s.contains(crate::VERSION)));
+    for url in [SITE_URL, FORMULA_URL, RELEASES_URL] {
+        assert!(url.starts_with("https://"));
+    }
+}
+
+#[test]
+fn the_path_tells_homebrew_cargo_and_a_build() {
+    let cargo = Path::new("/home/me/.cargo/bin");
+    let at = |p: &str| installed_by_path(Path::new(p), Some(cargo));
+    assert_eq!(
+        at("/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir"),
+        Some(Installed::Brew)
+    );
+    assert_eq!(
+        at("/home/me/.cargo/bin/hdir"),
+        Some(Installed::Cargo { gui: false })
+    );
+    assert_eq!(at("/x/한글 'q'/target/debug/hdir"), Some(Installed::Dev));
+    assert_eq!(at("/x/target/debug/deps/hdir-1a2b"), Some(Installed::Dev));
+    assert_eq!(
+        at("/x/target/aarch64-apple-darwin/release/hdir"),
+        Some(Installed::Dev)
+    );
+    assert_eq!(at("/usr/bin/hdir"), None);
+    assert_eq!(at("/home/me/target/hdir"), None);
+}
+
+#[test]
+fn hdir_gui_beside_a_cargo_install_is_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    std::fs::write(t.path().join(format!("hdir-gui{suffix}")), "").unwrap();
+    let exe = t.path().join(format!("hdir{suffix}"));
+    assert_eq!(
+        installed_by_path(&exe, Some(t.path())),
+        Some(Installed::Cargo { gui: true })
+    );
+}
+
+#[test]
+fn the_package_database_must_name_hdir_as_the_owner() {
+    let exe = Path::new("/usr/bin/hdir");
+    let by = |dpkg: Option<&str>, rpm: Option<&str>| {
+        let fake = Fake {
+            dpkg: dpkg.map(str::to_string),
+            rpm: rpm.map(str::to_string),
+            ..Fake::default()
+        };
+        let how = installed_by_package(exe, &fake);
+        assert_eq!(
+            fake.calls.lock().unwrap()[0],
+            ["dpkg-query", "-S", "/usr/bin/hdir"].map(OsString::from)
+        );
+        how
+    };
+    assert_eq!(by(Some("hdir: /usr/bin/hdir\n"), None), Installed::Deb);
+    assert_eq!(
+        by(Some("hdir:arm64: /usr/bin/hdir\n"), None),
+        Installed::Deb
+    );
+    assert_eq!(by(Some("other: /usr/bin/hdir\n"), None), Installed::Other);
+    assert_eq!(by(None, Some("hdir")), Installed::Rpm);
+    assert_eq!(by(None, Some("coreutils")), Installed::Other);
+    assert_eq!(by(None, None), Installed::Other);
+}
+
+fn lines(p: Plan) -> Vec<String> {
+    match p {
+        Plan::Run(c) | Plan::AfterQuit(c) => c.iter().map(|a| shown(a)).collect(),
+        Plan::Page => Vec::new(),
+    }
+}
+
+#[test]
+fn each_installation_has_its_own_commands() {
+    let to = v("0.1.3");
+    let cmds = |how, root| lines(plan(how, to, false, root));
+    assert_eq!(
+        cmds(Installed::Brew, false),
+        ["brew update", "brew upgrade hunchulchoi/tap/hdir"]
+    );
+    assert_eq!(
+        cmds(Installed::Deb, false),
+        [
+            "sudo apt-get update",
+            "sudo apt-get install --only-upgrade hdir"
+        ]
+    );
+    assert_eq!(
+        cmds(Installed::Deb, true),
+        ["apt-get update", "apt-get install --only-upgrade hdir"]
+    );
+    assert_eq!(
+        cmds(Installed::Rpm, false),
+        ["sudo dnf upgrade --refresh hdir"]
+    );
+    assert_eq!(cmds(Installed::Rpm, true), ["dnf upgrade --refresh hdir"]);
+    assert_eq!(
+        cmds(Installed::Cargo { gui: false }, false),
+        ["cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v0.1.3"]
+    );
+    assert!(cmds(Installed::Cargo { gui: true }, false)[0].ends_with("--features gui"));
+    assert_eq!(plan(Installed::Other, to, false, false), Plan::Page);
+    assert_eq!(plan(Installed::Dev, to, false, false), Plan::Page);
+}
+
+#[test]
+fn windows_cargo_cannot_replace_the_running_exe() {
+    let p = plan(Installed::Cargo { gui: false }, v("0.1.3"), true, false);
+    assert!(matches!(p, Plan::AfterQuit(_)), "{p:?}");
+}
+
+#[test]
+fn only_hdirs_own_version_line_is_read_back() {
+    assert_eq!(printed_version(b"hdir 0.1.3\n"), Some(v("0.1.3")));
+    assert_eq!(printed_version(b"hdir 0.1.3\r\n"), Some(v("0.1.3")));
+    for bad in ["0.1.3", "other 0.1.3", "hdir 0.1.3 extra", "hdir x", ""] {
+        assert_eq!(printed_version(bad.as_bytes()), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn homebrew_is_asked_through_its_bin_link() {
+    // the Cellar folder of the old version may be gone after the upgrade
+    for (exe, link) in [
+        (
+            "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir",
+            "/opt/homebrew/bin/hdir",
+        ),
+        (
+            "/home/linuxbrew/.linuxbrew/Cellar/hdir/0.1.1/bin/hdir",
+            "/home/linuxbrew/.linuxbrew/bin/hdir",
+        ),
+    ] {
+        let got = installed_program(Path::new(exe), Installed::Brew);
+        assert_eq!(got, Path::new(link), "{exe}");
+    }
+    let exe = Path::new("/usr/bin/hdir");
+    assert_eq!(installed_program(exe, Installed::Deb), exe);
+}
+
+#[test]
+fn a_newer_version_is_reported_and_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3\n");
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    let r = check(&e, 1000, false);
+    assert_eq!(r.newer, Some((v("0.1.3"), Installed::Other)));
+    assert!(r.ok && !r.skipped && r.checked == 1000);
+    let kept = std::fs::read_to_string(e.state.as_ref().unwrap()).unwrap();
+    assert_eq!(kept, "1000 site 0.1.3\n");
+}
+
+#[test]
+fn an_older_or_equal_version_is_no_update_and_asks_no_database() {
+    for body in ["0.1.1", "0.1.0", "0.0.9"] {
+        let t = tempfile::tempdir().unwrap();
+        let fake = Fake::answering(body);
+        let r = check(&env(t.path(), fake.clone(), "/usr/bin/hdir"), 1000, false);
+        assert_eq!(r.newer, None, "{body}");
+        assert!(r.ok);
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_start_within_ten_minutes_uses_the_kept_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3");
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    check(&e, 1000, false);
+    let r = check(&e, 1000 + FRESH_SECS - 1, false);
+    assert_eq!(fake.curls(), 1);
+    assert_eq!((r.checked, r.newer.map(|n| n.0)), (1000, Some(v("0.1.3"))));
+    check(&e, 1000 + FRESH_SECS, false);
+    assert_eq!(fake.curls(), 2);
+    // asked for by the person: always a request
+    check(&e, 1000 + FRESH_SECS + 1, true);
+    assert_eq!(fake.curls(), 3);
+}
+
+#[test]
+fn a_clock_that_went_back_does_not_block_checks() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3");
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    check(&e, 2_000_000, false);
+    let r = check(&e, 1000, false);
+    assert_eq!((fake.curls(), r.checked), (2, 1000));
+}
+
+#[test]
+fn a_failed_check_keeps_the_old_answer_and_is_not_taken_for_one() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3");
+    let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    check(&e, 1000, false);
+    *fake.body.lock().unwrap() = None;
+    let r = check(&e, 5000, false);
+    assert!(!r.ok);
+    assert_eq!(r.newer.map(|n| n.0), Some(v("0.1.3")));
+    // back online and started again: asked, not told the old answer
+    *fake.body.lock().unwrap() = Some("0.1.4".into());
+    let r = check(&e, 5001, false);
+    assert!(r.ok);
+    assert_eq!(r.newer.map(|n| n.0), Some(v("0.1.4")));
+    assert_eq!(fake.curls(), 3);
+}
+
+#[test]
+fn an_odd_answer_is_a_failed_check_and_none_of_it_is_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("<html>\x1b]0;evil\x07 0.9.9</html>");
+    let e = env(t.path(), fake, "/usr/local/bin/hdir");
+    let r = check(&e, 1000, false);
+    assert!(!r.ok && r.newer.is_none());
+    assert!(!e.state.as_ref().unwrap().exists());
+}
+
+#[test]
+fn homebrew_reads_the_formula_and_keeps_it_apart() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("url \"https://x/refs/tags/v0.1.2.tar.gz\"");
+    let brew = env(
+        t.path(),
+        fake.clone(),
+        "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir",
+    );
+    let r = check(&brew, 1000, false);
+    assert_eq!(r.newer, Some((v("0.1.2"), Installed::Brew)));
+    assert_eq!(fake.calls.lock().unwrap()[0].last().unwrap(), FORMULA_URL);
+    // another installation's start does not take the formula's answer
+    let other = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
+    check(&other, 1001, false);
+    assert_eq!(fake.curls(), 2);
+}
+
+#[test]
+fn a_build_in_target_is_only_checked_when_asked() {
+    let t = tempfile::tempdir().unwrap();
+    let fake = Fake::answering("0.1.3");
+    let e = env(t.path(), fake.clone(), "/x/target/release/hdir");
+    let r = check(&e, 1000, false);
+    assert!(r.skipped && r.newer.is_none());
+    assert_eq!(fake.curls(), 0);
+    assert!(!e.state.as_ref().unwrap().exists());
+    let r = check(&e, 1000, true);
+    assert_eq!(r.newer, Some((v("0.1.3"), Installed::Dev)));
+}
+
+#[test]
+fn this_test_program_counts_as_a_build() {
+    // the real `Env` of any `cargo test` or `cargo run` checks nothing by
+    // itself; only the paths are read here
+    let real = Env::real(true);
+    let exe = resolved(real.exe.as_deref().unwrap());
+    if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        assert_eq!(installed_by_path(&exe, None), Some(Installed::Dev));
+    }
+}
+
+#[test]
+fn the_environment_variable_turns_the_check_off() {
+    let off = |v: Option<&str>| env_off(v.map(std::ffi::OsStr::new));
+    assert!(off(Some("1")) && off(Some("yes")));
+    assert!(!off(None) && !off(Some("")) && !off(Some("0")));
+}
+
+#[cfg(unix)]
+#[test]
+fn processes_give_stdout_of_a_success_only_and_bounded() {
+    let p = Processes::default();
+    let sh = |s: &str| ["/bin/sh", "-c", s].map(OsString::from);
+    assert_eq!(p.output(&sh("printf abc"), 10), Some(b"abc".to_vec()));
+    assert_eq!(p.output(&sh("printf abc; exit 3"), 10), None);
+    assert_eq!(p.output(&sh("yes"), 100), None);
+    assert_eq!(p.output(&[OsString::from("/no/such curl")], 10), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_does_not_end_is_killed_at_the_deadline() {
+    let p = Processes {
+        deadline: Duration::from_millis(200),
+        ..Processes::default()
+    };
+    let start = Instant::now();
+    let argv = ["/bin/sh", "-c", "exec sleep 30"].map(OsString::from);
+    assert_eq!(p.output(&argv, 10), None);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_kills_the_running_program_and_starts_no_other() {
+    let p = Arc::new(Processes::default());
+    let q = p.clone();
+    let argv = ["/bin/sh", "-c", "exec sleep 30"].map(OsString::from);
+    let worker = std::thread::spawn(move || q.output(&argv, 10));
+    while p.lock().live.is_empty() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let start = Instant::now();
+    p.stop();
+    assert_eq!(worker.join().unwrap(), None);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let echo = ["/bin/sh", "-c", "echo x"].map(OsString::from);
+    assert_eq!(p.output(&echo, 10), None);
+}

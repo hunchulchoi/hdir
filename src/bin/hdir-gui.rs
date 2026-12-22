@@ -30,6 +30,7 @@ fn run(app: &mut hdir::app::App) -> anyhow::Result<()> {
     // the window draws 24-bit color
     app.configure(config::default_config_dir(), Some("truecolor"));
     app.enable_auto_refresh();
+    app.enable_update_window();
     // no `term::install_panic_hook`: there is no terminal to restore, and a
     // worker's panic prints to the console at once instead of after the run
     // a panic in the window code is an error like any other, so `startup::finish`

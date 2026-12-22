@@ -1,0 +1,579 @@
+//! New version check and update commands (HDIR-268). The app glue is
+//! `app/update_glue.rs`. Nothing here runs on the UI thread except
+//! [`System::stop`]; command building ([`plan`], [`curl_argv`]) is separate
+//! from running ([`System`]).
+//!
+//! What a server answers is untrusted: only the three numbers of a strict
+//! `N.N.N` ([`Version`]) ever leave the parsers.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The newest released version, one line.
+pub const SITE_URL: &str = "https://hunchulchoi.github.io/hdir/latest.txt";
+/// The Homebrew formula: updated a little after the release.
+pub const FORMULA_URL: &str =
+    "https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb";
+/// Where to get hdir when there is no command for it.
+pub const RELEASES_URL: &str = "https://github.com/hunchulchoi/hdir/releases";
+const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
+
+/// A start this soon after a check uses the kept answer.
+pub const FRESH_SECS: u64 = 10 * 60;
+/// The next try after a failed check (offline at start, say).
+pub const RETRY_SECS: u64 = 15 * 60;
+/// The most read from a server or a package database.
+const LIMIT: usize = 64 * 1024;
+/// A program that has not ended by then is killed (curl has its own, shorter
+/// limit).
+const DEADLINE: Duration = Duration::from_secs(15);
+
+/// `[update]` of `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateConfig {
+    /// Check by itself (at start and every `interval_hours`).
+    pub check: bool,
+    pub interval_hours: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        UpdateConfig {
+            check: true,
+            interval_hours: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u32, pub u32, pub u32);
+
+impl Version {
+    /// Exactly `N.N.N`, each one to six ASCII digits; nothing around it.
+    pub fn parse(s: &str) -> Option<Version> {
+        let mut parts = s.split('.').map(|p| {
+            ((1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| p.parse::<u32>().ok())
+                .flatten()
+        });
+        let v = Version(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(v)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// Where the newest version is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Site,
+    Formula,
+}
+
+impl Source {
+    pub fn url(self) -> &'static str {
+        match self {
+            Source::Site => SITE_URL,
+            Source::Formula => FORMULA_URL,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Source::Site => "site",
+            Source::Formula => "formula",
+        }
+    }
+
+    pub fn parse(self, body: &[u8]) -> Option<Version> {
+        let text = std::str::from_utf8(body).ok()?;
+        match self {
+            Source::Site => {
+                let line = text.strip_suffix('\n').unwrap_or(text);
+                Version::parse(line.strip_suffix('\r').unwrap_or(line))
+            }
+            Source::Formula => text.lines().find_map(|l| {
+                let url = l.trim().strip_prefix("url \"")?.strip_suffix('"')?;
+                let tag = url.rsplit_once("/tags/v")?.1;
+                Version::parse(tag.strip_suffix(".tar.gz")?)
+            }),
+        }
+    }
+}
+
+/// The request: https only (also after a redirect), bounded in time and size,
+/// no user config (`-q` must come first) and nothing about this computer.
+pub fn curl_argv(url: &str) -> Vec<OsString> {
+    let size = LIMIT.to_string();
+    [
+        "curl",
+        "-q",
+        "--silent",
+        "--fail",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "3",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "10",
+        "--max-filesize",
+        &size,
+        "--user-agent",
+        "hdir",
+        "--",
+        url,
+    ]
+    .map(OsString::from)
+    .to_vec()
+}
+
+/// How the running program got onto this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    Brew,
+    Deb,
+    Rpm,
+    /// `gui`: `hdir-gui` is installed beside it.
+    Cargo {
+        gui: bool,
+    },
+    /// A build in a `target` folder.
+    Dev,
+    Other,
+}
+
+/// What the path alone says. `None`: ask the package database.
+pub fn installed_by_path(exe: &Path, cargo_bin: Option<&Path>) -> Option<Installed> {
+    let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
+    if parts.windows(2).any(|w| w[0] == "Cellar" && w[1] == "hdir") {
+        return Some(Installed::Brew);
+    }
+    let built = |p: &std::ffi::OsStr| p == "debug" || p == "release";
+    // `target/debug`, `target/<triple>/release`
+    let in_target = parts
+        .iter()
+        .enumerate()
+        .any(|(i, p)| *p == "target" && parts.iter().skip(i + 1).take(2).any(|q| built(q)));
+    if in_target {
+        return Some(Installed::Dev);
+    }
+    (cargo_bin.is_some() && exe.parent() == cargo_bin).then(|| Installed::Cargo {
+        gui: exe
+            .with_file_name(format!("hdir-gui{}", std::env::consts::EXE_SUFFIX))
+            .is_file(),
+    })
+}
+
+/// Which package database says `exe` is the `hdir` package's (Linux).
+pub fn installed_by_package(exe: &Path, system: &dyn System) -> Installed {
+    let argv = |a: &[&str]| -> Vec<OsString> {
+        a.iter()
+            .map(OsString::from)
+            .chain([exe.as_os_str().to_owned()])
+            .collect()
+    };
+    // `hdir: /usr/bin/hdir`, `hdir:amd64: /usr/bin/hdir`
+    let deb = system
+        .output(&argv(&["dpkg-query", "-S"]), LIMIT)
+        .is_some_and(|out| {
+            String::from_utf8_lossy(&out).lines().any(|l| {
+                l.split_once(": ").is_some_and(|(pkg, path)| {
+                    pkg.split(':').next() == Some("hdir") && Path::new(path) == exe
+                })
+            })
+        });
+    if deb {
+        return Installed::Deb;
+    }
+    let rpm = system
+        .output(&argv(&["rpm", "-qf", "--queryformat", "%{NAME}"]), LIMIT)
+        .is_some_and(|out| out == b"hdir");
+    if rpm {
+        Installed::Rpm
+    } else {
+        Installed::Other
+    }
+}
+
+/// What updating means for one installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Run these in the terminal, one after the other.
+    Run(Vec<Vec<OsString>>),
+    /// They cannot run while hdir does: show them.
+    AfterQuit(Vec<Vec<OsString>>),
+    /// No command: the release page.
+    Page,
+}
+
+pub fn plan(how: Installed, version: Version, windows: bool, root: bool) -> Plan {
+    let argv = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
+    let admin = |a: &[&str]| -> Vec<OsString> {
+        let sudo = (!root).then_some("sudo");
+        sudo.iter().chain(a).map(OsString::from).collect()
+    };
+    match how {
+        Installed::Brew => Plan::Run(vec![
+            argv(&["brew", "update"]),
+            argv(&["brew", "upgrade", "hunchulchoi/tap/hdir"]),
+        ]),
+        Installed::Deb => Plan::Run(vec![
+            admin(&["apt-get", "update"]),
+            admin(&["apt-get", "install", "--only-upgrade", "hdir"]),
+        ]),
+        Installed::Rpm => Plan::Run(vec![admin(&["dnf", "upgrade", "--refresh", "hdir"])]),
+        Installed::Cargo { gui } => {
+            let tag = format!("v{version}");
+            let mut c = argv(&["cargo", "install", "--locked", "--git", REPO_URL, "--tag"]);
+            c.push(tag.into());
+            if gui {
+                c.extend(argv(&["--features", "gui"]));
+            }
+            // Windows does not let the running exe be replaced: cargo builds
+            // for minutes and then fails to move the new one in
+            if windows {
+                Plan::AfterQuit(vec![c])
+            } else {
+                Plan::Run(vec![c])
+            }
+        }
+        Installed::Dev | Installed::Other => Plan::Page,
+    }
+}
+
+/// Where to ask for the installed version after the commands.
+/// `exe` is the resolved path of the running program. Homebrew puts the new
+/// version in another Cellar folder (and may remove the old one), so there it
+/// is the `bin/hdir` link of the prefix.
+pub fn installed_program(exe: &Path, how: Installed) -> PathBuf {
+    let prefix = || {
+        exe.ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "Cellar"))?
+            .parent()
+    };
+    match how {
+        Installed::Brew => prefix().map(|p| p.join("bin").join("hdir")),
+        _ => None,
+    }
+    .unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// The version in what `hdir --version` prints.
+pub fn printed_version(out: &[u8]) -> Option<Version> {
+    let text = std::str::from_utf8(out).ok()?;
+    Version::parse(text.trim_end_matches(['\r', '\n']).strip_prefix("hdir ")?)
+}
+
+/// A command as shown to the person (no argument here needs quoting).
+pub fn shown(argv: &[OsString]) -> String {
+    let words: Vec<_> = argv.iter().map(|a| a.to_string_lossy()).collect();
+    words.join(" ")
+}
+
+/// Runs the programs of a check.
+pub trait System: Send + Sync {
+    /// The stdout of a program that ended well and wrote at most `limit`
+    /// bytes. Blocks: worker threads only.
+    fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>>;
+    /// Kill what runs and start nothing any more (hdir is quitting).
+    fn stop(&self) {}
+}
+
+#[derive(Default)]
+struct Children {
+    stopped: bool,
+    next: u64,
+    live: Vec<(u64, std::process::Child)>,
+}
+
+/// The real [`System`].
+pub struct Processes {
+    children: Mutex<Children>,
+    deadline: Duration,
+    /// Not the folder hdir was started in: a `.` in PATH must not choose
+    /// what runs.
+    dir: PathBuf,
+}
+
+impl Default for Processes {
+    fn default() -> Self {
+        Processes {
+            children: Mutex::default(),
+            deadline: DEADLINE,
+            dir: dirs::home_dir()
+                .filter(|h| h.is_dir())
+                .unwrap_or_else(std::env::temp_dir),
+        }
+    }
+}
+
+impl Processes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Children> {
+        self.children.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl System for Processes {
+    fn output(&self, argv: &[OsString], limit: usize) -> Option<Vec<u8>> {
+        use std::process::{Command, Stdio};
+        let (program, args) = argv.split_first()?;
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let (id, stdout) = {
+            // spawned under the lock: `stop` cannot miss it
+            let mut c = self.lock();
+            if c.stopped {
+                return None;
+            }
+            let mut child = command.spawn().ok()?;
+            let stdout = child.stdout.take()?;
+            c.next += 1;
+            let id = c.next;
+            c.live.push((id, child));
+            (id, stdout)
+        };
+        // read on a thread, so a program that never closes its output cannot
+        // hold the caller past the deadline
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("hdir-read".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                // the pipe is closed after `limit`: a longer answer cannot go on
+                let read = stdout.take(limit as u64 + 1).read_to_end(&mut out);
+                let _ = tx.send(read.map(|_| out));
+            })
+            .ok();
+        let end = Instant::now() + self.deadline;
+        loop {
+            {
+                let mut c = self.lock();
+                let at = c.live.iter().position(|(i, _)| *i == id)?;
+                if Instant::now() >= end {
+                    let _ = c.live[at].1.kill();
+                }
+                match c.live[at].1.try_wait() {
+                    Ok(None) => {}
+                    done => {
+                        c.live.swap_remove(at);
+                        done.ok().flatten().filter(|s| s.success())?;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
+        (out.len() <= limit).then_some(out)
+    }
+
+    fn stop(&self) {
+        let mut c = self.lock();
+        c.stopped = true;
+        for (_, mut child) in c.live.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Everything a check needs to know, so tests can give their own.
+pub struct Env {
+    pub system: Arc<dyn System>,
+    pub exe: Option<PathBuf>,
+    pub cargo_bin: Option<PathBuf>,
+    /// The kept answer; `None` keeps nothing.
+    pub state: Option<PathBuf>,
+    pub current: Version,
+    pub windows: bool,
+    pub linux: bool,
+    pub root: bool,
+    /// The front end can suspend into a terminal (the window cannot).
+    pub terminal: bool,
+    /// `HDIR_NO_UPDATE_CHECK`: nothing by itself.
+    pub off: bool,
+    /// Where the update commands run.
+    pub home: PathBuf,
+}
+
+/// The value of `HDIR_NO_UPDATE_CHECK` turns the automatic check off.
+pub fn env_off(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+impl Env {
+    /// The running program on this computer.
+    pub fn real(terminal: bool) -> Env {
+        let home = dirs::home_dir();
+        let cargo = std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let root = false;
+        Env {
+            system: Arc::new(Processes::default()),
+            exe: std::env::current_exe().ok(),
+            cargo_bin: cargo.map(|c| c.join("bin")),
+            state: dirs::cache_dir().map(|d| d.join(crate::APP_NAME).join("update-check")),
+            current: Version::parse(crate::VERSION).unwrap_or(Version(u32::MAX, 0, 0)),
+            windows: cfg!(windows),
+            linux: cfg!(target_os = "linux"),
+            root,
+            terminal,
+            off: env_off(std::env::var_os("HDIR_NO_UPDATE_CHECK").as_deref()),
+            home: home.unwrap_or_else(std::env::temp_dir),
+        }
+    }
+}
+
+/// The kept answer of the last check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    checked: u64,
+    latest: Option<Version>,
+}
+
+fn read_kept(path: &Path, source: Source) -> Option<Kept> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(200)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let checked = words.next()?.parse().ok()?;
+    (words.next()? == source.name()).then_some(())?;
+    let latest = Version::parse(words.next()?);
+    Some(Kept { checked, latest })
+}
+
+/// Best effort: a check that cannot be kept is made again next time.
+fn write_kept(path: &Path, source: Source, kept: Kept) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let latest = kept.latest.map_or_else(|| "-".into(), |v| v.to_string());
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{} {} {latest}", kept.checked, source.name())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+/// What a check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// A newer version than the running one, and how to get it.
+    pub newer: Option<(Version, Installed)>,
+    /// `false`: the request failed (`newer` may still be an older answer).
+    pub ok: bool,
+    /// When the server was last asked.
+    pub checked: u64,
+    /// A build in a `target` folder is not checked by itself.
+    pub skipped: bool,
+    /// Where a newer version will be once installed ([`installed_program`]).
+    pub program: Option<PathBuf>,
+}
+
+/// One check at `now` (unix seconds). `force`: the person asked, so neither
+/// the kept answer nor the `target` rule applies. Blocks: worker threads.
+pub fn check(env: &Env, now: u64, force: bool) -> Report {
+    let exe = env.exe.as_deref().map(resolved);
+    let cargo_bin = env.cargo_bin.as_deref().map(resolved);
+    let by_path = exe
+        .as_deref()
+        .and_then(|e| installed_by_path(e, cargo_bin.as_deref()));
+    if !force && by_path == Some(Installed::Dev) {
+        return Report {
+            newer: None,
+            ok: true,
+            checked: now,
+            skipped: true,
+            program: None,
+        };
+    }
+    let source = if by_path == Some(Installed::Brew) {
+        Source::Formula
+    } else {
+        Source::Site
+    };
+    let kept = env.state.as_deref().and_then(|p| read_kept(p, source));
+    // a time ahead of the clock (it went back) is not fresh
+    let fresh = kept.filter(|k| now.checked_sub(k.checked).is_some_and(|d| d < FRESH_SECS));
+    let (latest, checked, ok) = match fresh {
+        Some(k) if !force => (k.latest, k.checked, true),
+        _ => {
+            let answer = env
+                .system
+                .output(&curl_argv(source.url()), LIMIT)
+                .and_then(|body| source.parse(&body));
+            // a failure is not kept: the next start asks again
+            if let (Some(path), Some(_)) = (env.state.as_deref(), answer) {
+                let kept = Kept {
+                    checked: now,
+                    latest: answer,
+                };
+                let _ = write_kept(path, source, kept);
+            }
+            let latest = answer.or(kept.and_then(|k| k.latest));
+            (latest, now, answer.is_some())
+        }
+    };
+    let newer = latest.filter(|v| *v > env.current).map(|v| {
+        let how = by_path.unwrap_or_else(|| match &exe {
+            Some(e) if env.linux => installed_by_package(e, &*env.system),
+            _ => Installed::Other,
+        });
+        (v, how)
+    });
+    let program = newer
+        .zip(exe.as_deref())
+        .map(|((_, how), e)| installed_program(e, how));
+    Report {
+        newer,
+        ok,
+        checked,
+        skipped: false,
+        program,
+    }
+}
+
+/// Links followed; an exe replaced while it runs is named `... (deleted)` on
+/// Linux.
+fn resolved(path: &Path) -> PathBuf {
+    let path = match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => Path::new(s),
+        None => path,
+    };
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+#[path = "update_tests.rs"]
+pub mod tests;

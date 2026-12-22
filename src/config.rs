@@ -112,6 +112,8 @@ pub struct Config {
     pub docker: Option<toml::Value>,
     /// `[services]`, read leniently by [`crate::services::resolve_services`].
     pub services: Option<toml::Value>,
+    /// `[update]`, read leniently by [`resolve_update`].
+    pub update: Option<toml::Value>,
 }
 
 /// `$XDG_CONFIG_HOME/hdir` if set (and non-empty), else `<home>/.config/hdir`.
@@ -632,6 +634,46 @@ pub fn resolve_monitor(v: Option<&toml::Value>) -> (crate::sysmon::MonitorConfig
     (out, warnings)
 }
 
+/// Read `[update]`; a wrong type or an unknown key is a warning and the
+/// default stays.
+pub fn resolve_update(v: Option<&toml::Value>) -> (crate::update::UpdateConfig, Vec<String>) {
+    let mut out = crate::update::UpdateConfig::default();
+    let mut warnings = Vec::new();
+    let Some(v) = v else {
+        return (out, warnings);
+    };
+    let Some(table) = v.as_table() else {
+        warnings.push(crate::tr!(
+            "config: update는 [update] 표여야 함, 무시",
+            "config: update must be an [update] table, ignored"
+        ));
+        return (out, warnings);
+    };
+    for (key, val) in table {
+        match key.as_str() {
+            "check" => match val.as_bool() {
+                Some(b) => out.check = b,
+                None => warnings.push(crate::tr!(
+                    "config: [update] check는 true/false여야 함, 무시",
+                    "config: [update] check must be true or false, ignored"
+                )),
+            },
+            "interval_hours" => match val.as_integer().map(u64::try_from) {
+                Some(Ok(n)) if n > 0 => out.interval_hours = n,
+                _ => warnings.push(crate::tr!(
+                    "config: [update] interval_hours는 1 이상의 정수여야 함, 무시",
+                    "config: [update] interval_hours must be an integer of at least 1, ignored"
+                )),
+            },
+            other => warnings.push(crate::tr!(
+                "config: [update]의 알 수 없는 키 '{other}' 무시",
+                "config: ignoring unknown [update] key '{other}'"
+            )),
+        }
+    }
+    (out, warnings)
+}
+
 /// Everything derived from the config directory, ready for the app to adopt.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -675,6 +717,8 @@ pub struct Settings {
     pub docker: crate::docker::DockerConfig,
     /// Where the Services pane starts (`[services]`).
     pub services: crate::services::ServicesConfig,
+    /// The new version check (`[update]`).
+    pub update: crate::update::UpdateConfig,
     /// config, keymap, theme, assoc and column warnings, in that order.
     pub warnings: Vec<String>,
 }
@@ -812,6 +856,8 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
     warnings.extend(w);
     let (services, w) = crate::services::resolve_services(config.services.as_ref());
     warnings.extend(w);
+    let (update, w) = resolve_update(config.update.as_ref());
+    warnings.extend(w);
     Settings {
         config,
         keymap,
@@ -836,6 +882,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         monitor,
         docker,
         services,
+        update,
         warnings,
     }
 }
@@ -2045,5 +2092,31 @@ update_zoxide = false
         let (c, w) = dir_jump_of("[dir_jump]\nzoxide = false\nupdate_zoxide = \"x\"\n");
         assert_eq!((c.zoxide, c.update_zoxide), (false, false));
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn the_update_table_has_defaults_and_warns_about_odd_values() {
+        let read = |text: &str| {
+            let t: toml::Table = text.parse().unwrap();
+            resolve_update(t.get("update"))
+        };
+        let default = crate::update::UpdateConfig {
+            check: true,
+            interval_hours: 6,
+        };
+        assert_eq!(read(""), (default, Vec::new()));
+        let (c, w) = read("[update]\ncheck = false\ninterval_hours = 1\n");
+        assert_eq!((c.check, c.interval_hours, w.len()), (false, 1, 0));
+        for bad in [
+            "update = 1",
+            "[update]\ncheck = \"no\"",
+            "[update]\ninterval_hours = 0",
+            "[update]\ninterval_hours = -3",
+            "[update]\ninterval_hours = 1.5",
+            "[update]\nchek = false",
+        ] {
+            let (c, w) = read(bad);
+            assert_eq!((c, w.len()), (default, 1), "{bad}");
+        }
     }
 }
