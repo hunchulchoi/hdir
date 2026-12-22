@@ -20,6 +20,7 @@ use crate::archive_io;
 use crate::checksum::Sha256;
 use crate::i18n::t;
 use crate::permdel::{FileId, file_id};
+use crate::platform::ChangeTime;
 
 /// Days after which a file counts as old, unless told otherwise.
 pub const DEFAULT_OLD_DAYS: u32 = 90;
@@ -1043,22 +1044,9 @@ fn stamp_of(path: &Path, newest: bool) -> io::Result<Stamp> {
     })
 }
 
-/// Seconds and nanoseconds.
-type ChangeTime = (i64, i64);
-
-/// When the file or its attributes last changed. The system sets it on every
-/// write, and unlike the modified time no program can set it back.
-#[cfg(unix)]
+/// [`platform::change_time`](crate::platform::change_time) of `path` itself.
 fn change_time(path: &Path) -> Option<ChangeTime> {
-    use std::os::unix::fs::MetadataExt as _;
-    let md = fs::symlink_metadata(path).ok()?;
-    Some((md.ctime(), md.ctime_nsec()))
-}
-
-/// The standard library has none here.
-#[cfg(not(unix))]
-fn change_time(_path: &Path) -> Option<ChangeTime> {
-    None
+    crate::platform::change_time(&fs::symlink_metadata(path).ok()?)
 }
 
 fn unchanged(path: &Path, seen: &Stamp, gone: Stale, changed: Stale) -> Result<(), Stale> {

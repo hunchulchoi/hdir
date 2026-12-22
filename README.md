@@ -531,6 +531,14 @@ Services pane (leader `\ x u`, command palette `systemd services`, bind `service
   ```
 - Not there yet: enable / disable, socket and timer units.
 
+### 체크섬
+
+리더 키의 체크섬·체크섬 비교와 속성 보기는 읽기 전후의 파일 ID, 크기, 수정 시각, 변경 시각(Unix), 읽은 양, 그리고 경로가 같은 파일을 가리키는지를 확인해, 어긋나면 SHA-256/MD5 대신 이유를 보여 줍니다(읽는 중의 chmod나 새 하드 링크도 변경으로 봅니다). 모든 변경을 잡지는 못합니다. 파일 시스템의 시각 해상도 안에서 같은 크기로 다시 쓴 경우, 속성을 캐시하는 네트워크 드라이브, Windows에서 수정 시각을 되돌려 놓은 같은 크기의 재작성은 놓칠 수 있습니다.
+
+### Checksums
+
+Checksum and compare checksums (leader key) and the properties window check the file id, size, modified time, change time (Unix), the number of bytes read, and that the path still leads to the same file; if anything is off, they show why instead of SHA-256/MD5 (a chmod or a new hard link during the read counts as a change). Not every change can be seen: a rewrite of the same size within the time resolution of the file system, network drives with cached attributes, and on Windows a rewrite of the same size with the modified time restored can be missed.
+
 ### 정보 열 (넓은 화면)
 
 클래식 화면에서 창이 충분히 넓으면(기본 180칸 이상) 두 패널 오른쪽에 정보 열이 하나 더 생겨 `왼쪽 패널 | 오른쪽 패널 | 정보 열` 세 칸이 됩니다. 너비는 창의 1/4이고 36~60칸 안으로 맞춥니다. 위쪽은 활성 패널 커서 항목의 미리보기(빠른 보기와 같은 읽기·캐시·작업 스레드를 쓰므로 화면이 멈추지 않음: 텍스트는 앞부분, 폴더는 파일·폴더 개수와 크기, 압축 파일 안의 파일과 원격 파일도 빠른 보기와 같음), 아래쪽은 지금 상황에 맞는 명령을 `키  이름` 한 줄씩 보여 줍니다. 명령은 선택한 항목이 있으면 복사·이동·삭제·압축·선택 반전·전체 선택 같은 선택용, 커서가 압축 파일이면 `압축 파일 열기`(Enter)·보기, 압축 파일 안에서는 `다른 패널로 풀기`(F5)처럼 읽기 전용 명령, 휴지통에서는 복원·영구 삭제·비우기이고, 그 뒤에 리더 키(`\`) 메뉴의 항목(`\ m` 모니터, `\ e` 선택 ▸ ...)이 이어집니다. 키는 지금 키맵(사용자 설정 포함)의 첫 키이고 키가 없는 동작은 줄이 빠집니다. 칸이 모자라면 아래 줄이 잘립니다.
