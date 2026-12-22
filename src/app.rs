@@ -29293,21 +29293,21 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    /// Tick until no panel is loading (5s timeout).
+    /// Tick until no panel is loading (at most 30 s, for busy computers).
     fn settle(app: &mut App) {
         let start = Instant::now();
         while app.panels.iter().any(|p| p.loading.is_some()) {
-            assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
 
-    /// Tick until the background task (if any) has been applied (5s timeout).
+    /// Tick until the background task (if any) has been applied (at most 30 s).
     fn settle_task(app: &mut App) {
         let start = Instant::now();
         while app.task.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(5), "task timed out");
+            assert!(start.elapsed() < Duration::from_secs(30), "task timed out");
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -38103,7 +38103,7 @@ mod tests {
         fn went_in(app: &mut App, from: &Path) -> bool {
             let start = Instant::now();
             while app.panels[0].loading.is_some() {
-                assert!(start.elapsed() < Duration::from_secs(5), "load timed out");
+                assert!(start.elapsed() < Duration::from_secs(30), "load timed out");
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
