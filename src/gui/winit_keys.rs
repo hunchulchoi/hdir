@@ -47,8 +47,9 @@ pub fn gui_key(key: &Key) -> GuiKey {
 /// the typed character stands (AltGr is Ctrl+Alt on Windows and types with it).
 ///
 /// On macOS a key with Cmd is never text (hdir has no Cmd shortcuts; the menu
-/// takes its own before the window sees them), and Option is Alt: the key on
-/// the keyboard counts, not the symbol Option would type.
+/// takes its own before the window sees them), and with Alt (the left Option,
+/// see [`held_mods`]) the key on the keyboard counts, not the symbol Option
+/// would type.
 pub fn typed_key(
     logical: &Key,
     base: &Key,
@@ -166,9 +167,15 @@ pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods, window
         && matches!(key, Key::Character(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
 }
 
+/// Which Option winit takes the symbols and dead keys away from, giving the
+/// key on the keyboard instead: the one that is Alt (see [`held_mods`]).
+#[cfg(target_os = "macos")]
+pub const OPTION_AS_ALT: winit::platform::macos::OptionAsAlt =
+    winit::platform::macos::OptionAsAlt::OnlyLeft;
+
 /// Whether the input method may see the keys. On macOS winit hands it Option
 /// chords too, and what it keeps (Korean input might, as a preedit) never
-/// arrives as a key: it is off while Option is held. Not while a syllable is
+/// arrives as a key: it is off while Alt (the left Option) is held. Not while a syllable is
 /// being composed, which turning it off would drop.
 #[derive(Debug)]
 pub struct ImeGate {
@@ -209,6 +216,22 @@ pub fn gui_mods(m: ModifiersState) -> GuiMods {
         ctrl: m.control_key(),
         alt: m.alt_key(),
         shift: m.shift_key(),
+    }
+}
+
+/// The modifiers hdir sees, `lalt` and `ralt` being the sides of Alt that are
+/// down. On macOS the right Option alone is not Alt: it types what the layout
+/// gives (winit leaves its events alone under [`OPTION_AS_ALT`]). So it is no
+/// Alt for anything else either: no chord with arrows or F keys, no key list,
+/// and the input method stays on for its dead keys. With the left one down
+/// too, or neither side reported (a remapper), it is Alt.
+/// Ctrl changes nothing: Ctrl with the right Option is Ctrl alone.
+pub fn held_mods(state: ModifiersState, lalt: bool, ralt: bool, mac: bool) -> GuiMods {
+    let mods = gui_mods(state);
+    let right_only = ralt && !lalt;
+    GuiMods {
+        alt: mods.alt && !(mac && right_only),
+        ..mods
     }
 }
 
@@ -443,7 +466,7 @@ mod tests {
         ))]
     }
 
-    /// What winit reports under `OptionAsAlt::Both`: the logical key has no
+    /// What winit reports for the left Option: the logical key has no
     /// Option in it, only Shift.
     #[test]
     fn with_option_as_alt_the_base_key_arrives_and_is_alt() {
@@ -589,5 +612,135 @@ mod tests {
             typed_key(&ch("q"), &ch("q"), q, true, GuiMods::default(), false),
             GuiKey::Text("q".into())
         );
+    }
+
+    /// The modifiers with Option down on the left, the right or both.
+    fn option(state: ModifiersState, left: bool, right: bool) -> GuiMods {
+        held_mods(state | ModifiersState::ALT, left, right, true)
+    }
+
+    fn left() -> GuiMods {
+        option(ModifiersState::empty(), true, false)
+    }
+
+    fn right() -> GuiMods {
+        option(ModifiersState::empty(), false, true)
+    }
+
+    fn typed(events: &[Event]) -> String {
+        let (mut value, mut cursor) = (String::new(), 0);
+        for ev in events {
+            if let Event::Key(k) = ev {
+                crate::dialog::input_key(&mut value, &mut cursor, *k);
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn the_left_option_is_alt() {
+        assert_eq!(
+            mac(ch("j"), ch("j"), KeyCode::KeyJ, false, left()),
+            pressed('j', KeyModifiers::ALT)
+        );
+    }
+
+    /// Under `OptionAsAlt::OnlyLeft` winit leaves the right Option's event as
+    /// macOS made it: the logical key is what the layout types.
+    #[test]
+    fn the_right_option_types_the_layouts_character_into_a_text_field() {
+        // German Option+L
+        let events = mac(ch("@"), ch("l"), KeyCode::KeyL, false, right());
+        assert_eq!(events, pressed('@', KeyModifiers::NONE));
+        assert_eq!(typed(&events), "@");
+        // German Option+Shift+7
+        let shifted = option(ModifiersState::SHIFT, false, true);
+        let events = mac(ch("\\"), ch("7"), KeyCode::Digit7, false, shifted);
+        assert_eq!(events, pressed('\\', KeyModifiers::SHIFT));
+        assert_eq!(typed(&events), "\\");
+        // a space typed before the key is let go
+        let space = Key::Named(NamedKey::Space);
+        let events = mac(space.clone(), space, KeyCode::Space, false, right());
+        assert_eq!(typed(&events), " ");
+    }
+
+    #[test]
+    fn a_right_option_dead_key_is_no_chord() {
+        assert!(mac(Key::Dead(Some('´')), ch("e"), KeyCode::KeyE, false, right()).is_empty());
+    }
+
+    /// With the input method on, a dead key and its letter come as a
+    /// composition, not as key events.
+    #[test]
+    fn a_right_option_accent_is_composed_and_committed() {
+        let mut gate = ImeGate::default();
+        assert_eq!(gate.switch(right().alt), None, "stays on");
+        gate.heard(&preedit("´"));
+        gate.heard(&preedit(""));
+        gate.heard(&Ime::Commit("é".into()));
+        assert_eq!(gate.switch(right().alt), None);
+        assert_eq!(typed(&super::super::input::ime_commit_events("é")), "é");
+    }
+
+    #[test]
+    fn only_the_left_option_turns_the_input_method_off() {
+        let mut gate = ImeGate::default();
+        assert_eq!(gate.switch(right().alt), None);
+        let both = option(ModifiersState::empty(), true, true);
+        assert_eq!(gate.switch(both.alt), Some(false));
+        // the left one let go, the right one still down
+        assert_eq!(gate.switch(right().alt), Some(true));
+    }
+
+    #[test]
+    fn both_options_are_alt() {
+        let both = option(ModifiersState::empty(), true, true);
+        assert_eq!(
+            mac(ch("@"), ch("l"), KeyCode::KeyL, false, both),
+            pressed('l', KeyModifiers::ALT)
+        );
+    }
+
+    /// A remapper or a synthetic event may set neither side.
+    #[test]
+    fn an_option_of_unknown_side_is_alt() {
+        assert!(option(ModifiersState::empty(), false, false).alt);
+    }
+
+    #[test]
+    fn ctrl_with_the_right_option_is_ctrl_alone() {
+        let m = option(ModifiersState::CONTROL, false, true);
+        assert!(m.ctrl && !m.alt);
+    }
+
+    #[test]
+    fn the_right_option_raises_no_alt_key_list() {
+        use super::super::input::modifier_events;
+        let none = GuiMods::default();
+        assert!(modifier_events(none, right()).is_empty());
+        // pressing the left one too is Alt going down, letting it go up
+        assert_eq!(
+            modifier_events(right(), option(ModifiersState::empty(), true, true)),
+            modifier_events(none, ALT)
+        );
+        assert_eq!(modifier_events(left(), right()), modifier_events(ALT, none));
+    }
+
+    #[test]
+    fn other_systems_have_alt_on_either_side() {
+        for (l, r) in [(true, false), (false, true), (true, true)] {
+            let m = held_mods(ModifiersState::ALT, l, r, false);
+            assert!(m.alt, "{l} {r}");
+        }
+        // AltGr on Windows: Ctrl+Alt, as it was
+        let altgr = ModifiersState::ALT | ModifiersState::CONTROL;
+        assert_eq!(held_mods(altgr, false, true, false), gui_mods(altgr));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn winit_treats_only_the_left_option_as_alt() {
+        use winit::platform::macos::OptionAsAlt;
+        assert_eq!(OPTION_AS_ALT, OptionAsAlt::OnlyLeft);
     }
 }
