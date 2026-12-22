@@ -983,6 +983,10 @@ pub struct PreviewState {
     pub ahead_delay: Duration,
     /// A local read running this long is given up (its slot freed).
     pub stuck_after: Duration,
+    /// How far tests moved the clock of the stuck-read deadlines on, so that
+    /// they need not wait for one (nor pass one because the computer is slow).
+    #[cfg(test)]
+    pub(crate) clock_ahead: Duration,
     /// The worker reading `wanted`, while it runs.
     wanted_worker: Option<u64>,
     /// Results with another id are stale and dropped.
@@ -1014,6 +1018,8 @@ impl PreviewState {
             preloader: Preloader::default(),
             ahead_delay: Duration::from_millis(150),
             stuck_after: preview_sched::STUCK_AFTER,
+            #[cfg(test)]
+            clock_ahead: Duration::ZERO,
             wanted_worker: None,
             latest_id: 0,
             shown: None,
@@ -1021,6 +1027,14 @@ impl PreviewState {
             rx,
             cancel: Arc::default(),
         }
+    }
+
+    /// The time the stuck-read deadlines are measured by.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + self.clock_ahead;
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// Tell the running worker to stop; the next one starts clean.
@@ -8706,7 +8720,7 @@ impl App {
                 changed = true;
             }
         }
-        let now = Instant::now();
+        let now = self.preview.now();
         let gave_up = self.preview.workers.expire(now);
         if let Some(w) = self.preview.wanted_worker
             && gave_up.contains(&w)
@@ -8838,10 +8852,8 @@ impl App {
             .filter(|c| self.settings.preview.find(&c.path).is_none())
             .collect();
         let st = &mut self.preview;
-        let Some((r, c)) = st
-            .preloader
-            .next(&cands, &st.cache, Instant::now(), st.stuck_after)
-        else {
+        let now = st.now();
+        let Some((r, c)) = st.preloader.next(&cands, &st.cache, now, st.stuck_after) else {
             return;
         };
         let (id, tx) = (st.latest_id, st.tx.clone());
