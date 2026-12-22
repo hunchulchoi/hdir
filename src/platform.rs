@@ -2970,6 +2970,18 @@ fn same_long_name(a: &Path, b: &Path) -> bool {
     long(a) == long(b)
 }
 
+/// A local `path` as a panel spells it: 8.3 short names spelled out while it
+/// is there. Asks the disk: not for the UI thread.
+pub fn spelled_out(path: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if !has_alias_part(path)
+        && let Some(long) = long_name(path)
+    {
+        return exact(&long);
+    }
+    path.to_path_buf()
+}
+
 #[cfg(not(windows))]
 fn same_long_name(_: &Path, _: &Path) -> bool {
     false

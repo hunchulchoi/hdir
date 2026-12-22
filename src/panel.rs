@@ -252,9 +252,9 @@ pub struct Vanished {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Removed {
     paths: Vec<PathBuf>,
-    /// The first reload started since: its success (or a later one's) shows
-    /// the folder is still there.
-    reload: Option<u64>,
+    /// The first load started since. A reload from then on that succeeds
+    /// shows the folder is still there; a navigation, that it was left.
+    load: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,8 +411,8 @@ impl Panel {
 
     /// Jobs deleted or moved away `gone`. Should this panel's folder turn
     /// out to be among them, it goes to the folder above
-    /// ([`Panel::take_folder_above`]). Forgotten when the panel navigates,
-    /// or when a reload started from now on succeeds.
+    /// ([`Panel::take_folder_above`]). Forgotten when a load started from
+    /// now on succeeds.
     pub fn watch_removed(&mut self, gone: &[PathBuf]) {
         let loading = self.loading.as_ref().map(|r| r.dir.as_path());
         let near: Vec<PathBuf> = gone
@@ -433,7 +433,15 @@ impl Panel {
                 removed.paths.push(p);
             }
         }
-        removed.reload = None;
+        removed.load = None;
+    }
+
+    /// Whether a job may have taken this panel's folder away.
+    pub fn may_be_gone(&self) -> bool {
+        self.removed.as_ref().is_some_and(|r| {
+            let within = |p| crate::platform::within(&self.cwd, p);
+            r.paths.iter().any(|p| within(p))
+        })
     }
 
     /// This panel's folder could not be read: the folder to show instead and
@@ -1019,10 +1027,8 @@ impl Panel {
             location,
             quiet: false,
         };
-        if kind != LoadKind::Reload {
-            self.removed = None;
-        } else if let Some(removed) = self.removed.as_mut() {
-            removed.reload.get_or_insert(id);
+        if let Some(removed) = self.removed.as_mut() {
+            removed.load.get_or_insert(id);
         }
         self.loading = Some(req.clone());
         req
@@ -1151,6 +1157,10 @@ impl Panel {
                     self.space = None;
                 }
                 self.shown_load = Some(res.id);
+                let since = self.removed.as_ref().and_then(|r| r.load);
+                if since.is_some_and(|first| res.id >= first) {
+                    self.removed = None;
+                }
                 l
             }
             Err(msg) => {
@@ -1182,10 +1192,6 @@ impl Panel {
                 }
             }
             LoadKind::Reload => {
-                let since = self.removed.as_ref().and_then(|r| r.reload);
-                if since.is_some_and(|first| res.id >= first) {
-                    self.removed = None;
-                }
                 self.keeping_cursor(req.focus, |p| p.apply_listing_sorted(listing, sorted));
             }
         }
@@ -2373,6 +2379,7 @@ mod tests {
             dir: req.dir.clone(),
             result: read_listing(&req.dir, show_hidden),
             sorted: Sort::default(),
+            still_there: false,
         }
     }
 
@@ -2480,6 +2487,7 @@ mod tests {
             dir: req.dir.clone(),
             result: loc.vfs().list(&req.dir, false),
             sorted: Sort::default(),
+            still_there: false,
         }
     }
 
@@ -2565,6 +2573,7 @@ mod tests {
             dir: req.dir.clone(),
             result: Err("gone".into()),
             sorted: Sort::default(),
+            still_there: false,
         };
         assert!(p.finish_load(failed));
         assert!(p.location.is_archive());
@@ -2918,6 +2927,7 @@ mod tests {
                 dir: req.dir.clone(),
                 result: read_listing(&req.dir, false),
                 sorted: Sort::default(),
+                still_there: false,
             };
             assert!(p.finish_load(res));
             assert_eq!(names(&p), vec!["..", "dirs", "a.rs"]);
@@ -2927,6 +2937,7 @@ mod tests {
                 dir: req.dir.clone(),
                 result: read_listing(&req.dir, false),
                 sorted: Sort::default(),
+                still_there: false,
             };
             assert!(p.finish_load(res));
             assert_eq!(p.filter(), None, "another folder, no filter");
@@ -2983,6 +2994,7 @@ mod tests {
                 dir: req.dir,
                 result: Err("boom".into()),
                 sorted: Sort::default(),
+                still_there: false,
             };
             assert!(p.finish_load(res));
             assert_eq!(names(&p), vec![".."]);
@@ -3414,6 +3426,7 @@ mod tests {
                 dir: req.dir.clone(),
                 result: crate::vfs::Vfs::list(&vfs, &req.dir, false),
                 sorted: Sort::default(),
+                still_there: false,
             };
             assert!(p.finish_load(res));
             assert!(p.is_list());

@@ -1435,7 +1435,8 @@ enum BgResult {
     TrashRestore(RestoreResult, usize, TrashListing),
     /// Purge result plus the refreshed listing.
     TrashPurge(PurgeReport, TrashListing),
-    Undo(UndoApplied),
+    /// With what it took away, as the panels spell it.
+    Undo(UndoApplied, Vec<PathBuf>),
     Mkdir(std::io::Result<PathBuf>),
     Rename(std::io::Result<PathBuf>),
     MultiRename(Result<(), crate::rename::BatchError>),
@@ -12388,6 +12389,7 @@ impl App {
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             let failed = res.result.is_err();
+            let still_there = res.still_there;
             if self.panels[idx].finish_load(res) {
                 changed = true;
                 self.cd_load_ended(idx, id);
@@ -12452,7 +12454,17 @@ impl App {
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
-                self.leave_removed(idx, id, failed);
+                match kind {
+                    _ if !failed => self.settle_left(idx, id),
+                    Some(LoadKind::Reload) if !still_there => self.leave_removed(idx),
+                    Some(LoadKind::Reload) => {}
+                    // the folder that could not be entered says nothing about
+                    // the one still shown: look at that one
+                    _ if self.panels[idx].loading.is_none() && self.panels[idx].may_be_gone() => {
+                        self.reload_panel(idx, None);
+                    }
+                    _ => {}
+                }
             }
         }
         // disk space trails its listing (so after it here, even when both
@@ -12969,7 +12981,7 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
-            (BgKind::Undo, Some(BgResult::Undo(done))) => {
+            (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.du_changed();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
@@ -12981,7 +12993,7 @@ impl App {
                         p.list_renamed(&to, &from);
                     }
                 }
-                let (host, gone) = std::mem::take(&mut self.undone_gone);
+                let (host, _) = std::mem::take(&mut self.undone_gone);
                 self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 let msg = match done.message {
@@ -13015,6 +13027,9 @@ impl App {
                         self.quit_problems.push(msg.clone());
                     }
                 }
+                // an undo's worker died: what it was to take away may be gone
+                let (host, gone) = std::mem::take(&mut self.undone_gone);
+                self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 self.status = Some(msg);
             }
@@ -13131,15 +13146,23 @@ impl App {
         }
     }
 
-    /// Panel `idx` finished the load `id`; `failed`: its folder could not be
-    /// read.
-    fn leave_removed(&mut self, idx: usize, id: u64, failed: bool) {
-        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id)
-            && !failed
-        {
+    /// Panel `idx` finished the load `id`: when that took it out of a folder
+    /// that vanished, the cursor goes to where the folder was.
+    fn settle_left(&mut self, idx: usize, id: u64) {
+        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id) {
             self.panels[idx].cursor_where(&gone);
         }
-        if failed && let Some((dir, gone)) = self.panels[idx].take_folder_above() {
+    }
+
+    /// The folder of panel `idx` is not there any more: when a job took it
+    /// away, go to the folder above. (A server that does not answer tells
+    /// nothing about the folder.)
+    fn leave_removed(&mut self, idx: usize) {
+        let session = self.panels[idx].location.session();
+        if session.is_some_and(|s| !s.is_alive()) {
+            return;
+        }
+        if let Some((dir, gone)) = self.panels[idx].take_folder_above() {
             let id = self.next_id();
             let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Parent);
             self.leaving[idx] = Some((id, gone));
@@ -14872,10 +14895,19 @@ impl App {
             _ => None,
         };
         let (host, gone) = op.takes_away();
-        self.undone_gone = (host.map(str::to_string), gone);
+        let local = host.is_none();
+        self.undone_gone = (host.map(str::to_string), gone.clone());
         let runner = Arc::clone(&self.undo_runner);
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
-            BgResult::Undo(runner(op))
+            // (before it is gone, and on this thread: it asks the disk)
+            let gone = match local {
+                true => gone
+                    .iter()
+                    .map(|p| crate::platform::spelled_out(p))
+                    .collect(),
+                false => gone,
+            };
+            BgResult::Undo(runner(op), gone)
         }));
         self.status = Some(crate::i18n::t("되돌리는 중…", "Undoing…").into());
     }
