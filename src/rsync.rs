@@ -427,6 +427,8 @@ pub struct Progress {
 pub enum RsyncEvent {
     Item(String),
     Progress(Progress),
+    /// Any other line: a header, a summary, a name that is not UTF-8.
+    Other,
 }
 
 /// Parse one line/segment of `rsync --progress` output such as
@@ -549,7 +551,11 @@ pub enum RunOutcome {
         message: String,
     },
     Cancelled,
-    Failed(String),
+    /// Any other end; `code` is None when rsync did not run or was killed.
+    Failed {
+        code: Option<i32>,
+        message: String,
+    },
 }
 
 /// Run `program` (`"rsync"` in production) with `args`, streaming `--progress`
@@ -660,7 +666,10 @@ pub fn run_program_polling(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+            return RunOutcome::Failed {
+                code: None,
+                message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+            };
         }
     };
 
@@ -672,8 +681,8 @@ pub fn run_program_polling(
         let mut buf = [0u8; 4096];
         let mut cur = Vec::new();
         let emit = |buf: &[u8], tx: &std::sync::mpsc::Sender<RsyncEvent>| {
-            if let Some(ev) = classify_line(buf) {
-                let _ = tx.send(ev);
+            if !buf.is_empty() {
+                let _ = tx.send(classify_line(buf).unwrap_or(RsyncEvent::Other));
             }
         };
         while let Ok(n) = out.read(&mut buf) {
@@ -728,7 +737,10 @@ pub fn run_program_polling(
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => {
                 terminate_child(&mut child, false);
-                return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+                return RunOutcome::Failed {
+                    code: None,
+                    message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+                };
             }
         }
     };
@@ -796,10 +808,16 @@ pub fn run_program_polling(
                     st.code().unwrap_or(-1)
                 ),
             );
-            RunOutcome::Failed(msg)
+            RunOutcome::Failed {
+                code: st.code(),
+                message: msg,
+            }
         }
     }
 }
+
+/// The exit code of ssh, which rsync passes on, when the connection failed.
+pub const SSH_FAILED: i32 = 255;
 
 #[cfg(test)]
 mod tests {

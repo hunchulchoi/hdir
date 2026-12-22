@@ -3737,7 +3737,10 @@ fn try_rsync_with_bin(
         .cloned()
         .unwrap_or_else(|| spec.dest_dir.clone());
     let mut seen = Seen::new(&spec.names);
+    // whatever rsync said, also what is not understood
+    let mut began = false;
     let outcome = rsync::run_program_polling(local_bin, &argv, |ev| {
+        began |= ev.is_some();
         match ev {
             Some(RsyncEvent::Item(rel)) => {
                 if seen.line(&rel) {
@@ -3752,10 +3755,35 @@ fn try_rsync_with_bin(
                     ctl.on_progress(delta, &current);
                 }
             }
-            None => {}
+            Some(RsyncEvent::Other) | None => {}
         }
         ctl.is_cancelled()
     });
+    // The connection was lost before rsync did anything: the built-in transfer
+    // starts from the beginning. Not when the server is still gone (the message
+    // of ssh says more), nor when rsync was to leave something out (the
+    // built-in transfer copies everything).
+    let lost = matches!(
+        &outcome,
+        RunOutcome::Failed {
+            code: Some(rsync::SSH_FAILED),
+            ..
+        }
+    );
+    let picks = spec.rsync.respect_gitignore || !spec.rsync.exclude.is_empty();
+    if lost && !began {
+        if ctl.is_cancelled() {
+            return Some(report(OpOutcome::Cancelled));
+        }
+        let untouched = || {
+            let mut names = spec.names.iter().map(|n| spec.dest_dir.join(n));
+            names.all(|dest| kind(&spec.dst, &dest) == Ok(Kind::Missing))
+        };
+        if !picks && checked.still_holds(spec) && untouched() {
+            LAST_RUN_USED_RSYNC.with(|f| f.set(false));
+            return None;
+        }
+    }
     // After an incomplete run a name in the output is no proof that the item
     // has arrived.
     let cancelled = matches!(outcome, RunOutcome::Cancelled);
@@ -3763,6 +3791,9 @@ fn try_rsync_with_bin(
     if cancelled || matches!(outcome, RunOutcome::Partial { .. }) {
         let there = arrived(spec, &completed);
         completed.retain(|n| there.contains(n));
+    }
+    if matches!(outcome, RunOutcome::Failed { .. }) {
+        completed.clear(); // the report says that nothing is known to be done
     }
     let done_sources: Vec<PathBuf> = spec
         .names
@@ -3829,7 +3860,15 @@ fn try_rsync_with_bin(
             done_sources,
             changed: 0,
         }),
-        RunOutcome::Failed(e) => Some(OpReport::failed(e)),
+        // (--partial leaves a file that was cut off under its final name)
+        RunOutcome::Failed { message, .. } if began && spec.rsync.partial => {
+            Some(OpReport::failed(crate::tr!(
+                "{} (대상에 일부 부분 파일이 남을 수 있음)",
+                "{} (partial files may remain at the destination)",
+                message
+            )))
+        }
+        RunOutcome::Failed { message, .. } => Some(OpReport::failed(message)),
     }
 }
 
@@ -10589,6 +10628,22 @@ mod rsync_transfer_tests {
         script: &str,
         remote: impl Fn(&str) -> CmdOutput + Send + Sync + 'static,
     ) -> Option<OpReport> {
+        let config = RsyncConfig {
+            enabled: true,
+            ..RsyncConfig::default()
+        };
+        download_with(tmp, dst, names, script, config, &mut TestCtl::new(), remote)
+    }
+
+    fn download_with(
+        tmp: &Path,
+        dst: &Path,
+        names: &[&str],
+        script: &str,
+        rsync: RsyncConfig,
+        ctl: &mut dyn TransferCtl,
+        remote: impl Fn(&str) -> CmdOutput + Send + Sync + 'static,
+    ) -> Option<OpReport> {
         let bin = write_script(
             tmp,
             "rsync-stand-in",
@@ -10614,13 +10669,133 @@ mod rsync_transfer_tests {
             dst: Side::Local,
             dest_dir: dst.to_path_buf(),
             trash: Arc::new(crate::trash::FakeTrash::new()),
-            rsync: RsyncConfig {
-                enabled: true,
-                ..RsyncConfig::default()
-            },
+            rsync,
         };
         let r = route(&spec).unwrap();
-        try_rsync_with_bin(&spec, &r, &mut TestCtl::new(), bin.as_os_str(), false)
+        try_rsync_with_bin(&spec, &r, ctl, bin.as_os_str(), false)
+    }
+
+    #[test]
+    fn a_connection_lost_before_anything_was_copied_leaves_it_to_the_built_in_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let run = |script: &str| {
+            let _ = fs::remove_file(tmp.path().join("ran"));
+            let rep = download(tmp.path(), &dst, &["a.txt", "b.txt"], script, |_| {
+                said(0, "1:2")
+            });
+            assert!(tmp.path().join("ran").exists(), "rsync was started");
+            rep
+        };
+        assert!(run("echo 'mux: gone' >&2; exit 255").is_none());
+        // something was named: starting again could ask about half a copy
+        assert!(run("echo a.txt; exit 255").is_some());
+        // also under a name that is not readable in the output
+        let progress = "      32,768  50%    1.00MB/s    0:00:01";
+        let rep = run(&format!(
+            "printf 'caf\\351\\n'; echo '{progress}'; exit 255"
+        ));
+        let OpOutcome::Failed(why) = rep.expect("half a copy may be there").outcome else {
+            panic!("a failure");
+        };
+        assert!(why.contains("부분 파일"), "{why}");
+        // nor does it take a line of progress
+        assert!(run("printf 'caf\\351\\n'; exit 255").is_some());
+        assert!(run("echo 'receiving incremental file list'; exit 255").is_some());
+        // something is there although nothing was said
+        assert!(run("touch \"$d/a.txt\"; exit 255").is_some());
+        fs::remove_file(dst.join("a.txt")).unwrap();
+        // another end is not about the connection
+        assert!(run("exit 1").is_some());
+    }
+
+    #[test]
+    fn a_lost_connection_is_told_when_the_built_in_transfer_would_not_do_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ran, dst) = (tmp.path().join("ran"), tmp.path().join("dst"));
+        fs::create_dir(&dst).unwrap();
+        let script = "echo 'mux: gone' >&2; exit 255";
+        // the server is still gone: its own message says more
+        let gone = ran.clone();
+        let rep = download(tmp.path(), &dst, &["a.txt"], script, move |_| {
+            match gone.exists() {
+                true => said(255, ""),
+                false => said(0, "1:2"),
+            }
+        });
+        let why = format!("{:?}", rep.expect("a report").outcome);
+        assert!(why.contains("mux: gone"), "{why}");
+        // what was to be left out would be copied
+        for (exclude, respect_gitignore) in [(vec!["*.o".to_string()], false), (vec![], true)] {
+            let config = RsyncConfig {
+                enabled: true,
+                exclude,
+                respect_gitignore,
+                ..RsyncConfig::default()
+            };
+            let ctl = &mut TestCtl::new();
+            let rep = download_with(tmp.path(), &dst, &["a.txt"], script, config, ctl, |_| {
+                said(0, "1:2")
+            });
+            assert!(rep.is_some());
+        }
+        // Esc while the connection was failing
+        let mut ctl = CancelOn {
+            on: ran.clone(),
+            flag: AtomicBool::new(false),
+        };
+        fs::remove_file(&ran).unwrap();
+        let config = RsyncConfig {
+            enabled: true,
+            ..RsyncConfig::default()
+        };
+        let rep = download_with(
+            tmp.path(),
+            &dst,
+            &["a.txt"],
+            script,
+            config,
+            &mut ctl,
+            |_| said(0, "1:2"),
+        );
+        assert_eq!(rep.expect("a report").outcome, OpOutcome::Cancelled);
+    }
+
+    #[test]
+    fn a_run_that_broke_off_says_that_a_cut_off_file_may_be_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let failed = |script: &str| {
+            let names = ["a.txt", "b.txt"];
+            let rep = download(tmp.path(), &dst, &names, script, |_| said(0, "1:2")).unwrap();
+            assert!(rep.done_sources.is_empty());
+            match rep.outcome {
+                OpOutcome::Failed(why) => why,
+                o => panic!("{o:?}"),
+            }
+        };
+        let note = "대상에 일부 부분 파일이 남을 수 있음";
+        for code in [11, 12, 20, 30, 255] {
+            let why = failed(&format!("echo a.txt; echo 'broken pipe' >&2; exit {code}"));
+            assert!(why.contains("broken pipe") && why.contains(note), "{why}");
+        }
+        // nothing was begun: nothing is left
+        assert!(!failed("echo 'bad option' >&2; exit 1").contains(note));
+        // without --partial rsync removes what was cut off
+        let config = RsyncConfig {
+            enabled: true,
+            partial: false,
+            ..RsyncConfig::default()
+        };
+        let ctl = &mut TestCtl::new();
+        let script = "echo a.txt; exit 12";
+        let rep = download_with(tmp.path(), &dst, &["a.txt"], script, config, ctl, |_| {
+            said(0, "1:2")
+        });
+        let why = format!("{:?}", rep.unwrap().outcome);
+        assert!(!why.contains(note), "{why}");
     }
 
     /// What the server's listing says of `files`: name, size, time.
