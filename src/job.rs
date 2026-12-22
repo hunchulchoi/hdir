@@ -30,6 +30,9 @@ pub struct DeleteSpec {
     pub home: Option<PathBuf>,
     /// The system's folders ([`crate::permdel::system_folders`]), never deleted.
     pub system: Vec<PathBuf>,
+    /// What earlier jobs that did not finish worked on (see
+    /// [`crate::tasks::Queue::blockers`]): a target there is left alone.
+    pub blockers: crate::tasks::Blockers,
 }
 
 #[derive(Debug, Clone)]
@@ -335,10 +338,14 @@ fn run_delete(spec: &DeleteSpec, w: &mut Worker, before: Option<&ChunkHook>) -> 
     });
     let cancel = Arc::clone(&w.cancel);
     let stop = move || cancel.load(Ordering::Relaxed);
-    let done = crate::permdel::delete_all(
+    // links and `..` are resolved here, off the UI thread
+    let paths: Vec<PathBuf> = spec.targets.iter().map(|t| t.path.clone()).collect();
+    let held = spec.blockers.stops(&paths);
+    let done = crate::permdel::delete_all_held(
         &spec.targets,
         spec.home.as_deref(),
         &spec.system,
+        &held,
         &stop,
         &mut |i, path| {
             if let Some(hook) = before {
@@ -1727,6 +1734,7 @@ mod tests {
             targets,
             home: Some(home.to_path_buf()),
             system: Vec::new(),
+            blockers: Default::default(),
         }
     }
 

@@ -309,6 +309,20 @@ fn glob_rec(p: &[char], t: &[char]) -> bool {
     }
 }
 
+/// Where an ssh destination (alias or `user@host`) leads, as far as the ssh
+/// config already read tells: host name (lower case) and port. The user is
+/// left out, as two users of one server see the same files. `Host *` and
+/// `Match` blocks are not read, and nothing is looked up.
+pub fn machine(dest: &str, port: Option<u16>, hosts: &[SshHost]) -> (String, u16) {
+    let host = dest.rsplit_once('@').map_or(dest, |(_, h)| h);
+    let listed = || hosts.iter().filter(|h| h.alias == host);
+    let name = listed()
+        .find_map(|h| h.hostname.as_deref())
+        .map_or_else(|| host.to_string(), |n| n.replace("%h", host));
+    let port = port.or_else(|| listed().find_map(|h| h.port)).unwrap_or(22);
+    (name.to_lowercase(), port)
+}
+
 /// Merge ssh aliases with `[[servers]]` entries: config entries first (file
 /// order; same-named ssh aliases are overridden in place), then remaining ssh
 /// aliases alphabetically. Entries with only `match` are theme rules.
@@ -385,6 +399,24 @@ mod tests {
 
     fn aliases(h: &[SshHost]) -> Vec<&str> {
         h.iter().map(|h| h.alias.as_str()).collect()
+    }
+
+    #[test]
+    fn an_alias_and_user_at_host_lead_to_the_same_machine() {
+        let (hosts, _, _) = parse_ssh_config(
+            "Host web\n HostName Web.Example.com\n User choi\n\
+             Host alt\n HostName web.example.com\n Port 2222\n\
+             Host tpl\n HostName %h.lan\n",
+            Path::new("/"),
+        );
+        let at = |d: &str, p: Option<u16>| machine(d, p, &hosts);
+        let web = at("web", None);
+        assert_eq!(web, at("choi@web.example.com", None));
+        assert_eq!(web, at("root@WEB.example.com", Some(22)));
+        assert_ne!(web, at("alt", None), "another port");
+        assert_eq!(at("alt", None), at("web.example.com", Some(2222)));
+        assert_ne!(web, at("other.example.com", None));
+        assert_eq!(at("tpl", None), at("x@tpl.lan", None));
     }
 
     #[test]

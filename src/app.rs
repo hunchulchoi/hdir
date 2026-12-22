@@ -307,10 +307,18 @@ pub enum PendingAction {
     /// the same paths is still listed: asked once more, naming that job.
     TrashAfterProblem {
         paths: Vec<PathBuf>,
+        /// The jobs the question listed.
+        asked: Vec<JobId>,
+    },
+    /// The same for a local permanent delete, after its red question.
+    DeletePermanentAfterProblem {
+        targets: Vec<crate::permdel::Target>,
+        asked: Vec<JobId>,
     },
     /// The same for the cleanup view's delete.
     CleanupTrashAfterProblem {
         items: Vec<crate::cleanup::Candidate>,
+        asked: Vec<JobId>,
     },
     /// The same for a permanent delete on a server (the red question).
     RemoteDeleteAfterProblem {
@@ -1185,12 +1193,15 @@ enum What {
         /// Finished jobs that ended badly, by resolved paths: the worker
         /// stops what turns out to be one of theirs (empty: the user was
         /// asked about the problem and said yes).
-        blockers: Vec<(JobId, Vec<PathBuf>)>,
+        /// See [`tasks::Queue::blockers`]: what an earlier job that did not
+        /// finish worked on, except those the user said yes about.
+        blockers: tasks::Blockers,
     },
     /// The cleanup view's delete to the trash, checking each item again.
     Cleanup {
         job: cleanup_glue::CleanupJob,
-        blockers: Vec<(JobId, Vec<PathBuf>)>,
+        /// As for [`What::Trash`].
+        blockers: tasks::Blockers,
     },
     /// Local delete for good: the exact items the user confirmed. It is put
     /// in the line only when nothing else runs or waits, and starts at once.
@@ -1234,7 +1245,9 @@ struct Ending {
 /// What the end of a job means for the line behind it. `exact`: the report's
 /// `done_sources` lists every source that was fully handled (copy / move);
 /// otherwise (an extraction, the folder compare) only the counts tell.
-fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
+/// `itemized`: that list holds even when something was left out, so only the
+/// sources missing from it are held (see [`tasks::Meta::itemized`]).
+fn ending(exact: bool, itemized: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
     let counted = report.skipped + report.partial + report.changed;
     match &report.outcome {
         OpOutcome::Cancelled => Ending {
@@ -1259,19 +1272,19 @@ fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
             } else {
                 Vec::new()
             };
-            if counted > 0 {
+            if !missing.is_empty() && (itemized || counted == 0) {
+                Ending {
+                    state: tasks::State::Partial,
+                    undone: if counted > 0 { counted } else { missing.len() },
+                    hold: missing,
+                }
+            } else if counted > 0 {
                 // something was left behind and we cannot tell which source
                 // it belonged to: every overlap is held
                 Ending {
                     state: tasks::State::Partial,
                     hold: paths.to_vec(),
                     undone: counted,
-                }
-            } else if !missing.is_empty() {
-                Ending {
-                    state: tasks::State::Partial,
-                    undone: missing.len(),
-                    hold: missing,
                 }
             } else {
                 Ending {
@@ -1322,10 +1335,20 @@ impl Plan {
                 ),
                 selection: None,
                 real: tasks::Real::Spelled,
+                stopped_by: Default::default(),
                 host: match &what {
                     What::Transfer { spec, .. } => spec.src.session().map(|s| s.name.clone()),
                     _ => None,
                 },
+                at: match &what {
+                    What::Transfer { spec, .. } => spec
+                        .src
+                        .session()
+                        .map(|s| (s.target.host.clone(), s.target.port)),
+                    _ => None,
+                },
+                // not a transfer: rsync may list a file it failed on
+                itemized: matches!(what, What::Local { .. } | What::Purge { .. }),
                 idx: Default::default(),
             },
             what,
@@ -12170,15 +12193,11 @@ impl App {
     }
 
     /// Put a confirmed local delete in the line.
-    fn queue_trash(&mut self, paths: Vec<PathBuf>, asked: bool) {
+    fn queue_trash(&mut self, paths: Vec<PathBuf>, asked: &[JobId]) {
         let expect = self.expected_stamps(&paths);
         let from = sources_label(&paths);
         let to = crate::i18n::t("휴지통", "Trash").to_string();
-        let blockers = if asked {
-            Vec::new()
-        } else {
-            self.queue.problem_reals()
-        };
+        let blockers = self.queue.blockers(asked);
         let what = What::Trash {
             paths: paths.clone(),
             expect,
@@ -12194,12 +12213,30 @@ impl App {
         ));
     }
 
-    /// The question for a delete of `paths` when a finished job that did not
-    /// end cleanly on them is still listed.
-    fn earlier_problem(&self, paths: &[PathBuf], host: Option<&str>) -> Option<Vec<String>> {
-        let j = self.queue.finished_problem_on(paths, host)?;
+    /// The question for a delete of `paths` when finished jobs that did not
+    /// end cleanly on them are still listed, and those jobs: saying yes to
+    /// it is about every one of them.
+    /// `on`: the server the paths are on (`None`: this computer). A job
+    /// counts when it ran there, under this name or one that leads there.
+    fn earlier_problem(
+        &self,
+        paths: &[PathBuf],
+        on: Option<&RemoteSession>,
+    ) -> Option<(Vec<JobId>, Vec<String>)> {
+        let jobs = match on {
+            None => self.queue.finished_problems_on(paths, None),
+            Some(s) => {
+                let machine = |dest: &str, port| servers::machine(dest, port, &self.ssh_hosts);
+                let here = machine(&s.target.host, s.target.port);
+                self.queue.finished_problems_where(paths, |m| {
+                    m.host.as_deref() == Some(&s.name)
+                        || m.at.as_ref().is_some_and(|(h, p)| machine(h, *p) == here)
+                })
+            }
+        };
+        let (j, rest) = jobs.split_first()?;
         let why = j.note.clone().unwrap_or_default();
-        Some(vec![
+        let mut msg = vec![
             crate::tr!(
                 "작업 #{}({} {})이 끝나지 않았음:",
                 "Job #{} ({} {}) did not finish:",
@@ -12208,12 +12245,29 @@ impl App {
                 ui::tail_width(&j.meta.from, 30)
             ),
             why.chars().take(120).collect(),
+        ];
+        // the first few by name, so the question stays on screen
+        const NAMED: usize = 3;
+        msg.extend(rest.iter().take(NAMED - 1).map(|j| {
+            crate::tr!(
+                "작업 #{}({} {})도 끝나지 않았음",
+                "Job #{} ({} {}) did not finish either",
+                j.id,
+                j.meta.kind.label(),
+                ui::tail_width(&j.meta.from, 30)
+            )
+        }));
+        if jobs.len() > NAMED {
+            msg.push(crate::tr!("외 {}개", "and {} more", jobs.len() - NAMED));
+        }
+        msg.push(
             crate::i18n::t(
                 "그래도 지우시겠습니까? (원본이 남아 있어야 할 수 있음)",
                 "Delete anyway? (the original may be all that is left)",
             )
             .to_string(),
-        ])
+        );
+        Some((jobs.iter().map(|j| j.id).collect(), msg))
     }
 
     /// The second question: Cancel is the default, so a double Enter on F8
@@ -12296,6 +12350,14 @@ impl App {
         if plan.own_folder {
             let from = plan.selected.as_deref().unwrap_or(&plan.meta.paths);
             plan.meta.selection = self.take_selection(src_panel, &src_at, from);
+        }
+        // what the delete's worker is stopped by is read from the job
+        match &plan.what {
+            What::Trash { blockers, .. } | What::Cleanup { blockers, .. } => {
+                plan.meta.stopped_by = blockers.stopped_by.clone();
+            }
+            What::Purge(spec) => plan.meta.stopped_by = spec.blockers.stopped_by.clone(),
+            _ => {}
         }
         let queued = Queued {
             what: plan.what,
@@ -12615,7 +12677,7 @@ impl App {
                 self.task_job = Some(id);
                 self.task = Some(BgTask::spawn(BgKind::Trash, move || {
                     // links and `..` are resolved here, off the UI thread
-                    let stopped = tasks::blocked_by(&paths, &blockers);
+                    let stopped = blockers.stops(&paths);
                     let stopped_paths: std::collections::HashSet<&PathBuf> =
                         stopped.iter().map(|(p, _)| p).collect();
                     let live: Vec<PathBuf> = paths
@@ -13740,15 +13802,18 @@ impl App {
         ) {
             self.dialog = None;
         }
-        let (paths, exact, host) = self
+        let (paths, exact, itemized, host) = self
             .queue
             .get(job.id)
-            .map(|j| (j.meta.paths.clone(), j.meta.exact, j.meta.host.clone()))
+            .map(|j| {
+                let m = &j.meta;
+                (m.paths.clone(), m.exact, m.itemized, m.host.clone())
+            })
             .unwrap_or_default();
         if matches!(job.kind, JobKind::Delete | JobKind::Move) {
             self.follow_removed(host.as_deref(), &paths);
         }
-        let end = ending(exact, &paths, &report);
+        let end = ending(exact, itemized, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
             end.state,
@@ -14104,7 +14169,7 @@ impl App {
     /// only when nothing else runs or waits, and it must start at once: a
     /// permanent delete never waits behind another job and then runs on its
     /// own.
-    fn run_permanent_delete(&mut self, targets: Vec<PermTarget>) {
+    fn run_permanent_delete(&mut self, targets: Vec<PermTarget>, asked: &[JobId]) {
         if self.busy() || self.quitting {
             self.status = Some(perm_busy_msg());
             return;
@@ -14116,6 +14181,7 @@ impl App {
             targets,
             home: self.home_dir.clone(),
             system: self.system_dirs.clone(),
+            blockers: self.queue.blockers(asked),
         });
         self.enqueue(Plan::new(
             tasks::Kind::Purge,
@@ -14960,21 +15026,21 @@ impl App {
             (PendingAction::CleanupTrash { items }, DialogResult::Confirmed) => {
                 self.confirm_cleanup_delete(items);
             }
-            (PendingAction::CleanupTrashAfterProblem { items }, DialogResult::Chosen(1)) => {
-                self.queue_cleanup_delete(items, true);
+            (PendingAction::CleanupTrashAfterProblem { items, asked }, DialogResult::Chosen(1)) => {
+                self.queue_cleanup_delete(items, &asked);
             }
             (PendingAction::Trash { paths }, DialogResult::Confirmed) => {
-                if let Some(msg) = self.earlier_problem(&paths, None) {
+                if let Some((asked, msg)) = self.earlier_problem(&paths, None) {
                     self.dialog = Some((
                         Self::ask_again_dialog(msg),
-                        PendingAction::TrashAfterProblem { paths },
+                        PendingAction::TrashAfterProblem { paths, asked },
                     ));
                 } else {
-                    self.queue_trash(paths, false);
+                    self.queue_trash(paths, &[]);
                 }
             }
-            (PendingAction::TrashAfterProblem { paths }, DialogResult::Chosen(1)) => {
-                self.queue_trash(paths, true);
+            (PendingAction::TrashAfterProblem { paths, asked }, DialogResult::Chosen(1)) => {
+                self.queue_trash(paths, &asked);
             }
             (PendingAction::Pack { sources, dest_dir }, DialogResult::Submitted(raw)) => {
                 let raw = raw.trim();
@@ -15176,7 +15242,7 @@ impl App {
                 DialogResult::Chosen(0),
             ) => {
                 let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
-                if let Some(msg) = self.earlier_problem(&paths, Some(&session.name)) {
+                if let Some((_, msg)) = self.earlier_problem(&paths, Some(&session)) {
                     self.dialog = Some((
                         Self::remote_delete_dialog(&session.name, &names, &msg),
                         PendingAction::RemoteDeleteAfterProblem {
@@ -15191,7 +15257,21 @@ impl App {
                 }
             }
             (PendingAction::DeletePermanent { targets, .. }, DialogResult::Chosen(0)) => {
-                self.run_permanent_delete(targets)
+                let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+                if let Some((asked, msg)) = self.earlier_problem(&paths, None) {
+                    self.dialog = Some((
+                        Self::ask_again_dialog(msg),
+                        PendingAction::DeletePermanentAfterProblem { targets, asked },
+                    ));
+                } else {
+                    self.run_permanent_delete(targets, &[]);
+                }
+            }
+            (
+                PendingAction::DeletePermanentAfterProblem { targets, asked },
+                DialogResult::Chosen(1),
+            ) => {
+                self.run_permanent_delete(targets, &asked);
             }
             (
                 PendingAction::RemoteDeleteAfterProblem {
@@ -35265,6 +35345,92 @@ mod tests {
         }
 
         #[test]
+        fn a_remote_delete_lists_every_earlier_job_on_what_it_removes() {
+            let (_t, mut app, f) = env();
+            connect_prod(&mut app);
+            a_failed_copy_from_prod(&mut app); // #1
+            a_failed_copy_from_prod(&mut app); // #2
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            press(&mut app, KeyCode::F(8));
+            answer_delete(&mut app);
+            let Some((
+                Dialog::Choice { message, .. },
+                PendingAction::RemoteDeleteAfterProblem { .. },
+            )) = &app.dialog
+            else {
+                panic!("no second question: {:?}", app.dialog);
+            };
+            let text = message.join("\n");
+            assert!(
+                text.contains("작업 #2(") && text.contains("작업 #1("),
+                "{text}"
+            );
+            assert!(cmds(&f).iter().all(|c| !c.contains("rm -rf")));
+        }
+
+        #[test]
+        fn a_remote_delete_asks_again_when_the_failed_job_used_another_name() {
+            let (_t, mut app, f) = env();
+            // the alias the server `prod` connects to, and where it leads
+            app.ssh_hosts.push(SshHost {
+                alias: "prod-web".into(),
+                hostname: Some("10.0.0.5".into()),
+                user: None,
+                port: None,
+                source: PathBuf::new(),
+            });
+            connect_prod(&mut app);
+            let id = app
+                .queue
+                .enqueue(
+                    crate::tasks::Meta {
+                        kind: crate::tasks::Kind::Copy,
+                        from: "a.txt".into(),
+                        paths: vec![PathBuf::from("/srv/data/a.txt")],
+                        host: Some("choi@10.0.0.5".into()),
+                        at: Some(("choi@10.0.0.5".into(), None)),
+                        ..Default::default()
+                    },
+                    Queued {
+                        what: What::Batches(Vec::new()),
+                        kind: JobKind::Copy,
+                        src_panel: 0,
+                        src_at: (None, PathBuf::new()),
+                    },
+                )
+                .id;
+            app.queue.next_start();
+            app.queue.finish(id, crate::tasks::State::Failed, None);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            press(&mut app, KeyCode::F(8));
+            answer_delete(&mut app);
+            assert!(
+                matches!(
+                    app.dialog,
+                    Some((_, PendingAction::RemoteDeleteAfterProblem { .. }))
+                ),
+                "{:?} {:?}",
+                app.dialog,
+                app.status
+            );
+            assert!(cmds(&f).iter().all(|c| !c.contains("rm -rf")));
+        }
+
+        #[test]
+        fn a_download_remembers_the_ssh_destination_it_read_from() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            cursor_to(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            let j = app.queue.get(1).expect("queued");
+            assert_eq!(j.meta.host.as_deref(), Some("prod"));
+            assert_eq!(j.meta.at, Some(("prod-web".to_string(), None)));
+        }
+
+        #[test]
         fn asked_again_about_a_remote_delete_no_single_key_deletes() {
             let (_t, mut app, f) = env();
             connect_prod(&mut app);
@@ -39941,6 +40107,284 @@ mod tests {
         }
 
         #[test]
+        fn a_skipped_file_does_not_hold_the_delete_of_one_that_was_copied() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            fs::write(tmp.path().join("src/b.txt"), "B").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_pending_question(&mut app);
+            app.dialog = None;
+            app.queue_trash(vec![tmp.path().join("src/b.txt")], &[]);
+            release(&mut app); // a.txt is skipped
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Partial);
+            assert_eq!(state_of(&app, 2), State::Done, "{}", note_of(&app, 2));
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_folder_copied_only_in_part_stays_held_after_narrowing() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            fs::create_dir(tmp.path().join("dst/d")).unwrap();
+            fs::write(tmp.path().join("dst/d/inner.txt"), "OLD").unwrap();
+            fs::write(tmp.path().join("src/b.txt"), "B").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            select_names(&mut app, &["d", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_pending_question(&mut app);
+            app.dialog = None;
+            let d = app.panels[0].cwd.join("d");
+            app.queue_trash(vec![d.clone()], &[]);
+            release(&mut app); // d/inner.txt is skipped
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Partial);
+            assert_eq!(app.queue.get(1).unwrap().meta.paths, vec![d.clone()]);
+            assert_eq!(state_of(&app, 2), State::Cancelled, "{}", note_of(&app, 2));
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(
+                app.earlier_problem(std::slice::from_ref(&d), None)
+                    .is_some()
+            );
+        }
+
+        /// A finished failed job over `name` (a copy to a folder that is not
+        /// there), jobs numbered in the order made.
+        fn failed_copy(app: &mut App, name: &str) {
+            focus(app, name);
+            confirm_to(app, KeyCode::F(5), "no-such-folder");
+            wait_idle(app);
+        }
+
+        /// F8 on `cursor`, with `more` added to what is asked about, then
+        /// yes: the second question's text.
+        fn ask_trash(app: &mut App, cursor: &str, more: &[PathBuf]) -> String {
+            focus(app, cursor);
+            press(app, KeyCode::F(8));
+            let Some((_, PendingAction::Trash { paths })) = app.dialog.as_mut() else {
+                panic!("no trash question");
+            };
+            paths.extend_from_slice(more);
+            press(app, KeyCode::Enter);
+            match &app.dialog {
+                Some((
+                    Dialog::Choice {
+                        message,
+                        selected: 0,
+                        ..
+                    },
+                    PendingAction::TrashAfterProblem { .. },
+                )) => message.join("\n"),
+                other => panic!("no second question: {other:?}"),
+            }
+        }
+
+        fn say_delete(app: &mut App) {
+            press(app, KeyCode::Right);
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+        }
+
+        /// src/a.txt and src/b b's.txt, and a link to src.
+        #[cfg(unix)]
+        fn two_sources_and_a_link() -> (TempDir, App, Fake, PathBuf, PathBuf) {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            fs::write(tmp.path().join("src/한글 b's.txt"), "B").unwrap();
+            app.panels[0].reload();
+            let src = app.panels[0].cwd.clone();
+            let link = tmp.path().join("lnk");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            (tmp, app, fake, src, link)
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn confirming_for_one_job_does_not_unblock_another_jobs_source() {
+            let (_tmp, mut app, fake, src, link) = two_sources_and_a_link();
+            failed_copy(&mut app, "a.txt"); // #1, reached through the link
+            failed_copy(&mut app, "한글 b's.txt"); // #2, asked about
+            let msg = ask_trash(&mut app, "한글 b's.txt", &[link.join("a.txt")]);
+            assert!(msg.contains("#2"), "{msg}");
+            say_delete(&mut app);
+            assert_eq!(
+                *fake.trashed.lock().unwrap(),
+                vec![src.join("한글 b's.txt")]
+            );
+            assert!(note_of(&app, 3).contains("#1"), "{}", note_of(&app, 3));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn confirming_for_a_job_still_being_checked_does_not_unblock_another() {
+            let (_tmp, mut app, fake, _src, link) = two_sources_and_a_link();
+            failed_copy(&mut app, "a.txt"); // #1
+            failed_copy(&mut app, "한글 b's.txt"); // #2
+            app.queue.set_real(2, tasks::Real::Pending);
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            let Some((_, PendingAction::Trash { paths })) = app.dialog.as_mut() else {
+                panic!("no trash question");
+            };
+            *paths = vec![link.join("a.txt")];
+            press(&mut app, KeyCode::Enter);
+            say_delete(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(note_of(&app, 3).contains("#1"), "{}", note_of(&app, 3));
+        }
+
+        /// The job lines of the open second question.
+        fn listed_jobs(text: &str) -> Vec<String> {
+            text.lines()
+                .filter(|l| l.starts_with("작업 #"))
+                .map(|l| l.chars().skip(3).take_while(|c| *c != '(').collect())
+                .collect()
+        }
+
+        /// F5 on `name` in `dir` fails; the panel goes back where it was.
+        fn failed_copy_in(app: &mut App, dir: &Path, name: &str) {
+            let back = app.panels[0].cwd.clone();
+            app.panels[0] = Panel::new(dir.to_path_buf());
+            failed_copy(app, name);
+            app.panels[0] = Panel::new(back);
+        }
+
+        /// One question listing `want`, one "지움", and `name` is gone.
+        fn one_answer_deletes(app: &mut App, fake: &Fake, name: &str, want: &[&str]) {
+            let msg = ask_trash(app, name, &[]);
+            assert_eq!(listed_jobs(&msg), want, "{msg}");
+            say_delete(app);
+            assert!(app.dialog.is_none(), "asked once");
+            let got = fake.trashed.lock().unwrap().clone();
+            assert_eq!(got, vec![app.panels[0].cwd.join(name)], "{:?}", app.status);
+        }
+
+        #[test]
+        fn a_folder_and_a_file_in_it_both_failed_are_both_named() {
+            let (_tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let d = app.panels[0].cwd.join("d");
+            failed_copy_in(&mut app, &d, "inner.txt"); // #1
+            failed_copy(&mut app, "d"); // #2
+            one_answer_deletes(&mut app, &fake, "d", &["#2", "#1"]);
+        }
+
+        #[test]
+        fn an_older_folder_job_does_not_keep_a_newer_file_job_asking_for_good() {
+            let (_tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let d = app.panels[0].cwd.join("d");
+            failed_copy(&mut app, "d"); // #1
+            failed_copy_in(&mut app, &d, "inner.txt"); // #2
+            one_answer_deletes(&mut app, &fake, "d", &["#2", "#1"]);
+        }
+
+        #[test]
+        fn the_same_copy_failed_twice_is_answered_once() {
+            let (_tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            failed_copy(&mut app, "a.txt");
+            failed_copy(&mut app, "a.txt");
+            one_answer_deletes(&mut app, &fake, "a.txt", &["#2", "#1"]);
+        }
+
+        #[test]
+        fn more_than_a_few_jobs_are_counted_and_all_of_them_lifted() {
+            let (_tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            for _ in 0..5 {
+                failed_copy(&mut app, "a.txt");
+            }
+            let msg = ask_trash(&mut app, "a.txt", &[]);
+            assert_eq!(listed_jobs(&msg), ["#5", "#4", "#3"], "{msg}");
+            assert!(msg.contains("외 2개"), "{msg}");
+            press(&mut app, KeyCode::Esc);
+            crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                let msg = ask_trash(&mut app, "a.txt", &[]);
+                assert!(msg.contains("did not finish either"), "{msg}");
+                assert!(msg.contains("and 2 more"), "{msg}");
+            });
+            say_delete(&mut app);
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1, "{:?}", app.status);
+        }
+
+        /// F8 with what is asked about replaced by `paths`.
+        #[cfg(unix)]
+        fn f8_on(app: &mut App, paths: &[PathBuf]) {
+            focus(app, "d");
+            press(app, KeyCode::F(8));
+            let Some((_, PendingAction::Trash { paths: asked })) = app.dialog.as_mut() else {
+                panic!("no trash question");
+            };
+            *asked = paths.to_vec();
+            press(app, KeyCode::Enter);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_delete_stopped_at_a_link_is_answered_once_the_next_time() {
+            let (_tmp, mut app, fake, _src, link) = two_sources_and_a_link();
+            failed_copy(&mut app, "a.txt"); // #1, spelled without the link
+            let linked = [link.join("a.txt")];
+            f8_on(&mut app, &linked); // not asked: the worker stops it (#2)
+            wait_idle(&mut app);
+            assert!(app.dialog.is_none());
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            f8_on(&mut app, &linked);
+            let msg = match &app.dialog {
+                Some((Dialog::Choice { message, .. }, _)) => message.join("\n"),
+                other => panic!("no second question: {other:?}"),
+            };
+            assert_eq!(listed_jobs(&msg), ["#2", "#1"], "{msg}");
+            say_delete(&mut app);
+            assert_eq!(*fake.trashed.lock().unwrap(), linked, "{:?}", app.status);
+        }
+
+        /// Written inside a listed job's folder, but a link there leads to
+        /// what another job holds.
+        #[cfg(unix)]
+        #[test]
+        fn a_link_inside_the_named_folder_does_not_lead_past_another_job() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            let src = app.panels[0].cwd.clone();
+            fs::create_dir(tmp.path().join("src/elsewhere")).unwrap();
+            fs::write(tmp.path().join("src/elsewhere/x's 한"), "X").unwrap();
+            std::os::unix::fs::symlink(src.join("elsewhere"), src.join("d/l")).unwrap();
+            app.panels[0] = Panel::new(src.join("elsewhere"));
+            failed_copy(&mut app, "x's 한"); // #1
+            app.panels[0] = Panel::new(src.clone());
+            failed_copy(&mut app, "d"); // #2, asked about
+            focus(&mut app, "d");
+            press(&mut app, KeyCode::F(8));
+            let Some((_, PendingAction::Trash { paths })) = app.dialog.as_mut() else {
+                panic!("no trash question");
+            };
+            *paths = vec![src.join("d/l/x's 한")];
+            press(&mut app, KeyCode::Enter);
+            say_delete(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            assert!(note_of(&app, 3).contains("#1"), "{}", note_of(&app, 3));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_delete_stopped_at_a_link_does_not_lock_the_real_path() {
+            let (_tmp, mut app, fake, _src, link) = two_sources_and_a_link();
+            failed_copy(&mut app, "a.txt");
+            app.queue_trash(vec![link.join("a.txt")], &[]);
+            wait_idle(&mut app);
+            assert!(fake.trashed.lock().unwrap().is_empty());
+            let msg = ask_trash(&mut app, "a.txt", &[]);
+            assert!(msg.contains("#2"), "{msg}");
+            say_delete(&mut app);
+            assert_eq!(
+                fake.trashed.lock().unwrap().len(),
+                1,
+                "{}",
+                note_of(&app, 3)
+            );
+        }
+
+        #[test]
         fn a_second_copy_waits_in_line_and_runs_after_the_first() {
             let (tmp, mut app) = fixture_job();
             hold_first(&mut app, &tmp);
@@ -40730,7 +41174,7 @@ mod tests {
 
         fn ends(exact: bool, paths: &[&str], r: &OpReport) -> (State, Vec<PathBuf>) {
             let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            let e = ending(exact, &paths, r);
+            let e = ending(exact, exact, &paths, r);
             (e.state, e.hold)
         }
 
@@ -40761,6 +41205,18 @@ mod tests {
                     (State::Partial, all.clone())
                 );
             }
+            // a report that can be trusted source by source: a skip holds
+            // the source it was in and no other
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = vec![PathBuf::from("/s/a")];
+            r.skipped = 1;
+            assert_eq!(
+                ends(true, &["/s/a", "/s/b"], &r),
+                (State::Partial, vec![PathBuf::from("/s/b")])
+            );
+            // one that cannot (a transfer): everything stays held
+            let paths = [PathBuf::from("/s/a"), PathBuf::from("/s/b")];
+            assert_eq!(ending(true, false, &paths, &r).hold, paths.to_vec());
             // an extraction names the archive; refused entries are skipped ones
             let mut r = report(OpOutcome::Done);
             r.skipped = 2;
@@ -41064,7 +41520,7 @@ mod tests {
             let what = What::Trash {
                 paths: paths.clone(),
                 expect: Vec::new(),
-                blockers: Vec::new(),
+                blockers: Default::default(),
             };
             app.enqueue(Plan::new(
                 tasks::Kind::Trash,
@@ -41782,7 +42238,7 @@ mod tests {
             assert_eq!(state_of(&app, 1), State::Failed);
             let link = tmp.path().join("lnk");
             std::os::unix::fs::symlink(tmp.path().join("src"), &link).unwrap();
-            app.queue_trash(vec![link.join("a.txt")], false);
+            app.queue_trash(vec![link.join("a.txt")], &[]);
             wait_idle(&mut app);
             assert!(tmp.path().join("src/a.txt").exists());
             assert!(fake.trashed.lock().unwrap().is_empty());
@@ -45973,6 +46429,356 @@ mod tests {
             }
         }
 
+        /// Job 1: a copy of `name` to a folder that is not there.
+        fn failed_copy_of(app: &mut App, name: &str) {
+            cursor_to(app, name);
+            press(app, KeyCode::F(5));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = "no-such-folder".to_string();
+                *cursor = value.chars().count();
+            }
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+            assert_eq!(app.queue.get(1).unwrap().state, crate::tasks::State::Failed);
+        }
+
+        #[test]
+        fn a_permanent_delete_after_a_failed_copy_asks_again_with_cancel_as_default() {
+            for lang in [crate::i18n::Lang::Ko, crate::i18n::Lang::En] {
+                crate::i18n::with_lang(lang, || {
+                    let (t, _h, mut app, _f) = env();
+                    failed_copy_of(&mut app, "한글 파일.txt");
+                    shift(&mut app, KeyCode::F(8));
+                    yes(&mut app);
+                    let want =
+                        crate::i18n::t("앞 작업이 끝나지 않음", "An earlier job did not finish");
+                    match &app.dialog {
+                        Some((
+                            Dialog::Choice {
+                                title,
+                                selected: 0,
+                                message,
+                                ..
+                            },
+                            _,
+                        )) => {
+                            assert_eq!(title, want);
+                            assert!(message[0].contains("#1"), "{message:?}");
+                        }
+                        other => panic!("no second question: {other:?}"),
+                    }
+                    assert!(app.job.is_none());
+                    press(&mut app, KeyCode::Enter); // the default: Cancel
+                    wait_idle(&mut app);
+                    assert!(app.dialog.is_none());
+                    assert!(t.path().join("한글 파일.txt").exists());
+                });
+            }
+        }
+
+        #[test]
+        fn confirming_the_second_question_deletes_for_good() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "it's.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            assert!(matches!(
+                &app.dialog,
+                Some((
+                    Dialog::Choice { selected: 0, .. },
+                    PendingAction::DeletePermanentAfterProblem { .. }
+                ))
+            ));
+            assert!(app.job.is_none(), "asked first");
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(!t.path().join("it's.txt").exists());
+        }
+
+        #[test]
+        fn an_unrelated_permanent_delete_is_not_asked_again() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "f.txt");
+            cursor_to(&mut app, "it's.txt");
+            shift(&mut app, KeyCode::F(8));
+            yes(&mut app);
+            assert!(app.dialog.is_none(), "{:?}", app.dialog);
+            wait_idle(&mut app);
+            assert!(!t.path().join("it's.txt").exists());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_permanent_delete_through_a_link_after_a_problem_job_is_stopped_by_the_worker() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "f.txt");
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            let target = |name: &str| {
+                let path = link.join(name);
+                let record = crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
+                assert!(record.is_some());
+                crate::permdel::Target {
+                    path,
+                    kind: crate::permdel::Kind::File,
+                    record,
+                    listing_stale: false,
+                }
+            };
+            app.run_permanent_delete(vec![target("f.txt"), target("it's.txt")], &[]);
+            wait_idle(&mut app);
+            assert!(t.path().join("f.txt").exists(), "stopped");
+            assert!(!t.path().join("it's.txt").exists(), "the rest goes on");
+            let job = app.queue.get(2).unwrap();
+            assert!(job.state.problem(), "{:?}", job.state);
+            let note = job.note.clone().unwrap_or_default();
+            assert!(note.contains("#1"), "{note}");
+            // trying again asks: the stopped delete is listed
+            assert!(app.earlier_problem(&[link.join("f.txt")], None).is_some());
+            // and a confirmed second question goes through
+            let linked = [link.join("f.txt")];
+            let asked = app.earlier_problem(&linked, None).unwrap().0;
+            app.run_permanent_delete(vec![target("f.txt")], &asked);
+            wait_idle(&mut app);
+            assert!(!t.path().join("f.txt").exists());
+        }
+
+        /// A blocked item still counts when the batch is judged as a whole.
+        #[cfg(unix)]
+        #[test]
+        fn a_blocked_item_that_is_also_protected_still_refuses_the_whole_batch() {
+            let (t, _h, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            app.system_dirs = vec![root.join("adir")];
+            failed_copy_of(&mut app, "adir");
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            let targets = [("adir", PermKind::Dir), ("f.txt", PermKind::File)]
+                .map(|(name, kind)| {
+                    let path = link.join(name);
+                    let record =
+                        crate::permdel::record_of(&path, &crate::permdel::Probe::real()).ok();
+                    assert!(record.is_some());
+                    crate::permdel::Target {
+                        path,
+                        kind,
+                        record,
+                        listing_stale: false,
+                    }
+                })
+                .to_vec();
+            app.run_permanent_delete(targets, &[]);
+            wait_idle(&mut app);
+            assert!(root.join("adir").join("inner.txt").exists());
+            assert!(root.join("f.txt").exists(), "the whole batch is refused");
+        }
+
+        /// Shift+F8 on `cursor`, `more` added to the targets as if selected
+        /// with it, then yes to both questions.
+        #[cfg(unix)]
+        fn purge_with(app: &mut App, cursor: &str, more: &[(PathBuf, PermKind)]) {
+            cursor_to(app, cursor);
+            shift(app, KeyCode::F(8));
+            calm(app);
+            let Some((_, PendingAction::DeletePermanent { targets, .. })) = app.dialog.as_mut()
+            else {
+                panic!("no permanent-delete dialog");
+            };
+            for (path, kind) in more {
+                let record = crate::permdel::record_of(path, &crate::permdel::Probe::real()).ok();
+                assert!(record.is_some());
+                targets.push(crate::permdel::Target {
+                    path: path.clone(),
+                    kind: *kind,
+                    record,
+                    listing_stale: false,
+                });
+            }
+            yes(app);
+            match &app.dialog {
+                Some((
+                    Dialog::Choice { message, .. },
+                    PendingAction::DeletePermanentAfterProblem { .. },
+                )) => assert!(message[0].contains("#2"), "{message:?}"),
+                other => panic!("no second question: {other:?}"),
+            }
+            press(app, KeyCode::Right);
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+        }
+
+        /// #1 a failed copy of `first`, #2 of it's.txt; then it's.txt and
+        /// `reach` through a link are deleted for good.
+        #[cfg(unix)]
+        fn purge_past_a_problem(first: &str, reach: &str) {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, first);
+            cursor_to(&mut app, "it's.txt");
+            press(&mut app, KeyCode::F(5));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = "no-such-folder".to_string();
+                *cursor = value.chars().count();
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            purge_with(&mut app, "it's.txt", &[(link.join(reach), PermKind::File)]);
+            assert!(!t.path().join("it's.txt").exists(), "asked about, deleted");
+            assert!(t.path().join(reach).exists(), "never asked about");
+            let note = app.queue.get(3).unwrap().note.clone().unwrap_or_default();
+            assert!(note.contains("#1"), "{note}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn confirming_a_permanent_delete_for_one_job_does_not_unblock_another() {
+            purge_past_a_problem("f.txt", "f.txt");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_permanent_delete_asked_for_a_job_still_being_checked_keeps_anothers_block() {
+            let (t, _h, mut app, _f) = env();
+            failed_copy_of(&mut app, "f.txt"); // #1
+            cursor_to(&mut app, "g.txt");
+            press(&mut app, KeyCode::F(5));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = "no-such-folder".to_string();
+                *cursor = value.chars().count();
+            }
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            app.queue.set_real(2, crate::tasks::Real::Pending);
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            purge_with(
+                &mut app,
+                "it's.txt",
+                &[(link.join("f.txt"), PermKind::File)],
+            );
+            assert!(!t.path().join("it's.txt").exists());
+            assert!(t.path().join("f.txt").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn another_jobs_folder_still_blocks_what_is_inside_it() {
+            purge_past_a_problem("adir", "adir/inner.txt");
+        }
+
+        /// Shift+F8 on `cursor` (with `targets` instead, when given), yes: the
+        /// job lines of the second question.
+        fn ask_purge(app: &mut App, cursor: &str, instead: &[PathBuf]) -> Vec<String> {
+            cursor_to(app, cursor);
+            shift(app, KeyCode::F(8));
+            calm(app);
+            if !instead.is_empty() {
+                let Some((_, PendingAction::DeletePermanent { targets, .. })) = app.dialog.as_mut()
+                else {
+                    panic!("no permanent-delete dialog");
+                };
+                *targets = instead
+                    .iter()
+                    .map(|path| crate::permdel::Target {
+                        path: path.clone(),
+                        kind: PermKind::File,
+                        record: crate::permdel::record_of(path, &crate::permdel::Probe::real())
+                            .ok(),
+                        listing_stale: false,
+                    })
+                    .collect();
+            }
+            yes(app);
+            match &app.dialog {
+                Some((
+                    Dialog::Choice { message, .. },
+                    PendingAction::DeletePermanentAfterProblem { .. },
+                )) => message
+                    .iter()
+                    .filter(|l| l.starts_with("작업 #"))
+                    .map(|l| l.chars().skip(3).take_while(|c| *c != '(').collect())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        fn say_delete(app: &mut App) {
+            press(app, KeyCode::Right);
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+        }
+
+        /// F5 on `name` in `dir` fails; the panel goes back where it was.
+        fn failed_copy_in(app: &mut App, dir: &Path, name: &str) {
+            let back = app.panels[0].cwd.clone();
+            app.panels[0] = Panel::new(dir.to_path_buf());
+            cursor_to(app, name);
+            press(app, KeyCode::F(5));
+            if let Some((Dialog::Input { value, cursor, .. }, _)) = app.dialog.as_mut() {
+                *value = "no-such-folder".to_string();
+                *cursor = value.chars().count();
+            }
+            press(app, KeyCode::Enter);
+            wait_idle(app);
+            app.panels[0] = Panel::new(back);
+        }
+
+        #[test]
+        fn a_permanent_delete_over_a_folder_job_and_a_file_job_is_answered_once() {
+            for folder_first in [false, true] {
+                let (_t, _h, mut app, _f) = env();
+                let root = app.panels[0].cwd.clone();
+                let adir = root.join("adir");
+                if folder_first {
+                    failed_copy_in(&mut app, &root, "adir");
+                    failed_copy_in(&mut app, &adir, "inner.txt");
+                } else {
+                    failed_copy_in(&mut app, &adir, "inner.txt");
+                    failed_copy_in(&mut app, &root, "adir");
+                }
+                assert_eq!(ask_purge(&mut app, "adir", &[]), ["#2", "#1"]);
+                say_delete(&mut app);
+                assert!(app.dialog.is_none(), "asked once");
+                assert!(!adir.exists(), "{folder_first} {:?}", app.status);
+            }
+        }
+
+        #[test]
+        fn a_permanent_delete_after_the_same_copy_failed_twice_is_answered_once() {
+            let (_t, _h, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            failed_copy_in(&mut app, &root, "f.txt");
+            failed_copy_in(&mut app, &root, "f.txt");
+            assert_eq!(ask_purge(&mut app, "f.txt", &[]), ["#2", "#1"]);
+            say_delete(&mut app);
+            assert!(!root.join("f.txt").exists(), "{:?}", app.status);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_permanent_delete_stopped_at_a_link_is_answered_once_the_next_time() {
+            let (t, _h, mut app, _f) = env();
+            let root = app.panels[0].cwd.clone();
+            failed_copy_in(&mut app, &root, "f.txt"); // #1
+            let other = tempfile::tempdir().unwrap();
+            let link = other.path().join("lnk");
+            std::os::unix::fs::symlink(t.path(), &link).unwrap();
+            let linked = [link.join("f.txt")];
+            assert!(ask_purge(&mut app, "g.txt", &linked).is_empty());
+            wait_idle(&mut app); // the worker stopped it (#2)
+            assert!(root.join("f.txt").exists());
+            assert_eq!(ask_purge(&mut app, "g.txt", &linked), ["#2", "#1"]);
+            say_delete(&mut app);
+            assert!(!root.join("f.txt").exists(), "{:?}", app.status);
+        }
+
         #[test]
         fn f8_still_moves_to_the_trash() {
             let (t, _h, mut app, fake) = env();
@@ -46260,6 +47066,9 @@ mod tests {
             cursor_to(&mut app, "inner.txt");
             shift(&mut app, KeyCode::F(8));
             yes(&mut app);
+            // the refused job is listed and covers it: asked once more
+            press(&mut app, KeyCode::Right);
+            press(&mut app, KeyCode::Enter);
             wait_job(&mut app);
             assert!(!root.join("adir").join("inner.txt").exists());
         }
@@ -46369,7 +47178,7 @@ mod tests {
                 }
             });
             app.perm_delete_hook = Some(hook);
-            app.run_permanent_delete(targets);
+            app.run_permanent_delete(targets, &[]);
             assert!(app.job.is_some(), "it started at once, through the line");
         }
 
@@ -46689,7 +47498,7 @@ mod tests {
         #[test]
         fn a_worker_that_died_is_not_reported_as_zero_deleted_and_leaves_a_barrier() {
             let (_t, _h, mut app, _f) = env();
-            app.run_permanent_delete(vec![]);
+            app.run_permanent_delete(vec![], &[]);
             assert!(app.job.is_some());
             let before = app.undo.len();
             app.finish_job(OpReport::failed("worker panicked"));
@@ -47572,7 +48381,7 @@ mod tests {
             calm(&mut app);
             let targets = targets(&app);
             app.quitting = true;
-            app.run_permanent_delete(targets);
+            app.run_permanent_delete(targets, &[]);
             assert!(app.job.is_none() && app.queue.active() == 0);
             assert!(t.path().join("f.txt").exists());
         }

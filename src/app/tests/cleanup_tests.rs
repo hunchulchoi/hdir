@@ -1015,9 +1015,9 @@ fn a_full_job_line_moves_nothing_and_says_so() {
         kind: BgKind::Trash,
     });
     for _ in 0..crate::tasks::WAITING_CAP {
-        app.queue_trash(vec![d.path().join(OLD)], true);
+        app.queue_trash(vec![d.path().join(OLD)], &[]);
     }
-    app.put_cleanup_in_line(items, false);
+    app.put_cleanup_in_line(items, &[]);
     assert!(!app.cleanup_deleting());
     let status = app.status.clone().unwrap();
     assert!(
@@ -1087,4 +1087,64 @@ fn a_shorter_cleanup_list_scrolls_back_up() {
     remove_rows(&mut app, &[&items[items.len() - 1]]);
     screen_at(&mut app, 80, 40);
     assert_eq!(view(&app).top_row(), 0, "all of it fits");
+}
+
+/// A finished failed job over `path`: a copy to a folder that is not there.
+fn failed_copy_of(app: &mut App, path: &Path) {
+    let spec = crate::job::JobSpec {
+        kind: JobKind::Copy,
+        sources: vec![path.to_path_buf()],
+        dest_dir: path.parent().unwrap().join("no-such/folder"),
+    };
+    app.enqueue(Plan::new(
+        crate::tasks::Kind::Copy,
+        name_of(path),
+        "no-such".into(),
+        vec![path.to_path_buf()],
+        What::Local {
+            spec,
+            expect: Vec::new(),
+        },
+        JobKind::Copy,
+    ));
+    let start = Instant::now();
+    while app.job.is_some() {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(20), "job timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn the_cleanup_question_lists_every_job_and_lifts_them_all() {
+    let (_t, d, mut app, fake) = opened();
+    let cwd = |app: &App, name: &str| {
+        view(app)
+            .candidates()
+            .iter()
+            .find(|c| name_of(&c.path) == name)
+            .unwrap()
+            .path
+            .clone()
+    };
+    let (dmg, old) = (cwd(&app, DMG), cwd(&app, OLD));
+    failed_copy_of(&mut app, &dmg);
+    failed_copy_of(&mut app, &old);
+    mark(&mut app, DMG);
+    mark(&mut app, OLD);
+    press(&mut app, KeyCode::F(8));
+    press(&mut app, KeyCode::Enter);
+    let Some((Dialog::Choice { message, .. }, _)) = &app.dialog else {
+        panic!("no second question: {:?}", app.dialog);
+    };
+    let text = message.join("\n");
+    assert!(
+        text.contains("작업 #2(") && text.contains("작업 #1("),
+        "{text}"
+    );
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    settle_delete(&mut app);
+    assert_eq!(fake.names().len(), 2, "{:?}", app.status);
+    assert!(!d.path().join(DMG).exists());
 }
