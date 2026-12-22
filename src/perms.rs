@@ -365,6 +365,40 @@ mod by_fd {
 
     /// Change `name` in `dir` itself, never through a link.
     pub fn change_at(dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
+        match change_nofollow(dir, name, change) {
+            // glibc before 2.32, or no /proc for its emulation: no mode
+            // change that refuses links
+            // the same number on Linux, two on macOS
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOTSUP)
+                    || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+            {
+                match change {
+                    Change::Mode(m) => chmod_checked(dir, name, m),
+                    Change::Owner(..) => Err(e),
+                }
+            }
+            r => r,
+        }
+    }
+
+    /// `chmod` by name for a system without a link-refusing one: looked at
+    /// right before and refused when it is a link. What is left: a link
+    /// put in its place between the two calls is followed (it needs write
+    /// access to that folder).
+    pub fn chmod_checked(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<()> {
+        if is_link(&stat_at(dir, name)?) {
+            return Err(io::Error::other(crate::i18n::t(
+                "링크로 바뀜",
+                "it is a link now",
+            )));
+        }
+        // SAFETY: a live fd and a valid C string
+        check(unsafe { libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), mode as libc::mode_t, 0) })
+            .map(drop)
+    }
+
+    fn change_nofollow(dir: &OwnedFd, name: &CStr, change: Change) -> io::Result<()> {
         // SAFETY: a live fd and a valid C string
         check(unsafe {
             match change {
@@ -1097,6 +1131,28 @@ mod tests {
             assert!(r.failed.is_empty(), "{:?}", r.failed);
             // d, sub, f and the link itself; nothing in `outside`
             assert_eq!(r.changed, 4);
+        }
+
+        #[test]
+        fn a_link_is_never_changed_through_by_name() {
+            use super::super::by_fd::{change_at, chmod_checked};
+            use crate::permdel::by_fd::{cstr, open_dir};
+            let t = tempfile::tempdir().unwrap();
+            let target = t.path().join("target");
+            std::fs::write(&target, "t").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&target, t.path().join("l")).unwrap();
+            std::fs::write(t.path().join("f"), "f").unwrap();
+            let dir = open_dir(t.path()).unwrap();
+            let l = cstr(b"l").unwrap();
+            let f = cstr(b"f").unwrap();
+            // the link-refusing call refuses (Linux: EOPNOTSUPP) or changes
+            // the link itself (macOS), never the target
+            let _ = change_at(&dir, &l, Change::Mode(0o755));
+            assert!(chmod_checked(&dir, &l, 0o755).is_err());
+            assert_eq!(mode(&target), 0o600);
+            chmod_checked(&dir, &f, 0o640).unwrap();
+            assert_eq!(mode(&t.path().join("f")), 0o640);
         }
 
         #[test]
