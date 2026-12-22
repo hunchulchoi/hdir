@@ -261,6 +261,25 @@ pub fn install_signal_handlers() {}
 #[cfg(not(unix))]
 pub fn remove_signal_handlers() {}
 
+/// The signals are caught while this is alive: [`install_signal_handlers`],
+/// then [`remove_signal_handlers`] on drop, by an unwind too.
+#[must_use]
+pub struct SignalsCaught(());
+
+impl SignalsCaught {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        install_signal_handlers();
+        SignalsCaught(())
+    }
+}
+
+impl Drop for SignalsCaught {
+    fn drop(&mut self) {
+        remove_signal_handlers();
+    }
+}
+
 /// A Ctrl+C that came during a child: forget it. (The child shares the
 /// terminal's process group, so the Ctrl+C reached hdir too, and hdir keeps
 /// its handler during the child: the default would kill it. A child started
@@ -1264,6 +1283,18 @@ mod tests {
             install_signal_handlers();
             raise(libc::SIGTERM);
             assert!(termination_requested());
+        }
+
+        #[test]
+        fn the_scoped_handlers_are_removed_even_by_an_unwind() {
+            let _g = original(libc::SIGTERM);
+            let unwound = std::panic::catch_unwind(|| {
+                let _caught = SignalsCaught::new();
+                assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+                std::panic::resume_unwind(Box::new(()));
+            });
+            assert!(unwound.is_err());
+            assert_eq!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
         }
 
         #[test]
