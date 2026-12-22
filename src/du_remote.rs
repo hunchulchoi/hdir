@@ -480,13 +480,15 @@ impl Tally {
             self.kept.remove(0);
         }
         self.kept.push(line.to_string());
-        // GNU `du` under `LC_ALL=C` writes non-ASCII bytes as `\355\225\234`
-        let found = attribute_error(line, &self.dir, &self.texts).or_else(|| {
-            let plain = shell_unquote(line);
-            (plain != line)
-                .then(|| attribute_error(&plain, &self.dir, &self.texts))
-                .flatten()
-        });
+        // GNU `du` under `LC_ALL=C` quotes names as shell words (non-ASCII
+        // as `$'\355\225\234'`): the unquoted line first, or a quoted `a한`
+        // would pass for its sibling `a` (followed by a quote); the line as
+        // it came when that finds nothing (BSD and BusyBox do not quote)
+        let plain = shell_unquote(line);
+        let found = (plain != line)
+            .then(|| attribute_error(&plain, &self.dir, &self.texts))
+            .flatten()
+            .or_else(|| attribute_error(line, &self.dir, &self.texts));
         match found {
             Some(id) => {
                 self.errors[id] += 1;
@@ -1179,6 +1181,25 @@ mod tests {
         ] {
             assert!(t.stderr_line(noise).is_empty(), "{noise}");
         }
+    }
+
+    #[test]
+    fn a_quoted_name_is_not_taken_for_a_shorter_sibling() {
+        // raw, `/d/a'$'\355...` starts like the row `a` followed by a quote
+        let d = "/tmp/tmp.lxDpT5AIVP";
+        let rows = [row("a", Kind::Dir), row("a한", Kind::Dir)];
+        let mut t = tally(d, &rows);
+        let line =
+            format!("du: cannot read directory '{d}/a'$'\\355\\225\\234''/x': Permission denied");
+        assert_eq!(
+            t.stderr_line(&line),
+            [Msg::Size {
+                id: 1,
+                size: 0,
+                errors: 1,
+                done: false
+            }]
+        );
     }
 
     #[test]
