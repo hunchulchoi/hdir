@@ -20243,6 +20243,8 @@ mod tests {
         #[test]
         fn the_title_shows_the_set_and_the_rows_follow_it() {
             let (_t, mut app) = configured(SETS, Some("truecolor"));
+            // the screens compared below show the time: no minute may pass
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
             let before = draw_text(&mut app, 100, 14);
             assert!(!before.contains("[열"), "{before}");
             cycle(&mut app);
