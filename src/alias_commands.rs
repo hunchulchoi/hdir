@@ -261,7 +261,11 @@ pub fn code_argument<'a>(name: &str, args: &[&'a str]) -> Option<&'a str> {
     if name == "mpv" {
         // its options take one or two dashes, and many load a script
         return args.iter().copied().find(|a| {
-            let a = a.trim_matches(['\'', '"']);
+            // the shell drops quotes and backslashes: `\--x` and `'--'x` are `--x`
+            let a: String = a
+                .chars()
+                .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                .collect();
             a.starts_with('-')
                 && [
                     "script", "include", "conf", "ipc", "profile", "ytdl", "command",
@@ -422,6 +426,10 @@ mod tests {
             ("mpv", &["--input-conf=x"]),
             ("mpv", &["--input-commands=x"]),
             ("mpv", &["--input-commands", "x"]),
+            // sh drops the backslash and the quotes: these are the same option
+            ("mpv", &["\\--input-commands=x"]),
+            ("mpv", &["-\\-script=x"]),
+            ("mpv", &["'--'scr\\ipt=x"]),
             ("stat", &["-A", "x"]),
             ("stat", &["-H", "x"]),
             ("zstat", &["-A", "x"]),
