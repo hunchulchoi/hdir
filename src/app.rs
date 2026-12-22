@@ -69,6 +69,9 @@ struct PermJob {
     rx: Receiver<PermResult>,
 }
 
+/// The least time a permission job gets to stop when hdir quits.
+const PERM_STOP_MIN: Duration = Duration::from_millis(300);
+
 /// How a permission job ended when nothing failed; the text is for the
 /// status line.
 enum PermEnd {
@@ -96,7 +99,7 @@ fn server_perm_end(r: Result<(), String>, ko: &str, en: &str, done: String) -> P
         Ok(()) => Ok(PermEnd::Done(done)),
         Err(e) if e == crate::session::cancelled_msg() => Ok(PermEnd::Cancelled(crate::tr!(
             "{ko} 취소됨: 일부는 이미 바뀌었을 수 있고, 서버에서 계속될 수 있음",
-            "{en} cancelled: some items may be changed already, and it may go on on the server"
+            "{en} cancelled: some items may be changed already, and it may continue on the server"
         ))),
         Err(e) => Err(e),
     }
@@ -6104,7 +6107,8 @@ impl App {
             let _ = pk.rx.recv_timeout(left);
         }
         let left = end.saturating_duration_since(Instant::now());
-        let clean = self.quit_perm(left, err) && clean;
+        // the file job may have used it all up; a moment is enough to stop
+        let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());
         let over = self.finish_jobs(left);
         let problems = std::mem::take(&mut self.quit_problems);
@@ -6144,8 +6148,6 @@ impl App {
         };
         pm.cancel.store(true, Ordering::Relaxed);
         let end = match pm.rx.try_recv() {
-            // the file job before it may have used all the time
-            Err(TryRecvError::Empty) if timeout.is_zero() => Err(mpsc::RecvTimeoutError::Timeout),
             Err(TryRecvError::Empty) => {
                 let secs = timeout.as_millis().div_ceil(1000);
                 let _ = writeln!(
@@ -8647,6 +8649,10 @@ impl App {
     }
 
     fn tick_perm(&mut self) -> bool {
+        // quitting: the result is left for `quit_perm`, which prints it
+        if !self.running {
+            return false;
+        }
         let Some(pm) = self.perm.as_ref() else {
             return false;
         };
@@ -16618,6 +16624,37 @@ mod tests {
                 text.contains("기다리는 중") && text.contains("서버"),
                 "{text}"
             );
+        }
+
+        /// The main loop ticks once more after the quit key.
+        #[test]
+        fn a_result_that_comes_in_the_last_tick_is_still_told() {
+            let (_t, mut app) = quiet();
+            let (tx, _cancel) = running_perm(&mut app);
+            app.quit(true);
+            tx.send(Err("denied".into())).unwrap();
+            app.tick();
+            let mut out = Vec::new();
+            assert!(!app.quit_jobs(Duration::from_millis(50), &mut out));
+            assert_eq!(String::from_utf8(out).unwrap(), "hdir: denied\n");
+        }
+
+        #[test]
+        fn a_change_gets_a_moment_to_stop_when_a_file_job_used_the_time_up() {
+            let (_t, mut app) = quiet();
+            let (tx, cancel) = running_perm(&mut app);
+            let worker = std::thread::spawn(move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = tx.send(Ok(PermEnd::Cancelled("chmod: 3".into())));
+            });
+            let mut out = Vec::new();
+            let clean = app.quit_jobs(Duration::ZERO, &mut out);
+            worker.join().unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(clean && text.ends_with("hdir: chmod: 3\n"), "{text}");
         }
 
         #[test]
