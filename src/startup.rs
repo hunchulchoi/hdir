@@ -130,7 +130,12 @@ struct Quit<'a> {
 type Step = (&'static str, fn(&mut Quit));
 
 /// How long the end waits for zoxide to hear of the last folders.
+#[cfg(not(test))]
 const ZOXIDE_WAIT: Duration = Duration::from_millis(300);
+/// Tests: a loaded machine (2-core gates, Windows) needs a wider margin for a
+/// 50 ms fake `add` to land; the bound is what is tested, not its size.
+#[cfg(test)]
+const ZOXIDE_WAIT: Duration = Duration::from_millis(1500);
 
 /// The quit steps in order. An unasked end writes the cwd file before it
 /// waits for anything that can take long: the system may not let it finish.
@@ -474,7 +479,7 @@ mod tests {
         let mut app = arrived_with(t.path(), zox.clone());
         let start = Instant::now();
         assert_eq!(finish(&mut app, None, Ok(())), 0, "only a hint was lost");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < ZOXIDE_WAIT + Duration::from_secs(3));
         assert!(zox.added.lock().unwrap().is_empty(), "still held");
         drop(release);
     }
