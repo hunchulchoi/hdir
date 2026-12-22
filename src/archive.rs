@@ -223,6 +223,10 @@ pub struct Index {
     pub truncated: bool,
     /// Which limit did it.
     pub cut: Option<Cut>,
+    /// An entry that is no folder left no item of its own: a later one of the
+    /// name, or a folder of the name, took its place. The tree then says less
+    /// than the archive does.
+    pub lost: bool,
     max_names: usize,
     name_bytes: usize,
 }
@@ -295,6 +299,7 @@ impl Index {
             return true;
         };
         let Some((name, parents)) = parts.split_last() else {
+            self.lost |= raw.kind != NodeKind::Dir;
             return true;
         };
         let mut cur = 0;
@@ -304,9 +309,11 @@ impl Index {
                 // missing, or a file of that name: a folder with things in
                 // it wins
                 None => {
-                    if !self.dirs[cur].contains_key(p) && !self.room() {
+                    let file_there = self.dirs[cur].contains_key(p);
+                    if !file_there && !self.room() {
                         return false;
                     }
+                    self.lost |= file_there;
                     let id = self.new_dir();
                     let mut n = Node::made_up_dir();
                     n.dir = Some(id);
@@ -334,8 +341,12 @@ impl Index {
             // a folder entry again: keep what is in it
             (NodeKind::Dir, Some(Some(id))) => node.dir = Some(id),
             // a file or link where a folder with things in it is
-            (_, Some(Some(_))) => return true,
+            (_, Some(Some(_))) => {
+                self.lost = true;
+                return true;
+            }
             (NodeKind::Dir, _) => {
+                self.lost |= existing.is_some();
                 if existing.is_none() && !self.room() {
                     return false;
                 }
@@ -346,7 +357,8 @@ impl Index {
                     return false;
                 }
             }
-            (_, Some(None)) => {}
+            // the earlier entry of this name is gone
+            (_, Some(None)) => self.lost = true,
         }
         self.dirs[cur].insert(name.clone(), node);
         true
@@ -609,6 +621,37 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect()
+    }
+
+    #[test]
+    fn lost_says_that_a_file_has_no_item_of_its_own() {
+        let lost = |entries: &[(&str, NodeKind)]| {
+            let mut idx = Index::new(false);
+            for (i, (name, kind)) in entries.iter().enumerate() {
+                let raw = RawEntry {
+                    name: (*name).into(),
+                    kind: *kind,
+                    size: 1,
+                    packed: 1,
+                    mtime: None,
+                    mode: 0,
+                    encrypted: false,
+                };
+                assert!(idx.add(i, &raw));
+            }
+            idx.lost
+        };
+        use NodeKind::{Dir, File, Link};
+        // a folder told twice, or after what is in it, loses nothing
+        assert!(!lost(&[("a/x", File), ("a", Dir), ("a", Dir), ("b", File)]));
+        assert!(lost(&[("a", File), ("a/x", File)]));
+        assert!(lost(&[("a/x", File), ("a", File)]));
+        assert!(lost(&[("a", Dir), ("a", File)]));
+        assert!(lost(&[("a", File), ("a", Dir)]));
+        assert!(lost(&[("a", File), ("./a", File)]));
+        assert!(lost(&[("a", Link), ("a", File)]));
+        assert!(lost(&[(".", File)]));
+        assert!(!lost(&[("./", Dir)]));
     }
 
     #[test]
