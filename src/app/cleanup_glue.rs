@@ -305,12 +305,12 @@ impl App {
                     PendingAction::CleanupTrashAfterProblem { items, asked },
                 ));
             }
-            None => self.queue_cleanup_delete(items, None),
+            None => self.queue_cleanup_delete(items, &[]),
         }
     }
 
-    /// `asked`: the job the user said yes to deleting despite.
-    pub(super) fn queue_cleanup_delete(&mut self, items: Vec<Candidate>, asked: Option<JobId>) {
+    /// `asked`: the jobs the user said yes to deleting despite.
+    pub(super) fn queue_cleanup_delete(&mut self, items: Vec<Candidate>, asked: &[JobId]) {
         if self.busy() || self.cleanup_delete.is_some() {
             self.status = Some(t("작업 진행 중", "Operation in progress").into());
             return;
@@ -319,7 +319,7 @@ impl App {
     }
 
     /// The job itself, once nothing else is in the way.
-    pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: Option<JobId>) {
+    pub(super) fn put_cleanup_in_line(&mut self, items: Vec<Candidate>, asked: &[JobId]) {
         let paths: Vec<PathBuf> = items.iter().map(|c| c.path.clone()).collect();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

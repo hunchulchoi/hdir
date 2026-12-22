@@ -1015,9 +1015,9 @@ fn a_full_job_line_moves_nothing_and_says_so() {
         kind: BgKind::Trash,
     });
     for _ in 0..crate::tasks::WAITING_CAP {
-        app.queue_trash(vec![d.path().join(OLD)], None);
+        app.queue_trash(vec![d.path().join(OLD)], &[]);
     }
-    app.put_cleanup_in_line(items, None);
+    app.put_cleanup_in_line(items, &[]);
     assert!(!app.cleanup_deleting());
     let status = app.status.clone().unwrap();
     assert!(
@@ -1116,7 +1116,7 @@ fn failed_copy_of(app: &mut App, path: &Path) {
 }
 
 #[test]
-fn confirming_for_one_job_does_not_let_the_cleanup_take_anothers_source() {
+fn the_cleanup_question_lists_every_job_and_lifts_them_all() {
     let (_t, d, mut app, fake) = opened();
     let cwd = |app: &App, name: &str| {
         view(app)
@@ -1129,14 +1129,22 @@ fn confirming_for_one_job_does_not_let_the_cleanup_take_anothers_source() {
     };
     let (dmg, old) = (cwd(&app, DMG), cwd(&app, OLD));
     failed_copy_of(&mut app, &dmg);
-    failed_copy_of(&mut app, &old); // the newer one is named
+    failed_copy_of(&mut app, &old);
     mark(&mut app, DMG);
     mark(&mut app, OLD);
     press(&mut app, KeyCode::F(8));
     press(&mut app, KeyCode::Enter);
+    let Some((Dialog::Choice { message, .. }, _)) = &app.dialog else {
+        panic!("no second question: {:?}", app.dialog);
+    };
+    let text = message.join("\n");
+    assert!(
+        text.contains("작업 #2(") && text.contains("작업 #1("),
+        "{text}"
+    );
     press(&mut app, KeyCode::Right);
     press(&mut app, KeyCode::Enter);
     settle_delete(&mut app);
-    assert_eq!(fake.names(), [OLD]);
-    assert!(d.path().join(DMG).exists());
+    assert_eq!(fake.names().len(), 2, "{:?}", app.status);
+    assert!(!d.path().join(DMG).exists());
 }

@@ -31,8 +31,7 @@ pub struct DeleteSpec {
     /// The system's folders ([`crate::permdel::system_folders`]), never deleted.
     pub system: Vec<PathBuf>,
     /// What earlier jobs that did not finish worked on (see
-    /// [`crate::tasks::Queue::blockers`]): a target there is left alone,
-    /// unless it was the job the user was asked about and said yes to.
+    /// [`crate::tasks::Queue::blockers`]): a target there is left alone.
     pub blockers: crate::tasks::Blockers,
 }
 

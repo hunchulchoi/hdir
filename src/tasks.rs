@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub type JobId = u64;
 
@@ -118,6 +119,9 @@ pub struct Meta {
     pub selection: Option<SelectionBack>,
     /// `paths` with links and `..` resolved (see [`Real`]).
     pub real: Real,
+    /// For a delete: the jobs its worker left something alone for (see
+    /// [`Queue::blockers`]). A later question about it names them too.
+    pub stopped_by: StoppedBy,
     /// The host the paths are on (`None`: this computer).
     pub host: Option<String>,
     /// The ssh destination and port behind `host`, to know the same server
@@ -263,11 +267,6 @@ impl PathSet {
         self.all.contains(q) || q.ancestors().any(|a| self.exact.contains(a))
     }
 
-    /// `p` is one of the paths or inside one (holding one does not count).
-    fn covers(&self, p: &Path) -> bool {
-        lexical(p).ancestors().any(|a| self.exact.contains(a))
-    }
-
     /// Any path of `other` overlaps any path here.
     pub(crate) fn overlaps_set(&self, other: &PathSet) -> bool {
         other.norm.iter().any(|q| self.hit(q))
@@ -298,19 +297,27 @@ struct Side<'a> {
 
 /// Whether job `a` touches job `b`. Spelled paths are compared lexically
 /// (`.` / `..` folded, and case where the file system ignores it); resolved
-/// paths are compared too; a job that is not resolved yet, or could not be,
-/// may touch anything.
+/// paths are compared too; a job with a path that is not resolved yet, or
+/// could not be, may touch anything.
 fn touches(a: &Side, b: &Side) -> bool {
     if a.spelled.overlaps_set(b.spelled) {
         return true;
     }
-    match (a.real, b.real) {
-        (Real::Known(_), Real::Known(_)) => a.real_set.overlaps_set(b.real_set),
+    // resolved, spelled only, or (`None`) may be anywhere
+    let resolved = |r: &Real| match r {
+        Real::Known(_) => Some(true),
+        // what could not be resolved has been narrowed away
+        Real::Partly(v) if v.iter().all(Option::is_some) => Some(true),
+        Real::Spelled => Some(false),
+        _ => None,
+    };
+    match (resolved(a.real), resolved(b.real)) {
+        (Some(true), Some(true)) => a.real_set.overlaps_set(b.real_set),
         // one side resolved, the other only spelled: the resolved paths
         // against the spelled ones
-        (Real::Known(_), Real::Spelled) => a.real_set.overlaps_set(b.spelled),
-        (Real::Spelled, Real::Known(_)) => a.spelled.overlaps_set(b.real_set),
-        (Real::Spelled, Real::Spelled) => false,
+        (Some(true), Some(false)) => a.real_set.overlaps_set(b.spelled),
+        (Some(false), Some(true)) => a.spelled.overlaps_set(b.real_set),
+        (Some(false), Some(false)) => false,
         _ => a.nonempty,
     }
 }
@@ -335,20 +342,38 @@ pub fn resolve(paths: &[PathBuf]) -> Real {
     }
 }
 
+/// The ids of the jobs that stopped a delete: written by its worker, read
+/// from the job it belongs to.
+#[derive(Debug, Clone, Default)]
+pub struct StoppedBy(Arc<Mutex<Vec<JobId>>>);
+
+impl StoppedBy {
+    fn ids(&self) -> Vec<JobId> {
+        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    fn add(&self, ids: impl IntoIterator<Item = JobId>) {
+        if let Ok(mut v) = self.0.lock() {
+            for id in ids {
+                if !v.contains(&id) {
+                    v.push(id);
+                }
+            }
+        }
+    }
+}
+
 /// What a delete's worker must not remove (see [`Queue::blockers`]).
 #[derive(Debug, Clone, Default)]
 pub struct Blockers {
     jobs: Vec<(JobId, Vec<PathBuf>)>,
-    /// What the user was asked about: a path that really is in here is not
-    /// held against `jobs`.
-    confirmed: PathSet,
+    pub stopped_by: StoppedBy,
 }
 
 impl Blockers {
-    /// [`blocked_by`], letting through what the user was asked about. IO:
-    /// call it on a worker.
+    /// [`blocked_by`], noting which jobs stopped it. IO: call it on a worker.
     pub fn stops(&self, paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
-        stopped(paths, &self.jobs, &self.confirmed)
+        stopped(paths, &self.jobs, &self.stopped_by)
     }
 }
 
@@ -800,22 +825,23 @@ impl<P> Queue<P> {
         before - self.past.len()
     }
 
-    /// The newest finished job that ended badly and worked on any of `paths`
-    /// on the same host (`None`: this computer).
-    pub fn finished_problem_on(&self, paths: &[PathBuf], host: Option<&str>) -> Option<&Job<P>> {
-        self.finished_problem_where(paths, |m| m.host.as_deref() == host)
+    /// The finished jobs that ended badly and worked on any of `paths` on the
+    /// same host (`None`: this computer), newest first.
+    pub fn finished_problems_on(&self, paths: &[PathBuf], host: Option<&str>) -> Vec<&Job<P>> {
+        self.finished_problems_where(paths, |m| m.host.as_deref() == host)
     }
 
-    /// [`Queue::finished_problem_on`] with the caller saying which jobs ran
+    /// [`Queue::finished_problems_on`] with the caller saying which jobs ran
     /// on the host in question. Where a finished job's folder could not be
     /// resolved, its paths are compared as spelled: it is over, and would
     /// otherwise be met by every delete for as long as it is listed. One
-    /// that is still being resolved may be anywhere.
-    pub fn finished_problem_where(
+    /// that is still being resolved may be anywhere. After those that match
+    /// come the jobs that stopped one of them (and so on), while listed.
+    pub fn finished_problems_where(
         &self,
         paths: &[PathBuf],
         here: impl Fn(&Meta) -> bool,
-    ) -> Option<&Job<P>> {
+    ) -> Vec<&Job<P>> {
         // the new delete is spelled only: what it touches is compared with
         // the job's spelled and resolved paths
         let mut probe = Meta {
@@ -826,15 +852,33 @@ impl<P> Queue<P> {
         let probe = probe.side();
         // the resolved part of it; the spelled paths are compared anyway
         let in_part = Real::Known(Vec::new());
-        self.past.iter().rev().find(|j| {
-            let mut theirs = j.meta.side();
-            match theirs.real {
-                Real::Unknown => theirs.real = &Real::Spelled,
-                Real::Partly(_) => theirs.real = &in_part,
-                _ => {}
+        let listed = |j: &&Job<P>| j.state.problem() && here(&j.meta);
+        let mut found: Vec<&Job<P>> = (self.past.iter().rev())
+            .filter(listed)
+            .filter(|j| {
+                let mut theirs = j.meta.side();
+                match theirs.real {
+                    Real::Unknown => theirs.real = &Real::Spelled,
+                    Real::Partly(_) => theirs.real = &in_part,
+                    _ => {}
+                }
+                touches(&theirs, &probe)
+            })
+            .collect();
+        // each job is added once, so this ends
+        let mut seen: HashSet<JobId> = found.iter().map(|j| j.id).collect();
+        let mut at = 0;
+        while at < found.len() {
+            for id in found[at].meta.stopped_by.ids() {
+                if let Some(j) = self.past.iter().find(|j| j.id == id).filter(listed)
+                    && seen.insert(id)
+                {
+                    found.push(j);
+                }
             }
-            j.state.problem() && here(&j.meta) && touches(&theirs, &probe)
-        })
+            at += 1;
+        }
+        found
     }
 
     /// The resolved paths of the finished jobs that ended badly (this
@@ -851,29 +895,16 @@ impl<P> Queue<P> {
             .collect()
     }
 
-    /// What the worker of a delete must leave alone. `asked` is the job the
-    /// second question named and the user said yes to: that job no longer
-    /// stops anything, and what really is one of its sources (or inside one)
-    /// is not held against the others either, or a second failed try would
-    /// keep the same file for good. Everything else still is.
-    pub fn blockers(&self, asked: Option<JobId>) -> Blockers {
+    /// What the worker of a delete must leave alone. `asked` are the jobs the
+    /// second question listed and the user said yes to: those no longer stop
+    /// anything. Every other one still does.
+    pub fn blockers(&self, asked: &[JobId]) -> Blockers {
         let mut jobs = self.problem_reals();
-        jobs.retain(|(id, _)| Some(*id) != asked);
-        let confirmed = match asked.and_then(|id| self.get(id)) {
-            Some(j) => {
-                // resolved where it could be, else as spelled
-                let theirs: Vec<PathBuf> = match &j.meta.real {
-                    Real::Known(v) => v.clone(),
-                    Real::Partly(v) => (v.iter().zip(&j.meta.paths))
-                        .map(|(real, spelled)| real.as_ref().unwrap_or(spelled).clone())
-                        .collect(),
-                    _ => j.meta.paths.clone(),
-                };
-                PathSet::new(&theirs)
-            }
-            None => PathSet::default(),
-        };
-        Blockers { jobs, confirmed }
+        jobs.retain(|(id, _)| !asked.contains(id));
+        Blockers {
+            jobs,
+            stopped_by: StoppedBy::default(),
+        }
     }
 
     pub fn has_finished(&self) -> bool {
@@ -1112,13 +1143,13 @@ pub fn list_menu<P>(q: &Queue<P>, beside: &[Beside], cursor: usize) -> crate::me
 /// A path that cannot be resolved is let through (a spelled overlap was
 /// asked about when the delete was confirmed).
 pub fn blocked_by(paths: &[PathBuf], blockers: &[(JobId, Vec<PathBuf>)]) -> Vec<(PathBuf, String)> {
-    stopped(paths, blockers, &PathSet::default())
+    stopped(paths, blockers, &StoppedBy::default())
 }
 
 fn stopped(
     paths: &[PathBuf],
     blockers: &[(JobId, Vec<PathBuf>)],
-    confirmed: &PathSet,
+    by: &StoppedBy,
 ) -> Vec<(PathBuf, String)> {
     if blockers.is_empty() {
         return Vec::new();
@@ -1138,10 +1169,11 @@ fn stopped(
                 .or_insert_with(|| std::fs::canonicalize(parent).ok())
                 .as_ref()?;
             let real = [dir.join(name)];
-            if confirmed.covers(&real[0]) {
-                return None;
-            }
-            let (id, _) = sets.iter().find(|(_, set)| set.overlaps_any(&real))?;
+            let mut hits = (sets.iter())
+                .filter(|(_, set)| set.overlaps_any(&real))
+                .map(|(id, _)| *id);
+            let id = hits.next()?;
+            by.add(std::iter::once(id).chain(hits));
             let why = crate::tr!(
                 "앞 작업(#{id})이 온전히 끝나지 않아 지우지 않음: {}",
                 "Not deleted, job #{id} did not finish cleanly: {}",
@@ -1317,7 +1349,7 @@ mod tests {
         assert!(line.starts_with("-    "), "{line}");
         assert!(line.ends_with("my file's 한글.zip"), "{line}");
         // it names no paths: it holds no delete back
-        assert!(q.finished_problem_on(&["/a".into()], None).is_none());
+        assert!(q.finished_problems_on(&["/a".into()], None).is_empty());
     }
 
     #[test]
@@ -1659,8 +1691,8 @@ mod tests {
         let held = q.finish_holding(c.id, State::Partial, None, &hold, 1);
         assert_eq!(held, vec![left.id]);
         // a delete confirmed afterwards meets only what was left, too
-        assert!(q.finished_problem_on(&["/s/a".into()], None).is_none());
-        assert!(q.finished_problem_on(&hold, None).is_some());
+        assert!(q.finished_problems_on(&["/s/a".into()], None).is_empty());
+        assert!(!q.finished_problems_on(&hold, None).is_empty());
         let reals = q.problem_reals();
         assert!(reals.iter().all(|(_, v)| !v.contains(&"/r/a".into())));
     }
@@ -1675,7 +1707,7 @@ mod tests {
         q.set_real(c.id, real(&["/r/a", "/r/b"]));
         q.next_start();
         q.finish_holding(c.id, State::Partial, None, &[PathBuf::from("/s/b")], 1);
-        assert!(q.finished_problem_on(&["/s/a".into()], None).is_some());
+        assert!(!q.finished_problems_on(&["/s/a".into()], None).is_empty());
         let reals = q.problem_reals();
         assert!(reals.iter().any(|(_, v)| v.contains(&"/r/a".into())));
     }
@@ -1688,9 +1720,9 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         let other = [PathBuf::from("/x/y")];
-        assert!(q.finished_problem_on(&other, None).is_none());
+        assert!(q.finished_problems_on(&other, None).is_empty());
         let own = [PathBuf::from("/gone/한글 a's")];
-        assert!(q.finished_problem_on(&own, None).is_some());
+        assert!(!q.finished_problems_on(&own, None).is_empty());
     }
 
     #[test]
@@ -1703,7 +1735,7 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         let other = [PathBuf::from("/x/y")];
-        assert!(q.finished_problem_on(&other, None).is_some());
+        assert!(!q.finished_problems_on(&other, None).is_empty());
         assert!(q.problem_reals().is_empty());
     }
 
@@ -1727,8 +1759,11 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         assert_eq!(q.problem_reals(), vec![(id, vec![file.clone()])]);
-        assert!(q.finished_problem_on(&[gone], None).is_some());
-        assert!(q.finished_problem_on(&[root.join("other")], None).is_none());
+        assert!(!q.finished_problems_on(&[gone], None).is_empty());
+        assert!(
+            q.finished_problems_on(&[root.join("other")], None)
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -1753,7 +1788,7 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         // the job went through the link: a delete by the real path is asked
-        assert!(q.finished_problem_on(&[file], None).is_some());
+        assert!(!q.finished_problems_on(&[file], None).is_empty());
         // and the worker stops the other spellings
         assert_eq!(blocked_by(&[linked], &q.problem_reals()).len(), 1);
     }
@@ -1782,8 +1817,8 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         assert!(
-            q.finished_problem_on(std::slice::from_ref(&linked), None)
-                .is_none()
+            q.finished_problems_on(std::slice::from_ref(&linked), None)
+                .is_empty()
         );
         assert_eq!(blocked_by(&[linked], &q.problem_reals()).len(), 1);
     }
@@ -1811,6 +1846,27 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_resolved_job_holds_only_what_it_touches_once_the_rest_is_resolved() {
+        let some = |p: &str| Some(PathBuf::from(p));
+        for (theirs, held) in [
+            // every path resolved (what was not has been narrowed away)
+            (Real::Partly(vec![some("/r/a")]), false),
+            // one still unresolved: it may be anywhere
+            (Real::Partly(vec![some("/r/a"), None]), true),
+        ] {
+            let mut q = q();
+            let c = q.enqueue(meta(Kind::Copy, &["/s/a"]), "copy");
+            let mut del = meta(Kind::Trash, &["/elsewhere"]);
+            del.real = Real::Known(vec![PathBuf::from("/elsewhere")]);
+            let d = q.enqueue(del, "delete");
+            q.set_real(c.id, theirs.clone());
+            q.next_start();
+            let got = q.finish(c.id, State::Failed, None);
+            assert_eq!(got == vec![d.id], held, "{theirs:?}");
+        }
+    }
+
+    #[test]
     fn a_problem_job_is_only_met_on_its_own_host() {
         let mut q: Queue<()> = Queue::new();
         let mut m = meta(Kind::Copy, &["/srv/a.txt"]);
@@ -1819,9 +1875,9 @@ mod tests {
         q.next_start();
         q.finish(id, State::Failed, None);
         let p = [PathBuf::from("/srv/a.txt")];
-        assert!(q.finished_problem_on(&p, Some("prod")).is_some());
-        assert!(q.finished_problem_on(&p, Some("other")).is_none());
-        assert!(q.finished_problem_on(&p, None).is_none());
+        assert!(!q.finished_problems_on(&p, Some("prod")).is_empty());
+        assert!(q.finished_problems_on(&p, Some("other")).is_empty());
+        assert!(q.finished_problems_on(&p, None).is_empty());
     }
 
     #[test]
@@ -1944,8 +2000,8 @@ mod tests {
         let held = q.finish_holding(c.id, State::Failed, None, &many("a", n), 0);
         assert_eq!(held, vec![within.id], "only the one that reaches inside");
         assert_eq!(q.next_start().unwrap().id, apart.id);
-        assert!(q.finished_problem_on(&many("z", n), None).is_none());
-        assert!(q.finished_problem_on(&many("a", n), None).is_some());
+        assert!(q.finished_problems_on(&many("z", n), None).is_empty());
+        assert!(!q.finished_problems_on(&many("a", n), None).is_empty());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(30),
             "{:?}",
