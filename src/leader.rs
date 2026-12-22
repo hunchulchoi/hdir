@@ -2153,7 +2153,11 @@ mod tests {
 
     /// The names after `prefix` in the file's code (not its tests).
     fn named_in<'a>(source: &'a str, prefix: &str) -> Vec<&'a str> {
-        let code = source.split("#[cfg(test)]\nmod ").next().unwrap_or(source);
+        let code = ["#[cfg(test)]\nmod ", "#[cfg(test)]\r\nmod "]
+            .iter()
+            .fold(source, |code, tests| {
+                code.split(tests).next().unwrap_or(code)
+            });
         code.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .flat_map(|l| l.split(prefix).skip(1))
@@ -2212,6 +2216,34 @@ mod tests {
         }
     }
 
+    /// A new view has to be scanned too, or named here with the reason.
+    #[test]
+    fn every_view_file_is_known_to_the_scan() {
+        // their keys are in the key tables of their own contexts, which
+        // `every_action_behind_f_alt_or_ctrl_keys_only_is_in_the_menu` reads
+        let by_table = [
+            "compare_view.rs",
+            "dircmp_view.rs",
+            "search_view.rs",
+            // no keys of its own beside the pager's
+            "props_view.rs",
+        ];
+        let scanned: Vec<_> = fixed_screens().iter().map(|s| s.file).collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.ends_with("_view.rs") {
+                seen += 1;
+                assert!(
+                    scanned.contains(&name.as_str()) || by_table.contains(&name.as_str()),
+                    "{name}: add it to `fixed_screens`"
+                );
+            }
+        }
+        assert!(seen >= 15, "{seen}");
+    }
+
     /// The scan sees what it should: an F key or an action added to a pane
     /// without a plain way would be named.
     #[test]
@@ -2224,6 +2256,9 @@ mod tests {
         );
         let a = named_in(src, "Action::");
         assert!(a.contains(&"View") && a.contains(&"Delete"), "{a:?}");
+        // a checkout on Windows may have CRLF: the tests stay out there too
+        let crlf = "KeyCode::F(2)\r\n#[cfg(test)]\r\nmod tests {\r\nKeyCode::F(3)\r\n}\r\n";
+        assert_eq!(named_in(crlf, "KeyCode::F("), ["2"]);
     }
 
     /// The plain keys that stand for F keys are really in the pane's code.
