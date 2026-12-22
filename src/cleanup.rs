@@ -1043,6 +1043,24 @@ fn stamp_of(path: &Path, newest: bool) -> io::Result<Stamp> {
     })
 }
 
+/// Seconds and nanoseconds.
+type ChangeTime = (i64, i64);
+
+/// When the file or its attributes last changed. The system sets it on every
+/// write, and unlike the modified time no program can set it back.
+#[cfg(unix)]
+fn change_time(path: &Path) -> Option<ChangeTime> {
+    use std::os::unix::fs::MetadataExt as _;
+    let md = fs::symlink_metadata(path).ok()?;
+    Some((md.ctime(), md.ctime_nsec()))
+}
+
+/// The standard library has none here.
+#[cfg(not(unix))]
+fn change_time(_path: &Path) -> Option<ChangeTime> {
+    None
+}
+
 fn unchanged(path: &Path, seen: &Stamp, gone: Stale, changed: Stale) -> Result<(), Stale> {
     match stamp_of(path, seen.is_dir) {
         Ok(now) if now == *seen => Ok(()),
@@ -1066,11 +1084,13 @@ fn recheck_with(c: &Candidate, cancel: &AtomicBool, access: &Access) -> Result<(
 }
 
 /// [`recheck`] for the items of one delete run, one after another: a kept file
-/// is hashed once, and afterwards taken for the same while its file id, size
-/// and time are those right after that read. Not for a later run.
+/// is hashed once, and afterwards taken for the same while its file id, size,
+/// time and [change time](change_time) are those from before that read. Where
+/// there is no change time (Windows) it is hashed for every item. Not for a
+/// later run.
 #[derive(Default)]
 pub struct Rechecker {
-    kept: HashMap<PathBuf, (Stamp, Hash)>,
+    kept: HashMap<PathBuf, (Stamp, ChangeTime, Hash)>,
 }
 
 impl Rechecker {
@@ -1140,19 +1160,26 @@ impl Rechecker {
             _ => Err(changed),
         };
         read(&c.path, &c.seen, Stale::Gone, Stale::Changed)?;
-        let now = stamp_of(&kept.path, false).ok();
-        if let Some((stamp, hash)) = self.kept.get(&kept.path)
-            && Some(*stamp) == now
-            && *hash == kept.hash
-        {
+        // without a file id it cannot be told apart from another file
+        let look = || {
+            (access.id)(&kept.path)?;
+            Some((
+                stamp_of(&kept.path, false).ok()?,
+                change_time(&kept.path)?,
+                kept.hash,
+            ))
+        };
+        let before = look();
+        if before.is_some() && self.kept.get(&kept.path) == before.as_ref() {
             return Ok(());
         }
+        self.kept.remove(&kept.path);
         read(&kept.path, &kept.seen, Stale::KeptGone, Stale::KeptChanged)?;
-        // without a file id it cannot be told apart from another file
-        if (access.id)(&kept.path).is_some()
-            && let Ok(after) = stamp_of(&kept.path, false)
+        // written while it was read: not remembered
+        if let Some(before) = before
+            && look() == Some(before)
         {
-            self.kept.insert(kept.path.clone(), (after, kept.hash));
+            self.kept.insert(kept.path.clone(), before);
         }
         Ok(())
     }
@@ -2820,7 +2847,7 @@ mod tests {
                 assert_eq!(check(i), Ok(()));
             }
         });
-        assert_eq!(reads, 1);
+        assert_eq!(reads, if cfg!(unix) { 1 } else { 3 });
     }
 
     #[test]
@@ -2834,6 +2861,19 @@ mod tests {
             assert_eq!(check(2), Err(Stale::KeptGone));
         });
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_kept_file_rewritten_with_its_size_and_time_restored_is_noticed() {
+        let reads = opens_of_kept(true, |kept, check| {
+            assert_eq!(check(0), Ok(()));
+            let before = fs::metadata(kept).unwrap().modified().unwrap();
+            fs::write(kept, vec![8; 200_000]).unwrap();
+            set_time(kept, before);
+            assert_eq!(check(1), Err(Stale::KeptChanged));
+            assert_eq!(check(2), Err(Stale::KeptChanged));
+        });
+        assert_eq!(reads, 3);
     }
 
     #[test]
