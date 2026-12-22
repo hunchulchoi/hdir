@@ -753,6 +753,47 @@ mod tests {
         }
     }
 
+    // HDIR-163: a full cache must never hand out a mask of another size
+    #[test]
+    fn widths_stay_right_after_the_full_cache_is_cleared() {
+        for (w, h) in SIZES {
+            let limit = (w * h * 40) as usize;
+            let mut g = Glyphs::new(Box::new(FakeFont::new(w, h)), w, h, limit);
+            // the same characters in one-cell and two-cell boxes, so that a
+            // slot confused between them would show
+            let probes = [("한", 2), ("한", 1), ("a", 1), ("a", 2), ("W", 1)];
+            for (sym, cells) in probes {
+                masks(&mut g, sym, cells, false, false);
+            }
+            let (mut clears, mut len) = (0, g.cache_len());
+            let many = ('가'..='힣').step_by(11).map(|c| (c, 2));
+            let ascii = ('!'..='~').cycle().map(|c| (c, 1));
+            for ((hangul, two), (narrow, one)) in many.zip(ascii).take(600) {
+                masks(&mut g, &hangul.to_string(), two, false, false);
+                masks(&mut g, &narrow.to_string(), one, false, false);
+                if g.cache_len() < len {
+                    clears += 1;
+                }
+                len = g.cache_len();
+                assert!(g.cache_bytes() <= limit, "{w}x{h}");
+            }
+            assert!(clears > 0, "{w}x{h}: the cache was cleared");
+
+            let wide = masks(&mut g, "한", 2, false, false);
+            assert_eq!(wide[0].w, 2 * w - 2, "{w}x{h}: two cells, not squashed");
+            assert!(inside(&wide[0], 2 * w, h), "{w}x{h}");
+            let narrow = masks(&mut g, "a", 1, false, false);
+            assert!(inside(&narrow[0], w, h), "{w}x{h}: one cell");
+            for (sym, cells) in probes {
+                assert_eq!(
+                    masks(&mut g, sym, cells, false, false),
+                    masks(&mut glyphs(w, h), sym, cells, false, false),
+                    "{sym} in {cells} cells at {w}x{h}: as freshly built"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_mask_bigger_than_the_whole_limit_is_still_drawn() {
         let mut g = Glyphs::new(Box::new(FakeFont::new(10, 20)), 10, 20, 10);
