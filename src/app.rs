@@ -69,6 +69,14 @@ struct PermJob {
     rx: Receiver<Result<String, String>>,
 }
 
+/// The status line while a finished checksum waits for its turn.
+fn checksum_waits_msg() -> &'static str {
+    crate::i18n::t(
+        "체크섬 계산 완료: 열린 창이나 입력을 마치면 결과가 나옵니다",
+        "Checksum done: finish the open window or input to see it",
+    )
+}
+
 /// Background SHA-256 / MD5 calculation state.
 struct ChecksumJob {
     cancel: Arc<AtomicBool>,
@@ -8981,7 +8989,10 @@ impl App {
             return false;
         };
         self.dialog = Some((dlg, pending));
-        self.status = status;
+        // another message (what the window that closed said) stays
+        if status.is_some() || self.status.as_deref() == Some(checksum_waits_msg()) {
+            self.status = status;
+        }
         true
     }
 
@@ -9010,13 +9021,7 @@ impl App {
             app.pending_checksum.push_back((dlg, pending, status));
             app.status = None;
             if !app.show_checksum() {
-                app.status = Some(
-                    crate::i18n::t(
-                        "체크섬 계산 완료: 열린 창을 닫으면 결과가 나옵니다",
-                        "Checksum done: close the open window to see it",
-                    )
-                    .into(),
-                );
+                app.status = Some(checksum_waits_msg().into());
             }
         };
         match msg {
@@ -12613,6 +12618,7 @@ impl App {
             && !self.docker_full()
             && !self.services_full()
             && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
+            && !self.pane_typing()
             && self.search.is_none()
             && self.jump.is_none()
             && self.palette.is_none()
@@ -12624,6 +12630,13 @@ impl App {
             && self.job_list.is_none()
             && self.alias_view.is_none()
             && self.props.open.is_none()
+    }
+
+    /// A filter is being typed in a pane beside the panel.
+    fn pane_typing(&self) -> bool {
+        (self.docker_takes_keys() && self.docker.as_ref().is_some_and(|p| p.typing()))
+            || (self.services_takes_keys() && self.services.as_ref().is_some_and(|p| p.typing()))
+            || (self.monitor_takes_keys() && self.monitor.as_ref().is_some_and(|p| p.typing_now()))
     }
 
     /// Ask a job's question once nothing else has the keyboard. Until then
@@ -26414,9 +26427,44 @@ mod tests {
             app.dialog = None;
             app.tick_checksum();
             assert_eq!(title(&app), Some("체크섬 비교"));
-            assert!(app.status.as_deref().is_some_and(|s| s.contains("일치")));
+            assert_eq!(app.status.as_deref(), Some("체크섬 일치"));
             app.dialog = None;
             assert!(!app.tick_checksum());
+        }
+
+        #[test]
+        fn a_result_that_waited_leaves_a_newer_status_line_alone() {
+            let (_t, mut app) = on_file("x.bin");
+            app.dialog = Some((Dialog::input("mkdir", "name", ""), PendingAction::Notice));
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            // closing the prompt said something
+            app.dialog = None;
+            app.status = Some("mkdir: cancelled".into());
+            assert!(app.tick_checksum());
+            assert!(title(&app).is_some());
+            assert_eq!(app.status.as_deref(), Some("mkdir: cancelled"));
+            // its own "done, waiting" does go
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("완료")));
+            app.dialog = None;
+            assert!(app.tick_checksum());
+            assert_eq!(app.status, None);
+        }
+
+        #[test]
+        fn a_result_waits_for_the_leader_menu() {
+            let (_t, mut app) = on_file("x.bin");
+            app.panel_action(Action::Checksum);
+            press(&mut app, KeyCode::Char('\\'));
+            assert!(app.leader.is_some());
+            wait_checksum(&mut app);
+            assert!(app.dialog.is_none());
+            press(&mut app, KeyCode::Esc);
+            assert!(app.leader.is_none());
+            assert!(app.tick_checksum());
+            assert!(title(&app).is_some());
         }
 
         #[test]

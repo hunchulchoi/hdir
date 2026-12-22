@@ -1550,6 +1550,18 @@ mod tests {
     }
 
     #[test]
+    fn collect_hashes_files_up_to_the_limit_only() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        for (len, hashed) in [(PROPS_HASH_LIMIT, true), (PROPS_HASH_LIMIT + 1, false)] {
+            std::fs::File::create(&p).unwrap().set_len(len).unwrap();
+            let f = collect(&p).unwrap();
+            assert_eq!(f.sha256.is_some(), hashed, "{len}");
+            assert_eq!(f.md5.is_some(), hashed, "{len}");
+        }
+    }
+
+    #[test]
     fn collect_names_a_png_by_its_header() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("i.png");
