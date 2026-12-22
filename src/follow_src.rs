@@ -210,6 +210,9 @@ pub struct FollowSource {
     /// Tests: the next look at the held file fails.
     #[cfg(test)]
     fault: bool,
+    /// Tests: the next look at the last bytes read fails.
+    #[cfg(test)]
+    anchor_fault: bool,
 }
 
 /// Where the path leads now, compared with the file held.
@@ -240,6 +243,8 @@ impl FollowSource {
             state: None,
             #[cfg(test)]
             fault: false,
+            #[cfg(test)]
+            anchor_fault: false,
         }
     }
 
@@ -355,7 +360,9 @@ impl FollowSource {
         let resumed = std::mem::take(&mut self.resume)
             && id == self.id
             && len >= self.offset
-            && self.anchor_holds(&mut file).unwrap_or(false);
+            // a check that cannot read says nothing: go on, and the read
+            // that follows reports the error (showing it all again would not)
+            && self.anchor_holds(&mut file).unwrap_or(true);
         let to = if resumed {
             self.offset
         } else {
@@ -410,9 +417,13 @@ impl FollowSource {
 
     /// Whether the bytes of `anchor` are still where they were read. Leaves
     /// the cursor at `offset`. A file that ends too soon does not hold them.
-    fn anchor_holds(&self, file: &mut File) -> io::Result<bool> {
+    fn anchor_holds(&mut self, file: &mut File) -> io::Result<bool> {
         if self.anchor.is_empty() {
             return Ok(true);
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.anchor_fault) {
+            return Err(io::Error::other("injected"));
         }
         let from = self.offset.saturating_sub(self.anchor.len() as u64);
         file.seek(SeekFrom::Start(from))?;
@@ -1101,6 +1112,27 @@ mod tests {
             ("b\n".into(), vec![Event::State(State::Following)])
         );
         assert!(poll(&mut s).is_empty());
+    }
+
+    #[test]
+    fn follow_src_a_failed_look_at_the_last_bytes_resumes_without_replaying() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "a\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        s.fault = true;
+        append(&p, "b\n");
+        let ev = poll(&mut s);
+        assert!(matches!(ev[..], [Event::State(State::Error(_))]), "{ev:?}");
+        // the same file again, but the check of what was read cannot read
+        s.anchor_fault = true;
+        let ev = poll(&mut s);
+        assert_eq!(
+            flat(&ev),
+            ("b\n".into(), vec![Event::State(State::Following)]),
+            "an unknown answer is no reason to show the file again"
+        );
     }
 
     #[test]
