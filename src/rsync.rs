@@ -549,7 +549,11 @@ pub enum RunOutcome {
         message: String,
     },
     Cancelled,
-    Failed(String),
+    /// Any other end; `code` is None when rsync did not run or was killed.
+    Failed {
+        code: Option<i32>,
+        message: String,
+    },
 }
 
 /// Run `program` (`"rsync"` in production) with `args`, streaming `--progress`
@@ -660,7 +664,10 @@ pub fn run_program_polling(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+            return RunOutcome::Failed {
+                code: None,
+                message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+            };
         }
     };
 
@@ -728,7 +735,10 @@ pub fn run_program_polling(
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => {
                 terminate_child(&mut child, false);
-                return RunOutcome::Failed(format!("{}: {e}", program.as_ref().to_string_lossy()));
+                return RunOutcome::Failed {
+                    code: None,
+                    message: format!("{}: {e}", program.as_ref().to_string_lossy()),
+                };
             }
         }
     };
@@ -796,10 +806,16 @@ pub fn run_program_polling(
                     st.code().unwrap_or(-1)
                 ),
             );
-            RunOutcome::Failed(msg)
+            RunOutcome::Failed {
+                code: st.code(),
+                message: msg,
+            }
         }
     }
 }
+
+/// The exit code of ssh, which rsync passes on, when the connection failed.
+pub const SSH_FAILED: i32 = 255;
 
 #[cfg(test)]
 mod tests {
