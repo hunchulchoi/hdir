@@ -1027,3 +1027,64 @@ fn a_full_job_line_moves_nothing_and_says_so() {
     assert_eq!(fake.count(), 0);
     app.queue.drop_waiting();
 }
+
+/// The file of every row, top to bottom (headings left out).
+fn row_names(app: &mut App) -> Vec<String> {
+    press(app, KeyCode::Home);
+    let mut rows: Vec<String> = view(app).current_path().map(name_of).into_iter().collect();
+    for _ in 0..40 {
+        press(app, KeyCode::Down);
+        rows.extend(view(app).current_path().map(name_of));
+    }
+    rows.dedup();
+    rows
+}
+
+fn remove_rows(app: &mut App, gone: &[&str]) {
+    let paths: Vec<PathBuf> = view(app)
+        .candidates()
+        .into_iter()
+        .map(|c| c.path)
+        .filter(|p| gone.contains(&name_of(p).as_str()))
+        .collect();
+    app.cleanup.as_mut().unwrap().remove(&paths);
+}
+
+#[test]
+fn what_leaves_above_the_cursor_does_not_move_it_off_its_file() {
+    let (_t, _d, mut app, _f) = opened();
+    let items = listed(&app);
+    let on = items[items.len() - 2].clone();
+    go_to(&mut app, &on);
+    remove_rows(&mut app, &[&items[0]]);
+    assert_eq!(view(&app).current_path().map(name_of), Some(on));
+}
+
+#[test]
+fn a_cursor_file_that_leaves_hands_over_to_the_next_file() {
+    let (_t, _d, mut app, _f) = opened();
+    let items = listed(&app);
+    let (first, second) = (items[0].clone(), items[1].clone());
+    let rows = row_names(&mut app);
+    let at = rows.iter().position(|n| *n == second).unwrap();
+    let next = rows[at + 1..]
+        .iter()
+        .find(|n| **n != first && **n != second)
+        .unwrap()
+        .clone();
+    go_to(&mut app, &second);
+    remove_rows(&mut app, &[&first, &second]);
+    assert_eq!(view(&app).current_path().map(name_of), Some(next));
+}
+
+#[test]
+fn a_shorter_cleanup_list_scrolls_back_up() {
+    let (_t, _d, mut app, _f) = opened();
+    let items = listed(&app);
+    press(&mut app, KeyCode::End);
+    screen_at(&mut app, 80, 8);
+    assert!(view(&app).top_row() > 0, "scrolled down to start with");
+    remove_rows(&mut app, &[&items[items.len() - 1]]);
+    screen_at(&mut app, 80, 40);
+    assert_eq!(view(&app).top_row(), 0, "all of it fits");
+}

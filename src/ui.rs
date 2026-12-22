@@ -2161,6 +2161,7 @@ mod tests {
             col_set: 0,
             marks: Default::default(),
             listing_gen: 0,
+            removed: None,
             sort: Default::default(),
         }
     }

@@ -241,6 +241,23 @@ pub struct LoadRequest {
     pub quiet: bool,
 }
 
+/// An entry that left the folder a panel moves up to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vanished {
+    pub name: OsString,
+    /// A file (an archive the panel was inside), not a folder.
+    pub file: bool,
+}
+
+/// What jobs took away from around a panel ([`Panel::watch_removed`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Removed {
+    paths: Vec<PathBuf>,
+    /// The first reload started since: its success (or a later one's) shows
+    /// the folder is still there.
+    reload: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Panel {
     /// Where `cwd` lives. Remote paths are byte strings stored as `PathBuf`
@@ -290,6 +307,7 @@ pub struct Panel {
     /// with the filter text, so a reload does not move the threshold (and
     /// hide selected entries behind the user's back).
     pub(crate) filter_now: SystemTime,
+    pub(crate) removed: Option<Removed>,
 }
 
 impl Panel {
@@ -320,16 +338,16 @@ impl Panel {
             marks: Default::default(),
             listing_gen: 0,
             sort: Sort::default(),
+            removed: None,
         };
         panel.reload();
         panel
     }
 
-    /// Re-read `cwd`, keeping the cursor on the same entry when possible and
-    /// pruning selections that no longer exist in the listing.
+    /// Re-read `cwd`, keeping the cursor by [`crate::keep`] and pruning
+    /// selections that no longer exist in the listing.
     pub fn reload(&mut self) {
         self.loading = None;
-        let keep = self.current().map(|e| e.os_name.clone());
         let read = if self.is_list() {
             crate::vfs::Vfs::list(&self.list_vfs(), &self.cwd, self.show_hidden)
         } else {
@@ -337,7 +355,8 @@ impl Panel {
         };
         match read {
             Ok(listing) => {
-                self.apply_listing(listing);
+                self.removed = None;
+                self.keeping_cursor(None, |p| p.apply_listing(listing));
                 if !self.is_list() {
                     self.space = crate::platform::disk_space(&self.cwd);
                 }
@@ -348,14 +367,113 @@ impl Panel {
                     self.set_listing(parent_only(&self.cwd));
                 }
                 self.error = Some(msg);
-                return;
             }
         }
-        let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
-        self.cursor = found.unwrap_or(self.cursor);
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-        self.scroll = self.scroll.min(self.cursor);
+    }
+
+    /// Run `put`, which replaces what is shown: the cursor stays on its
+    /// entry or goes to a neighbour ([`crate::keep`]), on the same screen
+    /// row. `focus`: an entry to put it on instead, when it is listed.
+    ///
+    /// This runs on the UI thread for every reload: the old listing is moved
+    /// aside, not copied, and names are gathered only when the entry under
+    /// the cursor is gone.
+    fn keeping_cursor(&mut self, focus: Option<OsString>, put: impl FnOnce(&mut Panel)) {
+        let (at, scroll) = (self.cursor, self.scroll);
+        // (`put` replaces the listing without reading the one shown)
+        let old = std::mem::take(&mut self.entries);
+        put(self);
+        let on = old.get(at).map(|e| e.os_name.as_os_str());
+        let index_of = |list: &[Entry], n: &OsStr| list.iter().position(|e| e.os_name == n);
+        let focus = focus.filter(|n| on != Some(n.as_os_str()));
+        if let Some(i) = focus.and_then(|n| index_of(&self.entries, &n)) {
+            self.cursor = i;
+            self.scroll = scroll.min(i);
+        } else {
+            let same = on.and_then(|n| match self.entries.get(at) {
+                Some(e) if e.os_name == n => Some(at),
+                _ => index_of(&self.entries, n),
+            });
+            self.cursor = same.unwrap_or_else(|| {
+                fn names(list: &[Entry]) -> Vec<&OsStr> {
+                    list.iter().map(|e| e.os_name.as_os_str()).collect()
+                }
+                crate::keep::cursor(&names(&old), at, &names(&self.entries), self.top_rows())
+            });
+            self.scroll = crate::keep::scroll(at, scroll, self.cursor);
+        }
         self.prune_selection();
+    }
+
+    /// The rows `..` takes at the top of the list.
+    fn top_rows(&self) -> usize {
+        usize::from(self.entries.first().map(|e| &e.kind) == Some(&EntryKind::Parent))
+    }
+
+    /// Jobs deleted or moved away `gone`. Should this panel's folder turn
+    /// out to be among them, it goes to the folder above
+    /// ([`Panel::take_folder_above`]). Forgotten when the panel navigates,
+    /// or when a reload started from now on succeeds.
+    pub fn watch_removed(&mut self, gone: &[PathBuf]) {
+        let loading = self.loading.as_ref().map(|r| r.dir.as_path());
+        let near: Vec<PathBuf> = gone
+            .iter()
+            .filter(|p| {
+                std::iter::once(self.cwd.as_path())
+                    .chain(loading)
+                    .any(|dir| crate::platform::within(dir, p))
+            })
+            .cloned()
+            .collect();
+        if near.is_empty() {
+            return;
+        }
+        let removed = self.removed.get_or_insert_default();
+        removed.paths.extend(near);
+        removed.reload = None;
+    }
+
+    /// This panel's folder could not be read: the folder to show instead and
+    /// what vanished from it, when a job took the folder away.
+    pub fn take_folder_above(&mut self) -> Option<(PathBuf, Vanished)> {
+        let removed = self.removed.take()?;
+        let gone = removed
+            .paths
+            .iter()
+            .filter(|p| crate::platform::within(&self.cwd, p))
+            .min_by_key(|p| p.components().count())?;
+        let file = matches!(&self.location, Location::Archive(s) if s.path == *gone);
+        let name = gone.file_name()?.to_os_string();
+        Some((gone.parent()?.to_path_buf(), Vanished { name, file }))
+    }
+
+    /// Put the cursor where `gone`, no longer listed, would be: the next
+    /// entry in the order shown, else the one before. Where the order cannot
+    /// tell (by date, a file by size): the first entry.
+    pub fn cursor_where(&mut self, gone: &Vanished) {
+        let top = self.top_rows();
+        self.cursor = top.min(self.last_index());
+        if self.sort.key == SortKey::Time || (self.sort.key == SortKey::Size && gone.file) {
+            return;
+        }
+        let mut before = self.entries.clone();
+        before.push(Entry {
+            name: gone.name.to_string_lossy().into_owned(),
+            os_name: gone.name.clone(),
+            kind: if gone.file {
+                EntryKind::File
+            } else {
+                EntryKind::Dir
+            },
+            ..parent_entry()
+        });
+        sort_entries(&mut before, self.sort);
+        let names =
+            |list: &[Entry]| -> Vec<OsString> { list.iter().map(|e| e.os_name.clone()).collect() };
+        let old = names(&before);
+        if let Some(at) = old.iter().position(|n| *n == gone.name) {
+            self.cursor = crate::keep::cursor(&old, at, &names(&self.entries), top);
+        }
     }
 
     fn apply_listing(&mut self, listing: (Vec<Entry>, usize)) {
@@ -400,6 +518,7 @@ impl Panel {
         // maybe another disk: its own figure comes with its listing
         self.space = None;
         self.shown_load = None;
+        self.removed = None;
     }
 
     /// Order the list by `sort` from now on, the cursor staying on its entry.
@@ -717,6 +836,7 @@ impl Panel {
         } else if self.cursor >= self.scroll + height {
             self.scroll = self.cursor + 1 - height;
         }
+        self.scroll = crate::keep::end_scroll(self.scroll, self.entries.len(), height);
     }
 
     /// Change directory, reset view state; cursor lands on `focus` if present.
@@ -743,6 +863,7 @@ impl Panel {
         self.cursor = 0;
         self.scroll = 0;
         self.selected.clear();
+        self.removed = None;
         self.drop_filter();
         self.apply_listing(listing);
         self.space = crate::platform::disk_space(&self.cwd);
@@ -779,6 +900,7 @@ impl Panel {
         self.focus_missed = None;
         self.space = None;
         self.shown_load = None;
+        self.removed = None;
     }
 
     /// The selection key of `path` in this panel: its name in a folder, its
@@ -886,6 +1008,11 @@ impl Panel {
             location,
             quiet: false,
         };
+        if kind != LoadKind::Reload {
+            self.removed = None;
+        } else if let Some(removed) = self.removed.as_mut() {
+            removed.reload.get_or_insert(id);
+        }
         self.loading = Some(req.clone());
         req
     }
@@ -1044,15 +1171,11 @@ impl Panel {
                 }
             }
             LoadKind::Reload => {
-                let keep = req
-                    .focus
-                    .or_else(|| self.current().map(|e| e.os_name.clone()));
-                self.apply_listing_sorted(listing, sorted);
-                let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
-                self.cursor = found.unwrap_or(self.cursor);
-                self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-                self.scroll = self.scroll.min(self.cursor);
-                self.prune_selection();
+                let since = self.removed.as_ref().and_then(|r| r.reload);
+                if since.is_some_and(|first| res.id >= first) {
+                    self.removed = None;
+                }
+                self.keeping_cursor(req.focus, |p| p.apply_listing_sorted(listing, sorted));
             }
         }
         true
@@ -1679,6 +1802,134 @@ mod tests {
         p.reload();
         assert_eq!(p.cursor, 1);
         assert_eq!(p.current().unwrap().name, "a");
+    }
+
+    fn gone(t: &tempfile::TempDir, range: std::ops::Range<usize>) {
+        for i in range {
+            fs::remove_file(t.path().join(format!("f{i:02}"))).unwrap();
+        }
+    }
+
+    /// f01..f40, f15..f19 selected, the cursor on f18, drawn 10 rows high.
+    fn forty() -> (tempfile::TempDir, Panel) {
+        let t = tempfile::tempdir().unwrap();
+        for i in 1..41 {
+            fs::write(t.path().join(format!("f{i:02}")), "").unwrap();
+        }
+        let mut p = Panel::new(t.path());
+        for i in 15..20 {
+            p.selected.insert(format!("f{i}").into());
+        }
+        p.cursor = 18; // `..` is row 0
+        p.scroll = 12;
+        (t, p)
+    }
+
+    #[test]
+    fn reload_after_a_delete_around_the_cursor_goes_to_the_next_entry() {
+        let (t, mut p) = forty();
+        gone(&t, 15..20);
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "f20");
+        assert_eq!(p.cursor - p.scroll, 6, "the same row on screen");
+        assert!(p.selected.is_empty());
+    }
+
+    #[test]
+    fn a_background_reload_after_a_delete_goes_to_the_next_entry() {
+        let (t, mut p) = forty();
+        let req = p.begin_reload(1, None);
+        gone(&t, 15..20);
+        fs::write(t.path().join("a-new"), "").unwrap();
+        assert!(p.finish_load(load_of(&req, false)));
+        assert_eq!(p.current().unwrap().name, "f20");
+        assert_eq!(p.cursor - p.scroll, 6);
+    }
+
+    #[test]
+    fn the_end_of_a_shorter_list_shows_no_empty_rows() {
+        let (t, mut p) = forty();
+        p.cursor = 40;
+        p.scroll = 31;
+        gone(&t, 36..41);
+        p.reload();
+        p.ensure_visible(10);
+        assert_eq!(p.current().unwrap().name, "f35");
+        assert_eq!(p.scroll, p.entries.len() - 10);
+    }
+
+    #[test]
+    fn a_filtered_list_follows_the_same_rule() {
+        let (t, mut p) = forty();
+        p.set_filter("f1");
+        p.cursor = p.entries.iter().position(|e| e.name == "f14").unwrap();
+        gone(&t, 13..16);
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "f16");
+    }
+
+    #[test]
+    fn a_list_sorted_by_date_goes_to_the_next_in_that_order() {
+        let t = tempfile::tempdir().unwrap();
+        // newest first: d, c, b, a
+        for (i, n) in ["a", "b", "c", "d"].iter().enumerate() {
+            let f = fs::File::create(t.path().join(n)).unwrap();
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 + i as u64);
+            f.set_modified(at).unwrap();
+        }
+        let mut p = Panel::new(t.path());
+        p.set_sort(Sort {
+            key: SortKey::Time,
+            reverse: false,
+        });
+        assert_eq!(names(&p), ["..", "d", "c", "b", "a"]);
+        p.cursor = 2; // c
+        fs::remove_file(t.path().join("c")).unwrap();
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "b");
+    }
+
+    #[test]
+    fn a_reload_asking_for_a_new_entry_leaves_the_scroll() {
+        let (t, mut p) = forty();
+        let req = p.begin_reload(1, Some("f15-new".into()));
+        fs::write(t.path().join("f15-new"), "").unwrap();
+        assert!(p.finish_load(load_of(&req, false)));
+        assert_eq!(p.current().unwrap().name, "f15-new");
+        assert_eq!((p.cursor, p.scroll), (16, 12));
+    }
+
+    #[test]
+    fn only_a_reload_started_after_the_job_shows_the_folder_is_still_there() {
+        let (_t, mut p) = forty();
+        let gone = [p.cwd.clone()];
+        let before = p.begin_reload(1, None);
+        p.watch_removed(&gone);
+        assert!(p.finish_load(load_of(&before, false)));
+        assert!(p.removed.is_some());
+        let after = p.begin_reload(2, None);
+        assert!(p.finish_load(load_of(&after, false)));
+        assert!(p.removed.is_none());
+    }
+
+    #[test]
+    fn a_reload_that_keeps_the_cursor_entry_builds_nothing_for_the_neighbour_rule() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = Panel::new(t.path());
+        let listing: Vec<Entry> = (0..100_000)
+            .map(|i| Entry {
+                name: format!("f{i:06}"),
+                os_name: format!("f{i:06}").into(),
+                kind: EntryKind::File,
+                ..parent_entry()
+            })
+            .collect();
+        p.keeping_cursor(None, |p| p.set_listing(listing.clone()));
+        p.cursor = 50_000;
+        let before = crate::keep::neighbour_searches();
+        p.keeping_cursor(None, |p| p.set_listing(listing.clone()));
+        assert_eq!(p.cursor, 50_000);
+        assert_eq!(crate::keep::neighbour_searches(), before);
     }
 
     fn mk(n: usize) -> (tempfile::TempDir, Panel) {
