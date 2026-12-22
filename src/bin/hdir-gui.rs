@@ -6,6 +6,7 @@ use hdir::config;
 use hdir::gui::ending::Session;
 use hdir::gui::window;
 use hdir::startup::{self, Prepared};
+use hdir::term;
 
 fn main() -> ExitCode {
     // before any thread: the umask can only be read by setting it
@@ -23,13 +24,16 @@ fn main() -> ExitCode {
         Prepared::Exit(code) => return ExitCode::from(code),
     };
     let startup::Launch { app, cwd_file } = *launch;
-    let mut session = Session::new(app, cwd_file);
+    let mut session = Session::new(app, cwd_file).hurried_by(term::kill_requested);
     // a panic in the window code is an error like any other, so the quit
     // steps (favourites, uploads, the cwd file) still run
     let result = hdir::gui::guard::guarded(|| run(&mut session));
     // hook commands do not end with the window by themselves (unix: their own
     // process groups)
-    ExitCode::from(session.end(result, hdir::preview_hook::kill_live))
+    let code = session.end(result, hdir::preview_hook::kill_live);
+    // nothing is left to wait for: a signal ends what may still hang
+    term::remove_signal_handlers();
+    ExitCode::from(code)
 }
 
 fn run(session: &mut Session) -> anyhow::Result<()> {

@@ -117,15 +117,17 @@ pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 pub struct SystemCmd;
 
 /// Run `argv` to completion with captured output, killing it after `limit`
-/// (then `code` is `None` and stderr is [`timeout_msg`]).
+/// (then `code` is `None` and stderr is [`timeout_msg`]). On unix the command
+/// gets its own process group: the whole group is killed, so helpers it
+/// spawned (scp's ssh) cannot keep the output pipes open, and the SIGHUP of a
+/// terminal that closes does not reach it (the end of hdir waits for an
+/// upload).
 pub fn run_limited(argv: &[OsString], limit: Duration) -> CmdOutput {
     run_with(argv, limit, None)
 }
 
 /// Like [`run_limited`], also stopped once `cancel` is set (then `code` is
-/// `None` and stderr is [`cancelled_msg`]). On unix the command gets its own
-/// process group and the whole group is killed, so helpers it spawned (scp's
-/// ssh) cannot keep the output pipes open.
+/// `None` and stderr is [`cancelled_msg`]).
 pub fn run_cancellable(argv: &[OsString], limit: Duration, cancel: &AtomicBool) -> CmdOutput {
     run_with(argv, limit, Some(cancel))
 }
@@ -144,7 +146,7 @@ fn run_with(argv: &[OsString], limit: Duration, cancel: Option<&AtomicBool>) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    if cancel.is_some() {
+    {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -170,7 +172,7 @@ fn run_with(argv: &[OsString], limit: Duration, cancel: Option<&AtomicBool>) -> 
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() >= deadline || cancel.is_some_and(is_set) => {
                 cancelled = Instant::now() < deadline;
-                kill_tree(&mut child, cancel.is_some());
+                kill_tree(&mut child, true);
                 let _ = child.wait();
                 break None;
             }
@@ -378,7 +380,7 @@ pub fn run_through_files(
         None => command.stdin(Stdio::null()),
     };
     #[cfg(unix)]
-    if cancel.is_some() {
+    {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -397,7 +399,7 @@ pub fn run_through_files(
             Ok(Some(st)) => break Ok(st),
             Ok(None) if Instant::now() >= deadline || cancel.is_some_and(is_set) => {
                 let cancelled = Instant::now() < deadline;
-                kill_tree(&mut child, cancel.is_some());
+                kill_tree(&mut child, true);
                 let _ = child.wait();
                 break Err(if cancelled {
                     cancelled_msg()
@@ -1483,6 +1485,33 @@ mod tests {
     }
 
     // ---- timeouts ----
+
+    /// A terminal that closes sends SIGHUP to hdir's process group: what an
+    /// upload runs must not be in it, or it dies with the window (HDIR-289).
+    #[cfg(unix)]
+    #[test]
+    fn plain_commands_and_transfers_lead_a_process_group() {
+        // succeeds only when there is a group with the shell's own number
+        let argv = ["sh", "-c", "kill -0 -$$ && echo leads"].map(OsString::from);
+        for out in [
+            SystemCmd.run(&argv),
+            SystemCmd.run_transfer(&argv),
+            run_through_files(&argv, None, CMD_TIMEOUT, None, false).0,
+        ] {
+            assert_eq!(out.stdout, b"leads\n", "{out:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_out_of_time_takes_its_helpers_along() {
+        // the helper would hold the output open for a minute
+        let argv = ["sh", "-c", "sleep 60 & wait"].map(OsString::from);
+        let start = Instant::now();
+        let o = run_limited(&argv, Duration::from_millis(200));
+        assert_eq!(o.code, None);
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
 
     #[cfg(unix)]
     #[test]

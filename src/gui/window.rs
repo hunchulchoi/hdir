@@ -130,8 +130,8 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         error: None,
     };
     let ran = event_loop.run_app(&mut gui);
-    // the wait for uploads after this can be cut short by a second signal
-    // (an unwind out of the loop drops it too)
+    // the wait for uploads after this can be cut short by Ctrl+C; a
+    // SIGTERM makes it hurry (an unwind out of the loop drops it too)
     gui.caught = None;
     ran?;
     gui.error.map_or(Ok(()), Err)
@@ -617,8 +617,8 @@ impl ApplicationHandler for Gui<'_> {
         let signalled = term::termination_requested();
         if process_ends_here {
             // the steps may wait (jobs, uploads): no dead window meanwhile.
-            // The signal handlers go first, as when the loop returns: a
-            // signal during these steps ends the process at once
+            // Ctrl+C ends the process at once from here on, as when the loop
+            // returns
             if let Some(w) = &self.window {
                 w.set_visible(false);
             }

@@ -11261,9 +11261,19 @@ impl App {
     /// still running when the wait expires) keeps its local copy; the report
     /// names the copy and the remote destination so the caller can print them
     /// once the terminal is restored.
-    pub fn finish_uploads(&mut self, timeout: Duration) -> UploadReport {
-        let deadline = Instant::now() + timeout;
-        while self.has_uploads() && Instant::now() < deadline {
+    ///
+    /// `until` is asked all along: a time it gives that is sooner counts.
+    pub fn finish_uploads(
+        &mut self,
+        timeout: Duration,
+        until: &mut dyn FnMut() -> Option<Instant>,
+    ) -> UploadReport {
+        let mut deadline = Instant::now() + timeout;
+        while self.has_uploads() {
+            deadline = until().map_or(deadline, |by| deadline.min(by));
+            if Instant::now() >= deadline {
+                break;
+            }
             self.tick_uploads();
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -11285,10 +11295,41 @@ impl App {
         }
     }
 
+    /// Tests: an upload that is done after `time`.
+    #[cfg(test)]
+    pub(crate) fn upload_that_ends_after(&mut self, time: Duration) {
+        let (tx, rx) = mpsc::channel::<UploadDone>();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            let _ = tx.send(UploadDone {
+                result: Ok(()),
+                unchanged: false,
+                kept: None,
+            });
+        });
+        self.uploads.push(Upload {
+            rx,
+            name: "a b.txt".into(),
+            session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                crate::testutil::fail(1, "")
+            })),
+            remote: PathBuf::from("/srv/a b.txt"),
+            local: PathBuf::from("a b.txt"),
+            abandon: Arc::new(AtomicBool::new(false)),
+            edited: true,
+            editor_status: String::new(),
+        });
+    }
+
     /// The quit path of `main`: wait for uploads, print the report to `err`
     /// (call after the terminal is restored); `false` means an edit was not
     /// uploaded and the process should exit non-zero.
-    pub fn quit_uploads(&mut self, timeout: Duration, err: &mut dyn std::io::Write) -> bool {
+    pub fn quit_uploads(
+        &mut self,
+        timeout: Duration,
+        until: &mut dyn FnMut() -> Option<Instant>,
+        err: &mut dyn std::io::Write,
+    ) -> bool {
         if self.has_uploads() {
             let secs = timeout.as_millis().div_ceil(1000);
             let _ = writeln!(
@@ -11300,7 +11341,7 @@ impl App {
                 )
             );
         }
-        let report = self.finish_uploads(timeout);
+        let report = self.finish_uploads(timeout, until);
         for note in &report.notes {
             // a note is several lines of our own: each is made safe, so the
             // layout stays and no name can bring a control character
@@ -18763,7 +18804,7 @@ mod tests {
             let _tx = running_upload(&mut app);
             app.uploads[0].name = "a\n  원격 대상: evil\u{1b}[2J".into();
             let mut out = Vec::new();
-            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut || None, &mut out));
             let said = String::from_utf8(out).unwrap();
             assert!(
                 !said.chars().any(|c| c.is_control() && c != '\n'),
@@ -18784,7 +18825,7 @@ mod tests {
             app.failed_copies
                 .push("업로드 실패: \u{1b}[31mred\u{7}\n  원격 대상: \u{1b}]0;x".into());
             let mut out = Vec::new();
-            assert!(!app.quit_uploads(Duration::from_millis(10), &mut out));
+            assert!(!app.quit_uploads(Duration::from_millis(10), &mut || None, &mut out));
             let said = String::from_utf8(out).unwrap();
             assert!(
                 !said.chars().any(|c| c.is_control() && c != '\n'),
@@ -18798,7 +18839,7 @@ mod tests {
             let (_t, mut app) = fixture();
             let _tx = running_upload(&mut app);
             let mut out = Vec::new();
-            assert!(!app.quit_uploads(Duration::from_millis(30), &mut out));
+            assert!(!app.quit_uploads(Duration::from_millis(30), &mut || None, &mut out));
             let said = String::from_utf8(out).unwrap();
             let first = said.lines().next().unwrap();
             assert!(
@@ -18808,7 +18849,7 @@ mod tests {
             // nothing running: nothing to announce
             let (_t, mut app) = fixture();
             let mut out = Vec::new();
-            assert!(app.quit_uploads(Duration::from_millis(30), &mut out));
+            assert!(app.quit_uploads(Duration::from_millis(30), &mut || None, &mut out));
             assert!(out.is_empty());
         }
 
@@ -34594,7 +34635,7 @@ mod tests {
                 Ok(())
             });
             let mut err = Vec::new();
-            assert!(app.quit_uploads(Duration::from_secs(30), &mut err));
+            assert!(app.quit_uploads(Duration::from_secs(30), &mut || None, &mut err));
             // it only says it waits; nothing went wrong
             let text = String::from_utf8_lossy(&err).to_string();
             assert_eq!(text.lines().count(), 1, "{text}");
@@ -34611,7 +34652,7 @@ mod tests {
             });
             let mut err = Vec::new();
             assert!(
-                !app.quit_uploads(Duration::from_millis(30), &mut err),
+                !app.quit_uploads(Duration::from_millis(30), &mut || None, &mut err),
                 "an unfinished upload fails the exit code"
             );
             let text = String::from_utf8(err).unwrap();
@@ -34642,7 +34683,7 @@ mod tests {
             }
             assert!(app.status.as_deref().unwrap().starts_with("업로드 실패"));
             let mut err = Vec::new();
-            assert!(!app.quit_uploads(Duration::from_secs(1), &mut err));
+            assert!(!app.quit_uploads(Duration::from_secs(1), &mut || None, &mut err));
             let text = String::from_utf8(err).unwrap();
             assert!(text.contains("No space left"), "{text}");
             assert!(
@@ -34656,7 +34697,7 @@ mod tests {
             assert_eq!(fs::read_to_string(local).unwrap(), "slow edit");
             // reported once
             let mut again = Vec::new();
-            assert!(app.quit_uploads(Duration::from_millis(10), &mut again));
+            assert!(app.quit_uploads(Duration::from_millis(10), &mut || None, &mut again));
             assert!(again.is_empty());
             fs::remove_dir_all(Path::new(local).parent().unwrap()).unwrap();
         }

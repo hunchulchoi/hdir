@@ -142,6 +142,9 @@ fn spawn(mut cmd: Command, ignore_hup: bool) -> Pty {
     // SAFETY: only async-signal-safe calls between fork and exec
     unsafe {
         cmd.pre_exec(move || {
+            // what runs the tests in the background (`sh -c '… &'`) hands an
+            // ignored SIGINT down, and hdir would keep it so
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::setsid();
             // 1, not 0: a test may have put something else on stdin
             if libc::ioctl(1, libc::TIOCSCTTY as _, 0) != 0 {
@@ -1039,4 +1042,233 @@ fn an_orphaned_group_whose_program_has_the_terminal_is_left_alone() {
     p.send(b"q");
     p.ended_cleanly(&home);
     assert_eq!(flags(&settings(master)), original);
+}
+
+// ---- HDIR-289: signals while hdir ends ----
+
+/// hdir has given the screen back: from here on it waits for what is not
+/// done yet.
+const SCREEN_LEFT: &str = "\x1b[?1049l";
+
+/// The folder history never answers from now on: a pipe with no writer is in
+/// the place of its file, so the save at the end hangs and is given up on
+/// after its limit (2 s).
+fn stuck_history(home: &Home) {
+    let file = home.path(".config/hdir/visits.toml");
+    let _ = std::fs::remove_file(&file);
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success(), "mkfifo: {made:?}");
+}
+
+/// Ended through the normal end after really waiting for the stuck save, and
+/// far below the two minutes an upload may take.
+fn ended_after_the_wait(p: &mut Pty, home: &Home, began: Instant) {
+    p.ended_cleanly(home);
+    let took = began.elapsed();
+    assert!(took >= Duration::from_secs(1), "nothing was waited for");
+    assert!(took < LONG, "{took:?}");
+}
+
+#[test]
+fn more_hangups_do_not_cut_the_end_short() {
+    for sig in [libc::SIGHUP, libc::SIGTERM] {
+        let home = Home::new();
+        let mut p = start(&home, false);
+        stuck_history(&home);
+        let began = Instant::now();
+        p.signal(sig);
+        p.wait_text(SCREEN_LEFT);
+        for _ in 0..5 {
+            p.drain(Duration::from_millis(100));
+            p.signal(sig);
+        }
+        ended_after_the_wait(&mut p, &home, began);
+    }
+}
+
+#[test]
+fn a_terminal_closed_while_a_quit_waits_does_not_cut_it_short() {
+    let home = Home::new();
+    let mut p = start(&home, false);
+    stuck_history(&home);
+    let began = Instant::now();
+    p.send(b"q");
+    p.wait_text(SCREEN_LEFT);
+    p.drain(Duration::from_millis(200));
+    p.close();
+    ended_after_the_wait(&mut p, &home, began);
+}
+
+/// The way back from a program fails on a terminal that is gone: that is an
+/// end like any other.
+#[test]
+fn hangups_after_a_terminal_closed_under_a_command_do_not_cut_the_end_short() {
+    let home = Home::new();
+    let mut p = start(&home, false);
+    stuck_history(&home);
+    // the folder counts as visited after 3 s: its save hangs from then on
+    // (after a command the panel is being read, and the end would add none)
+    p.drain(Duration::from_secs(5));
+    shell_command(&mut p, "echo in''side; cat");
+    p.wait_text("inside");
+    let began = Instant::now();
+    p.close();
+    // the cwd file comes after the save that hangs; once all is done hdir
+    // lets go of the signals, and a last one could then be what ends it
+    while p.running() && !home.path("cwd").exists() && began.elapsed() < LONG {
+        p.signal(libc::SIGHUP);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ended_after_the_wait(&mut p, &home, began);
+}
+
+#[test]
+fn ctrl_c_still_cuts_the_wait_of_a_quit_short() {
+    use std::os::unix::process::ExitStatusExt;
+    let home = Home::new();
+    let mut p = start(&home, false);
+    stuck_history(&home);
+    p.send(b"q");
+    p.wait_text(SCREEN_LEFT);
+    // more than once: hdir lets go of the signal just after that text, and
+    // on a busy machine a later single one could come after the wait
+    // (read on: macOS keeps a process whose output nobody takes from ending)
+    let began = Instant::now();
+    while p.running() && began.elapsed() < LONG {
+        p.signal(libc::SIGINT);
+        p.drain(Duration::from_millis(10));
+    }
+    let st = p.exit();
+    assert_eq!(st.signal(), Some(libc::SIGINT), "{st:?}");
+}
+
+/// hdir's own temporary files in `dir`.
+fn temp_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".hdir-"))
+        .collect()
+}
+
+/// hdir in the middle of a copy: a source of 4 GB (sparse) takes seconds. The
+/// copy is written in full as far as it gets. Had it been done by the time of
+/// the signal, it would be in `to` under its own name.
+fn copying(home: &Home) -> Pty {
+    std::fs::create_dir(home.path("work/to")).unwrap();
+    let big = File::create(home.path("work/zz-big")).unwrap();
+    big.set_len(4 << 30).unwrap();
+    let mut p = start(home, false);
+    // the other panel into `to`, back, the cursor on the last entry
+    for keys in [
+        &b"\t"[..],
+        b"\x1b[H",
+        b"\x1b[B",
+        b"\r",
+        b"\t",
+        b"\x1b[F",
+        b"\x1b[15~",
+    ] {
+        p.send(keys);
+        p.drain(Duration::from_millis(600));
+    }
+    p.send(b"\r");
+    p.wait_for("temporary file of the copy", |_| {
+        !temp_files(&home.path("work/to")).is_empty()
+    });
+    p
+}
+
+#[test]
+fn a_copy_cut_by_hangups_leaves_no_temporary_file() {
+    let home = Home::new();
+    let mut p = copying(&home);
+    p.signal(libc::SIGHUP);
+    for _ in 0..20 {
+        p.signal(libc::SIGHUP);
+        p.drain(Duration::from_millis(5));
+    }
+    p.exit();
+    let left: Vec<_> = std::fs::read_dir(home.path("work/to")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(home.path("cwd").exists(), "the end was cut short");
+}
+
+#[test]
+fn a_copy_cut_by_a_closed_terminal_leaves_no_temporary_file() {
+    let home = Home::new();
+    let mut p = copying(&home);
+    p.close();
+    p.exit();
+    let left: Vec<_> = std::fs::read_dir(home.path("work/to")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(home.path("cwd").exists(), "the end was cut short");
+}
+
+/// An `ssh` and an `scp` that take this computer for the server. The upload
+/// (a copy to the server) says when it starts and takes 4 s.
+fn fake_ssh(home: &Home) {
+    std::fs::create_dir_all(home.path("bin")).unwrap();
+    std::fs::create_dir_all(home.path(".ssh")).unwrap();
+    std::fs::write(home.path(".ssh/config"), "Host fakebox\n").unwrap();
+    // the options up to `--`, the host, then the command
+    home.script(
+        "bin/ssh",
+        r#"while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift 2 || exit 0
+[ $# -gt 0 ] || exit 0
+exec /bin/sh -c "$*""#,
+    );
+    let started = home.path("uploading");
+    home.script(
+        "bin/scp",
+        &format!(
+            r#"while [ "$1" != -- ]; do shift; done
+from=${{2#fakebox:}} to=${{3#fakebox:}}
+if [ "$to" != "$3" ]; then : > '{}'; sleep 4; fi
+exec cp -p -- "$from" "$to""#,
+            started.display()
+        ),
+    );
+}
+
+/// An edited file of a server is saved there though the window is closed in
+/// the middle of its upload.
+#[test]
+fn an_upload_survives_the_terminal() {
+    let home = Home::new();
+    fake_ssh(&home);
+    let edited = home.path("work/zqmark");
+    let editor = home.script("editor.sh", "printf editor-is-on; echo edited >> \"$1\"");
+    let mut cmd = home.hdir("cwd");
+    cmd.env("EDITOR", editor);
+    let path = format!("{}:/usr/bin:/bin", home.path("bin").display());
+    cmd.env("PATH", path);
+    let mut p = spawn(cmd, false).drawn();
+    p.send(b"\x1b[1;3P");
+    p.wait_text("fakebox");
+    p.drain(Duration::from_millis(600));
+    // below `Local`
+    p.send(b"\x1b[B");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\r");
+    // "fakebox connected" (drawn over "Connecting…", so in pieces); the path
+    // in the title may be cut on the left
+    p.wait_text("connect");
+    p.drain(Duration::from_secs(1));
+    // down from `..` to the file, F4
+    p.send(b"\x1b[B");
+    p.drain(Duration::from_millis(600));
+    p.send(b"\x1bOS");
+    p.wait_text("editor-is-on");
+    p.wait_for("upload", |_| home.path("uploading").exists());
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "x");
+    // as from a shell whose window closes: to all of hdir's process group
+    // SAFETY: the group this test's own child leads
+    unsafe {
+        libc::kill(-(p.child.id() as libc::pid_t), libc::SIGHUP);
+    }
+    p.close();
+    p.ended_cleanly(&home);
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "xedited\n");
 }

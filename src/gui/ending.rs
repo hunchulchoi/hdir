@@ -15,6 +15,7 @@ pub struct Session {
     app: Option<App>,
     cwd_file: Option<PathBuf>,
     code: u8,
+    stopped: fn() -> bool,
 }
 
 impl Session {
@@ -23,7 +24,15 @@ impl Session {
             app: Some(app),
             cwd_file,
             code: 0,
+            stopped: || false,
         }
+    }
+
+    /// What says that hdir may be killed soon (a SIGTERM): the end then hurries,
+    /// see [`startup::finish_as`].
+    pub fn hurried_by(mut self, stopped: fn() -> bool) -> Self {
+        self.stopped = stopped;
+        self
     }
 
     /// `None` once it has ended.
@@ -64,7 +73,7 @@ impl Session {
         let hooks_ended = caught(kill_hooks);
         if let Some(mut app) = self.app.take() {
             let cwd_file = self.cwd_file.as_deref();
-            let code = startup::finish_as(leave, &mut app, cwd_file, result);
+            let code = startup::finish_as(leave, &self.stopped, &mut app, cwd_file, result);
             let dropped = caught(move || drop(app));
             let failed = code != 0 || !hooks_ended || !dropped;
             self.code = self.code.max(u8::from(failed));
@@ -392,7 +401,7 @@ mod tests {
         // our own exit (a quit, no working picture, an error): as ever
         assert_eq!(outside_end(true, false), (None, Leave::Asked));
         assert_eq!(outside_end(true, true), (None, Leave::Asked));
-        // a signal keeps the normal limits
+        // a signal keeps the normal limits, but for a SIGTERM (`hurried_by`)
         assert_eq!(outside_end(false, true), (Some(true), Leave::Asked));
         // Quit in the Dock, log-out
         assert_eq!(outside_end(false, false), (Some(false), Leave::Unasked));

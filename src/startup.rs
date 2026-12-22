@@ -155,15 +155,25 @@ macro_rules! say {
 /// How hdir was ended, which sets how long the end may take.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Leave {
-    /// A quit key, the window's close, a signal or an error.
+    /// A quit key, the window's close, Ctrl+C or an error. A terminal that
+    /// is gone (SIGHUP) too: nobody waits for hdir then, and an edit that was
+    /// saved is worth the time its upload takes.
     Asked,
-    /// Ended from outside with no question (macOS: Quit in the Dock,
-    /// log-out): the system waits, with nothing on screen.
+    /// Ended from outside by who will not wait long (SIGTERM; macOS: Quit in
+    /// the Dock, log-out).
     Unasked,
 }
 
-/// All an [`Leave::Unasked`] end waits for jobs and uploads together.
+/// All an [`Leave::Unasked`] end waits for jobs and uploads together. The
+/// saves before them have their own limits (about 14 s if none answers).
+#[cfg(not(test))]
 pub const UNASKED_WAIT: Duration = Duration::from_secs(10);
+/// Tests wait it out.
+#[cfg(test)]
+pub const UNASKED_WAIT: Duration = Duration::from_millis(1500);
+
+/// How long the end waits for the cwd file.
+const CWD_WAIT: Duration = Duration::from_secs(5);
 
 /// What the quit steps work on.
 struct Quit<'a> {
@@ -171,10 +181,19 @@ struct Quit<'a> {
     cwd_file: Option<&'a Path>,
     /// How the run ended, until the `result` step reports it.
     result: anyhow::Result<()>,
-    leave: Leave,
-    /// When an [`Leave::Unasked`] end stops waiting.
+    /// Has hdir been told to hurry (a SIGTERM)? It may come while an [`Leave::Asked`] end waits, which then hurries too.
+    stopped: &'a dyn Fn() -> bool,
+    /// When a hurried end stops waiting.
     by: Option<Instant>,
     ok: bool,
+}
+
+/// Until when a hurried end may wait: set once, when the hurry is first seen.
+fn hurry(by: &mut Option<Instant>, stopped: &dyn Fn() -> bool) -> Option<Instant> {
+    if by.is_none() && stopped() {
+        *by = Some(Instant::now() + UNASKED_WAIT);
+    }
+    *by
 }
 
 type Step = (&'static str, fn(&mut Quit));
@@ -187,27 +206,22 @@ const ZOXIDE_WAIT: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const ZOXIDE_WAIT: Duration = Duration::from_millis(1500);
 
-/// The quit steps in order. An unasked end writes the cwd file before it
-/// waits for anything that can take long: the system may not let it finish.
-fn steps(leave: Leave) -> Vec<Step> {
-    let mut steps: Vec<Step> = vec![
+/// The quit steps in order. The cwd file is written before anything that can
+/// take long: hdir may not be let finish.
+fn steps() -> Vec<Step> {
+    vec![
         ("abort", abort),
         ("visits", visits),
         ("favorites", favorites),
         ("aliases", aliases),
         ("place", place),
+        ("cwd", cwd),
         ("zoxide", zoxide),
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
         ("result", report),
-    ];
-    let cwd: Step = ("cwd", cwd);
-    match leave {
-        Leave::Asked => steps.push(cwd),
-        Leave::Unasked => steps.insert(5, cwd),
-    }
-    steps
+    ]
 }
 
 /// Run every step: one that panics fails the exit code, not the others.
@@ -299,10 +313,8 @@ fn zoxide(q: &mut Quit) {
 /// the same limit, and what could not finish is reported once. This
 /// comes before the uploads so the job is not still working during them.
 fn jobs(q: &mut Quit) {
-    if q.leave == Leave::Unasked {
-        q.by = Some(Instant::now() + UNASKED_WAIT);
-    }
-    let limit = wait_left(q.by, Duration::from_secs(5));
+    let by = hurry(&mut q.by, q.stopped);
+    let limit = wait_left(by, Duration::from_secs(5));
     q.ok &= q.app.quit_jobs(limit, &mut std::io::stderr());
 }
 
@@ -319,8 +331,12 @@ fn notices(q: &mut Quit) {
 /// An edited remote file may still be uploading; what does not arrive in
 /// time keeps its copy. The UI is gone here, so the report is visible.
 fn uploads(q: &mut Quit) {
-    let limit = wait_left(q.by, Duration::from_secs(120));
-    q.ok &= q.app.quit_uploads(limit, &mut std::io::stderr());
+    let stopped = q.stopped;
+    let by = hurry(&mut q.by, stopped);
+    let limit = wait_left(by, Duration::from_secs(120));
+    let by = &mut q.by;
+    let until = &mut || hurry(by, stopped);
+    q.ok &= q.app.quit_uploads(limit, until, &mut std::io::stderr());
 }
 
 fn report(q: &mut Quit) {
@@ -331,9 +347,12 @@ fn report(q: &mut Quit) {
 }
 
 fn cwd(q: &mut Quit) {
-    if let Some(path) = q.cwd_file
-        && let Err(e) = cli::write_cwd_file(path, q.app.exit_cwd())
-    {
+    let Some(path) = q.cwd_file else { return };
+    // on a thread: its disk may not answer
+    let (file, dir) = (path.to_path_buf(), q.app.exit_cwd().map(Path::to_path_buf));
+    if let Err(e) = crate::restore::save_within(CWD_WAIT, move || {
+        cli::write_cwd_file(&file, dir.as_deref()).map_err(|e| e.to_string())
+    }) {
         say!("hdir: --cwd-file {}: {e}", path.display());
         q.ok = false;
     }
@@ -343,25 +362,33 @@ fn cwd(q: &mut Quit) {
 /// stopped jobs to clean up and
 /// edited remote files to upload, write the cwd file, report `result`. Returns the exit code (0 or 1).
 pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>) -> u8 {
-    finish_as(Leave::Asked, app, cwd_file, result)
+    finish_as(Leave::Asked, &|| false, app, cwd_file, result)
 }
 
-/// [`finish`], within the limits of `leave`.
+/// [`finish`], within the limits of `leave`. Once `stopped` says so (see
+/// [`crate::term::kill_requested`]) it is an [`Leave::Unasked`] end, from the
+/// start or from the middle of the wait for uploads (the one for jobs is
+/// short anyway).
 pub fn finish_as(
     leave: Leave,
+    stopped: &dyn Fn() -> bool,
     app: &mut App,
     cwd_file: Option<&Path>,
     result: anyhow::Result<()>,
 ) -> u8 {
+    let leave = if stopped() { Leave::Unasked } else { leave };
     let mut q = Quit {
         app,
         cwd_file,
         result,
-        leave,
+        stopped: match leave {
+            Leave::Asked => stopped,
+            Leave::Unasked => &|| true,
+        },
         by: None,
         ok: true,
     };
-    run_steps(&mut q, &steps(leave));
+    run_steps(&mut q, &steps());
     u8::from(!q.ok)
 }
 
@@ -507,12 +534,12 @@ mod tests {
             let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
             app.configure(Some(cfg.path().to_path_buf()), None);
             app.tick(); // (too short a stay to count by itself)
-            finish_as(leave, &mut app, None, Ok(()));
+            finish_as(leave, &|| false, &mut app, None, Ok(()));
             // (the end does not wait for a slow disk: the test does)
             app.flush_visits(Duration::from_secs(30));
             let saved = crate::frecency::load(cfg.path()).db;
             let counts: Vec<f64> = saved.entries().iter().map(|e| e.count).collect();
-            assert_eq!(counts, [1.0], "{}", names(leave).join(" "));
+            assert_eq!(counts, [1.0], "{leave:?}");
         }
     }
 
@@ -618,34 +645,11 @@ mod tests {
 
     // ---- HDIR-280: the quit steps ----
 
-    fn names(leave: Leave) -> Vec<&'static str> {
-        steps(leave).iter().map(|s| s.0).collect()
-    }
-
     #[test]
-    fn an_asked_end_keeps_its_order() {
+    fn an_end_writes_everything_quick_before_it_waits() {
+        let names: Vec<_> = steps().iter().map(|s| s.0).collect();
         assert_eq!(
-            names(Leave::Asked),
-            [
-                "abort",
-                "visits",
-                "favorites",
-                "aliases",
-                "place",
-                "zoxide",
-                "jobs",
-                "notices",
-                "uploads",
-                "result",
-                "cwd"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unasked_end_writes_everything_quick_before_it_waits() {
-        assert_eq!(
-            names(Leave::Unasked),
+            names,
             [
                 "abort",
                 "visits",
@@ -667,15 +671,12 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let out = t.path().join("cwd.txt");
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
-        let cwd = *steps(Leave::Asked)
-            .iter()
-            .find(|s| s.0 == "cwd")
-            .expect("the cwd step");
+        let cwd = *steps().iter().find(|s| s.0 == "cwd").expect("the cwd step");
         let mut q = Quit {
             app: &mut app,
             cwd_file: Some(&out),
             result: Ok(()),
-            leave: Leave::Asked,
+            stopped: &|| false,
             by: None,
             ok: true,
         };
@@ -690,10 +691,78 @@ mod tests {
         assert_eq!(wait_left(None, long), long);
         let by = Instant::now() + UNASKED_WAIT;
         assert!(wait_left(Some(by), long) <= UNASKED_WAIT);
-        assert!(wait_left(Some(by), long) > Duration::from_secs(9));
-        let five = Duration::from_secs(5);
-        assert_eq!(wait_left(Some(by), five), five);
+        assert!(wait_left(Some(by), long) > UNASKED_WAIT / 2);
+        let short = Duration::from_millis(5);
+        assert_eq!(wait_left(Some(by), short), short);
         assert_eq!(wait_left(Some(Instant::now()), long), Duration::ZERO);
+    }
+
+    // ---- HDIR-289: told to go ----
+
+    #[test]
+    fn a_hurried_end_has_one_limit_that_later_looks_do_not_move() {
+        let mut by = None;
+        assert_eq!(hurry(&mut by, &|| false), None);
+        let first = hurry(&mut by, &|| true);
+        assert!(first.is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(hurry(&mut by, &|| true), first);
+        assert_eq!(hurry(&mut by, &|| false), first);
+    }
+
+    #[test]
+    fn a_closed_terminal_gives_an_upload_its_time() {
+        // longer than a hurried end would wait
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.upload_that_ends_after(UNASKED_WAIT * 2);
+        let began = Instant::now();
+        let code = finish_as(Leave::Asked, &|| false, &mut app, None, Ok(()));
+        assert_eq!(code, 0, "uploaded");
+        assert!(began.elapsed() >= UNASKED_WAIT * 2);
+    }
+
+    #[test]
+    fn an_end_told_to_go_does_not_wait_two_minutes_for_an_upload() {
+        // from the start, and in the middle of the wait of a quit key
+        for after in [Duration::ZERO, Duration::from_millis(300)] {
+            let t = tempfile::tempdir().unwrap();
+            let out = t.path().join("cwd.txt");
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.upload_that_ends_after(Duration::from_secs(3600));
+            let began = Instant::now();
+            let stopped = || began.elapsed() >= after;
+            let code = finish_as(Leave::Asked, &stopped, &mut app, Some(&out), Ok(()));
+            assert_eq!(code, 1, "the upload was not finished");
+            assert!(began.elapsed() >= UNASKED_WAIT, "it had its time");
+            assert!(began.elapsed() < Duration::from_secs(60));
+            assert!(out.exists());
+        }
+    }
+
+    #[test]
+    fn an_end_told_to_go_gives_up_on_a_save_that_does_not_answer() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let out = t.path().join("cwd.txt");
+        let mut app = just_arrived(t.path());
+        app.configure(Some(cfg.path().to_path_buf()), Some("truecolor"));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = std::sync::Mutex::new(hold);
+        app.visit_commit = std::sync::Arc::new(move |_, _| {
+            let _ = hold.lock().unwrap().recv();
+            Ok(())
+        });
+        let began = Instant::now();
+        finish_as(Leave::Asked, &|| true, &mut app, Some(&out), Ok(()));
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_secs(2),
+            "it was waited for: {took:?}"
+        );
+        assert!(took < Duration::from_secs(60), "{took:?}");
+        assert!(out.exists());
+        drop(release);
     }
 
     // ---- HDIR-215: the last place ----

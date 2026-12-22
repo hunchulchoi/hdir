@@ -193,6 +193,8 @@ fn keys_supported() -> bool {
 static STOP_TERM: AtomicBool = AtomicBool::new(false);
 /// A SIGINT came (a `kill -INT`, or a Ctrl+C meant for a child).
 static STOP_INT: AtomicBool = AtomicBool::new(false);
+/// A SIGTERM came (the system shuts down, a `kill`).
+static STOP_KILL: AtomicBool = AtomicBool::new(false);
 
 /// Must hdir end? A termination signal came, or the terminal is gone.
 pub fn termination_requested() -> bool {
@@ -210,12 +212,21 @@ pub(crate) fn terminate_signalled() -> bool {
     STOP_TERM.load(Ordering::SeqCst)
 }
 
+/// Has a SIGTERM come? A SIGKILL may follow soon, so the end hurries. After a
+/// SIGHUP or a terminal that is gone nobody waits for hdir.
+pub fn kill_requested() -> bool {
+    STOP_KILL.load(Ordering::SeqCst)
+}
+
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     // only atomic stores: async-signal-safe
     if sig == libc::SIGINT {
         STOP_INT.store(true, Ordering::SeqCst);
     } else {
+        if sig == libc::SIGTERM {
+            STOP_KILL.store(true, Ordering::SeqCst);
+        }
         STOP_TERM.store(true, Ordering::SeqCst);
     }
 }
@@ -231,9 +242,9 @@ static SAVED: std::sync::Mutex<Option<Vec<(libc::c_int, libc::sigaction)>>> =
 
 /// Catch SIGTERM, SIGHUP and SIGINT (outside raw mode Ctrl+C is SIGINT) so
 /// the app can leave the terminal as it found it. Calls interrupted by one
-/// are restarted (`SA_RESTART`). Only while hdir owns the screen: a child
-/// (editor, shell) and the exit wait get the old behaviour back with
-/// [`remove_signal_handlers`]. A second call changes nothing.
+/// are restarted (`SA_RESTART`). A child started by `exec` has the default
+/// handlers. The exit wait keeps SIGTERM and SIGHUP caught (see
+/// [`release_interrupt`]). A second call changes nothing.
 #[cfg(unix)]
 pub fn install_signal_handlers() {
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,14 +279,33 @@ pub fn install_signal_handlers() {
 #[cfg(unix)]
 pub fn remove_signal_handlers() {
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(old_all) = saved.take() else {
-        return;
-    };
-    for (sig, old) in old_all {
-        // SAFETY: restores the action `install_signal_handlers` replaced
-        unsafe {
-            libc::sigaction(sig, &old, std::ptr::null_mut());
-        }
+    for (sig, old) in saved.take().unwrap_or_default() {
+        put_back(sig, &old);
+    }
+}
+
+#[cfg(unix)]
+fn put_back(sig: libc::c_int, old: &libc::sigaction) {
+    // SAFETY: restores the action `install_signal_handlers` replaced
+    unsafe {
+        libc::sigaction(sig, old, std::ptr::null_mut());
+    }
+}
+
+/// hdir is ending: give only SIGINT back, so that Ctrl+C still cuts the wait
+/// short. A closed terminal often sends more than one SIGHUP: one that ended
+/// hdir now would leave the temporary files of a stopped copy behind. The
+/// quit steps look at [`kill_requested`] and hurry instead.
+#[cfg(unix)]
+pub fn release_interrupt() {
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(all) = saved.as_mut() {
+        all.retain(|(sig, old)| {
+            if *sig == libc::SIGINT {
+                put_back(*sig, old);
+            }
+            *sig != libc::SIGINT
+        });
     }
 }
 
@@ -283,10 +313,14 @@ pub fn remove_signal_handlers() {
 pub fn install_signal_handlers() {}
 
 #[cfg(not(unix))]
+pub fn release_interrupt() {}
+
+#[cfg(not(unix))]
 pub fn remove_signal_handlers() {}
 
 /// The signals are caught while this is alive: [`install_signal_handlers`],
-/// then [`remove_signal_handlers`] on drop, by an unwind too.
+/// then [`release_interrupt`] on drop, by an unwind too: what comes after is
+/// the end.
 #[must_use]
 pub struct SignalsCaught(());
 
@@ -300,7 +334,7 @@ impl SignalsCaught {
 
 impl Drop for SignalsCaught {
     fn drop(&mut self) {
-        remove_signal_handlers();
+        release_interrupt();
     }
 }
 
@@ -309,8 +343,8 @@ impl Drop for SignalsCaught {
 /// its handler during the child: the default would kill it. A child started
 /// by `exec` has the default handlers and takes the Ctrl+C its own way.)
 /// So a deliberate `kill -INT` sent to hdir while an editor or shell runs is
-/// dropped as well: during a child SIGINT goes to that program; use SIGTERM
-/// to end hdir.
+/// dropped as well: during a child SIGINT goes to that program. A SIGTERM is
+/// kept, and ends hdir once the child is over.
 pub fn forget_interrupt() {
     STOP_INT.store(false, Ordering::SeqCst);
 }
@@ -409,7 +443,7 @@ fn restore_with(ops: &mut impl TermOps) -> io::Result<()> {
     ops.leave_screen()
 }
 
-/// The end of the app: [`restore_with`], then the signals back as they were
+/// The app could not start, so there is nothing to wait for: [`restore_with`], then the signals back as they were
 /// (a suspend keeps them caught: see [`forget_interrupt`]).
 fn restore_final_with(ops: &mut impl TermOps) -> io::Result<()> {
     let left = restore_with(ops);
@@ -443,8 +477,13 @@ pub fn init() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 ///
 /// Idempotent: safe to call repeatedly or without a prior `init`. Raw-mode
 /// disable failures (e.g. no tty) are ignored as this is best-effort cleanup.
+///
+/// The quit steps come after it: SIGTERM and SIGHUP stay caught until
+/// [`remove_signal_handlers`] (see [`release_interrupt`]).
 pub fn restore() -> io::Result<()> {
-    restore_final_with(&mut CrosstermOps)
+    let left = restore_with(&mut CrosstermOps);
+    release_interrupt();
+    left
 }
 
 /// Run `restore` first, then `previous`.
@@ -628,12 +667,14 @@ fn reenter_with<O: TermOps, T>(ops: &mut O, make: impl FnOnce() -> io::Result<T>
             let _ = ops.push_keys();
             ops.clear_all()
         });
+    // the signals stay caught: hdir goes on, or it ends and waits for its
+    // jobs (HDIR-289)
     if let Err(e) = entered {
-        let _ = restore_final_with(ops);
+        let _ = restore_with(ops);
         return Err(e);
     }
     make().inspect_err(|_| {
-        let _ = restore_final_with(ops);
+        let _ = restore_with(ops);
     })
 }
 
@@ -1152,8 +1193,7 @@ mod tests {
                 "clear_all",
                 "pop_keys",
                 "disable_raw",
-                "leave_screen",
-                "release_signals"
+                "leave_screen"
             ]
         );
     }
@@ -1165,8 +1205,8 @@ mod tests {
         assert!(r.is_err());
         let l = log.borrow();
         assert_eq!(
-            l[l.len() - 4..],
-            ["pop_keys", "disable_raw", "leave_screen", "release_signals"]
+            l[l.len() - 3..],
+            ["pop_keys", "disable_raw", "leave_screen"]
         );
     }
 
@@ -1378,6 +1418,7 @@ mod tests {
         fn forget_all() {
             STOP_INT.store(false, Ordering::SeqCst);
             STOP_TERM.store(false, Ordering::SeqCst);
+            STOP_KILL.store(false, Ordering::SeqCst);
         }
 
         fn raise(sig: libc::c_int) {
@@ -1405,15 +1446,15 @@ mod tests {
         }
 
         #[test]
-        fn the_scoped_handlers_are_removed_even_by_an_unwind() {
-            let _g = original(libc::SIGTERM);
+        fn the_scoped_handlers_give_ctrl_c_back_even_by_an_unwind() {
+            let _g = original(libc::SIGINT);
             let unwound = std::panic::catch_unwind(|| {
                 let _caught = SignalsCaught::new();
-                assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+                assert_ne!(current(libc::SIGINT).sa_sigaction, libc::SIG_DFL);
                 std::panic::resume_unwind(Box::new(()));
             });
             assert!(unwound.is_err());
-            assert_eq!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+            assert_eq!(current(libc::SIGINT).sa_sigaction, libc::SIG_DFL);
         }
 
         #[test]
@@ -1436,6 +1477,41 @@ mod tests {
             assert!(!termination_requested());
             // the others are still caught
             assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_IGN);
+            remove_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
+        }
+
+        #[test]
+        fn only_a_sigterm_makes_the_end_hurry() {
+            let _g = original(libc::SIGHUP);
+            install_signal_handlers();
+            raise(libc::SIGHUP);
+            assert!(stop_requested() && !kill_requested());
+            raise(libc::SIGTERM);
+            assert!(kill_requested());
+        }
+
+        #[test]
+        fn an_ending_hdir_gives_only_the_interrupt_back() {
+            let _g = original(libc::SIGHUP);
+            let before = current(libc::SIGINT).sa_sigaction;
+            install_signal_handlers();
+            release_interrupt();
+            assert_eq!(current(libc::SIGINT).sa_sigaction, before);
+            raise(libc::SIGHUP);
+            raise(libc::SIGHUP);
+            assert!(stop_requested(), "caught, and still here");
+            assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_DFL);
+            remove_signal_handlers();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_DFL);
+        }
+
+        #[test]
+        fn a_hangup_ignored_at_start_stays_ignored_while_hdir_ends() {
+            let _g = original_as(libc::SIGHUP, libc::SIG_IGN);
+            install_signal_handlers();
+            release_interrupt();
+            assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
             remove_signal_handlers();
             assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
         }
