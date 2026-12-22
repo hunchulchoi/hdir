@@ -205,6 +205,10 @@ pub const FOLLOW_READY: &str = "hdir-follow-ready";
 /// `tail -F` (macOS) waits for it without a word.
 pub const FOLLOW_MISSING: &str = "hdir-follow-missing";
 
+/// The most bytes the follow starts with (the end of the file): a file with
+/// almost no newlines would send all of itself for its last 200 lines.
+pub const FOLLOW_FIRST_MAX: usize = 262_144;
+
 /// Wrap `cmd` so that it ends when the script's stdin closes (HDIR-252).
 /// sshd sends no SIGHUP when the local ssh is killed, so a quiet program
 /// would stay on the server until its next write hit EPIPE. The watcher holds
@@ -262,7 +266,8 @@ fn has_top_level_separator(cmd: &[u8]) -> bool {
     false
 }
 
-/// The remote command that follows `path` (`tail -F` of the last 200 lines).
+/// The remote command that follows `path` (`tail -F` of the last 200 lines,
+/// at most [`FOLLOW_FIRST_MAX`] bytes).
 /// It needs ssh's stdin to be a pipe that is held open and never written to:
 /// closing it is the stop signal, so nothing stays behind on the server
 /// whether ssh is killed, its stdin is closed or `tail` dies.
@@ -286,7 +291,18 @@ pub fn follow_cmd(path: &[u8]) -> Vec<u8> {
         // once tail is over its pid may be another process: the waiting
         // group must not signal it later (see `until_stdin_closes`)
         b"LC_ALL=C; export LC_ALL; ",
-        &until_stdin_closes(&cat(&[b"tail -n 200 -F -- ", &q])),
+        // the first output: the last 200 lines, but at most the last
+        // FOLLOW_FIRST_MAX bytes. The probe reads only the end of the file
+        // (`tail -c N`, `tail -n N`, `wc -c`: POSIX-ish, also BusyBox and
+        // BSD); its size then starts the follow (`tail -c SIZE -F`). If the
+        // probe fails or finds nothing, the lines are the fallback.
+        b"a='-n 200'; if [ -f ",
+        &q,
+        format!(" ]; then n=$(tail -c {FOLLOW_FIRST_MAX} -- ").as_bytes(),
+        &q,
+        b" 2>/dev/null | tail -n 200 | wc -c); n=$((n + 0)); \
+[ \"$n\" -gt 0 ] && a=\"-c $n\"; fi; ",
+        &until_stdin_closes(&cat(&[b"tail $a -F -- ", &q])),
     ]);
     cat(&[b"sh -c ", &sh_quote(&script)])
 }
@@ -1349,11 +1365,11 @@ mod tests {
     fn follow_cmd_has_the_wrapper_that_leaves_nothing_behind() {
         let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
         for part in [
-            "LC_ALL=C; export LC_ALL; exec 3<&0; ( exec tail -n 200 -F -- ",
+            "; exec 3<&0; ( exec tail $a -F -- ",
             " ) & p=$!; { while read -r x <&3; do :; done; kill $p; } >/dev/null 2>&1 & ",
             // tail is over: nothing may signal its pid any more
             "wait $p; r=$?; kill $c 2>/dev/null; exit $r",
-            "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; LC_ALL=C; export LC_ALL; exec 3",
+            "[ -e '/var/log/x.log' ] || echo hdir-follow-missing >&2; LC_ALL=C; export LC_ALL; ",
         ] {
             assert!(script.contains(part), "{part}: {script}");
         }
@@ -1414,9 +1430,29 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
     }
 
     #[test]
+    fn follow_cmd_caps_the_first_bytes_by_reading_only_the_end_of_the_file() {
+        let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
+        let cap = FOLLOW_FIRST_MAX.to_string();
+        // the end of the file only, then its last 200 lines, counted in bytes
+        assert!(
+            script.contains(&format!(
+                "tail -c {cap} -- '/var/log/x.log' 2>/dev/null | tail -n 200 | wc -c"
+            )),
+            "{script}"
+        );
+        // followed from that many bytes; the lines are the fallback
+        assert!(
+            script.contains("exec tail $a -F -- '/var/log/x.log'"),
+            "{script}"
+        );
+        assert!(script.contains("a='-n 200'"), "{script}");
+        assert!(script.contains("a=\"-c $n\""), "{script}");
+    }
+
+    #[test]
     fn follow_cmd_refuses_what_is_not_a_regular_readable_file_before_tail_starts() {
         let script = String::from_utf8(follow_script(b"/var/log/x.log")).unwrap();
-        let tail = script.find("tail ").unwrap();
+        let tail = script.find("tail -c").unwrap();
         for (test, code) in [("[ -e ", FOLLOW_NOT_FILE), ("[ ! -r ", FOLLOW_NOT_READABLE)] {
             let at = script
                 .find(test)
@@ -1473,7 +1509,10 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             f.write_all(b"three\n").unwrap();
             assert_eq!(read_exactly(&mut out, 6), "three\n");
             drop(child.stdin.take());
-            assert!(child.wait().is_ok(), "ends when stdin closes");
+            assert!(
+                wait_within(&mut child, 20).is_some(),
+                "ends when stdin closes"
+            );
             let mut err = String::new();
             child
                 .stderr
@@ -1499,7 +1538,9 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let text = format!(
-                "#!/bin/sh\necho $$ > '{}'\n{body}\n",
+                // the size probe of the first output also calls `tail`
+                "#!/bin/sh\ncase \" $* \" in *\" -F \"*) ;; *) exit 0;; esac\n\
+                 echo $$ > '{}'\n{body}\n",
                 dir.join("pid").display()
             );
             crate::testutil::write_script(&bin.join("tail"), &text);
@@ -1671,14 +1712,73 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             std::fs::write(&p, "first\n").unwrap();
             assert_eq!(read_exactly(child.stdout.as_mut().unwrap(), 6), "first\n");
             drop(child.stdin.take());
-            child.wait().unwrap();
+            wait_within(&mut child, 20);
+        }
+
+        #[test]
+        fn a_huge_file_without_newlines_sends_only_the_last_bytes_and_still_follows() {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("one long line.log");
+            let mut body = vec![b'a'; FOLLOW_FIRST_MAX * 4];
+            let n = body.len();
+            body[n - 3..].copy_from_slice(b"xyz");
+            std::fs::write(&p, &body).unwrap();
+            let mut child = start(&p);
+            let mut out = child.stdout.take().unwrap();
+            let first = read_exactly(&mut out, FOLLOW_FIRST_MAX);
+            assert!(first.ends_with("aaxyz"), "the end of the file");
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(b"\nnext\n").unwrap();
+            // nothing more was sent before this
+            assert_eq!(read_exactly(&mut out, 6), "\nnext\n");
+            drop(child.stdin.take());
+            wait_within(&mut child, 20);
+        }
+
+        #[test]
+        fn a_normal_file_still_starts_with_its_last_200_lines() {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("it's 한글.log");
+            let all: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+            std::fs::write(&p, &all).unwrap();
+            let want: String = (101..=300).map(|i| format!("line {i}\n")).collect();
+            let mut child = start(&p);
+            let mut out = child.stdout.take().unwrap();
+            assert_eq!(read_exactly(&mut out, want.len()), want);
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(b"more\n").unwrap();
+            assert_eq!(read_exactly(&mut out, 5), "more\n");
+            drop(child.stdin.take());
+            wait_within(&mut child, 20);
+        }
+
+        #[test]
+        fn an_empty_file_starts_and_a_missing_probe_says_nothing_on_stderr() {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("empty.log");
+            std::fs::write(&p, "").unwrap();
+            let mut child = start(&p);
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(b"hi\n").unwrap();
+            assert_eq!(read_exactly(child.stdout.as_mut().unwrap(), 3), "hi\n");
+            drop(child.stdin.take());
+            wait_within(&mut child, 20);
+            let mut err = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            assert_eq!(err.lines().next(), Some(FOLLOW_READY), "{err}");
+            assert!(!err.contains("tail:"), "{err}");
         }
 
         #[test]
         fn a_folder_is_refused_with_its_own_code_and_an_unreadable_file_too() {
             let t = tempfile::tempdir().unwrap();
             let mut child = start(t.path());
-            assert_eq!(child.wait().unwrap().code(), Some(FOLLOW_NOT_FILE));
+            assert_eq!(wait_within(&mut child, 20), Some(FOLLOW_NOT_FILE));
             let mut err = String::new();
             child
                 .stderr
@@ -1694,7 +1794,7 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
             std::fs::set_permissions(&p, none).unwrap();
             // root reads everything: there it would be followed
             if std::fs::File::open(&p).is_err() {
-                let code = start(&p).wait().unwrap().code();
+                let code = wait_within(&mut start(&p), 20);
                 assert_eq!(code, Some(FOLLOW_NOT_READABLE));
             }
         }
