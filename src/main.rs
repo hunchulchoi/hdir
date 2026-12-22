@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     let result = run_app(&mut app);
     let code = startup::finish_as(
         Leave::Asked,
-        &term::stop_requested,
+        &term::kill_requested,
         &mut app,
         cwd_file.as_deref(),
         result,

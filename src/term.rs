@@ -193,6 +193,8 @@ fn keys_supported() -> bool {
 static STOP_TERM: AtomicBool = AtomicBool::new(false);
 /// A SIGINT came (a `kill -INT`, or a Ctrl+C meant for a child).
 static STOP_INT: AtomicBool = AtomicBool::new(false);
+/// A SIGTERM came (the system shuts down, a `kill`).
+static STOP_KILL: AtomicBool = AtomicBool::new(false);
 
 /// Must hdir end? A termination signal came, or the terminal is gone.
 pub fn termination_requested() -> bool {
@@ -210,12 +212,21 @@ pub(crate) fn terminate_signalled() -> bool {
     STOP_TERM.load(Ordering::SeqCst)
 }
 
+/// Has a SIGTERM come? A SIGKILL may follow soon, so the end hurries. After a
+/// SIGHUP or a terminal that is gone nobody waits for hdir.
+pub fn kill_requested() -> bool {
+    STOP_KILL.load(Ordering::SeqCst)
+}
+
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     // only atomic stores: async-signal-safe
     if sig == libc::SIGINT {
         STOP_INT.store(true, Ordering::SeqCst);
     } else {
+        if sig == libc::SIGTERM {
+            STOP_KILL.store(true, Ordering::SeqCst);
+        }
         STOP_TERM.store(true, Ordering::SeqCst);
     }
 }
@@ -284,7 +295,7 @@ fn put_back(sig: libc::c_int, old: &libc::sigaction) {
 /// hdir is ending: give only SIGINT back, so that Ctrl+C still cuts the wait
 /// short. A closed terminal often sends more than one SIGHUP: one that ended
 /// hdir now would leave the temporary files of a stopped copy behind. The
-/// quit steps look at [`stop_requested`] and hurry instead.
+/// quit steps look at [`kill_requested`] and hurry instead.
 #[cfg(unix)]
 pub fn release_interrupt() {
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1407,6 +1418,7 @@ mod tests {
         fn forget_all() {
             STOP_INT.store(false, Ordering::SeqCst);
             STOP_TERM.store(false, Ordering::SeqCst);
+            STOP_KILL.store(false, Ordering::SeqCst);
         }
 
         fn raise(sig: libc::c_int) {
@@ -1467,6 +1479,16 @@ mod tests {
             assert_ne!(current(libc::SIGTERM).sa_sigaction, libc::SIG_IGN);
             remove_signal_handlers();
             assert_eq!(current(libc::SIGHUP).sa_sigaction, libc::SIG_IGN);
+        }
+
+        #[test]
+        fn only_a_sigterm_makes_the_end_hurry() {
+            let _g = original(libc::SIGHUP);
+            install_signal_handlers();
+            raise(libc::SIGHUP);
+            assert!(stop_requested() && !kill_requested());
+            raise(libc::SIGTERM);
+            assert!(kill_requested());
         }
 
         #[test]

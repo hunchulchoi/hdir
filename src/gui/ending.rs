@@ -28,7 +28,7 @@ impl Session {
         }
     }
 
-    /// What says that hdir was told to go (a signal): the end then hurries,
+    /// What says that hdir may be killed soon (a SIGTERM): the end then hurries,
     /// see [`startup::finish_as`].
     pub fn hurried_by(mut self, stopped: fn() -> bool) -> Self {
         self.stopped = stopped;
@@ -401,7 +401,7 @@ mod tests {
         // our own exit (a quit, no working picture, an error): as ever
         assert_eq!(outside_end(true, false), (None, Leave::Asked));
         assert_eq!(outside_end(true, true), (None, Leave::Asked));
-        // a signal: `hurried_by` sets the limits (Ctrl+C has the normal ones)
+        // a signal keeps the normal limits, but for a SIGTERM (`hurried_by`)
         assert_eq!(outside_end(false, true), (Some(true), Leave::Asked));
         // Quit in the Dock, log-out
         assert_eq!(outside_end(false, false), (Some(false), Leave::Unasked));

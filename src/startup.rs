@@ -155,25 +155,25 @@ macro_rules! say {
 /// How hdir was ended, which sets how long the end may take.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Leave {
-    /// A quit key, the window's close, Ctrl+C or an error.
+    /// A quit key, the window's close, Ctrl+C or an error. A terminal that
+    /// is gone (SIGHUP) too: nobody waits for hdir then, and an edit that was
+    /// saved is worth the time its upload takes.
     Asked,
-    /// Ended from outside with no question (SIGTERM, SIGHUP, a terminal that
-    /// is gone; macOS: Quit in the Dock, log-out): the system waits, with
-    /// nothing on screen.
+    /// Ended from outside by who will not wait long (SIGTERM; macOS: Quit in
+    /// the Dock, log-out).
     Unasked,
 }
 
 /// All an [`Leave::Unasked`] end waits for jobs and uploads together. The
-/// saves before them have their own limits (about 11 s if none answers).
+/// saves before them have their own limits (about 14 s if none answers).
 #[cfg(not(test))]
 pub const UNASKED_WAIT: Duration = Duration::from_secs(10);
 /// Tests wait it out.
 #[cfg(test)]
 pub const UNASKED_WAIT: Duration = Duration::from_millis(1500);
 
-/// How long the end waits for the cwd file; the second when it hurries.
-const CWD_WAIT: Duration = Duration::from_secs(10);
-const CWD_WAIT_HURRIED: Duration = Duration::from_secs(2);
+/// How long the end waits for the cwd file.
+const CWD_WAIT: Duration = Duration::from_secs(5);
 
 /// What the quit steps work on.
 struct Quit<'a> {
@@ -181,8 +181,7 @@ struct Quit<'a> {
     cwd_file: Option<&'a Path>,
     /// How the run ended, until the `result` step reports it.
     result: anyhow::Result<()>,
-    /// Has hdir been told to go (a signal, the terminal gone)? It may come
-    /// while an [`Leave::Asked`] end waits, which then hurries too.
+    /// Has hdir been told to hurry (a SIGTERM)? It may come while an [`Leave::Asked`] end waits, which then hurries too.
     stopped: &'a dyn Fn() -> bool,
     /// When a hurried end stops waiting.
     by: Option<Instant>,
@@ -207,27 +206,22 @@ const ZOXIDE_WAIT: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const ZOXIDE_WAIT: Duration = Duration::from_millis(1500);
 
-/// The quit steps in order. An unasked end writes the cwd file before it
-/// waits for anything that can take long: the system may not let it finish.
-fn steps(leave: Leave) -> Vec<Step> {
-    let mut steps: Vec<Step> = vec![
+/// The quit steps in order. The cwd file is written before anything that can
+/// take long: hdir may not be let finish.
+fn steps() -> Vec<Step> {
+    vec![
         ("abort", abort),
         ("visits", visits),
         ("favorites", favorites),
         ("aliases", aliases),
         ("place", place),
+        ("cwd", cwd),
         ("zoxide", zoxide),
         ("jobs", jobs),
         ("notices", notices),
         ("uploads", uploads),
         ("result", report),
-    ];
-    let cwd: Step = ("cwd", cwd);
-    match leave {
-        Leave::Asked => steps.push(cwd),
-        Leave::Unasked => steps.insert(5, cwd),
-    }
-    steps
+    ]
 }
 
 /// Run every step: one that panics fails the exit code, not the others.
@@ -354,14 +348,9 @@ fn report(q: &mut Quit) {
 
 fn cwd(q: &mut Quit) {
     let Some(path) = q.cwd_file else { return };
-    let limit = if q.by.is_some() || (q.stopped)() {
-        CWD_WAIT_HURRIED
-    } else {
-        CWD_WAIT
-    };
     // on a thread: its disk may not answer
     let (file, dir) = (path.to_path_buf(), q.app.exit_cwd().map(Path::to_path_buf));
-    if let Err(e) = crate::restore::save_within(limit, move || {
+    if let Err(e) = crate::restore::save_within(CWD_WAIT, move || {
         cli::write_cwd_file(&file, dir.as_deref()).map_err(|e| e.to_string())
     }) {
         say!("hdir: --cwd-file {}: {e}", path.display());
@@ -377,7 +366,7 @@ pub fn finish(app: &mut App, cwd_file: Option<&Path>, result: anyhow::Result<()>
 }
 
 /// [`finish`], within the limits of `leave`. Once `stopped` says so (see
-/// [`crate::term::stop_requested`]) it is an [`Leave::Unasked`] end, from the
+/// [`crate::term::kill_requested`]) it is an [`Leave::Unasked`] end, from the
 /// start or from the middle of the wait for uploads (the one for jobs is
 /// short anyway).
 pub fn finish_as(
@@ -399,7 +388,7 @@ pub fn finish_as(
         by: None,
         ok: true,
     };
-    run_steps(&mut q, &steps(leave));
+    run_steps(&mut q, &steps());
     u8::from(!q.ok)
 }
 
@@ -550,7 +539,7 @@ mod tests {
             app.flush_visits(Duration::from_secs(30));
             let saved = crate::frecency::load(cfg.path()).db;
             let counts: Vec<f64> = saved.entries().iter().map(|e| e.count).collect();
-            assert_eq!(counts, [1.0], "{}", names(leave).join(" "));
+            assert_eq!(counts, [1.0], "{leave:?}");
         }
     }
 
@@ -656,34 +645,11 @@ mod tests {
 
     // ---- HDIR-280: the quit steps ----
 
-    fn names(leave: Leave) -> Vec<&'static str> {
-        steps(leave).iter().map(|s| s.0).collect()
-    }
-
     #[test]
-    fn an_asked_end_keeps_its_order() {
+    fn an_end_writes_everything_quick_before_it_waits() {
+        let names: Vec<_> = steps().iter().map(|s| s.0).collect();
         assert_eq!(
-            names(Leave::Asked),
-            [
-                "abort",
-                "visits",
-                "favorites",
-                "aliases",
-                "place",
-                "zoxide",
-                "jobs",
-                "notices",
-                "uploads",
-                "result",
-                "cwd"
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unasked_end_writes_everything_quick_before_it_waits() {
-        assert_eq!(
-            names(Leave::Unasked),
+            names,
             [
                 "abort",
                 "visits",
@@ -705,10 +671,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let out = t.path().join("cwd.txt");
         let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
-        let cwd = *steps(Leave::Asked)
-            .iter()
-            .find(|s| s.0 == "cwd")
-            .expect("the cwd step");
+        let cwd = *steps().iter().find(|s| s.0 == "cwd").expect("the cwd step");
         let mut q = Quit {
             app: &mut app,
             cwd_file: Some(&out),
@@ -747,11 +710,16 @@ mod tests {
         assert_eq!(hurry(&mut by, &|| false), first);
     }
 
-    /// An app with an upload that never ends.
-    fn uploading(dir: &Path) -> (App, impl Sized) {
-        let mut app = App::new(dir.to_path_buf(), dir.to_path_buf());
-        let hold = app.upload_that_hangs();
-        (app, hold)
+    #[test]
+    fn a_closed_terminal_gives_an_upload_its_time() {
+        // longer than a hurried end would wait
+        let t = tempfile::tempdir().unwrap();
+        let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+        app.upload_that_ends_after(UNASKED_WAIT * 2);
+        let began = Instant::now();
+        let code = finish_as(Leave::Asked, &|| false, &mut app, None, Ok(()));
+        assert_eq!(code, 0, "uploaded");
+        assert!(began.elapsed() >= UNASKED_WAIT * 2);
     }
 
     #[test]
@@ -760,7 +728,8 @@ mod tests {
         for after in [Duration::ZERO, Duration::from_millis(300)] {
             let t = tempfile::tempdir().unwrap();
             let out = t.path().join("cwd.txt");
-            let (mut app, _hold) = uploading(t.path());
+            let mut app = App::new(t.path().to_path_buf(), t.path().to_path_buf());
+            app.upload_that_ends_after(Duration::from_secs(3600));
             let began = Instant::now();
             let stopped = || began.elapsed() >= after;
             let code = finish_as(Leave::Asked, &stopped, &mut app, Some(&out), Ok(()));

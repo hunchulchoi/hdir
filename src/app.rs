@@ -11295,10 +11295,18 @@ impl App {
         }
     }
 
-    /// Tests: an upload that is never done while the returned value lives.
+    /// Tests: an upload that is done after `time`.
     #[cfg(test)]
-    pub(crate) fn upload_that_hangs(&mut self) -> impl Sized + use<> {
+    pub(crate) fn upload_that_ends_after(&mut self, time: Duration) {
         let (tx, rx) = mpsc::channel::<UploadDone>();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            let _ = tx.send(UploadDone {
+                result: Ok(()),
+                unchanged: false,
+                kept: None,
+            });
+        });
         self.uploads.push(Upload {
             rx,
             name: "a b.txt".into(),
@@ -11311,7 +11319,6 @@ impl App {
             edited: true,
             editor_status: String::new(),
         });
-        tx
     }
 
     /// The quit path of `main`: wait for uploads, print the report to `err`

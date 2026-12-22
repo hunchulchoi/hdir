@@ -128,8 +128,8 @@ pub fn run(session: &mut Session, fonts: LoadedFonts) -> anyhow::Result<()> {
         error: None,
     };
     let ran = event_loop.run_app(&mut gui);
-    // the wait for uploads after this can be cut short by Ctrl+C; a kill or a
-    // hangup makes it hurry (an unwind out of the loop drops it too)
+    // the wait for uploads after this can be cut short by Ctrl+C; a
+    // SIGTERM makes it hurry (an unwind out of the loop drops it too)
     gui.caught = None;
     ran?;
     gui.error.map_or(Ok(()), Err)

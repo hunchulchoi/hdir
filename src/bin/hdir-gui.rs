@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         Prepared::Exit(code) => return ExitCode::from(code),
     };
     let startup::Launch { app, cwd_file } = *launch;
-    let mut session = Session::new(app, cwd_file).hurried_by(term::stop_requested);
+    let mut session = Session::new(app, cwd_file).hurried_by(term::kill_requested);
     // a panic in the window code is an error like any other, so the quit
     // steps (favourites, uploads, the cwd file) still run
     let result = hdir::gui::guard::guarded(|| run(&mut session));
