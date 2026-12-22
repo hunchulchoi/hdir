@@ -9084,12 +9084,15 @@ impl App {
                 }
             }
             if let Some(w) = current {
-                // (also when the read had been given up: here is its answer,
-                // and the read that took its place is not waited for)
+                // (also when the read had been given up: here is its answer.
+                // The read that took its place is not waited for, unless
+                // the answer is an error: that one may do better)
                 if st.wanted.as_ref() == Some(&path) {
                     st.requested = true;
-                    st.wanted_worker = None;
                     st.answered = w;
+                    if st.wanted_worker == Some(w) || !matches!(result, Preview::Error(_)) {
+                        st.wanted_worker = None;
+                    }
                 }
                 st.shown = Some((path, result));
                 changed = true;

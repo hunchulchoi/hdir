@@ -972,16 +972,25 @@ mod app_tests {
     #[test]
     fn a_second_read_that_hangs_after_the_late_answer_is_not_replaced() {
         let (_t, mut app, probe) = setup(&["a.txt"]);
-        two_reads(&mut app, &probe, true);
+        // (as for a remote file: nothing is kept)
+        app.preview.cache = super::PreviewCache::new(0, 0);
+        two_reads(&mut app, &probe, false);
         every_read_is_overdue(&mut app);
         for _ in 0..10 {
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(probe.count("a.txt"), 2);
-        // it may still do better
-        probe.release();
-        wait_until_slow(&mut app, "the content", |a| shows(a, "a.txt"));
+    }
+
+    #[test]
+    fn a_late_error_is_not_the_last_word_when_the_second_read_hangs_too() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        two_reads(&mut app, &probe, true);
+        assert!(matches!(app.preview_shown(), Some(Preview::Error(_))));
+        every_read_is_overdue(&mut app);
+        wait_until_slow(&mut app, "a third read", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 3"));
     }
 
     /// Which read of the file is shown.
