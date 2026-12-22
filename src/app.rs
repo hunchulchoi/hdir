@@ -1043,7 +1043,7 @@ pub struct PreviewState {
     /// Finished previews of local files, keyed by path + size + time.
     pub(crate) cache: PreviewCache,
     /// Reads the neighbours of the cursor while the screen is idle.
-    preloader: Preloader,
+    pub(crate) preloader: Preloader,
     /// The cursor must have rested this long before a read-ahead starts
     /// (holding an arrow key must not read every file passed).
     pub ahead_delay: Duration,
@@ -1055,6 +1055,8 @@ pub struct PreviewState {
     pub(crate) clock_ahead: Duration,
     /// The worker reading `wanted`, while it runs.
     wanted_worker: Option<u64>,
+    /// The newest read whose answer was taken: an older one is out of date.
+    answered: u64,
     /// Results with another id are stale and dropped.
     latest_id: u64,
     shown: Option<(PreviewTarget, Preview)>,
@@ -1087,6 +1089,7 @@ impl PreviewState {
             #[cfg(test)]
             clock_ahead: Duration::ZERO,
             wanted_worker: None,
+            answered: 0,
             latest_id: 0,
             shown: None,
             tx,
@@ -9056,29 +9059,40 @@ impl App {
         }
         let mut changed = false;
         while let Ok((id, path, result, key, read)) = st.rx.try_recv() {
-            let ahead = match read {
+            let reader = match read {
                 PreviewRead::Ahead(r) => {
                     st.preloader.finish(r);
-                    true
+                    None
                 }
                 PreviewRead::Shown(w) => {
                     st.workers.finish(w);
-                    false
+                    Some(w)
                 }
             };
-            if let Some(k) = key
-                && !matches!(result, Preview::Error(_))
-            {
-                st.cache.put(k, result.clone());
+            let current = reader.filter(|_| id == st.latest_id);
+            if current.is_some_and(|w| w <= st.answered) {
+                continue; // a read that was given up, and a newer one has answered
             }
-            // answered already, by a read that had been given up or its successor
-            let again = st.requested && st.wanted_worker.is_none();
-            if !ahead && id == st.latest_id && !(again && matches!(result, Preview::Error(_))) {
-                // (also when the read had been given up: here is its answer,
-                // and the read that took its place is not waited for)
+            if let Some(k) = key {
+                if matches!(result, Preview::Error(_)) {
+                    if current.is_some() {
+                        st.cache.remove(&k); // an older answer: no longer so
+                    }
+                } else if current.is_some() || !st.cache.contains(&k) {
+                    // (a read for an earlier position may be the older one)
+                    st.cache.put(k, result.clone());
+                }
+            }
+            if let Some(w) = current {
+                // (also when the read had been given up: here is its answer.
+                // The read that took its place is not waited for, unless
+                // the answer is an error: that one may do better)
                 if st.wanted.as_ref() == Some(&path) {
                     st.requested = true;
-                    st.wanted_worker = None;
+                    st.answered = w;
+                    if st.wanted_worker == Some(w) || !matches!(result, Preview::Error(_)) {
+                        st.wanted_worker = None;
+                    }
                 }
                 st.shown = Some((path, result));
                 changed = true;

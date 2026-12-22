@@ -213,9 +213,7 @@ impl PreviewCache {
         if matches!(preview, Preview::Error(_)) || bytes > self.max_bytes {
             return;
         }
-        if let Some((_, old, _)) = self.map.remove(&key) {
-            self.bytes -= old;
-        }
+        self.remove(&key);
         self.clock += 1;
         self.map.insert(key, (preview, bytes, self.clock));
         self.bytes += bytes;
@@ -228,9 +226,13 @@ impl PreviewCache {
             else {
                 break;
             };
-            if let Some((_, b, _)) = self.map.remove(&oldest) {
-                self.bytes -= b;
-            }
+            self.remove(&oldest);
+        }
+    }
+
+    pub fn remove(&mut self, key: &CacheKey) {
+        if let Some((_, bytes, _)) = self.map.remove(key) {
+            self.bytes -= bytes;
         }
     }
 }
@@ -244,13 +246,14 @@ pub struct Candidate {
 
 /// Read-ahead bookkeeping: one read at a time, nothing tried twice for the
 /// same cursor position (a failed read is not cached, so it must not loop).
-/// A read past its deadline is given up once, so a hung file does not stop
-/// read-ahead, and that file is skipped until its read ends; while a given
-/// up read still runs, a second hung one waits (at most 2 threads).
+/// A read past its deadline is given up, so a hung file does not stop
+/// read-ahead, and that file is skipped until its read ends. At most
+/// [`MAX_ABANDONED`] given up reads are left behind; one more that hangs is
+/// waited for.
 #[derive(Debug, Default)]
 pub struct Preloader {
     running: Option<(u64, Instant, CacheKey)>,
-    abandoned: Option<(u64, CacheKey)>,
+    abandoned: Vec<(u64, CacheKey)>,
     next: u64,
     tried: Vec<CacheKey>,
 }
@@ -259,9 +262,9 @@ impl Preloader {
     /// Nothing can start now, whatever the candidates are: a read runs that
     /// is not given up yet, or cannot be.
     pub fn busy(&self, now: Instant) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|(_, deadline, _)| self.abandoned.is_some() || now < *deadline)
+        self.running.as_ref().is_some_and(|(_, deadline, _)| {
+            self.abandoned.len() >= MAX_ABANDONED || now < *deadline
+        })
     }
 
     /// The first candidate to read now with its read id, marking it
@@ -277,26 +280,31 @@ impl Preloader {
         if self.busy(now) {
             return None;
         }
-        if let Some((id, _, key)) = &self.running {
-            self.abandoned = Some((*id, key.clone()));
-            self.running = None;
+        if let Some((id, _, key)) = self.running.take() {
+            self.abandoned.push((id, key));
         }
-        let hung = self.abandoned.as_ref().map(|(_, k)| k);
-        let c = cands.iter().find(|c| {
-            !cache.contains(&c.key) && !self.tried.contains(&c.key) && hung != Some(&c.key)
-        })?;
+        let hung = |key: &CacheKey| self.abandoned.iter().any(|(_, k)| k == key);
+        let c = cands
+            .iter()
+            .find(|c| !cache.contains(&c.key) && !self.tried.contains(&c.key) && !hung(&c.key))?;
         self.next += 1;
         self.running = Some((self.next, now + limit, c.key.clone()));
         self.tried.push(c.key.clone());
         Some((self.next, c.clone()))
     }
 
+    /// How many reads were started so far.
+    #[cfg(test)]
+    pub fn started(&self) -> u64 {
+        self.next
+    }
+
     /// The read `id` reported back.
     pub fn finish(&mut self, id: u64) {
         if self.running.as_ref().is_some_and(|(r, _, _)| *r == id) {
             self.running = None;
-        } else if self.abandoned.as_ref().is_some_and(|(a, _)| *a == id) {
-            self.abandoned = None;
+        } else {
+            self.abandoned.retain(|(a, _)| *a != id);
         }
     }
 
@@ -534,12 +542,10 @@ mod tests {
         assert!(p.next(&[cand("b")], &c, now + STUCK / 2, STUCK).is_none());
         let (second, got) = p.next(&[cand("b")], &c, now + STUCK, STUCK).unwrap();
         assert_eq!(got.path, PathBuf::from("/d/b"));
-        // only one read-ahead is ever abandoned: a second stuck one waits
+        // the first one reports late: the running one stays
         p.reset();
-        assert!(p.next(&[cand("c")], &c, now + STUCK * 3, STUCK).is_none());
-        // the first one reports late: its place frees, the running one stays
         p.finish(stuck);
-        assert!(p.next(&[cand("c")], &c, now + STUCK * 3, STUCK).is_some());
+        assert!(p.next(&[cand("c")], &c, now + STUCK, STUCK).is_none());
         p.finish(second);
     }
 
@@ -565,6 +571,30 @@ mod tests {
     }
 
     #[test]
+    fn read_ahead_goes_on_after_two_reads_that_never_end() {
+        let cand = |n: &str| Candidate {
+            path: PathBuf::from(n),
+            key: key(n, 1, 1),
+        };
+        let c = PreviewCache::new(8, 1 << 20);
+        let mut p = Preloader::default();
+        let mut now = t0();
+        for n in ["a", "b", "c", "d"] {
+            assert!(p.next(&[cand(n)], &c, now, STUCK).is_some(), "{n}");
+            now += STUCK * 2;
+        }
+        // the threads stay bounded: one running, three given up
+        assert!(p.next(&[cand("e")], &c, now, STUCK).is_none());
+        // none of the hung files is tried again
+        p.reset();
+        p.finish(4);
+        let hung = [cand("a"), cand("b"), cand("c")];
+        assert!(p.next(&hung, &c, now, STUCK).is_none());
+        p.finish(2);
+        assert_eq!(p.next(&hung, &c, now, STUCK).unwrap().1.path, hung[1].path);
+    }
+
+    #[test]
     fn read_ahead_is_busy_exactly_while_no_read_can_start() {
         let cand = |n: &str| Candidate {
             path: PathBuf::from(n),
@@ -576,11 +606,16 @@ mod tests {
         assert!(!p.busy(now));
         let (a, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
         assert!(p.busy(now) && !p.busy(late), "until it may be given up");
-        p.next(&[cand("b")], &c, late, STUCK).unwrap();
-        assert!(p.busy(late + STUCK * 2), "a second one is waited for");
-        assert!(p.next(&[cand("c")], &c, late + STUCK * 2, STUCK).is_none());
+        let mut now = late;
+        for n in ["b", "c", "d"] {
+            assert!(!p.busy(now));
+            p.next(&[cand(n)], &c, now, STUCK).unwrap();
+            now += STUCK * 2;
+        }
+        assert!(p.busy(now), "the places for given up reads are taken");
+        assert!(p.next(&[cand("e")], &c, now, STUCK).is_none());
         p.finish(a);
-        assert!(p.busy(late) && !p.busy(late + STUCK * 2));
+        assert!(p.busy(now - STUCK * 2) && !p.busy(now));
     }
 
     #[test]
@@ -630,8 +665,9 @@ mod app_tests {
     }
 
     impl Probe {
-        /// Threads are bounded by the slots, the given-up reads and the one
-        /// read-ahead (it runs beside the slots once a preview is shown).
+        /// Threads are bounded by the slots, the given-up reads and, in the
+        /// tests that ask, one read-ahead (it runs beside the slots once a
+        /// preview is shown; up to [`super::MAX_ABANDONED`] more may hang).
         fn max_threads(&self) -> usize {
             self.max_in_flight.load(Ordering::SeqCst)
         }
@@ -651,18 +687,20 @@ mod app_tests {
         }
         fn run(&self, p: &std::path::Path) -> Preview {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            *self.calls.lock().unwrap().entry(name.clone()).or_default() += 1;
+            // (which read hangs is settled together with its number)
+            let (nth, once) = {
+                let mut calls = self.calls.lock().unwrap();
+                let mut hold = self.hold_once.lock().unwrap();
+                let once = hold.iter().position(|n| *n == name);
+                let once = once.map(|i| hold.remove(i)).is_some();
+                let n = calls.entry(name.clone()).or_default();
+                *n += 1;
+                (*n, once)
+            };
             self.entered.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
             let _leaving = Leaving(&self.in_flight);
-            let once = {
-                let mut h = self.hold_once.lock().unwrap();
-                h.iter()
-                    .position(|n| *n == name)
-                    .map(|i| h.remove(i))
-                    .is_some()
-            };
             while once && !self.released.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -677,7 +715,7 @@ mod app_tests {
                 return Preview::Error("first try fails".into());
             }
             Preview::Text {
-                lines: vec![format!("content of {name}")],
+                lines: vec![format!("content of {name}"), format!("read {nth}")],
                 truncated: false,
             }
         }
@@ -934,29 +972,112 @@ mod app_tests {
     #[test]
     fn a_second_read_that_hangs_after_the_late_answer_is_not_replaced() {
         let (_t, mut app, probe) = setup(&["a.txt"]);
-        two_reads(&mut app, &probe, true);
+        // (as for a remote file: nothing is kept)
+        app.preview.cache = super::PreviewCache::new(0, 0);
+        two_reads(&mut app, &probe, false);
         every_read_is_overdue(&mut app);
         for _ in 0..10 {
             app.tick();
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(probe.count("a.txt"), 2);
-        // it may still do better
-        probe.release();
-        wait_until_slow(&mut app, "the content", |a| shows(a, "a.txt"));
     }
 
     #[test]
-    fn a_second_read_that_fails_does_not_take_the_late_answer_away() {
+    fn a_late_error_is_not_the_last_word_when_the_second_read_hangs_too() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        two_reads(&mut app, &probe, true);
+        assert!(matches!(app.preview_shown(), Some(Preview::Error(_))));
+        every_read_is_overdue(&mut app);
+        wait_until_slow(&mut app, "a third read", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 3"));
+    }
+
+    /// Which read of the file is shown.
+    fn shown_read(app: &App) -> Option<String> {
+        match app.preview_shown() {
+            Some(Preview::Text { lines, .. }) => lines.last().cloned(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_newer_read_that_fails_replaces_the_late_answer_of_the_older_one() {
+        // (the file may have been removed in between)
         let (_t, mut app, probe) = setup(&["a.txt"]);
         two_reads(&mut app, &probe, false);
-        assert!(shows(&app, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 1"));
         probe.fail_first.lock().unwrap().push("a.txt".into());
         probe.release();
         wait_until_slow(&mut app, "both reads ended", |a| {
             a.preview.workers.running() == 0 && a.preview.workers.abandoned() == 0
         });
-        assert!(shows(&app, "a.txt"));
+        assert!(matches!(app.preview_shown(), Some(Preview::Error(_))));
+    }
+
+    #[test]
+    fn an_older_answer_does_not_replace_a_newer_one() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt"]);
+        app.preview.ahead_delay = Duration::from_secs(3600);
+        deadlines_by_hand(&mut app);
+        probe.fail_first_hold("a.txt"); // only the first read hangs
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "the first read", |_| probe.count("a.txt") == 1);
+        every_read_is_overdue(&mut app);
+        wait_until_slow(&mut app, "the second answer", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 2"));
+        probe.release();
+        wait_until_slow(&mut app, "the first read ended", |a| {
+            a.preview.workers.abandoned() == 0
+        });
+        assert_eq!(shown_read(&app).as_deref(), Some("read 2"));
+        // nor in the cache
+        cursor_to(&mut app, "b.txt");
+        wait_until_slow(&mut app, "b", |a| shows(a, "b.txt"));
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "a again", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 2"));
+    }
+
+    #[test]
+    fn an_older_answer_does_not_replace_a_newer_one_in_the_cache() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt"]);
+        app.preview.ahead_delay = Duration::from_secs(3600);
+        deadlines_by_hand(&mut app);
+        probe.fail_first_hold("a.txt"); // only the first read hangs
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "the first read", |_| probe.count("a.txt") == 1);
+        // the cursor goes away and comes back: another request
+        cursor_to(&mut app, "b.txt");
+        wait_until_slow(&mut app, "b", |a| shows(a, "b.txt"));
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "the second answer", |a| shows(a, "a.txt"));
+        probe.release();
+        wait_until_slow(&mut app, "the first read ended", |a| {
+            a.preview.workers.running() == 0
+        });
+        cursor_to(&mut app, "b.txt");
+        wait_until_slow(&mut app, "b again", |a| shows(a, "b.txt"));
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "a again", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 2"));
+    }
+
+    #[test]
+    fn content_that_an_error_replaced_does_not_come_back_from_the_cache() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt"]);
+        app.preview.ahead_delay = Duration::from_secs(3600);
+        two_reads(&mut app, &probe, false);
+        probe.fail_first.lock().unwrap().push("a.txt".into());
+        probe.release();
+        wait_until_slow(&mut app, "the error", |a| {
+            matches!(a.preview_shown(), Some(Preview::Error(_)))
+        });
+        cursor_to(&mut app, "b.txt");
+        wait_until_slow(&mut app, "b", |a| shows(a, "b.txt"));
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "a again", |a| shows(a, "a.txt"));
+        assert_eq!(shown_read(&app).as_deref(), Some("read 3"));
     }
 
     #[test]
@@ -972,10 +1093,8 @@ mod app_tests {
         key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
         key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
         wait_until_slow(&mut app, "the hit of the popup", |a| shows(a, "a.txt"));
-        for _ in 0..10 {
-            app.tick();
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        app.tick();
+        assert_eq!(app.preview.preloader.started(), 0);
         assert_eq!((probe.count("c.txt"), probe.count("e.txt")), (0, 0));
         // back in the panel it goes on
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
