@@ -649,8 +649,9 @@ pub type PlaceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// How long `cd` waits for its look-up before it goes on without it.
 const CD_WAIT: Duration = Duration::from_millis(150);
-/// `cd` look-ups running at once, replaced ones that still hang included (a
-/// dead drive never piles up threads); a further one is refused.
+/// `cd` and goto look-ups running at once, given-up ones that still hang
+/// included (a dead drive never piles up threads); a further one is refused.
+/// Those on this machine and those on servers are counted apart.
 const CD_LOOKUPS: usize = 4;
 
 /// Looks up where the path typed for `cd` leads (from a folder); a test can
@@ -794,6 +795,8 @@ struct RunJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FetchPurpose {
     Edit,
+    /// [`Edit`](Self::Edit) asked from the viewer of that file.
+    ViewerEdit,
     Rule(AssocRule),
     System,
 }
@@ -804,6 +807,57 @@ struct RemoteEditCtx {
     session: Arc<RemoteSession>,
     remote: PathBuf,
     copy: EditCopy,
+}
+
+/// The editor on a downloaded copy, waiting for the terminal: a worker's
+/// answer queued it, so it waits for the windows to close (see
+/// [`App::has_pending_edit`]). Its own slot, so that an edit asked for by a
+/// key meanwhile neither replaces it nor takes its copy.
+struct WaitingEdit {
+    ticket: u64,
+    /// The viewer of the file asked for it: that viewer is not in the way.
+    from_viewer: bool,
+    job: EditJob,
+    ctx: RemoteEditCtx,
+}
+
+/// The server said a file is not writable: the `sudoedit` question, waiting
+/// for the windows to close.
+struct WaitingAsk {
+    ticket: u64,
+    panel: usize,
+    session: Arc<RemoteSession>,
+    cwd: PathBuf,
+    remote: PathBuf,
+}
+
+/// What a waiting note was said for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ticket {
+    Login(u64),
+    Ask(u64),
+    Edit(u64),
+    Run(u64),
+}
+
+/// The viewer's bit of `App::windows_in_the_way`.
+const VIEWER_WINDOW: u32 = 1 << 5;
+
+/// The name of the full screen view in the way, when nothing else is (see
+/// `App::windows_in_the_way`).
+fn view_name(windows: u32) -> Option<&'static str> {
+    const VIEWS: u32 = 5;
+    if windows >> VIEWS != 0 {
+        return None;
+    }
+    Some(match windows.trailing_zeros() {
+        0 => crate::i18n::t("로그", "log"),
+        1 => crate::i18n::t("디스크 사용량", "disk usage"),
+        2 => crate::i18n::t("모니터", "monitor"),
+        3 => "docker",
+        4 => crate::i18n::t("서비스", "services"),
+        _ => return None,
+    })
 }
 
 /// An upload of an edited remote file running on a worker.
@@ -1435,7 +1489,8 @@ enum BgResult {
     TrashRestore(RestoreResult, usize, TrashListing),
     /// Purge result plus the refreshed listing.
     TrashPurge(PurgeReport, TrashListing),
-    Undo(UndoApplied),
+    /// With what it took away, as the panels spell it.
+    Undo(UndoApplied, Vec<PathBuf>),
     Mkdir(std::io::Result<PathBuf>),
     Rename(std::io::Result<PathBuf>),
     MultiRename(Result<(), crate::rename::BatchError>),
@@ -1858,8 +1913,15 @@ pub struct App {
     pending_edit: Option<EditJob>,
     /// The rename an undo in flight takes back, `(old, new)` path.
     undone_rename: Option<(PathBuf, PathBuf)>,
+    /// What the running undo takes away ([`UndoOp::takes_away`]).
+    undone_gone: (Option<String>, Vec<PathBuf>),
     /// The downloaded copy behind `pending_edit` when the file is remote.
-    pending_remote_edit: Option<RemoteEditCtx>,
+    waiting_edit: Option<WaitingEdit>,
+    /// A program on a downloaded copy, waiting the same way, with its ticket.
+    waiting_run: Option<(u64, RunJob)>,
+    waiting_ask: Option<WaitingAsk>,
+    /// What the waiting edit or program with this ticket took the place of.
+    waiting_instead: Option<(Ticket, String)>,
     /// Uploads of edited remote files in flight.
     uploads: Vec<Upload>,
     /// Uploads an edited copy; tests may swap in a fake.
@@ -2130,11 +2192,19 @@ pub struct App {
     /// The `cd` still looking its path up, if any: until the user does
     /// something else.
     cd_pending: Option<goto_glue::CdPending>,
-    /// The goto or remote `cd` in [`BgTask`] is older than a `cd` that
-    /// waits (or waited): its answer is not wanted.
-    goto_void: bool,
+    /// What each panel was like when its ssh connection was asked for.
+    connect_from: [Option<goto_glue::ConnectFrom>; 2],
     /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
     cd_running: Arc<std::sync::atomic::AtomicUsize>,
+    /// Server look-ups alive, counted apart: a dead server must not stop
+    /// going about on this machine.
+    remote_running: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the waiting note was last said for, and the windows that were in
+    /// the way then.
+    waiting_said: Option<(Ticket, u32)>,
+    /// Throws away what was typed ahead, before a password prompt, editor or
+    /// program that starts long after its key.
+    pub discard_input: Arc<dyn Fn() + Send + Sync>,
     /// Answers about a hotlist pair: (request id, left listable, right
     /// listable). Only the latest request (`pair_wanted`) is acted on.
     pair_tx: Sender<PairAnswer>,
@@ -2388,7 +2458,11 @@ impl App {
             editor_runner: editor::system_runner(),
             pending_edit: None,
             undone_rename: None,
-            pending_remote_edit: None,
+            waiting_edit: None,
+            waiting_run: None,
+            waiting_ask: None,
+            waiting_instead: None,
+            undone_gone: Default::default(),
             uploads: Vec::new(),
             uploader: Arc::new(remote_ops::upload_replace),
             failed_copies: Vec::new(),
@@ -2560,8 +2634,15 @@ impl App {
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
             cd_pending: None,
-            goto_void: false,
+            connect_from: [None, None],
             cd_running: Arc::default(),
+            remote_running: Arc::default(),
+            waiting_said: None,
+            discard_input: if cfg!(test) {
+                Arc::new(|| {})
+            } else {
+                Arc::new(crate::term::discard_typed)
+            },
             cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
             cd_lookup: Arc::new(cmdline::reach),
             // (tests take the answer at once however slow the machine is; one
@@ -3090,8 +3171,11 @@ impl App {
         });
         self.status = None;
         self.start_pair_check();
+        self.await_pair();
         if self.pair_waits() {
             self.status = Some(place_wait_msg().into());
+        } else if self.pair_wanted.is_some() {
+            self.status = Some(goto_glue::cd_waiting_note().into());
         }
     }
 
@@ -3102,9 +3186,17 @@ impl App {
 
     /// Forget a pair still being checked (something else was chosen).
     fn cancel_pair(&mut self) {
-        if self.pair_wanted.take().is_some() && self.status.as_deref() == Some(place_wait_msg()) {
+        if self.pair_wanted.take().is_some() {
+            self.clear_wait_note();
+        }
+    }
+
+    /// Take down the note of a folder choice that no longer waits.
+    fn clear_wait_note(&mut self) {
+        if self.status.as_deref() == Some(place_wait_msg()) {
             self.status = None;
         }
+        self.clear_cd_note();
     }
 
     /// Ask about the latest pair on a worker, unless that is already under
@@ -3136,7 +3228,8 @@ impl App {
                 w.asked = true;
                 self.pair_running += 1;
                 if self.status.as_deref() == Some(place_wait_msg()) {
-                    self.status = None; // it was queued, now it runs
+                    // it was queued, now it runs
+                    self.status = Some(goto_glue::cd_waiting_note().into());
                 }
             }
             Err(e) => {
@@ -3160,38 +3253,60 @@ impl App {
             || moved(1)
     }
 
+    /// Wait [`App::cd_wait`] for the check just started (both sides are one
+    /// answer), as `cd` does, so that a key pressed at once neither cancels
+    /// the move nor comes before it.
+    fn await_pair(&mut self) {
+        if self.cd_wait.is_zero() {
+            return;
+        }
+        let until = Instant::now() + self.cd_wait;
+        // (a choice still queued waits for checks that may hang)
+        while self.pair_wanted.as_ref().is_some_and(|w| w.asked) {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(answer) = self.pair_rx.recv_timeout(left) else {
+                break;
+            };
+            self.apply_pair_answer(answer);
+        }
+    }
+
     /// Apply the finished check of the latest pair choice.
     fn tick_pair(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((id, left_ok, right_ok)) = self.pair_rx.try_recv() {
-            self.pair_running = self.pair_running.saturating_sub(1);
-            if self.pair_wanted.as_ref().is_some_and(|w| self.pair_void(w)) {
-                self.cancel_pair();
-                changed = true;
-            }
-            let Some(choice) = self.pair_wanted.take_if(|w| w.id == id) else {
-                self.start_pair_check(); // a slot is free for a waiting choice
-                continue; // an older choice: dropped
-            };
+        while let Ok(answer) = self.pair_rx.try_recv() {
+            changed |= self.apply_pair_answer(answer);
+        }
+        changed
+    }
+
+    fn apply_pair_answer(&mut self, (id, left_ok, right_ok): PairAnswer) -> bool {
+        let mut changed = false;
+        self.pair_running = self.pair_running.saturating_sub(1);
+        if self.pair_wanted.as_ref().is_some_and(|w| self.pair_void(w)) {
+            self.cancel_pair();
             changed = true;
-            if self.status.as_deref() == Some(place_wait_msg()) {
-                self.status = None;
-            }
-            if left_ok && right_ok {
-                self.go_local_dir(0, choice.left);
-                self.go_local_dir(1, choice.right);
-            } else {
-                let bad: Vec<String> = [(left_ok, &choice.left), (right_ok, &choice.right)]
-                    .iter()
-                    .filter(|(ok, _)| !ok)
-                    .map(|(_, p)| ui::tilde_path(p))
-                    .collect();
-                let shown = bad.join(", ");
-                self.status = Some(crate::tr!(
-                    "폴더를 열 수 없음: {shown}",
-                    "Cannot open the folder: {shown}"
-                ));
-            }
+        }
+        let Some(choice) = self.pair_wanted.take_if(|w| w.id == id) else {
+            self.start_pair_check(); // a slot is free for a waiting choice
+            return changed; // an older choice: dropped
+        };
+        changed = true;
+        self.clear_wait_note();
+        if left_ok && right_ok {
+            self.go_local_dir(0, choice.left);
+            self.go_local_dir(1, choice.right);
+        } else {
+            let bad: Vec<String> = [(left_ok, &choice.left), (right_ok, &choice.right)]
+                .iter()
+                .filter(|(ok, _)| !ok)
+                .map(|(_, p)| ui::tilde_path(p))
+                .collect();
+            let shown = bad.join(", ");
+            self.status = Some(crate::tr!(
+                "폴더를 열 수 없음: {shown}",
+                "Cannot open the folder: {shown}"
+            ));
         }
         changed
     }
@@ -3636,8 +3751,11 @@ impl App {
             dir,
         });
         self.check_place();
+        self.await_place();
         if self.place_waits() {
             self.status = Some(place_wait_msg().into());
+        } else if self.place_wanted.is_some() {
+            self.status = Some(goto_glue::cd_waiting_note().into());
         }
     }
 
@@ -5572,43 +5690,66 @@ impl App {
     }
 
     /// Apply finished folder checks from [`App::go_to_place`].
+    /// [`App::await_pair`] for the folder just chosen on a server panel.
+    fn await_place(&mut self) {
+        if self.cd_wait.is_zero() {
+            return;
+        }
+        let until = Instant::now() + self.cd_wait;
+        while self.place_wanted.is_some() && !self.place_waits() {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok(answer) = self.place_rx.recv_timeout(left) else {
+                break;
+            };
+            self.apply_place_answer(answer);
+        }
+    }
+
     fn tick_place(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((dir, ok)) = self.place_rx.try_recv() {
-            self.place_asked.retain(|d| *d != dir);
-            // a reconnect, a switch or another folder meanwhile: drop it
-            let void = |w: &PlaceChoice| {
-                let p = &self.panels[w.panel];
-                let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
-                w.generation != self.connect_gen || !p.location.is_remote() || moved
-            };
-            if self.place_wanted.as_ref().is_some_and(void) {
-                self.place_wanted = None;
-            }
-            let chosen = self.place_wanted.take_if(|w| w.dir == dir);
-            let before = self.status.clone();
-            self.check_place();
-            changed |= self.status != before;
-            if !self.place_waits()
-                && !self.pair_waits()
-                && self.status.as_deref() == Some(place_wait_msg())
-            {
-                self.status = None;
-                changed = true;
-            }
-            let Some(choice) = chosen else {
-                continue;
-            };
+        while let Ok(answer) = self.place_rx.try_recv() {
+            changed |= self.apply_place_answer(answer);
+        }
+        changed
+    }
+
+    fn apply_place_answer(&mut self, (dir, ok): (PathBuf, bool)) -> bool {
+        let mut changed = false;
+        self.place_asked.retain(|d| *d != dir);
+        // a reconnect, a switch or another folder meanwhile: drop it
+        let void = |w: &PlaceChoice| {
+            let p = &self.panels[w.panel];
+            let moved = p.cwd != w.from.0 && w.from.1.as_ref() != Some(&p.cwd);
+            w.generation != self.connect_gen || !p.location.is_remote() || moved
+        };
+        if self.place_wanted.as_ref().is_some_and(void) {
+            self.place_wanted = None;
+            self.clear_cd_note();
+        }
+        let chosen = self.place_wanted.take_if(|w| w.dir == dir);
+        let before = self.status.clone();
+        self.check_place();
+        changed |= self.status != before;
+        if !self.place_waits()
+            && !self.pair_waits()
+            && self.status.as_deref() == Some(place_wait_msg())
+        {
+            self.status = None;
             changed = true;
-            if ok {
-                self.go_local_dir(choice.panel, dir);
-            } else {
-                let shown = ui::tilde_path(&dir);
-                self.status = Some(crate::tr!(
-                    "폴더를 열 수 없음: {shown}",
-                    "Cannot open the folder: {shown}"
-                ));
-            }
+        }
+        let Some(choice) = chosen else {
+            return changed;
+        };
+        changed = true;
+        self.clear_cd_note();
+        if ok {
+            self.go_local_dir(choice.panel, dir);
+        } else {
+            let shown = ui::tilde_path(&dir);
+            self.status = Some(crate::tr!(
+                "폴더를 열 수 없음: {shown}",
+                "Cannot open the folder: {shown}"
+            ));
         }
         changed
     }
@@ -5919,9 +6060,10 @@ impl App {
     /// anything was queued; the status line then says `why`.
     pub fn cancel_pending_actions(&mut self, why: &str) -> bool {
         let mut any = self.pending_edit.take().is_some();
+        any |= self.waiting_edit.take().is_some();
+        any |= self.waiting_run.take().is_some();
         any |= !self.osc_out.is_empty(); // meant for a terminal
         self.osc_out.clear();
-        self.pending_remote_edit = None;
         any |= self.pending_shell.take().is_some();
         any |= self.pending_monitor.take().is_some();
         any |= self.pending_run.take().is_some();
@@ -7786,6 +7928,7 @@ impl App {
         };
         self.connecting[idx] = Some(job.attempt);
         self.pending_master.retain(|j| j.idx != idx);
+        self.note_connect(idx, job.attempt, &job.kind);
         self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
         self.spawn_connect(job, false);
     }
@@ -7849,8 +7992,86 @@ impl App {
         self.connecting.iter().any(Option::is_some)
     }
 
+    /// A login waits for the terminal. It gets it only when no window is
+    /// open: what is being typed there must not become a password.
     pub fn has_pending_master(&self) -> bool {
-        !self.pending_master.is_empty() && self.terminal_free()
+        !self.pending_master.is_empty() && self.terminal_free() && self.calm()
+    }
+
+    /// The login, editor or program that waits for the windows to close,
+    /// and how the note says it.
+    fn what_waits(&self) -> Option<(Ticket, String)> {
+        let clean = |name: &OsStr| crate::search_view::clean(&name.to_string_lossy());
+        if let Some(job) = self.pending_master.front()
+            && self.connecting[job.idx] == Some(job.attempt)
+        {
+            let name = match &job.kind {
+                ConnectKind::New { server, .. } => &server.name,
+                ConnectKind::Reconnect(s) => &s.name,
+            };
+            let name = crate::search_view::clean(name);
+            return Some((
+                Ticket::Login(job.attempt),
+                crate::tr!(
+                    "{name} 연결이 비밀번호 입력을 기다림",
+                    "{name} waits for a password"
+                ),
+            ));
+        }
+        if let Some(ask) = &self.waiting_ask {
+            let name = clean(ask.remote.file_name().unwrap_or_default());
+            return Some((
+                Ticket::Ask(ask.ticket),
+                crate::tr!(
+                    "{name} sudoedit 확인이 기다림",
+                    "The sudoedit question for {name} waits"
+                ),
+            ));
+        }
+        if let Some(w) = &self.waiting_edit
+            && !self.clear_for(w)
+        {
+            let name = clean(&w.job.name);
+            return Some((
+                Ticket::Edit(w.ticket),
+                crate::tr!("{name} 편집기가 기다림", "The editor for {name} waits"),
+            ));
+        }
+        let (ticket, job) = self.waiting_run.as_ref()?;
+        let name = clean(&job.name);
+        Some((
+            Ticket::Run(*ticket),
+            crate::tr!("{name} 실행이 기다림", "{name} waits to be run"),
+        ))
+    }
+
+    /// Say that something waits for the windows to close: once, and again
+    /// when the windows in the way are other ones.
+    fn note_waiting(&mut self) -> bool {
+        let windows = self.windows_in_the_way();
+        if windows == 0 {
+            return false;
+        }
+        let Some((ticket, what)) = self.what_waits() else {
+            return false;
+        };
+        if self.waiting_said == Some((ticket, windows)) {
+            return false;
+        }
+        self.waiting_said = Some((ticket, windows));
+        let what = match &self.waiting_instead {
+            Some((t, gone)) if *t == ticket => format!("{gone} · {what}"),
+            _ => what,
+        };
+        let close = match view_name(windows) {
+            Some(view) => crate::tr!(
+                "{view} 화면을 닫으면 계속",
+                "close the {view} view to go on"
+            ),
+            None => crate::i18n::t("창을 닫으면 계속", "close the window to go on").to_string(),
+        };
+        self.status = Some(format!("{what} ({close})"));
+        true
     }
 
     /// Run the queued `ssh -fN` on the real terminal (password / host key
@@ -7869,7 +8090,9 @@ impl App {
         };
         let cmd = Arc::clone(&self.cmd);
         let mut result: EditResult = Err(crate::i18n::t("실행되지 않음", "Not run").into());
+        let discard = Arc::clone(&self.discard_input);
         let outcome = suspend(&mut || {
+            discard();
             result = session::start_master(&*cmd, &job.target);
             result.clone()
         });
@@ -7926,7 +8149,7 @@ impl App {
                     self.connecting[idx] = None;
                     changed = true;
                     match result {
-                        Ok(ConnectDone::Established(e)) => self.attach_remote(idx, e),
+                        Ok(ConnectDone::Established(e)) => self.connected(idx, attempt, e),
                         Ok(ConnectDone::Revived) => {
                             self.status = Some(crate::i18n::t("재연결됨", "Reconnected").into());
                             self.reload_remote_panels();
@@ -7943,7 +8166,6 @@ impl App {
     }
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
-        self.drop_cd(idx);
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
@@ -8564,7 +8786,7 @@ impl App {
             return;
         }
         let (r, sess) = (remote.clone(), Arc::clone(&session));
-        let for_edit = matches!(purpose, FetchPurpose::Edit);
+        let for_edit = matches!(purpose, FetchPurpose::Edit | FetchPurpose::ViewerEdit);
         self.task = Some(BgTask::spawn(
             BgKind::RemoteFetch {
                 panel: self.active,
@@ -8584,6 +8806,7 @@ impl App {
         remote: PathBuf,
         copy: EditCopy,
         panel: usize,
+        from_viewer: bool,
     ) {
         let Some(name) = remote.file_name().map(OsString::from) else {
             return;
@@ -8592,11 +8815,25 @@ impl App {
         match editor::editor_argv(visual.as_deref(), editor.as_deref(), &copy.local) {
             Ok(argv) => {
                 self.status = None;
-                self.pending_edit = Some(EditJob { argv, panel, name });
-                self.pending_remote_edit = Some(RemoteEditCtx {
-                    session,
-                    remote,
-                    copy,
+                let ticket = self.next_id();
+                // the newest one wins: a copy it replaces was never edited
+                if let Some(old) = self.waiting_edit.take()
+                    && old.ctx.remote != remote
+                {
+                    let gone = crate::search_view::clean(&old.job.name.to_string_lossy());
+                    let gone = crate::tr!("{gone} 편집 취소", "Edit of {gone} dropped");
+                    self.status = Some(gone.clone());
+                    self.waiting_instead = Some((Ticket::Edit(ticket), gone));
+                }
+                self.waiting_edit = Some(WaitingEdit {
+                    ticket,
+                    from_viewer,
+                    job: EditJob { argv, panel, name },
+                    ctx: RemoteEditCtx {
+                        session,
+                        remote,
+                        copy,
+                    },
                 });
             }
             Err(e) => self.status = Some(e),
@@ -8922,8 +9159,33 @@ impl App {
         });
     }
 
+    /// An editor wants the terminal: at once for one a key asked for; the
+    /// one for a downloaded copy only once no window is open, so that it does
+    /// not get what is typed there.
     pub fn has_pending_edit(&self) -> bool {
-        self.pending_edit.is_some() && self.terminal_free()
+        (self.pending_edit.is_some() && self.terminal_free()) || self.edit_is_late()
+    }
+
+    /// The editor to start next comes from a worker's answer, long after the
+    /// key: what has been typed since is not for it.
+    pub fn edit_is_late(&self) -> bool {
+        self.pending_edit.is_none()
+            && self.terminal_free()
+            && self
+                .waiting_edit
+                .as_ref()
+                .is_some_and(|w| self.clear_for(w))
+    }
+
+    /// Nothing is open that was not already there when `w` was asked for.
+    fn clear_for(&self, w: &WaitingEdit) -> bool {
+        let asked_here = w.from_viewer
+            && self
+                .viewer
+                .as_ref()
+                .is_some_and(|v| v.path == w.ctx.remote && v.input.is_none());
+        let allowed = if asked_here { VIEWER_WINDOW } else { 0 };
+        self.windows_in_the_way() & !allowed == 0
     }
 
     /// The OSC 52 sequence queued by [`App::copy_path`], for the main loop to
@@ -10606,13 +10868,22 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
-        let Some(job) = self.pending_edit.take() else {
+        let (job, remote) = if let Some(job) = self.pending_edit.take() {
+            (job, None)
+        } else if let Some(w) = self.waiting_edit.take() {
+            (w.job, Some(w.ctx))
+        } else {
             return;
         };
         let runner = Arc::clone(&self.editor_runner);
         let argv = job.argv;
-        let remote = self.pending_remote_edit.take();
-        let outcome = suspend(&mut || runner(&argv));
+        let discard = remote.is_some().then(|| Arc::clone(&self.discard_input));
+        let outcome = suspend(&mut || {
+            if let Some(discard) = &discard {
+                discard();
+            }
+            runner(&argv)
+        });
         let cwd = self.panels[job.panel].cwd.clone();
         if crate::platform::same_dir(&self.panels[1 - job.panel].cwd, &cwd)
             || self.panels[1 - job.panel].is_list()
@@ -10623,7 +10894,16 @@ impl App {
         if let Some(path) = self.viewer.as_ref().map(|v| v.path.clone()) {
             self.start_viewer_load(path); // show what the editor saved
         }
-        self.reload_after_op(job.panel, Some(job.name));
+        // a late editor: the panel may have moved on since the key, and a
+        // file of the same name elsewhere is not the one that was edited
+        let focus = remote.as_ref().is_none_or(|ctx| {
+            let p = &self.panels[job.panel];
+            p.location
+                .session()
+                .is_some_and(|s| s.name == ctx.session.name)
+                && ctx.remote.parent() == Some(p.cwd.as_path())
+        });
+        self.reload_after_op(job.panel, focus.then_some(job.name));
         let edited = outcome.as_ref().is_ok_and(Result::is_ok);
         let mut status = match outcome {
             Ok(Ok(())) => crate::tr!("편집 완료: {name}", "Edited: {name}"),
@@ -11383,7 +11663,17 @@ impl App {
     }
 
     pub fn has_pending_run(&self) -> bool {
-        (self.pending_run.is_some() || self.pending_update.is_some()) && self.terminal_free()
+        ((self.pending_run.is_some() || self.pending_update.is_some()) && self.terminal_free())
+            || self.run_is_late()
+    }
+
+    /// [`edit_is_late`](Self::edit_is_late) for the program on a downloaded
+    /// copy.
+    pub fn run_is_late(&self) -> bool {
+        self.pending_run.is_none()
+            && self.waiting_run.is_some()
+            && self.terminal_free()
+            && self.calm()
     }
 
     /// Run the queued association program: `suspend` leaves the TUI, calls the
@@ -11393,12 +11683,20 @@ impl App {
         &mut self,
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
-        let Some(job) = self.pending_run.take() else {
+        let late = self.run_is_late();
+        let (job, discard) = if let Some(job) = self.pending_run.take() {
+            (job, None)
+        } else if let Some((_, job)) = self.waiting_run.take_if(|_| late) {
+            (job, Some(Arc::clone(&self.discard_input)))
+        } else {
             return self.run_update(suspend);
         };
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
         let outcome = suspend(&mut || {
+            if let Some(discard) = &discard {
+                discard();
+            }
             // nothing ran: no output to wait for
             let (argv, script) = match job.plan.clone().prepare() {
                 Ok(a) => a,
@@ -11467,7 +11765,7 @@ impl App {
             Action::Edit if self.viewer_session.is_some() => {
                 let path = v.path.clone();
                 if let Some(session) = self.viewer_session.clone() {
-                    self.start_remote_fetch(session, path, FetchPurpose::Edit);
+                    self.start_remote_fetch(session, path, FetchPurpose::ViewerEdit);
                 }
             }
             Action::Edit => {
@@ -12335,6 +12633,9 @@ impl App {
 
     /// Hand a panel's pending load request to the background loader.
     fn dispatch(&mut self, idx: usize, req: LoadRequest) {
+        if req.kind != LoadKind::Reload {
+            self.note_panel_moved(idx);
+        }
         let hidden = self.panels[idx].show_hidden;
         // Local panels use the loader's default reader; remote ones list over
         // ssh, archives from their entry list. A request may read from
@@ -12394,6 +12695,7 @@ impl App {
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
             let failed = res.result.is_err();
+            let still_there = res.still_there;
             if self.panels[idx].finish_load(res) {
                 changed = true;
                 self.cd_load_ended(idx, id);
@@ -12458,7 +12760,17 @@ impl App {
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
-                self.leave_removed(idx, id, failed);
+                match kind {
+                    _ if !failed => self.settle_left(idx, id),
+                    Some(LoadKind::Reload) if !still_there => self.leave_removed(idx),
+                    Some(LoadKind::Reload) => {}
+                    // the folder that could not be entered says nothing about
+                    // the one still shown: look at that one
+                    _ if self.panels[idx].loading.is_none() && self.panels[idx].may_be_gone() => {
+                        self.reload_panel(idx, None);
+                    }
+                    _ => {}
+                }
             }
         }
         // disk space trails its listing (so after it here, even when both
@@ -12476,7 +12788,7 @@ impl App {
         let loaded = self.drain_loads() | self.tick_connect() | self.tick_fetch();
         let task =
             self.tick_task() | self.tick_viewer_load() | self.tick_probe() | self.tick_uploads();
-        let task = task | self.tick_cd();
+        let task = task | self.tick_cd() | self.open_waiting_ask() | self.note_waiting();
         let spawned = self.tick_spawn()
             | self.tick_place()
             | self.tick_pair()
@@ -12975,7 +13287,7 @@ impl App {
                     Err(e) => crate::tr!("테마 저장 실패: {e}", "Theme save failed: {e}"),
                 });
             }
-            (BgKind::Undo, Some(BgResult::Undo(done))) => {
+            (BgKind::Undo, Some(BgResult::Undo(done, gone))) => {
                 self.du_changed();
                 if let Some(retry) = done.retry {
                     self.undo.push(retry);
@@ -12987,6 +13299,8 @@ impl App {
                         p.list_renamed(&to, &from);
                     }
                 }
+                let (host, _) = std::mem::take(&mut self.undone_gone);
+                self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 let msg = match done.message {
                     Ok(m) | Err(m) => m,
@@ -13019,6 +13333,9 @@ impl App {
                         self.quit_problems.push(msg.clone());
                     }
                 }
+                // an undo's worker died: what it was to take away may be gone
+                let (host, gone) = std::mem::take(&mut self.undone_gone);
+                self.follow_removed(host.as_deref(), &gone);
                 self.reload_both();
                 self.status = Some(msg);
             }
@@ -13096,7 +13413,10 @@ impl App {
             }
         };
         match purpose {
-            FetchPurpose::Edit => self.begin_remote_edit(session, remote, copy, panel),
+            FetchPurpose::Edit => self.begin_remote_edit(session, remote, copy, panel, false),
+            FetchPurpose::ViewerEdit => {
+                self.begin_remote_edit(session, remote, copy, panel, true);
+            }
             FetchPurpose::Rule(rule) => {
                 let EditCopy { dir, local, .. } = copy;
                 let queued = self.run_rule(&rule, local);
@@ -13117,8 +13437,20 @@ impl App {
         if !started {
             return;
         }
-        match self.pending_run.as_mut() {
-            Some(job) => job.temp = Some(dir),
+        match self.pending_run.take() {
+            Some(mut job) => {
+                job.temp = Some(dir);
+                let ticket = self.next_id();
+                if let Some((_, old)) = self.waiting_run.take()
+                    && old.key != job.key
+                {
+                    let gone = crate::search_view::clean(&old.name.to_string_lossy());
+                    let gone = crate::tr!("{gone} 실행 취소", "{gone} will not be run");
+                    self.status = Some(gone.clone());
+                    self.waiting_instead = Some((Ticket::Run(ticket), gone));
+                }
+                self.waiting_run = Some((ticket, job));
+            }
             None => self.keep_temp.push(dir),
         }
     }
@@ -13135,15 +13467,23 @@ impl App {
         }
     }
 
-    /// Panel `idx` finished the load `id`; `failed`: its folder could not be
-    /// read.
-    fn leave_removed(&mut self, idx: usize, id: u64, failed: bool) {
-        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id)
-            && !failed
-        {
+    /// Panel `idx` finished the load `id`: when that took it out of a folder
+    /// that vanished, the cursor goes to where the folder was.
+    fn settle_left(&mut self, idx: usize, id: u64) {
+        if let Some((_, gone)) = self.leaving[idx].take_if(|l| l.0 == id) {
             self.panels[idx].cursor_where(&gone);
         }
-        if failed && let Some((dir, gone)) = self.panels[idx].take_folder_above() {
+    }
+
+    /// The folder of panel `idx` is not there any more: when a job took it
+    /// away, go to the folder above. (A server that does not answer tells
+    /// nothing about the folder.)
+    fn leave_removed(&mut self, idx: usize) {
+        let session = self.panels[idx].location.session();
+        if session.is_some_and(|s| !s.is_alive()) {
+            return;
+        }
+        if let Some((dir, gone)) = self.panels[idx].take_folder_above() {
             let id = self.next_id();
             let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Parent);
             self.leaving[idx] = Some((id, gone));
@@ -13353,32 +13693,43 @@ impl App {
     /// Nothing else has the keyboard: no dialog, prompt, command line, page
     /// or menu a question could take keys from, nor one about to come back.
     fn calm(&self) -> bool {
-        self.dialog.is_none()
-            && self.under_quit.is_none()
-            && self.cmdline.is_none()
-            && self.filter_input.is_none()
-            && self.tree.is_none()
-            && self.screen.is_none()
-            && self.viewer.is_none()
-            && !self.follow_full()
-            && !self.du_full()
-            && !self.monitor_full()
-            && !self.docker_full()
-            && !self.services_full()
-            && self.follow.as_ref().is_none_or(|f| f.core.input.is_none())
-            && !self.pane_typing()
-            && self.search.is_none()
-            && self.jump.is_none()
-            && self.palette.is_none()
-            && self.dir_jump.is_none()
-            && self.compare.is_none()
-            && self.dircmp.is_none()
-            && self.cleanup.is_none()
-            && self.rename.is_none()
-            && self.menu.is_none()
-            && self.job_list.is_none()
-            && self.alias_view.is_none()
-            && self.props.open.is_none()
+        self.windows_in_the_way() == 0
+    }
+
+    /// The windows that have the screen or the keyboard, a bit for each. The
+    /// lowest bits are the full screen views, in the order of [`view_name`].
+    fn windows_in_the_way(&self) -> u32 {
+        [
+            self.follow_full(),
+            self.du_full(),
+            self.monitor_full(),
+            self.docker_full(),
+            self.services_full(),
+            self.viewer.is_some(),
+            self.dialog.is_some(),
+            self.under_quit.is_some(),
+            self.cmdline.is_some(),
+            self.filter_input.is_some(),
+            self.tree.is_some(),
+            self.screen.is_some(),
+            self.follow.as_ref().is_some_and(|f| f.core.input.is_some()),
+            self.pane_typing(),
+            self.search.is_some(),
+            self.jump.is_some(),
+            self.palette.is_some(),
+            self.dir_jump.is_some(),
+            self.compare.is_some(),
+            self.dircmp.is_some(),
+            self.cleanup.is_some(),
+            self.rename.is_some(),
+            self.menu.is_some(),
+            self.job_list.is_some(),
+            self.alias_view.is_some(),
+            self.props.open.is_some(),
+        ]
+        .iter()
+        .rev()
+        .fold(0, |bits, &open| (bits << 1) | u32::from(open))
     }
 
     /// A filter is being typed in a pane beside the panel.
@@ -14875,9 +15226,20 @@ impl App {
             UndoOp::Rename { from, to } => Some((from.clone(), to.clone())),
             _ => None,
         };
+        let (host, gone) = op.takes_away();
+        let local = host.is_none();
+        self.undone_gone = (host.map(str::to_string), gone.clone());
         let runner = Arc::clone(&self.undo_runner);
         self.task = Some(BgTask::spawn(BgKind::Undo, move || {
-            BgResult::Undo(runner(op))
+            // (before it is gone, and on this thread: it asks the disk)
+            let gone = match local {
+                true => gone
+                    .iter()
+                    .map(|p| crate::platform::spelled_out(p))
+                    .collect(),
+                false => gone,
+            };
+            BgResult::Undo(runner(op), gone)
         }));
         self.status = Some(crate::i18n::t("되돌리는 중…", "Undoing…").into());
     }
@@ -16594,16 +16956,25 @@ mod tests {
             panel: 0,
             name: "a b.txt".into(),
         });
-        app.pending_remote_edit = Some(RemoteEditCtx {
-            session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
-                crate::testutil::fail(1, "")
-            })),
-            remote: PathBuf::from("/srv/a b.txt"),
-            copy: crate::remote_ops::EditCopy {
-                dir: edit_dir,
-                local: edit_local,
-                stamp: None,
-                remote: Vec::new(),
+        app.waiting_edit = Some(WaitingEdit {
+            ticket: 0,
+            from_viewer: false,
+            job: EditJob {
+                argv: vec!["vim".into()],
+                panel: 0,
+                name: "a b.txt".into(),
+            },
+            ctx: RemoteEditCtx {
+                session: crate::testutil::session(crate::testutil::FakeCmd::new(|_| {
+                    crate::testutil::fail(1, "")
+                })),
+                remote: PathBuf::from("/srv/a b.txt"),
+                copy: crate::remote_ops::EditCopy {
+                    dir: edit_dir,
+                    local: edit_local,
+                    stamp: None,
+                    remote: Vec::new(),
+                },
             },
         });
         let run_dir = tempfile::tempdir().unwrap();
@@ -16623,7 +16994,7 @@ mod tests {
         assert!(app.cancel_pending_actions("no"));
         assert!(!edit_path.exists(), "the edit copy is gone");
         assert!(!run_path.exists(), "the run copy is gone");
-        assert!(app.pending_remote_edit.is_none());
+        assert!(app.waiting_edit.is_none());
     }
 
     #[test]
@@ -20318,6 +20689,7 @@ mod tests {
         settle(&mut app);
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let g = Arc::clone(&gate);
+        app.cd_wait = Duration::ZERO;
         app.place_check = Arc::new(move |_| {
             let open = g.0.lock().unwrap();
             drop(g.1.wait_timeout_while(open, Duration::from_secs(10), |o| !*o));
@@ -20413,9 +20785,11 @@ mod tests {
     /// Make the folder checks wait until the returned opener is called;
     /// the counter says how many checks have started.
     fn hold_checks(app: &mut App) -> (impl Fn() + use<>, Arc<std::sync::atomic::AtomicUsize>) {
+        app.cd_wait = Duration::ZERO;
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (g, s) = (Arc::clone(&gate), Arc::clone(&started));
+        app.cd_wait = Duration::ZERO;
         app.place_check = Arc::new(move |_| {
             s.fetch_add(1, Ordering::SeqCst);
             let open = g.0.lock().unwrap();
@@ -20516,6 +20890,7 @@ mod tests {
     #[test]
     fn a_panicking_pair_check_still_answers_and_frees_its_slot() {
         let (_t, mut app, root, _l, _r) = pair_ready();
+        app.cd_wait = Duration::ZERO;
         app.place_check = Arc::new(|_| panic!("check blew up"));
         app.go_to_entry(app.favorites.entries()[0].clone());
         settle_pair(&mut app);
@@ -32216,11 +32591,11 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct FakeSsh {
+        pub(super) struct FakeSsh {
             master_up: AtomicBool,
             auth_ok: AtomicBool,
             down: AtomicBool,
-            interactive: Mutex<Vec<Vec<String>>>,
+            pub(super) interactive: Mutex<Vec<Vec<String>>>,
             checks: Mutex<usize>,
             /// Held by a test to make every remote listing hang.
             list_gate: Mutex<()>,
@@ -32259,7 +32634,7 @@ mod tests {
             }
         }
 
-        fn out(code: i32, stdout: &str) -> CmdOutput {
+        pub(super) fn out(code: i32, stdout: &str) -> CmdOutput {
             CmdOutput {
                 code: Some(code),
                 stdout: stdout.as_bytes().to_vec(),
@@ -32392,11 +32767,14 @@ mod tests {
                 .collect()
         }
 
-        fn script(f: &FakeSsh, h: impl Fn(&[String]) -> Option<CmdOutput> + Send + Sync + 'static) {
+        pub(super) fn script(
+            f: &FakeSsh,
+            h: impl Fn(&[String]) -> Option<CmdOutput> + Send + Sync + 'static,
+        ) {
             *f.hook.lock().unwrap() = Some(Box::new(h));
         }
 
-        fn env_with(master_up: bool) -> (TempDir, App, Arc<FakeSsh>) {
+        pub(super) fn env_with(master_up: bool) -> (TempDir, App, Arc<FakeSsh>) {
             let (t, mut app) = fixture();
             let fake = FakeSsh::new(master_up);
             app.cmd = fake.clone();
@@ -32418,7 +32796,7 @@ mod tests {
             (t, app, fake)
         }
 
-        fn env() -> (TempDir, App, Arc<FakeSsh>) {
+        pub(super) fn env() -> (TempDir, App, Arc<FakeSsh>) {
             env_with(true)
         }
 
@@ -32427,7 +32805,7 @@ mod tests {
         }
 
         /// Tick until connecting and loading are over, or auth is needed.
-        fn wait_remote(app: &mut App) {
+        pub(super) fn wait_remote(app: &mut App) {
             let start = Instant::now();
             while (app.is_connecting() || app.panels.iter().any(|p| p.loading.is_some()))
                 && !app.has_pending_master()
@@ -32439,12 +32817,12 @@ mod tests {
             app.tick();
         }
 
-        fn run_master_ok(app: &mut App) {
+        pub(super) fn run_master_ok(app: &mut App) {
             app.run_master(|f| Ok(f()));
         }
 
         /// Connect the right panel to "prod" (picker item 1) and make it active.
-        fn connect_prod(app: &mut App) {
+        pub(super) fn connect_prod(app: &mut App) {
             alt(app, 2);
             press(app, KeyCode::Down);
             press(app, KeyCode::Enter);
@@ -32459,7 +32837,7 @@ mod tests {
                 .collect()
         }
 
-        fn submit(app: &mut App, cmd: &str) {
+        pub(super) fn submit(app: &mut App, cmd: &str) {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
@@ -33484,7 +33862,7 @@ mod tests {
 
         // ---- HDIR-40: remote F4 edit and Enter / open-with ----
 
-        type Uploads = Arc<Mutex<Vec<(String, String)>>>;
+        pub(super) type Uploads = Arc<Mutex<Vec<(String, String)>>>;
 
         /// Fake scp: downloads create `<dest dir>/<basename>` containing
         /// `body`; uploads answer `up` and are recorded with the local file's
@@ -33492,7 +33870,7 @@ mod tests {
         /// The stamp the fake host reports for any file.
         const REMOTE_STAMP: &str = "7 99 4 1234 4";
 
-        fn scp_hook(f: &FakeSsh, body: &'static str, up: CmdOutput) -> Uploads {
+        pub(super) fn scp_hook(f: &FakeSsh, body: &'static str, up: CmdOutput) -> Uploads {
             let uploads: Uploads = Arc::new(Mutex::new(Vec::new()));
             let rec = Arc::clone(&uploads);
             script(f, move |a| {
@@ -33528,7 +33906,10 @@ mod tests {
 
         /// Editor fake: remembers (path, content before, dir mode), then
         /// writes `after` (nothing when `None`).
-        fn edit_with(app: &mut App, after: Option<&'static str>) -> Arc<Mutex<Vec<String>>> {
+        pub(super) fn edit_with(
+            app: &mut App,
+            after: Option<&'static str>,
+        ) -> Arc<Mutex<Vec<String>>> {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let s2 = Arc::clone(&seen);
             app.editor_runner = Arc::new(move |argv: &[OsString]| {
@@ -33549,7 +33930,7 @@ mod tests {
             seen
         }
 
-        fn wait_uploads(app: &mut App) {
+        pub(super) fn wait_uploads(app: &mut App) {
             let start = Instant::now();
             while app.has_uploads() {
                 assert!(start.elapsed() < Duration::from_secs(5), "upload timeout");
@@ -33559,7 +33940,7 @@ mod tests {
         }
 
         /// Connected, cursor on a.txt, editor "ed".
-        fn edit_env() -> (TempDir, App, Arc<FakeSsh>) {
+        pub(super) fn edit_env() -> (TempDir, App, Arc<FakeSsh>) {
             let (t, mut app, f) = env();
             app.editor_vars = (None, Some("ed".into()));
             connect_prod(&mut app);
@@ -33726,6 +34107,33 @@ mod tests {
             wait_uploads(&mut app);
             assert_eq!(ups.lock().unwrap()[0].1, "edited in viewer");
             assert!(app.viewer.is_some(), "viewer stays open and reloads");
+        }
+
+        #[test]
+        fn the_viewers_own_f4_waits_only_for_what_was_opened_over_it() {
+            let (_t, mut app, f) = edit_env();
+            serve_files(&f, "view me");
+            scp_hook(&f, "orig", out(0, ""));
+            let hook_inner = f.hook.lock().unwrap().take().unwrap();
+            let preview_answer = |a: &[String]| {
+                crate::testutil::remote_cmd(a)
+                    .filter(|c| c.starts_with("if [ -d "))
+                    .map(|_| out(0, "7\nview me"))
+            };
+            script(&f, move |a| preview_answer(a).or_else(|| hook_inner(a)));
+            press(&mut app, KeyCode::F(3));
+            wait_viewer(&mut app);
+            press(&mut app, KeyCode::F(4));
+            press(&mut app, KeyCode::Char('/'));
+            assert!(app.viewer.as_ref().unwrap().input.is_some());
+            wait_idle(&mut app);
+            app.tick();
+            assert!(!app.has_pending_edit(), "a search is being typed");
+            let note = app.status.clone().unwrap_or_default();
+            assert!(note.contains("편집기"), "{note}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.viewer.is_some());
+            assert!(app.has_pending_edit());
         }
 
         #[test]
@@ -33905,7 +34313,7 @@ mod tests {
                 .join("|")
         }
 
-        fn launch_log(app: &mut App) -> Arc<Mutex<Vec<String>>> {
+        pub(super) fn launch_log(app: &mut App) -> Arc<Mutex<Vec<String>>> {
             let log = Arc::new(Mutex::new(Vec::new()));
             app.launcher = Arc::new(LaunchLog(Arc::clone(&log)));
             log
@@ -33921,7 +34329,7 @@ mod tests {
             log.lock().unwrap().clone()
         }
 
-        fn txt_rule(wait: bool) -> crate::assoc::AssocTable {
+        pub(super) fn txt_rule(wait: bool) -> crate::assoc::AssocTable {
             crate::assoc::AssocTable::from_rules(vec![AssocRule {
                 ext: Some(vec!["txt".into()]),
                 glob: None,
@@ -34256,8 +34664,10 @@ mod tests {
             let (_t, mut app, f) = env();
             script_goto(&f, "f");
             connect_prod(&mut app);
+            late_answers::hold_lookups(&mut app);
             ctrl_g(&mut app, "sub");
             assert!(app.task.is_some(), "the lookup runs on a worker");
+            late_answers::run_held();
             wait_idle(&mut app);
             wait_remote(&mut app);
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
@@ -34906,7 +35316,12 @@ mod tests {
                 press(&mut app, key);
                 assert!(app.dialog.is_some(), "{key:?}");
                 wait_remote(&mut app);
-                assert!(app.panels[0].location.is_remote());
+                // (the connect does not take a panel under a window)
+                assert!(!app.panels[0].location.is_remote());
+                // the panel changes all the same, with no key
+                let elsewhere = app.panels[0].cwd.join("bdir");
+                app.go_local_dir(0, elsewhere);
+                wait_remote(&mut app);
                 type_str(&mut app, "x");
                 press(&mut app, KeyCode::Enter);
                 assert!(app.task.is_none(), "{key:?}: nothing runs on the server");
@@ -34934,7 +35349,10 @@ mod tests {
                 Some((_, PendingAction::Transfer { .. }))
             ));
             wait_remote(&mut app);
-            assert!(app.panels[0].location.is_remote(), "the connect landed");
+            assert!(!app.panels[0].location.is_remote(), "not under a window");
+            // the panel changes all the same, with no key
+            app.go_local_dir(0, t.path().join("bdir"));
+            wait_remote(&mut app);
             press(&mut app, KeyCode::Enter);
             assert!(app.job.is_none(), "nothing runs on the new server");
             assert!(
@@ -35023,6 +35441,11 @@ mod tests {
             assert_eq!(app.active, 1);
             let there = crate::platform::canonicalize(&t.path().join("adir")).unwrap();
             app.favorites = hot(vec![t.path().join("gone"), there.clone()]);
+            app.cd_wait = Duration::ZERO;
+            app.place_check = Arc::new(|dir| {
+                std::thread::sleep(Duration::from_millis(30));
+                std::fs::read_dir(dir).is_ok()
+            });
             press(&mut app, KeyCode::F(11));
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Enter);
@@ -35030,9 +35453,13 @@ mod tests {
                 app.panels[1].location.is_remote(),
                 "not decided on the UI thread"
             );
-            assert_eq!(app.status, None, "the check runs on a worker");
+            assert_eq!(
+                app.status.as_deref(),
+                Some(goto_glue::cd_waiting_note()),
+                "the check runs on a worker"
+            );
             let start = Instant::now();
-            while app.status.is_none() {
+            while app.place_wanted.is_some() {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -35241,6 +35668,7 @@ mod tests {
             let open = Arc::new((Mutex::new(Vec::<String>::new()), std::sync::Condvar::new()));
             let asked = Arc::new(Mutex::new(Vec::new()));
             let (o, a) = (Arc::clone(&open), Arc::clone(&asked));
+            app.cd_wait = Duration::ZERO;
             app.place_check = Arc::new(move |dir| {
                 let name = dir.file_name().unwrap().to_string_lossy().into_owned();
                 a.lock().unwrap().push(name.clone());
@@ -35464,7 +35892,7 @@ mod tests {
             }
         }
 
-        fn probe_answers(f: &FakeSsh, answer: &'static str) {
+        pub(super) fn probe_answers(f: &FakeSsh, answer: &'static str) {
             script(f, move |a| {
                 let c = crate::testutil::remote_cmd(a)?;
                 (c.starts_with("f=") && c.contains("echo HDIR_ACCESS=N")).then(|| out(0, answer))
@@ -47283,6 +47711,8 @@ mod tests {
     mod hangul_keys;
     #[path = "hint_tests.rs"]
     mod key_hint_popup;
+    #[path = "late_tests.rs"]
+    mod late_answers;
     #[path = "leader_tests.rs"]
     mod leader_menu;
     #[path = "leader_view_tests.rs"]
@@ -47293,6 +47723,8 @@ mod tests {
     mod trash_select;
     #[path = "fetch_tests.rs"]
     mod viewport_fetch;
+    #[path = "waiting_tests.rs"]
+    mod waiting;
 
     mod disk_usage {
         use super::*;

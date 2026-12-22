@@ -127,9 +127,11 @@ fn vanish_and_reload(app: &mut App, dir: &Path) {
 #[test]
 fn a_load_from_before_the_delete_does_not_use_up_the_way_out() {
     let (_t, mut app, root) = other_panel_inside();
+    // on its way when the job ends, and it finds the folder still there
+    app.reload_after_op(1, None);
     app.follow_removed(None, &[root.join("d")]);
-    // a load already on its way read the folder while it was still there
-    app.leave_removed(1, 0, false);
+    assert!(app.panels[1].loading.is_some());
+    settle_all(&mut app);
     vanish_and_reload(&mut app, &root.join("d"));
     assert_eq!(app.panels[1].cwd, root);
 }
@@ -193,12 +195,79 @@ fn the_cursor_lands_where_the_vanished_folder_was() {
         ..by_name
     };
     assert_eq!(left_from(&["a", "d", "e"], "d", reversed), "a");
-    // by date the folder's place is not known
+    // by date the folder's place is not known: on `..`, so that a quick
+    // second F8 does not hit an entry the user never chose
     let by_time = crate::panel::Sort {
         key: crate::panel::SortKey::Time,
         reverse: false,
     };
-    assert_ne!(left_from(&["a", "d", "e"], "d", by_time), "..");
+    assert_eq!(left_from(&["a", "d", "e"], "d", by_time), "..");
+}
+
+#[test]
+fn entering_a_folder_that_a_job_took_away_meanwhile_stays_and_shows_what_is_there() {
+    let (_t, mut app, root) = other_panel_inside();
+    app.panels[1] = Panel::new(&root);
+    fs::remove_dir_all(root.join("d")).unwrap();
+    app.go_local_dir(1, root.join("d"));
+    app.follow_removed(None, &[root.join("d")]);
+    app.reload_after_op(1, None);
+    settle_all(&mut app);
+    assert_eq!(app.panels[1].cwd, root);
+    assert_eq!(app.panels[1].error, None);
+    assert!(app.panels[1].entries.iter().all(|e| e.name != "d"));
+}
+
+/// Ctrl+Z, with panel 1 inside `dir`, until everything has settled.
+fn undo_with_panel_1_in(app: &mut App, dir: &Path) {
+    app.panels[1] = Panel::new(dir);
+    press_mods(app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    settle_all(app);
+}
+
+#[test]
+fn a_panel_inside_a_folder_whose_creation_was_undone_shows_the_folder_above_it() {
+    let (_t, mut app, _fake) = fixture_trash();
+    let root = app.panels[0].cwd.clone();
+    press(&mut app, KeyCode::F(7));
+    type_str(&mut app, "새 폴더");
+    press(&mut app, KeyCode::Enter);
+    settle_all(&mut app);
+    let made = root.join("새 폴더");
+    assert!(made.is_dir());
+    undo_with_panel_1_in(&mut app, &made);
+    assert!(!made.exists(), "{:?}", app.status);
+    assert_eq!(app.panels[1].cwd, root);
+    assert!(app.panels[1].error.is_none());
+}
+
+#[test]
+fn a_panel_inside_a_folder_whose_move_was_undone_shows_the_folder_above_it() {
+    let (_t, mut app, root) = other_panel_inside();
+    // spelled as the panel spells it (GitHub's temporary folder has a short
+    // `RUNNER~1` name too; that is another test)
+    let away = root.join("adir");
+    app.panels[1] = Panel::new(&root);
+    press(&mut app, KeyCode::F(6));
+    type_over(&mut app, away.to_str().unwrap());
+    press(&mut app, KeyCode::Enter);
+    settle_all(&mut app);
+    undo_with_panel_1_in(&mut app, &away.join("d/sub dir"));
+    assert!(root.join("d/sub dir").is_dir(), "{:?}", app.status);
+    assert_eq!(app.panels[1].cwd, away);
+}
+
+#[test]
+fn an_undo_that_fails_leaves_the_panel_where_it_is() {
+    let (_t, mut app, root) = other_panel_inside();
+    // not empty, so the undo cannot remove it
+    app.undo.push(UndoOp::Mkdir {
+        path: root.join("d"),
+    });
+    undo_with_panel_1_in(&mut app, &root.join("d/sub dir"));
+    assert!(root.join("d/sub dir").is_dir());
+    assert_eq!(app.panels[1].cwd, root.join("d/sub dir"));
+    assert!(app.panels[1].error.is_none());
 }
 
 #[test]
@@ -214,4 +283,100 @@ fn with_nothing_after_it_the_cursor_takes_the_entry_before() {
     app.follow_removed(None, &[root.join("z")]);
     vanish_and_reload(&mut app, &root.join("z"));
     assert_eq!(name_at(&app, 1), "m");
+}
+
+/// Enter while the reload after a job is still running takes its place.
+fn enter_during_the_reload(target_gone_only: bool) -> (TempDir, App, PathBuf) {
+    let (t, mut app, root) = other_panel_inside();
+    let cwd = root.join("d/sub dir");
+    let target = cwd.join("x");
+    app.follow_removed(None, &[root.join("d")]);
+    app.reload_after_op(1, None);
+    if !target_gone_only {
+        fs::remove_dir_all(root.join("d")).unwrap();
+    }
+    app.go_local_dir(1, target);
+    settle_all(&mut app);
+    (t, app, root)
+}
+
+#[test]
+fn a_failed_enter_during_the_reload_still_leaves_the_vanished_folder() {
+    let (_t, app, root) = enter_during_the_reload(false);
+    assert_eq!(app.panels[1].cwd, root);
+    assert_eq!(app.panels[1].error, None);
+}
+
+#[test]
+fn a_failed_enter_stays_in_a_folder_that_is_still_there() {
+    let (_t, app, root) = enter_during_the_reload(true);
+    assert_eq!(app.panels[1].cwd, root.join("d/sub dir"));
+}
+
+#[test]
+fn a_folder_that_only_cannot_be_read_is_not_left() {
+    let (_t, mut app, root) = other_panel_inside();
+    let blocked = app.panels[1].cwd.clone();
+    app.loader = crate::loader::Loader::with_reader(std::sync::Arc::new(move |dir, hidden| {
+        if dir == blocked {
+            return Err("access denied".to_string());
+        }
+        crate::panel::read_listing(dir, hidden)
+    }));
+    // the delete failed, and the folder cannot be read for another reason
+    app.follow_removed(None, &[root.join("d")]);
+    app.reload_after_op(1, None);
+    settle_all(&mut app);
+    assert_eq!(app.panels[1].cwd, root.join("d/sub dir"));
+    assert_eq!(app.panels[1].error.as_deref(), Some("access denied"));
+}
+
+#[test]
+fn an_undo_whose_worker_died_still_lets_the_panel_leave() {
+    let (_t, mut app, root) = other_panel_inside();
+    app.undo_runner = std::sync::Arc::new(|op| {
+        if let UndoOp::Rename { to, .. } = op {
+            fs::remove_dir_all(to).unwrap();
+        }
+        panic!("the worker dies");
+    });
+    app.undo.push(UndoOp::Rename {
+        from: root.join("old"),
+        to: root.join("d"),
+    });
+    undo_with_panel_1_in(&mut app, &root.join("d/sub dir"));
+    assert_eq!(app.panels[1].cwd, root);
+}
+
+/// An operation may hold a path typed with an 8.3 name (`%TEMP%` often has
+/// one), while the panel shows the long one.
+#[cfg(windows)]
+#[test]
+fn an_undo_that_knows_the_folder_by_its_short_name_lets_the_panel_leave() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let (_t, mut app, _fake) = fixture_trash();
+    let above = app.panels[0].cwd.join("a long folder name");
+    let made = above.join("made");
+    fs::create_dir_all(&made).unwrap();
+    let wide: Vec<u16> = above.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = [0u16; 1024];
+    // SAFETY: `wide` ends in NUL and `buf` is as long as the call is told.
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    let short = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
+    if n == 0 || short.file_name() == above.file_name() {
+        eprintln!("SKIPPED: this volume makes no short names");
+        return;
+    }
+    app.undo.push(UndoOp::Mkdir {
+        path: short.join("made"),
+    });
+    undo_with_panel_1_in(&mut app, &made);
+    assert!(!made.exists(), "{:?}", app.status);
+    assert_eq!(app.panels[1].cwd, above);
 }

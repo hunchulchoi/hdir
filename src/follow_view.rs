@@ -622,6 +622,9 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
     pane.max_hscroll = widest.saturating_sub(w);
     // the wanted position stays; only the drawing is held to the text
     let from = pane.core.hscroll.min(pane.max_hscroll);
+    if pane.core.json_mode || pane.core.json_fallback() {
+        pane.core.prime_json(top, body_rows);
+    }
     let visible: Vec<&crate::follow::Line> = (top..top + body_rows)
         .filter_map(|i| pane.core.shown(i))
         .collect();
@@ -632,13 +635,26 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
     let current = pane.core.current_match().map(|i| i.wrapping_sub(top));
     let mut rows: Vec<Line> = Vec::with_capacity(inner.height.into());
     for (row, line) in visible.iter().enumerate() {
+        // parsed once per line (`prime_json`); a line still being written is not
+        let entry = pane.core.json_entry(top + row);
+        let own;
+        let parsed = match entry {
+            Some(p) => p,
+            None if line.kind == LineKind::Text
+                && (pane.core.json_mode || pane.core.json_fallback()) =>
+            {
+                own = crate::ndjson::parse_line(&line.text);
+                own.as_ref()
+            }
+            None => None,
+        };
         if pane.core.json_mode
             && line.kind == LineKind::Text
-            && let Some(j) = crate::ndjson::parse_line(&line.text)
+            && let Some(j) = parsed
         {
-            let styled = crate::ndjson::summary_spans(&j, base);
+            let styled = crate::ndjson::summary_spans(j, base);
             let plain: String = styled.spans.iter().map(|s| s.content.as_ref()).collect();
-            let raw_filter = pane.core.filter_ranges(&line.text);
+            let raw_filter = pane.core.filter_ranges_known(&line.text, Some(true));
             let raw_search = pane.core.search_ranges(&line.text);
             let filter = if raw_filter.is_empty() {
                 Vec::new()
@@ -670,7 +686,8 @@ pub fn render(frame: &mut Frame, area: Rect, pane: &mut FollowPane, theme: &Them
         }
         let (filter, search) = match line.kind {
             LineKind::Text => (
-                pane.core.filter_ranges(&line.text),
+                pane.core
+                    .filter_ranges_known(&line.text, Some(parsed.is_some())),
                 pane.core.search_ranges(&line.text),
             ),
             LineKind::Marker => (Vec::new(), Vec::new()),
@@ -1395,5 +1412,129 @@ mod tests {
         assert_eq!(p.reopen_unless(Some("stuck")), Err("stuck"));
         assert!(p.core.texts().is_empty(), "no marker, nothing restarted");
         assert_eq!(p.reopen_unless(None), Ok(()));
+    }
+
+    fn big_json_pane(n: usize) -> FollowPane {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        for i in 0..n {
+            let blob = "x".repeat(60 * 1024);
+            let line = format!(
+                "{{\"ts\":\"12:00:{:02}\",\"level\":\"info\",\"msg\":\"row {i}\",\"blob\":\"{blob}\"}}\n",
+                i % 60
+            );
+            feed(&mut p, &line);
+        }
+        p
+    }
+
+    /// Timing harness: prints, asserts nothing on time.
+    /// `cargo test --release -- --ignored follow_view_json_frame_timing --nocapture`
+    #[test]
+    #[ignore]
+    fn follow_view_json_frame_timing() {
+        let mut p = big_json_pane(60);
+        let mut t = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        let th = th();
+        t.draw(|f| render(f, Rect::new(0, 0, 200, 60), &mut p, &th, "hint"))
+            .unwrap();
+        let n = 50;
+        let start = Instant::now();
+        for _ in 0..n {
+            t.draw(|f| render(f, Rect::new(0, 0, 200, 60), &mut p, &th, "hint"))
+                .unwrap();
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("follow json frame: {ms:.3} ms/frame (200x60, 60 lines x 60 KiB, {n} frames)");
+    }
+
+    fn json_lines(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("{{\"level\":\"info\",\"msg\":\"row {i}\",\"k\":\"v{i}\"}}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn follow_view_json_second_frame_does_not_parse_again() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, &json_lines(5));
+        draw(&mut p, 80, 12);
+        let after_first = crate::ndjson::parse_count();
+        draw(&mut p, 80, 12);
+        draw(&mut p, 80, 12);
+        assert_eq!(crate::ndjson::parse_count(), after_first);
+    }
+
+    /// Frames as text and as "lit" cells, with the cache used or bypassed.
+    fn frames(p: &mut FollowPane, bypass: bool) -> (Vec<String>, Vec<bool>) {
+        p.core.no_json_cache = bypass;
+        let a = draw(p, 80, 12);
+        let (_, lit) = cell_bgs(p, 80, 12);
+        (a, lit)
+    }
+
+    fn mixed_pane() -> FollowPane {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, &json_lines(6));
+        feed(&mut p, "plain text row 3\n");
+        p
+    }
+
+    #[test]
+    fn follow_view_json_cached_and_fresh_frames_match() {
+        let mut p = mixed_pane();
+        p.core.set_filter("level=info").unwrap();
+        settle(&mut p);
+        p.core.search("row 3");
+        let cached = frames(&mut p, false);
+        let again = frames(&mut p, false);
+        assert_eq!(cached, again);
+        // the reference parses every line itself, past the cache
+        let reference = frames(&mut p, true);
+        assert_eq!(cached, reference);
+        assert!(cached.0.join("\n").contains("row 3"));
+    }
+
+    #[test]
+    fn follow_view_json_cached_frames_match_when_shown_lines_are_not_adjacent() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        let text: String = (0..40)
+            .map(|i| {
+                let lvl = if i % 3 == 0 { "error" } else { "info" };
+                format!("{{\"level\":\"{lvl}\",\"msg\":\"row {i}\"}}\nplain {i}\n")
+            })
+            .collect();
+        feed(&mut p, &text);
+        p.core.set_filter("level=error").unwrap();
+        settle(&mut p);
+        for _ in 0..4 {
+            p.core.scroll_down(1);
+            let cached = frames(&mut p, false);
+            let reference = frames(&mut p, true);
+            assert_eq!(cached, reference);
+        }
+        assert!(p.core.shown_len() > 12);
+    }
+
+    #[test]
+    fn follow_view_json_cache_is_bounded_and_drops_evicted_lines() {
+        let mut p = FollowPane::detached(PathBuf::from("/var/log/api.jsonl"));
+        feed(&mut p, &json_lines(3));
+        draw(&mut p, 80, 12);
+        assert_eq!(p.core.json_cache_len(), 3);
+        // the ring turns over: the old lines are gone from it and from the cache
+        feed(&mut p, &json_lines(crate::follow::MAX_LINES + 20));
+        draw(&mut p, 80, 12);
+        assert!(p.core.json_cache_len() <= 10, "{}", p.core.json_cache_len());
+        // an open (growing) line is never cached
+        feed(&mut p, "{\"msg\":\"half");
+        draw(&mut p, 80, 12);
+        let n = p.core.json_cache_len();
+        feed(&mut p, " done\"}\n");
+        let rows = draw(&mut p, 80, 12).join("\n");
+        assert!(rows.contains("half done"), "{rows}");
+        assert!(p.core.json_cache_len() <= n + 1);
+        feed(&mut p, "{\"msg\":\"open");
+        draw(&mut p, 80, 12);
+        assert!(!p.core.json_cached_seq(p.core.next_line_seq() - 1));
     }
 }

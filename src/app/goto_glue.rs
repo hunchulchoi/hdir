@@ -11,6 +11,19 @@ use super::*;
 use crate::goto::Landing;
 use std::sync::mpsc::RecvTimeoutError;
 
+/// An ssh connection on its way: what its panel was like when asked for. It
+/// takes the panel only if nothing has happened to it since.
+pub(super) struct ConnectFrom {
+    attempt: u64,
+    active: usize,
+    place: Spot,
+    marks: std::collections::HashSet<OsString>,
+    /// The panel was sent somewhere else since.
+    moved: bool,
+    /// The command line that asks for it again.
+    again: String,
+}
+
 /// A `cd` whose look-up has not answered yet. It is forgotten (its receiver
 /// dropped) at the next input; only its thread stays, see [`CD_LOOKUPS`].
 pub(super) struct CdPending {
@@ -71,13 +84,7 @@ impl App {
     pub(super) fn cd_to_path(&mut self, cwd: PathBuf, path: PathBuf) {
         let idx = self.active;
         if self.cd_running.load(Ordering::SeqCst) >= CD_LOOKUPS {
-            self.status = Some(
-                crate::i18n::t(
-                    "앞서 연 곳들이 아직 응답하지 않음",
-                    "Earlier places have not answered yet",
-                )
-                .into(),
-            );
+            self.status = Some(unanswered_note().into());
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -100,13 +107,6 @@ impl App {
         match rx.recv_timeout(self.cd_wait) {
             Ok(res) => self.apply_cd(idx, res),
             Err(RecvTimeoutError::Timeout) => {
-                // what was asked for before must not arrive over it
-                self.cancel_pair();
-                self.goto_void = matches!(
-                    self.task.as_ref().map(|t| &t.kind),
-                    Some(BgKind::LocalGoto { panel, .. } | BgKind::RemoteCd { panel, .. })
-                        if *panel == idx
-                );
                 self.cd_pending = Some(CdPending {
                     rx,
                     panel: idx,
@@ -148,12 +148,45 @@ impl App {
         true
     }
 
-    /// The user does something: a `cd` still waited for is given up, so that
-    /// its answer never moves the panel under their hands. One that has
-    /// answered is applied first. True when one was given up.
+    /// A goto or a `cd` on a server is being looked up.
+    fn goto_waits(&self) -> bool {
+        matches!(
+            self.task.as_ref().map(|t| &t.kind),
+            Some(BgKind::LocalGoto { .. } | BgKind::RemoteCd { .. })
+        )
+    }
+
+    /// Something asked for is still looked up and would move a panel.
+    fn move_waits(&self) -> bool {
+        self.cd_pending.is_some()
+            || self.goto_waits()
+            || self.pair_wanted.is_some()
+            || self.place_wanted.is_some()
+    }
+
+    /// The user does something: a move still waited for (`cd`, Ctrl+G, a
+    /// folder or pair of the hotlist) is given up, so that its answer never
+    /// moves a panel under their hands. One that has answered is applied
+    /// first. True when one was given up.
     pub(super) fn cancel_cd_on_input(&mut self) -> bool {
         self.tick_cd();
-        let cancelled = self.cd_pending.take().is_some();
+        if self.goto_waits() {
+            self.tick_task();
+        }
+        if self.pair_wanted.is_some() {
+            self.tick_pair();
+        }
+        if self.place_wanted.is_some() {
+            self.tick_place();
+        }
+        let cancelled = [
+            self.cd_pending.take().is_some(),
+            // (its receiver is dropped; the thread is counted until it ends)
+            self.goto_waits() && self.task.take().is_some(),
+            self.pair_wanted.take().is_some(),
+            self.place_wanted.take().is_some(),
+        ]
+        .contains(&true);
         if cancelled {
             self.status = Some(cd_cancelled_note().into());
         }
@@ -163,16 +196,86 @@ impl App {
     /// [`App::cancel_cd_on_input`] for input that nothing else is done with;
     /// true when the screen needs a redraw.
     pub(super) fn cancel_cd_on_click(&mut self) -> bool {
-        let waited = self.cd_pending.is_some();
+        let waited = self.move_waits();
         self.cancel_cd_on_input();
         waited
     }
 
-    /// After the input that gave a `cd` up: it is said, unless the input had
+    /// After the input that gave a move up: it is said, unless the input had
     /// something of its own to say (clearing the line, as Esc does, is not).
     pub(super) fn say_cd_cancelled(&mut self) {
         if self.status.is_none() {
             self.status = Some(cd_cancelled_note().into());
+        }
+    }
+
+    /// An ssh connection was asked for: remember what its panel is like. It
+    /// is newer than a `cd` still waited for there.
+    pub(super) fn note_connect(&mut self, idx: usize, attempt: u64, kind: &ConnectKind) {
+        self.drop_cd(idx);
+        self.connect_from[idx] = match kind {
+            ConnectKind::New { server, path } => Some(ConnectFrom {
+                attempt,
+                active: self.active,
+                place: self.spot(idx),
+                marks: self.panels[idx].selected.clone(),
+                moved: false,
+                again: match path {
+                    Some(p) if Some(p) != server.start_path.as_ref() => {
+                        format!("ssh {}:{p}", server.name)
+                    }
+                    _ => format!("ssh {}", server.name),
+                },
+            }),
+            ConnectKind::Reconnect(_) => None,
+        };
+    }
+
+    /// Panel `idx` was sent to another folder: a connection asked for before
+    /// that does not take it.
+    pub(super) fn note_panel_moved(&mut self, idx: usize) {
+        if let Some(from) = &mut self.connect_from[idx] {
+            from.moved = true;
+        }
+    }
+
+    /// A connection succeeded: open it in its panel, or, with a window open
+    /// or the panel used since, say how to. (Asking again is quick where ssh
+    /// shares the connection; on Windows it logs in anew, so the note says
+    /// no more than that the server answered.)
+    pub(super) fn connected(&mut self, idx: usize, attempt: u64, est: Established) {
+        let Some(from) = self.connect_from[idx]
+            .take()
+            .filter(|f| f.attempt == attempt)
+        else {
+            self.attach_remote(idx, est);
+            return;
+        };
+        let marks = &self.panels[idx].selected;
+        // (a folder load begun before may have changed the folder)
+        let spot = self.spot(idx);
+        let same_place = spot.archive == from.place.archive
+            && spot.list == from.place.list
+            && spot.session == from.place.session;
+        let free = self.calm()
+            && !from.moved
+            && same_place
+            && self.cd_pending.as_ref().is_none_or(|p| p.panel != idx)
+            && (marks.is_empty() || *marks == from.marks);
+        if !free {
+            let name = crate::search_view::clean(&est.session.name);
+            let again = crate::search_view::clean(&from.again);
+            self.status = Some(crate::tr!(
+                "{name} 접속 확인 · 열려면 :{again}",
+                "{name} answered · :{again} opens it"
+            ));
+            return;
+        }
+        let active = self.active;
+        self.attach_remote(idx, est);
+        // the user went to the other panel meanwhile: the keyboard stays
+        if active != from.active {
+            self.active = active;
         }
     }
 
@@ -199,7 +302,7 @@ impl App {
         }
     }
 
-    fn clear_cd_note(&mut self) {
+    pub(super) fn clear_cd_note(&mut self) {
         if self.status.as_deref() == Some(cd_waiting_note()) {
             self.status = None;
         }
@@ -228,6 +331,18 @@ impl App {
         let (tx, rx) = mpsc::channel();
         tx.send(res.expect("an answer")).unwrap();
         pending.rx = rx;
+    }
+
+    /// Block until the pair check has answered; the answer stays to be taken.
+    #[cfg(test)]
+    pub(super) fn pair_await_answer(&mut self) {
+        let answer = self.pair_rx.recv_timeout(Duration::from_secs(5));
+        self.pair_tx.send(answer.expect("an answer")).unwrap();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn remote_running(&self) -> usize {
+        self.remote_running.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -283,15 +398,60 @@ impl App {
             self.status = Some(busy_note().into());
             return;
         }
-        self.goto_void = false;
-        self.task = Some(BgTask::spawn(
-            BgKind::LocalGoto {
-                panel: self.active,
-                spot: self.spot(self.active),
-            },
-            move || BgResult::LocalGoto(lookup()),
-        ));
-        self.status = Some(moving_note().into());
+        let kind = BgKind::LocalGoto {
+            panel: self.active,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || BgResult::LocalGoto(lookup()));
+    }
+
+    /// Run a goto in the task slot and wait [`App::cd_wait`] for it, as `cd`
+    /// does: after that the next input gives it up. Its thread counts with
+    /// the `cd` look-ups, so that hung ones never pile up.
+    fn start_goto(&mut self, kind: BgKind, work: impl FnOnce() -> BgResult + Send + 'static) {
+        let count = match kind {
+            BgKind::RemoteCd { .. } => &self.remote_running,
+            _ => &self.cd_running,
+        };
+        if count.load(Ordering::SeqCst) >= CD_LOOKUPS {
+            self.status = Some(unanswered_note().into());
+            return;
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        let running = WalkerGuard(Arc::clone(count));
+        let (tx, rx) = mpsc::channel();
+        let started = (self.cd_spawn)(Box::new(move || {
+            // (dropped in the reverse order, also by a panic)
+            let tx = tx;
+            let running = running;
+            let res = work();
+            drop(running);
+            let _ = tx.send(res);
+        }));
+        if let Err(e) = started {
+            self.status = Some(format!("{}: {e}", lookup_died_note()));
+            return;
+        }
+        let task = BgTask { rx, kind };
+        self.status = Some(cd_waiting_note().into());
+        let Ok(result) = task.rx.recv_timeout(self.cd_wait) else {
+            self.task = Some(task);
+            return;
+        };
+        match (task.kind, result) {
+            (BgKind::LocalGoto { panel, spot }, BgResult::LocalGoto(res)) => {
+                self.finish_local_goto(panel, &spot, res)
+            }
+            (
+                BgKind::RemoteCd {
+                    panel,
+                    session,
+                    spot,
+                },
+                BgResult::RemoteCd(res),
+            ) => self.finish_remote_goto(panel, &session, &spot, res),
+            _ => {}
+        }
     }
 
     /// The worker found where the typed path is: go there.
@@ -301,9 +461,6 @@ impl App {
         spot: &Spot,
         res: Result<Landing, String>,
     ) {
-        if std::mem::take(&mut self.goto_void) {
-            return;
-        }
         self.status = None;
         if self.goto_is_stale(idx, spot, None) {
             return;
@@ -377,20 +534,16 @@ impl App {
             return;
         }
         let sess = Arc::clone(&session);
-        self.goto_void = false;
-        self.task = Some(BgTask::spawn(
-            BgKind::RemoteCd {
-                panel: self.active,
-                session,
-                spot: self.spot(self.active),
-            },
-            move || {
-                BgResult::RemoteCd(remote_ops::resolve_goto_any(
-                    &sess, &cwd, &forms, missing_ok,
-                ))
-            },
-        ));
-        self.status = Some(moving_note().into());
+        let kind = BgKind::RemoteCd {
+            panel: self.active,
+            session,
+            spot: self.spot(self.active),
+        };
+        self.start_goto(kind, move || {
+            BgResult::RemoteCd(remote_ops::resolve_goto_any(
+                &sess, &cwd, &forms, missing_ok,
+            ))
+        });
     }
 
     /// The worker answered: show the folder (with the cursor on the file).
@@ -401,7 +554,8 @@ impl App {
         spot: &Spot,
         res: Result<remote_ops::Goto, String>,
     ) {
-        if std::mem::take(&mut self.goto_void) || self.goto_is_stale(panel, spot, None) {
+        self.clear_cd_note();
+        if self.goto_is_stale(panel, spot, None) {
             return;
         }
         let same = self.panels[panel]
@@ -452,15 +606,11 @@ impl App {
     }
 }
 
-fn moving_note() -> &'static str {
-    crate::i18n::t("이동 중…", "Moving…")
-}
-
 fn busy_note() -> &'static str {
     crate::i18n::t("작업 진행 중", "Operation in progress")
 }
 
-fn cd_waiting_note() -> &'static str {
+pub(super) fn cd_waiting_note() -> &'static str {
     crate::i18n::t(
         "이동 중… (아무 키나 누르면 취소)",
         "Moving… (any key cancels)",
@@ -469,6 +619,13 @@ fn cd_waiting_note() -> &'static str {
 
 fn cd_cancelled_note() -> &'static str {
     crate::i18n::t("이동 취소", "Move cancelled")
+}
+
+fn unanswered_note() -> &'static str {
+    crate::i18n::t(
+        "앞서 연 곳들이 아직 응답하지 않음",
+        "Earlier places have not answered yet",
+    )
 }
 
 fn lookup_died_note() -> &'static str {

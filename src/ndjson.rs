@@ -221,12 +221,25 @@ fn scalar_string(v: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many lines got as far as the JSON parser on this thread.
+#[cfg(test)]
+pub(crate) fn parse_count() -> usize {
+    PARSES.with(std::cell::Cell::get)
+}
+
 /// Parse one raw log line as a JSON object. Returns `None` for plain text,
 /// invalid JSON, non-object JSON, or lines exceeding [`MAX_JSON_LINE_BYTES`].
 pub fn parse_line(raw: &str) -> Option<JsonLine> {
     if !starts_like_object(raw) {
         return None;
     }
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let value: Value = serde_json::from_str(strip_bom_and_ws(raw)).ok()?;
     let obj = value.as_object()?;
 

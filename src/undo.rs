@@ -69,6 +69,26 @@ pub enum UndoOp {
     },
 }
 
+impl UndoOp {
+    /// The folders and files that reversing this takes away from where they
+    /// are now, and the host they are on (`None`: this computer).
+    pub fn takes_away(&self) -> (Option<&str>, Vec<PathBuf>) {
+        match self {
+            UndoOp::Mkdir { path } | UndoOp::NewFile { path } => (None, vec![path.clone()]),
+            UndoOp::Rename { to, .. } => (None, vec![to.clone()]),
+            UndoOp::Move { pairs, .. } => (None, pairs.iter().map(|(_, to)| to.clone()).collect()),
+            UndoOp::BatchRename { dir, pairs } => {
+                (None, pairs.iter().map(|(_, to)| dir.join(to)).collect())
+            }
+            UndoOp::RemoteNewFile { session, path } | UndoOp::RemoteMkdir { session, path } => {
+                (Some(&session.name), vec![path.clone()])
+            }
+            UndoOp::RemoteRename { session, to, .. } => (Some(&session.name), vec![to.clone()]),
+            UndoOp::Trash { .. } | UndoOp::PermanentDelete { .. } => (None, Vec::new()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct UndoStack {
     ops: Vec<UndoOp>,
@@ -569,6 +589,30 @@ fn restore(current: &Path, target: &Path) -> Result<(), Restore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_undo_takes_away_is_where_things_are_now() {
+        let p = |s: &str| PathBuf::from(s);
+        let of = |op: UndoOp| op.takes_away().1;
+        assert_eq!(of(UndoOp::Mkdir { path: p("a") }), [p("a")]);
+        let (from, to) = (p("old"), p("new"));
+        assert_eq!(of(UndoOp::Rename { from, to }), [p("new")]);
+        let pairs = vec![(p("a"), p("x/a")), (p("b"), p("x/b"))];
+        let removed_dirs = vec![p("c")];
+        assert_eq!(
+            of(UndoOp::Move {
+                pairs,
+                removed_dirs
+            }),
+            [p("x/a"), p("x/b")]
+        );
+        let pairs = vec![("a".to_string(), "b".to_string())];
+        assert_eq!(
+            of(UndoOp::BatchRename { dir: p("d"), pairs }),
+            [p("d").join("b")]
+        );
+        assert!(of(UndoOp::Trash { items: Vec::new() }).is_empty());
+    }
     use crate::trash::{FakeTrash, TrashBackend};
 
     #[cfg(unix)]
