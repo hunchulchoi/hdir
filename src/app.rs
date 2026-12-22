@@ -1546,18 +1546,6 @@ fn sources_label(paths: &[PathBuf]) -> String {
     }
 }
 
-/// Expand a leading `~` and resolve relative paths against `cwd`.
-#[cfg(unix)]
-fn current_uid() -> u32 {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { libc::getuid() }
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
-}
-
 /// An action the panels' state refuses (an archive, a found-files list):
 /// the info column does not offer it. The same two predicates the key
 /// handler answers with, so they cannot drift.
@@ -1672,6 +1660,7 @@ fn archive_entry_preview(
     run().unwrap_or_else(Preview::Error)
 }
 
+/// Expand a leading `~` and resolve relative paths against `cwd`.
 fn resolve_dest(input: &str, cwd: &std::path::Path) -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let expanded = if input == "~" {
@@ -2542,13 +2531,9 @@ impl App {
             checksum: None,
             pending_checksum: VecDeque::new(),
             cmd: Arc::new(SystemCmd),
-            // Windows OpenSSH has no ControlMaster: an empty path means
-            // one connection per command (see remote::uses_master)
-            control_path: if cfg!(windows) {
-                PathBuf::new()
-            } else {
-                session::control_path(dirs::cache_dir().as_deref(), current_uid())
-            },
+            // the caller gives it (`startup::UserDirs`): a test never makes
+            // a folder in the real cache
+            control_path: PathBuf::new(),
             ssh_hosts: Vec::new(),
             ssh_config_path: None,
             drives: crate::platform::drive_roots(),
