@@ -77,7 +77,7 @@ pub fn land(cwd: &Path, path: &Path) -> Result<Landing, String> {
 /// and whether it is hidden. Reads the disk.
 pub fn entry_landing(dir: PathBuf, name: &OsStr) -> Landing {
     let name = on_disk_name(&dir, name);
-    let hidden = std::fs::symlink_metadata(dir.join(&name))
+    let hidden = std::fs::symlink_metadata(crate::platform::exact(&dir.join(&name)))
         .is_ok_and(|m| crate::panel::is_hidden(&name.to_string_lossy(), &m));
     Landing::Entry { dir, name, hidden }
 }
@@ -106,7 +106,7 @@ pub fn land_typed(input: &str, cwd: &Path, home: Option<&Path>) -> Result<Landin
 /// The entry of `dir` that `name` means: the one spelled so; else, when the
 /// disk ignores case, the one that differs in case only (when it is the only one).
 pub fn on_disk_name(dir: &Path, name: &OsStr) -> OsString {
-    let stat = |n: &OsStr| std::fs::symlink_metadata(dir.join(n)).is_ok();
+    let stat = |n: &OsStr| std::fs::symlink_metadata(crate::platform::exact(&dir.join(n))).is_ok();
     // not there as typed: nothing to fold, whatever the disk
     if !stat(name) {
         return name.to_os_string();
@@ -481,6 +481,29 @@ mod tests {
                     OsString::from("A.txt")
                 );
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_ending_in_a_dot_is_looked_up_as_it_is_spelled() {
+        let t = tempfile::tempdir().unwrap();
+        // `Foo` is what Win32 makes of `foo.`: another file
+        std::fs::write(t.path().join("Foo"), "x").unwrap();
+        let dotted = crate::platform::try_exact(&t.path().join("Foo.")).unwrap();
+        std::fs::write(&dotted, "x").unwrap();
+        let hide = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(t.path().join("Foo"))
+            .status();
+        assert!(hide.unwrap().success());
+        let l = super::entry_landing(t.path().to_path_buf(), std::ffi::OsStr::new("foo."));
+        match l {
+            super::Landing::Entry { name, hidden, .. } => {
+                assert_eq!(name, "Foo.");
+                assert!(!hidden, "the one without the dot is");
+            }
+            _ => panic!("not an entry"),
         }
     }
 }

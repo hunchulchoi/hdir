@@ -122,7 +122,60 @@ pub fn parse_cd(cmd: &str, home: Option<&Path>) -> Option<CdTarget> {
 
 /// `cwd/p` without std's lexical folding: `Path::join` onto a Windows
 /// verbatim path resolves `..` textually, which would hide `missing/..`.
+///
+/// On Windows a path may lack only a part of its root. `D:foo` is taken from
+/// `cwd` on its own drive and from the root of any other (hdir has no current
+/// folder there, see [`drive_root`]); `\\foo` is on the drive of `cwd`.
 fn join_raw(cwd: &Path, p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let drive = |p: &Path| match p.components().next() {
+            Some(Component::Prefix(x)) => match x.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let has_prefix = matches!(p.components().next(), Some(Component::Prefix(_)));
+        if has_prefix && p.has_root() {
+            return p.to_path_buf();
+        }
+        // what `p` is taken from, with no separator at its end
+        let mut s = match (drive(p), cwd.components().next()) {
+            (Some(d), _) if drive(cwd) != Some(d) => OsString::from(format!("{}:", d as char)),
+            (None, Some(Component::Prefix(x))) if p.has_root() => x.as_os_str().to_owned(),
+            _ => {
+                let cwd = cwd.as_os_str();
+                let text = cwd.to_string_lossy();
+                match text.strip_suffix(['\\', '/']) {
+                    // (a root is plain text)
+                    Some(root) => OsString::from(root),
+                    None => cwd.to_owned(),
+                }
+            }
+        };
+        // one separator before each name: a verbatim `cwd` knows no `/`
+        let mut named = false;
+        for c in p.components() {
+            if matches!(c, Component::Prefix(_) | Component::RootDir) {
+                continue;
+            }
+            s.push(std::path::MAIN_SEPARATOR_STR);
+            s.push(c.as_os_str());
+            named = true;
+        }
+        if !named {
+            s.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        PathBuf::from(s)
+    }
+    #[cfg(not(windows))]
+    join_plain(cwd, p)
+}
+
+#[cfg(not(windows))]
+fn join_plain(cwd: &Path, p: &Path) -> PathBuf {
     if p.has_root() || p.is_absolute() {
         return p.to_path_buf();
     }
@@ -273,8 +326,8 @@ pub fn reach(cwd: &Path, p: &Path) -> Result<Reached, String> {
     let Ok(dir) = canonical_dir(parent) else {
         return Err(err);
     };
-    let entry = dir.join(name);
-    let entry = crate::platform::try_exact(&entry).unwrap_or(entry);
+    // read under another spelling, the name could be another item's
+    let entry = crate::platform::try_exact(&dir.join(name))?;
     match std::fs::symlink_metadata(&entry) {
         // a folder that could not be entered is the error `cd` gave
         Ok(_) if std::fs::metadata(&entry).is_ok_and(|m| m.is_dir()) => Err(err),
@@ -927,6 +980,75 @@ mod reach_tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_without_a_full_root_is_taken_from_the_folder_it_is_typed_in() {
+        for (cwd, p, want) in [
+            // the drive of the folder: from that folder, as in cmd
+            (r"C:\w", "C:foo", r"C:\w\foo"),
+            (r"C:\w", r"c:a\..\b.", r"C:\w\a\..\b."),
+            (r"\\?\C:\w.", "C:a/b", r"\\?\C:\w.\a\b"),
+            // another drive: hdir has no current folder there, so its root
+            (r"C:\w", "D:foo", r"D:\foo"),
+            (r"C:\w", r"D:..\foo ", r"D:\..\foo "),
+            (r"\\srv\share\w", "D:foo", r"D:\foo"),
+            // no drive: the one of the folder, not the one hdir started on
+            (r"D:\w", r"\foo.", r"D:\foo."),
+            (r"D:\w", "/a/b", r"D:\a\b"),
+            (r"\\srv\share\w", r"\foo", r"\\srv\share\foo"),
+            (r"D:\w", r"\", r"D:\"),
+            // whole paths, and plain relative ones
+            (r"C:\w", r"D:\x", r"D:\x"),
+            (r"C:\w", r"\\srv\share\x", r"\\srv\share\x"),
+            (r"C:\w", r"\\?\D:\x.", r"\\?\D:\x."),
+            (r"C:\", "x", r"C:\x"),
+            (r"C:\w", r"missing\..", r"C:\w\missing\.."),
+        ] {
+            let got = join_raw(Path::new(cwd), Path::new(p));
+            assert_eq!(got.as_os_str(), want, "{p} in {cwd}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reach_on_windows_finds_drive_relative_and_dotted_names() {
+        let (_d, b) = base();
+        let exact = |p: PathBuf| crate::platform::try_exact(&p).unwrap();
+        std::fs::write(b.join("f.txt"), "x").unwrap();
+        std::fs::write(exact(b.join("dot.")), "x").unwrap();
+        std::fs::create_dir(exact(b.join("dir "))).unwrap();
+        std::fs::write(exact(b.join("dir ")).join("in.txt"), "x").unwrap();
+        let whole = b.to_string_lossy().into_owned();
+        assert_eq!(&whole[1..3], ":\\", "a drive path: {whole}");
+        let (drive, rooted) = whole.split_at(2);
+        // (from a folder on the same drive that is not the current one)
+        for (typed, name) in [
+            (format!("{drive}f.txt"), "f.txt"),
+            (format!("{drive}dot."), "dot."),
+            (format!("{rooted}\\dot."), "dot."),
+            (format!("{drive}dir /in.txt"), "in.txt"),
+        ] {
+            match reach(&b, Path::new(&typed)) {
+                Ok(Reached::Entry { name: n, .. }) => assert_eq!(n, name, "{typed}"),
+                other => panic!("{typed}: {other:?}"),
+            }
+        }
+        for typed in [format!("{drive}dir "), format!("{rooted}\\dir ")] {
+            assert!(
+                matches!(reach(&b, Path::new(&typed)), Ok(Reached::Dir(_))),
+                "{typed}"
+            );
+        }
+        // inside a folder that has only an exact spelling
+        match reach(&exact(b.join("dir ")), Path::new("./in.txt")).unwrap() {
+            Reached::Entry { name, .. } => assert_eq!(name, "in.txt"),
+            other => panic!("{other:?}"),
+        }
+        // not there: still the folder and the name
+        let gone = reach(&b, Path::new(&format!("{drive}gone."))).unwrap();
+        assert!(matches!(gone, Reached::Missing { name, .. } if name == "gone."));
     }
 
     #[cfg(windows)]
