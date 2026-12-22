@@ -621,10 +621,33 @@ mod tests {
     #[test]
     fn dropping_while_the_worker_waits_on_a_full_queue_stops_it_too() {
         let (_c, _s, child, mut f) = start(b"/a.log");
-        for _ in 0..(QUEUE + 8) {
+        let sent = QUEUE + 8;
+        for _ in 0..sent {
             child.stdout(&[b'x'; 100]);
         }
-        // nothing is taken: the worker ends up blocked on the full queue
+        // nothing is taken: the worker ends up blocked on the full queue.
+        // Proof: what it reads stops short of what was sent, and stays there
+        let mut last = usize::MAX;
+        let mut steady = 0;
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while steady < 10 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = child.stdout_taken();
+            // a reader that has not started yet is not a full queue
+            steady = if now == last && now > 0 {
+                steady + 1
+            } else {
+                0
+            };
+            last = now;
+        }
+        assert!(steady >= 10, "the reader never settled: {last}");
+        assert!(last < sent, "the queue is full: {last} of {sent} read");
+        // (state events take some of the queue too)
+        assert!(
+            last >= QUEUE / 2,
+            "it read until the queue was full: {last}"
+        );
         let gone = f.take_exit().unwrap();
         drop(f);
         child.wait_killed();

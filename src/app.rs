@@ -10640,10 +10640,19 @@ impl App {
                         // the same file closes it, unless the follow had
                         // ended: then the key starts it again
                         if f.can_reopen() {
-                            f.reopen();
+                            if let Err(why) = f.reopen() {
+                                self.status = Some(why.into());
+                            }
                         } else {
                             self.close_follow();
                         }
+                    }
+                    // too many stopped local workers still hang (a mount that
+                    // does not answer): another would only add to them
+                    _ if session.is_none()
+                        && let Some(why) = crate::follow_src::local_blocked() =>
+                    {
+                        self.status = Some(why.into());
                     }
                     // the old pane's worker stops as it is dropped
                     _ => {

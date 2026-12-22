@@ -570,10 +570,13 @@ struct ChildState {
     err_held: std::sync::atomic::AtomicBool,
     killed: Mutex<bool>,
     killed_cv: Condvar,
+    /// Messages of stdout the reader has taken so far.
+    out_taken: std::sync::atomic::AtomicUsize,
 }
 
 /// Reads what a test sends; an empty message is the end of the stream.
 struct ChanReader {
+    taken: Option<Arc<ChildState>>,
     rx: Receiver<Vec<u8>>,
     rest: Vec<u8>,
     eof: bool,
@@ -583,7 +586,13 @@ impl Read for ChanReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.rest.is_empty() && !self.eof {
             match self.rx.recv() {
-                Ok(m) if !m.is_empty() => self.rest = m,
+                Ok(m) if !m.is_empty() => {
+                    if let Some(st) = &self.taken {
+                        st.out_taken
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.rest = m;
+                }
                 _ => self.eof = true,
             }
         }
@@ -672,6 +681,10 @@ impl FakeChild {
             .unwrap();
         assert!(*k, "the child was not killed");
     }
+    /// How many `stdout` messages the reader has taken so far.
+    pub fn stdout_taken(&self) -> usize {
+        self.st.out_taken.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn killed(&self) -> bool {
         *self.st.killed.lock().unwrap()
     }
@@ -710,14 +723,17 @@ impl FakeStreamCmd {
             err_held: std::sync::atomic::AtomicBool::new(false),
             killed: Mutex::new(false),
             killed_cv: Condvar::new(),
+            out_taken: std::sync::atomic::AtomicUsize::new(0),
         });
         self.queue.lock().unwrap().push_back(Stream {
             stdout: Box::new(ChanReader {
+                taken: Some(Arc::clone(&st)),
                 rx: out_rx,
                 rest: Vec::new(),
                 eof: false,
             }),
             stderr: Box::new(ChanReader {
+                taken: None,
                 rx: err_rx,
                 rest: Vec::new(),
                 eof: false,
