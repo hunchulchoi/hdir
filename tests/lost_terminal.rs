@@ -619,6 +619,8 @@ fn job_leader_mode() {
         return;
     };
     let home = PathBuf::from(home);
+    // hdir inherits this, so that in the background it is not stopped but goes
+    // on looking at its terminal, which is what the tests are about
     // SAFETY: needed to move the foreground group from the background
     unsafe {
         libc::signal(libc::SIGTTOU, libc::SIG_IGN);
@@ -663,6 +665,16 @@ fn job_middle_mode() {
         .arg(home.join("work"))
         .env_remove("HDIR_TEST_MIDDLE")
         .process_group(0);
+    // in front before it reads: a read from the background would stop it
+    // SAFETY: only async-signal-safe calls; SIGTTOU is ignored (inherited)
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::tcsetpgrp(0, libc::getpgrp()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     // not waited for: this process leaves it behind
     let child = std::mem::ManuallyDrop::new(cmd.spawn().unwrap());
     put_file(&home, "pid", &child.id().to_string());
