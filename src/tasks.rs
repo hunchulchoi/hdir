@@ -105,7 +105,8 @@ pub struct Meta {
     pub from: String,
     pub to: String,
     /// The paths the job reads or removes, as confirmed: a failed job holds
-    /// waiting deletes of the same paths.
+    /// waiting deletes of the same paths. A finished [`State::Partial`] job
+    /// may be left with only those it did not finish.
     pub paths: Vec<PathBuf>,
     /// Removes what it is given (a waiting one is held when an earlier job
     /// on the same paths did not finish).
@@ -119,6 +120,12 @@ pub struct Meta {
     pub real: Real,
     /// The host the paths are on (`None`: this computer).
     pub host: Option<String>,
+    /// The ssh destination and port behind `host`, to know the same server
+    /// under another name.
+    pub at: Option<(String, Option<u16>)>,
+    /// The finished report can be trusted source by source even when it
+    /// left something out: only the sources not listed are held then.
+    pub itemized: bool,
     /// `paths` and `real` normalized once, for overlap lookups (filled in by
     /// the queue when the job is enqueued and when `real` arrives).
     pub(crate) idx: Index,
@@ -136,6 +143,30 @@ impl Meta {
             Real::Known(v) => PathSet::new(v),
             _ => PathSet::default(),
         };
+    }
+
+    /// The job left only `left` of its paths undone: from here on it stands
+    /// for those alone. Nothing changes unless every one of them is a path of
+    /// the job, or while the resolved paths are still to come (they would
+    /// not line up).
+    fn narrow_to(&mut self, left: &[PathBuf]) {
+        if self.real == Real::Pending {
+            return;
+        }
+        let left: HashSet<&PathBuf> = left.iter().collect();
+        let keep: Vec<bool> = self.paths.iter().map(|p| left.contains(p)).collect();
+        let kept = keep.iter().filter(|k| **k).count();
+        if kept == 0 || kept < left.len() {
+            return;
+        }
+        let mut at = keep.iter();
+        self.paths.retain(|_| at.next() == Some(&true));
+        // resolved paths are one for each path, in the same order
+        if let Real::Known(real) = &mut self.real {
+            let mut at = keep.iter();
+            real.retain(|_| at.next() == Some(&true));
+        }
+        self.index();
     }
 
     fn side(&self) -> Side<'_> {
@@ -481,6 +512,9 @@ impl<P> Queue<P> {
         job.asking = false;
         job.undone = undone;
         job.spec = None;
+        if state == State::Partial {
+            job.meta.narrow_to(hold);
+        }
         let held = self.hold_after(job.id, hold, &job.meta.real);
         self.remember(job);
         held
@@ -728,6 +762,18 @@ impl<P> Queue<P> {
     /// The newest finished job that ended badly and worked on any of `paths`
     /// on the same host (`None`: this computer).
     pub fn finished_problem_on(&self, paths: &[PathBuf], host: Option<&str>) -> Option<&Job<P>> {
+        self.finished_problem_where(paths, |m| m.host.as_deref() == host)
+    }
+
+    /// [`Queue::finished_problem_on`] with the caller saying which jobs ran
+    /// on the host in question. A job whose folder could not be resolved is
+    /// compared by its paths as spelled: it is over, and would otherwise be
+    /// met by every delete for as long as it is listed.
+    pub fn finished_problem_where(
+        &self,
+        paths: &[PathBuf],
+        here: impl Fn(&Meta) -> bool,
+    ) -> Option<&Job<P>> {
         // the new delete is spelled only: what it touches is compared with
         // the job's spelled and resolved paths
         let mut probe = Meta {
@@ -737,7 +783,11 @@ impl<P> Queue<P> {
         probe.index();
         let probe = probe.side();
         self.past.iter().rev().find(|j| {
-            j.state.problem() && j.meta.host.as_deref() == host && touches(&j.meta.side(), &probe)
+            let mut theirs = j.meta.side();
+            if matches!(theirs.real, Real::Pending | Real::Unknown) {
+                theirs.real = &Real::Spelled;
+            }
+            j.state.problem() && here(&j.meta) && touches(&theirs, &probe)
         })
     }
 
@@ -1508,6 +1558,42 @@ mod tests {
         held.sort();
         assert_eq!(held, vec![m.id, d.id]);
         assert_eq!(q.next_start().unwrap().id, other.id);
+    }
+
+    #[test]
+    fn a_skip_holds_only_what_was_left_of_a_resolved_job() {
+        let mut q = q();
+        let real = |p: &[&str]| Real::Known(p.iter().map(PathBuf::from).collect());
+        let c = q.enqueue(meta(Kind::Copy, &["/s/a", "/s/이 b's"]), "copy");
+        q.set_real(c.id, real(&["/r/a", "/r/이 b's"]));
+        q.next_start();
+        let done = q.enqueue(meta(Kind::Trash, &["/s/a"]), "delete a");
+        q.set_real(done.id, real(&["/r/a"]));
+        let left = q.enqueue(meta(Kind::Trash, &["/s/이 b's"]), "delete b");
+        q.set_real(left.id, real(&["/r/이 b's"]));
+        let hold = [PathBuf::from("/s/이 b's")];
+        let held = q.finish_holding(c.id, State::Partial, None, &hold, 1);
+        assert_eq!(held, vec![left.id]);
+        // a delete confirmed afterwards meets only what was left, too
+        assert!(q.finished_problem_on(&["/s/a".into()], None).is_none());
+        assert!(q.finished_problem_on(&hold, None).is_some());
+        let reals = q.problem_reals();
+        assert!(reals.iter().all(|(_, v)| !v.contains(&"/r/a".into())));
+    }
+
+    #[test]
+    fn a_failed_job_whose_folder_was_not_checked_only_asks_about_its_own_paths() {
+        for real in [Real::Unknown, Real::Pending] {
+            let mut q = q();
+            let id = q.enqueue(meta(Kind::Move, &["/gone/한글 a's"]), "A").id;
+            q.set_real(id, real.clone());
+            q.next_start();
+            q.finish(id, State::Failed, None);
+            let other = [PathBuf::from("/x/y")];
+            assert!(q.finished_problem_on(&other, None).is_none(), "{real:?}");
+            let own = [PathBuf::from("/gone/한글 a's")];
+            assert!(q.finished_problem_on(&own, None).is_some(), "{real:?}");
+        }
     }
 
     #[test]

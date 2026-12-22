@@ -1231,7 +1231,9 @@ struct Ending {
 /// What the end of a job means for the line behind it. `exact`: the report's
 /// `done_sources` lists every source that was fully handled (copy / move);
 /// otherwise (an extraction, the folder compare) only the counts tell.
-fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
+/// `itemized`: that list holds even when something was left out, so only the
+/// sources missing from it are held (see [`tasks::Meta::itemized`]).
+fn ending(exact: bool, itemized: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
     let counted = report.skipped + report.partial + report.changed;
     match &report.outcome {
         OpOutcome::Cancelled => Ending {
@@ -1256,19 +1258,19 @@ fn ending(exact: bool, paths: &[PathBuf], report: &OpReport) -> Ending {
             } else {
                 Vec::new()
             };
-            if counted > 0 {
+            if !missing.is_empty() && (itemized || counted == 0) {
+                Ending {
+                    state: tasks::State::Partial,
+                    undone: if counted > 0 { counted } else { missing.len() },
+                    hold: missing,
+                }
+            } else if counted > 0 {
                 // something was left behind and we cannot tell which source
                 // it belonged to: every overlap is held
                 Ending {
                     state: tasks::State::Partial,
                     hold: paths.to_vec(),
                     undone: counted,
-                }
-            } else if !missing.is_empty() {
-                Ending {
-                    state: tasks::State::Partial,
-                    undone: missing.len(),
-                    hold: missing,
                 }
             } else {
                 Ending {
@@ -1323,6 +1325,15 @@ impl Plan {
                     What::Transfer { spec, .. } => spec.src.session().map(|s| s.name.clone()),
                     _ => None,
                 },
+                at: match &what {
+                    What::Transfer { spec, .. } => spec
+                        .src
+                        .session()
+                        .map(|s| (s.target.host.clone(), s.target.port)),
+                    _ => None,
+                },
+                // not a transfer: rsync may list a file it failed on
+                itemized: matches!(what, What::Local { .. } | What::Purge { .. }),
                 idx: Default::default(),
             },
             what,
@@ -12102,8 +12113,24 @@ impl App {
 
     /// The question for a delete of `paths` when a finished job that did not
     /// end cleanly on them is still listed.
-    fn earlier_problem(&self, paths: &[PathBuf], host: Option<&str>) -> Option<Vec<String>> {
-        let j = self.queue.finished_problem_on(paths, host)?;
+    /// `on`: the server the paths are on (`None`: this computer). A job
+    /// counts when it ran there, under this name or one that leads there.
+    fn earlier_problem(
+        &self,
+        paths: &[PathBuf],
+        on: Option<&RemoteSession>,
+    ) -> Option<Vec<String>> {
+        let j = match on {
+            None => self.queue.finished_problem_on(paths, None),
+            Some(s) => {
+                let machine = |dest: &str, port| servers::machine(dest, port, &self.ssh_hosts);
+                let here = machine(&s.target.host, s.target.port);
+                self.queue.finished_problem_where(paths, |m| {
+                    m.host.as_deref() == Some(&s.name)
+                        || m.at.as_ref().is_some_and(|(h, p)| machine(h, *p) == here)
+                })
+            }
+        }?;
         let why = j.note.clone().unwrap_or_default();
         Some(vec![
             crate::tr!(
@@ -13646,15 +13673,18 @@ impl App {
         ) {
             self.dialog = None;
         }
-        let (paths, exact, host) = self
+        let (paths, exact, itemized, host) = self
             .queue
             .get(job.id)
-            .map(|j| (j.meta.paths.clone(), j.meta.exact, j.meta.host.clone()))
+            .map(|j| {
+                let m = &j.meta;
+                (m.paths.clone(), m.exact, m.itemized, m.host.clone())
+            })
             .unwrap_or_default();
         if matches!(job.kind, JobKind::Delete | JobKind::Move) {
             self.follow_removed(host.as_deref(), &paths);
         }
-        let end = ending(exact, &paths, &report);
+        let end = ending(exact, itemized, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
             end.state,
@@ -15082,7 +15112,7 @@ impl App {
                 DialogResult::Chosen(0),
             ) => {
                 let paths: Vec<PathBuf> = names.iter().map(|n| cwd.join(n)).collect();
-                if let Some(msg) = self.earlier_problem(&paths, Some(&session.name)) {
+                if let Some(msg) = self.earlier_problem(&paths, Some(&session)) {
                     self.dialog = Some((
                         Self::remote_delete_dialog(&session.name, &names, &msg),
                         PendingAction::RemoteDeleteAfterProblem {
@@ -35083,6 +35113,67 @@ mod tests {
         }
 
         #[test]
+        fn a_remote_delete_asks_again_when_the_failed_job_used_another_name() {
+            let (_t, mut app, f) = env();
+            // the alias the server `prod` connects to, and where it leads
+            app.ssh_hosts.push(SshHost {
+                alias: "prod-web".into(),
+                hostname: Some("10.0.0.5".into()),
+                user: None,
+                port: None,
+                source: PathBuf::new(),
+            });
+            connect_prod(&mut app);
+            let id = app
+                .queue
+                .enqueue(
+                    crate::tasks::Meta {
+                        kind: crate::tasks::Kind::Copy,
+                        from: "a.txt".into(),
+                        paths: vec![PathBuf::from("/srv/data/a.txt")],
+                        host: Some("choi@10.0.0.5".into()),
+                        at: Some(("choi@10.0.0.5".into(), None)),
+                        ..Default::default()
+                    },
+                    Queued {
+                        what: What::Batches(Vec::new()),
+                        kind: JobKind::Copy,
+                        src_panel: 0,
+                        src_at: (None, PathBuf::new()),
+                    },
+                )
+                .id;
+            app.queue.next_start();
+            app.queue.finish(id, crate::tasks::State::Failed, None);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down); // a.txt
+            press(&mut app, KeyCode::F(8));
+            answer_delete(&mut app);
+            assert!(
+                matches!(
+                    app.dialog,
+                    Some((_, PendingAction::RemoteDeleteAfterProblem { .. }))
+                ),
+                "{:?} {:?}",
+                app.dialog,
+                app.status
+            );
+            assert!(cmds(&f).iter().all(|c| !c.contains("rm -rf")));
+        }
+
+        #[test]
+        fn a_download_remembers_the_ssh_destination_it_read_from() {
+            let (_t, mut app, _f) = env();
+            connect_prod(&mut app);
+            cursor_to(&mut app, "a.txt");
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            let j = app.queue.get(1).expect("queued");
+            assert_eq!(j.meta.host.as_deref(), Some("prod"));
+            assert_eq!(j.meta.at, Some(("prod-web".to_string(), None)));
+        }
+
+        #[test]
         fn asked_again_about_a_remote_delete_no_single_key_deletes() {
             let (_t, mut app, f) = env();
             connect_prod(&mut app);
@@ -39759,6 +39850,25 @@ mod tests {
         }
 
         #[test]
+        fn a_skipped_file_does_not_hold_the_delete_of_one_that_was_copied() {
+            let (tmp, mut app, fake) = app_with_dir_and_fake_trash();
+            fs::write(tmp.path().join("src/b.txt"), "B").unwrap();
+            app.panels[0].reload();
+            app.panels[1].reload();
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            press(&mut app, KeyCode::F(5));
+            press(&mut app, KeyCode::Enter);
+            wait_pending_question(&mut app);
+            app.dialog = None;
+            app.queue_trash(vec![tmp.path().join("src/b.txt")], false);
+            release(&mut app); // a.txt is skipped
+            wait_idle(&mut app);
+            assert_eq!(state_of(&app, 1), State::Partial);
+            assert_eq!(state_of(&app, 2), State::Done, "{}", note_of(&app, 2));
+            assert_eq!(fake.trashed.lock().unwrap().len(), 1);
+        }
+
+        #[test]
         fn a_second_copy_waits_in_line_and_runs_after_the_first() {
             let (tmp, mut app) = fixture_job();
             hold_first(&mut app, &tmp);
@@ -40548,7 +40658,7 @@ mod tests {
 
         fn ends(exact: bool, paths: &[&str], r: &OpReport) -> (State, Vec<PathBuf>) {
             let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            let e = ending(exact, &paths, r);
+            let e = ending(exact, exact, &paths, r);
             (e.state, e.hold)
         }
 
@@ -40579,6 +40689,18 @@ mod tests {
                     (State::Partial, all.clone())
                 );
             }
+            // a report that can be trusted source by source: a skip holds
+            // the source it was in and no other
+            let mut r = report(OpOutcome::Done);
+            r.done_sources = vec![PathBuf::from("/s/a")];
+            r.skipped = 1;
+            assert_eq!(
+                ends(true, &["/s/a", "/s/b"], &r),
+                (State::Partial, vec![PathBuf::from("/s/b")])
+            );
+            // one that cannot (a transfer): everything stays held
+            let paths = [PathBuf::from("/s/a"), PathBuf::from("/s/b")];
+            assert_eq!(ending(true, false, &paths, &r).hold, paths.to_vec());
             // an extraction names the archive; refused entries are skipped ones
             let mut r = report(OpOutcome::Done);
             r.skipped = 2;
