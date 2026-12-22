@@ -243,7 +243,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
     match action {
         // there is no folder to make something in, to read the trash into
         // or to compare
-        Mkdir | NewFile | TrashView | CompareDirs | Pack | MakeSymlink => {
+        Mkdir | NewFile | TrashView | CompareDirs | Pack | MakeSymlink | CleanFolder => {
             Some(ListBlock::NotAFolder)
         }
         // the files are from the search, not from a listing of hidden ones;
@@ -254,7 +254,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         DiskUsage => Some(ListBlock::Unsupported),
         // the ports are the system's, not the folder's; a typed path leads
         // away from the list, as `~` does
-        Monitor | SystemMonitor | Docker | Services | GoToPath => None,
+        Monitor | SystemMonitor | Docker | Services | GoToPath | CleanDownloads => None,
         // only the trash view has it
         EmptyTrash | SelectOlder => None,
         // acting on the files, moving about, leaving the list, or having no
@@ -283,25 +283,25 @@ fn when_other(action: Action) -> Option<ListBlock> {
     use Action::*;
     match action {
         Copy | Move | CompareDirs => Some(ListBlock::NotAFolder),
-        GoHome | CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent
-        | SwitchPanel | FocusLeft | FocusRight | ToggleSelect | ToggleHidden | View | Edit
-        | Mkdir | NewFile | Rename | Delete | DeletePermanent | TrashView | Menu | Help | Quit
-        | QuitNoCd | Undo | CommandLine | ToggleMode | ConnectLeft | ConnectRight | OpenWith
-        | Favorites | History | Tree | FindFiles | FileJump | DirJump | Aliases
-        | CommandPalette | FeedPanel | SearchRegex | SearchCase | ShowFolder | Sort | Filter
-        | SelectPattern | UnselectPattern | InvertSelect | SelectAll | SelectSameExt
-        | UnselectSameExt | Properties | MultiRename | CompareFiles | QuickView | ThirdColumn
-        | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker | Services | GoToPath
-        | FollowPause | FollowFilter | FollowFull | CycleColumns | CopyPath | Checksum
-        | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear | DirApply
-        | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer | DirShowDiffer
-        | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde | OpenTerminal | CopyPathMenu
-        | ToggleEqual | ToggleMarkdown | ToggleJson | Expand | Collapse | ExpandAll
-        | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
-        | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
-        | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash
-        | SelectOlder => None,
+        CleanDownloads | CleanFolder | GoHome | CursorUp | CursorDown | PageUp | PageDown
+        | Home | End | Enter | Parent | SwitchPanel | FocusLeft | FocusRight | ToggleSelect
+        | ToggleHidden | View | Edit | Mkdir | NewFile | Rename | Delete | DeletePermanent
+        | TrashView | Menu | Help | Quit | QuitNoCd | Undo | CommandLine | ToggleMode
+        | ConnectLeft | ConnectRight | OpenWith | Favorites | History | Tree | FindFiles
+        | FileJump | DirJump | Aliases | CommandPalette | FeedPanel | SearchRegex | SearchCase
+        | ShowFolder | Sort | Filter | SelectPattern | UnselectPattern | InvertSelect
+        | SelectAll | SelectSameExt | UnselectSameExt | Properties | MultiRename | CompareFiles
+        | QuickView | ThirdColumn | FollowLog | DiskUsage | Monitor | SystemMonitor | Docker
+        | Services | GoToPath | FollowPause | FollowFilter | FollowFull | CycleColumns
+        | CopyPath | Checksum | CompareChecksum | DirToRight | DirToLeft | DirSkip | DirClear
+        | DirApply | DirShowOnlyLeft | DirShowOnlyRight | DirShowSame | DirShowNewer
+        | DirShowDiffer | DirSubdirs | DirContent | NextHunk | PrevHunk | OpenIde
+        | OpenTerminal | CopyPathMenu | ToggleEqual | ToggleMarkdown | ToggleJson | Expand
+        | Collapse | ExpandAll | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight
+        | Search | SearchNext | ItemUp | ItemDown | Separator | AddLabeled | AddPair
+        | AddPairLabeled | Hotlist1 | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6
+        | Hotlist7 | Hotlist8 | Hotlist9 | Pack | ToggleExec | Chmod | Chown | MakeSymlink
+        | Confirm | Cancel | EmptyTrash | SelectOlder => None,
     }
 }
 

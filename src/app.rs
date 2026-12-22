@@ -100,6 +100,10 @@ enum ChecksumResult {
 pub enum PendingAction {
     /// A message to read; Enter or Esc closes it.
     Notice,
+    /// The cleanup view: these go to the trash, each checked again first.
+    CleanupTrash {
+        items: Vec<crate::cleanup::Candidate>,
+    },
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -161,6 +165,10 @@ pub enum PendingAction {
     /// the same paths is still listed: asked once more, naming that job.
     TrashAfterProblem {
         paths: Vec<PathBuf>,
+    },
+    /// The same for the cleanup view's delete.
+    CleanupTrashAfterProblem {
+        items: Vec<crate::cleanup::Candidate>,
     },
     /// The same for a permanent delete on a server.
     RemoteDeleteAfterProblem {
@@ -954,6 +962,11 @@ enum What {
         /// Finished jobs that ended badly, by resolved paths: the worker
         /// stops what turns out to be one of theirs (empty: the user was
         /// asked about the problem and said yes).
+        blockers: Vec<(JobId, Vec<PathBuf>)>,
+    },
+    /// The cleanup view's delete to the trash, checking each item again.
+    Cleanup {
+        job: cleanup_glue::CleanupJob,
         blockers: Vec<(JobId, Vec<PathBuf>)>,
     },
     /// Local delete for good: the exact items the user confirmed. It is put
@@ -1863,6 +1876,14 @@ pub struct App {
     pub compare: Option<crate::compare_view::CompareView>,
     /// The folder compare (Ctrl+Y), full screen.
     pub dircmp: Option<crate::dircmp_view::DirCmpView>,
+    /// The cleanup view (HDIR-255), over the panels.
+    pub cleanup: Option<crate::cleanup_view::CleanupView>,
+    /// The Downloads folder to clean up. Asked on the scan's worker.
+    pub downloads_dir: cleanup_glue::Folder,
+    /// The folder the open cleanup view reads, to read it again.
+    cleanup_folder: Option<cleanup_glue::Folder>,
+    cleanup_delete: Option<cleanup_glue::CleanupDelete>,
+    cleanup_rescan: bool,
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -2294,6 +2315,11 @@ impl App {
             goto_hidden: [None; 2],
             compare: None,
             dircmp: None,
+            cleanup: None,
+            downloads_dir: cleanup_glue::default_downloads(),
+            cleanup_folder: None,
+            cleanup_delete: None,
+            cleanup_rescan: false,
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -4126,6 +4152,7 @@ impl App {
             || self.props.open.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
+            || self.cleanup.is_some()
             || self.rename.is_some()
             || self.trash_views[self.active].is_some()
     }
@@ -5805,6 +5832,7 @@ impl App {
             || self.alias_view.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
+            || self.cleanup.is_some()
             || self.rename.is_some()
         {
             self.invalidate_probe();
@@ -5904,6 +5932,10 @@ impl App {
             self.handle_dircmp_key(key);
             return;
         }
+        if self.cleanup.is_some() {
+            self.handle_cleanup_key(key);
+            return;
+        }
         if self.rename.is_some() {
             self.handle_rename_key(key);
             return;
@@ -5974,6 +6006,9 @@ impl App {
         // a question it waits on is answered "cancel"
         self.quitting = true;
         self.queue.drop_waiting();
+        if let Some(d) = &self.cleanup_delete {
+            d.cancel();
+        }
         self.cd_on_exit = cd;
         self.running = false;
         if let Some(job) = self.job.as_mut() {
@@ -6892,6 +6927,10 @@ impl App {
         }
         if let Some(u) = self.under_quit.take() {
             self.dialog = u.dialog;
+            let now = self.mono_ms();
+            if let Some((dialog, _)) = &mut self.dialog {
+                dialog.shown_again(now);
+            }
             self.cmdline = u.cmdline;
             self.filter_input = u.filter;
             self.held_no = Some(answered);
@@ -6998,6 +7037,7 @@ impl App {
             || self.alias_view.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
+            || self.cleanup.is_some()
             || self.rename.is_some()
             || self.cmdline.is_some();
         // its panel went to another folder: the filter was dropped with the
@@ -7784,7 +7824,10 @@ impl App {
         }
         match action {
             Action::CancelJob => {
-                if let Some(job) = self.job.as_mut() {
+                if let Some(d) = &self.cleanup_delete {
+                    d.cancel();
+                    self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
+                } else if let Some(job) = self.job.as_mut() {
                     job.handle.cancel();
                     job.cancelling = true;
                     self.status = Some(crate::i18n::t("취소 중…", "Cancelling…").into());
@@ -7957,6 +8000,8 @@ impl App {
             Action::SystemMonitor => self.open_system_monitor(),
             Action::Docker => self.toggle_docker(),
             Action::Services => self.toggle_services(),
+            Action::CleanDownloads => self.open_cleanup_downloads(),
+            Action::CleanFolder => self.open_cleanup_folder(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -9639,6 +9684,7 @@ impl App {
             || self.jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
+            || self.cleanup.is_some()
             || self.rename.is_some()
     }
 
@@ -11288,10 +11334,10 @@ impl App {
     }
 
     /// Put a confirmed job in the line; it starts now when nothing is ahead.
-    fn enqueue(&mut self, mut plan: Plan) {
+    fn enqueue(&mut self, mut plan: Plan) -> Option<JobId> {
         if self.queue.is_full() {
             self.status = Some(line_full());
-            return;
+            return None;
         }
         let at = self.panels_at();
         let (src_panel, src_at) = if plan.own_folder {
@@ -11346,6 +11392,7 @@ impl App {
                 self.job_list_keys()
             ));
         }
+        Some(e.id)
     }
 
     /// Resolved paths that came back from the workers go to their jobs.
@@ -11600,6 +11647,15 @@ impl App {
                     self.perm_delete_hook.clone(),
                 )));
                 self.status = Some(crate::i18n::t("영구 삭제 중…", "Deleting permanently…").into());
+            }
+            What::Cleanup { job, blockers } => {
+                let trash = Arc::clone(&self.trash);
+                self.task_job = Some(id);
+                self.task = Some(BgTask::spawn(BgKind::Trash, move || {
+                    BgResult::Trash(job.run(&*trash, &blockers))
+                }));
+                self.status =
+                    Some(crate::i18n::t("휴지통으로 이동 중…", "Moving to trash…").into());
             }
             What::Trash {
                 paths,
@@ -11885,6 +11941,7 @@ impl App {
             | self.tick_monitor()
             | self.tick_docker()
             | self.tick_services()
+            | self.tick_cleanup()
             | self.tick_hints()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -12718,6 +12775,7 @@ impl App {
             && self.dir_jump.is_none()
             && self.compare.is_none()
             && self.dircmp.is_none()
+            && self.cleanup.is_none()
             && self.rename.is_none()
             && self.menu.is_none()
             && self.job_list.is_none()
@@ -12948,14 +13006,7 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let mut msg: Vec<String> = names
-            .iter()
-            .take(5)
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect();
-        if names.len() > 5 {
-            msg.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
-        }
+        let msg = dialog::name_list(names);
         self.status = None;
         self.dialog = Some((
             Dialog::confirm(crate::i18n::t("휴지통으로 이동", "Move to trash"), msg),
@@ -13893,6 +13944,12 @@ impl App {
                 ));
                 self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
             }
+            (PendingAction::CleanupTrash { items }, DialogResult::Confirmed) => {
+                self.confirm_cleanup_delete(items);
+            }
+            (PendingAction::CleanupTrashAfterProblem { items }, DialogResult::Chosen(1)) => {
+                self.queue_cleanup_delete(items, true);
+            }
             (PendingAction::Trash { paths }, DialogResult::Confirmed) => {
                 if let Some(msg) = self.earlier_problem(&paths, None) {
                     self.dialog = Some((
@@ -14568,6 +14625,8 @@ impl App {
                 None => hint.to_string(),
             };
             crate::dircmp_view::render(frame, dv, &self.theme, &hint);
+        } else if self.cleanup.is_some() {
+            self.draw_cleanup(frame, status_text.as_deref());
         } else if let Some(form) = self.rename.as_mut() {
             crate::rename_view::render(frame, form, &self.theme);
         } else if let (true, Some(pane)) = (follow_full, self.follow.as_mut()) {
@@ -15046,6 +15105,7 @@ fn permanent_delete_lines(targets: &[PermTarget]) -> Vec<String> {
     lines
 }
 
+mod cleanup_glue;
 mod docker_glue;
 mod fetch_glue;
 mod goto_glue;
@@ -20213,6 +20273,8 @@ mod tests {
         #[test]
         fn the_title_shows_the_set_and_the_rows_follow_it() {
             let (_t, mut app) = configured(SETS, Some("truecolor"));
+            // the screens compared below show the time: no minute may pass
+            app.clock = || std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
             let before = draw_text(&mut app, 100, 14);
             assert!(!before.contains("[열"), "{before}");
             cycle(&mut app);
@@ -37791,6 +37853,46 @@ mod tests {
             assert!(tmp.path().join("src/b.txt").exists(), "nothing deleted yet");
         }
 
+        #[test]
+        fn a_permanent_delete_comes_back_on_cancel_and_not_yet_settled() {
+            for no in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (tmp, mut app) = fixture_job();
+                focus(&mut app, "b.txt");
+                press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+                let start = Instant::now();
+                while !app.perm_ready() {
+                    app.tick();
+                    assert!(start.elapsed() < Duration::from_secs(20), "never checked");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                press(&mut app, KeyCode::Char('y'));
+                let highlighted = |app: &App| match &app.dialog {
+                    Some((
+                        Dialog::Choice { selected, .. },
+                        PendingAction::DeletePermanent { .. },
+                    )) => *selected,
+                    d => panic!("{d:?}"),
+                };
+                assert_eq!(highlighted(&app), 0, "on Delete");
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.task = Some(BgTask {
+                    rx,
+                    kind: BgKind::Undo,
+                });
+                close_twice(&mut app);
+                // long after the `y`: only "no" itself is recent
+                std::thread::sleep(Duration::from_millis(crate::dialog::SETTLE_MS + 50));
+                press(&mut app, no);
+                assert_eq!(highlighted(&app), 1, "back on Cancel");
+                // a quick `y` and Enter after it is no decision either
+                press(&mut app, KeyCode::Char('y'));
+                app.task = None;
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(highlighted(&app), 0, "still asking");
+                assert!(tmp.path().join("src/b.txt").exists());
+            }
+        }
+
         /// The question of job `id` is on the screen by itself.
         fn wait_question_of(app: &mut App, id: JobId) {
             let start = Instant::now();
@@ -45273,6 +45375,9 @@ mod tests {
             assert!(root.join("g.txt").exists());
         }
     }
+
+    #[path = "cleanup_tests.rs"]
+    mod cleanup_view_app;
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;

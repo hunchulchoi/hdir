@@ -199,6 +199,22 @@ impl Dialog {
         }
     }
 
+    /// The dialog is shown again after another one took its place. A red
+    /// question starts over: Cancel is highlighted, and the key that closed
+    /// the other one, at `now` (ms), counts for the settle time.
+    pub fn shown_again(&mut self, now: u64) {
+        self.note_key(now);
+        if let Dialog::Choice {
+            danger: true,
+            options,
+            selected,
+            ..
+        } = self
+        {
+            *selected = options.len().saturating_sub(1);
+        }
+    }
+
     /// [`handle_key`](Self::handle_key) with the time of the key in ms. A red
     /// question ignores Enter on `Delete` until [`SETTLE_MS`] have passed
     /// since the previous key (a release counts, a repeat of a held key
@@ -541,9 +557,23 @@ pub(crate) fn clean(s: &str) -> String {
         .collect()
 }
 
+/// The list of a question about several items: up to five names, then how
+/// many more.
+pub(crate) fn name_list(names: &[std::ffi::OsString]) -> Vec<String> {
+    let mut lines: Vec<String> = names
+        .iter()
+        .take(5)
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if names.len() > 5 {
+        lines.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
+    }
+    lines
+}
+
 /// `s` cleaned and cut in the middle to `width` cells (`…` between), so the
 /// start and the end (extension, `/`, `(link)`) both stay visible.
-fn middle(s: &str, width: usize) -> String {
+pub(crate) fn middle(s: &str, width: usize) -> String {
     let s = clean(s);
     if s.width() <= width {
         return s;

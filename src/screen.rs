@@ -507,6 +507,14 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "System monitor (overview, processes, listening ports)",
         ),
         Action::SystemMonitor => ("시스템 모니터 (btop)", "System monitor (btop)"),
+        Action::CleanDownloads => (
+            "다운로드 정리 (지울 만한 것 찾기)",
+            "Clean up Downloads (find what could go)",
+        ),
+        Action::CleanFolder => (
+            "이 폴더 정리 (지울 만한 것 찾기)",
+            "Clean up this folder (find what could go)",
+        ),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",
@@ -659,6 +667,68 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(jump_help_lines());
     out.push(String::new());
     out.extend(dir_jump_help_lines());
+    out.push(String::new());
+    out.extend(cleanup_help_lines());
+    out
+}
+
+/// The fixed keys of the cleanup view (HDIR-255), for the help page.
+pub fn cleanup_help_lines() -> Vec<String> {
+    let mut out = vec![format!(
+        "[{}]",
+        t(
+            "다운로드 정리 (\\ x j, 명령 팔레트)",
+            "Clean up Downloads (\\ x j, command palette)"
+        )
+    )];
+    let rows: [(&str, &str); 6] = [
+        (
+            "Space",
+            t(
+                "항목 선택 / 해제 (처음엔 아무것도 선택 안 됨)",
+                "select / unselect an item (nothing is preselected)",
+            ),
+        ),
+        (
+            "a, Ctrl+A",
+            t(
+                "커서가 있는 묶음 전체 선택 / 해제",
+                "select / clear the group under the cursor",
+            ),
+        ),
+        (
+            "F8, Delete",
+            t(
+                "선택 항목을 휴지통으로 (확인, 하나씩 다시 검사)",
+                "trash the selection (asks, checks each again)",
+            ),
+        ),
+        (
+            "Ctrl+Z",
+            t(
+                "되돌리기 (macOS는 Finder 휴지통 열기)",
+                "undo (macOS: opens the Finder trash)",
+            ),
+        ),
+        (
+            "Enter",
+            t(
+                "활성 패널에서 그 항목으로 (창 닫음)",
+                "go to the item in the panel (leaves)",
+            ),
+        ),
+        (
+            "Esc, q",
+            t(
+                "Esc: 검사·삭제 중지, 아니면 닫기",
+                "Esc: stop scan or delete, else close",
+            ),
+        ),
+    ];
+    out.extend(
+        rows.iter()
+            .map(|(k, what)| format!("  {}{what}", fit_width(k, KEY_COL))),
+    );
     out
 }
 

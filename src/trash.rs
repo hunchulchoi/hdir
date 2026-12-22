@@ -377,8 +377,17 @@ pub fn delete_checked(
 /// Trash `paths` and work out which trash entries that created: the entries
 /// listed after but not before, matched to the paths by original path.
 pub fn delete_tracked(store: &dyn TrashBackend, paths: &[PathBuf]) -> TrackedDelete {
+    delete_tracked_by(store, || store.delete(paths))
+}
+
+/// [`delete_tracked`] around any way of trashing: `delete` answers one result
+/// per path it tried.
+pub fn delete_tracked_by(
+    store: &dyn TrashBackend,
+    delete: impl FnOnce() -> Vec<(PathBuf, Result<(), String>)>,
+) -> TrackedDelete {
     if !store.supports_view() {
-        let results = store.delete(paths);
+        let results = delete();
         let undo = results
             .iter()
             .filter(|(_, r)| r.is_ok())
@@ -395,7 +404,7 @@ pub fn delete_tracked(store: &dyn TrashBackend, paths: &[PathBuf]) -> TrackedDel
         };
     }
     let before = store.list_items();
-    let results = store.delete(paths);
+    let results = delete();
     let done: Vec<&PathBuf> = results
         .iter()
         .filter(|(_, r)| r.is_ok())
