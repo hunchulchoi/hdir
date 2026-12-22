@@ -77,14 +77,18 @@ impl CleanupJob {
         // links and `..` are resolved here, off the UI thread
         let stopped: HashMap<PathBuf, String> = blockers.stops(&paths).into_iter().collect();
         let mut left = Vec::new();
+        let mut blocked = Vec::new();
         let mut checker = Rechecker::default();
-        let done = trash::delete_tracked_by(trash, || {
+        let mut done = trash::delete_tracked_by(trash, || {
             let mut results = Vec::new();
             for c in &self.items {
-                let refused = stopped
-                    .get(&c.path)
-                    .cloned()
-                    .or_else(|| crate::platform::plain_only(&c.path).err());
+                if let Some(why) = stopped.get(&c.path) {
+                    blocked.push((c.path.clone(), Err(why.clone())));
+                    left.push(Left::Refused(why.clone()));
+                    self.done.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let refused = crate::platform::plain_only(&c.path).err();
                 // asked right before this one goes, not all up front
                 let why = match refused {
                     Some(why) => Some(Left::Refused(why)),
@@ -112,6 +116,9 @@ impl CleanupJob {
             failed,
             lost: done.lost,
         });
+        // the view counts these as left alone; for the queue they failed, so
+        // the job is a problem and the next question names what blocked it
+        done.results.append(&mut blocked);
         done
     }
 }
