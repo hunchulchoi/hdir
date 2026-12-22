@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where a new follow starts: this much before the end of the file.
 pub const START_TAIL: u64 = 256 * 1024;
@@ -595,6 +595,65 @@ enum Drain {
     Stop,
 }
 
+/// A stopped local follow whose thread still runs after this long is stuck
+/// (a hung mount); a thread just told to stop needs a moment to wind down.
+pub const STUCK_AFTER: Duration = Duration::from_secs(2);
+/// This many stuck local workers: no new local follow starts.
+pub const MAX_STUCK: usize = 2;
+
+/// The local workers that were stopped, kept while their threads run.
+#[derive(Default)]
+pub struct Gate {
+    stopped: std::sync::Mutex<Vec<(std::sync::Weak<()>, Instant)>>,
+}
+
+impl Gate {
+    pub fn message() -> (&'static str, &'static str) {
+        (
+            "이전 로그 따라가기가 멈춰 있음 (응답 없는 파일?)",
+            "Earlier log follows are stuck (a file that does not answer?)",
+        )
+    }
+
+    pub fn refuses(&self, now: Instant) -> bool {
+        self.stuck(now) >= MAX_STUCK
+    }
+
+    fn note_stopped(&self, w: std::sync::Weak<()>, at: Instant) {
+        if w.strong_count() == 0 {
+            return;
+        }
+        let mut l = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|(w, _)| w.strong_count() > 0);
+        l.push((w, at));
+    }
+
+    /// Stopped workers still alive [`STUCK_AFTER`] after the stop.
+    pub fn stuck(&self, now: Instant) -> usize {
+        let mut l = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|(w, _)| w.strong_count() > 0);
+        l.iter()
+            .filter(|(_, at)| now.saturating_duration_since(*at) >= STUCK_AFTER)
+            .count()
+    }
+}
+
+/// The gate of this process.
+fn global_gate() -> &'static Arc<Gate> {
+    static G: std::sync::OnceLock<Arc<Gate>> = std::sync::OnceLock::new();
+    G.get_or_init(|| Arc::new(Gate::default()))
+}
+
+/// A new local follow may not start: say why.
+pub fn local_blocked() -> Option<&'static str> {
+    if global_gate().refuses(Instant::now()) {
+        let (ko, en) = Gate::message();
+        Some(crate::i18n::t(ko, en))
+    } else {
+        None
+    }
+}
+
 /// The running worker: events arrive on `rx`. Dropping it stops the thread
 /// (it is never waited for).
 pub struct Follower {
@@ -606,10 +665,26 @@ pub struct Follower {
     /// Disconnects when the worker has ended (tests wait on it).
     #[cfg_attr(not(test), allow(dead_code))]
     exit: Option<Receiver<()>>,
+    /// A local worker: alive while its thread runs, and the gate told when
+    /// it was stopped.
+    local: Option<(std::sync::Weak<()>, Arc<Gate>)>,
 }
 
 impl Follower {
     pub fn spawn(path: PathBuf) -> Follower {
+        Self::spawn_in(global_gate(), path, || {})
+    }
+
+    /// `before` runs on the worker first (tests block it there).
+    pub fn spawn_in(
+        gate: &Arc<Gate>,
+        path: PathBuf,
+        before: impl FnOnce() + Send + 'static,
+    ) -> Follower {
+        // the worker holds the token; it is released however the thread ends
+        // (done, panic, or a thread that never started)
+        let token = Arc::new(());
+        let alive = Arc::downgrade(&token);
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (exit_tx, exit_rx) = mpsc::channel::<()>();
@@ -619,6 +694,8 @@ impl Follower {
             .name("hdir-follow".into())
             .spawn(move || {
                 let _exit = exit_tx;
+                let _token = token;
+                before();
                 let mut src = FollowSource::new(path);
                 loop {
                     if !src.poll_once(&mut |ev| send_or_stop(&tx, &stop_rx, ev)) {
@@ -639,6 +716,7 @@ impl Follower {
             kill: None,
             _stop: stop_tx,
             exit: Some(exit_rx),
+            local: Some((alive, Arc::clone(gate))),
         }
     }
 
@@ -649,6 +727,7 @@ impl Follower {
             kill: Some(kill),
             _stop: mpsc::channel().0,
             exit: Some(exit),
+            local: None,
         }
     }
 
@@ -660,6 +739,7 @@ impl Follower {
             kill: None,
             _stop: mpsc::channel().0,
             exit: None,
+            local: None,
         }
     }
 
@@ -682,6 +762,9 @@ impl Drop for Follower {
     fn drop(&mut self) {
         if let Some(k) = &self.kill {
             k.close();
+        }
+        if let Some((alive, gate)) = self.local.take() {
+            gate.note_stopped(alive, Instant::now());
         }
     }
 }
@@ -1024,6 +1107,84 @@ mod tests {
             false
         });
         assert_eq!(n, 1);
+    }
+
+    // ---- the cap on stuck workers
+
+    fn blocked_worker(gate: &Arc<Gate>) -> (Follower, std::sync::mpsc::Sender<()>, Receiver<()>) {
+        let (open_tx, open_rx) = mpsc::channel::<()>();
+        let mut f = Follower::spawn_in(gate, PathBuf::from("/none"), move || {
+            let _ = open_rx.recv();
+        });
+        let exit = f.take_exit().unwrap();
+        (f, open_tx, exit)
+    }
+
+    fn wait_gone(exit: &Receiver<()>) {
+        assert_eq!(
+            exit.recv_timeout(Duration::from_secs(30)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn follow_src_quick_cycles_on_a_healthy_disk_are_never_refused() {
+        let gate = Arc::new(Gate::default());
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "x\n").unwrap();
+        for _ in 0..10 {
+            let mut f = Follower::spawn_in(&gate, p.clone(), || {});
+            let exit = f.take_exit().unwrap();
+            drop(f);
+            wait_gone(&exit);
+            assert_eq!(gate.stuck(Instant::now() + STUCK_AFTER * 2), 0);
+        }
+    }
+
+    #[test]
+    fn follow_src_workers_blocked_past_the_grace_count_as_stuck() {
+        let gate = Arc::new(Gate::default());
+        let (a, a_open, a_exit) = blocked_worker(&gate);
+        let (b, b_open, b_exit) = blocked_worker(&gate);
+        let (c, c_open, c_exit) = blocked_worker(&gate);
+        let now = Instant::now();
+        // still running: not stopped yet, so not counted
+        assert_eq!(gate.stuck(now + STUCK_AFTER * 2), 0);
+        drop((a, b));
+        assert_eq!(gate.stuck(now), 0, "inside the grace");
+        let later = now + STUCK_AFTER + Duration::from_millis(500);
+        assert_eq!(gate.stuck(later), 2);
+        assert!(gate.refuses(later), "the cap is reached");
+        assert_eq!(MAX_STUCK, 2);
+        // one wakes up and exits: room again
+        drop(a_open);
+        wait_gone(&a_exit);
+        assert_eq!(gate.stuck(later), 1);
+        assert!(!gate.refuses(later));
+        drop(b_open);
+        wait_gone(&b_exit);
+        assert_eq!(gate.stuck(later), 0);
+        drop(c);
+        drop(c_open);
+        wait_gone(&c_exit);
+    }
+
+    #[test]
+    fn follow_src_a_panicking_worker_releases_its_token() {
+        let gate = Arc::new(Gate::default());
+        let mut f = Follower::spawn_in(&gate, PathBuf::from("/none"), || panic!("boom"));
+        let exit = f.take_exit().unwrap();
+        wait_gone(&exit);
+        drop(f);
+        assert_eq!(gate.stuck(Instant::now() + STUCK_AFTER * 2), 0);
+    }
+
+    #[test]
+    fn follow_src_the_refusal_is_said_in_both_languages() {
+        let (ko, en) = Gate::message();
+        assert!(ko.contains("로그 따라가기"));
+        assert!(en.contains("follow"));
     }
 
     // ---- the thread
