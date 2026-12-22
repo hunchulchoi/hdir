@@ -1535,6 +1535,9 @@ pub struct App {
     /// A close request found another dialog or an input open and only said
     /// so; the next one (with no key in between) quits. See [`App::request_quit`].
     close_again_quits: bool,
+    /// What was being typed or asked when the quit question took its place;
+    /// "no" brings it back.
+    under_quit: Option<UnderQuit>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -1939,6 +1942,13 @@ fn panels_changed_msg() -> &'static str {
     crate::i18n::t("패널이 바뀌어 작업을 취소함", "Panels changed, cancelled")
 }
 
+/// The input the quit question covers (see [`App::request_quit`]).
+struct UnderQuit {
+    dialog: Option<(Dialog, PendingAction)>,
+    cmdline: Option<CmdLine>,
+    filter: Option<FilterInput>,
+}
+
 /// The text being typed in the quick filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterInput {
@@ -2070,6 +2080,7 @@ impl App {
             shell,
             dialog: None,
             close_again_quits: false,
+            under_quit: None,
             job: None,
             task: None,
             queue: tasks::Queue::new(),
@@ -5744,6 +5755,7 @@ impl App {
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);
+        self.uncover_input();
         // a plain letter (`q`) opened the quit question while jobs run or
         // wait: what is typed next must not answer it
         if !was_asking
@@ -5796,7 +5808,10 @@ impl App {
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            if esc && self.dialog.is_none() && now < until {
+            // (what the quit question covered may be a dialog that is back;
+            // a held `n` must not be typed into it either)
+            let held = key.kind == KeyEventKind::Repeat;
+            if (esc || held) && now < until {
                 self.esc_guard = Some(now + self.ask_guard);
                 return;
             }
@@ -6771,8 +6786,9 @@ impl App {
     /// closes once `running` is false. Closing again while the question shows
     /// answers it. Another dialog or text input is never replaced (its state
     /// would be lost): the first request only says so. A second one in a row
-    /// quits, or, while jobs run or wait, puts the quit question in its place,
-    /// so the window can always be closed and no job is cut off unasked.
+    /// quits, or, while jobs run or wait, puts the quit question in its place
+    /// (answering "no" brings it back), so the window can always be closed and
+    /// no job is cut off unasked.
     pub fn request_quit(&mut self) {
         self.splash = None;
         if let Some((_, PendingAction::Quit { cd, .. })) = &self.dialog {
@@ -6791,12 +6807,8 @@ impl App {
         if !blocked {
             self.quit_or_ask(self.cd_on_exit, self.close_context());
         } else if self.close_again_quits {
-            // gone either way: what was typed here, but never a job's question
-            self.question_back_to_waiting();
-            self.cmdline = None;
-            self.filter_input = None;
-            self.sync_filter();
             if jobs {
+                self.cover_input();
                 self.close_again_quits = false;
                 self.quit_or_ask(self.cd_on_exit, self.close_context());
             } else {
@@ -6818,6 +6830,34 @@ impl App {
                 }
                 .into(),
             );
+        }
+    }
+
+    /// Set aside what is open, for the quit question to take its place. A
+    /// job's question goes back to waiting instead.
+    fn cover_input(&mut self) {
+        if matches!(
+            self.dialog,
+            Some((_, PendingAction::Conflict | PendingAction::ExtractLarge))
+        ) {
+            self.question_back_to_waiting();
+        }
+        self.under_quit = Some(UnderQuit {
+            dialog: self.dialog.take(),
+            cmdline: self.cmdline.take(),
+            filter: self.filter_input.take(),
+        });
+    }
+
+    /// The quit question was answered "no": what it covered is back.
+    fn uncover_input(&mut self) {
+        if self.dialog.is_some() || !self.running {
+            return;
+        }
+        if let Some(u) = self.under_quit.take() {
+            self.dialog = u.dialog;
+            self.cmdline = u.cmdline;
+            self.filter_input = u.filter;
         }
     }
 
@@ -6933,7 +6973,9 @@ impl App {
         {
             self.filter_input = None;
         }
-        let open = self.filter_input.as_ref().map(|f| f.panel);
+        // (one the quit question covers is still being typed)
+        let covered = self.under_quit.as_ref().and_then(|u| u.filter.as_ref());
+        let open = self.filter_input.as_ref().or(covered).map(|f| f.panel);
         for (i, panel) in self.panels.iter_mut().enumerate() {
             if panel.editing && open != Some(i) {
                 panel.commit_filter();
@@ -13674,9 +13716,10 @@ impl App {
         if matches!(action, PendingAction::Quit { .. })
             && result != DialogResult::Confirmed
             && !self.ask_guard.is_zero()
-            && self.queue.running().is_some()
+            && (self.queue.running().is_some() || self.under_quit.is_some())
         {
-            // Esc / n closed it: a held Esc must not reach the job next
+            // Esc / n closed it: a held key must not reach the job, or what
+            // the question covered, next
             self.esc_guard = Some((self.mono)() + self.ask_guard);
         }
         match (action, result) {
@@ -14872,6 +14915,13 @@ impl App {
     /// Put the records that came in into the open dialog's targets. An item
     /// that could not be looked at gets none and is refused when deleting.
     fn tick_perm_records(&mut self) -> bool {
+        if self
+            .under_quit
+            .as_ref()
+            .is_some_and(|u| matches!(u.dialog, Some((_, PendingAction::DeletePermanent { .. }))))
+        {
+            return false; // the dialog may come back: they wait for it
+        }
         let Some(pr) = self.perm_records.as_mut() else {
             return false;
         };
@@ -37594,9 +37644,142 @@ mod tests {
                 // "no" goes back with the job alive; asking again and yes quits
                 press(&mut app, KeyCode::Esc);
                 assert!(app.running && app.job.is_some(), "{open}");
+                // (what was typed is open again, so that takes three)
                 app.request_quit();
+                app.request_quit();
+                assert!(app.running && quit_text(&app).is_some(), "{open}");
                 app.request_quit();
                 assert!(!app.running, "{open}");
+            }
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c));
+            }
+        }
+
+        /// Close twice: the quit question is up, nothing has been answered.
+        fn close_twice(app: &mut App) {
+            app.request_quit();
+            app.request_quit();
+            assert!(app.running && quit_text(app).is_some());
+            app.tick();
+        }
+
+        #[test]
+        fn no_to_the_quit_question_gives_back_the_command_line() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            app.set_mode(Mode::Dev);
+            press(&mut app, KeyCode::Char(':'));
+            type_text(&mut app, "ls 한글");
+            press(&mut app, KeyCode::Left);
+            let before = app.cmdline.clone();
+            assert!(before.is_some());
+            for no in [KeyCode::Esc, KeyCode::Char('n')] {
+                close_twice(&mut app);
+                press(&mut app, no);
+                assert!(app.running && app.dialog.is_none());
+                assert_eq!(app.cmdline, before, "text and cursor");
+            }
+        }
+
+        #[test]
+        fn no_to_the_quit_question_gives_back_the_open_dialog() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            press(&mut app, KeyCode::F(7));
+            type_text(&mut app, "새 폴더");
+            let before = app.dialog.clone();
+            close_twice(&mut app);
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.dialog, before);
+            // and it still works (a folder is not made while a job runs)
+            release(&mut app);
+            wait_idle(&mut app);
+            press(&mut app, KeyCode::Enter);
+            wait_idle(&mut app);
+            assert!(tmp.path().join("src/새 폴더").is_dir());
+        }
+
+        #[test]
+        fn no_to_the_quit_question_gives_back_the_filter_and_the_selection() {
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            select_names(&mut app, &["a.txt", "b.txt"]);
+            let chosen = app.panels[0].selected.clone();
+            app.open_filter();
+            type_text(&mut app, "b.t");
+            let before = app.filter_input.clone();
+            close_twice(&mut app);
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.filter_input, before);
+            assert_eq!(app.panels[0].filter(), Some("b.t"));
+            assert_eq!(app.panels[0].selected, chosen, "not kept by Enter yet");
+            // Esc in the filter still removes it
+            press(&mut app, KeyCode::Esc);
+            assert!(app.filter_input.is_none() && app.panels[0].filter().is_none());
+            assert_eq!(app.panels[0].selected, chosen);
+        }
+
+        #[test]
+        fn a_permanent_delete_that_comes_back_can_still_be_answered() {
+            let (tmp, mut app) = fixture_job();
+            focus(&mut app, "b.txt");
+            press_mods(&mut app, KeyCode::F(8), KeyModifiers::SHIFT);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::DeletePermanent { .. }))
+            ));
+            // it is not asked while a job runs: a task that started since
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.task = Some(BgTask {
+                rx,
+                kind: BgKind::Undo,
+            });
+            close_twice(&mut app);
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(
+                app.dialog,
+                Some((_, PendingAction::DeletePermanent { .. }))
+            ));
+            let start = Instant::now();
+            while !app.perm_ready() {
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "never checked");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(tmp.path().join("src/b.txt").exists(), "nothing deleted yet");
+        }
+
+        #[test]
+        fn the_key_that_said_no_does_not_reach_what_came_back() {
+            for no in [KeyCode::Esc, KeyCode::Char('n')] {
+                let (tmp, mut app) = fixture_job();
+                hold_first(&mut app, &tmp);
+                app.mono = fake_mono;
+                app.ask_guard = Duration::from_millis(400);
+                press(&mut app, KeyCode::F(7));
+                type_text(&mut app, "x");
+                let before = app.dialog.clone();
+                close_twice(&mut app);
+                advance(1000);
+                press(&mut app, no);
+                assert_eq!(app.dialog, before);
+                for _ in 0..40 {
+                    advance(30);
+                    app.handle_key(KeyEvent::new_with_kind(
+                        no,
+                        KeyModifiers::NONE,
+                        KeyEventKind::Repeat,
+                    ));
+                }
+                assert_eq!(app.dialog, before, "{no:?} is still held down");
+                advance(1000);
+                press(&mut app, KeyCode::Esc);
+                assert!(app.dialog.is_none(), "a new Esc closes it");
+                assert!(app.running && app.job.is_some());
             }
         }
 
