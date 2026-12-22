@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::platform::{os_bytes, os_from_bytes, remote_bytes};
 use crate::preview::{self, Limits, Preview};
@@ -128,18 +129,31 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run `cmd`; a non-zero exit becomes the first stderr line.
 /// `build` over `paths`, in as many commands as one `ssh` call can carry
 /// ([`crate::remote::batches`]); every run is tried (the commands go on
 /// past a failing path), the first error is the answer.
+///
+/// A whole tree may take long, so there is no
+/// [`CMD_TIMEOUT`](crate::session::CMD_TIMEOUT). `cancel` ends the command
+/// that runs (the server may still finish it) and sends no more; the answer
+/// is then [`cancelled_msg`](crate::session::cancelled_msg), unless
+/// something had failed before.
 fn run_runs(
     s: &RemoteSession,
     paths: &[&[u8]],
+    cancel: &AtomicBool,
     build: impl Fn(&[&[u8]]) -> Vec<u8>,
 ) -> Result<(), String> {
     let mut first = Ok(());
     for run in crate::remote::batches(paths, &build) {
-        if let Err(e) = run_ok(s, &build(&run))
+        if cancel.load(Ordering::Relaxed) {
+            return first.and_then(|()| Err(crate::session::cancelled_msg().into()));
+        }
+        let ran = s
+            .exec_cancellable(&build(&run), cancel)
+            .map_err(|e| e.message())
+            .and_then(ok_or_stderr);
+        if let Err(e) = ran
             && first.is_ok()
         {
             first = Err(e);
@@ -148,6 +162,7 @@ fn run_runs(
     first
 }
 
+/// Run `cmd`; a non-zero exit becomes the first stderr line.
 fn run_ok(s: &RemoteSession, cmd: &[u8]) -> Result<CmdOutput, String> {
     ok_or_stderr(s.exec(cmd).map_err(|e| e.message())?)
 }
@@ -244,6 +259,7 @@ pub fn chmod(
     mode: u32,
     recursive: bool,
     paths: &[PathBuf],
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
@@ -253,11 +269,15 @@ pub fn chmod(
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_runs(s, &refs, |r| chmod_cmd(mode, recursive, r))
+    run_runs(s, &refs, cancel, |r| chmod_cmd(mode, recursive, r))
 }
 
 /// Toggle execute bits on remote non-symlink entries.
-pub fn toggle_exec(s: &RemoteSession, paths: &[PathBuf]) -> Result<(), String> {
+pub fn toggle_exec(
+    s: &RemoteSession,
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -266,7 +286,7 @@ pub fn toggle_exec(s: &RemoteSession, paths: &[PathBuf]) -> Result<(), String> {
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_runs(s, &refs, toggle_exec_cmd)
+    run_runs(s, &refs, cancel, toggle_exec_cmd)
 }
 
 /// `chown [-R] -h -- <spec> <paths...>` on a remote Unix host.
@@ -275,6 +295,7 @@ pub fn chown(
     spec: &str,
     recursive: bool,
     paths: &[PathBuf],
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
@@ -284,7 +305,7 @@ pub fn chown(
         .map(|p| remote_bytes(p.as_os_str()).into_owned())
         .collect();
     let refs: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
-    run_runs(s, &refs, |r| chown_cmd(spec, recursive, r))
+    run_runs(s, &refs, cancel, |r| chown_cmd(spec, recursive, r))
 }
 
 /// `ln -s -- <target> <link_path>` on a remote Unix host.
@@ -721,6 +742,47 @@ mod tests {
     use crate::testutil::{FakeCmd, code, fail, ok, session};
     use std::sync::Arc;
 
+    #[test]
+    fn permission_changes_have_no_short_time_limit_and_stop_when_cancelled() {
+        let paths = [PathBuf::from("/srv/a")];
+        let go = AtomicBool::new(false);
+        let f = FakeCmd::new(|_| ok(""));
+        let s = session(f.clone());
+        chmod(&s, 0o755, true, &paths, &go).unwrap();
+        chown(&s, "me", true, &paths, &go).unwrap();
+        toggle_exec(&s, &paths, &go).unwrap();
+        assert_eq!(f.cancellable.lock().unwrap().len(), 3, "not the 30 s kind");
+        // cancelled before it starts: nothing is sent
+        let stop = AtomicBool::new(true);
+        let e = chmod(&s, 0o755, true, &paths, &stop).unwrap_err();
+        assert_eq!(e, crate::session::cancelled_msg());
+        assert_eq!(f.cancellable.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_cancel_between_two_batches_sends_no_more_and_keeps_an_earlier_error() {
+        // names long enough for more than one command
+        let paths: Vec<PathBuf> = (0..4000)
+            .map(|i| PathBuf::from(format!("/srv/{i:04}{}", "x".repeat(200))))
+            .collect();
+        for (code, want) in [(0, crate::session::cancelled_msg()), (1, "denied")] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let set = Arc::clone(&stop);
+            let f = FakeCmd::new(move |_| {
+                set.store(true, Ordering::Relaxed);
+                CmdOutput {
+                    code: Some(code),
+                    stdout: Vec::new(),
+                    stderr: b"denied".to_vec(),
+                }
+            });
+            let s = session(f.clone());
+            let e = chmod(&s, 0o644, false, &paths, &stop).unwrap_err();
+            assert_eq!(e, want);
+            assert_eq!(f.remote_cmds().len(), 1, "one batch, then stopped");
+        }
+    }
+
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
     }
@@ -858,7 +920,7 @@ mod tests {
         let f = FakeCmd::new(|_| ok(""));
         let s = session(Arc::clone(&f));
         let paths: Vec<PathBuf> = names.iter().map(|n| p("/srv/data").join(n)).collect();
-        chmod(&s, 0o644, false, &paths).unwrap();
+        chmod(&s, 0o644, false, &paths, &AtomicBool::new(false)).unwrap();
         let cmds = f.remote_cmds();
         assert!(cmds.len() > 1);
         assert!(
@@ -881,7 +943,7 @@ mod tests {
         let paths: Vec<PathBuf> = (0..3000)
             .map(|i| p("/srv").join(format!("{}{i}", "한".repeat(20))))
             .collect();
-        let err = chmod(&s, 0o644, false, &paths).unwrap_err();
+        let err = chmod(&s, 0o644, false, &paths, &AtomicBool::new(false)).unwrap_err();
         assert!(err.contains("denied"), "{err}");
         assert!(f.remote_cmds().len() > 1, "the other runs ran");
     }
