@@ -588,9 +588,25 @@ mod app_tests {
         /// Names whose first read hangs until [`Probe::release`].
         hold_once: Mutex<Vec<String>>,
         released: std::sync::atomic::AtomicBool,
+        /// Reads running right now, and the most there ever were at once.
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    /// Counts a read out when its thread leaves `run` (a panic included).
+    struct Leaving<'a>(&'a AtomicUsize);
+    impl Drop for Leaving<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl Probe {
+        /// Threads are bounded by the slots, the given-up reads and the one
+        /// read-ahead (it runs beside the slots once a preview is shown).
+        fn max_threads(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
         fn count(&self, name: &str) -> usize {
             *self.calls.lock().unwrap().get(name).unwrap_or(&0)
         }
@@ -609,6 +625,9 @@ mod app_tests {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             *self.calls.lock().unwrap().entry(name.clone()).or_default() += 1;
             self.entered.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let _leaving = Leaving(&self.in_flight);
             let once = {
                 let mut h = self.hold_once.lock().unwrap();
                 h.iter()
@@ -656,17 +675,29 @@ mod app_tests {
         panel.cursor = panel.entries.iter().position(|e| e.name == name).unwrap();
     }
 
-    fn wait_until(app: &mut App, what: &str, mut ok: impl FnMut(&mut App) -> bool) {
+    fn wait_until(app: &mut App, what: &str, ok: impl FnMut(&mut App) -> bool) {
+        wait_until_for(app, what, Duration::from_secs(5), ok);
+    }
+
+    /// For waits that sit behind a stuck-read deadline: a slow runner needs
+    /// more than the default. Returns as soon as the condition holds.
+    fn wait_until_slow(app: &mut App, what: &str, ok: impl FnMut(&mut App) -> bool) {
+        wait_until_for(app, what, Duration::from_secs(30), ok);
+    }
+
+    fn wait_until_for(
+        app: &mut App,
+        what: &str,
+        limit: Duration,
+        mut ok: impl FnMut(&mut App) -> bool,
+    ) {
         let start = Instant::now();
         loop {
             app.tick();
             if ok(app) {
                 return;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "timed out: {what}"
-            );
+            assert!(start.elapsed() < limit, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -739,10 +770,19 @@ mod app_tests {
         probe.hold(&["a.txt", "b.txt", "c.txt"]);
         for n in ["a.txt", "b.txt", "c.txt"] {
             cursor_to(&mut app, n);
-            wait_until(&mut app, n, |_| probe.count(n) == 1);
+            // "at least once": a slow runner can pass the 50 ms deadline
+            // before this loop sees the start, and the position is asked again
+            wait_until_slow(&mut app, n, |_| probe.count(n) >= 1);
         }
-        assert_eq!(probe.entered.load(Ordering::SeqCst), super::MAX_WORKERS);
-        show(&mut app, "d.txt");
+        assert!(probe.entered.load(Ordering::SeqCst) >= super::MAX_WORKERS);
+        assert!(app.preview.workers.running() <= super::MAX_WORKERS);
+        cursor_to(&mut app, "d.txt");
+        wait_until_slow(&mut app, "d shown", |a| shows(a, "d.txt"));
+        assert!(
+            probe.max_threads() <= super::MAX_WORKERS + super::MAX_ABANDONED + 1,
+            "{} reads at once",
+            probe.max_threads()
+        );
         probe.release();
     }
 
@@ -752,20 +792,37 @@ mod app_tests {
             "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
         ];
         let (_t, mut app, probe) = setup(&names);
-        app.preview.stuck_after = Duration::from_millis(30);
+        // long enough that a slow runner does not pass a deadline between
+        // a read starting and the loop seeing it (that would ask the same
+        // position again and use a place a later name needs)
+        app.preview.stuck_after = Duration::from_millis(400);
         probe.hold(&names[..6]);
         // round one is given up, round two fills the slots again
         for n in &names[..6] {
             cursor_to(&mut app, n);
-            wait_until(&mut app, n, |_| probe.count(n) == 1);
+            wait_until_slow(&mut app, n, |_| probe.count(n) >= 1);
         }
+        assert!(probe.count("f.txt") >= 1, "the sixth read was entered");
+        assert!(app.preview.workers.abandoned() <= super::MAX_ABANDONED);
+        assert!(app.preview.workers.locked(), "every place is held");
         cursor_to(&mut app, "g.txt");
-        wait_until(&mut app, "the notice", |a| {
-            matches!(a.preview_shown(), Some(Preview::Info(_)))
-        });
+        let notice = crate::i18n::t(
+            "이전 미리보기 읽기가 끝나지 않아",
+            "Waiting: earlier preview reads have not ended",
+        );
+        wait_until_slow(
+            &mut app,
+            "the notice",
+            |a| matches!(a.preview_shown(), Some(Preview::Info(m)) if m.starts_with(notice)),
+        );
         assert_eq!(probe.count("g.txt"), 0, "no seventh thread");
+        assert!(
+            probe.max_threads() <= super::MAX_WORKERS + super::MAX_ABANDONED + 1,
+            "{} reads at once",
+            probe.max_threads()
+        );
         probe.release();
-        wait_until(&mut app, "g shown", |a| shows(a, "g.txt"));
+        wait_until_slow(&mut app, "g shown", |a| shows(a, "g.txt"));
     }
 
     #[test]

@@ -888,6 +888,9 @@ mod tests {
         assert!(p.rows().is_empty() || p.running(), "counted anew");
         settle(&mut p);
         assert_eq!(names(&p), ["inner", "g"]);
+        // same here: the cursor stays on whichever name was first in the
+        // listing, before the sizes put "inner" on top
+        press(&mut p, KeyCode::Home);
         press(&mut p, KeyCode::Enter);
         assert_eq!(p.root, r.join("big/inner"));
         settle(&mut p);
