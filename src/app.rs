@@ -1948,6 +1948,9 @@ pub struct App {
     spawn_rx: Receiver<String>,
     pack: Option<PackJob>,
     perm: Option<PermJob>,
+    /// When the last [`App::finish_jobs`] was to give up.
+    #[cfg(test)]
+    finish_by: Option<Instant>,
     /// Panels to read again after a permission change, once a folder that is
     /// being opened there is in (reading at once would cancel that).
     perm_reload: [bool; 2],
@@ -2429,6 +2432,8 @@ impl App {
             spawn_rx,
             pack: None,
             perm: None,
+            #[cfg(test)]
+            finish_by: None,
             perm_reload: [false; 2],
             checksum: None,
             pending_checksum: VecDeque::new(),
@@ -6276,8 +6281,7 @@ impl App {
         let left = end.saturating_duration_since(Instant::now());
         // the file job may have used it all up; a moment is enough to stop
         let clean = self.quit_perm(left.max(PERM_STOP_MIN), err) && clean;
-        let left = end.saturating_duration_since(Instant::now());
-        let over = self.finish_jobs(left);
+        let over = self.finish_jobs_by(end);
         let problems = std::mem::take(&mut self.quit_problems);
         let clean = clean && problems.is_empty();
         for p in &problems {
@@ -6618,7 +6622,14 @@ impl App {
     /// After quitting: give a stopped job a moment to remove its partial
     /// file. `false` when it was still going on at the end.
     pub fn finish_jobs(&mut self, timeout: Duration) -> bool {
-        let end = std::time::Instant::now() + timeout;
+        self.finish_jobs_by(Instant::now() + timeout)
+    }
+
+    fn finish_jobs_by(&mut self, end: Instant) -> bool {
+        #[cfg(test)]
+        {
+            self.finish_by = Some(end);
+        }
         loop {
             // a running delete cannot be stopped: it is waited for, within
             // the same limit, and its end is taken in
@@ -42274,18 +42285,28 @@ mod tests {
                 kind: BgKind::Trash,
             });
             app.quit(true);
-            // the file job lets go after 1 s of the 2 s there are
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(1));
-                drop(tx);
-            });
-            let start = Instant::now();
-            assert!(!app.quit_jobs(Duration::from_secs(2), &mut Vec::new()));
-            assert!(
-                start.elapsed() < Duration::from_millis(2800),
-                "one deadline, not one per wait: {:?}",
-                start.elapsed()
-            );
+            // the file job lets go when quitting says that it waits for it:
+            // the deadline is set by then, however slow the machine is
+            struct LetGo(Option<std::sync::mpsc::Sender<()>>, Option<Instant>);
+            impl std::io::Write for LetGo {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    if self.0.take().is_some() {
+                        self.1 = Some(Instant::now());
+                    }
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut out = LetGo(Some(tx), None);
+            let limit = Duration::from_millis(300);
+            assert!(!app.quit_jobs(limit, &mut out));
+            let said = out.1.expect("it waited for the file job");
+            let by = app.finish_by.expect("then for the delete");
+            // a limit of its own would have begun after that
+            assert!(by < said + limit, "one deadline, not one per wait");
+            assert!(Instant::now() >= by, "the delete got what was left");
         }
 
         #[test]
