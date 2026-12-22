@@ -325,11 +325,10 @@ impl Panel {
         panel
     }
 
-    /// Re-read `cwd`, keeping the cursor on the same entry when possible and
-    /// pruning selections that no longer exist in the listing.
+    /// Re-read `cwd`, keeping the cursor by [`crate::keep`] and pruning
+    /// selections that no longer exist in the listing.
     pub fn reload(&mut self) {
         self.loading = None;
-        let keep = self.current().map(|e| e.os_name.clone());
         let read = if self.is_list() {
             crate::vfs::Vfs::list(&self.list_vfs(), &self.cwd, self.show_hidden)
         } else {
@@ -337,7 +336,7 @@ impl Panel {
         };
         match read {
             Ok(listing) => {
-                self.apply_listing(listing);
+                self.keeping_cursor(None, |p| p.apply_listing(listing));
                 if !self.is_list() {
                     self.space = crate::platform::disk_space(&self.cwd);
                 }
@@ -348,13 +347,28 @@ impl Panel {
                     self.set_listing(parent_only(&self.cwd));
                 }
                 self.error = Some(msg);
-                return;
             }
         }
-        let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
-        self.cursor = found.unwrap_or(self.cursor);
-        self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-        self.scroll = self.scroll.min(self.cursor);
+    }
+
+    /// Run `put`, which replaces what is shown: the cursor stays on its
+    /// entry or goes to a neighbour ([`crate::keep`]), on the same screen
+    /// row. `focus`: an entry to put it on instead, when it is listed.
+    fn keeping_cursor(&mut self, focus: Option<OsString>, put: impl FnOnce(&mut Panel)) {
+        let names =
+            |p: &Panel| -> Vec<OsString> { p.entries.iter().map(|e| e.os_name.clone()).collect() };
+        let (old, at, scroll) = (names(self), self.cursor, self.scroll);
+        put(self);
+        let new = names(self);
+        let focus = focus.filter(|n| old.get(at) != Some(n));
+        if let Some(i) = focus.and_then(|n| new.iter().position(|x| *x == n)) {
+            self.cursor = i;
+            self.scroll = scroll.min(i);
+        } else {
+            let parent = self.entries.first().map(|e| &e.kind) == Some(&EntryKind::Parent);
+            self.cursor = crate::keep::cursor(&old, at, &new, usize::from(parent));
+            self.scroll = crate::keep::scroll(at, scroll, self.cursor);
+        }
         self.prune_selection();
     }
 
@@ -717,6 +731,7 @@ impl Panel {
         } else if self.cursor >= self.scroll + height {
             self.scroll = self.cursor + 1 - height;
         }
+        self.scroll = crate::keep::end_scroll(self.scroll, self.entries.len(), height);
     }
 
     /// Change directory, reset view state; cursor lands on `focus` if present.
@@ -779,6 +794,16 @@ impl Panel {
         self.focus_missed = None;
         self.space = None;
         self.shown_load = None;
+    }
+
+    /// The folder to show when the one this panel is in was deleted or
+    /// moved away with `gone`: the one above what left.
+    pub fn folder_above(&self, gone: &[PathBuf]) -> Option<PathBuf> {
+        gone.iter()
+            .filter(|p| crate::platform::within(&self.cwd, p))
+            .min_by_key(|p| p.components().count())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
     }
 
     /// The selection key of `path` in this panel: its name in a folder, its
@@ -1044,15 +1069,7 @@ impl Panel {
                 }
             }
             LoadKind::Reload => {
-                let keep = req
-                    .focus
-                    .or_else(|| self.current().map(|e| e.os_name.clone()));
-                self.apply_listing_sorted(listing, sorted);
-                let found = keep.and_then(|n| self.entries.iter().position(|e| e.os_name == n));
-                self.cursor = found.unwrap_or(self.cursor);
-                self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
-                self.scroll = self.scroll.min(self.cursor);
-                self.prune_selection();
+                self.keeping_cursor(req.focus, |p| p.apply_listing_sorted(listing, sorted));
             }
         }
         true
@@ -1679,6 +1696,100 @@ mod tests {
         p.reload();
         assert_eq!(p.cursor, 1);
         assert_eq!(p.current().unwrap().name, "a");
+    }
+
+    fn gone(t: &tempfile::TempDir, range: std::ops::Range<usize>) {
+        for i in range {
+            fs::remove_file(t.path().join(format!("f{i:02}"))).unwrap();
+        }
+    }
+
+    /// f01..f40, f15..f19 selected, the cursor on f18, drawn 10 rows high.
+    fn forty() -> (tempfile::TempDir, Panel) {
+        let t = tempfile::tempdir().unwrap();
+        for i in 1..41 {
+            fs::write(t.path().join(format!("f{i:02}")), "").unwrap();
+        }
+        let mut p = Panel::new(t.path());
+        for i in 15..20 {
+            p.selected.insert(format!("f{i}").into());
+        }
+        p.cursor = 18; // `..` is row 0
+        p.scroll = 12;
+        (t, p)
+    }
+
+    #[test]
+    fn reload_after_a_delete_around_the_cursor_goes_to_the_next_entry() {
+        let (t, mut p) = forty();
+        gone(&t, 15..20);
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "f20");
+        assert_eq!(p.cursor - p.scroll, 6, "the same row on screen");
+        assert!(p.selected.is_empty());
+    }
+
+    #[test]
+    fn a_background_reload_after_a_delete_goes_to_the_next_entry() {
+        let (t, mut p) = forty();
+        let req = p.begin_reload(1, None);
+        gone(&t, 15..20);
+        fs::write(t.path().join("a-new"), "").unwrap();
+        assert!(p.finish_load(load_of(&req, false)));
+        assert_eq!(p.current().unwrap().name, "f20");
+        assert_eq!(p.cursor - p.scroll, 6);
+    }
+
+    #[test]
+    fn the_end_of_a_shorter_list_shows_no_empty_rows() {
+        let (t, mut p) = forty();
+        p.cursor = 40;
+        p.scroll = 31;
+        gone(&t, 36..41);
+        p.reload();
+        p.ensure_visible(10);
+        assert_eq!(p.current().unwrap().name, "f35");
+        assert_eq!(p.scroll, p.entries.len() - 10);
+    }
+
+    #[test]
+    fn a_filtered_list_follows_the_same_rule() {
+        let (t, mut p) = forty();
+        p.set_filter("f1");
+        p.cursor = p.entries.iter().position(|e| e.name == "f14").unwrap();
+        gone(&t, 13..16);
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "f16");
+    }
+
+    #[test]
+    fn a_list_sorted_by_date_goes_to_the_next_in_that_order() {
+        let t = tempfile::tempdir().unwrap();
+        // newest first: d, c, b, a
+        for (i, n) in ["a", "b", "c", "d"].iter().enumerate() {
+            let f = fs::File::create(t.path().join(n)).unwrap();
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 + i as u64);
+            f.set_modified(at).unwrap();
+        }
+        let mut p = Panel::new(t.path());
+        p.set_sort(Sort {
+            key: SortKey::Time,
+            reverse: false,
+        });
+        assert_eq!(names(&p), ["..", "d", "c", "b", "a"]);
+        p.cursor = 2; // c
+        fs::remove_file(t.path().join("c")).unwrap();
+        p.reload();
+        assert_eq!(p.current().unwrap().name, "b");
+    }
+
+    #[test]
+    fn a_reload_asking_for_a_new_entry_leaves_the_scroll() {
+        let (t, mut p) = forty();
+        let req = p.begin_reload(1, Some("f16".into()));
+        let _ = t;
+        assert!(p.finish_load(load_of(&req, false)));
+        assert_eq!((p.cursor, p.scroll), (16, 12));
     }
 
     fn mk(n: usize) -> (tempfile::TempDir, Panel) {

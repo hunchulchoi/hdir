@@ -2037,6 +2037,11 @@ pub struct App {
     cleanup_folder: Option<cleanup_glue::Folder>,
     cleanup_delete: Option<cleanup_glue::CleanupDelete>,
     cleanup_rescan: bool,
+    /// Per panel: where to go if its folder cannot be read again because a
+    /// job of hdir's took it away (see [`App::follow_removed`]).
+    above_removed: [Option<PathBuf>; 2],
+    /// Per panel: the load that goes there.
+    leaving: [Option<u64>; 2],
     /// The multi-rename form (Ctrl+R), full screen.
     pub rename: Option<crate::rename_view::RenameForm>,
     /// Generation of `tree`: listings for an older tree are dropped.
@@ -2478,6 +2483,8 @@ impl App {
             cleanup_folder: None,
             cleanup_delete: None,
             cleanup_rescan: false,
+            above_removed: [None, None],
+            leaving: [None, None],
             tree_gen: 0,
             tree_tx,
             tree_rx,
@@ -12302,6 +12309,7 @@ impl App {
             let selected_before = self.panels[idx].selected.len();
             // `cd -` needs a real folder, not a path inside an archive
             let before_real = self.panels[idx].real_cwd();
+            let failed = res.result.is_err();
             if self.panels[idx].finish_load(res) {
                 changed = true;
                 // only a change of real folder counts: going into an archive,
@@ -12365,6 +12373,7 @@ impl App {
                 if std::mem::take(&mut self.panels[idx].reload_after_load) {
                     self.reload_panel(idx, None);
                 }
+                self.leave_removed(idx, id, failed);
             }
         }
         // disk space trails its listing (so after it here, even when both
@@ -12551,6 +12560,8 @@ impl App {
                     .filter(|(_, r)| r.is_ok())
                     .map(|(p, _)| p.clone())
                     .collect();
+                let asked: Vec<PathBuf> = results.iter().map(|(p, _)| p.clone()).collect();
+                self.follow_removed(None, &asked);
                 let ok = done.len();
                 let first = failed
                     .first()
@@ -12763,6 +12774,10 @@ impl App {
                 self.du_changed();
                 // Even a failed rm -rf may have removed some of the items.
                 self.clear_selection(panel, &cwd, &paths);
+                let session = self.panels[panel].location.session();
+                if let Some(host) = session.map(|s| s.name.clone()) {
+                    self.follow_removed(Some(&host), &paths);
+                }
                 self.reload_both();
                 self.status = Some(match res {
                     Ok(()) => crate::tr!(
@@ -13022,6 +13037,39 @@ impl App {
         }
     }
 
+    /// A job deleted or moved away `gone` on `host` (`None`: this
+    /// computer). A panel inside one of them goes to the folder above once
+    /// the reload that follows finds its folder gone (the loader looks, not
+    /// the UI thread).
+    fn follow_removed(&mut self, host: Option<&str>, gone: &[PathBuf]) {
+        for i in 0..2 {
+            let panel = &self.panels[i];
+            if panel.location.session().map(|s| s.name.as_str()) == host {
+                self.above_removed[i] = panel.folder_above(gone);
+            }
+        }
+    }
+
+    /// Panel `idx` finished the load `id`; `failed`: its folder could not be
+    /// read.
+    fn leave_removed(&mut self, idx: usize, id: u64, failed: bool) {
+        if self.leaving[idx].take() == Some(id) {
+            // came from inside: the cursor goes to an entry, not to `..`
+            let panel = &mut self.panels[idx];
+            if panel.cursor == 0 && panel.entries.len() > 1 {
+                panel.cursor = 1;
+            }
+        }
+        if let Some(dir) = self.above_removed[idx].take()
+            && failed
+        {
+            let id = self.next_id();
+            let req = self.panels[idx].begin_change_dir(id, dir, None, LoadKind::Parent);
+            self.leaving[idx] = Some(id);
+            self.dispatch(idx, req);
+        }
+    }
+
     fn reload_both(&mut self) {
         for i in 0..2 {
             self.reload_after_op(i, None);
@@ -13177,11 +13225,14 @@ impl App {
         ) {
             self.dialog = None;
         }
-        let (paths, exact) = self
+        let (paths, exact, host) = self
             .queue
             .get(job.id)
-            .map(|j| (j.meta.paths.clone(), j.meta.exact))
+            .map(|j| (j.meta.paths.clone(), j.meta.exact, j.meta.host.clone()))
             .unwrap_or_default();
+        if matches!(job.kind, JobKind::Delete | JobKind::Move) {
+            self.follow_removed(host.as_deref(), &paths);
+        }
         let end = ending(exact, &paths, &report);
         let held = self.queue.finish_holding(
             job.id,
@@ -47092,6 +47143,9 @@ mod tests {
 
     #[path = "cleanup_tests.rs"]
     mod cleanup_view_app;
+
+    #[path = "cursor_tests.rs"]
+    mod cursor_after_delete;
 
     #[path = "monitor_tests.rs"]
     mod monitor_pane;

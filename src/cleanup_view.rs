@@ -47,6 +47,17 @@ pub struct Deleting {
     pub total: usize,
 }
 
+/// What a row is, whatever its number: its group and its file (a heading
+/// has none).
+type RowKey = (u8, Option<PathBuf>);
+
+/// Where the cursor was before the rows changed.
+struct Place {
+    rows: Vec<RowKey>,
+    cursor: usize,
+    top: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     Header(usize),
@@ -161,7 +172,7 @@ impl CleanupView {
 
     fn set_report(&mut self, mut report: Report) {
         let first = self.report.is_none();
-        let at = self.current_path().map(Path::to_path_buf);
+        let was = self.place();
         for g in &mut report.groups {
             // the copies of one file together, under it
             g.items.sort_by(|a, b| kept_of(a).cmp(&kept_of(b)));
@@ -189,19 +200,15 @@ impl CleanupView {
                 .iter()
                 .position(|r| matches!(r, Row::Item(..)))
                 .unwrap_or(0);
-        } else if let Some(at) = at
-            && let Some(i) = self
-                .rows
-                .iter()
-                .position(|r| self.path_of(*r) == Some(at.as_path()))
-        {
-            self.cursor = i;
+        } else {
+            self.follow(&was);
         }
     }
 
     /// A delete is over: what is gone leaves the list, and what stayed is
     /// not left selected (it is looked at again).
     pub fn remove(&mut self, gone: &[PathBuf]) {
+        let was = self.place();
         self.selected.clear();
         let Some(report) = self.report.as_mut() else {
             return;
@@ -214,6 +221,51 @@ impl CleanupView {
         }
         report.groups.retain(|g| !g.items.is_empty());
         self.build_rows();
+        self.follow(&was);
+    }
+
+    /// The rows as they are now, and where the cursor and the scroll are.
+    fn place(&self) -> Place {
+        Place {
+            rows: self.row_keys(),
+            cursor: self.cursor,
+            top: self.top,
+        }
+    }
+
+    fn row_keys(&self) -> Vec<RowKey> {
+        self.rows
+            .iter()
+            .map(|&r| {
+                let (Row::Header(g) | Row::Kept(g, _) | Row::Item(g, _)) = r;
+                (self.groups()[g].kind as u8, self.path_of(r).map(Into::into))
+            })
+            .collect()
+    }
+
+    /// The rows changed since `was`: the cursor follows ([`crate::keep`]).
+    /// A file that left hands over to a file, not to a heading.
+    fn follow(&mut self, was: &Place) {
+        let now = self.row_keys();
+        let files = |keys: &[RowKey]| -> (Vec<usize>, Vec<PathBuf>) {
+            keys.iter()
+                .enumerate()
+                .filter_map(|(i, k)| Some((i, k.1.clone()?)))
+                .unzip()
+        };
+        let on = was.rows.get(was.cursor);
+        let file = on.and_then(|_| {
+            let (old_rows, old) = files(&was.rows);
+            let (new_rows, new) = files(&now);
+            let at = old_rows.iter().position(|&i| i == was.cursor)?;
+            let any_left = old.iter().any(|p| new.contains(p));
+            any_left.then(|| new_rows[crate::keep::cursor(&old, at, &new, 0)])
+        });
+        self.cursor = on
+            .and_then(|k| now.iter().position(|n| n == k))
+            .or(file)
+            .unwrap_or_else(|| crate::keep::cursor(&was.rows, was.cursor, &now, 0));
+        self.top = crate::keep::scroll(was.cursor, was.top, self.cursor);
     }
 
     fn build_rows(&mut self) {
@@ -266,6 +318,11 @@ impl CleanupView {
             Row::Kept(g, i) => kept_of(self.item(g, i)?),
             Row::Item(g, i) => Some(&self.item(g, i)?.path),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn top_row(&self) -> usize {
+        self.top
     }
 
     /// The file of the row under the cursor.
@@ -714,6 +771,22 @@ pub fn render(
             first -= 1;
         }
         view.top = first;
+        // no empty rows at the end while there are rows above
+        let mut used = 0;
+        for i in view.top..view.rows.len() {
+            used += height(view, i);
+            if used > body {
+                break;
+            }
+        }
+        while view.top > 0 {
+            let next = height(view, view.top - 1);
+            if used + next > body {
+                break;
+            }
+            used += next;
+            view.top -= 1;
+        }
     }
     let mut left = body;
     let mut shown = 0;
