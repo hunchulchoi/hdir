@@ -10,10 +10,20 @@
 //!   the folder it is in, opened once ([`remove_at`]): its identity is
 //!   checked again on what was opened, and a folder is emptied through
 //!   `openat(O_NOFOLLOW)` / `unlinkat`, so a folder swapped for a link
-//!   after the checks cannot send the delete elsewhere. On Windows folders
-//!   are removed with [`std::fs::remove_dir_all`], which (per its docs) does
-//!   not follow links and is protected against links swapped in while it
-//!   runs.
+//!   after the checks cannot send the delete elsewhere. What is left: a file
+//!   or a link is checked (`fstatat`) and then unlinked by name, so another
+//!   entry renamed into that name in the same folder in between is removed
+//!   instead (no link is followed, and it needs write access to that
+//!   folder); the same holds for the final removal of the emptied folder,
+//!   where only an empty folder can be hit. A folder deeper than
+//!   [`MAX_DEPTH`] levels is not emptied (one open folder and one stack
+//!   frame per level).
+//!   On Windows folders are removed with [`std::fs::remove_dir_all`], which
+//!   (per its docs) does not follow links and is protected against links
+//!   swapped in while it runs. The identity is checked on the path just
+//!   before: a real folder renamed into that name in between is removed
+//!   instead. (Holding the folder open without `FILE_SHARE_DELETE` would
+//!   stop the rename, but it also stops the folder's own removal.)
 //! - Before each top-level item is deleted it is looked at again
 //!   (`symlink_metadata`): if it is no longer the kind the user confirmed
 //!   (a file replaced by a folder, a folder by a link, ...) it is left alone.
@@ -922,7 +932,7 @@ pub enum RemoveAt {
 }
 
 #[cfg(unix)]
-mod by_fd {
+pub(crate) mod by_fd {
     //! Deleting through open folders (`openat` / `unlinkat`), never through a
     //! path looked up again: a folder swapped for a link after the checks
     //! cannot send the delete anywhere else.
@@ -1091,8 +1101,8 @@ mod by_fd {
     /// Empty the folder `dir`: links and files are unlinked, folders are
     /// entered through their fd (never a link) and removed after. A folder
     /// on another filesystem than `dev` (a mount made since the checks) is
-    /// not entered.
-    fn empty(dir: &OwnedFd, dev: u64) -> io::Result<()> {
+    /// not entered, nor one more than `depth` levels further down.
+    fn empty(dir: &OwnedFd, dev: u64, depth: usize) -> io::Result<()> {
         for name in names(dir)? {
             let st = match stat_at(dir, &name) {
                 Ok(st) => st,
@@ -1111,7 +1121,14 @@ mod by_fd {
                         "another filesystem (a mount) is inside"
                     )));
                 }
-                empty(&sub, dev)?;
+                if depth == 0 {
+                    return Err(io::Error::other(crate::tr!(
+                        "폴더가 너무 깊음 ({} 단계 넘음)",
+                        "the folders go too deep (more than {} levels)",
+                        super::MAX_DEPTH
+                    )));
+                }
+                empty(&sub, dev, depth - 1)?;
                 gone_ok(unlink_at(dir, &name, true))?;
             } else {
                 gone_ok(unlink_at(dir, &name, false))?;
@@ -1125,6 +1142,7 @@ mod by_fd {
         name: &OsStr,
         kind: Kind,
         expect: FileId,
+        max_depth: usize,
     ) -> Result<(), RemoveAt> {
         let name = cstr(name.as_bytes()).map_err(RemoveAt::Unopened)?;
         let dir = open_dir(parent).map_err(RemoveAt::Unopened)?;
@@ -1151,10 +1169,14 @@ mod by_fd {
         if id(&stat_fd(&me).map_err(RemoveAt::Unopened)?) != expect {
             return Err(RemoveAt::Changed);
         }
-        empty(&me, expect.0).map_err(RemoveAt::Io)?;
+        empty(&me, expect.0, max_depth).map_err(RemoveAt::Io)?;
         unlink_at(&dir, &name, true).map_err(RemoveAt::Io)
     }
 }
+
+/// How many folder levels under an item [`remove_at`] goes down (Unix):
+/// each holds an open folder and a stack frame of the worker.
+pub const MAX_DEPTH: usize = 512;
 
 /// Remove `name` in the folder `parent` as `kind`, only if it is still the
 /// item `expect`. On Unix this goes through the open folder (see
@@ -1169,7 +1191,7 @@ pub fn remove_at(
 ) -> Result<(), RemoveAt> {
     #[cfg(unix)]
     {
-        by_fd::remove_at(parent, name, kind, expect)
+        by_fd::remove_at(parent, name, kind, expect, MAX_DEPTH)
     }
     #[cfg(not(unix))]
     {
@@ -3895,6 +3917,26 @@ mod tests {
         }
 
         #[test]
+        fn a_tree_deeper_than_the_limit_is_not_emptied_and_says_so() {
+            crate::i18n::set_lang(crate::i18n::Lang::En);
+            let t = tempdir().unwrap();
+            let d = t.path().join("d");
+            let deep = d.join("1").join("2").join("3");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("f"), "f").unwrap();
+            let id = file_id(&d, false).unwrap();
+            let r = by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 1);
+            match r {
+                Err(RemoveAt::Io(e)) => assert!(e.to_string().contains("too deep"), "{e}"),
+                r => panic!("{r:?}"),
+            }
+            assert!(deep.join("f").exists());
+            // within the limit it goes
+            by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 3).unwrap();
+            assert!(!d.exists());
+        }
+
+        #[test]
         fn a_kind_other_than_the_one_confirmed_is_refused() {
             let t = tempdir().unwrap();
             let x = t.path().join("x");
@@ -3951,7 +3993,8 @@ mod tests {
         fn a_folder_that_cannot_be_emptied_says_so_and_keeps_the_rest() {
             use std::os::unix::fs::PermissionsExt;
             if unsafe { libc::geteuid() } == 0 {
-                return; // root may delete anyway
+                eprintln!("skipped: root may delete anyway");
+                return;
             }
             let t = tempdir().unwrap();
             let d = t.path().join("d");
