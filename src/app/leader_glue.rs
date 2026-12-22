@@ -52,12 +52,9 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                // some terminals report Shift+d as `d` and the modifier: the
-                // capital entry, where there is one
-                let capital = c.to_ascii_uppercase();
-                let shifted = key.modifiers.contains(KeyModifiers::SHIFT)
-                    && nav.group(root).get(capital).is_some();
-                NavKey::Char(if shifted { capital } else { c })
+                // Shift+d is `D` here whatever the terminal sends: see
+                // `key_hints::shifted`
+                NavKey::Char(c)
             }
             _ => NavKey::Other,
         };

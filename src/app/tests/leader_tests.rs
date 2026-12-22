@@ -651,14 +651,6 @@ fn shift_d_reported_as_a_small_letter_with_shift_is_the_capital_entry() {
 }
 
 #[test]
-fn shift_with_a_letter_that_has_no_capital_entry_is_the_small_one() {
-    let (_t, mut app) = fixture();
-    leader(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::SHIFT));
-    assert_eq!(app.leader.as_ref().unwrap().1.path, ['g'], "the group");
-}
-
-#[test]
 fn delete_for_good_from_the_menu_is_refused_in_an_archive() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
