@@ -557,9 +557,23 @@ pub(crate) fn clean(s: &str) -> String {
         .collect()
 }
 
+/// The list of a question about several items: up to five names, then how
+/// many more.
+pub(crate) fn name_list(names: &[std::ffi::OsString]) -> Vec<String> {
+    let mut lines: Vec<String> = names
+        .iter()
+        .take(5)
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if names.len() > 5 {
+        lines.push(crate::tr!("외 {}개", "and {} more", names.len() - 5));
+    }
+    lines
+}
+
 /// `s` cleaned and cut in the middle to `width` cells (`…` between), so the
 /// start and the end (extension, `/`, `(link)`) both stay visible.
-fn middle(s: &str, width: usize) -> String {
+pub(crate) fn middle(s: &str, width: usize) -> String {
     let s = clean(s);
     if s.width() <= width {
         return s;

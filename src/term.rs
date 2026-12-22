@@ -461,6 +461,29 @@ fn report_lines(log: &std::sync::Mutex<PanicLog>) -> Vec<String> {
     out
 }
 
+thread_local! {
+    static EXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a panic on this thread now is one its caller catches and reports
+/// itself (see [`quiet_panic`]).
+pub fn panic_is_expected() -> bool {
+    EXPECTED.with(std::cell::Cell::get)
+}
+
+/// Run `f`, whose panic the caller catches and handles: the hook keeps no
+/// note of it. For panics on this thread only.
+pub fn quiet_panic<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            EXPECTED.with(|e| e.set(self.0));
+        }
+    }
+    let _back = Back(EXPECTED.with(|e| e.replace(true)));
+    f()
+}
+
 /// What the panic hook does: a panic on the UI thread restores the terminal,
 /// then lets the previous hook print; a panic anywhere else only has
 /// `record` called (no restore, no print).
@@ -473,7 +496,7 @@ fn hook_body(
 ) {
     if panic_ends_screen(ui, current) {
         run_hook(restore, previous);
-    } else {
+    } else if !panic_is_expected() {
         record();
     }
 }
@@ -869,6 +892,30 @@ mod tests {
         assert!(log.is_poisoned());
         note_panic(&log, "t", "l", "after");
         assert_eq!(report_lines(&log).len(), 1);
+    }
+
+    #[test]
+    fn a_panic_that_is_expected_and_caught_leaves_no_note() {
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let ui = std::thread::current().id();
+        let noted = std::cell::Cell::new(0);
+        let hook = || {
+            hook_body(
+                ui,
+                other,
+                || noted.set(noted.get() + 1),
+                || panic!("restore"),
+                || panic!("previous"),
+            );
+        };
+        quiet_panic(hook);
+        assert_eq!(noted.get(), 0);
+        hook();
+        assert_eq!(noted.get(), 1, "other panics are still kept");
+        let _ = std::panic::catch_unwind(|| quiet_panic(|| panic!("boom")));
+        assert!(!panic_is_expected());
     }
 
     #[test]
