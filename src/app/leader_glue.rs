@@ -236,5 +236,15 @@ impl App {
             lines.push(String::new());
             lines.extend(section);
         }
+        if self.settings.hangul_notice {
+            lines.push(String::new());
+            lines.push(
+                crate::i18n::t(
+                    "명령 자리에 한글이 들어오면 안내 창이 뜸 (hangul_notice = false로 끔)",
+                    "Hangul typed for a command opens a notice (hangul_notice = false: off)",
+                )
+                .into(),
+            );
+        }
     }
 }

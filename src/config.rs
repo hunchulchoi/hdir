@@ -94,6 +94,8 @@ pub struct Config {
     pub auto_refresh: Option<bool>,
     /// `true` (default) or `false`: the start screen. Read like `confirm_quit`.
     pub splash: Option<toml::Value>,
+    /// `true` (default) or `false`: the box for a key that arrives as Hangul.
+    pub hangul_notice: Option<toml::Value>,
     /// `"gui"` (default), `true` or `false`: go back to the last place at
     /// start; see [`crate::restore`]. Read like `confirm_quit`.
     pub restore: Option<toml::Value>,
@@ -701,6 +703,9 @@ pub struct Settings {
     pub confirm_quit: bool,
     /// The `splash` setting: show the start screen at startup (default on).
     pub splash: bool,
+    /// The `hangul_notice` setting: say that the Korean input source is on
+    /// when a command key arrives as Hangul (default on).
+    pub hangul_notice: bool,
     /// The `restore` setting: which program goes back to the last place.
     pub restore: crate::restore::Mode,
     /// The Classic column sets (`[columns]`).
@@ -757,6 +762,18 @@ fn resolve_splash(value: Option<&toml::Value>) -> Result<bool, String> {
     }
 }
 
+/// The `hangul_notice` value, read the same way.
+fn resolve_hangul_notice(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(crate::tr!(
+            "config: hangul_notice는 true 또는 false여야 함, 기본값(true) 사용",
+            "config: hangul_notice must be true or false, using the default (true)"
+        )),
+    }
+}
+
 pub fn load_settings(dir: Option<&Path>) -> Settings {
     let (config, mut warnings) = load_config(dir);
     let lang = match config.lang.as_deref().map(i18n::parse_setting) {
@@ -807,6 +824,13 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         }
     };
     let splash = match resolve_splash(config.splash.as_ref()) {
+        Ok(on) => on,
+        Err(w) => {
+            warnings.push(w);
+            true
+        }
+    };
+    let hangul_notice = match resolve_hangul_notice(config.hangul_notice.as_ref()) {
         Ok(on) => on,
         Err(w) => {
             warnings.push(w);
@@ -874,6 +898,7 @@ pub fn load_settings(dir: Option<&Path>) -> Settings {
         terminal,
         confirm_quit,
         splash,
+        hangul_notice,
         restore,
         columns,
         dir_jump,
@@ -1497,6 +1522,18 @@ cmd = "x {}"
             assert!(s.warnings.iter().any(|w| w.contains("restore")), "{bad}");
             assert_eq!(s.icons, IconMode::Nerd, "{bad}: the rest is read");
         }
+    }
+
+    #[test]
+    fn hangul_notice_defaults_to_on_is_read_and_a_bad_one_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(load_settings(None).hangul_notice);
+        write_cfg(tmp.path(), "hangul_notice = false\n");
+        assert!(!load_settings(Some(tmp.path())).hangul_notice);
+        write_cfg(tmp.path(), "hangul_notice = \"off\"\n");
+        let s = load_settings(Some(tmp.path()));
+        assert!(s.hangul_notice);
+        assert!(s.warnings.iter().any(|w| w.contains("hangul_notice")));
     }
 
     #[test]
