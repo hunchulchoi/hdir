@@ -9005,7 +9005,15 @@ impl App {
             {
                 st.cache.put(k, result.clone());
             }
-            if !ahead && id == st.latest_id {
+            // answered already, by a read that had been given up or its successor
+            let again = st.requested && st.wanted_worker.is_none();
+            if !ahead && id == st.latest_id && !(again && matches!(result, Preview::Error(_))) {
+                // (also when the read had been given up: here is its answer,
+                // and the read that took its place is not waited for)
+                if st.wanted.as_ref() == Some(&path) {
+                    st.requested = true;
+                    st.wanted_worker = None;
+                }
                 st.shown = Some((path, result));
                 changed = true;
             }
@@ -9129,7 +9137,13 @@ impl App {
     /// The idle screen reads the file below the cursor, then the one above.
     fn start_read_ahead(&mut self) {
         let panel = self.active_panel();
-        if panel.loading.is_some() || self.trash_views[self.active].is_some() {
+        if panel.loading.is_some()
+            || self.trash_views[self.active].is_some()
+            // the cursor of the popup moves, not the one of the panel behind it
+            || self.jump.is_some()
+            // (asked on every tick: before anything is gathered)
+            || self.preview.preloader.busy(self.preview.now())
+        {
             return;
         }
         let at = panel.cursor;

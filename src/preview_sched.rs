@@ -256,6 +256,14 @@ pub struct Preloader {
 }
 
 impl Preloader {
+    /// Nothing can start now, whatever the candidates are: a read runs that
+    /// is not given up yet, or cannot be.
+    pub fn busy(&self, now: Instant) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(_, deadline, _)| self.abandoned.is_some() || now < *deadline)
+    }
+
     /// The first candidate to read now with its read id, marking it
     /// started; `None` while a read runs or when everything is cached,
     /// tried or hung.
@@ -266,10 +274,10 @@ impl Preloader {
         now: Instant,
         limit: Duration,
     ) -> Option<(u64, Candidate)> {
-        if let Some((id, deadline, key)) = &self.running {
-            if self.abandoned.is_some() || now < *deadline {
-                return None;
-            }
+        if self.busy(now) {
+            return None;
+        }
+        if let Some((id, _, key)) = &self.running {
             self.abandoned = Some((*id, key.clone()));
             self.running = None;
         }
@@ -557,6 +565,25 @@ mod tests {
     }
 
     #[test]
+    fn read_ahead_is_busy_exactly_while_no_read_can_start() {
+        let cand = |n: &str| Candidate {
+            path: PathBuf::from(n),
+            key: key(n, 1, 1),
+        };
+        let c = PreviewCache::new(8, 1 << 20);
+        let (now, late) = (t0(), t0() + STUCK * 2);
+        let mut p = Preloader::default();
+        assert!(!p.busy(now));
+        let (a, _) = p.next(&[cand("a")], &c, now, STUCK).unwrap();
+        assert!(p.busy(now) && !p.busy(late), "until it may be given up");
+        p.next(&[cand("b")], &c, late, STUCK).unwrap();
+        assert!(p.busy(late + STUCK * 2), "a second one is waited for");
+        assert!(p.next(&[cand("c")], &c, late + STUCK * 2, STUCK).is_none());
+        p.finish(a);
+        assert!(p.busy(late) && !p.busy(late + STUCK * 2));
+    }
+
+    #[test]
     fn a_panicking_read_becomes_an_error_preview() {
         let got = guarded(|| panic!("boom"));
         assert!(matches!(got, Preview::Error(_)), "{got:?}");
@@ -570,6 +597,7 @@ mod app_tests {
     use crate::app::App;
     use crate::config::Mode;
     use crate::preview::Preview;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::collections::HashMap;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -851,6 +879,109 @@ mod app_tests {
         });
         assert_eq!(probe.count("a.txt"), 2);
         probe.release();
+    }
+
+    fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, mods));
+    }
+
+    #[test]
+    fn a_result_that_comes_after_its_read_was_given_up_is_not_asked_for_again() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        deadlines_by_hand(&mut app);
+        probe.fail_first_hold("a.txt");
+        // an error is not cached: another request would read it again
+        probe.fail_first.lock().unwrap().push("a.txt".into());
+        cursor_to(&mut app, "a.txt");
+        wait_until_slow(&mut app, "a started", |_| probe.count("a.txt") == 1);
+        // the read is given up while the viewer covers the preview
+        key(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+        assert!(app.viewer.is_some());
+        every_read_is_overdue(&mut app);
+        app.tick();
+        assert_eq!(app.preview.workers.abandoned(), 1);
+        probe.release();
+        wait_until_slow(&mut app, "the late answer", |a| {
+            a.preview.workers.abandoned() == 0
+        });
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.viewer.is_none());
+        for _ in 0..10 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(app.preview_shown(), Some(Preview::Error(_))));
+        assert_eq!(probe.count("a.txt"), 1);
+    }
+
+    /// `a.txt` is read twice: the first read, given up, is the first to answer.
+    fn two_reads(app: &mut App, probe: &Probe, first_fails: bool) {
+        deadlines_by_hand(app);
+        probe.hold(&["a.txt"]);
+        cursor_to(app, "a.txt");
+        wait_until_slow(app, "the first read", |_| probe.count("a.txt") == 1);
+        probe.fail_first_hold("a.txt"); // the second one hangs elsewhere
+        every_read_is_overdue(app);
+        wait_until_slow(app, "the second read", |_| probe.count("a.txt") == 2);
+        if first_fails {
+            probe.fail_first.lock().unwrap().push("a.txt".into());
+        }
+        probe.hold(&[]);
+        probe.gate.notify_all();
+        wait_until_slow(app, "the late answer", |a| a.preview_shown().is_some());
+    }
+
+    #[test]
+    fn a_second_read_that_hangs_after_the_late_answer_is_not_replaced() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        two_reads(&mut app, &probe, true);
+        every_read_is_overdue(&mut app);
+        for _ in 0..10 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(probe.count("a.txt"), 2);
+        // it may still do better
+        probe.release();
+        wait_until_slow(&mut app, "the content", |a| shows(a, "a.txt"));
+    }
+
+    #[test]
+    fn a_second_read_that_fails_does_not_take_the_late_answer_away() {
+        let (_t, mut app, probe) = setup(&["a.txt"]);
+        two_reads(&mut app, &probe, false);
+        assert!(shows(&app, "a.txt"));
+        probe.fail_first.lock().unwrap().push("a.txt".into());
+        probe.release();
+        wait_until_slow(&mut app, "both reads ended", |a| {
+            a.preview.workers.running() == 0 && a.preview.workers.abandoned() == 0
+        });
+        assert!(shows(&app, "a.txt"));
+    }
+
+    #[test]
+    fn nothing_is_read_ahead_in_the_panel_behind_the_jump_popup() {
+        let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        app.set_mode(Mode::Classic);
+        // (drawing tells the app how wide the screen is)
+        let screen = ratatui::backend::TestBackend::new(200, 30);
+        let mut term = ratatui::Terminal::new(screen).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        app.quick_view = true;
+        cursor_to(&mut app, "d.txt");
+        key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        wait_until_slow(&mut app, "the hit of the popup", |a| shows(a, "a.txt"));
+        for _ in 0..10 {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!((probe.count("c.txt"), probe.count("e.txt")), (0, 0));
+        // back in the panel it goes on
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        wait_until_slow(&mut app, "the neighbours", |_| {
+            probe.count("c.txt") == 1 && probe.count("e.txt") == 1
+        });
     }
 
     #[test]
