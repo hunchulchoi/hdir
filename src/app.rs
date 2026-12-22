@@ -1618,6 +1618,8 @@ pub struct App {
     under_quit: Option<UnderQuit>,
     /// The key that brought it back: its repeats do nothing while it is held.
     held_no: Option<KeyCode>,
+    /// The "Korean input is on" box (`app/hangul_glue.rs`).
+    hangul_notice: Option<HangulNotice>,
     pub job: Option<RunningJob>,
     /// The single background trash/undo task.
     pub task: Option<BgTask>,
@@ -2193,6 +2195,7 @@ impl App {
             close_again_quits: None,
             under_quit: None,
             held_no: None,
+            hangul_notice: None,
             job: None,
             task: None,
             queue: tasks::Queue::new(),
@@ -5880,6 +5883,8 @@ impl App {
         // Ctrl+M/I/[ are Enter/Tab/Esc unless the user bound the chord (a
         // text field has no commands: there they stay Enter/Tab/Esc)
         let held_mods = key.modifiers;
+        // Ctrl/Alt with a jamo from the Korean input source
+        let key = self.hangul_chord(key);
         let key = if self.typing_text() || !self.bound_here(&key) {
             crate::key_hints::legacy_ctrl(key)
         } else {
@@ -5906,7 +5911,11 @@ impl App {
                 crate::splash::KeyUse::Pass => self.splash = None,
             }
         }
+        // also a key the box below takes is one between two closes
         self.close_again_quits = None;
+        if self.hangul_notice_key(&key) {
+            return;
+        }
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);
@@ -7094,6 +7103,7 @@ impl App {
     /// no job is cut off unasked.
     pub fn request_quit(&mut self) {
         self.splash = None;
+        self.close_hangul_notice();
         if let Some((_, PendingAction::Quit { cd, .. })) = &self.dialog {
             let cd = *cd;
             self.dialog = None;
@@ -15051,6 +15061,7 @@ impl App {
         }
         self.draw_hints(frame);
         self.draw_leader(frame);
+        self.draw_hangul_notice(frame);
         if let Some(state) = self.splash.as_mut() {
             state.stamp((self.clock)());
             let palette = crate::splash::Palette::dos(self.truecolor);
@@ -15429,6 +15440,8 @@ mod cleanup_glue;
 mod docker_glue;
 mod fetch_glue;
 mod goto_glue;
+mod hangul_glue;
+use hangul_glue::HangulNotice;
 mod hint_glue;
 mod leader_glue;
 mod monitor_glue;
@@ -46560,6 +46573,8 @@ mod tests {
 
     #[path = "goto_tests.rs"]
     mod goto_path;
+    #[path = "hangul_tests.rs"]
+    mod hangul_keys;
     #[path = "hint_tests.rs"]
     mod key_hint_popup;
     #[path = "leader_tests.rs"]

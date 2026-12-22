@@ -257,6 +257,11 @@ impl FollowPane {
         Outcome::None
     }
 
+    /// The search or filter line is open: keys are its text.
+    pub fn typing(&self) -> bool {
+        self.core.input.is_some()
+    }
+
     /// A key for the pane: the input line takes every key while it is open.
     pub fn key(&mut self, key: KeyEvent, km: &Keymap) -> Outcome {
         if self.core.input.is_some() {
