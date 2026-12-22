@@ -65,6 +65,25 @@ cargo install --path .        # ~/.cargo/bin/hdir 설치
 cargo build --release         # target/release/hdir
 ```
 
+### 업데이트
+
+hdir는 시작할 때와 켜 둔 동안 6시간마다 새 버전이 있는지 확인합니다. 직전 확인(10분 안)이 있으면 그 답을 다시 씁니다. 읽는 곳은 `https://hunchulchoi.github.io/hdir/latest.txt`의 버전 번호 한 줄이고, Homebrew로 설치했으면 tap의 `Formula/hdir.rb`(`https://raw.githubusercontent.com/hunchulchoi/homebrew-tap/HEAD/Formula/hdir.rb`)입니다. 시스템의 `curl`로 https만 쓰며, 식별자·버전·시스템 정보는 보내지 않습니다(User-Agent는 `hdir`). 확인은 작업 스레드에서 하고, 실패(오프라인, 시간 초과 10초, 이상한 답, `curl` 없음)하면 아무 말도 하지 않습니다. 마지막 확인 시각과 버전은 캐시 폴더의 `hdir/update-check`에 둡니다.
+
+새 버전이 있으면 상태 줄에 한 번 알리고, 화면에 `↑0.1.3` 같은 표시가 남습니다(클래식 화면은 상태 줄 오른쪽에 자리가 있을 때, 개발 모드는 제목 줄의 버전 옆). 저절로 묻거나 설치하지는 않습니다. **업데이트**(리더 메뉴 `\ U` 또는 명령 팔레트, 기본 단축키 없음)를 실행하면 버전과 실행할 명령을 보여 주고 물은 뒤 터미널에서 실행합니다. 패키지 관리자는 새 버전을 아직 모를 때(오래된 색인·캐시)에도 성공으로 끝나므로, 명령 뒤에 설치된 `hdir --version`(Homebrew는 `bin/hdir` 링크)을 확인해 새 버전일 때만 다시 시작하라고 알리고, 아니면 나중에 다시 시도하라고 알립니다. 새 버전이 없으면 지금 확인해서 최신인지 알려 줍니다.
+
+| 설치 방법 (실행 파일로 판단) | 실행하는 명령 |
+|---|---|
+| Homebrew | `brew update`, `brew upgrade hunchulchoi/tap/hdir` |
+| apt (Debian·Ubuntu) | `sudo apt-get update`, `sudo apt-get install --only-upgrade hdir` |
+| dnf (Fedora·RHEL 계열) | `sudo dnf upgrade --refresh hdir` |
+| `cargo install` (`~/.cargo/bin`) | `cargo install --locked --git https://github.com/hunchulchoi/hdir --tag v<버전>` (`hdir-gui`가 함께 있으면 `--features gui`) |
+| Windows의 `cargo install` | 실행 중인 exe는 바꿀 수 없어, 명령만 보여 줍니다. hdir를 끝낸 뒤 실행하세요. |
+| 그 밖 | 명령 없이 [릴리스 페이지](https://github.com/hunchulchoi/hdir/releases) 주소를 보여 줍니다. |
+
+root로 실행 중이면 `sudo`를 붙이지 않습니다. `hdir-gui` 창은 명령을 실행하지 않고 보여 주기만 합니다. `target` 폴더의 빌드(`cargo run`)는 저절로 확인하지 않습니다. 끄려면 `config.toml`에 `[update]`의 `check = false`를 넣거나 환경 변수 `HDIR_NO_UPDATE_CHECK=1`을 쓰세요(직접 실행하는 업데이트는 그대로 됩니다).
+
+hdir checks for a new version at start and every 6 hours while it runs (a check in the last 10 minutes is reused). It reads one version number from `https://hunchulchoi.github.io/hdir/latest.txt`, or for Homebrew installs from the tap's formula, with the system's `curl`, over https only, sending no identifier, version or system data. Failures are silent. A newer version is told once on the status line and marked as `↑version`; nothing is asked or installed by itself. **Update hdir** (leader `\ U` or the command palette) shows the versions and the exact command from the table above, asks and runs it in the terminal. A package manager that does not have the new version yet also succeeds, so hdir then asks the installed `hdir --version` (through the `bin/hdir` link for Homebrew) and tells you to restart only when it is the new one. On Windows a `cargo` install is only shown the command, because a running exe cannot be replaced. Turn the check off with `check = false` under `[update]` or `HDIR_NO_UPDATE_CHECK=1`.
+
 ### 설치 스크립트
 
 소스에서 설치할 때 clone한 폴더에서 스크립트를 실행하면 아래 단계를 차례로 처리합니다. 단계마다 묻고, 기본값은 대부분 "예"입니다. 수동 설치(`cargo install --path .`)만으로도 충분하며, 스크립트는 편의입니다.
@@ -203,7 +222,7 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `y` | 경로 복사 메뉴 | `n` | 일괄 이름 변경 |
 | `?` | 도움말 | `a` | 별칭 관리 |
 | `w` | 작업 목록 | `D` | 영구 삭제 |
-| `Q` | 이동 없이 종료 | | |
+| `Q` | 이동 없이 종료 | `U` | 업데이트 |
 | `s` ▸ 정렬 | `n` 이름, `s` 크기, `d` 날짜, `e` 확장자, `r` 뒤집기 | `e` ▸ 선택 | `a` 전체 선택, `+` 패턴 선택, `-` 패턴 해제, `*` 선택 반전, `x`/`u` 같은 확장자 선택/해제 |
 | `v` ▸ 보기 | `q` 빠른 보기, `t` 정보 열, `c` 열 전환, `h` 숨김 파일, `m` 모드 | `g` ▸ 이동 | `g` 경로로 이동, `h` 홈, `r` 최근 경로, `f` 즐겨찾기, `t` 트리, `z` 폴더 점프, `o` 항목의 폴더(찾기 목록), `1`-`9` 즐겨찾기 번호 |
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
@@ -240,7 +259,7 @@ a = "undo"
 
 정렬 항목의 이름은 `sort_name`, `sort_ext`, `sort_size`, `sort_date`, `sort_reverse`입니다. 항목의 키는 글자 하나여야 하고 리더 키와 같을 수 없습니다. 잘못된 항목은 "설정 경고"에 나오고 그 항목만 무시됩니다. 메뉴를 여는 키는 `leader_key`로만 정합니다. TOML에서는 같은 이름의 값과 표를 함께 쓸 수 없으므로 `leader = ","`처럼 `leader`에 값을 쓰면 안 됩니다(쓰면 경고가 나오고 무시됩니다. `[keys.leader]` 표와 함께 쓰면 TOML 오류가 되어 설정 전체가 읽히지 않습니다). 다음은 경고입니다: 리더 키가 맨 위 메뉴의 키와 같을 때(그 그룹에 닿을 수 없음), 리더 키를 `[keys.bind]`·`[keys.trash]`·`[keys.viewer]`가 이미 묶었을 때(그 묶음이 이겨 메뉴가 열리지 않음), 휴지통·뷰어 메뉴에 그 화면이 쓰지 못하는 동작(정렬 등)을 넣었을 때.
 
-Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view and the viewer, and lists the keys at the bottom. At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `D` delete for good, `Q` quit without changing the shell's folder; `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); Backspace goes up a level; Esc or `\` closes it; an unknown key closes it and says so. `\` is plain text wherever you type, and in the directory tree it keeps meaning Home. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
+Terminal multiplexers (tmux, zellij, herdr) take Ctrl/Alt chords first, so hdir has a leader menu: press `\` (or `₩`) and then one key. It opens on the panel, the trash view and the viewer, and lists the keys at the bottom. At the top level the digits are the F keys (`1` Help, `2` Rename, `3` View, `4` Edit, `5` Copy, `6` Move, `7` Mkdir, `8` Delete, `9` Menu, `0` Quit; the trash view has `5` restore, `7` empty, `8` purge, `0` quit, the viewer `1` help, `3` close, `4` edit, `0` close), and `w` jobs, `U` update hdir, `D` delete for good, `Q` quit without changing the shell's folder; `g o`, `x f`, `x o`, `x w` are go to the item's folder, clean up this folder, chmod and chown. On macOS terminals F keys are media keys and Option types characters by default: in iTerm2 set Settings > Profiles > Keys > "Left Option key" to `Esc+` to make Alt work, and in macOS Settings > Keyboard turn on "Use F1, F2, etc. keys as standard function keys" (or press `fn`+`F5`) to make F keys work; without either, everything is in `\`. A key runs its command and closes the menu; a `▸` entry is a group (the title shows the keys so far, e.g. `\ s Sort`); Backspace goes up a level; Esc or `\` closes it; an unknown key closes it and says so. `\` is plain text wherever you type, and in the directory tree it keeps meaning Home. Change the entries in `[keys.leader]` (also `leader_trash`, `leader_viewer`) and the key itself with `leader_key` (`[]` or `"none"` turns the menu off).
 
 도움말(F1, 뷰어 안의 F1도 같음)은 화면 가운데 상자(터미널의 약 80% x 85%)로 뜨고 뒤의 패널이 그대로 보입니다. 글자 키는 모두 검색어입니다(`q`·`j`·`k`·`?` 포함, vim 프리셋도 같음). 검색어가 들어 있는 줄만 대소문자 구분 없이 보여 주며(키 이름 `ctrl+g`·`F7`, 한글도 됨) 각 줄이 속한 `[구역]` 제목은 그대로 두고, 맞은 글자는 색으로 표시합니다. 구역 제목이 맞으면 그 구역 전체가 나옵니다. Backspace는 한 글자, Ctrl+U는 전부 지우고, ↑↓·PageUp/PageDown·Home/End는 걸러진 목록을 스크롤합니다. Esc는 검색어가 있으면 지우고 없으면 닫으며, F1·Enter도 닫습니다. 키 설정 보기 등 다른 글 화면은 예전처럼 전체 화면입니다.
 
@@ -659,6 +678,11 @@ splash = true
 
 # 닫았다가 다시 열 때 마지막 위치로: "gui"(기본, hdir-gui 창만), true(터미널의 오른쪽 패널도), false(안 함)
 restore = "gui"
+
+# 새 버전 확인: check = true(기본), interval_hours = 6(1 이상)
+[update]
+check = true
+interval_hours = 6
 
 # 터미널 키 보고(Alt/Ctrl을 누르고 있으면 키 목록): "auto"(기본, kitty·WezTerm·Ghostty·foot에서만),
 # true(어떤 터미널이든 물어 보고 켬), false(끔)

@@ -105,6 +105,8 @@ pub enum PendingAction {
     CleanupTrash {
         items: Vec<crate::cleanup::Candidate>,
     },
+    /// Run the commands that install a newer hdir.
+    Update(update_glue::UpdateJob),
     /// Alt+F5: archive destination path input.
     Pack {
         sources: Vec<PathBuf>,
@@ -1748,6 +1750,14 @@ pub struct App {
     /// Text detection for Enter on a file without a rule; tests inject fakes.
     pub text_probe: TextProbe,
     pending_run: Option<RunJob>,
+    /// The new version check (HDIR-268); `None` until real start-up turns
+    /// it on ([`App::enable_update_check`]), so tests never have one.
+    update: Option<Box<update_glue::Updates>>,
+    /// Update commands waiting for the terminal.
+    pending_update: Option<update_glue::UpdateJob>,
+    /// Key presses so far: a question that arrives late does not open under
+    /// someone who went on typing.
+    keys_seen: u64,
     /// The open `:` command line.
     pub cmdline: Option<CmdLine>,
     /// The open quick-filter input (it edits the active panel's filter).
@@ -2218,6 +2228,9 @@ impl App {
             launcher: launcher::system_launcher(),
             text_probe: Arc::new(probe_text),
             pending_run: None,
+            update: None,
+            pending_update: None,
+            keys_seen: 0,
             cmdline: None,
             filter_input: None,
             rename: None,
@@ -5678,6 +5691,7 @@ impl App {
         any |= self.pending_shell.take().is_some();
         any |= self.pending_monitor.take().is_some();
         any |= self.pending_run.take().is_some();
+        any |= self.pending_update.take().is_some();
         for job in std::mem::take(&mut self.pending_master) {
             self.connecting[job.idx] = None;
             any = true;
@@ -5784,6 +5798,7 @@ impl App {
         if self.hint_key(&key, held_mods) {
             return;
         }
+        self.keys_seen += 1;
         self.settle_splash();
         if self.splash.is_some() {
             match crate::splash::key_use(&key) {
@@ -6006,6 +6021,7 @@ impl App {
         // partial file instead of being cut off (`quit_jobs` waits for it);
         // a question it waits on is answered "cancel"
         self.quitting = true;
+        self.stop_update_check();
         self.queue.drop_waiting();
         if let Some(d) = &self.cleanup_delete {
             d.cancel();
@@ -8003,6 +8019,7 @@ impl App {
             Action::Services => self.toggle_services(),
             Action::CleanDownloads => self.open_cleanup_downloads(),
             Action::CleanFolder => self.open_cleanup_folder(),
+            Action::Update => self.open_update(),
             Action::CycleColumns => self.cycle_columns(),
             Action::CopyPath => self.copy_path(),
             Action::Pack => self.open_pack(),
@@ -10887,7 +10904,7 @@ impl App {
     }
 
     pub fn has_pending_run(&self) -> bool {
-        self.pending_run.is_some() && self.terminal_free()
+        (self.pending_run.is_some() || self.pending_update.is_some()) && self.terminal_free()
     }
 
     /// Run the queued association program: `suspend` leaves the TUI, calls the
@@ -10898,7 +10915,7 @@ impl App {
         suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
     ) {
         let Some(job) = self.pending_run.take() else {
-            return;
+            return self.run_update(suspend);
         };
         let launcher = Arc::clone(&self.launcher);
         let wait = job.mode == RunMode::Wait;
@@ -11999,6 +12016,7 @@ impl App {
             | self.tick_docker()
             | self.tick_services()
             | self.tick_cleanup()
+            | self.tick_update()
             | self.tick_hints()
             | self.sync_leader();
         let preview = self.tick_preview() | self.viewer.as_mut().is_some_and(|v| v.tick_md());
@@ -14225,6 +14243,9 @@ impl App {
                 self.start_job(kind, sources, &input);
             }
             (PendingAction::Quit { cd, .. }, DialogResult::Confirmed) => self.quit(cd),
+            (PendingAction::Update(job), DialogResult::Confirmed) => {
+                self.pending_update = Some(job);
+            }
             (PendingAction::ExtractLarge, result) => {
                 self.answer_job(if result == DialogResult::Chosen(1) {
                     ConflictAnswer::Overwrite
@@ -14432,6 +14453,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let update_mark = self.update_mark();
         let view = View {
             panels: [&self.panels[0], &self.panels[1]],
             active: self.active,
@@ -14460,6 +14482,7 @@ impl App {
                     })
                 }),
             now: crate::clock::local(now_secs),
+            update: update_mark.as_deref(),
             icons: self.icons_on,
             columns: [
                 self.settings.columns.get(self.panels[0].col_set),
@@ -15135,6 +15158,7 @@ mod leader_glue;
 mod monitor_glue;
 mod services_glue;
 mod sudoedit_glue;
+mod update_glue;
 
 #[cfg(test)]
 mod tests {
@@ -45838,6 +45862,9 @@ mod tests {
             assert!(root.join("g.txt").exists());
         }
     }
+
+    #[path = "update_tests.rs"]
+    mod update_tests;
 
     #[path = "cleanup_tests.rs"]
     mod cleanup_view_app;

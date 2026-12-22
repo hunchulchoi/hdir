@@ -160,6 +160,11 @@ jobs:
           sh scripts/apt-repo.sh debs site/apt "$key"
           sh scripts/rpm-repo.sh rpms site/rpm "$key" https://hunchulchoi.github.io/hdir/rpm
           rm -rf "$GNUPGHOME"
+      # what hdir reads to learn of a new version (src/update.rs)
+      - name: newest version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: printf '%s\n' "${TAG#v}" > site/latest.txt
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}

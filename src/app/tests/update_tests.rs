@@ -1,0 +1,483 @@
+//! HDIR-268: the update check in the app. The server, the clock and the
+//! terminal are fakes.
+
+use super::*;
+use crate::i18n::{Lang, with_lang};
+use crate::launcher::Launcher;
+use crate::update::tests::{Fake, env};
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+const BREW: &str = "/opt/homebrew/Cellar/hdir/0.1.1/bin/hdir";
+const PLAIN: &str = "/usr/local/bin/hdir";
+
+fn formula(v: &str) -> String {
+    format!("url \"https://x/refs/tags/v{v}.tar.gz\"")
+}
+
+thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(1_000_000) };
+}
+
+fn clock() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW.get())
+}
+
+#[derive(Default)]
+struct Shell {
+    log: Mutex<Vec<String>>,
+    code: Mutex<i32>,
+}
+
+impl Launcher for Shell {
+    fn run(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("an update uses run_shell")
+    }
+    fn spawn_detached(&self, _: &[OsString], _: &Path) -> Result<(), String> {
+        unreachable!("an update owns the terminal")
+    }
+    fn wait_key(&self) {
+        self.log.lock().unwrap().push("key".into());
+    }
+    fn run_shell(&self, argv: &[OsString], _: &Path) -> Result<i32, String> {
+        self.log.lock().unwrap().push(crate::update::shown(argv));
+        Ok(*self.code.lock().unwrap())
+    }
+}
+
+struct T {
+    dir: TempDir,
+    _cfg: TempDir,
+    app: App,
+    server: Arc<Fake>,
+    shell: Arc<Shell>,
+}
+
+/// An app running 0.1.1 from `exe`, with `config.toml`; `change` alters the
+/// environment before it is turned on.
+fn setup_with(
+    exe: &str,
+    server: Arc<Fake>,
+    config: &str,
+    change: impl FnOnce(&mut crate::update::Env),
+) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    fs::write(cfg.path().join("config.toml"), config).unwrap();
+    let mut app = App::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    app.configure(Some(cfg.path().to_path_buf()), None);
+    app.palette_paste_gap = Duration::ZERO;
+    app.palette_settle = Duration::ZERO;
+    app.clock = clock;
+    let shell = Arc::new(Shell::default());
+    app.launcher = shell.clone();
+    let mut e = env(dir.path(), server.clone(), exe);
+    change(&mut e);
+    app.enable_updates(e);
+    T {
+        dir,
+        _cfg: cfg,
+        app,
+        server,
+        shell,
+    }
+}
+
+fn setup(exe: &str, body: &str) -> T {
+    setup_with(exe, Fake::answering(body), "", |_| {})
+}
+
+/// Tick until no check is under way.
+fn settle(app: &mut App) {
+    let start = Instant::now();
+    loop {
+        app.tick();
+        if !app.update_checking() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "check timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn press(app: &mut App, c: char) {
+    app.handle_key(key(KeyCode::Char(c), KeyEventKind::Press));
+}
+
+/// `\ U`, then whatever the check brings.
+fn ask(app: &mut App) {
+    press(app, '\\');
+    press(app, 'U');
+    settle(app);
+}
+
+fn status(app: &App) -> String {
+    app.status.clone().unwrap_or_default()
+}
+
+fn screen(app: &mut App, w: u16, h: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        let mut skip = 0;
+        for x in 0..w {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let s = buf[(x, y)].symbol();
+            skip = unicode_width::UnicodeWidthStr::width(s).saturating_sub(1);
+            out.push_str(s);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn dialog_text(app: &App) -> String {
+    match &app.dialog {
+        Some((Dialog::Confirm { message, .. }, _)) => message.join("\n"),
+        other => panic!("no question: {:?}", other.is_some()),
+    }
+}
+
+fn run_update(t: &mut T) -> Vec<String> {
+    assert!(t.app.has_pending_run(), "{}", status(&t.app));
+    let shell = t.shell.clone();
+    t.app.run_pending(move |go| {
+        shell.log.lock().unwrap().push("suspend".into());
+        Ok(go())
+    });
+    t.shell.log.lock().unwrap().clone()
+}
+
+#[test]
+fn an_app_checks_nothing_unless_start_up_turns_it_on() {
+    with_lang(Lang::En, || {
+        let (_t, mut app) = fixture();
+        app.tick();
+        assert!(app.update.is_none());
+        app.panel_action(Action::Update);
+        assert!(app.update.is_none() && app.dialog.is_none());
+        assert!(status(&app).contains("not available"), "{}", status(&app));
+        // the real start-up's preparation does not turn it on either
+        let crate::startup::Prepared::Run(launch) = crate::startup::prepare(Vec::new(), false)
+        else {
+            panic!("expected Run");
+        };
+        assert!(launch.app.update.is_none());
+    });
+}
+
+#[test]
+fn a_newer_version_is_told_once_and_marked() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        assert!(
+            status(&t.app).contains("새 버전 0.1.3"),
+            "{}",
+            status(&t.app)
+        );
+        assert!(t.app.dialog.is_none(), "no question by itself");
+        let classic = screen(&mut t.app, 80, 24);
+        assert!(classic.contains("↑0.1.3"), "{classic}");
+        // the mark never cuts a message for itself
+        t.app.status = Some("가".repeat(38));
+        let full = screen(&mut t.app, 80, 24);
+        assert!(
+            !full.contains('↑') && full.contains(&"가".repeat(38)),
+            "{full}"
+        );
+        t.app.status = None;
+        t.app.tick();
+        assert_eq!(t.app.status, None, "told once");
+        t.app.mode = Mode::Dev;
+        let dev = screen(&mut t.app, 80, 24);
+        let head = dev.lines().next().unwrap();
+        assert!(head.contains("↑0.1.3"), "{head}");
+    });
+}
+
+#[test]
+fn the_notice_waits_for_a_free_status_line() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        t.app.status = Some("다른 말".into());
+        settle(&mut t.app);
+        assert_eq!(status(&t.app), "다른 말");
+        t.app.status = None;
+        t.app.tick();
+        assert!(status(&t.app).contains("0.1.3"));
+    });
+}
+
+#[test]
+fn an_unknown_installation_is_given_the_release_page() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(PLAIN, "0.1.3");
+        settle(&mut t.app);
+        assert!(
+            status(&t.app).contains(crate::update::RELEASES_URL),
+            "{}",
+            status(&t.app)
+        );
+        ask(&mut t.app);
+        assert!(matches!(t.app.dialog, Some((_, PendingAction::Notice))));
+        assert!(dialog_text(&t.app).contains(crate::update::RELEASES_URL));
+        press(&mut t.app, 'y');
+        assert!(!t.app.has_pending_run());
+    });
+}
+
+#[test]
+fn a_failed_or_old_answer_is_silent() {
+    for body in ["offline?", "0.1.1", "0.0.9"] {
+        let mut t = setup(PLAIN, body);
+        settle(&mut t.app);
+        assert_eq!(t.app.status, None, "{body}");
+        assert!(!screen(&mut t.app, 80, 24).contains('↑'), "{body}");
+    }
+}
+
+#[test]
+fn check_off_and_the_variable_make_no_request_but_the_action_works() {
+    with_lang(Lang::En, || {
+        let off_by_config = setup_with(
+            BREW,
+            Fake::answering(&formula("0.1.3")),
+            "[update]\ncheck = false\n",
+            |_| {},
+        );
+        let off_by_env = setup_with(BREW, Fake::answering(&formula("0.1.3")), "", |e| {
+            e.off = true;
+        });
+        for mut t in [off_by_config, off_by_env] {
+            settle(&mut t.app);
+            assert_eq!((t.server.curls(), t.app.status.clone()), (0, None));
+            ask(&mut t.app);
+            assert_eq!(t.server.curls(), 1);
+            assert!(dialog_text(&t.app).contains("0.1.3"));
+        }
+    });
+}
+
+#[test]
+fn it_checks_again_after_the_interval_and_not_before() {
+    let mut t = setup_with(
+        PLAIN,
+        Fake::answering("0.1.1"),
+        "[update]\ninterval_hours = 2\n",
+        |_| {},
+    );
+    let start = NOW.get();
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 1);
+    NOW.set(start + 2 * 3600 - 1);
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 1);
+    NOW.set(start + 2 * 3600);
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 2);
+    // the clock went back: still checked
+    NOW.set(start - 90_000);
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 3);
+    NOW.set(start);
+}
+
+#[test]
+fn the_question_shows_versions_and_commands_and_runs_them_on_yes() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        *t.server.version.lock().unwrap() = Some("hdir 0.1.3\n".into());
+        settle(&mut t.app);
+        ask(&mut t.app);
+        let text = dialog_text(&t.app);
+        for want in [
+            "0.1.3",
+            "0.1.1",
+            "brew update",
+            "brew upgrade hunchulchoi/tap/hdir",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(!text.contains("작업"), "{text}");
+        let shot = screen(&mut t.app, 80, 24);
+        assert!(shot.contains("brew upgrade hunchulchoi/tap/hdir"), "{shot}");
+        press(&mut t.app, 'y');
+        assert_eq!(
+            run_update(&mut t),
+            [
+                "suspend",
+                "brew update",
+                "brew upgrade hunchulchoi/tap/hdir",
+                "key"
+            ]
+        );
+        assert!(status(&t.app).contains("다시 시작"), "{}", status(&t.app));
+        let asked = t.server.calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            asked,
+            ["/opt/homebrew/bin/hdir", "--version"].map(OsString::from)
+        );
+        assert!(!screen(&mut t.app, 80, 24).contains('↑'));
+        ask(&mut t.app);
+        assert!(t.app.dialog.is_none() && status(&t.app).contains("다시 시작"));
+    });
+}
+
+#[test]
+fn a_package_manager_that_left_the_old_version_is_not_called_updated() {
+    with_lang(Lang::Ko, || {
+        for (printed, want) in [
+            (Some("hdir 0.1.1\n"), "아직 새 버전이 없음"),
+            (Some("hdir 0.1.2\n"), "아직 새 버전이 없음"),
+            (None, "확인하지 못"),
+        ] {
+            let mut t = setup(BREW, &formula("0.1.3"));
+            *t.server.version.lock().unwrap() = printed.map(String::from);
+            settle(&mut t.app);
+            ask(&mut t.app);
+            press(&mut t.app, 'y');
+            assert_eq!(run_update(&mut t).len(), 4, "both commands ran");
+            let said = status(&t.app);
+            assert!(said.contains(want), "{printed:?}: {said}");
+            assert!(!said.contains("설치함"), "{said}");
+            // still to be had: the mark stays and the action asks again
+            assert!(screen(&mut t.app, 80, 24).contains("↑0.1.3"));
+            ask(&mut t.app);
+            assert!(dialog_text(&t.app).contains("brew update"));
+        }
+    });
+}
+
+#[test]
+fn a_failed_command_stops_there_and_says_so() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        ask(&mut t.app);
+        press(&mut t.app, 'y');
+        *t.shell.code.lock().unwrap() = 1;
+        assert_eq!(run_update(&mut t), ["suspend", "brew update", "key"]);
+        assert!(status(&t.app).contains("실패"), "{}", status(&t.app));
+        assert!(screen(&mut t.app, 80, 24).contains("↑0.1.3"));
+    });
+}
+
+#[test]
+fn no_runs_nothing() {
+    let mut t = setup(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    ask(&mut t.app);
+    press(&mut t.app, 'n');
+    assert!(t.app.dialog.is_none() && !t.app.has_pending_run());
+}
+
+#[test]
+fn without_a_newer_version_the_action_checks_now_and_says() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(PLAIN, "0.1.1");
+        settle(&mut t.app);
+        ask(&mut t.app);
+        assert_eq!(t.server.curls(), 2, "checked now, not the kept answer");
+        assert!(status(&t.app).contains("최신"), "{}", status(&t.app));
+        *t.server.body.lock().unwrap() = None;
+        ask(&mut t.app);
+        assert!(status(&t.app).contains("확인하지 못"), "{}", status(&t.app));
+        assert!(t.app.dialog.is_none());
+    });
+}
+
+#[test]
+fn a_key_pressed_while_checking_keeps_the_question_away() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup_with(BREW, Fake::answering(&formula("0.1.3")), "", |e| {
+            e.off = true;
+        });
+        press(&mut t.app, '\\');
+        press(&mut t.app, 'U');
+        t.app.handle_key(key(KeyCode::Down, KeyEventKind::Press));
+        settle(&mut t.app);
+        assert!(t.app.dialog.is_none());
+        assert!(status(&t.app).contains("\\ U"), "{}", status(&t.app));
+    });
+}
+
+#[test]
+fn the_question_says_running_jobs_go_on() {
+    with_lang(Lang::Ko, || {
+        let mut t = setup(BREW, &formula("0.1.3"));
+        settle(&mut t.app);
+        let (_hold, rx) = std::sync::mpsc::channel::<()>();
+        t.app.task = Some(BgTask::spawn(BgKind::TrashPurge { panel: 0 }, move || {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+            BgResult::TrashPurge(PurgeReport::default(), Ok(Vec::new()))
+        }));
+        ask(&mut t.app);
+        assert!(
+            dialog_text(&t.app).contains("계속"),
+            "{}",
+            dialog_text(&t.app)
+        );
+    });
+}
+
+#[test]
+fn a_command_that_cannot_run_here_is_only_shown() {
+    with_lang(Lang::En, || {
+        let cargo = "/home/me/.cargo/bin/hdir";
+        for (windows, terminal) in [(true, true), (false, false)] {
+            let mut t = setup_with(cargo, Fake::answering("0.1.3"), "", |e| {
+                e.windows = windows;
+                e.terminal = terminal;
+            });
+            settle(&mut t.app);
+            ask(&mut t.app);
+            assert!(matches!(t.app.dialog, Some((_, PendingAction::Notice))));
+            let text = dialog_text(&t.app);
+            assert!(text.contains("--tag v0.1.3"), "{text}");
+            press(&mut t.app, 'y');
+            assert!(!t.app.has_pending_run());
+        }
+    });
+}
+
+#[test]
+fn quitting_does_not_wait_for_a_check_and_stops_it() {
+    let server = Arc::new(Fake {
+        hang: Some(Duration::from_secs(20)),
+        ..Fake::default()
+    });
+    let mut t = setup_with(PLAIN, server, "", |_| {});
+    t.app.tick();
+    assert!(t.app.update_checking());
+    let start = Instant::now();
+    t.app.terminate();
+    assert_eq!(crate::startup::finish(&mut t.app, None, Ok(())), 0);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(t.server.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = &t.dir;
+}
+
+#[test]
+fn the_palette_and_the_leader_menu_offer_it_without_a_key_of_its_own() {
+    with_lang(Lang::Ko, || {
+        let km = crate::keymap::Keymap::preset("mdir").unwrap();
+        assert!(km.keys_for(Context::Panel, Action::Update).is_empty());
+        let root = crate::leader::Leader::default_menu(Context::Panel).unwrap();
+        assert_eq!(root.get('U').map(|i| i.text()).as_deref(), Some("업데이트"));
+        assert_eq!(
+            crate::palette::offer(Action::Update),
+            crate::palette::Offer::Yes
+        );
+        assert!(crate::palette::ORDER.contains(&Action::Update));
+        assert_eq!(Action::from_name("update"), Some(Action::Update));
+        let help = crate::screen::help_lines(&km);
+        assert!(help.iter().any(|l| l.contains("check = false")), "{help:?}");
+    });
+}

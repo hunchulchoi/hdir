@@ -114,6 +114,7 @@ pub mod tree;
 pub mod ui;
 pub mod undo;
 pub mod untar;
+pub mod update;
 pub mod vfs;
 pub mod viewer;
 pub mod watch;

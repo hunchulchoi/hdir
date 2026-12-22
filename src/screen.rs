@@ -515,6 +515,7 @@ pub fn action_texts(a: Action) -> (&'static str, &'static str) {
             "이 폴더 정리 (지울 만한 것 찾기)",
             "Clean up this folder (find what could go)",
         ),
+        Action::Update => ("업데이트", "Update hdir"),
         Action::Docker => (
             "Docker 컨테이너 (목록·로그·시작·중지·셸)",
             "Docker containers (list, logs, start, stop, shell)",
@@ -669,7 +670,35 @@ pub fn help_lines(km: &Keymap) -> Vec<String> {
     out.extend(dir_jump_help_lines());
     out.push(String::new());
     out.extend(cleanup_help_lines());
+    out.push(String::new());
+    out.extend(update_help_lines());
     out
+}
+
+/// The update check (HDIR-268), for the help page.
+pub fn update_help_lines() -> Vec<String> {
+    [
+        ("업데이트", "Updates"),
+        (
+            "  시작할 때와 6시간마다 새 버전 번호만 https로 읽습니다(보내는 정보 없음).",
+            "  At start and every 6 hours the newest version number is read (https).",
+        ),
+        (
+            "  새 버전이 있으면 상태 줄에 한 번 알리고 화면에 ↑버전을 남깁니다.",
+            "  A newer one is told once on the status line and marked as ↑version.",
+        ),
+        (
+            "  업데이트: 리더 메뉴 U 또는 명령 팔레트(명령을 보여 주고 묻습니다).",
+            "  Update: leader menu U or the palette (shows the command and asks).",
+        ),
+        (
+            "  끄기: config.toml [update] check = false, HDIR_NO_UPDATE_CHECK=1",
+            "  Off: config.toml [update] check = false, or HDIR_NO_UPDATE_CHECK=1",
+        ),
+    ]
+    .iter()
+    .map(|(ko, en)| crate::i18n::t(ko, en).to_string())
+    .collect()
 }
 
 /// The fixed keys of the cleanup view (HDIR-255), for the help page.

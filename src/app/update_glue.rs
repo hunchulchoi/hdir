@@ -1,0 +1,406 @@
+//! The new version check in the app (HDIR-268): when it runs, the notice and
+//! the mark, the question and the commands. The check is [`crate::update`].
+
+use super::*;
+use crate::update::{Env, Installed, Plan, Report, Version, shown};
+use std::sync::mpsc::TryRecvError;
+
+/// Commands that install a newer version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateJob {
+    version: Version,
+    /// Asked for its version afterwards.
+    program: PathBuf,
+    commands: Vec<Vec<OsString>>,
+}
+
+pub(super) struct Updates {
+    env: Arc<Env>,
+    /// The check under way.
+    rx: Option<mpsc::Receiver<Report>>,
+    /// Unix seconds of the next check; `None`: now, `u64::MAX`: never.
+    next_due: Option<u64>,
+    /// A newer version and how this program was installed.
+    known: Option<(Version, Installed)>,
+    /// Where that version will be once installed.
+    program: Option<PathBuf>,
+    /// The version the status line has told about.
+    noticed: Option<Version>,
+    /// The person asked for an update, after this many key presses.
+    asked: Option<u64>,
+    /// The commands ran: the new version waits for a restart.
+    upgraded: bool,
+}
+
+fn restart_msg() -> String {
+    crate::i18n::t(
+        "업데이트를 설치함: hdir를 다시 시작하세요",
+        "Update installed: restart hdir",
+    )
+    .into()
+}
+
+impl App {
+    /// Turn the check on for the real program in a terminal; `new` leaves it
+    /// off, so tests never ask a server.
+    pub fn enable_update_check(&mut self) {
+        self.enable_updates(Env::real(true));
+    }
+
+    /// The same for the window, which shows the commands and runs none.
+    pub fn enable_update_window(&mut self) {
+        self.enable_updates(Env::real(false));
+    }
+
+    pub fn enable_updates(&mut self, env: Env) {
+        self.update = Some(Box::new(Updates {
+            env: Arc::new(env),
+            rx: None,
+            next_due: None,
+            known: None,
+            program: None,
+            noticed: None,
+            asked: None,
+            upgraded: false,
+        }));
+    }
+
+    /// Whether a check is under way.
+    pub fn update_checking(&self) -> bool {
+        self.update.as_ref().is_some_and(|u| u.rx.is_some())
+    }
+
+    fn unix_now(&self) -> u64 {
+        u64::try_from(crate::clock::unix_secs((self.clock)())).unwrap_or(0)
+    }
+
+    /// `↑0.1.3` while a newer version is not installed yet.
+    pub(super) fn update_mark(&self) -> Option<String> {
+        let u = self.update.as_ref().filter(|u| !u.upgraded)?;
+        u.known.map(|(v, _)| format!("↑{v}"))
+    }
+
+    /// Quitting: whatever the check runs is killed, not waited for.
+    pub(super) fn stop_update_check(&mut self) {
+        if let Some(u) = &self.update {
+            u.env.system.stop();
+        }
+    }
+
+    /// Start a worker; a check already under way is left to finish unheard.
+    fn start_update_check(&mut self, force: bool) {
+        let now = self.unix_now();
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let env = Arc::clone(&u.env);
+        let spawned = std::thread::Builder::new()
+            .name("hdir-update".into())
+            .spawn(move || {
+                let _ = tx.send(crate::update::check(&env, now, force));
+            });
+        // without a thread the receiver reports it on the next tick
+        drop(spawned);
+        u.rx = Some(rx);
+    }
+
+    pub(super) fn tick_update(&mut self) -> bool {
+        let now = self.unix_now();
+        let auto = self.settings.update.check;
+        let interval = self.settings.update.interval_hours.saturating_mul(3600);
+        let Some(u) = self.update.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        match u.rx.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(report)) => {
+                u.rx = None;
+                self.take_report(report, interval);
+                changed = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                u.rx = None;
+                u.asked = None;
+                u.next_due = Some(now.saturating_add(interval));
+            }
+            Some(Err(TryRecvError::Empty)) => {}
+            // further off than one interval: the clock went back
+            None => {
+                let due = u
+                    .next_due
+                    .is_none_or(|due| due != u64::MAX && (now >= due || due - now > interval));
+                if auto && !u.env.off && due && self.running {
+                    self.start_update_check(false);
+                }
+            }
+        }
+        changed | self.tell_update()
+    }
+
+    fn take_report(&mut self, report: Report, interval: u64) {
+        let Some(u) = self.update.as_mut() else {
+            return;
+        };
+        u.next_due = Some(if report.skipped {
+            u64::MAX
+        } else {
+            report.checked.saturating_add(interval)
+        });
+        if report.newer.is_some() {
+            u.known = report.newer;
+            u.program = report.program;
+        } else if report.ok && !report.skipped {
+            u.known = None;
+        }
+        let Some(keys) = u.asked.take() else {
+            return;
+        };
+        let current = u.env.current;
+        match report.newer {
+            Some((v, how)) => {
+                u.noticed = Some(v);
+                if keys == self.keys_seen && self.calm() && self.leader.is_none() {
+                    self.status = None;
+                    self.ask_update(v, how);
+                    // nothing typed or pasted just before answers it
+                    let now = Instant::now();
+                    self.palette_ran_at = Some(now);
+                    self.palette_guard_until = Some(now + self.palette_settle);
+                } else {
+                    self.status = Some(crate::tr!(
+                        "새 버전 {v}: 업데이트를 다시 실행하세요 ({})",
+                        "New version {v}: run Update again ({})",
+                        self.update_way()
+                    ));
+                }
+            }
+            None if report.ok => {
+                self.status = Some(crate::tr!(
+                    "hdir {current}: 최신 버전",
+                    "hdir {current} is up to date"
+                ));
+            }
+            None => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "새 버전을 확인하지 못함",
+                        "Could not check for a new version",
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
+
+    /// Where the action is: `\ U`, or the palette without a leader key.
+    fn update_way(&self) -> String {
+        match self.settings.leader.keys.first() {
+            Some(k) => format!("{k} U"),
+            None => crate::i18n::t("명령 팔레트", "palette").into(),
+        }
+    }
+
+    /// The status line, once per version, when nothing else is on it.
+    fn tell_update(&mut self) -> bool {
+        let Some((v, how)) = self
+            .update
+            .as_ref()
+            .filter(|u| !u.upgraded)
+            .and_then(|u| u.known.filter(|(v, _)| u.noticed != Some(*v)))
+        else {
+            return false;
+        };
+        if self.status.is_some() || self.splash.is_some() || self.leader.is_some() || !self.calm() {
+            return false;
+        }
+        self.status = Some(match how {
+            Installed::Other | Installed::Dev => crate::tr!(
+                "새 버전 {v}: {}",
+                "New version {v}: {}",
+                crate::update::RELEASES_URL
+            ),
+            _ => crate::tr!(
+                "새 버전 {v} ({}: 업데이트)",
+                "New version {v} ({}: update)",
+                self.update_way()
+            ),
+        });
+        if let Some(u) = self.update.as_mut() {
+            u.noticed = Some(v);
+        }
+        true
+    }
+
+    /// The `Update` action.
+    pub(super) fn open_update(&mut self) {
+        let keys = self.keys_seen;
+        let Some(u) = self.update.as_mut() else {
+            self.status = Some(
+                crate::i18n::t(
+                    "이 실행에서는 업데이트를 쓸 수 없음",
+                    "Update is not available in this run",
+                )
+                .into(),
+            );
+            return;
+        };
+        if u.upgraded {
+            self.status = Some(restart_msg());
+            return;
+        }
+        match u.known {
+            Some((v, how)) => self.ask_update(v, how),
+            None => {
+                u.asked = Some(keys);
+                self.start_update_check(true);
+                self.status =
+                    Some(crate::i18n::t("새 버전 확인 중…", "Checking for a new version…").into());
+            }
+        }
+    }
+
+    fn ask_update(&mut self, version: Version, how: Installed) {
+        let Some(u) = &self.update else {
+            return;
+        };
+        let (current, windows, root, terminal) =
+            (u.env.current, u.env.windows, u.env.root, u.env.terminal);
+        let program = u.program.clone();
+        let mut lines = vec![crate::tr!(
+            "새 버전 {version} (지금 {current})",
+            "New version {version} (now {current})"
+        )];
+        let title = crate::i18n::t("업데이트", "Update hdir");
+        let commands = match crate::update::plan(how, version, windows, root) {
+            Plan::Run(commands) if terminal => commands,
+            Plan::Run(commands) | Plan::AfterQuit(commands) => {
+                lines.push(
+                    crate::i18n::t(
+                        "여기서는 실행할 수 없음. hdir를 끝낸 뒤 실행하세요:",
+                        "It cannot run from here. Quit hdir, then run:",
+                    )
+                    .into(),
+                );
+                lines.extend(commands.iter().map(|c| shown(c)));
+                return self.update_notice(title, lines);
+            }
+            Plan::Page => {
+                lines.push(
+                    crate::i18n::t(
+                        "설치 방법을 알 수 없음. 여기서 받으세요:",
+                        "Unknown installation. Get it from:",
+                    )
+                    .into(),
+                );
+                lines.push(crate::update::RELEASES_URL.into());
+                return self.update_notice(title, lines);
+            }
+        };
+        lines.push(
+            crate::i18n::t(
+                "다음 명령으로 업데이트할까요?",
+                "Update with these commands?",
+            )
+            .into(),
+        );
+        lines.extend(commands.iter().map(|c| shown(c)));
+        if self.quit_cuts_short() {
+            lines.push(
+                crate::i18n::t(
+                    "실행 중·대기 작업은 그동안 계속됩니다.",
+                    "Running and waiting jobs go on meanwhile.",
+                )
+                .into(),
+            );
+        }
+        // without a path there is nothing to check the result with: the
+        // installation is unknown then, and has no commands anyway
+        let Some(program) = program else {
+            return;
+        };
+        self.dialog = Some((
+            Dialog::confirm(title, lines).wrapped(),
+            PendingAction::Update(UpdateJob {
+                version,
+                program,
+                commands,
+            }),
+        ));
+    }
+
+    fn update_notice(&mut self, title: &str, lines: Vec<String>) {
+        self.dialog = Some((
+            Dialog::confirm(title, lines).wrapped(),
+            PendingAction::Notice,
+        ));
+    }
+
+    /// The confirmed commands on the terminal, one after the other; the
+    /// first that fails ends it. Their output stays until a key.
+    ///
+    /// A package manager that does not have the new version yet (a stale
+    /// index or cache) also ends well, so the installed program is asked for
+    /// its version: here, while the terminal is still the commands' own, and
+    /// within [`crate::update::System::output`]'s deadline.
+    pub(super) fn run_update(
+        &mut self,
+        suspend: impl FnOnce(&mut dyn FnMut() -> EditResult) -> std::io::Result<EditResult>,
+    ) {
+        let (Some(job), Some(u)) = (self.pending_update.take(), self.update.as_ref()) else {
+            return;
+        };
+        // not the panel's folder: a `.` in PATH or a rust-toolchain file
+        // there must not choose what runs
+        let home = u.env.home.clone();
+        let system = Arc::clone(&u.env.system);
+        let mut installed = None;
+        let launcher = Arc::clone(&self.launcher);
+        let outcome = suspend(&mut || {
+            for argv in &job.commands {
+                println!("\r\n$ {}", shown(argv));
+                match launcher.run_shell(argv, &home) {
+                    Ok(0) => {}
+                    Ok(code) => {
+                        launcher.wait_key_after(code);
+                        return Err(crate::tr!("종료 코드 {code}", "Exit code {code}"));
+                    }
+                    Err(e) => {
+                        println!("{e}");
+                        launcher.wait_key();
+                        return Err(e);
+                    }
+                }
+            }
+            let ask = [job.program.clone().into_os_string(), "--version".into()];
+            installed = system
+                .output(&ask, 200)
+                .and_then(|out| crate::update::printed_version(&out));
+            launcher.wait_key();
+            Ok(())
+        });
+        self.status = Some(match outcome {
+            Ok(Ok(())) => match installed {
+                Some(v) if v >= job.version => {
+                    if let Some(u) = self.update.as_mut() {
+                        u.upgraded = true;
+                    }
+                    crate::tr!(
+                        "{v} 설치함: hdir를 다시 시작하세요",
+                        "{v} installed: restart hdir"
+                    )
+                }
+                Some(_) => crate::tr!(
+                    "패키지 관리자에 아직 새 버전이 없음: 나중에 다시 시도하세요",
+                    "The package manager does not have the new version yet: try again later"
+                ),
+                None => crate::tr!(
+                    "설치된 버전을 확인하지 못함: hdir --version으로 확인하세요",
+                    "Could not check the installed version: see hdir --version"
+                ),
+            },
+            Ok(Err(e)) => crate::tr!("업데이트 실패: {e}", "Update failed: {e}"),
+            Err(e) => crate::tr!("터미널 복귀 실패: {e}", "Terminal restore failed: {e}"),
+        });
+    }
+}
