@@ -533,6 +533,9 @@ pub struct BatchError {
     pub rolled_back: bool,
     /// Names the rollback could not put back: `(where it is now, where it was)`.
     pub stranded: Vec<(String, String)>,
+    /// The files that are not where they were: `(path before, path now)`. A
+    /// list of found files follows them.
+    pub moved: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The item `name` in `dir`, spelled so that Win32 reads that very name.
@@ -575,6 +578,7 @@ pub fn apply_steps(
             message,
             rolled_back: stranded.is_empty(),
             stranded,
+            moved: Vec::new(),
         });
     }
     Ok(())
@@ -613,8 +617,76 @@ pub fn apply(dir: &Path, pairs: &[(String, String)], fold_case: bool) -> Result<
         message,
         rolled_back: true,
         stranded: Vec::new(),
+        moved: Vec::new(),
     })?;
-    apply_steps(dir, &steps, &|f, t| crate::fs_ops::rename_noreplace(f, t))
+    apply_steps(dir, &steps, &crate::fs_ops::rename_noreplace_or_recase).map_err(|mut e| {
+        let olds = pairs.iter().map(|(old, _)| (old.clone(), old.clone()));
+        let left = still_moved(olds.collect(), &e.stranded);
+        e.moved = moved_paths(dir, &left);
+        e
+    })
+}
+
+/// `(name now, name before)` in `dir` as `(path before, path now)`.
+fn moved_paths(dir: &Path, left: &[(String, String)]) -> Vec<(PathBuf, PathBuf)> {
+    let paths = left.iter().map(|(n, b)| (dir.join(b), dir.join(n)));
+    paths.collect()
+}
+
+/// What a file is, to tell later whether another one has its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    id: crate::permdel::FileId,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+impl Mark {
+    /// `None`: it cannot be looked at.
+    fn of(path: &Path) -> Option<Mark> {
+        let meta = path.symlink_metadata().ok()?;
+        Some(Mark {
+            id: crate::permdel::file_id(path, false).ok()?,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+        })
+    }
+
+    /// Is `now` surely another file? The number alone does not say so: FAT
+    /// and network drives may give a file a new one. There the size and the
+    /// time are the same still, as a rename changes neither. And a new file
+    /// may get the number of one just deleted: it was created later.
+    fn is_other(&self, now: &Mark) -> bool {
+        if self.id == now.id {
+            let both = self.created.zip(now.created);
+            return both.is_some_and(|(then, now)| then != now);
+        }
+        (self.len, self.modified) != (now.len, now.modified)
+    }
+}
+
+/// The renamed files by their new path (see [`Mark`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marks(HashMap<PathBuf, Mark>);
+
+impl Marks {
+    /// Look at what has just been renamed. Blocking.
+    pub fn take(groups: &[Group]) -> Marks {
+        let new = groups
+            .iter()
+            .flat_map(|g| g.pairs.iter().map(|(_, new)| at(&g.dir, new)));
+        Marks(new.filter_map(|p| Mark::of(&p).map(|m| (p, m))).collect())
+    }
+
+    /// Does another file have the name now? Not when nothing is known.
+    /// Blocking.
+    pub fn other_at(&self, dir: &Path, name: &str) -> bool {
+        let path = at(dir, name);
+        let known = self.0.get(&path).zip(Mark::of(&path));
+        known.is_some_and(|(then, now)| then.is_other(&now))
+    }
 }
 
 /// The renames in one of many folders.
@@ -665,9 +737,14 @@ pub fn apply_groups(root: &Path, groups: &[Group], run: ApplyFn) -> Result<(), B
                 .map(|(now, was)| (shown(root, dir, now), shown(root, dir, was)))
                 .collect()
         };
-        let mut stranded = place(&g.dir, e.stranded);
+        // by file, not by step: a parked file has two
+        let olds = g.pairs.iter().map(|(old, _)| (old.clone(), old.clone()));
+        let mut stranded = place(&g.dir, still_moved(olds.collect(), &e.stranded));
+        let mut moved = e.moved;
         for g in groups[..n].iter().rev() {
-            stranded.extend(place(&g.dir, put_back(g, run)));
+            let left = put_back(g, run);
+            moved.extend(moved_paths(&g.dir, &left));
+            stranded.extend(place(&g.dir, left));
         }
         let cause = in_folder(root, &g.dir, &e.cause);
         let mut message = cause.clone();
@@ -684,6 +761,7 @@ pub fn apply_groups(root: &Path, groups: &[Group], run: ApplyFn) -> Result<(), B
             message,
             rolled_back: stranded.is_empty(),
             stranded,
+            moved,
         });
     }
     Ok(())
@@ -721,7 +799,7 @@ fn put_back(g: &Group, run: ApplyFn) -> Vec<(String, String)> {
 /// Where the files of `pairs` (`(name now, name before)`) are after a rename
 /// back that left some `stranded` on the way, as pairs of the same kind. A
 /// file that did get its old name is not one of them.
-fn still_moved(
+pub fn still_moved(
     pairs: Vec<(String, String)>,
     stranded: &[(String, String)],
 ) -> Vec<(String, String)> {
@@ -1672,6 +1750,7 @@ mod tests {
                     cause: "no".into(),
                     rolled_back: false,
                     stranded: pairs(&[("tmp", "b")]),
+                    moved: Vec::new(),
                 }),
                 _ => apply(dir, p, false),
             }
@@ -1680,5 +1759,60 @@ mod tests {
         let at = |n: &str| Path::new("x").join(n).to_string_lossy().into_owned();
         assert_eq!(e.stranded, [(at("tmp"), at("a")), (at("a"), at("b"))]);
         assert!(!e.rolled_back);
+        let at = |n: &str| t.path().join("x").join(n);
+        assert_eq!(e.moved, [(at("a"), at("tmp")), (at("b"), at("a"))]);
+    }
+
+    // ---- HDIR-294 ----
+
+    #[test]
+    fn a_swap_stuck_at_its_end_names_each_file_once() {
+        // a -> tmp, b -> a and tmp -> b stayed, and then c -> d failed
+        let ps = pairs(&[("a", "b"), ("b", "a"), ("c", "d")]);
+        let steps = pairs(&[("b", "tmp"), ("a", "b"), ("tmp", "a")]);
+        let run = |_: &Path, _: &[(String, String)]| {
+            Err(BatchError {
+                message: "no".into(),
+                cause: "no".into(),
+                rolled_back: false,
+                stranded: steps.clone(),
+                moved: Vec::new(),
+            })
+        };
+        let root = Path::new("r");
+        let group = Group {
+            dir: root.into(),
+            pairs: ps,
+        };
+        let e = apply_groups(root, &[group], &run).unwrap_err();
+        assert_eq!(e.stranded, pairs(&[("b", "a"), ("a", "b")]));
+        assert!(!e.message.contains("tmp"), "{}", e.message);
+    }
+
+    #[test]
+    fn another_file_is_known_by_more_than_its_number() {
+        let time = |s| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let mark = |id, len, s| Mark {
+            id: crate::permdel::FileId(1, id),
+            len,
+            modified: time(s),
+            created: None,
+        };
+        let then = mark(7, 3, 100);
+        assert!(!then.is_other(&mark(7, 9, 200)), "edited in place");
+        assert!(
+            !then.is_other(&mark(8, 3, 100)),
+            "a drive with loose numbers"
+        );
+        assert!(then.is_other(&mark(8, 4, 100)));
+        assert!(then.is_other(&mark(8, 3, 101)));
+        // the number of a deleted file, given to a new one
+        let made = |s| Mark {
+            created: time(s),
+            ..mark(7, 3, 100)
+        };
+        assert!(made(50).is_other(&made(60)));
+        assert!(!made(50).is_other(&made(50)));
+        assert!(!made(50).is_other(&then), "not known now");
     }
 }
