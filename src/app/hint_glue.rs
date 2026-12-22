@@ -25,6 +25,7 @@ impl App {
             || self.dir_jump.is_some()
             || self.compare.is_some()
             || self.dircmp.is_some()
+            || self.cleanup.is_some()
             || self.rename.is_some()
             || self.menu.is_some()
             || self.splash.is_some()
@@ -77,6 +78,9 @@ impl App {
         }
         if self.dircmp.is_some() {
             return Some(Context::DirCompare);
+        }
+        if self.cleanup.is_some() {
+            return Some(Context::Panel);
         }
         if self.menu.is_some() {
             return Some(Context::Menu);
