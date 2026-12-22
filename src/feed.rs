@@ -256,7 +256,7 @@ fn when_here(action: Action) -> Option<ListBlock> {
         // away from the list, as `~` does
         Monitor | SystemMonitor | Docker | Services | GoToPath => None,
         // only the trash view has it
-        EmptyTrash => None,
+        EmptyTrash | SelectOlder => None,
         // acting on the files, moving about, leaving the list, or having no
         // meaning on the panel at all
         CursorUp | CursorDown | PageUp | PageDown | Home | End | Enter | Parent | SwitchPanel
@@ -300,7 +300,8 @@ fn when_other(action: Action) -> Option<ListBlock> {
         | CollapseAll | CancelJob | JobList | ScrollLeft | ScrollRight | Search | SearchNext
         | ItemUp | ItemDown | Separator | AddLabeled | AddPair | AddPairLabeled | Hotlist1
         | Hotlist2 | Hotlist3 | Hotlist4 | Hotlist5 | Hotlist6 | Hotlist7 | Hotlist8 | Hotlist9
-        | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash => None,
+        | Pack | ToggleExec | Chmod | Chown | MakeSymlink | Confirm | Cancel | EmptyTrash
+        | SelectOlder => None,
     }
 }
 

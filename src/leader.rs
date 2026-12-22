@@ -152,6 +152,8 @@ impl Cmd {
                     | A::DeletePermanent
                     | A::EmptyTrash
                     | A::SelectAll
+                    | A::SelectOlder
+                    | A::Sort
                     | A::Copy
                     | A::Enter
                     | A::CursorUp
@@ -498,6 +500,8 @@ fn trash_menu() -> Group {
         named('e', A::EmptyTrash, "휴지통 비우기", "Empty the trash"),
         named('a', A::SelectAll, "전체 선택", "Select all"),
         named('s', A::ToggleSelect, "선택 토글", "Toggle selection"),
+        named('+', A::SelectOlder, "오래된 항목 선택", "Select old items"),
+        named('o', A::Sort, "최신순/크기순", "Newest / largest"),
         act('q', A::QuickView),
         act('j', A::JobList),
         named('x', A::Cancel, "휴지통 닫기", "Leave the trash"),
@@ -1111,6 +1115,19 @@ mod tests {
         assert_eq!(l.menu_for(Context::Viewer), Some(&l.viewer));
         assert_eq!(l.menu_for(Context::Tree), None);
         assert_eq!(l.menu_for(Context::Dialog), None);
+    }
+
+    #[test]
+    fn the_trash_menu_selects_old_items_and_changes_the_order() {
+        let l = Leader::default();
+        assert_eq!(
+            cmd_at(&l, Context::Trash, "+"),
+            Some(Cmd::Action(Action::SelectOlder))
+        );
+        assert_eq!(
+            cmd_at(&l, Context::Trash, "o"),
+            Some(Cmd::Action(Action::Sort))
+        );
     }
 
     #[test]

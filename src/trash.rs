@@ -5,6 +5,7 @@
 //! listed / restored / purged through `trash::os_limited`. Everything sits
 //! behind [`TrashBackend`] so the app logic can be tested with a fake.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -678,6 +679,53 @@ pub fn format_local(ts: i64) -> String {
 
 // ---- view state ----
 
+/// The order of the trash view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrashSort {
+    #[default]
+    Newest,
+    /// Unknown sizes (folders) last, newest first among themselves.
+    Largest,
+}
+
+impl TrashSort {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Newest => Self::Largest,
+            Self::Largest => Self::Newest,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newest => crate::i18n::t("최신순", "newest first"),
+            Self::Largest => crate::i18n::t("크기순", "largest first"),
+        }
+    }
+
+    fn apply(self, entries: &mut [TrashEntry]) {
+        match self {
+            Self::Newest => sort_newest_first(entries),
+            Self::Largest => entries.sort_by_key(|e| {
+                (
+                    e.size.is_none(),
+                    Reverse(e.size),
+                    Reverse(e.item.time_deleted),
+                )
+            }),
+        }
+    }
+}
+
+/// The "older than N days" prompt: a whole number from 1 to 36500.
+pub fn parse_days(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| (1..=36_500).contains(n))
+}
+
 #[derive(Debug, Clone)]
 pub struct TrashView {
     pub entries: Vec<TrashEntry>,
@@ -687,6 +735,7 @@ pub struct TrashView {
     pub prev_cwd: PathBuf,
     pub loading: bool,
     pub error: Option<String>,
+    pub sort: TrashSort,
 }
 
 impl TrashView {
@@ -699,7 +748,69 @@ impl TrashView {
             prev_cwd,
             loading: true,
             error: None,
+            sort: TrashSort::Newest,
         }
+    }
+
+    /// Reorder the listing; the cursor stays on its entry.
+    pub fn set_sort(&mut self, sort: TrashSort) {
+        let keep = self.current().map(|e| e.id().to_os_string());
+        self.sort = sort;
+        sort.apply(&mut self.entries);
+        self.cursor_to(keep);
+    }
+
+    fn cursor_to(&mut self, id: Option<OsString>) {
+        if let Some(i) = id.and_then(|id| self.entries.iter().position(|e| e.id() == id)) {
+            self.cursor = i;
+        }
+        self.cursor = self.cursor.min(self.last_index());
+    }
+
+    /// Replace the selection with the items deleted at least `days` * 24 h
+    /// before `now`; items of unknown age never. Returns how many matched;
+    /// with no match the selection stays as it was.
+    pub fn select_older_than(&mut self, days: u32, now: i64) -> usize {
+        let age = i64::from(days) * 86_400;
+        let old: HashSet<OsString> = self
+            .entries
+            .iter()
+            .filter(|e| e.deleted_at().is_some_and(|t| now.saturating_sub(t) >= age))
+            .map(|e| e.id().to_os_string())
+            .collect();
+        let n = old.len();
+        if n > 0 {
+            self.selected = old;
+        }
+        n
+    }
+
+    /// `3개 선택 · 1.5K (크기 모름 1개)`; `None` when nothing is selected.
+    pub fn selection_summary(&self) -> Option<String> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        let (mut count, mut unknown, mut total) = (0usize, 0usize, 0u64);
+        for e in &self.entries {
+            if self.selected.contains(e.id()) {
+                count += 1;
+                match e.size {
+                    Some(n) => total = total.saturating_add(n),
+                    None => unknown += 1,
+                }
+            }
+        }
+        let mut s = crate::tr!("{count}개 선택", "{count} selected");
+        if unknown < count {
+            s.push_str(&format!(" · {}", crate::ui::human_size(total)));
+        }
+        if unknown > 0 {
+            s.push_str(&crate::tr!(
+                " (크기 모름 {unknown}개)",
+                " ({unknown} of unknown size)"
+            ));
+        }
+        Some(s)
     }
 
     /// Replace the listing, keeping the cursor on the same entry when it
@@ -707,10 +818,11 @@ impl TrashView {
     pub fn set_entries(&mut self, entries: Vec<TrashEntry>) {
         let keep = self.current().map(|e| e.id().to_os_string());
         self.entries = entries;
-        if let Some(i) = keep.and_then(|id| self.entries.iter().position(|e| e.id() == id)) {
-            self.cursor = i;
+        // the backend already lists newest first
+        if self.sort != TrashSort::Newest {
+            self.sort.apply(&mut self.entries);
         }
-        self.cursor = self.cursor.min(self.last_index());
+        self.cursor_to(keep);
         let ids: HashSet<&OsStr> = self.entries.iter().map(|e| e.id()).collect();
         self.selected.retain(|id| ids.contains(id.as_os_str()));
         self.loading = false;
@@ -871,6 +983,15 @@ pub mod fake {
                 list_calls: AtomicUsize::new(0),
                 item_list_calls: AtomicUsize::new(0),
                 open_calls: AtomicUsize::new(0),
+            }
+        }
+
+        /// Give the item called `name` this size.
+        pub fn set_size(&self, name: &str, size: Option<u64>) {
+            for (e, _) in self.items.lock().unwrap().iter_mut() {
+                if e.name() == name {
+                    e.size = size;
+                }
             }
         }
 
@@ -1736,6 +1857,177 @@ mod tests {
                 r.summary(),
                 "Restored: 1 · Skipped, same name exists at original location: /b (+1 more) \
                  · Skipped, trash item changed: 1 · Failed 1: boom"
+            );
+        });
+    }
+
+    // ---- HDIR-255: select old items, sort by size, selection summary ----
+
+    const DAY: i64 = 86_400;
+
+    fn sized(id: &str, at: i64, size: Option<u64>) -> TrashEntry {
+        TrashEntry::new(item(id, "/p", id, at), size, false)
+    }
+
+    fn view_of(entries: Vec<TrashEntry>) -> TrashView {
+        let mut v = TrashView::new(PathBuf::from("/prev"));
+        v.set_entries(entries);
+        v
+    }
+
+    fn ids(v: &TrashView) -> Vec<String> {
+        v.entries
+            .iter()
+            .map(|e| e.id().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn selected(v: &TrashView) -> Vec<String> {
+        let mut s: Vec<String> = v
+            .selected
+            .iter()
+            .map(|i| i.to_string_lossy().into_owned())
+            .collect();
+        s.sort();
+        s
+    }
+
+    #[test]
+    fn parse_days_takes_whole_numbers_from_1_to_36500() {
+        assert_eq!(parse_days("30"), Some(30));
+        assert_eq!(parse_days(" 1 "), Some(1));
+        assert_eq!(parse_days("36500"), Some(36500));
+        for bad in [
+            "",
+            "0",
+            "36501",
+            "-1",
+            "+5",
+            "1.5",
+            "3 0",
+            "abc",
+            "30d",
+            "99999999999",
+        ] {
+            assert_eq!(parse_days(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn select_older_than_takes_items_at_least_n_whole_days_old_and_replaces_the_selection() {
+        let now = 1_000 * DAY;
+        let mut v = view_of(vec![
+            sized("fresh", now - DAY, Some(1)),
+            sized("almost", now - 30 * DAY + 1, Some(1)),
+            sized("exact", now - 30 * DAY, Some(1)),
+            sized("old", now - 90 * DAY, Some(1)),
+            sized("unknown", 0, Some(1)),
+        ]);
+        v.selected.insert("fresh".into());
+        assert_eq!(v.select_older_than(30, now), 2);
+        assert_eq!(selected(&v), ["exact", "old"]);
+    }
+
+    #[test]
+    fn select_older_than_never_takes_an_unknown_deletion_time() {
+        let mut v = view_of(vec![sized("unknown", 0, Some(1))]);
+        assert_eq!(v.select_older_than(1, i64::MAX), 0);
+        assert!(v.selected.is_empty());
+    }
+
+    #[test]
+    fn select_older_than_without_a_match_keeps_the_old_selection() {
+        let now = 1_000 * DAY;
+        let mut v = view_of(vec![sized("a", now, Some(1)), sized("b", now, Some(1))]);
+        v.selected.insert("b".into());
+        assert_eq!(v.select_older_than(30, now), 0);
+        assert_eq!(selected(&v), ["b"]);
+    }
+
+    fn mixed() -> Vec<TrashEntry> {
+        // newest first, as the backend lists them
+        vec![
+            sized("dir-new", 60, None),
+            sized("small", 50, Some(10)),
+            sized("big", 40, Some(900)),
+            sized("tie-new", 30, Some(100)),
+            sized("tie-old", 20, Some(100)),
+            sized("dir-old", 10, None),
+        ]
+    }
+
+    #[test]
+    fn largest_first_puts_unknown_sizes_last_newest_first_and_newest_comes_back() {
+        let mut v = view_of(mixed());
+        assert_eq!(v.sort, TrashSort::Newest, "the default");
+        let newest = ids(&v);
+        v.set_sort(TrashSort::Largest);
+        assert_eq!(
+            ids(&v),
+            ["big", "tie-new", "tie-old", "small", "dir-new", "dir-old"]
+        );
+        v.set_sort(TrashSort::Newest);
+        assert_eq!(ids(&v), newest);
+    }
+
+    #[test]
+    fn a_new_order_keeps_the_cursor_on_the_same_item_and_the_selection() {
+        let mut v = view_of(mixed());
+        v.cursor = 1; // small
+        v.selected.insert("small".into());
+        v.set_sort(TrashSort::Largest);
+        assert_eq!(v.current().unwrap().id(), "small");
+        assert_eq!(selected(&v), ["small"]);
+        v.set_sort(TrashSort::Newest);
+        assert_eq!(v.current().unwrap().id(), "small");
+    }
+
+    #[test]
+    fn the_order_survives_a_reload_and_the_cursor_stays_on_its_item() {
+        let mut v = view_of(mixed());
+        v.set_sort(TrashSort::Largest);
+        v.cursor = 0; // big
+        let mut reloaded = mixed();
+        reloaded.insert(0, sized("huge", 70, Some(5_000)));
+        v.set_entries(reloaded);
+        assert_eq!(v.sort, TrashSort::Largest);
+        assert_eq!(ids(&v)[..2], ["huge", "big"]);
+        assert_eq!(v.current().unwrap().id(), "big");
+    }
+
+    #[test]
+    fn the_selection_summary_counts_and_totals_the_known_sizes() {
+        use crate::i18n::{Lang, with_lang};
+        let mut v = view_of(vec![
+            sized("a", 3, Some(1024)),
+            sized("b", 2, Some(512)),
+            sized("c", 1, None),
+        ]);
+        assert_eq!(v.selection_summary(), None, "nothing selected");
+        v.selected.insert("a".into());
+        v.selected.insert("b".into());
+        with_lang(Lang::Ko, || {
+            assert_eq!(v.selection_summary().as_deref(), Some("2개 선택 · 1.5K"));
+        });
+        v.selected.insert("c".into());
+        with_lang(Lang::Ko, || {
+            assert_eq!(
+                v.selection_summary().as_deref(),
+                Some("3개 선택 · 1.5K (크기 모름 1개)")
+            );
+        });
+        with_lang(Lang::En, || {
+            assert_eq!(
+                v.selection_summary().as_deref(),
+                Some("3 selected · 1.5K (1 of unknown size)")
+            );
+        });
+        v.selected = HashSet::from([OsString::from("c")]);
+        with_lang(Lang::Ko, || {
+            assert_eq!(
+                v.selection_summary().as_deref(),
+                Some("1개 선택 (크기 모름 1개)"),
+                "no made-up 0B"
             );
         });
     }

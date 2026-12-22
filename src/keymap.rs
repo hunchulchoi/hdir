@@ -56,6 +56,8 @@ pub enum Action {
     TrashView,
     /// Select every item, or clear when all are (Ctrl+A).
     SelectAll,
+    /// Trash view: select the items deleted more than N days ago (+).
+    SelectOlder,
     /// Purge everything the trash view lists (F7 there).
     EmptyTrash,
     Menu,
@@ -585,6 +587,10 @@ const MDIR_TRASH: &[(Action, &[&str])] = &[
     (A::Delete, &["F8"]),
     (A::EmptyTrash, &["F7"]),
     (A::SelectAll, &["Ctrl+A"]),
+    // a plain sign: no multiplexer takes it and no input method composes it
+    (A::SelectOlder, &["+"]),
+    // the panel's sort keys: newest / largest first
+    (A::Sort, &["Ctrl+S", "Alt+S"]),
     // the trash view only has the permanent delete: the same as F8 there
     (A::DeletePermanent, &["Shift+F8", "Shift+Delete"]),
     (A::Parent, &["Backspace"]),
@@ -2907,5 +2913,34 @@ mod follow_keys_tests {
             ),
             Some(Action::CommandLine)
         );
+    }
+
+    // ---- HDIR-255: trash view selection helpers ----
+
+    #[test]
+    fn the_trash_view_has_keys_to_select_old_items_and_change_the_order() {
+        for name in ["mdir", "vim"] {
+            let km = Keymap::preset(name).unwrap();
+            let t = |c, m| look(&km, Context::Trash, KeyCode::Char(c), m);
+            assert_eq!(
+                t('+', KeyModifiers::NONE),
+                Some(Action::SelectOlder),
+                "{name}"
+            );
+            assert_eq!(
+                t('+', KeyModifiers::SHIFT),
+                Some(Action::SelectOlder),
+                "{name}"
+            );
+            assert_eq!(t('s', KeyModifiers::CONTROL), Some(Action::Sort), "{name}");
+            assert_eq!(t('s', KeyModifiers::ALT), Some(Action::Sort), "{name}");
+        }
+        assert_eq!(Action::from_name("select_older"), Some(Action::SelectOlder));
+        let (km, warns) = build(&cfg("[keys.trash]\nselect_older = \"o\"\nsort = \"z\"\n"));
+        assert!(warns.is_empty(), "{warns:?}");
+        let t = |c| look(&km, Context::Trash, KeyCode::Char(c), KeyModifiers::NONE);
+        assert_eq!(t('o'), Some(Action::SelectOlder));
+        assert_eq!(t('z'), Some(Action::Sort));
+        assert_eq!(t('+'), None);
     }
 }

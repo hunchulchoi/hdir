@@ -234,6 +234,10 @@ pub enum PendingAction {
         panel: usize,
         entries: Vec<TrashEntry>,
     },
+    /// Trash view: the number of days for "select older than".
+    TrashSelectOlder {
+        panel: usize,
+    },
     /// Favorites list: the label of the folder or pair `target` (empty
     /// clears it).
     FavoriteLabel {
@@ -7744,6 +7748,15 @@ impl App {
                     .into(),
                 );
             }
+            Action::SelectOlder => {
+                self.status = Some(
+                    crate::i18n::t(
+                        "휴지통 보기(Alt+F8)에서 쓸 수 있음",
+                        "Available in the trash view (Alt+F8)",
+                    )
+                    .into(),
+                );
+            }
             Action::Delete => self.open_trash(false),
             // A remote panel has no trash, so F8 already deletes for good there.
             Action::DeletePermanent if remote_here => self.open_trash(true),
@@ -13052,9 +13065,13 @@ impl App {
             Action::SelectAll => {
                 if let Some(v) = self.trash_views[idx].as_mut() {
                     let n = v.select_all();
-                    self.status = Some(crate::tr!("{n}개 선택", "{n} selected"));
+                    self.status = v
+                        .selection_summary()
+                        .or_else(|| Some(crate::tr!("{n}개 선택", "{n} selected")));
                 }
             }
+            Action::SelectOlder => self.open_trash_select_older(),
+            Action::Sort => self.toggle_trash_sort(),
             Action::Copy | Action::Enter => self.open_trash_restore(),
             Action::CursorUp => moved(self, &TrashView::move_up),
             Action::CursorDown => moved(self, &TrashView::move_down),
@@ -13071,6 +13088,90 @@ impl App {
                     );
                 }
             }
+        }
+    }
+
+    /// The trash view of the active panel once its listing has been read and
+    /// holds something; else says why not.
+    fn listed_trash(&mut self) -> Option<&TrashView> {
+        let view = self.trash_views[self.active].as_ref()?;
+        let why: String = if view.loading {
+            crate::i18n::t("휴지통 읽는 중…", "Reading the trash…").into()
+        } else if let Some(err) = &view.error {
+            err.clone()
+        } else if view.entries.is_empty() {
+            crate::i18n::t("휴지통이 비어 있음", "The trash is empty").into()
+        } else {
+            return Some(view);
+        };
+        self.status = Some(why);
+        None
+    }
+
+    /// `+` in the trash view: ask for the age, 30 days filled in.
+    fn open_trash_select_older(&mut self) {
+        if self.listed_trash().is_none() {
+            return;
+        }
+        self.status = None;
+        self.show_trash_select_older("30");
+    }
+
+    fn show_trash_select_older(&mut self, initial: &str) {
+        self.dialog = Some((
+            Dialog::input(
+                crate::i18n::t("오래된 항목 선택", "Select old items"),
+                crate::i18n::t(
+                    "며칠 이상 지난 항목 (1-36500):",
+                    "Deleted at least this many days ago (1-36500):",
+                ),
+                initial,
+            ),
+            PendingAction::TrashSelectOlder { panel: self.active },
+        ));
+    }
+
+    /// Only selects: deleting stays F8 with its own question.
+    fn select_trash_older(&mut self, panel: usize, text: &str) {
+        let Some(days) = trash::parse_days(text) else {
+            // back to the input with the text, to fix it
+            self.show_trash_select_older(text);
+            self.status = Some(
+                crate::i18n::t(
+                    "1부터 36500까지의 정수를 입력하세요",
+                    "Type a whole number from 1 to 36500",
+                )
+                .into(),
+            );
+            return;
+        };
+        let now = crate::clock::unix_secs((self.clock)());
+        let Some(view) = self.trash_views[panel].as_mut() else {
+            return;
+        };
+        self.status = if view.select_older_than(days, now) == 0 {
+            Some(crate::tr!(
+                "{days}일 이상 지난 항목이 없음",
+                "No item was deleted {days} or more days ago"
+            ))
+        } else {
+            view.selection_summary()
+        };
+    }
+
+    /// Ctrl+S in the trash view: newest first / largest first.
+    fn toggle_trash_sort(&mut self) {
+        let Some(view) = self.trash_views[self.active].as_mut() else {
+            return;
+        };
+        view.set_sort(view.sort.other());
+        // a running task keeps its own message
+        if self.task.is_none() {
+            let mut s = crate::tr!("정렬: {}", "Order: {}", view.sort.label());
+            if let Some(summary) = view.selection_summary() {
+                s = format!("{s} · {summary}");
+            }
+            self.status = Some(s);
         }
     }
 
@@ -13092,6 +13193,10 @@ impl App {
         if entries.is_empty() {
             return;
         }
+        // Of items with the same original path the newest comes back,
+        // whatever order the view shows.
+        let mut entries = entries;
+        trash::sort_newest_first(&mut entries);
         // Items without a known original location cannot be restored.
         let (known, unknown): (Vec<TrashEntry>, Vec<TrashEntry>) = entries
             .into_iter()
@@ -13550,6 +13655,9 @@ impl App {
                 self.status = Some(panels_changed_msg().into());
             }
             (PendingAction::GoToPath, DialogResult::Submitted(text)) => self.run_go_to_path(&text),
+            (PendingAction::TrashSelectOlder { panel }, DialogResult::Submitted(text)) => {
+                self.select_trash_older(panel, &text);
+            }
             (PendingAction::FindName, DialogResult::Submitted(pattern)) => {
                 let pattern = if pattern.trim().is_empty() {
                     "*".to_string()
@@ -34143,7 +34251,7 @@ mod tests {
             wait_idle(&mut app);
             assert_eq!(stable_text(&mut app, 80, 24), [
                     "0        │0        │0        │0Restore │0        │0Empty   │0Purge   │EscBack",
-                    " Path Trash · Esc ← w                    Path /w",
+                    " Path Trash · newest first · Esc ← w     Path /w",
                     "────────────────────────────────────────────────────────────────────────────────",
                     " f.txt         0000-00-00 00:00      0B▲..            [ UpDir ]                ▲",
                     "                                        adir         [ SubDir ]",
@@ -44654,6 +44762,8 @@ mod tests {
     mod leader_menu;
     #[path = "third_tests.rs"]
     mod third_column;
+    #[path = "trash_select_tests.rs"]
+    mod trash_select;
     #[path = "fetch_tests.rs"]
     mod viewport_fetch;
 
