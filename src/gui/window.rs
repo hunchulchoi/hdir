@@ -327,13 +327,16 @@ impl Gui<'_> {
     }
 
     /// Option is Alt: macOS's input method stays out of its chords.
-    fn gate_ime(&self) {
+    fn gate_ime(&mut self) {
         // elsewhere the input method is never switched after the window is made
         if !cfg!(target_os = "macos") {
             return;
         }
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(self.ime.allows(self.mods.alt_key(), true));
+        // asked only with a window, so what the gate remembers was applied
+        if let Some(w) = &self.window
+            && let Some(allowed) = self.ime.switch(self.mods.alt_key())
+        {
+            w.set_ime_allowed(allowed);
         }
     }
 
@@ -411,10 +414,12 @@ impl Gui<'_> {
                 let state = winit_keys::key_state(event.state, event.repeat);
                 self.feed(input::key_events(&key, mods, state));
             }
-            // the gate is not applied here: these come from inside winit's
-            // key handling, where the input method must not be switched
+            // these come from inside winit's key handling. Switching there is
+            // safe: winit checks for marked text before it queues a commit,
+            // so turning the input method off does not lose it
             WindowEvent::Ime(ime) => {
                 self.ime.heard(&ime);
+                self.gate_ime();
                 if let Ime::Commit(text) = ime
                     && self.redraws.accepts_input()
                 {
@@ -746,6 +751,8 @@ impl ApplicationHandler for Gui<'_> {
         if self.error.is_some() {
             return;
         }
+        // in case a change was missed
+        self.gate_ime();
         let now = Instant::now();
         self.tick(now);
         if !self.settle(event_loop) {

@@ -170,9 +170,21 @@ pub fn is_alt_code_digit(key: &Key, location: KeyLocation, mods: GuiMods, window
 /// chords too, and what it keeps (Korean input might, as a preedit) never
 /// arrives as a key: it is off while Option is held. Not while a syllable is
 /// being composed, which turning it off would drop.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ImeGate {
     composing: bool,
+    /// What the window was last told.
+    allowed: bool,
+}
+
+impl Default for ImeGate {
+    /// The window is made with the input method on.
+    fn default() -> Self {
+        Self {
+            composing: false,
+            allowed: true,
+        }
+    }
 }
 
 impl ImeGate {
@@ -184,8 +196,11 @@ impl ImeGate {
         }
     }
 
-    pub fn allows(&self, alt: bool, mac: bool) -> bool {
-        !(mac && alt) || self.composing
+    /// What to tell the window now that `alt` is held or not; `None` when it
+    /// was told that already.
+    pub fn switch(&mut self, alt: bool) -> Option<bool> {
+        let allowed = !alt || self.composing;
+        (allowed != std::mem::replace(&mut self.allowed, allowed)).then_some(allowed)
     }
 }
 
@@ -335,28 +350,50 @@ mod tests {
     }
 
     #[test]
-    fn option_takes_the_input_method_out_of_the_way_on_macos() {
+    fn option_takes_the_input_method_out_of_the_way() {
         let mut gate = ImeGate::default();
-        assert!(gate.allows(false, true));
-        assert!(!gate.allows(true, true), "an Option chord");
-        // Alt elsewhere is left alone
-        assert!(gate.allows(true, false));
-        // a finished or cancelled composition does not keep it on
+        assert_eq!(gate.switch(true), Some(false), "an Option chord");
+        assert_eq!(gate.switch(false), Some(true));
+        // a cancelled composition does not keep it on: the empty preedit alone
         gate.heard(&preedit("ㅓ"));
         gate.heard(&preedit(""));
-        gate.heard(&Ime::Commit("ㅓ".into()));
-        assert!(!gate.allows(true, true));
+        assert_eq!(gate.switch(true), Some(false));
     }
 
     #[test]
-    fn a_syllable_being_composed_keeps_the_input_method_on() {
-        // turning it off would drop the syllable
+    fn the_input_method_is_switched_only_on_a_change() {
+        // the window is made with it on
+        let mut gate = ImeGate::default();
+        assert_eq!(gate.switch(false), None);
+        assert_eq!(gate.switch(true), Some(false));
+        assert_eq!(gate.switch(true), None);
+        gate.heard(&Ime::Disabled);
+        assert_eq!(gate.switch(true), None);
+        assert_eq!(gate.switch(false), Some(true));
+        assert_eq!(gate.switch(false), None);
+    }
+
+    #[test]
+    fn a_syllable_being_composed_keeps_the_input_method_on_until_it_is_done() {
         let mut gate = ImeGate::default();
         gate.heard(&preedit("하"));
-        assert!(gate.allows(true, true));
-        // the input source changed: nothing is being composed any more
-        gate.heard(&Ime::Disabled);
-        assert!(!gate.allows(true, true));
+        // Option goes down: turning it off would drop the syllable
+        assert_eq!(gate.switch(true), None);
+        // committed while Option is still held: off, with no modifier change
+        gate.heard(&preedit(""));
+        gate.heard(&Ime::Commit("하".into()));
+        assert_eq!(gate.switch(true), Some(false));
+        assert_eq!(gate.switch(false), Some(true));
+    }
+
+    #[test]
+    fn a_commit_or_a_disabled_input_method_ends_the_composition() {
+        for end in [Ime::Commit("하".into()), Ime::Disabled] {
+            let mut gate = ImeGate::default();
+            gate.heard(&preedit("하"));
+            gate.heard(&end);
+            assert_eq!(gate.switch(true), Some(false), "{end:?}");
+        }
     }
 
     #[test]
