@@ -1547,8 +1547,9 @@ pub struct App {
     pub shell: String,
     pub dialog: Option<(Dialog, PendingAction)>,
     /// A close request found another dialog or an input open and only said
-    /// so; the next one (with no key in between) quits. See [`App::request_quit`].
-    close_again_quits: bool,
+    /// so; the next one (with no key in between, and over the same thing)
+    /// quits. See [`App::request_quit`].
+    close_again_quits: Option<CloseBlock>,
     /// What was being typed or asked when the quit question took its place;
     /// "no" brings it back.
     under_quit: Option<UnderQuit>,
@@ -1966,6 +1967,18 @@ fn panels_changed_msg() -> &'static str {
     crate::i18n::t("패널이 바뀌어 작업을 취소함", "Panels changed, cancelled")
 }
 
+/// What was in the way of a close request, and whether quitting would have
+/// cut work short (the message says which of the two comes next).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseBlock {
+    jobs: bool,
+    dialog: Option<std::mem::Discriminant<PendingAction>>,
+    /// The job whose question it is.
+    asking: Option<JobId>,
+    cmdline: bool,
+    filter: bool,
+}
+
 /// The input the quit question covers (see [`App::request_quit`]).
 struct UnderQuit {
     dialog: Option<(Dialog, PendingAction)>,
@@ -2103,7 +2116,7 @@ impl App {
             status: None,
             shell,
             dialog: None,
-            close_again_quits: false,
+            close_again_quits: None,
             under_quit: None,
             held_no: None,
             job: None,
@@ -5782,7 +5795,7 @@ impl App {
                 crate::splash::KeyUse::Pass => self.splash = None,
             }
         }
-        self.close_again_quits = false;
+        self.close_again_quits = None;
         self.sync_filter();
         let was_asking = self.quit_asking();
         self.handle_key_inner(key);
@@ -6844,20 +6857,22 @@ impl App {
             self.quit(self.cd_on_exit);
             return;
         }
-        let blocked =
-            self.dialog.is_some() || self.cmdline.is_some() || self.filter_input.is_some();
+        let block = self.close_block(jobs);
+        // what blocked the last close may be gone, or have made way for
+        // something else, without a key: that close does not count here
+        let again = self.close_again_quits.take() == Some(block);
+        let blocked = block.dialog.is_some() || block.cmdline || block.filter;
         if !blocked {
             self.quit_or_ask(self.cd_on_exit, self.close_context());
-        } else if self.close_again_quits {
+        } else if again {
             if jobs {
                 self.cover_input();
-                self.close_again_quits = false;
                 self.quit_or_ask(self.cd_on_exit, self.close_context());
             } else {
                 self.quit(self.cd_on_exit);
             }
         } else {
-            self.close_again_quits = true;
+            self.close_again_quits = Some(block);
             self.status = Some(
                 if jobs {
                     crate::i18n::t(
@@ -6872,6 +6887,21 @@ impl App {
                 }
                 .into(),
             );
+        }
+    }
+
+    /// What a close request finds in its way now.
+    fn close_block(&self, jobs: bool) -> CloseBlock {
+        let action = self.dialog.as_ref().map(|(_, a)| a);
+        CloseBlock {
+            jobs,
+            dialog: action.map(std::mem::discriminant),
+            asking: match action {
+                Some(PendingAction::Conflict | PendingAction::ExtractLarge) => self.ask_job,
+                _ => None,
+            },
+            cmdline: self.cmdline.is_some(),
+            filter: self.filter_input.is_some(),
         }
     }
 
@@ -38035,6 +38065,102 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 assert_eq!(highlighted(&app), 0, "still asking");
                 assert!(tmp.path().join("src/b.txt").exists());
+            }
+        }
+
+        /// The question of job `id` is on the screen by itself.
+        fn wait_question_of(app: &mut App, id: JobId) {
+            let start = Instant::now();
+            while app.dialog.is_none() || app.ask_job != Some(id) {
+                app.ask_fresh = Some(id);
+                app.tick();
+                assert!(start.elapsed() < Duration::from_secs(5), "job {id}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn a_close_over_one_jobs_question_does_not_count_for_the_next_jobs() {
+            let (tmp, mut app) = fixture_job();
+            fs::write(tmp.path().join("dst/b.txt"), "OLD").unwrap();
+            hold_first(&mut app, &tmp);
+            confirm(&mut app, KeyCode::F(5), "b.txt");
+            app.question_back_to_waiting();
+            app.pending_conflict = Some(tmp.path().join("dst/a.txt"));
+            wait_question_of(&mut app, 1);
+            app.request_quit();
+            // no key: job 1 ends and job 2 asks in its place
+            app.job.as_ref().unwrap().handle.cancel();
+            wait_question_of(&mut app, 2);
+            app.request_quit();
+            assert!(quit_text(&app).is_none(), "a new question: only told");
+            assert!(matches!(app.dialog, Some((_, PendingAction::Conflict))));
+            app.request_quit();
+            assert!(app.running && quit_text(&app).is_some());
+        }
+
+        #[test]
+        fn a_close_does_not_count_once_what_was_open_is_something_else() {
+            // the line said "closes again to be asked"; the job is over now
+            let (tmp, mut app) = fixture_job();
+            hold_first(&mut app, &tmp);
+            press(&mut app, KeyCode::F(7));
+            app.request_quit();
+            release(&mut app);
+            wait_idle(&mut app);
+            app.request_quit();
+            assert!(app.running, "it was not said that this one quits");
+            assert!(app.status.as_deref().is_some_and(|s| s.contains("바로")));
+            // another window came in its place
+            app.dialog = Some((Dialog::confirm("x", vec![]), PendingAction::Notice));
+            app.request_quit();
+            assert!(app.running);
+            app.request_quit();
+            assert!(!app.running);
+        }
+
+        #[test]
+        fn work_that_changes_nothing_does_not_hold_up_quitting() {
+            let session = Arc::new(RemoteSession::new(
+                "srv".into(),
+                SshTarget {
+                    host: "srv".into(),
+                    port: None,
+                    control_path: PathBuf::new(),
+                },
+                crate::remote::RemoteOs::Linux,
+                crate::remote::ScpMode::Sftp,
+                Arc::new(crate::session::SystemCmd),
+            ));
+            for what in ["checksum", "trash list", "remote cd", "remote fetch"] {
+                let (_tmp, mut app) = fixture_job();
+                app.settings.confirm_quit = false;
+                let (_tx, rx) = std::sync::mpsc::channel();
+                let (_ctx, crx) = std::sync::mpsc::channel();
+                let kind = match what {
+                    "checksum" => {
+                        app.checksum = Some(ChecksumJob {
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            rx: crx,
+                        });
+                        None
+                    }
+                    "trash list" => Some(BgKind::TrashList { panel: 0 }),
+                    "remote cd" => Some(BgKind::RemoteCd {
+                        panel: 0,
+                        session: Arc::clone(&session),
+                        spot: app.spot(0),
+                    }),
+                    _ => Some(BgKind::RemoteFetch {
+                        panel: 0,
+                        session: Arc::clone(&session),
+                        remote: "/x".into(),
+                        purpose: FetchPurpose::Edit,
+                    }),
+                };
+                app.task = kind.map(|kind| BgTask { rx, kind });
+                app.request_quit();
+                assert!(!app.running && app.dialog.is_none(), "{what}");
             }
         }
 
