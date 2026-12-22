@@ -675,6 +675,17 @@ mod app_tests {
         panel.cursor = panel.entries.iter().position(|e| e.name == name).unwrap();
     }
 
+    /// From here on only [`every_read_is_overdue`] passes a deadline, however
+    /// slow the computer is.
+    fn deadlines_by_hand(app: &mut App) {
+        app.preview.stuck_after = Duration::from_secs(3600);
+    }
+
+    /// Every read running now is past its deadline at the next tick.
+    fn every_read_is_overdue(app: &mut App) {
+        app.preview.clock_ahead += app.preview.stuck_after;
+    }
+
     fn wait_until(app: &mut App, what: &str, ok: impl FnMut(&mut App) -> bool) {
         wait_until_for(app, what, Duration::from_secs(5), ok);
     }
@@ -766,17 +777,18 @@ mod app_tests {
     #[test]
     fn every_slot_stuck_is_given_up_after_the_deadline_and_a_new_position_shows() {
         let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
-        app.preview.stuck_after = Duration::from_millis(50);
+        deadlines_by_hand(&mut app);
         probe.hold(&["a.txt", "b.txt", "c.txt"]);
         for n in ["a.txt", "b.txt", "c.txt"] {
             cursor_to(&mut app, n);
-            // "at least once": a slow runner can pass the 50 ms deadline
-            // before this loop sees the start, and the position is asked again
-            wait_until_slow(&mut app, n, |_| probe.count(n) >= 1);
+            wait_until_slow(&mut app, n, |_| probe.count(n) == 1);
         }
-        assert!(probe.entered.load(Ordering::SeqCst) >= super::MAX_WORKERS);
-        assert!(app.preview.workers.running() <= super::MAX_WORKERS);
+        assert_eq!(app.preview.workers.running(), super::MAX_WORKERS);
         cursor_to(&mut app, "d.txt");
+        app.tick();
+        assert_eq!(app.preview.workers.abandoned(), 0, "not stuck yet");
+        assert_eq!(app.preview.workers.running(), super::MAX_WORKERS);
+        every_read_is_overdue(&mut app);
         wait_until_slow(&mut app, "d shown", |a| shows(a, "d.txt"));
         assert!(
             probe.max_threads() <= super::MAX_WORKERS + super::MAX_ABANDONED + 1,
@@ -792,20 +804,21 @@ mod app_tests {
             "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
         ];
         let (_t, mut app, probe) = setup(&names);
-        // long enough that a slow runner does not pass a deadline between
-        // a read starting and the loop seeing it (that would ask the same
-        // position again and use a place a later name needs)
-        app.preview.stuck_after = Duration::from_millis(400);
+        deadlines_by_hand(&mut app);
         probe.hold(&names[..6]);
         // round one is given up, round two fills the slots again
-        for n in &names[..6] {
+        for (i, n) in names[..6].iter().enumerate() {
             cursor_to(&mut app, n);
-            wait_until_slow(&mut app, n, |_| probe.count(n) >= 1);
+            if i == super::MAX_WORKERS {
+                every_read_is_overdue(&mut app);
+            }
+            wait_until_slow(&mut app, n, |_| probe.count(n) == 1);
         }
-        assert!(probe.count("f.txt") >= 1, "the sixth read was entered");
-        assert!(app.preview.workers.abandoned() <= super::MAX_ABANDONED);
+        assert_eq!(app.preview.workers.abandoned(), super::MAX_ABANDONED);
         assert!(app.preview.workers.locked(), "every place is held");
         cursor_to(&mut app, "g.txt");
+        // round two is overdue too, but there is no room to give it up
+        every_read_is_overdue(&mut app);
         let notice = crate::i18n::t(
             "이전 미리보기 읽기가 끝나지 않아",
             "Waiting: earlier preview reads have not ended",
@@ -828,10 +841,12 @@ mod app_tests {
     #[test]
     fn the_position_whose_own_read_hung_is_read_again_on_a_free_slot() {
         let (_t, mut app, probe) = setup(&["a.txt"]);
-        app.preview.stuck_after = Duration::from_millis(30);
+        deadlines_by_hand(&mut app);
         probe.fail_first_hold("a.txt");
         cursor_to(&mut app, "a.txt");
-        wait_until(&mut app, "a shown by the second read", |a| {
+        wait_until_slow(&mut app, "a started", |_| probe.count("a.txt") == 1);
+        every_read_is_overdue(&mut app);
+        wait_until_slow(&mut app, "a shown by the second read", |a| {
             shows(a, "a.txt")
         });
         assert_eq!(probe.count("a.txt"), 2);
@@ -862,12 +877,13 @@ mod app_tests {
     #[test]
     fn a_stuck_read_ahead_does_not_stop_read_ahead_at_the_next_position() {
         let (_t, mut app, probe) = setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
-        app.preview.stuck_after = Duration::from_millis(50);
+        deadlines_by_hand(&mut app);
         probe.hold(&["b.txt"]);
         show(&mut app, "a.txt");
-        wait_until(&mut app, "b read ahead", |_| probe.count("b.txt") == 1);
+        wait_until_slow(&mut app, "b read ahead", |_| probe.count("b.txt") == 1);
+        every_read_is_overdue(&mut app);
         show(&mut app, "c.txt");
-        wait_until(&mut app, "d read ahead", |_| probe.count("d.txt") == 1);
+        wait_until_slow(&mut app, "d read ahead", |_| probe.count("d.txt") == 1);
         probe.release();
     }
 
