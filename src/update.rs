@@ -24,6 +24,8 @@ const REPO_URL: &str = "https://github.com/hunchulchoi/hdir";
 
 /// A start this soon after a check uses the kept answer.
 pub const FRESH_SECS: u64 = 10 * 60;
+/// The next try after a failed check (offline at start, say).
+pub const RETRY_SECS: u64 = 15 * 60;
 /// The most read from a server or a package database.
 const LIMIT: usize = 64 * 1024;
 /// A program that has not ended by then is killed (curl has its own, shorter
@@ -301,6 +303,9 @@ struct Children {
 pub struct Processes {
     children: Mutex<Children>,
     deadline: Duration,
+    /// Not the folder hdir was started in: a `.` in PATH must not choose
+    /// what runs.
+    dir: PathBuf,
 }
 
 impl Default for Processes {
@@ -308,6 +313,9 @@ impl Default for Processes {
         Processes {
             children: Mutex::default(),
             deadline: DEADLINE,
+            dir: dirs::home_dir()
+                .filter(|h| h.is_dir())
+                .unwrap_or_else(std::env::temp_dir),
         }
     }
 }
@@ -325,6 +333,7 @@ impl System for Processes {
         let mut command = Command::new(program);
         command
             .args(args)
+            .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -524,17 +533,15 @@ pub fn check(env: &Env, now: u64, force: bool) -> Report {
                 .system
                 .output(&curl_argv(source.url()), LIMIT)
                 .and_then(|body| source.parse(&body));
-            let latest = answer.or(kept.and_then(|k| k.latest));
-            if let Some(path) = env.state.as_deref() {
-                let _ = write_kept(
-                    path,
-                    source,
-                    Kept {
-                        checked: now,
-                        latest,
-                    },
-                );
+            // a failure is not kept: the next start asks again
+            if let (Some(path), Some(_)) = (env.state.as_deref(), answer) {
+                let kept = Kept {
+                    checked: now,
+                    latest: answer,
+                };
+                let _ = write_kept(path, source, kept);
             }
+            let latest = answer.or(kept.and_then(|k| k.latest));
             (latest, now, answer.is_some())
         }
     };

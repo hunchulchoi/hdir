@@ -62,6 +62,7 @@ impl Home {
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
             .env("SHELL", "/bin/sh")
+            .env("HDIR_NO_UPDATE_CHECK", "1")
             .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.path(".config"))
             .env("XDG_DATA_HOME", self.path("data"))

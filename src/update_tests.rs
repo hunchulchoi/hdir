@@ -357,7 +357,7 @@ fn a_clock_that_went_back_does_not_block_checks() {
 }
 
 #[test]
-fn a_failed_check_keeps_the_old_answer_and_waits_like_any_other() {
+fn a_failed_check_keeps_the_old_answer_and_is_not_taken_for_one() {
     let t = tempfile::tempdir().unwrap();
     let fake = Fake::answering("0.1.3");
     let e = env(t.path(), fake.clone(), "/usr/local/bin/hdir");
@@ -366,8 +366,12 @@ fn a_failed_check_keeps_the_old_answer_and_waits_like_any_other() {
     let r = check(&e, 5000, false);
     assert!(!r.ok);
     assert_eq!(r.newer.map(|n| n.0), Some(v("0.1.3")));
-    check(&e, 5001, false);
-    assert_eq!(fake.curls(), 2, "offline is not asked again at once");
+    // back online and started again: asked, not told the old answer
+    *fake.body.lock().unwrap() = Some("0.1.4".into());
+    let r = check(&e, 5001, false);
+    assert!(r.ok);
+    assert_eq!(r.newer.map(|n| n.0), Some(v("0.1.4")));
+    assert_eq!(fake.curls(), 3);
 }
 
 #[test]
@@ -377,8 +381,7 @@ fn an_odd_answer_is_a_failed_check_and_none_of_it_is_kept() {
     let e = env(t.path(), fake, "/usr/local/bin/hdir");
     let r = check(&e, 1000, false);
     assert!(!r.ok && r.newer.is_none());
-    let kept = std::fs::read_to_string(e.state.as_ref().unwrap()).unwrap();
-    assert_eq!(kept, "1000 site -\n");
+    assert!(!e.state.as_ref().unwrap().exists());
 }
 
 #[test]

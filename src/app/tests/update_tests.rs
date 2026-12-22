@@ -290,6 +290,36 @@ fn it_checks_again_after_the_interval_and_not_before() {
 }
 
 #[test]
+fn a_failed_check_is_tried_again_in_a_quarter_of_an_hour() {
+    let mut t = setup(PLAIN, "offline?");
+    let start = NOW.get();
+    settle(&mut t.app);
+    NOW.set(start + 15 * 60 - 1);
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 1);
+    NOW.set(start + 15 * 60);
+    settle(&mut t.app);
+    assert_eq!(t.server.curls(), 2);
+    NOW.set(start);
+}
+
+#[test]
+fn a_question_that_does_not_show_the_whole_command_is_not_answered_with_yes() {
+    let mut t = setup(BREW, &formula("0.1.3"));
+    settle(&mut t.app);
+    ask(&mut t.app);
+    for (w, h) in [(80, 6), (24, 8)] {
+        screen(&mut t.app, w, h);
+        press(&mut t.app, 'y');
+        assert!(t.app.dialog.is_some(), "{w}x{h}");
+        assert!(t.app.pending_update.is_none(), "{w}x{h}");
+    }
+    screen(&mut t.app, 80, 24);
+    press(&mut t.app, 'y');
+    assert!(t.app.dialog.is_none() && t.app.pending_update.is_some());
+}
+
+#[test]
 fn the_question_shows_versions_and_commands_and_runs_them_on_yes() {
     with_lang(Lang::Ko, || {
         let mut t = setup(BREW, &formula("0.1.3"));
@@ -320,10 +350,9 @@ fn the_question_shows_versions_and_commands_and_runs_them_on_yes() {
         );
         assert!(status(&t.app).contains("다시 시작"), "{}", status(&t.app));
         let asked = t.server.calls.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(
-            asked,
-            ["/opt/homebrew/bin/hdir", "--version"].map(OsString::from)
-        );
+        // as a path: Windows joins with the other separator
+        assert_eq!(Path::new(&asked[0]), Path::new("/opt/homebrew/bin/hdir"));
+        assert_eq!(asked[1..], [OsString::from("--version")]);
         assert!(!screen(&mut t.app, 80, 24).contains('↑'));
         ask(&mut t.app);
         assert!(t.app.dialog.is_none() && status(&t.app).contains("다시 시작"));

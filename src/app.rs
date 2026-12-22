@@ -13801,6 +13801,7 @@ impl App {
             return;
         };
         let is_perm = matches!(act, PendingAction::DeletePermanent { .. });
+        let is_update = matches!(act, PendingAction::Update(_));
         // a key read together with others is part of a paste, not a decision
         if burst {
             dlg.note_key(now_ms);
@@ -13830,11 +13831,13 @@ impl App {
             result = DialogResult::Pending;
             self.status = Some(perm_checking_msg());
         }
-        // a red question the terminal is too small to show whole is not
-        // answered with "yes" (Esc / n still cancel)
+        // a red question, or the commands of an update, that the terminal is
+        // too small to show whole is not answered with "yes" (Esc / n still
+        // cancel)
         let seen = ratatui::layout::Rect::new(0, 0, self.term_width, self.term_height);
-        if result == DialogResult::Chosen(0)
-            && matches!(dlg, Dialog::Choice { danger: true, .. })
+        let red_yes =
+            result == DialogResult::Chosen(0) && matches!(dlg, Dialog::Choice { danger: true, .. });
+        if (red_yes || (is_update && result == DialogResult::Confirmed))
             && !dialog::can_answer_in(dlg, seen)
         {
             result = DialogResult::Pending;

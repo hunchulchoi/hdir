@@ -2,7 +2,7 @@
 //! the mark, the question and the commands. The check is [`crate::update`].
 
 use super::*;
-use crate::update::{Env, Installed, Plan, Report, Version, shown};
+use crate::update::{Env, Installed, Plan, RETRY_SECS, Report, Version, shown};
 use std::sync::mpsc::TryRecvError;
 
 /// Commands that install a newer version.
@@ -36,6 +36,14 @@ fn restart_msg() -> String {
     crate::i18n::t(
         "업데이트를 설치함: hdir를 다시 시작하세요",
         "Update installed: restart hdir",
+    )
+    .into()
+}
+
+fn check_failed_msg() -> String {
+    crate::i18n::t(
+        "새 버전을 확인하지 못함",
+        "Could not check for a new version",
     )
     .into()
 }
@@ -121,8 +129,12 @@ impl App {
             }
             Some(Err(TryRecvError::Disconnected)) => {
                 u.rx = None;
-                u.asked = None;
-                u.next_due = Some(now.saturating_add(interval));
+                let asked = u.asked.take().is_some();
+                u.next_due = Some(now.saturating_add(interval.min(RETRY_SECS)));
+                if asked {
+                    self.status = Some(check_failed_msg());
+                    changed = true;
+                }
             }
             Some(Err(TryRecvError::Empty)) => {}
             // further off than one interval: the clock went back
@@ -145,7 +157,12 @@ impl App {
         u.next_due = Some(if report.skipped {
             u64::MAX
         } else {
-            report.checked.saturating_add(interval)
+            let wait = if report.ok {
+                interval
+            } else {
+                interval.min(RETRY_SECS)
+            };
+            report.checked.saturating_add(wait)
         });
         if report.newer.is_some() {
             u.known = report.newer;
@@ -182,13 +199,7 @@ impl App {
                 ));
             }
             None => {
-                self.status = Some(
-                    crate::i18n::t(
-                        "새 버전을 확인하지 못함",
-                        "Could not check for a new version",
-                    )
-                    .into(),
-                );
+                self.status = Some(check_failed_msg());
             }
         }
     }
