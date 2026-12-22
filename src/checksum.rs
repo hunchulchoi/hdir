@@ -3,9 +3,14 @@
 //! Pure safe Rust with no extra crate dependencies. Computes both digests in a
 //! single streaming pass with cooperative cancellation.
 
+use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use crate::permdel::{FileId, file_id};
+use crate::platform::ChangeTime;
 
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -321,36 +326,284 @@ pub fn hash_reader<R: Read>(
     }))
 }
 
-/// Compute SHA-256 and MD5 of a local regular file with cooperative cancellation.
+/// Which side of a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The name of a hashed file and the folder it is in, for showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub name: String,
+    pub folder: String,
+}
+
+/// Why a file that was read has no digest: what was read cannot be trusted to
+/// be the file.
+#[derive(Debug, Clone, Copy)]
+enum Unsteady {
+    Changed,
+    Replaced,
+    /// Nothing about the file differs, yet more or less than its size came.
+    Size,
+}
+
+impl std::fmt::Display for Unsteady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unsteady::Changed => crate::i18n::t(
+                "읽는 동안 파일이 바뀌었습니다",
+                "the file changed while it was read",
+            ),
+            Unsteady::Replaced => crate::i18n::t(
+                "읽는 동안 파일이 다른 파일로 바뀌었거나 없어졌습니다",
+                "the file was replaced or removed while it was read",
+            ),
+            Unsteady::Size => crate::i18n::t(
+                "읽은 양이 파일 크기와 다릅니다 (특수 파일일 수 있음). 체크섬이 없습니다",
+                "the amount read does not match the file's size (it may be a \
+                 special file); there is no checksum",
+            ),
+        })
+    }
+}
+
+impl std::error::Error for Unsteady {}
+
+/// Whether `err` says why a file that could be read has no digest.
+pub fn is_unsteady(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Unsteady>())
+}
+
+/// How an open file is asked for its id ([`platform::handle_key`](crate::platform::handle_key)).
+type IdOf<'a> = &'a dyn Fn(&File) -> io::Result<(u64, u64)>;
+
+/// What a side of a comparison is read through.
+type Wrap<'a> = &'a dyn Fn(Side, File) -> Box<dyn Read>;
+
+/// What an open file says about itself. Not the access time: reading moves it.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    /// `None` on a file system that does not give one (Windows).
+    id: Option<FileId>,
+    len: u64,
+    modified: Option<SystemTime>,
+    changed: Option<ChangeTime>,
+}
+
+impl Stamp {
+    fn of(file: &File, id_of: IdOf) -> io::Result<Self> {
+        let md = file.metadata()?;
+        Ok(Stamp {
+            id: id_of(file)
+                .ok()
+                .map(|(volume, number)| FileId(volume, number)),
+            len: md.len(),
+            modified: md.modified().ok(),
+            changed: crate::platform::change_time(&md),
+        })
+    }
+}
+
+/// A file opened for hashing, as it was before the first read.
+struct Opened {
+    file: File,
+    path: PathBuf,
+    before: Stamp,
+}
+
+/// A hashed file, still open so that it can be looked at again.
+struct Held {
+    opened: Opened,
+    read: u64,
+    digests: Digests,
+}
+
+impl Opened {
+    fn new(path: &Path, id_of: IdOf) -> io::Result<Self> {
+        let file = open_regular(path)?;
+        let before = Stamp::of(&file, id_of)?;
+        Ok(Opened {
+            file,
+            path: path.to_path_buf(),
+            before,
+        })
+    }
+
+    /// Hash what `wrap` makes of the file (the file itself, or a reader
+    /// around it) and check that it stayed the same meanwhile.
+    fn hash<R: Read>(
+        self,
+        id_of: IdOf,
+        cancel: &AtomicBool,
+        wrap: impl FnOnce(File) -> R,
+        mut on_progress: impl FnMut(u64),
+    ) -> io::Result<Option<Held>> {
+        let mut read = 0;
+        let reader = wrap(self.file.try_clone()?);
+        let Some(digests) = hash_reader(reader, cancel, |n| {
+            read = n;
+            on_progress(n);
+        })?
+        else {
+            return Ok(None);
+        };
+        let held = Held {
+            opened: self,
+            read,
+            digests,
+        };
+        held.verify(id_of)?;
+        Ok(Some(held))
+    }
+}
+
+impl Held {
+    /// Whether the digests are still those of the file at the path.
+    fn verify(&self, id_of: IdOf) -> io::Result<()> {
+        let Opened { file, path, before } = &self.opened;
+        let now = Stamp::of(file, id_of)?;
+        match before.id {
+            Some(id) => {
+                // it had one: without it, it is not what it was
+                if now.id.is_none() {
+                    return Err(io::Error::other(Unsteady::Changed));
+                }
+                // the path before the marks: a rename also moves the change time
+                still_at(file_id(path, false).map(|now| now == id))?;
+                if now != *before {
+                    return Err(io::Error::other(Unsteady::Changed));
+                }
+            }
+            None => {
+                // without ids: the path must show what the open file does
+                still_at(std::fs::symlink_metadata(path).map(|md| {
+                    md.is_file() && md.len() == now.len && md.modified().ok() == now.modified
+                }))?;
+                if now != *before {
+                    return Err(io::Error::other(Unsteady::Changed));
+                }
+            }
+        }
+        if self.read != before.len {
+            return Err(io::Error::other(Unsteady::Size));
+        }
+        Ok(())
+    }
+}
+
+/// What looking at the path again says: the same file, or why not.
+fn still_at(same: io::Result<bool>) -> io::Result<()> {
+    match same {
+        Ok(true) => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Err(io::Error::other(Unsteady::Replaced)),
+    }
+}
+
+fn hash_through<R: Read>(
+    path: &Path,
+    id_of: IdOf,
+    cancel: &AtomicBool,
+    wrap: impl FnOnce(File) -> R,
+    on_progress: impl FnMut(u64),
+) -> io::Result<Option<Digests>> {
+    let held = Opened::new(path, id_of)?.hash(id_of, cancel, wrap, on_progress)?;
+    Ok(held.map(|h| h.digests))
+}
+
+/// The digests of both files, `None` when cancelled, or what went wrong
+/// with which of them.
+pub type Compared = Result<Option<(Digests, Digests)>, Vec<(Side, io::Error)>>;
+
+/// Hash `left`, then `right`. Neither may change until both are read: the
+/// first one is looked at again after the second.
+pub fn compare_files(
+    left: &Path,
+    right: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(Side, u64),
+) -> Compared {
+    let id_of = &crate::platform::handle_key;
+    compare_through(left, right, id_of, &|_, f| Box::new(f), cancel, on_progress)
+}
+
+fn compare_through(
+    left: &Path,
+    right: &Path,
+    id_of: IdOf,
+    wrap: Wrap,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Side, u64),
+) -> Compared {
+    let mut hash = |path: &Path, side| {
+        Opened::new(path, id_of)?.hash(id_of, cancel, |f| wrap(side, f), |n| on_progress(side, n))
+    };
+    let Some(left) = hash(left, Side::Left).map_err(|e| vec![(Side::Left, e)])? else {
+        return Ok(None);
+    };
+    let right = hash(right, Side::Right);
+    if matches!(right, Ok(None)) {
+        return Ok(None);
+    }
+    let mut failed = Vec::new();
+    if let Err(e) = left.verify(id_of) {
+        failed.push((Side::Left, e));
+    }
+    match right {
+        Ok(Some(right)) if failed.is_empty() => Ok(Some((left.digests, right.digests))),
+        Ok(_) => Err(failed),
+        Err(e) => {
+            failed.push((Side::Right, e));
+            Err(failed)
+        }
+    }
+}
+
+/// Compute SHA-256 and MD5 of a local regular file with cooperative
+/// cancellation. An error ([`is_unsteady`]) instead of digests when the file
+/// did not stay the same while it was read.
 pub fn hash_file(
     path: &Path,
     cancel: &AtomicBool,
     on_progress: impl FnMut(u64),
 ) -> io::Result<Option<Digests>> {
-    hash_reader(open_regular(path)?, cancel, on_progress)
+    hash_through(
+        path,
+        &crate::platform::handle_key,
+        cancel,
+        |f| f,
+        on_progress,
+    )
 }
 
 /// Digests of a local regular file of at most `limit` bytes; `Ok(None)`
-/// when it is larger. The limit is on what is read, so a file that grows
-/// after it was looked at is not read on and on.
+/// when it is larger. A file that grows after it was looked at is not read
+/// on and on: it has changed, which is an error.
 pub fn hash_small_file(path: &Path, limit: u64) -> io::Result<Option<Digests>> {
-    let file = open_regular(path)?;
-    if file.metadata()?.len() > limit {
-        return Ok(None);
-    }
-    hash_up_to(file, limit)
+    hash_small_file_with(path, limit, |_| {})
 }
 
-/// Digests of all of `reader`, or `Ok(None)` once it gives more than
-/// `limit` bytes (one more than that is read at most).
-fn hash_up_to(reader: impl Read, limit: u64) -> io::Result<Option<Digests>> {
-    let mut read = 0;
-    let digests = hash_reader(
-        reader.take(limit.saturating_add(1)),
+/// [`hash_small_file`], telling `on_progress` how many bytes were read.
+pub fn hash_small_file_with(
+    path: &Path,
+    limit: u64,
+    on_progress: impl FnMut(u64),
+) -> io::Result<Option<Digests>> {
+    let id_of = &crate::platform::handle_key;
+    let opened = Opened::new(path, id_of)?;
+    if opened.before.len > limit {
+        return Ok(None);
+    }
+    let held = opened.hash(
+        id_of,
         &AtomicBool::new(false),
-        |n| read = n,
+        |f| f.take(limit.saturating_add(1)),
+        on_progress,
     )?;
-    Ok(digests.filter(|_| read <= limit))
+    Ok(held.map(|h| h.digests))
 }
 
 /// Opens with `platform::open_source` (`O_NOFOLLOW | O_NONBLOCK` on Unix) and verifies
@@ -377,38 +630,73 @@ fn open_regular(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// The row that says where `source` is.
+fn folder_line(source: &Source) -> String {
+    format!(
+        "{} {}",
+        crate::i18n::t("폴더:", "Folder:"),
+        crate::dialog::clean(&source.folder)
+    )
+}
+
+/// The lines of a result window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub lines: Vec<String>,
+    /// Names and folders: cut in the middle when they are too long.
+    pub cut: Vec<usize>,
+    /// Folders: left out first when the screen is too low.
+    pub spare: Vec<usize>,
+}
+
 /// Lines for a single-file checksum dialog.
-pub fn single_lines(name: &str, d: &Digests) -> Vec<String> {
-    vec![
-        format!("{} {name}", crate::i18n::t("파일:", "File:")),
+pub fn single_lines(source: &Source, d: &Digests) -> Listing {
+    let lines = vec![
+        format!(
+            "{} {}",
+            crate::i18n::t("파일:", "File:"),
+            crate::dialog::clean(&source.name)
+        ),
+        folder_line(source),
         format!("SHA-256: {}", d.sha256),
         format!("MD5:     {}", d.md5),
-    ]
+    ];
+    Listing {
+        lines,
+        cut: vec![0, 1],
+        spare: vec![1],
+    }
 }
 
 /// Whether the two files match (both SHA-256 and MD5) and the lines to show.
 pub fn compare_lines(
-    left_name: &str,
+    left_source: &Source,
     left: &Digests,
-    right_name: &str,
+    right_source: &Source,
     right: &Digests,
-) -> (bool, Vec<String>) {
+) -> (bool, Listing) {
     let same = left.sha256 == right.sha256 && left.md5 == right.md5;
     let verdict = if same {
         crate::i18n::t("결과: 일치", "Result: Match")
     } else {
         crate::i18n::t("결과: 불일치", "Result: Mismatch")
     };
-    let lines = vec![
-        verdict.to_string(),
-        format!("[L] {left_name}"),
-        format!("  SHA-256: {}", left.sha256),
-        format!("  MD5:     {}", left.md5),
-        format!("[R] {right_name}"),
-        format!("  SHA-256: {}", right.sha256),
-        format!("  MD5:     {}", right.md5),
-    ];
-    (same, lines)
+    let mut out = Listing {
+        lines: vec![verdict.to_string()],
+        ..Listing::default()
+    };
+    for (tag, source, d) in [("L", left_source, left), ("R", right_source, right)] {
+        let name = out.lines.len();
+        out.cut.extend([name, name + 1]);
+        out.spare.push(name + 1);
+        out.lines.extend([
+            format!("[{tag}] {}", crate::dialog::clean(&source.name)),
+            format!("  {}", folder_line(source)),
+            format!("  SHA-256: {}", d.sha256),
+            format!("  MD5:     {}", d.md5),
+        ]);
+    }
+    (same, out)
 }
 
 #[cfg(test)]
@@ -566,17 +854,21 @@ mod tests {
 
     #[test]
     fn a_limit_holds_for_what_is_read_not_for_a_size_seen_before() {
-        // a source without end stands for a file that keeps growing
-        assert_eq!(hash_up_to(io::repeat(b'a'), 100_000).unwrap(), None);
-        let at = hash_up_to(io::repeat(b'a').take(1000), 1000).unwrap();
-        assert_eq!(at.unwrap().sha256, sha256(&[b'a'; 1000]));
-        assert_eq!(hash_up_to(io::repeat(b'a').take(1001), 1000).unwrap(), None);
-
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("f");
         std::fs::write(&p, b"abc").unwrap();
         assert!(hash_small_file(&p, 3).unwrap().is_some());
         assert_eq!(hash_small_file(&p, 2).unwrap(), None);
+        // grows far past the limit once looked at: one byte over is read
+        let mut most = 0;
+        let r = hash_small_file_with(&p, 3, |n| {
+            if most == 0 {
+                std::fs::write(&p, vec![b'a'; CHUNK_SIZE * 2]).unwrap();
+            }
+            most = most.max(n);
+        });
+        assert!(is_unsteady(&r.unwrap_err()));
+        assert!(most <= 4, "{most}");
     }
 
     /// Device names have no `O_NONBLOCK` here: they must be refused, not
@@ -611,7 +903,12 @@ mod tests {
         );
         assert_eq!(d.md5, "900150983cd24fb0d6963f7d28e17f72");
 
-        let (same, lines) = compare_lines("a.bin", &d, "b.bin", &d);
+        let src = |name: &str| Source {
+            name: name.into(),
+            folder: "/dir".into(),
+        };
+        let (same, list) = compare_lines(&src("a.bin"), &d, &src("b.bin"), &d);
+        let lines = list.lines;
         assert!(same);
         assert!(lines[0].contains("일치"));
 
@@ -619,7 +916,8 @@ mod tests {
             sha256: "0".repeat(64),
             md5: "0".repeat(32),
         };
-        let (same, lines) = compare_lines("a.bin", &d, "b.bin", &other);
+        let (same, list) = compare_lines(&src("a.bin"), &d, &src("b.bin"), &other);
+        let lines = list.lines;
         assert!(!same);
         assert!(lines[0].contains("불일치"));
     }
@@ -672,5 +970,391 @@ mod tests {
         let link = t.path().join("link-to-pipe");
         std::os::unix::fs::symlink(&fifo, &link).unwrap();
         assert!(hash_file(&link, &cancel, |_| {}).is_err());
+    }
+
+    /// Set the modified time, away from what it is now or back.
+    fn set_modified(path: &Path, at: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    fn modified(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    fn append(path: &Path) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
+    }
+
+    fn truncate(path: &Path) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+    }
+
+    /// Put another file of the same size and time at `path`.
+    fn replace(path: &Path) {
+        let at = modified(path);
+        let new = path.with_extension("new");
+        std::fs::write(&new, std::fs::read(path).unwrap()).unwrap();
+        set_modified(&new, at);
+        std::fs::rename(path, path.with_extension("old")).unwrap();
+        std::fs::rename(&new, path).unwrap();
+    }
+
+    /// Two read buffers and a bit, so that a change lands between reads.
+    fn big(dir: &Path, name: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![b'a'; CHUNK_SIZE * 2 + 5]).unwrap();
+        p
+    }
+
+    /// Hash `p`, running `change` once after the first buffer.
+    fn hash_changing(p: &Path, change: impl Fn(&Path)) -> io::Result<Option<Digests>> {
+        let mut done = false;
+        hash_file(p, &AtomicBool::new(false), |_| {
+            if !std::mem::replace(&mut done, true) {
+                change(p);
+            }
+        })
+    }
+
+    fn refused(result: io::Result<Option<Digests>>, says: &str) {
+        match result {
+            Err(e) => {
+                assert!(is_unsteady(&e), "{e}");
+                assert!(e.to_string().contains(says), "{e}");
+            }
+            Ok(d) => panic!("a digest of a changing file: {d:?}"),
+        }
+    }
+
+    const CHANGED: &str = "바뀌었습니다";
+    const REPLACED: &str = "다른 파일로 바뀌었거나";
+
+    #[test]
+    fn a_file_that_grows_or_shrinks_while_read_has_no_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "덧붙는 로그 it's.log");
+        refused(hash_changing(&p, append), CHANGED);
+        let p = big(t.path(), "cut.bin");
+        refused(hash_changing(&p, truncate), CHANGED);
+    }
+
+    #[test]
+    fn a_new_modified_time_is_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "touched");
+        let later = modified(&p) + std::time::Duration::from_secs(3600);
+        refused(hash_changing(&p, |p| set_modified(p, later)), CHANGED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_with_size_and_time_put_back_is_a_change() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "same \"size\"\nand time");
+        let ctime = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        refused(
+            hash_changing(&p, |p| {
+                let (at, before) = (modified(p), ctime(p));
+                std::fs::write(p, vec![b'b'; CHUNK_SIZE * 2 + 5]).unwrap();
+                set_modified(p, at);
+                // a coarse file system clock may not have moved yet
+                while ctime(p) == before {
+                    set_modified(p, at);
+                }
+            }),
+            CHANGED,
+        );
+    }
+
+    #[test]
+    fn a_file_replaced_or_removed_while_read_is_said_so() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "swap.bin");
+        refused(hash_changing(&p, replace), REPLACED);
+        let p = big(t.path(), "gone.bin");
+        refused(
+            hash_changing(&p, |p| {
+                std::fs::rename(p, p.with_extension("moved")).unwrap()
+            }),
+            REPLACED,
+        );
+    }
+
+    #[test]
+    fn fewer_bytes_than_the_size_are_no_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        std::fs::write(&p, b"abcdef").unwrap();
+        refused(hash_short(&p, |_| {}), SIZE);
+        // with a mark that differs too, it did change
+        refused(hash_short(&p, append), CHANGED);
+    }
+
+    const SIZE: &str = "특수 파일";
+
+    /// Hash `p` through a reader that stops after two bytes.
+    fn hash_short(p: &Path, change: impl Fn(&Path)) -> io::Result<Option<Digests>> {
+        let id_of = &crate::platform::handle_key;
+        let never = AtomicBool::new(false);
+        hash_through(p, id_of, &never, |f| f.take(2), |_| change(p))
+    }
+
+    #[test]
+    fn a_comparison_names_the_side_whose_size_does_not_match() {
+        let t = tempfile::tempdir().unwrap();
+        let l = t.path().join("l");
+        let r = t.path().join("r");
+        std::fs::write(&l, b"abcdef").unwrap();
+        std::fs::write(&r, b"abcdef").unwrap();
+        for short in [Side::Left, Side::Right] {
+            let got = compare_through(
+                &l,
+                &r,
+                &crate::platform::handle_key,
+                &|side, f| Box::new(f.take(if side == short { 2 } else { 100 })),
+                &AtomicBool::new(false),
+                |_, _| {},
+            );
+            let failed = got.expect_err("a digest of part of a file");
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0].0, short);
+            assert!(failed[0].1.to_string().contains(SIZE), "{failed:?}");
+        }
+    }
+
+    /// Linux gives these a size of 0 and then has something to read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_file_is_not_said_to_have_changed() {
+        let r = hash_file(Path::new("/proc/version"), &AtomicBool::new(false), |_| {});
+        refused(r, SIZE);
+    }
+
+    /// A file system without file ids.
+    fn no_id(_: &File) -> io::Result<(u64, u64)> {
+        Err(io::Error::other("no file id"))
+    }
+
+    fn hash_without_id(p: &Path, change: impl Fn(&Path)) -> io::Result<Option<Digests>> {
+        let mut done = false;
+        hash_through(
+            p,
+            &no_id,
+            &AtomicBool::new(false),
+            |f| f,
+            |_| {
+                if !std::mem::replace(&mut done, true) {
+                    change(p);
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn without_a_file_id_the_other_marks_are_compared() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "f");
+        let d = hash_without_id(&p, |_| {}).unwrap().unwrap();
+        assert_eq!(d.sha256, sha256(&std::fs::read(&p).unwrap()));
+        refused(hash_without_id(&p, append), CHANGED);
+        let p = big(t.path(), "gone");
+        refused(
+            hash_without_id(&p, |p| {
+                std::fs::rename(p, p.with_extension("moved")).unwrap()
+            }),
+            REPLACED,
+        );
+        // another file of another time at the path
+        let p = big(t.path(), "swap");
+        refused(
+            hash_without_id(&p, |p| {
+                let later = modified(p) + std::time::Duration::from_secs(3600);
+                replace(p);
+                set_modified(p, later);
+            }),
+            REPLACED,
+        );
+        // both sides of a comparison
+        let l = big(t.path(), "l");
+        let r = big(t.path(), "r");
+        let got = compare_through(
+            &l,
+            &r,
+            &no_id,
+            &|_, f| Box::new(f),
+            &AtomicBool::new(false),
+            |_, _| {},
+        );
+        assert!(matches!(got, Ok(Some(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_file_id_that_is_gone_after_the_read_is_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "f");
+        let asked = std::cell::Cell::new(0);
+        let once = |f: &File| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 1 {
+                crate::platform::handle_key(f)
+            } else {
+                no_id(f)
+            }
+        };
+        let r = hash_through(&p, &once, &AtomicBool::new(false), |f| f, |_| {});
+        refused(r, CHANGED);
+    }
+
+    #[test]
+    fn what_stays_the_same_still_has_its_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        for len in [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE * 3] {
+            let data = vec![b'x'; len];
+            std::fs::write(&p, &data).unwrap();
+            // an old modified time: reading then moves the access time
+            set_modified(
+                &p,
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            );
+            let d = hash_changing(&p, |p| {
+                std::fs::read(p).unwrap();
+            });
+            assert_eq!(d.unwrap().unwrap().sha256, sha256(&data), "{len}");
+            assert!(hash_small_file(&p, len as u64).unwrap().is_some(), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_hash_says_nothing_about_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "f");
+        let cancel = AtomicBool::new(false);
+        let r = hash_file(&p, &cancel, |_| {
+            append(&p);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(r.unwrap(), None);
+
+        let l = big(t.path(), "left");
+        cancel.store(false, Ordering::Relaxed);
+        let r = compare_files(&l, &p, &cancel, |side, _| {
+            if side == Side::Right {
+                append(&l);
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(r, Ok(None)), "{r:?}");
+    }
+
+    #[test]
+    fn a_small_file_that_changes_while_read_has_no_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let p = big(t.path(), "f");
+        let len = std::fs::metadata(&p).unwrap().len();
+        // past the limit and within it
+        for limit in [len, len * 2] {
+            big(t.path(), "f");
+            let mut done = false;
+            let r = hash_small_file_with(&p, limit, |_| {
+                if !std::mem::replace(&mut done, true) {
+                    append(&p);
+                }
+            });
+            refused(r, CHANGED);
+        }
+    }
+
+    fn compare_changing(
+        left: &Path,
+        right: &Path,
+        during: Side,
+        change: impl Fn(),
+    ) -> Vec<(Side, String)> {
+        let mut done = false;
+        let r = compare_files(left, right, &AtomicBool::new(false), |side, _| {
+            if side == during && !std::mem::replace(&mut done, true) {
+                change();
+            }
+        });
+        match r {
+            Err(e) => e.into_iter().map(|(s, e)| (s, e.to_string())).collect(),
+            Ok(d) => panic!("compared changing files: {d:?}"),
+        }
+    }
+
+    #[test]
+    fn a_comparison_names_the_file_that_changed() {
+        let t = tempfile::tempdir().unwrap();
+        for (during, changed) in [
+            (Side::Left, Side::Left),
+            (Side::Right, Side::Right),
+            // the first one, while the second is read
+            (Side::Right, Side::Left),
+        ] {
+            let l = big(t.path(), "left");
+            let r = big(t.path(), "right");
+            let target = if changed == Side::Left { &l } else { &r };
+            let got = compare_changing(&l, &r, during, || append(target));
+            assert_eq!(got.len(), 1, "{during:?} {changed:?}: {got:?}");
+            assert_eq!(got[0].0, changed, "{during:?}");
+            assert!(got[0].1.contains(CHANGED));
+        }
+        let l = big(t.path(), "left");
+        let r = big(t.path(), "right");
+        let got = compare_changing(&l, &r, Side::Right, || {
+            append(&l);
+            append(&r);
+        });
+        let sides: Vec<Side> = got.iter().map(|g| g.0).collect();
+        assert_eq!(sides, [Side::Left, Side::Right]);
+    }
+
+    #[test]
+    fn lines_show_the_folder_cleaned() {
+        let d = Digests {
+            sha256: "0".repeat(64),
+            md5: "0".repeat(32),
+        };
+        let a = Source {
+            name: "a\u{202e}\n.txt".into(),
+            folder: "/one\u{7}/dir".into(),
+        };
+        let b = Source {
+            name: "b".into(),
+            folder: "/two".into(),
+        };
+        let Listing { lines, cut, spare } = single_lines(&a, &d);
+        assert_eq!(spare, [1]);
+        assert_eq!(lines[0], "파일: a??.txt");
+        assert_eq!(lines[1], "폴더: /one?/dir");
+        assert_eq!(cut, [0, 1]);
+        let (_, Listing { lines, cut, spare }) = compare_lines(&a, &d, &b, &d);
+        assert_eq!(spare, [2, 6]);
+        assert_eq!(lines[1], "[L] a??.txt");
+        assert_eq!(lines[2], "  폴더: /one?/dir");
+        assert_eq!(lines[5], "[R] b");
+        assert_eq!(lines[6], "  폴더: /two");
+        assert_eq!(cut, [1, 2, 5, 6]);
     }
 }
