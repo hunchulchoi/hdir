@@ -196,6 +196,8 @@ source /path/to/hdir/shell/hdir.fish
 - **그 밖의 터미널**(위 목록에 없는 터미널, tmux 안, 지원을 알리지 않는 ssh 접속 등): 수정 키만 눌린 것을 알 수 없으므로, **아무 동작도 묶여 있지 않은 Alt+키 / Ctrl+키**를 누르면 같은 목록이 뜹니다. 다음 키를 누를 때까지 떠 있고, Esc는 목록만 닫으며, 다른 키는 목록을 닫고 평소대로 처리됩니다.
 - **설정**: `config.toml`의 `[ui] keyboard_enhancement`는 `"auto"`(기본), `true`, `false`입니다. `auto`는 환경 변수로 알아볼 수 있는 터미널(kitty, WezTerm, Ghostty, foot)에서만 켜고, tmux·screen 안이나 알 수 없는 터미널에서는 터미널에 아무것도 묻지 않으므로 시작이 느려지지 않습니다. `true`는 어떤 터미널이든 지원 여부를 물어 보고(응답이 없으면 최대 2초 기다림) 켭니다. `false` 또는 환경 변수 `HDIR_NO_KEYBOARD_ENHANCEMENT=1`이면 끕니다(옛 방식 그대로, 목록은 위의 "묶이지 않은 키" 방식으로만 뜸). **지원되는 터미널에서 글자 입력(한글·AltGr·조합 문자)이 이상하면 `keyboard_enhancement = false`로 끄세요.** SIGTERM·SIGHUP·SIGINT로 끝나도 터미널 설정은 원래대로 되돌립니다. 단 편집기·셸 같은 외부 프로그램이 떠 있는 동안의 SIGINT(Ctrl+C 포함)는 그 프로그램의 것으로 보고 hdir는 무시하므로, 그때 hdir를 끝내려면 SIGTERM을 보내세요. 시작할 때 이미 무시 상태였던 신호(`(hdir &)`, 런처)는 그대로 둡니다.
 
+With the Korean input source on, a command key arrives as Hangul: hdir then runs and answers nothing and says so in a small box (Ctrl/Alt chords with a jamo work as the Latin chord; where text is typed, Hangul is text). `hangul_notice = false` turns the box off.
+
 Hold Alt or Ctrl alone for about half a second and a list of the keys that use it opens at the bottom of the screen ("Alt+M System monitor" ...); release to close it, or press a key with it held and that key runs as usual. The function-key bar shows the Alt+F1..F10 (Ctrl+F1..F10) labels meanwhile. "Hold to show" needs a terminal that reports modifier-only keys (kitty keyboard protocol: kitty, WezTerm, Ghostty, foot) or the `hdir-gui` window. In every other terminal, pressing an Alt+key or Ctrl+key that has no binding opens the same list instead; it stays until the next key (Esc only closes it; any other key closes it and is handled as usual). It never opens while typing into the command line, filter, dialogs, the palette or the help search. `[ui] keyboard_enhancement` is `"auto"` (default: only kitty, WezTerm, Ghostty and foot, never in tmux or screen, nothing is asked so startup is not slowed), `true` (ask any terminal; waits up to 2 s for an answer) or `false`; `HDIR_NO_KEYBOARD_ENHANCEMENT=1` also turns it off. If typing misbehaves in a supported terminal (IME, AltGr, composed characters), set `keyboard_enhancement = false`.
 
 ### 리더 키 (`\`)
@@ -228,6 +230,8 @@ F키가 듣지 않는 터미널(아래 macOS 참고)을 위해 맨 위 메뉴의
 | `x` ▸ 도구 | `m` 모니터, `d` 디스크 사용량, `j` 다운로드 정리, `l` 로그 따라가기, `c` 파일 비교, `r` 폴더 비교, `s` 체크섬, `v` 체크섬 비교, `p` 압축, `i` IDE, `t` 터미널, `x` 실행 권한, `y` 심볼릭 링크, `n` 새 파일, `f` 이 폴더 정리, `o` 권한(chmod), `w` 소유자(chown) | `r` ▸ 원격 | `l` 왼쪽 패널 연결, `r` 오른쪽 패널 연결 |
 
 휴지통 보기: `5` 복원, `7` 비우기, `8` 영구 삭제, `0` 종료(F키), `r` 복원, `d` 영구 삭제, `e` 비우기, `a` 전체 선택, `s` 선택 토글, `+` 오래된 항목 선택, `o` 최신순/크기순, `q` 빠른 보기, `j` 작업 목록, `x` 휴지통 닫기, `Q` 이동 없이 종료. 뷰어: `1` 도움말, `3` 닫기, `4` 편집, `0` 닫기(F키), `/` 검색, `n` 다음, `f` 필터, `e` 편집, `m` 마크다운 원문/서식, `j` JSON, `t` 맨 위, `b` 맨 아래, `?` 도움말, `x` 닫기.
+
+**한글 입력 상태**: 명령 키를 받는 곳에 한글이 들어오면(`ㅇ`, `ㅂ`, `가` 등) 아무것도 실행·응답하지 않고 안내 창을 띄웁니다. 영문으로 바꿔 다시 누르면 됩니다(Esc·Enter·Space는 창만 닫고, 다른 키는 창을 닫고 그대로 동작합니다. 확인 창 위에서는 닫기만 합니다). 글자를 입력하는 곳과, 글자가 필터를 여는 창(Docker·서비스·프로세스·포트)에서는 한글이 그대로 글자입니다. Ctrl/Alt와 함께 온 자모는 같은 자리의 영문 조합으로 동작합니다. 설정 파일에 한글 키를 묶었으면 그 설정을 따릅니다. 끄려면 `hangul_notice = false`.
 
 #### 다른 화면의 메뉴
 
@@ -451,7 +455,7 @@ PowerShell에서는:
 - 첫 단어가 별칭 이름과 같으면(`git` = `git --no-pager`, `ls` = `ls -Force`, `mkdir` = `mkdir -Force`) 별칭이 가린 원래 명령(별칭·함수·프로그램)을 부릅니다.
 - 파이프 입력(`'a','foo' | fs foo`, `fs` = `findstr /i`)은 명령이 하나일 때 그 명령에 넘깁니다. 입력을 먼저 모두 모은 뒤 넘기므로 끝없이 나오는 입력(`yes | x`)은 쓸 수 없습니다. `;`·`|`·`&`·`#`·줄바꿈·`{}`가 든 여러 부분짜리 명령은 입력을 넘기지 않습니다. 별칭 두 개가 서로를 부르면 끝없이 돌므로 만들지 마세요.
 
-작업 대기열(Alt+J, F9 메뉴 `작업 목록`): 복사(F5)·이동(F6)·삭제(F8, 로컬)·압축 풀기·폴더 비교 복사·원격 전송처럼 오래 걸리는 작업은 한 번에 하나씩, 확인한 순서대로 실행됩니다. 작업이 도는 중에 다음 작업을 확인하면 `대기열에 넣음: 복사 (앞에 N개, 대기 M번째)`라고 알리고 차례를 기다립니다. 상태 줄에는 도는 작업의 진행률과 함께 `· 대기 N`, 끝난 작업 중 실패·취소가 있으면 `· 문제 N`이 붙습니다. 폴더 읽기·미리보기·검색처럼 작게 자주 바뀌는 일은 이 대기열에 들어가지 않습니다. 목록(Alt+J)에는 작업마다 번호, 상태(대기·실행 중 N%·질문 대기·완료·실패·취소), 종류, 원본 → 대상이 나옵니다. ↑↓ PageUp/PageDown Home/End로 움직이고, Delete(또는 `x`)는 커서의 작업 하나만 취소하며(대기 중이면 목록에서 빠지고, 실행 중이면 지금처럼 중단하고 부분 파일을 지움; 로컬 삭제는 시작한 뒤에는 취소할 수 없음), `c`는 끝난 작업을 지우고, Esc·Enter·`q`·Alt+J는 닫습니다. 끝난 작업은 최대 20개까지 목록에 남고(성공한 것부터 밀려남) 닫으면 비워집니다. 커서 줄의 실패·취소 이유는 상태 줄에 나옵니다. 압축 만들기, 권한·소유자 바꾸기와 링크 만들기, 체크섬 계산은 줄을 서지 않지만 도는 동안에는 이 목록에 번호 없이(`-`) 나오고, 같은 키로 하나만 취소할 수 있습니다(패널의 Esc는 파일 작업을 먼저 취소). 키는 `[keys.bind]`의 `job_list`로 바꿀 수 있습니다.
+작업 대기열(Alt+J, F9 메뉴 `작업 목록`): 복사(F5)·이동(F6)·삭제(F8, 로컬)·압축 풀기·폴더 비교 복사·원격 전송처럼 오래 걸리는 작업은 한 번에 하나씩, 확인한 순서대로 실행됩니다. 작업이 도는 중에 다음 작업을 확인하면 `대기열에 넣음: 복사 (앞에 N개, 대기 M번째)`라고 알리고 차례를 기다립니다. 상태 줄에는 도는 작업의 진행률과 함께 `· 대기 N`, 끝난 작업 중 실패·취소가 있으면 `· 문제 N`이 붙습니다. 폴더 읽기·미리보기·검색처럼 작게 자주 바뀌는 일은 이 대기열에 들어가지 않습니다. 목록(Alt+J)에는 작업마다 번호, 상태(대기·실행 중 N%·질문 대기·완료·실패·취소), 종류, 원본 → 대상이 나옵니다. ↑↓ PageUp/PageDown Home/End로 움직이고, Delete(또는 `x`)는 커서의 작업 하나만 취소하며(대기 중이면 목록에서 빠지고, 실행 중이면 지금처럼 중단하고 부분 파일을 지움; 로컬 삭제는 시작한 뒤에는 취소할 수 없음), `c`는 끝난 작업을 지우고(커서가 있던 줄이 지워지면 아무 작업도 고르지 않은 상태가 되어, ↑↓로 고르기 전에는 Delete·`x`가 아무것도 취소하지 않음), Esc·Enter·`q`·Alt+J는 닫습니다. 끝난 작업은 최대 20개까지 목록에 남고(성공한 것부터 밀려남. 뒤의 삭제를 막는 실패한 대기열 작업 20개로 꽉 찬 때에는 새로 끝난 작업 하나가 더 남음) 닫으면 비워집니다. 커서 줄의 실패·취소 이유는 상태 줄에 나옵니다. 압축 만들기, 권한·소유자 바꾸기와 링크 만들기, 체크섬 계산은 줄을 서지 않지만 도는 동안에는 이 목록에 번호 없이(`-`) 나오고, 같은 키로 하나만 취소할 수 있습니다(패널의 Esc는 파일 작업을 먼저 취소). 끝나면 다른 작업처럼 결과(완료·일부 못함·실패·취소)가 목록에 남고, 커서를 두면 상태 줄에 결과나 이유가 다시 나옵니다. 키는 `[keys.bind]`의 `job_list`로 바꿀 수 있습니다.
 
 - 대기 중인 작업은 확인할 때의 경로·대상·원격 서버를 그대로 쓰며 그 뒤의 패널 이동에 영향받지 않습니다. 차례가 와서 시작할 때 원본이 아직 확인 때와 같은 종류(파일·폴더·링크)인지 다시 보고, 없어졌거나 다른 종류로 바뀐 항목은 건드리지 않고 `없어져서 건너뜀`·`바뀌어서 건너뜀`으로 알립니다(복사·이동은 내용만 바뀐 파일을 그대로 처리). 대기했던 삭제는 파일이면 크기·수정 시각까지 확인 때와 같아야 하며(폴더는 종류만 봄: 안에서 무언가를 옮긴 뒤 폴더를 지우는 것은 됨) 다르면 지우지 않고 `확인한 뒤 바뀌어서 지우지 않음`으로 알립니다. 확인할 때 선택했던 항목은 선택에서 빠지고, 작업이 실패·취소되거나 일부를 못 하면 패널이 아직 그 폴더이고 다른 선택이 없을 때만 다시 선택됩니다. 그래서 앞 작업이 지운 폴더를 쓰는 다음 작업은 손으로 같은 순서로 한 것과 같이 오류로 끝납니다.
 - 앞 작업이 실패·취소되거나, 건너뜀·일부 실패가 있는 채 끝나도(목록에 `완료·N개 못함`) 대기열은 멈추지 않습니다. 다만 그 작업과 같은 경로(안팎 포함; `..`·링크를 푼 실제 위치로도 비교하고, macOS·Windows는 대소문자를 구분하지 않으며, 아직 못 풀었거나 풀지 못하면 겹치는 것으로 봄)를 지우거나 옮기려고 확인 뒤에 기다리던 작업은 하지 않고 건너뜁니다(`앞 작업이 온전히 끝나지 않아 실행하지 않음`). 이 보류는 연쇄로 이어집니다(보류된 이동 뒤에서 같은 경로를 지우려던 삭제도 보류). 이미 끝나 목록에 남은 문제 작업과 겹치는 삭제(원격 영구 삭제는 같은 서버일 때)는 한 번 더 `그래도 지우시겠습니까?`로 묻고 기본 선택은 `취소`입니다(Enter를 두 번 눌러도 통과하지 않음). 원격 영구 삭제의 이 질문은 빨간 `삭제` / `취소` 창이라 위의 영구 삭제 확인 창과 같은 키 규칙을 따릅니다(`y`는 고르기만, 직후의 Enter는 무시). 링크로 돌아가는 경로는 지우는 작업이 시작할 때 푼 실제 위치로 다시 보아 막고 이유를 알립니다.
@@ -699,6 +703,9 @@ auto_refresh = true
 
 # 시작 화면: true(기본), false면 띄우지 않음
 splash = true
+
+# 명령 키 자리에 한글이 들어오면 안내 창: true(기본), false면 띄우지 않음
+hangul_notice = true
 
 # 닫았다가 다시 열 때 마지막 위치로: "gui"(기본, hdir-gui 창만), true(터미널의 오른쪽 패널도), false(안 함)
 restore = "gui"

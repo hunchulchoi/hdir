@@ -31,9 +31,20 @@ pub enum Kind {
     /// Delete for good, skipping the trash (never waits in the line: it is
     /// refused while anything else runs or waits).
     Purge,
+    /// The kinds below run beside the queue: they neither wait in it nor
+    /// hold it up, and are only listed in it once over ([`Queue::record`]).
+    Archive,
+    /// A permission or owner change, or a link being made.
+    Perm,
+    Checksum,
 }
 
 impl Kind {
+    /// Runs beside the queue: no number, and no "from → to".
+    pub fn beside(self) -> bool {
+        matches!(self, Kind::Archive | Kind::Perm | Kind::Checksum)
+    }
+
     pub fn label(self) -> &'static str {
         use crate::i18n::t;
         match self {
@@ -43,6 +54,9 @@ impl Kind {
             Kind::Sync => t("비교 복사", "Sync"),
             Kind::Trash => t("삭제", "Delete"),
             Kind::Purge => t("영구 삭제", "Delete for good"),
+            Kind::Archive => t("압축", "Archive"),
+            Kind::Perm => t("권한·링크", "Perm/link"),
+            Kind::Checksum => t("체크섬", "Checksum"),
         }
     }
 }
@@ -301,6 +315,9 @@ pub struct Job<P> {
     pub undone: usize,
     /// The list showed this finished job (see [`Queue::mark_seen`]).
     pub seen: bool,
+    /// Ended short of its end with nothing gone wrong (see
+    /// [`Queue::not_a_problem`]).
+    harmless: bool,
     spec: Option<P>,
 }
 
@@ -370,6 +387,7 @@ impl<P> Queue<P> {
             asking: false,
             undone: 0,
             seen: false,
+            harmless: false,
             spec: Some(spec),
         });
         Enqueued { id, ahead }
@@ -528,15 +546,63 @@ impl<P> Queue<P> {
         held
     }
 
-    /// Put a finished job in the list; the list stays bounded.
+    /// List a job that ran beside the queue as finished. `id` is the
+    /// caller's and must not be one the queue hands out; `what` is what it
+    /// worked on, `note` how it ended.
+    pub fn record(
+        &mut self,
+        id: JobId,
+        kind: Kind,
+        what: String,
+        state: State,
+        note: String,
+        undone: usize,
+    ) {
+        self.remember(Job {
+            id,
+            meta: Meta {
+                kind,
+                from: what,
+                ..Meta::default()
+            },
+            state,
+            progress: Progress::default(),
+            note: Some(note),
+            waited: false,
+            asking: false,
+            undone,
+            seen: false,
+            harmless: false,
+            spec: None,
+        });
+    }
+
+    /// A finished job that is listed but not counted as a problem: another
+    /// request took its place, nobody cancelled it and nothing failed.
+    pub fn not_a_problem(&mut self, id: JobId) {
+        if let Some(j) = self.past.iter_mut().find(|j| j.id == id) {
+            j.harmless = true;
+        }
+    }
+
+    /// Put a finished job in the list; the list stays bounded. The new one
+    /// always stays. Of the others the successful ones go first, then what
+    /// ran beside the queue. A queue job with a problem may still hold a
+    /// delete back: it gives way only to a newer one of its sort, so the
+    /// list may hold one job over the limit.
     fn remember(&mut self, job: Job<P>) {
+        let guards = |j: &Job<P>| !j.meta.kind.beside() && j.state.problem();
+        let new_guards = guards(&job);
         self.past.push_back(job);
         while self.past.len() > HISTORY_CAP {
-            let at = self
-                .past
-                .iter()
-                .position(|j| j.state == State::Done)
-                .unwrap_or(0);
+            let older = || self.past.iter().take(self.past.len() - 1);
+            let at = older()
+                .position(|j| j.state == State::Done || j.harmless)
+                .or_else(|| older().position(|j| j.meta.kind.beside()))
+                .or_else(|| new_guards.then_some(0));
+            let Some(at) = at else {
+                break;
+            };
             self.past.remove(at);
         }
     }
@@ -700,7 +766,10 @@ impl<P> Queue<P> {
 
     /// How many finished jobs ended badly (failed or stopped).
     pub fn problems(&self) -> usize {
-        self.past.iter().filter(|j| j.state.problem()).count()
+        self.past
+            .iter()
+            .filter(|j| j.state.problem() && !j.harmless)
+            .count()
     }
 }
 
@@ -842,6 +911,9 @@ pub fn row_text<P>(j: &Job<P>) -> String {
         }
         s => s.label().to_string(),
     };
+    if j.meta.kind.beside() {
+        return beside_line(&state, j.meta.kind, &j.meta.from);
+    }
     format!(
         "{} {} {} {} → {}",
         fit_width(&format!("#{}", j.id), 4),
@@ -857,25 +929,30 @@ pub fn row_text<P>(j: &Job<P>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beside {
     pub id: JobId,
-    pub kind: &'static str,
+    pub kind: Kind,
     pub what: String,
     pub cancelling: bool,
 }
 
-fn beside_text(b: &Beside) -> String {
+/// A row of a job that has no number and no "from → to".
+fn beside_line(state: &str, kind: Kind, what: &str) -> String {
     use crate::ui::fit_width;
+    format!(
+        "{} {} {} {}",
+        fit_width("-", 4),
+        fit_width(state, 14),
+        fit_width(kind.label(), 10),
+        crate::dialog::middle(what, 46)
+    )
+}
+
+fn beside_text(b: &Beside) -> String {
     let state = if b.cancelling {
         crate::i18n::t("취소 중", "cancelling")
     } else {
         State::Running.label()
     };
-    format!(
-        "{} {} {} {}",
-        fit_width("-", 4),
-        fit_width(state, 14),
-        fit_width(b.kind, 10),
-        crate::dialog::middle(&b.what, 46)
-    )
+    beside_line(state, b.kind, &b.what)
 }
 
 /// The rows of the list, each with whether it is over: the running and the
@@ -1086,6 +1163,46 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_job_is_listed_as_over_and_is_not_live() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
+        q.next_start();
+        q.record(
+            900,
+            Kind::Archive,
+            "my file's 한글.zip".into(),
+            State::Failed,
+            "boom".into(),
+            0,
+        );
+        assert_eq!((q.active(), q.waiting()), (1, 0));
+        assert_eq!(q.running().unwrap().id, a.id);
+        assert_eq!(q.cancel(900), Cancel::NotLive);
+        assert_eq!(q.problems(), 1);
+        let j = q.get(900).unwrap();
+        assert_eq!(j.note.as_deref(), Some("boom"));
+        let line = row_text(j);
+        assert!(line.starts_with("-    "), "{line}");
+        assert!(line.ends_with("my file's 한글.zip"), "{line}");
+        // it names no paths: it holds no delete back
+        assert!(q.finished_problem_on(&["/a".into()], None).is_none());
+    }
+
+    #[test]
+    fn recorded_jobs_stay_within_the_limit_and_go_before_queued_problems() {
+        let mut q = q();
+        let a = q.enqueue(meta(Kind::Move, &["/a"]), "A");
+        q.next_start();
+        q.finish(a.id, State::Failed, None);
+        for i in 0..HISTORY_CAP * 2 {
+            let id = 900 + i as JobId;
+            q.record(id, Kind::Checksum, "x".into(), State::Failed, "e".into(), 0);
+        }
+        assert_eq!(q.rows().len(), HISTORY_CAP);
+        assert!(q.get(a.id).is_some(), "it may still hold a delete back");
+    }
+
+    #[test]
     fn cancelling_the_running_job_is_left_to_the_caller() {
         let mut q = q();
         let a = q.enqueue(meta(Kind::Copy, &["/a"]), "A");
@@ -1103,6 +1220,48 @@ mod tests {
             b.id,
             "the next job is not affected"
         );
+    }
+
+    /// 20 queued jobs that failed; their ids, oldest first.
+    fn full_of_queued_problems(q: &mut Queue<&'static str>) -> Vec<JobId> {
+        (0..HISTORY_CAP)
+            .map(|i| {
+                let path = format!("/p{i}");
+                let j = q.enqueue(meta(Kind::Move, &[&path]), "p");
+                q.next_start();
+                q.finish(j.id, State::Failed, None);
+                j.id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_record_is_kept_and_no_queued_problem_gives_way_to_it() {
+        for state in [State::Done, State::Failed] {
+            let mut q = q();
+            let guards = full_of_queued_problems(&mut q);
+            for id in [900, 901, 902] {
+                q.record(id, Kind::Checksum, "x".into(), state, "n".into(), 0);
+                assert!(q.get(id).is_some(), "{state:?}: the new one is shown");
+                // one over the limit at most
+                assert_eq!(q.rows().len(), HISTORY_CAP + 1);
+                assert!(guards.iter().all(|g| q.get(*g).is_some()));
+            }
+        }
+        // a queued job that went well is the same
+        let mut q = q();
+        let guards = full_of_queued_problems(&mut q);
+        let ok = q.enqueue(meta(Kind::Copy, &["/ok"]), "ok");
+        q.next_start();
+        q.finish(ok.id, State::Done, None);
+        assert!(q.get(ok.id).is_some() && q.get(guards[0]).is_some());
+        // a newer queued problem takes the oldest one's place, as ever
+        let bad = q.enqueue(meta(Kind::Copy, &["/bad"]), "bad");
+        q.next_start();
+        q.finish(bad.id, State::Failed, None);
+        assert_eq!(q.rows().len(), HISTORY_CAP);
+        assert!(q.get(guards[0]).is_none() && q.get(guards[1]).is_some());
+        assert!(q.get(ok.id).is_none() && q.get(bad.id).is_some());
     }
 
     #[test]

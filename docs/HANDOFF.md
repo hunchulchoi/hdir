@@ -22,14 +22,14 @@ Mdir 스타일 듀얼 패널 TUI 파일 관리자 (Rust + Ratatui). 원 구상 `
 | `.env` (리포 루트, git 무시) | `PLANE_PROJECT=2574e50f-48e1-473e-9f73-4823cd87aee0` — 새 서버에 직접 만들 것 |
 | Plane CLI | `plane` (`~/.local/bin/plane`), 설정 `~/.config/plane` 에 `PLANE_BASE_URL=https://plane.devfor.link`, `PLANE_WORKSPACE=zodiac`, API 키. 봇 계정(codex bot)으로 동작. Python 3을 쓰므로 `unknown url type: https`가 나오면 그 Python의 `ssl`(Homebrew `openssl@3`)을 확인 |
 | GitHub CLI | `gh auth login` (repo scope) |
-| SSH | `choi@stage.devfor.link` (Linux 테스트 + 원격 패널 실서버), `win11.dgst` (Windows 테스트, 기본 셸 PowerShell 7). 새 서버의 공개키를 두 서버에 등록해야 함 |
+| SSH | `choi@stage.devfor.link` (Linux 테스트 + 원격 패널 실서버), `choi@amd5500u-book` (Windows 테스트, 기본 셸 PowerShell 5.1), `win11.dgst` (Windows 예비). 새 서버의 공개키를 세 곳에 등록해야 함 |
 | 선택 | `zsh`, `bash` (셸 통합 테스트), `fish` (미설치 시 건너뜀) |
 
 확인 명령:
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 scripts/plane.sh status | head
-ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes win11.dgst 'echo ok'
+ssh -o BatchMode=yes choi@stage.devfor.link true && ssh -o BatchMode=yes choi@amd5500u-book 'echo ok'
 ```
 
 ## 3. 작업 방식 (CLAUDE.md 요약)
