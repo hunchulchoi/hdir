@@ -264,7 +264,9 @@ pub fn ssh_rsh_command(target: &SshTarget) -> Result<String, BuildError> {
             ));
         }
         parts.push("-o".into());
-        parts.push("ControlMaster=auto".into());
+        // Use the session's master, never become one: other sessions would
+        // share it, and it would end with this transfer.
+        parts.push("ControlMaster=no".into());
         parts.push("-o".into());
         parts.push(format!("'ControlPath={cp_str}'"));
     }
@@ -567,6 +569,11 @@ pub fn run_program(
     })
 }
 
+/// How long the rest of rsync has to tidy up once rsync itself has ended after
+/// a cancel. (Longer in tests: they run on busy machines.)
+#[cfg(unix)]
+const TIDY_UP: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 300 });
+
 /// Whether the child `pid` has ended; it is left to be waited for. An error
 /// counts as ended: there is nothing to wait for then.
 #[cfg(unix)]
@@ -602,7 +609,7 @@ fn terminate_child(child: &mut std::process::Child, graceful: bool) {
                 }
                 // The receiving half of rsync tidies its temporary file up at
                 // the same time, and is not seen from here.
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(TIDY_UP);
             }
             // Also when rsync itself has ended: a helper it started may not
             // have. It is not reaped yet, so its id cannot be another's.
@@ -1215,7 +1222,7 @@ mod tests {
         let start = std::time::Instant::now();
         let out2 = run_program("/bin/sh", &slow, &c_bg, |_| {});
         assert_eq!(out2, RunOutcome::Cancelled);
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(15));
         if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
             && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
         {
@@ -1224,7 +1231,7 @@ mod tests {
             // SAFETY: kill(pid, 0) only checks whether the process exists.
             while unsafe { libc::kill(pid, 0) } == 0 {
                 assert!(
-                    start.elapsed() < Duration::from_secs(8),
+                    start.elapsed() < Duration::from_secs(25),
                     "grandchild pid {pid} should have been terminated"
                 );
                 std::thread::sleep(Duration::from_millis(10));

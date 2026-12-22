@@ -3570,6 +3570,54 @@ impl<'a> Seen<'a> {
     }
 }
 
+/// What tells a whole copy from a broken one, of the items `names` in `dir`:
+/// a file's size and its time in seconds (older rsyncs send no more), None for
+/// a link. Folders are left out. One listing, however many names there are.
+fn stamps(
+    side: &Side,
+    dir: &Path,
+    names: &std::collections::HashSet<OsString>,
+) -> Option<std::collections::HashMap<OsString, Option<(u64, u64)>>> {
+    let (entries, _) = match side {
+        Side::Local => crate::panel::read_listing(dir, true),
+        Side::Remote(s) => s.list(dir, true),
+    }
+    .ok()?;
+    let of = |e: crate::panel::Entry| {
+        let what = match e.kind {
+            crate::panel::EntryKind::File => {
+                let since = e.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                Some((e.size, since.as_secs()))
+            }
+            crate::panel::EntryKind::Symlink { .. } => None,
+            _ => return None,
+        };
+        names.contains(&e.os_name).then_some((e.os_name, what))
+    };
+    Some(entries.into_iter().filter_map(of).collect())
+}
+
+/// Which of `names` are at the destination as whole copies after a run that
+/// did not end well. With `--partial` rsync leaves a file that failed its
+/// check under its final name, filled up to the full size; only the time of
+/// the source is not given to it. What cannot be told does not count: folders,
+/// and everything when a side does not answer.
+fn arrived(
+    spec: &TransferSpec,
+    names: &std::collections::HashSet<OsString>,
+) -> std::collections::HashSet<OsString> {
+    let whole = || {
+        if names.is_empty() {
+            return None;
+        }
+        let from = stamps(&spec.src, &spec.src_dir, names)?;
+        let mut to = stamps(&spec.dst, &spec.dest_dir, names)?;
+        to.retain(|n, stamp| from.get(n) == Some(stamp));
+        Some(to.into_keys().collect())
+    };
+    whole().unwrap_or_default()
+}
+
 /// Names that are one name on a disk that ignores case or the way a letter is
 /// composed (APFS): one would overwrite the other.
 fn fold_together(names: &[OsString]) -> bool {
@@ -3708,39 +3756,19 @@ fn try_rsync_with_bin(
         }
         ctl.is_cancelled()
     });
-    // A name in the output is no proof that the item has arrived.
+    // After an incomplete run a name in the output is no proof that the item
+    // has arrived.
     let cancelled = matches!(outcome, RunOutcome::Cancelled);
-    let completed = seen.completed(cancelled);
-    let mut reachable = true;
-    let mut arrived = |name: &std::ffi::OsStr, src: &Path| match &outcome {
-        // None of the items was there before, and rsync gives a file its name
-        // once it is complete: what is there now has arrived. Only a folder
-        // may lack something. When the server does not answer, it is not
-        // asked again, and nothing more counts.
-        RunOutcome::Partial { .. } => {
-            let there = match reachable {
-                true => kind(&spec.dst, &spec.dest_dir.join(name)),
-                false => return false,
-            };
-            reachable = there.is_ok();
-            there == Ok(Kind::Other)
-        }
-        // A cancel has to end soon: only the local side is asked, for what is
-        // no folder.
-        RunOutcome::Cancelled => {
-            let local = match dir {
-                Direction::Upload => src.to_path_buf(),
-                Direction::Download => dest_dir.join(name),
-            };
-            kind(&Side::Local, &local) == Ok(Kind::Other)
-        }
-        _ => true,
-    };
+    let mut completed = seen.completed(cancelled);
+    if cancelled || matches!(outcome, RunOutcome::Partial { .. }) {
+        let there = arrived(spec, &completed);
+        completed.retain(|n| there.contains(n));
+    }
     let done_sources: Vec<PathBuf> = spec
         .names
         .iter()
         .zip(&sources)
-        .filter(|(n, s)| completed.contains(*n) && arrived(n, s))
+        .filter(|(n, _)| completed.contains(*n))
         .map(|(_, s)| s.clone())
         .collect();
     for s in &done_sources {
@@ -10500,10 +10528,9 @@ mod rsync_transfer_tests {
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("dst");
         fs::create_dir(&dst).unwrap();
-        let cmd = FakeCmd::new(|_| CmdOutput {
-            code: Some(0),
-            stdout: b"rsync  version 3.2.7  protocol version 31\n".to_vec(),
-            stderr: Vec::new(),
+        let cmd = FakeCmd::new(|argv| match argv.join(" ").contains("find .") {
+            true => listing(&[("a.txt", 0, 1000), ("b.txt", 5, 1000)]),
+            false => said(0, VERSION),
         });
         let sess = fake_session(cmd);
         let mk_spec = || TransferSpec {
@@ -10539,7 +10566,7 @@ mod rsync_transfer_tests {
         let rs23 = write_script(
             tmp.path(),
             "rsync23",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nfor d; do :; done; touch \"$d/a.txt\"\nprintf 'a.txt\\n'\necho 'permission denied: b.txt' >&2\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'rsync  version 3.2.7'; exit 0; fi\nfor d; do :; done; touch -d @1000 \"$d/a.txt\"\nprintf 'a.txt\\n'\necho 'permission denied: b.txt' >&2\nexit 23\n",
         );
         let spec23 = mk_spec();
         let r23 = route(&spec23).unwrap();
@@ -10596,6 +10623,23 @@ mod rsync_transfer_tests {
         try_rsync_with_bin(&spec, &r, &mut TestCtl::new(), bin.as_os_str(), false)
     }
 
+    /// What the server's listing says of `files`: name, size, time.
+    fn listing(files: &[(&str, u64, u64)]) -> CmdOutput {
+        let row = |(n, size, time): &(&str, u64, u64)| match n.strip_suffix('/') {
+            Some(n) => format!("d\t{size}\t{time}.25\t755\td\t{n}\0"),
+            None => format!("f\t{size}\t{time}.25\t644\tf\t{n}\0"),
+        };
+        said(0, &files.iter().map(row).collect::<String>())
+    }
+
+    /// `name` in `dir` with `size` bytes and the time `secs`.
+    fn put(dir: &Path, name: &str, size: usize, secs: u64) {
+        let f = fs::File::create(dir.join(name)).unwrap();
+        f.set_len(size as u64).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
     fn said(code: i32, out: &str) -> CmdOutput {
         CmdOutput {
             code: Some(code),
@@ -10605,7 +10649,50 @@ mod rsync_transfer_tests {
     }
 
     #[test]
-    fn a_folder_cut_off_by_a_disconnect_is_not_reported_as_copied() {
+    fn after_an_incomplete_download_only_whole_files_are_reported_as_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        // what rsync leaves: `short` and `filled` failed their check
+        let from = tmp.path().join("from");
+        fs::create_dir(&from).unwrap();
+        put(&from, "whole", 9, 1000);
+        put(&from, "short", 4, 1000);
+        put(&from, "filled", 9, 777_000);
+        put(&from, "last", 9, 1000);
+        fs::create_dir(from.join("dir")).unwrap();
+        let names = ["whole", "short", "filled", "dir", "last"];
+        let script = format!(
+            "cp -Rp {}/* \"$d\"; for n in whole short filled dir/ dir/x last; do echo $n; done; exit 23",
+            from.display()
+        );
+        let on_server = [
+            ("whole", 9, 1000),
+            ("short", 9, 1000),
+            ("filled", 9, 1000),
+            ("dir/", 0, 1000),
+            ("last", 9, 1000),
+        ];
+        let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = Arc::clone(&lists);
+        let rep = download(tmp.path(), &dst, &names, &script, move |line| {
+            if line.contains("find .") {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return listing(&on_server);
+            }
+            said(0, "1:2")
+        })
+        .unwrap();
+        assert_eq!(
+            rep.done_sources,
+            ["/srv/whole", "/srv/last"].map(PathBuf::from)
+        );
+        assert_eq!((rep.copied, rep.partial), (2, 3));
+        assert_eq!(lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nothing_counts_after_an_incomplete_run_when_the_server_does_not_answer() {
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("dst");
         fs::create_dir(&dst).unwrap();
@@ -10614,12 +10701,14 @@ mod rsync_transfer_tests {
             &dst,
             &["a.txt", "dir"],
             "touch \"$d/a.txt\"; mkdir \"$d/dir\"; echo a.txt; echo dir/; echo dir/x; exit 23",
-            // the server is gone when asked what `dir` is
-            |line| said(if line.contains("cd --") { 0 } else { 255 }, "1:2"),
+            |line| match line.contains("find .") {
+                true => said(255, ""),
+                false => said(0, "1:2"),
+            },
         )
         .unwrap();
-        assert_eq!(rep.done_sources, [PathBuf::from("/srv/a.txt")]);
-        assert_eq!((rep.copied, rep.partial), (1, 1));
+        assert!(rep.done_sources.is_empty());
+        assert_eq!((rep.copied, rep.partial), (0, 2));
     }
 
     #[test]
@@ -10707,9 +10796,9 @@ mod rsync_transfer_tests {
     fn an_upload_the_server_did_not_take_is_not_reported_as_copied() {
         let tmp = tempfile::tempdir().unwrap();
         for n in ["a.txt", "b.txt", "c.txt"] {
-            fs::write(tmp.path().join(n), "x").unwrap();
+            put(tmp.path(), n, 9, 1000);
         }
-        // rsync names all three; only the first is there afterwards
+        // rsync names all three; one arrives, one is broken, one refused
         let bin = write_script(
             tmp.path(),
             "rsync-stand-in",
@@ -10719,17 +10808,16 @@ mod rsync_transfer_tests {
                 tmp.path().join("ran").display()
             ),
         );
-        let ran = tmp.path().join("ran");
         let cmd = FakeCmd::new(move |argv| {
             let line = argv.join(" ");
             if line.contains("rsync --version") {
                 return said(0, VERSION);
             }
-            if !["a.txt", "b.txt", "c.txt"].iter().any(|n| line.contains(n)) {
-                return said(0, "1:2");
+            if line.contains("find .") {
+                return listing(&[("a.txt", 9, 1000), ("b.txt", 9, 777_000)]);
             }
-            let there = ran.exists() && line.contains("a.txt");
-            said(if there { IS_OTHER } else { NOT_THERE }, "")
+            let item = ["a.txt", "b.txt", "c.txt"].iter().any(|n| line.contains(n));
+            said(if item { NOT_THERE } else { 0 }, "1:2")
         });
         let spec = TransferSpec {
             kind: JobKind::Copy,
@@ -10749,5 +10837,78 @@ mod rsync_transfer_tests {
         let rep = rep.unwrap();
         assert_eq!(rep.done_sources, [tmp.path().join("a.txt")]);
         assert_eq!((rep.copied, rep.partial), (1, 2));
+    }
+
+    /// Cancelled as soon as the file `on` is there.
+    struct CancelOn {
+        on: PathBuf,
+        flag: AtomicBool,
+    }
+    impl OpControl for CancelOn {
+        fn on_progress(&mut self, _: u64, _: &Path) {}
+        fn on_item_done(&mut self, _: &Path) {}
+        fn on_conflict(&mut self, _: &Path) -> ConflictAction {
+            ConflictAction::Skip
+        }
+        fn is_cancelled(&self) -> bool {
+            self.on.exists()
+        }
+    }
+    impl TransferCtl for CancelOn {
+        fn started(&mut self, _: Totals) {}
+        fn cancel_flag(&self) -> &AtomicBool {
+            &self.flag
+        }
+    }
+
+    #[test]
+    fn a_cancelled_upload_counts_only_what_the_server_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            put(tmp.path(), n, 9, 1000);
+        }
+        let now = tmp.path().join("now");
+        let bin = write_script(
+            tmp.path(),
+            "rsync-stand-in",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{VERSION}'; exit 0; fi\n\
+                 echo a.txt; echo b.txt; echo c.txt; sleep 0.3; touch {}; exec sleep 30\n",
+                now.display()
+            ),
+        );
+        // `b.txt` was named, and has not arrived
+        let cmd = FakeCmd::new(|argv| {
+            let line = argv.join(" ");
+            if line.contains("rsync --version") {
+                return said(0, VERSION);
+            }
+            if line.contains("find .") {
+                return listing(&[("a.txt", 9, 1000)]);
+            }
+            let item = ["a.txt", "b.txt", "c.txt"].iter().any(|n| line.contains(n));
+            said(if item { NOT_THERE } else { 0 }, "1:2")
+        });
+        let spec = TransferSpec {
+            kind: JobKind::Copy,
+            src: Side::Local,
+            src_dir: tmp.path().to_path_buf(),
+            names: ["a.txt", "b.txt", "c.txt"].map(OsString::from).to_vec(),
+            dst: Side::Remote(fake_session(cmd)),
+            dest_dir: PathBuf::from("/srv/in"),
+            trash: Arc::new(crate::trash::FakeTrash::new()),
+            rsync: RsyncConfig {
+                enabled: true,
+                ..RsyncConfig::default()
+            },
+        };
+        let r = route(&spec).unwrap();
+        let mut ctl = CancelOn {
+            on: now,
+            flag: AtomicBool::new(false),
+        };
+        let rep = try_rsync_with_bin(&spec, &r, &mut ctl, bin.as_os_str(), false).unwrap();
+        assert_eq!(rep.outcome, OpOutcome::Cancelled);
+        assert_eq!(rep.done_sources, [tmp.path().join("a.txt")]);
     }
 }
