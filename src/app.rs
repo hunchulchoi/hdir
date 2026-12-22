@@ -10384,6 +10384,13 @@ impl App {
                         }
                     }
                     // the old pane's worker stops as it is dropped
+                    // too many stopped local workers still hang (a mount that
+                    // does not answer): another would only add to them
+                    _ if session.is_none()
+                        && let Some(why) = crate::follow_src::local_blocked() =>
+                    {
+                        self.status = Some(why.into());
+                    }
                     _ => {
                         self.du = None;
                         self.monitor = None;
