@@ -308,16 +308,20 @@ pub fn chown(
     run_runs(s, &refs, cancel, |r| chown_cmd(spec, recursive, r))
 }
 
-/// `ln -s -- <target> <link_path>` on a remote Unix host.
-pub fn symlink(s: &RemoteSession, target: &Path, link_path: &Path) -> Result<(), String> {
-    run_ok(
-        s,
-        &symlink_cmd(
-            &remote_bytes(target.as_os_str()),
-            &remote_bytes(link_path.as_os_str()),
-        ),
-    )
-    .map(|_| ())
+/// `ln -s -- <target> <link_path>` on a remote Unix host; `cancel` stops
+/// waiting for it (the server may still make it).
+pub fn symlink(
+    s: &RemoteSession,
+    target: &Path,
+    link_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let cmd = symlink_cmd(
+        &remote_bytes(target.as_os_str()),
+        &remote_bytes(link_path.as_os_str()),
+    );
+    let out = s.exec_cancellable(&cmd, cancel).map_err(|e| e.message())?;
+    ok_or_stderr(out).map(|_| ())
 }
 
 /// `cwd` as bytes and `names` as bytes, refusing anything that is not a
@@ -751,12 +755,13 @@ mod tests {
         chmod(&s, 0o755, true, &paths, &go).unwrap();
         chown(&s, "me", true, &paths, &go).unwrap();
         toggle_exec(&s, &paths, &go).unwrap();
-        assert_eq!(f.cancellable.lock().unwrap().len(), 3, "not the 30 s kind");
+        super::symlink(&s, Path::new("a"), Path::new("/srv/l"), &go).unwrap();
+        assert_eq!(f.cancellable.lock().unwrap().len(), 4, "not the 30 s kind");
         // cancelled before it starts: nothing is sent
         let stop = AtomicBool::new(true);
         let e = chmod(&s, 0o755, true, &paths, &stop).unwrap_err();
         assert_eq!(e, crate::session::cancelled_msg());
-        assert_eq!(f.cancellable.lock().unwrap().len(), 3);
+        assert_eq!(f.cancellable.lock().unwrap().len(), 4);
     }
 
     #[test]
