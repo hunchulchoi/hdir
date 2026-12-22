@@ -1697,7 +1697,7 @@ mod tests {
         // ... then everything reported so far is read, for longer than any
         // backend's recheck, and a NEW file must be seen (not only the
         // message the re-registration itself sends)
-        settle(&mut w, QUIET.max(RETRY + ms(1000)));
+        settle(&mut w, RECHECKED);
         wait_changed(&mut w, 1, |n| grow(&dir.join("marker.txt"), n));
     }
 
@@ -1783,6 +1783,13 @@ mod tests {
     } else {
         Duration::from_millis(400)
     };
+
+    /// Silence longer than the time between two looks at the path itself,
+    /// after which a folder that came back is being watched again.
+    #[cfg(not(windows))]
+    const RECHECKED: Duration = RETRY.saturating_add(Duration::from_secs(1));
+    #[cfg(windows)]
+    const RECHECKED: Duration = QUIET;
 
     /// Read messages until `quiet` passes without one (at most [`WAIT`]),
     /// so what a later wait sees is newer than what came before.
