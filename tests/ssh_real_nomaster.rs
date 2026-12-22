@@ -526,7 +526,7 @@ fn follow_tails(cmd: &Arc<dyn Cmd>, target: &SshTarget, file: &str) -> usize {
     // the check's own shell has the file name in its arguments, so the word
     // `tail` is split in the pattern (`[t]ail`); a mktemp name has no regexp
     // characters
-    let script = format!("ps -ax -o args= | grep -c \"[t]ail -n 200 -F -- {file}\"; true");
+    let script = format!("ps -ax -o args= | grep -c \"[t]ail -[cn] [0-9]* -F -- {file}\"; true");
     let out = cmd.run(&exec_argv(target, script.as_bytes()));
     String::from_utf8_lossy(&out.stdout)
         .trim()
