@@ -69,6 +69,13 @@ pub enum Dialog {
         /// Left/Right/Tab go round from the last option to the first (and
         /// back); off, they stop at the ends.
         wrap: bool,
+        /// Not empty: long message lines are made to fit the box, the ones
+        /// listed here cut in the middle and the others wrapped (see
+        /// [`Dialog::cut_lines`]).
+        cut: Vec<usize>,
+        /// With `cut`: the message lines a low screen leaves out first (see
+        /// [`Dialog::spare_lines`]).
+        spare: Vec<usize>,
     },
 }
 
@@ -152,6 +159,8 @@ impl Dialog {
             danger: false,
             last_key_ms: None,
             wrap: true,
+            cut: Vec::new(),
+            spare: Vec::new(),
         }
     }
 
@@ -166,7 +175,28 @@ impl Dialog {
             danger: true,
             last_key_ms: None,
             wrap: true,
+            cut: Vec::new(),
+            spare: Vec::new(),
         }
+    }
+
+    /// The message lines at `lines` (names, paths) are cut in the middle when
+    /// they are too long for the box; the other long lines (digests) wrap, so
+    /// that nothing of them is lost.
+    pub fn cut_lines(mut self, lines: Vec<usize>) -> Self {
+        if let Dialog::Choice { cut, .. } = &mut self {
+            *cut = lines;
+        }
+        self
+    }
+
+    /// The message lines at `lines` are the first to go when a window with
+    /// [`cut_lines`](Self::cut_lines) does not fit the height of the screen.
+    pub fn spare_lines(mut self, lines: Vec<usize>) -> Self {
+        if let Dialog::Choice { spare, .. } = &mut self {
+            *spare = lines;
+        }
+        self
     }
 
     /// The choice stops at its first and last option instead of going round.
@@ -791,6 +821,30 @@ fn plain_plan(
             message,
             options,
             selected,
+            cut,
+            spare,
+            ..
+        } if !cut.is_empty() => {
+            let room = (area.height as usize).saturating_sub(2);
+            let message = fit_message(message, cut, inner_w);
+            let buttons = buttons_lines(options, *selected, base, inner_w, colors);
+            // lower than the buttons: the one Enter takes is what must show
+            let buttons = match options.get(*selected) {
+                Some(o) if buttons.len() > room => {
+                    buttons_lines(std::slice::from_ref(o), 0, base, inner_w, colors)
+                }
+                _ => buttons,
+            };
+            fit_height(message, spare, room.saturating_sub(buttons.len()), inner_w)
+                .into_iter()
+                .map(|m| Line::styled(m, base))
+                .chain(buttons)
+                .collect()
+        }
+        Dialog::Choice {
+            message,
+            options,
+            selected,
             ..
         } => message
             .iter()
@@ -800,6 +854,65 @@ fn plain_plan(
             .collect(),
     };
     (box_w, lines)
+}
+
+/// The rows of each message line in a box `width` wide: those at `cut` cut in
+/// the middle, the others wrapped.
+fn fit_message(message: &[String], cut: &[usize], width: usize) -> Vec<Vec<String>> {
+    message
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if cut.contains(&i) {
+                vec![middle(m, width)]
+            } else {
+                wrap_line(m, width)
+            }
+        })
+        .collect()
+}
+
+/// The rows above the buttons, `room` of them at most: all of `message` and a
+/// blank row. When that is too much, the lines at `spare` go, then the blank
+/// row, then lines from the end, whole (half a digest reads as a digest), with
+/// a row that says so. The first line stays.
+fn fit_height(
+    mut message: Vec<Vec<String>>,
+    spare: &[usize],
+    room: usize,
+    width: usize,
+) -> Vec<String> {
+    let rows = |m: &[Vec<String>]| m.iter().map(Vec::len).sum::<usize>();
+    if rows(&message) + 1 > room {
+        for (i, line) in message.iter_mut().enumerate() {
+            if spare.contains(&i) {
+                line.clear();
+            }
+        }
+    }
+    let total = rows(&message);
+    if total <= room {
+        let blank = (total < room).then(String::new);
+        return message.into_iter().flatten().chain(blank).collect();
+    }
+    let mark = crate::i18n::t("… (줄임)", "… (cut)");
+    let mut out: Vec<String> = Vec::new();
+    for (i, line) in message.into_iter().enumerate() {
+        if i > 0 && out.len() + line.len() + 1 > room {
+            break;
+        }
+        out.extend(line);
+    }
+    if out.len() < room {
+        out.push(mark.to_string());
+    } else {
+        // no row to spare: the mark goes on the end of the last one
+        out.truncate(room);
+        if let Some(last) = out.last_mut() {
+            *last = middle(&format!("{last} …"), width);
+        }
+    }
+    out
 }
 
 /// Draw `dialog` as a centered box over `area` (clearing what is underneath).

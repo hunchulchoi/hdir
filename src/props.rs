@@ -110,6 +110,8 @@ pub struct Facts {
     pub sha256: Option<String>,
     /// Lowercase hex MD5 digest (computed for local files up to [`PROPS_HASH_LIMIT`]).
     pub md5: Option<String>,
+    /// Why there are none: the file changed while it was read.
+    pub hash_note: Option<String>,
     /// MIME type (`file --mime-type` on a server).
     pub mime: Option<String>,
     /// Extended attributes (macOS, Linux; capped).
@@ -298,6 +300,9 @@ pub fn rows(f: &Facts, time: &dyn Fn(SystemTime) -> String) -> Vec<Row> {
     }
     if let Some(h) = &f.md5 {
         put("MD5", h.clone());
+    }
+    if let Some(n) = &f.hash_note {
+        put(t("체크섬", "Checksum"), n.clone());
     }
     if let Some(a) = &f.archive {
         archive_rows(a, &mut put);
@@ -592,6 +597,11 @@ fn sniff(file: std::fs::File, size: u64) -> Option<String> {
 
 /// Read everything about the local `path` (blocking: run it on a worker).
 pub fn collect(path: &Path) -> Result<Facts, String> {
+    collect_with(path, &mut |_| {})
+}
+
+/// [`collect`], telling `hashed` how many bytes the checksum has read.
+fn collect_with(path: &Path, hashed: &mut dyn FnMut(u64)) -> Result<Facts, String> {
     let p = fs_path(path);
     let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
     let kind = kind_of(meta.file_type());
@@ -650,9 +660,14 @@ pub fn collect(path: &Path) -> Result<Facts, String> {
                     Err(why) => f.archive_note = Some(why),
                 }
             }
-            if let Ok(Some(d)) = crate::checksum::hash_small_file(&p, PROPS_HASH_LIMIT) {
-                f.sha256 = Some(d.sha256);
-                f.md5 = Some(d.md5);
+            match crate::checksum::hash_small_file_with(&p, PROPS_HASH_LIMIT, hashed) {
+                Ok(Some(d)) => {
+                    f.sha256 = Some(d.sha256);
+                    f.md5 = Some(d.md5);
+                }
+                Err(e) if crate::checksum::is_unsteady(&e) => f.hash_note = Some(e.to_string()),
+                // too large or unreadable: the rows are left out
+                _ => {}
             }
         }
         _ => {}
@@ -1559,6 +1574,31 @@ mod tests {
             assert_eq!(f.sha256.is_some(), hashed, "{len}");
             assert_eq!(f.md5.is_some(), hashed, "{len}");
         }
+    }
+
+    #[test]
+    fn a_file_that_changes_while_hashed_shows_why_instead_of_a_digest() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("growing.log");
+        std::fs::write(&p, b"abc").unwrap();
+        en(|| {
+            let mut done = false;
+            let f = collect_with(&p, &mut |_| {
+                if !std::mem::replace(&mut done, true) {
+                    let mut o = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+                    o.write_all(b"more").unwrap();
+                }
+            })
+            .unwrap();
+            assert_eq!((&f.sha256, &f.md5), (&None, &None));
+            let rows = rows(&f, &|_| String::new());
+            assert!(
+                rows.iter()
+                    .any(|r| format!("{r:?}").contains("changed while it was read")),
+                "{rows:?}"
+            );
+        });
     }
 
     #[test]

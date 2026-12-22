@@ -85,12 +85,13 @@ struct ChecksumJob {
 
 enum ChecksumResult {
     Single {
-        name: String,
+        source: crate::checksum::Source,
         result: Result<Option<crate::checksum::Digests>, String>,
     },
     Compare {
-        left_name: String,
-        right_name: String,
+        left: crate::checksum::Source,
+        right: crate::checksum::Source,
+        /// The error names the file it is about.
         result: Result<Option<(crate::checksum::Digests, crate::checksum::Digests)>, String>,
     },
 }
@@ -9035,6 +9036,17 @@ impl App {
         Ok((entry.name.clone(), path))
     }
 
+    /// What a result about the file at `path` is shown under.
+    fn checksum_source(name: String, path: &Path) -> crate::checksum::Source {
+        crate::checksum::Source {
+            name,
+            folder: path
+                .parent()
+                .map(crate::platform::shown)
+                .unwrap_or_default(),
+        }
+    }
+
     fn start_checksum_single(&mut self) {
         let (name, path) = match self.cursor_local_file(self.active) {
             Ok(v) => v,
@@ -9047,8 +9059,9 @@ impl App {
             "체크섬 계산 중: {name}… (Esc 취소)",
             "Calculating checksum: {name}… (Esc to cancel)"
         );
+        let source = Self::checksum_source(name, &path);
         self.spawn_checksum(status, move |cancel| ChecksumResult::Single {
-            name,
+            source,
             result: crate::checksum::hash_file(&path, cancel, |_| {}).map_err(|e| e.to_string()),
         });
     }
@@ -9098,20 +9111,28 @@ impl App {
             "양쪽 파일 체크섬 비교 중… (Esc 취소)",
             "Comparing file checksums… (Esc to cancel)",
         );
+        let left = Self::checksum_source(left_name, &left_path);
+        let right = Self::checksum_source(right_name, &right_path);
         self.spawn_checksum(status.into(), move |cancel| {
-            let hash = |path: &Path| {
-                crate::checksum::hash_file(path, cancel, |_| {}).map_err(|e| e.to_string())
-            };
-            let both = || -> Result<Option<_>, String> {
-                let Some(l) = hash(&left_path)? else {
-                    return Ok(None);
-                };
-                Ok(hash(&right_path)?.map(|r| (l, r)))
-            };
+            use crate::checksum::Side;
+            let result = crate::checksum::compare_files(&left_path, &right_path, cancel, |_, _| {});
+            let result = result.map_err(|failed| {
+                let told: Vec<String> = failed
+                    .into_iter()
+                    .map(|(side, e)| {
+                        let (tag, name) = match side {
+                            Side::Left => ("L", &left.name),
+                            Side::Right => ("R", &right.name),
+                        };
+                        format!("[{tag}] {}: {e}", crate::dialog::middle(name, 30))
+                    })
+                    .collect();
+                told.join(" / ")
+            });
             ChecksumResult::Compare {
-                result: both(),
-                left_name,
-                right_name,
+                left,
+                right,
+                result,
             }
         });
     }
@@ -9162,9 +9183,9 @@ impl App {
             }
         };
         match msg {
-            ChecksumResult::Single { name, result } => match result {
+            ChecksumResult::Single { source, result } => match result {
                 Ok(Some(d)) => {
-                    let lines = crate::checksum::single_lines(&name, &d);
+                    let list = crate::checksum::single_lines(&source, &d);
                     let opts = vec![
                         crate::i18n::t("SHA-256 복사", "Copy SHA-256").to_string(),
                         crate::i18n::t("MD5 복사", "Copy MD5").to_string(),
@@ -9174,10 +9195,12 @@ impl App {
                         self,
                         Dialog::choice_with_default(
                             crate::i18n::t("체크섬 (SHA-256 / MD5)", "Checksums (SHA-256 / MD5)"),
-                            lines,
+                            list.lines,
                             opts,
                             0,
-                        ),
+                        )
+                        .cut_lines(list.cut)
+                        .spare_lines(list.spare),
                         PendingAction::Checksum {
                             sha256: d.sha256,
                             md5: d.md5,
@@ -9190,17 +9213,20 @@ impl App {
                         Some(crate::i18n::t("체크섬 계산 취소됨", "Checksum cancelled").into());
                 }
                 Err(e) => {
-                    self.status = Some(crate::tr!("체크섬 계산 실패: {e}", "Checksum failed: {e}"));
+                    let name = crate::dialog::middle(&source.name, 30);
+                    self.status = Some(crate::tr!(
+                        "체크섬 계산 실패: {name}: {e}",
+                        "Checksum failed: {name}: {e}"
+                    ));
                 }
             },
             ChecksumResult::Compare {
-                left_name,
-                right_name,
+                left,
+                right,
                 result,
             } => match result {
                 Ok(Some((l, r))) => {
-                    let (same, lines) =
-                        crate::checksum::compare_lines(&left_name, &l, &right_name, &r);
+                    let (same, list) = crate::checksum::compare_lines(&left, &l, &right, &r);
                     let opts = vec![
                         crate::i18n::t("L SHA-256 복사", "Copy L SHA-256").to_string(),
                         crate::i18n::t("L MD5 복사", "Copy L MD5").to_string(),
@@ -9218,10 +9244,12 @@ impl App {
                         self,
                         Dialog::choice_with_default(
                             crate::i18n::t("체크섬 비교", "Compare checksums"),
-                            lines,
+                            list.lines,
                             opts,
                             2,
-                        ),
+                        )
+                        .cut_lines(list.cut)
+                        .spare_lines(list.spare),
                         PendingAction::Checksum {
                             sha256: l.sha256,
                             md5: l.md5,
@@ -26761,13 +26789,160 @@ mod tests {
             press(&mut app, KeyCode::Esc);
             assert!(cancel.load(Ordering::Relaxed));
             tx.send(ChecksumResult::Single {
-                name: "x".into(),
+                source: crate::checksum::Source {
+                    name: "x".into(),
+                    folder: "/".into(),
+                },
                 result: Ok(None),
             })
             .unwrap();
             assert!(app.tick_checksum());
             assert!(app.dialog.is_none());
             assert!(app.status.as_deref().is_some_and(|s| s.contains("취소됨")));
+        }
+
+        /// The result window of `action` as rows of text at `width` columns.
+        fn drawn(app: &App, width: u16) -> String {
+            drawn_in(app, width, 24)
+        }
+
+        fn drawn_in(app: &App, width: u16, height: u16) -> String {
+            let (dialog, _) = app.dialog.as_ref().expect("no window");
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            term.draw(|f| crate::dialog::render(f, f.area(), dialog))
+                .unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut out = String::new();
+            for y in 0..height {
+                let mut x = 0;
+                while x < width {
+                    let s = buf[(x, y)].symbol();
+                    out.push_str(s);
+                    x += unicode_width::UnicodeWidthStr::width(s).max(1) as u16;
+                }
+                out.push('\n');
+            }
+            out
+        }
+
+        /// Both panels in their own deep folder, on a file there.
+        fn in_deep_folders() -> (TempDir, App) {
+            let (t, mut app) = fixture();
+            for (i, end) in ["왼쪽-it's", "right side"].iter().enumerate() {
+                let dir = t
+                    .path()
+                    .join("a_rather_long_folder_name_to_be_cut_somewhere")
+                    .join("and_another_one_below_it_that_is_long_too")
+                    .join(end);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("app.log"), b"abc").unwrap();
+                app.panels[i].cwd = dir;
+                app.panels[i].reload();
+                app.panels[i].cursor = app.panels[i]
+                    .entries
+                    .iter()
+                    .position(|e| e.name == "app.log")
+                    .unwrap();
+            }
+            (t, app)
+        }
+
+        #[test]
+        fn a_result_shows_the_folder_and_whole_digests_at_60_and_100_columns() {
+            const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            for action in [Action::Checksum, Action::CompareChecksum] {
+                let (_t, mut app) = in_deep_folders();
+                app.panel_action(action);
+                wait_checksum(&mut app);
+                for width in [60, 100] {
+                    let text = drawn(&app, width);
+                    println!("{text}");
+                    assert!(text.contains("왼쪽-it's"), "{width}: {text}");
+                    assert!(text.contains('…'), "{width}: {text}");
+                    if action == Action::CompareChecksum {
+                        assert!(text.contains("right side"), "{width}: {text}");
+                    }
+                    let joined: String =
+                        text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    assert!(joined.contains(SHA), "{width}: {text}");
+                    assert!(text.contains("[ 닫기 ]"), "{width}: {text}");
+                }
+                match app.dialog.take() {
+                    Some((_, PendingAction::Checksum { sha256, .. })) => assert_eq!(sha256, SHA),
+                    other => panic!("unexpected dialog: {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn the_buttons_and_the_verdict_stay_on_low_screens() {
+            const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            for action in [Action::Checksum, Action::CompareChecksum] {
+                let (_t, mut app) = in_deep_folders();
+                app.panel_action(action);
+                wait_checksum(&mut app);
+                let compare = action == Action::CompareChecksum;
+                for (width, height) in [(80, 24), (60, 18), (60, 14), (40, 10)] {
+                    let text = drawn_in(&app, width, height);
+                    println!("{width}x{height}\n{text}");
+                    let at = format!("{action:?} {width}x{height}:\n{text}");
+                    assert!(text.contains("[ 닫기 ]"), "{at}");
+                    assert!(text.contains('└'), "{at}");
+                    let first = if compare {
+                        "결과: 일치"
+                    } else {
+                        "파일: app.log"
+                    };
+                    assert!(text.contains(first), "{at}");
+                    let digests: String =
+                        text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    let whole = digests.matches(SHA).count();
+                    let missing = text.contains("… (줄임)");
+                    match height {
+                        // the folders go first, and nothing else
+                        14 if compare => {
+                            assert!(!text.contains("폴더:"), "{at}");
+                            assert_eq!(whole, 2, "{at}");
+                            assert!(!missing, "{at}");
+                        }
+                        // then whole lines, never half a digest
+                        10 if compare => {
+                            assert!(missing, "{at}");
+                            assert_eq!(whole, 1, "{at}");
+                        }
+                        10 => assert_eq!(whole, 1, "{at}"),
+                        _ => {
+                            assert!(text.contains("폴더:"), "{at}");
+                            assert_eq!(whole, if compare { 2 } else { 1 }, "{at}");
+                            assert!(!missing, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_failure_names_the_file_and_in_a_comparison_the_side() {
+            let (t, mut app) = on_file("x.bin");
+            fs::write(t.path().join("b.bin"), b"abc").unwrap();
+            app.panels[1].reload();
+            app.panels[1].cursor = app.panels[1]
+                .entries
+                .iter()
+                .position(|e| e.name == "b.bin")
+                .unwrap();
+            fs::remove_file(t.path().join("b.bin")).unwrap();
+            app.panel_action(Action::CompareChecksum);
+            wait_checksum(&mut app);
+            let status = app.status.clone().unwrap();
+            assert!(status.contains("비교 실패: [R] b.bin: "), "{status}");
+            fs::remove_file(t.path().join("x.bin")).unwrap();
+            app.panel_action(Action::Checksum);
+            wait_checksum(&mut app);
+            let status = app.status.clone().unwrap();
+            assert!(status.contains("계산 실패: x.bin: "), "{status}");
+            assert!(app.dialog.is_none());
         }
 
         #[cfg(unix)]
