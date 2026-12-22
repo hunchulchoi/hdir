@@ -1189,22 +1189,38 @@ impl RemoteEntry {
     }
 }
 
-/// Build remote `chmod` skipping symlinks per item and continuing on per-item errors.
+/// Build remote `chmod` skipping symlinks per item and continuing on per-item
+/// errors. Recursive: a mode that lets the owner in (`u+rx`) goes
+/// `chmod -R`, which changes a folder before entering it, so a shut folder
+/// opens up; any other mode goes `find -depth`, contents before their
+/// folder, so it does not shut itself out. A link swapped in by someone
+/// with write access while it runs can be followed: anywhere in the tree
+/// with `find` (`chmod` gets full paths), for the item itself between the
+/// `[ -L ]` check and `chmod -R`. The paths are the panel's absolute ones (a name starting
+/// with `-` would read as an option to `find`).
 pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
     let mut cmd = b"rc=0; for p in".to_vec();
     for p in paths {
         cmd.push(b' ');
         cmd.extend_from_slice(&sh_quote(p));
     }
-    let op = if recursive {
+    let mode = mode & 0o7777;
+    let op = if recursive && mode & 0o500 == 0o500 {
+        // a mode that lets the owner in: chmod -R changes each folder
+        // before it reads it, so one that was 000 opens up
         format!(
-            "; do if [ -L \"$p\" ]; then :; else chmod -R -- {:04o} \"$p\" || rc=1; fi; done; exit $rc",
-            mode & 0o7777
+            "; do if [ -L \"$p\" ]; then :; else chmod -R -- {mode:04o} \"$p\" || rc=1; fi; done; exit $rc"
+        )
+    } else if recursive {
+        // contents before their folder (-depth): a mode without x (644)
+        // would otherwise shut the folder before its contents are reached;
+        // links are skipped, not followed (find's default)
+        format!(
+            "; do if [ -L \"$p\" ]; then :; else find \"$p\" -depth ! -type l -exec chmod {mode:04o} {{}} + || rc=1; fi; done; exit $rc"
         )
     } else {
         format!(
-            "; do if [ -L \"$p\" ]; then :; else chmod -- {:04o} \"$p\" || rc=1; fi; done; exit $rc",
-            mode & 0o7777
+            "; do if [ -L \"$p\" ]; then :; else chmod -- {mode:04o} \"$p\" || rc=1; fi; done; exit $rc"
         )
     };
     cmd.extend_from_slice(op.as_bytes());
@@ -3011,6 +3027,83 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         sh(&cat(&[b"rm -rf -- ", &sh_quote(base)]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_recursive_remote_chmod_goes_on_past_a_failure_and_reports_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let missing = t.path().join("missing");
+        for mode in [0o755, 0o644] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let paths = [&missing, &d].map(|p| p.as_os_str().as_encoded_bytes());
+            let cmd = String::from_utf8(chmod_cmd(mode, true, &paths)).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{cmd}");
+            assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, mode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recursive_remote_chmod_without_x_reaches_the_contents_and_skips_links() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root goes in anyway");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d 'x'");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub").join("f"), "f").unwrap();
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, "o").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, d.join("link")).unwrap();
+        let p = d.as_os_str().as_encoded_bytes();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::new(
+                &String::from_utf8(chmod_cmd(0o644, true, &[p])).unwrap(),
+            ))
+            .output()
+            .unwrap();
+        let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o777;
+        // let the test look inside again
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(mode(&d.join("sub").join("f")), 0o644);
+        assert_eq!(mode(&outside), 0o600);
+        // and back: 755 -R opens shut folders before going in
+        for p in [d.join("sub"), d.clone()] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(std::ffi::OsStr::new(
+                &String::from_utf8(chmod_cmd(0o755, true, &[p])).unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(mode(&d), 0o755);
+        assert_eq!(mode(&d.join("sub").join("f")), 0o755);
+        assert_eq!(mode(&outside), 0o600);
+    }
+
     #[test]
     fn chmod_chown_toggle_exec_and_symlink_cmds_escape_paths() {
         let p1 = b"/srv/a b/it's.sh";
@@ -3021,7 +3114,14 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert!(c.contains("chmod -- 0755 \"$p\" || rc=1"), "{c}");
 
         let cr = String::from_utf8(chmod_cmd(0o644, true, &[p1])).unwrap();
-        assert!(cr.contains("chmod -R -- 0644 \"$p\" || rc=1"), "{cr}");
+        // contents first (-depth), links skipped, never `chmod -R`
+        assert!(
+            cr.contains("find \"$p\" -depth ! -type l -exec chmod 0644 {} + || rc=1"),
+            "{cr}"
+        );
+        assert!(!cr.contains("chmod -R"), "{cr}");
+        let up = String::from_utf8(chmod_cmd(0o755, true, &[p1])).unwrap();
+        assert!(up.contains("chmod -R -- 0755 \"$p\" || rc=1"), "{up}");
 
         let te = String::from_utf8(toggle_exec_cmd(&[p1])).unwrap();
         assert!(te.contains("'/srv/a b/it'\\''s.sh'"), "{te}");

@@ -943,11 +943,11 @@ pub(crate) mod by_fd {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    fn cstr(b: &[u8]) -> io::Result<CString> {
+    pub(crate) fn cstr(b: &[u8]) -> io::Result<CString> {
         CString::new(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
-    fn check(r: libc::c_int) -> io::Result<libc::c_int> {
+    pub(crate) fn check(r: libc::c_int) -> io::Result<libc::c_int> {
         if r < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -956,21 +956,36 @@ pub(crate) mod by_fd {
     }
 
     /// `path` opened as a folder.
-    fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    pub(crate) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+        open_with(path, libc::O_RDONLY)
+    }
+
+    fn open_with(path: &Path, access: libc::c_int) -> io::Result<OwnedFd> {
         let p = cstr(path.as_os_str().as_bytes())?;
         // SAFETY: a valid C string; the fd is owned from here on
-        let fd = check(unsafe {
-            libc::open(
-                p.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        })?;
+        let fd =
+            check(unsafe { libc::open(p.as_ptr(), access | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
         // SAFETY: a fresh fd that nothing else owns
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// `path` opened only to reach what is in it by name: being allowed to
+    /// enter it is enough, it need not be readable.
+    pub(crate) fn open_parent(path: &Path) -> io::Result<OwnedFd> {
+        #[cfg(target_os = "linux")]
+        const SEARCH: libc::c_int = libc::O_PATH;
+        #[cfg(target_os = "macos")]
+        const SEARCH: libc::c_int = libc::O_SEARCH;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const SEARCH: libc::c_int = libc::O_RDONLY;
+        match open_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => open_with(path, SEARCH),
+            r => r,
+        }
+    }
+
     /// The folder `name` in `dir`, refused when it is a link.
-    fn open_child(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+    pub(crate) fn open_child(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
         // SAFETY: a live fd and a valid C string
         let fd = check(unsafe {
             libc::openat(
@@ -984,7 +999,7 @@ pub(crate) mod by_fd {
     }
 
     /// What `name` in `dir` is itself (a link is not followed).
-    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    pub(crate) fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
         // SAFETY: plain data filled in by the call
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a live fd, a valid C string, a writable stat
@@ -999,7 +1014,7 @@ pub(crate) mod by_fd {
         Ok(st)
     }
 
-    fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+    pub(crate) fn stat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
         // SAFETY: plain data filled in by the call
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a live fd and a writable stat
@@ -1007,12 +1022,12 @@ pub(crate) mod by_fd {
         Ok(st)
     }
 
-    fn id(st: &libc::stat) -> FileId {
+    pub(crate) fn id(st: &libc::stat) -> FileId {
         #[allow(clippy::unnecessary_cast)] // the types differ between systems
         FileId(st.st_dev as u64, st.st_ino as u64)
     }
 
-    fn is_dir(st: &libc::stat) -> bool {
+    pub(crate) fn is_dir(st: &libc::stat) -> bool {
         st.st_mode & libc::S_IFMT == libc::S_IFDIR
     }
 
@@ -1023,7 +1038,7 @@ pub(crate) mod by_fd {
     }
 
     /// The names in `dir` (not `.` and `..`).
-    fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    pub(crate) fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
         // fdopendir takes the fd over: give it its own copy
         // SAFETY: a live fd
         let copy = check(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
@@ -1145,7 +1160,7 @@ pub(crate) mod by_fd {
         max_depth: usize,
     ) -> Result<(), RemoveAt> {
         let name = cstr(name.as_bytes()).map_err(RemoveAt::Unopened)?;
-        let dir = open_dir(parent).map_err(RemoveAt::Unopened)?;
+        let dir = open_parent(parent).map_err(RemoveAt::Unopened)?;
         let st = stat_at(&dir, &name).map_err(RemoveAt::Unopened)?;
         if id(&st) != expect || is_dir(&st) != (kind == Kind::Dir) {
             return Err(RemoveAt::Changed);
@@ -3934,6 +3949,26 @@ mod tests {
             // within the limit it goes
             by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 3).unwrap();
             assert!(!d.exists());
+        }
+
+        #[test]
+        fn an_item_in_a_folder_that_can_be_entered_but_not_read_goes() {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root may read it anyway");
+                return;
+            }
+            let t = tempdir().unwrap();
+            let drop = t.path().join("drop");
+            fs::create_dir_all(drop.join("d").join("sub")).unwrap();
+            fs::write(drop.join("f"), "f").unwrap();
+            let ids = ["f", "d"].map(|n| file_id(&drop.join(n), false).unwrap());
+            fs::set_permissions(&drop, fs::Permissions::from_mode(0o311)).unwrap();
+            let f = remove_at(&drop, OsStr::new("f"), Kind::File, ids[0]);
+            let d = remove_at(&drop, OsStr::new("d"), Kind::Dir, ids[1]);
+            fs::set_permissions(&drop, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(f.is_ok() && d.is_ok(), "{f:?} {d:?}");
+            assert_eq!(fs::read_dir(&drop).unwrap().count(), 0);
         }
 
         #[test]
