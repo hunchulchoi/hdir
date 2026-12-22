@@ -20,6 +20,9 @@ pub const CHUNK: usize = 64 * 1024;
 pub const QUEUE: usize = 32;
 /// Time between two looks at the file.
 pub const POLL_MS: u64 = 200;
+/// How many of the last bytes read are remembered to tell, at the next look,
+/// whether the file was cut and grown again (see `FollowSource::anchor`).
+const ANCHOR: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
@@ -187,6 +190,13 @@ pub struct FollowSource {
     id: (u64, u64),
     /// Bytes of `file` taken so far (also where its cursor stands).
     offset: u64,
+    /// The last (up to [`ANCHOR`]) bytes read, which end at `offset`. An
+    /// append-only file never changes them; when they differ at the next look
+    /// the file was cut and grown again (copytruncate), or the name was made
+    /// again with the same inode, even though it is not shorter.
+    anchor: Vec<u8>,
+    /// The path could not be checked (an error shown for that).
+    path_err: bool,
     /// The next bytes start inside a line: drop up to the first newline.
     drop_partial: bool,
     dec: Decode,
@@ -200,6 +210,9 @@ pub struct FollowSource {
     /// Tests: the next look at the held file fails.
     #[cfg(test)]
     fault: bool,
+    /// Tests: the next look at the last bytes read fails.
+    #[cfg(test)]
+    anchor_fault: bool,
 }
 
 /// Where the path leads now, compared with the file held.
@@ -210,7 +223,8 @@ enum Path {
     Gone,
     /// Windows: a file deleted while open answers "access denied".
     Denied,
-    Unknown,
+    /// The check itself failed (what the system said).
+    Unknown(String),
 }
 
 impl FollowSource {
@@ -220,6 +234,8 @@ impl FollowSource {
             file: None,
             id: (0, 0),
             offset: 0,
+            anchor: Vec::new(),
+            path_err: false,
             drop_partial: false,
             dec: Decode::new(Enc::Utf8),
             resume: false,
@@ -227,6 +243,8 @@ impl FollowSource {
             state: None,
             #[cfg(test)]
             fault: false,
+            #[cfg(test)]
+            anchor_fault: false,
         }
     }
 
@@ -250,7 +268,7 @@ impl FollowSource {
             Err(e) => match e.kind() {
                 io::ErrorKind::NotFound => Path::Gone,
                 io::ErrorKind::PermissionDenied => Path::Denied,
-                _ => Path::Unknown,
+                _ => Path::Unknown(e.to_string()),
             },
         }
     }
@@ -279,8 +297,22 @@ impl FollowSource {
                 Drain::Ok => {}
             }
             let there = self.where_is_path();
-            if matches!(there, Path::Same | Path::Unknown) {
-                return true;
+            match &there {
+                Path::Same => {
+                    // the check works again: its error is over
+                    if std::mem::take(&mut self.path_err)
+                        && matches!(self.state, Some(State::Error(_)))
+                    {
+                        return self.say_state(State::Following, sink);
+                    }
+                    return true;
+                }
+                Path::Unknown(e) => {
+                    // keep the handle and say so: nothing else tells the user
+                    self.path_err = true;
+                    return self.say_state(State::Error(e.clone()), sink);
+                }
+                _ => {}
             }
             // what the old file got before it was moved, then let go of it:
             // a handle kept on a deleted file may hold its name on Windows
@@ -324,10 +356,17 @@ impl FollowSource {
             }
         };
         let len = file.metadata().map_or(0, |m| m.len());
-        let resumed = std::mem::take(&mut self.resume) && id == self.id && len >= self.offset;
+        // the same inode that is not shorter may still be new content
+        let resumed = std::mem::take(&mut self.resume)
+            && id == self.id
+            && len >= self.offset
+            // a check that cannot read says nothing: go on, and the read
+            // that follows reports the error (showing it all again would not)
+            && self.anchor_holds(&mut file).unwrap_or(true);
         let to = if resumed {
             self.offset
         } else {
+            self.anchor.clear();
             let (enc, bom) = sniff(&mut file);
             self.dec = Decode::new(enc);
             if self.followed {
@@ -372,7 +411,30 @@ impl FollowSource {
     /// From the start of a file, after its `bom` bytes.
     fn begin(&mut self, bom: u64) {
         self.offset = bom;
+        self.anchor.clear();
         self.drop_partial = false;
+    }
+
+    /// Whether the bytes of `anchor` are still where they were read. Leaves
+    /// the cursor at `offset`. A file that ends too soon does not hold them.
+    fn anchor_holds(&mut self, file: &mut File) -> io::Result<bool> {
+        if self.anchor.is_empty() {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.anchor_fault) {
+            return Err(io::Error::other("injected"));
+        }
+        let from = self.offset.saturating_sub(self.anchor.len() as u64);
+        file.seek(SeekFrom::Start(from))?;
+        let mut now = vec![0u8; self.anchor.len()];
+        let same = match file.read_exact(&mut now) {
+            Ok(()) => now == self.anchor,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(e),
+        };
+        file.seek(SeekFrom::Start(self.offset))?;
+        Ok(same)
     }
 
     fn drain(&mut self, sink: &mut dyn FnMut(Event) -> bool) -> Drain {
@@ -401,8 +463,20 @@ impl FollowSource {
                 return if ok { Drain::Failed } else { Drain::Stop };
             }
         };
-        if len < self.offset {
-            // shorter than what was read: truncated, start again
+        // shorter than what was read, or what was read last has changed
+        let cut = if len < self.offset {
+            true
+        } else {
+            match self.anchor_holds(file) {
+                Ok(same) => !same,
+                Err(e) => {
+                    let ok = self.say_state(State::Error(e.to_string()), sink);
+                    return if ok { Drain::Failed } else { Drain::Stop };
+                }
+            }
+        };
+        if cut {
+            // truncated, start again
             if file.seek(SeekFrom::Start(0)).is_err() {
                 return Drain::Failed;
             }
@@ -436,6 +510,7 @@ impl FollowSource {
             self.offset = to;
             self.drop_partial = true;
             self.dec.carry.clear();
+            self.anchor.clear();
             if !sink(Event::Marker(Marker::Skipped(skipped))) {
                 return Drain::Stop;
             }
@@ -455,6 +530,10 @@ impl FollowSource {
                 }
             };
             self.offset += n as u64;
+            self.anchor.extend_from_slice(&buf[..n]);
+            if self.anchor.len() > ANCHOR {
+                self.anchor.drain(..self.anchor.len() - ANCHOR);
+            }
             let decoded = self.dec.push(&buf[..n]);
             let mut chunk = decoded.as_slice();
             if self.drop_partial {
@@ -492,7 +571,10 @@ impl FollowSource {
             }
         }
         // reading works again: a read error shown before is over
-        if matches!(self.state, Some(State::Error(_))) && !self.say_state(State::Following, sink) {
+        if !self.path_err
+            && matches!(self.state, Some(State::Error(_)))
+            && !self.say_state(State::Following, sink)
+        {
             return Drain::Stop;
         }
         Drain::Ok
@@ -891,12 +973,21 @@ mod tests {
         let p = t.path().join("pipe");
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let mut s = FollowSource::new(p);
-        let mut events = Vec::new();
-        let keep = s.poll_once(&mut |e| {
-            events.push(e);
-            true
+        // a FIFO opened for reading would block for good: the look runs in a
+        // thread so that a regression fails here instead of hanging the suite
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = FollowSource::new(p);
+            let mut events = Vec::new();
+            let keep = s.poll_once(&mut |e| {
+                events.push(e);
+                true
+            });
+            let _ = tx.send((keep, events));
         });
+        let (keep, events) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the look at a FIFO must not block");
         assert!(!keep, "nothing more can come");
         assert!(
             matches!(events.as_slice(), [Event::State(State::Refused(_))]),
@@ -1021,6 +1112,27 @@ mod tests {
             ("b\n".into(), vec![Event::State(State::Following)])
         );
         assert!(poll(&mut s).is_empty());
+    }
+
+    #[test]
+    fn follow_src_a_failed_look_at_the_last_bytes_resumes_without_replaying() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "a\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        s.fault = true;
+        append(&p, "b\n");
+        let ev = poll(&mut s);
+        assert!(matches!(ev[..], [Event::State(State::Error(_))]), "{ev:?}");
+        // the same file again, but the check of what was read cannot read
+        s.anchor_fault = true;
+        let ev = poll(&mut s);
+        assert_eq!(
+            flat(&ev),
+            ("b\n".into(), vec![Event::State(State::Following)]),
+            "an unknown answer is no reason to show the file again"
+        );
     }
 
     #[test]
@@ -1168,5 +1280,116 @@ mod tests {
             "{}",
             data.len()
         );
+    }
+
+    #[test]
+    fn follow_src_a_copytruncate_that_grows_past_the_old_size_is_a_truncation() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "2024-01-01 first line\n2024-01-01 second line\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        // same file (same inode), cut and grown past the old size in one look
+        let fresh = "2025-12-31 brand new first line\n2025-12-31 brand new second line\n";
+        fs::write(&p, fresh).unwrap();
+        let ev = poll(&mut s);
+        assert_eq!(ev[0], Event::Marker(Marker::Truncated), "{ev:?}");
+        assert_eq!(flat(&ev).0, fresh);
+        append(&p, "more\n");
+        assert_eq!(flat(&poll(&mut s)), ("more\n".into(), vec![]));
+    }
+
+    #[test]
+    fn follow_src_a_copytruncate_check_also_holds_for_a_file_started_mid_way() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, big(60_000)).unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        let fresh: String = (0..80_000).map(|i| format!("NEW  {i:07}\n")).collect();
+        fs::write(&p, &fresh).unwrap();
+        let ev = poll(&mut s);
+        assert!(
+            ev.contains(&Event::Marker(Marker::Truncated)),
+            "{:?}",
+            &ev[..2]
+        );
+        assert!(flat(&ev).0.starts_with("NEW  0000000\n"));
+    }
+
+    #[test]
+    fn follow_src_an_append_only_file_never_looks_truncated() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "x\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        for i in 0..5 {
+            append(&p, &format!("line {i}\n"));
+            let ev = poll(&mut s);
+            assert_eq!(flat(&ev), (format!("line {i}\n"), vec![]));
+        }
+    }
+
+    #[test]
+    fn follow_src_after_a_failed_read_the_same_inode_made_again_and_longer_is_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "one\ntwo\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        s.fault = true;
+        poll(&mut s);
+        // the inode is kept, the content is new and longer than before
+        let fresh = "zzz\nyyy\nxxx\n";
+        fs::write(&p, fresh).unwrap();
+        let ev = poll(&mut s);
+        assert!(ev.contains(&Event::Marker(Marker::Replaced)), "{ev:?}");
+        assert_eq!(flat(&ev).0, fresh);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_src_a_path_that_cannot_be_checked_is_shown_as_an_error_and_clears() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        fs::write(&p, "x\n").unwrap();
+        let mut s = FollowSource::new(p.clone());
+        poll(&mut s);
+        // the name now loops on itself: stat fails with something unknown
+        fs::rename(&p, t.path().join("a.log.1")).unwrap();
+        std::os::unix::fs::symlink(&p, &p).unwrap();
+        let ev = poll(&mut s);
+        assert!(matches!(ev[..], [Event::State(State::Error(_))]), "{ev:?}");
+        assert!(poll(&mut s).is_empty(), "said once");
+        fs::remove_file(&p).unwrap();
+        fs::rename(t.path().join("a.log.1"), &p).unwrap();
+        let ev = poll(&mut s);
+        assert_eq!(ev, [Event::State(State::Following)], "{ev:?}");
+    }
+
+    #[test]
+    fn follow_src_a_character_split_at_the_64_kib_chunk_boundary_is_put_together() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.log");
+        // "한" (3 bytes) starts one byte before the end of the first chunk
+        let text = format!("{}한글\n", "a".repeat(CHUNK - 1));
+        fs::write(&p, &text).unwrap();
+        let mut s = FollowSource::new(p);
+        let ev = poll(&mut s);
+        let datas: Vec<&Vec<u8>> = ev
+            .iter()
+            .filter_map(|e| {
+                if let Event::Data(d) = e {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(datas.len() >= 2, "the file is read in two chunks");
+        assert_eq!(datas[0].len(), CHUNK, "the first chunk ends inside 한");
+        let all: Vec<u8> = datas.iter().flat_map(|d| d.iter().copied()).collect();
+        assert_eq!(String::from_utf8(all).unwrap(), text);
     }
 }
