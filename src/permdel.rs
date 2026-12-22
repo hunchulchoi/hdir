@@ -974,9 +974,8 @@ pub(crate) mod by_fd {
     pub(crate) fn open_parent(path: &Path) -> io::Result<OwnedFd> {
         #[cfg(target_os = "linux")]
         const SEARCH: libc::c_int = libc::O_PATH;
-        // O_SEARCH (O_EXEC | O_DIRECTORY)
         #[cfg(target_os = "macos")]
-        const SEARCH: libc::c_int = 0x4000_0000;
+        const SEARCH: libc::c_int = libc::O_SEARCH;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         const SEARCH: libc::c_int = libc::O_RDONLY;
         match open_dir(path) {
@@ -3950,6 +3949,26 @@ mod tests {
             // within the limit it goes
             by_fd::remove_at(t.path(), OsStr::new("d"), Kind::Dir, id, 3).unwrap();
             assert!(!d.exists());
+        }
+
+        #[test]
+        fn an_item_in_a_folder_that_can_be_entered_but_not_read_goes() {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root may read it anyway");
+                return;
+            }
+            let t = tempdir().unwrap();
+            let drop = t.path().join("drop");
+            fs::create_dir_all(drop.join("d").join("sub")).unwrap();
+            fs::write(drop.join("f"), "f").unwrap();
+            let ids = ["f", "d"].map(|n| file_id(&drop.join(n), false).unwrap());
+            fs::set_permissions(&drop, fs::Permissions::from_mode(0o311)).unwrap();
+            let f = remove_at(&drop, OsStr::new("f"), Kind::File, ids[0]);
+            let d = remove_at(&drop, OsStr::new("d"), Kind::Dir, ids[1]);
+            fs::set_permissions(&drop, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(f.is_ok() && d.is_ok(), "{f:?} {d:?}");
+            assert_eq!(fs::read_dir(&drop).unwrap().count(), 0);
         }
 
         #[test]

@@ -1187,9 +1187,10 @@ impl RemoteEntry {
 /// errors. Recursive: a mode that lets the owner in (`u+rx`) goes
 /// `chmod -R`, which changes a folder before entering it, so a shut folder
 /// opens up; any other mode goes `find -depth`, contents before their
-/// folder, so it does not shut itself out. There `chmod` gets full paths: a
-/// link swapped in by someone with write access to the tree while it runs
-/// is followed. The paths are the panel's absolute ones (a name starting
+/// folder, so it does not shut itself out. A link swapped in by someone
+/// with write access while it runs can be followed: anywhere in the tree
+/// with `find` (`chmod` gets full paths), for the item itself between the
+/// `[ -L ]` check and `chmod -R`. The paths are the panel's absolute ones (a name starting
 /// with `-` would read as an option to `find`).
 pub fn chmod_cmd(mode: u32, recursive: bool, paths: &[&[u8]]) -> Vec<u8> {
     let mut cmd = b"rc=0; for p in".to_vec();
