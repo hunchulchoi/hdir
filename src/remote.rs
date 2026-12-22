@@ -1495,19 +1495,14 @@ c=$!; wait $p; r=$?; kill $c 2>/dev/null; exit $r"
         }
 
         /// A `tail` first on PATH: writes its pid to `pid`, then `body`.
-        /// Written to `x.tmp` and renamed (never ETXTBSY).
         fn fake_tail(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-            use std::os::unix::fs::PermissionsExt;
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let tmp = bin.join("x.tmp");
             let text = format!(
                 "#!/bin/sh\necho $$ > '{}'\n{body}\n",
                 dir.join("pid").display()
             );
-            std::fs::write(&tmp, text).unwrap();
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::rename(&tmp, bin.join("tail")).unwrap();
+            crate::testutil::write_script(&bin.join("tail"), &text);
             bin
         }
 

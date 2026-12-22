@@ -309,12 +309,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_remote_script_falls_back_in_order_in_a_real_sh() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = |name: &str| {
             let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\necho ran-{name} \"$@\"\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\necho ran-{name} \"$@\"\n"));
         };
         let run = |script: &str| {
             let out = std::process::Command::new("/bin/sh")

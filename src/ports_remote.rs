@@ -617,7 +617,6 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
     /// script to run in.
     #[cfg(unix)]
     fn path_without_ps(fake_ps: bool) -> (tempfile::TempDir, String) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         for tool in ["sh", "head", "awk", "cat"] {
             let found = ["/usr/bin", "/bin"]
@@ -629,8 +628,7 @@ tcp4       0      0  10.0.0.2.22            10.0.0.9.5555          ESTABLISHED
         }
         if fake_ps {
             let ps = dir.path().join("ps");
-            std::fs::write(&ps, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&ps, "#!/bin/sh\nexit 1\n");
         }
         let path = dir.path().display().to_string();
         (dir, path)

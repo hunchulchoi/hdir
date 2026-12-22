@@ -1768,8 +1768,7 @@ mod tests {
             let body = body
                 .replace("GID", &gid.to_string())
                 .replace("UID", &uid.to_string());
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         }
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
         let mut script = format!("PATH='{}':\"$PATH\"\n", bin.display()).into_bytes();
@@ -1996,12 +1995,10 @@ mod tests {
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
         // an endless listing: only SIGPIPE from `head` stops it
-        std::fs::write(
-            bin.join("find"),
+        crate::testutil::write_script(
+            &bin.join("find"),
             "#!/bin/sh\nwhile :; do printf 'x\\0'; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(bin.join("find"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let d = root.join("d");
         std::fs::create_dir(&d).unwrap();
         let mut script = format!("PATH='{}':\"$PATH\"\n", bin.display()).into_bytes();
@@ -2050,8 +2047,7 @@ mod tests {
         std::fs::write(d.join("f"), "x").unwrap();
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("find"), "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(bin.join("find"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_script(&bin.join("find"), "#!/bin/sh\nexit 1\n");
         let mut script = format!("PATH='{}':\"$PATH\"\n", bin.display()).into_bytes();
         script.extend(crate::remote::preview_cmd(
             &crate::testutil::local_os(),
@@ -2544,8 +2540,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         for (name, body) in fakes {
             let p = bin.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         }
         let mut cmd = format!("PATH='{}':\"$PATH\"\n", bin.display()).into_bytes();
         cmd.extend(crate::remote::replace_cmd(

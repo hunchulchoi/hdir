@@ -745,7 +745,6 @@ mod tests {
     #[cfg(unix)]
     mod shell {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         /// The script with no folder added to `PATH`: only the fake programs
         /// in the test's folder can be found, never a real docker.
@@ -765,8 +764,7 @@ mod tests {
 
         fn fake(dir: &std::path::Path, name: &str, body: &str) {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         }
 
         #[test]
