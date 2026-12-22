@@ -2116,9 +2116,8 @@ pub struct App {
     /// The `cd` still looking its path up, if any: until the user does
     /// something else.
     cd_pending: Option<goto_glue::CdPending>,
-    /// The goto or remote `cd` in [`BgTask`] is older than a `cd` that
-    /// waits (or waited): its answer is not wanted.
-    goto_void: bool,
+    /// What each panel was like when its ssh connection was asked for.
+    connect_from: [Option<goto_glue::ConnectFrom>; 2],
     /// `cd` look-up threads alive, counted by a [`WalkerGuard`] each.
     cd_running: Arc<std::sync::atomic::AtomicUsize>,
     /// Answers about a hotlist pair: (request id, left listable, right
@@ -2546,7 +2545,7 @@ impl App {
             // listable, not just there: a locked folder keeps the panel
             place_check: Arc::new(|dir| std::fs::read_dir(crate::platform::exact(dir)).is_ok()),
             cd_pending: None,
-            goto_void: false,
+            connect_from: [None, None],
             cd_running: Arc::default(),
             cd_spawn: |job| std::thread::Builder::new().spawn(job).map(drop),
             cd_lookup: Arc::new(cmdline::reach),
@@ -3078,6 +3077,8 @@ impl App {
         self.start_pair_check();
         if self.pair_waits() {
             self.status = Some(place_wait_msg().into());
+        } else if self.pair_wanted.is_some() {
+            self.status = Some(goto_glue::cd_waiting_note().into());
         }
     }
 
@@ -3088,9 +3089,17 @@ impl App {
 
     /// Forget a pair still being checked (something else was chosen).
     fn cancel_pair(&mut self) {
-        if self.pair_wanted.take().is_some() && self.status.as_deref() == Some(place_wait_msg()) {
+        if self.pair_wanted.take().is_some() {
+            self.clear_wait_note();
+        }
+    }
+
+    /// Take down the note of a folder choice that no longer waits.
+    fn clear_wait_note(&mut self) {
+        if self.status.as_deref() == Some(place_wait_msg()) {
             self.status = None;
         }
+        self.clear_cd_note();
     }
 
     /// Ask about the latest pair on a worker, unless that is already under
@@ -3122,7 +3131,8 @@ impl App {
                 w.asked = true;
                 self.pair_running += 1;
                 if self.status.as_deref() == Some(place_wait_msg()) {
-                    self.status = None; // it was queued, now it runs
+                    // it was queued, now it runs
+                    self.status = Some(goto_glue::cd_waiting_note().into());
                 }
             }
             Err(e) => {
@@ -3160,9 +3170,7 @@ impl App {
                 continue; // an older choice: dropped
             };
             changed = true;
-            if self.status.as_deref() == Some(place_wait_msg()) {
-                self.status = None;
-            }
+            self.clear_wait_note();
             if left_ok && right_ok {
                 self.go_local_dir(0, choice.left);
                 self.go_local_dir(1, choice.right);
@@ -3624,6 +3632,8 @@ impl App {
         self.check_place();
         if self.place_waits() {
             self.status = Some(place_wait_msg().into());
+        } else if self.place_wanted.is_some() {
+            self.status = Some(goto_glue::cd_waiting_note().into());
         }
     }
 
@@ -5570,6 +5580,7 @@ impl App {
             };
             if self.place_wanted.as_ref().is_some_and(void) {
                 self.place_wanted = None;
+                self.clear_cd_note();
             }
             let chosen = self.place_wanted.take_if(|w| w.dir == dir);
             let before = self.status.clone();
@@ -5586,6 +5597,7 @@ impl App {
                 continue;
             };
             changed = true;
+            self.clear_cd_note();
             if ok {
                 self.go_local_dir(choice.panel, dir);
             } else {
@@ -7772,6 +7784,7 @@ impl App {
         };
         self.connecting[idx] = Some(job.attempt);
         self.pending_master.retain(|j| j.idx != idx);
+        self.note_connect(idx, job.attempt, &job.kind);
         self.status = Some(crate::tr!("연결 중… {}", "Connecting… {}", job.target.host));
         self.spawn_connect(job, false);
     }
@@ -7912,7 +7925,7 @@ impl App {
                     self.connecting[idx] = None;
                     changed = true;
                     match result {
-                        Ok(ConnectDone::Established(e)) => self.attach_remote(idx, e),
+                        Ok(ConnectDone::Established(e)) => self.connected(idx, attempt, e),
                         Ok(ConnectDone::Revived) => {
                             self.status = Some(crate::i18n::t("재연결됨", "Reconnected").into());
                             self.reload_remote_panels();
@@ -7929,7 +7942,6 @@ impl App {
     }
 
     fn attach_remote(&mut self, idx: usize, est: Established) {
-        self.drop_cd(idx);
         if !self.panels[idx].location.is_remote() {
             self.local_cwds[idx] = Some(self.panels[idx].real_cwd());
         }
@@ -12314,6 +12326,9 @@ impl App {
 
     /// Hand a panel's pending load request to the background loader.
     fn dispatch(&mut self, idx: usize, req: LoadRequest) {
+        if req.kind != LoadKind::Reload {
+            self.note_panel_moved(idx);
+        }
         let hidden = self.panels[idx].show_hidden;
         // Local panels use the loader's default reader; remote ones list over
         // ssh, archives from their entry list. A request may read from
@@ -32195,7 +32210,7 @@ mod tests {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct FakeSsh {
+        pub(super) struct FakeSsh {
             master_up: AtomicBool,
             auth_ok: AtomicBool,
             down: AtomicBool,
@@ -32371,7 +32386,10 @@ mod tests {
                 .collect()
         }
 
-        fn script(f: &FakeSsh, h: impl Fn(&[String]) -> Option<CmdOutput> + Send + Sync + 'static) {
+        pub(super) fn script(
+            f: &FakeSsh,
+            h: impl Fn(&[String]) -> Option<CmdOutput> + Send + Sync + 'static,
+        ) {
             *f.hook.lock().unwrap() = Some(Box::new(h));
         }
 
@@ -32397,7 +32415,7 @@ mod tests {
             (t, app, fake)
         }
 
-        fn env() -> (TempDir, App, Arc<FakeSsh>) {
+        pub(super) fn env() -> (TempDir, App, Arc<FakeSsh>) {
             env_with(true)
         }
 
@@ -32406,7 +32424,7 @@ mod tests {
         }
 
         /// Tick until connecting and loading are over, or auth is needed.
-        fn wait_remote(app: &mut App) {
+        pub(super) fn wait_remote(app: &mut App) {
             let start = Instant::now();
             while (app.is_connecting() || app.panels.iter().any(|p| p.loading.is_some()))
                 && !app.has_pending_master()
@@ -32423,7 +32441,7 @@ mod tests {
         }
 
         /// Connect the right panel to "prod" (picker item 1) and make it active.
-        fn connect_prod(app: &mut App) {
+        pub(super) fn connect_prod(app: &mut App) {
             alt(app, 2);
             press(app, KeyCode::Down);
             press(app, KeyCode::Enter);
@@ -32438,7 +32456,7 @@ mod tests {
                 .collect()
         }
 
-        fn submit(app: &mut App, cmd: &str) {
+        pub(super) fn submit(app: &mut App, cmd: &str) {
             press(app, KeyCode::Char(':'));
             type_str(app, cmd);
             press(app, KeyCode::Enter);
@@ -34235,8 +34253,10 @@ mod tests {
             let (_t, mut app, f) = env();
             script_goto(&f, "f");
             connect_prod(&mut app);
+            late_answers::hold_lookups(&mut app);
             ctrl_g(&mut app, "sub");
             assert!(app.task.is_some(), "the lookup runs on a worker");
+            late_answers::run_held();
             wait_idle(&mut app);
             wait_remote(&mut app);
             assert_eq!(app.panels[1].cwd, PathBuf::from("/srv/data/sub"));
@@ -34885,7 +34905,12 @@ mod tests {
                 press(&mut app, key);
                 assert!(app.dialog.is_some(), "{key:?}");
                 wait_remote(&mut app);
-                assert!(app.panels[0].location.is_remote());
+                // (the connect does not take a panel under a window)
+                assert!(!app.panels[0].location.is_remote());
+                // the panel changes all the same, with no key
+                let elsewhere = app.panels[0].cwd.join("bdir");
+                app.go_local_dir(0, elsewhere);
+                wait_remote(&mut app);
                 type_str(&mut app, "x");
                 press(&mut app, KeyCode::Enter);
                 assert!(app.task.is_none(), "{key:?}: nothing runs on the server");
@@ -34913,7 +34938,10 @@ mod tests {
                 Some((_, PendingAction::Transfer { .. }))
             ));
             wait_remote(&mut app);
-            assert!(app.panels[0].location.is_remote(), "the connect landed");
+            assert!(!app.panels[0].location.is_remote(), "not under a window");
+            // the panel changes all the same, with no key
+            app.go_local_dir(0, t.path().join("bdir"));
+            wait_remote(&mut app);
             press(&mut app, KeyCode::Enter);
             assert!(app.job.is_none(), "nothing runs on the new server");
             assert!(
@@ -35009,9 +35037,13 @@ mod tests {
                 app.panels[1].location.is_remote(),
                 "not decided on the UI thread"
             );
-            assert_eq!(app.status, None, "the check runs on a worker");
+            assert_eq!(
+                app.status.as_deref(),
+                Some(goto_glue::cd_waiting_note()),
+                "the check runs on a worker"
+            );
             let start = Instant::now();
-            while app.status.is_none() {
+            while app.place_wanted.is_some() {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 app.tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -47262,6 +47294,8 @@ mod tests {
     mod hangul_keys;
     #[path = "hint_tests.rs"]
     mod key_hint_popup;
+    #[path = "late_tests.rs"]
+    mod late_answers;
     #[path = "leader_tests.rs"]
     mod leader_menu;
     #[path = "leader_view_tests.rs"]
